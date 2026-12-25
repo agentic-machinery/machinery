@@ -1467,12 +1467,14 @@ def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:
     if credit_lane.plan_closed({"pool_pace": row}):
         return True
     used = pool_pace._used(row)
-    if row.get("stale") is not False or row.get("status") == "unknown" or used is None:
+    if row.get("status") == "unknown" or used is None:  # so Monitor also marks an old reading
         return False
     if used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT:
         return True
-    if reset is not None and row.get("window_started_at") is None:  # Monitor names no start on a host with one account
-        row = {**row, "window_started_at": (reset - timedelta(days=7)).isoformat()}
+    if reset is not None and row.get("window_started_at") is None:
+        # Monitor names no start of the week on a host with one account.
+        week = timedelta(days=7)  # not-a-parameter: the provider's weekly window
+        row = {**row, "window_started_at": (reset - week).isoformat()}
     return pool_pace.line(row, now)["starts_at"] is not None
 
 

@@ -28,27 +28,71 @@ API_A, API_B = "gemini-4-neon-high-api-a", "gemini-4-neon-high-api-b"
 AGY = {"gemini-4-neon-high", "gemini-4-neon-high-b"}
 FRESH = {"freshness": "fresh", "age_s": 60.0, "stale": False}
 WEEK = timedelta(days=7)
+FIVE_HOURS_OUT = {"status": "ok", "used_pct": 100.0, "used_pct_exact": 100.0, "reset_passed": False}
 
 
 def _iso(moment):
     return moment.isoformat().replace("+00:00", "Z")
 
 
-def _pool(used, elapsed=50.0, deadline_in=None, modelled=True):
+def _pool(used, elapsed=50.0, *, plan=None, modelled=True, reading="fresh", session=None, reset_known=True):
     """Monitor's own verdict on an AGY pool with ``used`` percent spent after ``elapsed`` percent of its week.
 
-    A host with one AGY account has no pace ``model`` for it (``modelled``), so its row names no start of the week.
+    ``plan`` changes fields of a drain plan bound to this week. A host with one AGY account has no pace ``model`` for it
+    (``modelled``), so its row names no start of the week.
     """
     now = datetime.now(UTC)
-    reset = now + WEEK * (1 - elapsed / 100.0)
-    weekly = {"status": "ok", "used_pct": used, "window_minutes": 10080, "resets_at": _iso(reset)}
-    row = {"reading": {"status": "fresh", "read_at": _iso(now)}, "weekly": weekly,
+    reset = _iso(now + WEEK * (1 - elapsed / 100.0)) if reset_known else None
+    weekly = {"status": "ok", "used_pct": used, "used_pct_exact": used, "window_minutes": 10080, "resets_at": reset}
+    row = {"reading": {"status": reading, "read_at": _iso(now)}, "weekly": weekly, "session": session or {},
            "pace": subscriptions._computed_pace(weekly, now, now)}
-    plans = {} if deadline_in is None else {"agy:gemini:b": {
-        "window_resets_at": _iso(reset), "deadline": _iso(now + deadline_in), "after": None, "conserve": False,
-        "cto_reserve_pct": None}}
+    plans = {} if plan is None else {"agy:gemini:b": {
+        "window_resets_at": reset, "deadline": None, "after": None, "conserve": False, "cto_reserve_pct": None, **plan}}
     model = {"reset_model": "rolling", "window_hours": 168, "route": {"agent": "agy", "account": "b"}} if modelled else None
-    return subscriptions.pool_status(row, pool="agy:gemini:b", plans=plans, now=now, model=model) | {"used_pct": used}
+    verdict = subscriptions.pool_status(row, pool="agy:gemini:b", plans=plans, now=now, model=model)
+    return {**verdict, "used_pct": used if reading == "fresh" else None}
+
+
+def _in(**delta):
+    return _iso(datetime.now(UTC) + timedelta(**delta))
+
+
+def _week_over(row):
+    """The row as it was read, after its week has ended."""
+    return {**row, "weekly_resets_at": _in(hours=-1), "window_started_at": _in(hours=-1, days=-7)}
+
+
+# Every state of one AGY account: its pool row (``m``: the host has a pace model) and whether the account counts as spent.
+STATES = {
+    "no row": (lambda m: None, False),
+    "no reading": (lambda m: subscriptions.pool_status({}) | {"used_pct": None}, False),
+    "old reading, used up": (lambda m: _pool(100.0, modelled=m, reading="stale"), False),
+    "used up, week over": (lambda m: _week_over(_pool(100.0, modelled=m)), False),
+    "ahead, week over": (lambda m: _week_over(_pool(62.0, modelled=m)), False),
+    "new week, unused": (lambda m: _pool(0.0, modelled=m, reset_known=False), False),
+    "new week, first use": (lambda m: _pool(0.4, 0.2, modelled=m), False),
+    "behind its line": (lambda m: _pool(10.0, modelled=m), False),
+    "within a point of its line": (lambda m: _pool(50.8, modelled=m), False),
+    "ahead of its line": (lambda m: _pool(62.0, modelled=m), True),
+    "last day, 6% left": (lambda m: _pool(94.0, 90.0, modelled=m), False),
+    "last day, 4% left, ahead": (lambda m: _pool(96.0, 90.0, modelled=m), True),
+    "last day, 1.04% left": (lambda m: _pool(98.96, 99.0, modelled=m), False),
+    "last day, 0.8% left": (lambda m: _pool(99.2, 99.5, modelled=m), True),
+    "used up": (lambda m: _pool(100.0, modelled=m), True),
+    "used up, reset unknown": (lambda m: _pool(100.0, modelled=m, reset_known=False), True),
+    "five hours used up, week behind": (lambda m: _pool(10.0, modelled=m, session=FIVE_HOURS_OUT), False),
+    "five hours used up, week ahead": (lambda m: _pool(62.0, modelled=m, session=FIVE_HOURS_OUT), True),
+    "deadline, behind its line": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(hours=12)}), False),
+    "deadline, ahead of its line": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(days=2)}), True),
+    "deadline passed, room left": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(hours=-1)}), False),
+    "plan of another week, ahead": (
+        lambda m: _pool(62.0, modelled=m, plan={"conserve": True, "window_resets_at": _in(days=9)}), True),
+    "plan of another week, behind": (
+        lambda m: _pool(10.0, modelled=m, plan={"conserve": True, "window_resets_at": _in(days=9)}), False),
+    "held": (lambda m: _pool(10.0, modelled=m, plan={"conserve": True}), True),
+    "held, old reading": (lambda m: _pool(10.0, modelled=m, plan={"conserve": True}, reading="stale"), True),
+    "held, week over": (lambda m: _week_over(_pool(10.0, modelled=m, plan={"conserve": True})), False),
+}
 
 
 def _meter(used, status="cool", pool=None):
@@ -61,7 +105,7 @@ def _meter(used, status="cool", pool=None):
 ROOM = _meter(10.0)
 USED_UP = _meter(100.0, "near_cap")
 AHEAD = _meter(62.0, "hot")
-HELD = {**ROOM, "pool": {**ROOM["pool"], "conserve": True}}
+HELD = _meter(10.0, pool=_pool(10.0, plan={"conserve": True}))
 STILL_COOL = _meter(62.0)  # ahead of its line, but the lane's own status does not say so
 # Neon goes first among equal seats, so that the choice shows its route.
 OTHERS_BUSY = {"gpt-6.2-sol": 9, "claude-opus-5-6": 9}
@@ -102,14 +146,46 @@ def _resolve(snapshot, **changes):
     return resolve_reviewer(_inputs(snapshot, **changes), recent_review_counts=OTHERS_BUSY)
 
 
+def _sign_in(monkeypatch, *labels):
+    def env(label, environ):
+        if label not in labels:
+            raise agy_accounts.AgyAccountRefused("agy_account_login_missing")
+        return dict(environ)
+
+    monkeypatch.setattr(agy_accounts, "agy_account_env", env)
+
+
+def _offered(resolution):
+    return [row.name for row in resolution.trace if row.route == "opencode"]
+
+
+@pytest.mark.parametrize("host", ["one account", "two accounts, a", "two accounts, b", "a signed out"])
+@pytest.mark.parametrize("state", STATES)
+def test_every_state_of_an_account_opens_the_paid_route_only_when_it_is_spent(monkeypatch, host, state):
+    """Defect class: one state of an account is read wrongly, so paid credit is spent although it may have room, or a
+    spent account never opens the route. The other account of the host is used up; the lane rows always show room."""
+    build, spent = STATES[state]
+    row = {key: value for key, value in ROOM.items() if key != "pool"}
+    if (pool := build(host != "one account")) is not None:
+        row["pool"] = pool
+    snapshot = _snapshot(row, USED_UP) if host in ("one account", "two accounts, a") else _snapshot(USED_UP, row)
+    if host == "one account":
+        monkeypatch.setattr(agy_accounts, "configured_agy_accounts", lambda *_: ("a",))
+        _sign_in(monkeypatch, "a")
+        del snapshot["agy_accounts"], snapshot["pools"]["agy:gemini:b"]
+    elif host == "a signed out":
+        _sign_in(monkeypatch, "b")
+    assert _offered(_resolve(snapshot)) == ([API_A, API_B] if spent else [])
+
+
+def test_no_signed_in_account_does_not_open_the_paid_route(monkeypatch):
+    """Defect class: a lost sign-in, which somebody must repair, is read as a used-up subscription and billed."""
+    _sign_in(monkeypatch)
+    assert not _offered(_resolve(_snapshot(USED_UP, USED_UP)))
+
+
 @pytest.mark.parametrize(("a", "b"), [
-    (USED_UP, USED_UP), (AHEAD, AHEAD), (USED_UP, AHEAD), (STILL_COOL, STILL_COOL),
-    # Used up on the last day, when no pool is ahead of its line any more.
-    (_meter(99.2, "near_cap", _pool(99.2, elapsed=99.5)),) * 2,
-    # A host with one account, whose row has no start of the week.
-    (_meter(100.0, "near_cap", _pool(100.0, modelled=False)),) * 2, (_meter(62.0, "hot", _pool(62.0, modelled=False)),) * 2,
-    # A plan that holds the pool keeps it closed, whatever is left.
-    (HELD, HELD),
+    (USED_UP, USED_UP), (AHEAD, AHEAD), (USED_UP, AHEAD), (STILL_COOL, STILL_COOL), (HELD, HELD), (HELD, USED_UP),
 ])
 @pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
 def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, profile):
@@ -124,23 +200,10 @@ def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, prof
 
 
 @pytest.mark.parametrize(("a", "b"), [
-    (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), ({}, USED_UP), (USED_UP, {}),
+    (ROOM, ROOM), (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), ({}, USED_UP), (USED_UP, {}),
     ({"status": "unhealthy"}, {"status": "unhealthy"}),
-    # The lane reads as ahead of the week, but a plan spends the pool by its deadline and it is behind that line.
-    (USED_UP, _meter(77.0, "hot", _pool(77.0, elapsed=57.0, deadline_in=timedelta(hours=12)))),
-    # Just under the limit on its last day; the line shows whole tenths.
-    (USED_UP, _meter(98.96, "hot", _pool(98.96, elapsed=99.0))),
-    # On its last day a pool with room takes work, however fast it was spent.
-    (USED_UP, _meter(94.0, "hot", _pool(94.0, elapsed=90.0))),
-    # Monitor calls a merely rate-limited lane hot, and a used-up five-hour window near_cap.
+    # Monitor calls a merely rate-limited lane hot, and keeps a dollar estimate after a failed probe.
     (USED_UP, {**ROOM, "status": "hot", "runtime": {"headroom_blocked": True}}),
-    (USED_UP, {**ROOM, "status": "near_cap", "pool": {**ROOM["pool"], "status": "near_cap", "pace_reason": "session_used_up"}}),
-    # An expired reading keeps its numbers, and the week of a reading may have ended since.
-    (USED_UP, {**USED_UP, "pool": {**USED_UP["pool"], "stale": True}}),
-    (USED_UP, {**USED_UP, "pool": {**USED_UP["pool"], "status": "unknown"}}),
-    (USED_UP, {**USED_UP, "pool": {**USED_UP["pool"], "weekly_resets_at": "2026-12-01T00:00:00Z"}}),
-    (USED_UP, {**HELD, "pool": {**HELD["pool"], "weekly_resets_at": "2026-12-01T00:00:00Z"}}),
-    # The probe failed, and Monitor keeps its dollar estimate.
     (USED_UP, {"status": "near_cap", "status_source": "ledger_burn", "remaining_pct": 0.0,
                "pool": {"status": "unknown", "pace_reason": "no_reading", "stale": False, "used_pct": None}}),
 ])
@@ -164,12 +227,7 @@ def test_an_account_the_default_does_not_name_still_counts(monkeypatch, default,
 
 def test_an_account_this_host_is_not_signed_in_to_does_not_count(monkeypatch):
     """Defect class: an account no review can run on here keeps the credit closed for good."""
-    def signed_in(label, environ):
-        if label == "b":
-            raise agy_accounts.AgyAccountRefused("agy_account_login_missing")
-        return dict(environ)
-
-    monkeypatch.setattr(agy_accounts, "agy_account_env", signed_in)
+    _sign_in(monkeypatch, "a")
     assert _resolve(_snapshot(USED_UP, ROOM)).selected.name == API_A
 
 
