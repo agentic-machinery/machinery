@@ -119,17 +119,33 @@ def test_known_advisory_later_in_kev_is_promoted_and_alerted_once(tmp_path: Path
     item = replace(_sample_item(urgency="daily"), collector="advisories", in_kev=True)
     alerts: list[str] = []
 
+    class News:
+        urgency = "daily"
+
+        def execute(self, query: str, params: Any) -> News:
+            assert item.event_key in params[0]
+            return self
+
+        def fetchall(self) -> list[tuple[int, str, str]]:
+            return [(1, item.event_key, self.urgency)]
+
+    news = News()
+
+    def promote(_conn: Any, **fields: Any) -> dict[str, Any]:
+        news.urgency = fields["urgency"]
+        return {"created": False}
+
     def publish(body: str, _key: str) -> dict[str, Any]:
         alerts.append(body)
         return {"ok": True}
 
-    for _ in range(2):
+    for expected in (1, 0):
         run = runner.run_intake(
-            collectors=("advisories",), existing_keys={item.event_key}, state_dir=tmp_path,
+            collectors=("advisories",), news_conn=news, state_dir=tmp_path,
             collector_overrides={"advisories": lambda: CollectorResult("advisories", "ok", (item,))},
-            direct_add_fn=lambda *_a, **_kw: {"created": False}, cto_publisher=publish,
+            direct_add_fn=promote, cto_publisher=publish,
         )
-        assert run["persistence"]["items"][0]["urgency"] == "urgent"
+        assert news.urgency == "urgent" and run["persistence"]["updated"] == expected
         assert run["unseen_total"] == 0
     assert len(alerts) == 1 and item.event_key in alerts[0]
 
