@@ -1875,3 +1875,27 @@ def test_a_started_reviews_nonce_reaches_the_worker_before_ssh_ends(tmp_path):
     finally:
         os.killpg(shell.pid, signal.SIGKILL)
         shell.communicate(timeout=30)
+
+
+def test_placed_worker_cannot_order_review_before_receiving_main_stop(plane, tasks, ssh, monkeypatch, capsys, tmp_path):
+    """The peer's empty inbox cannot overrule an unread stop at the authority."""
+    from lu_machinery.dispatcher import cli as dispatcher
+    from lu_machinery.dispatcher import ownership
+
+    tasks(TASK)
+    with AuthorityService(root=plane) as service:
+        service.publish_message(sender="claude-cto", body="Read this order", recipients=(TASK,), kind="stop")
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path / "checkout"))
+    monkeypatch.setattr(dispatcher, "_relay_review_dispatch", lambda *a, **kw: 0)
+    args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--pr", "42", "--require-review-verdict"]
+    assert dispatcher.main(args) == 2
+    assert f"deliveries receive --recipient {TASK}" in capsys.readouterr().err
+    assert [json.loads(cmd[-1])["verb"] for cmd in ssh] == ["scope"]
+    assert main(["deliveries", "receive", "--recipient", TASK, "--worker-id", TASK]) == EXIT_OK
+    result = json.loads(capsys.readouterr().out)
+    letter = result["delivery"]
+    assert letter["kind"] == "stop" and result["waiting"] == 0
+    assert main(["deliveries", "ack", letter["delivery_id"], "--worker-id", TASK,
+                 "--fence-token", str(letter["fence_token"])]) == EXIT_OK
+    assert dispatcher.main(args) == 0

@@ -828,7 +828,7 @@ function renderGoalItem(goal, titleMap) {
       const privateText = privateBlockersText(blockerInfo.private_blockers, goal.plan);
       if (privateText) depLinks.push(escapeHtml(privateText));
       const by = depLinks.length ? ` by ${depLinks.join(", ")}` : "";
-      return `<li>${renderIssueTitleLink(issue)} <span class="bad">blocked</span>${by}</li>`;
+      return `<li data-detail-key="inline-${escapeHtml(goal.repoSlug)}-${escapeHtml(issue.number)}">${renderIssueTitleLink(issue)} <span class="bad">blocked</span>${by}</li>`;
     });
     if (goal.blockedIssues.length > 2) {
       items.push(`<li class="muted">and ${goal.blockedIssues.length - 2} more blocked</li>`);
@@ -859,7 +859,7 @@ function renderGoalItem(goal, titleMap) {
         const privateText = privateBlockersText(blockerInfo.private_blockers, plan);
         if (privateText) depLinks.push(escapeHtml(privateText));
         const depHtml = depLinks.length
-          ? `<span class="cell-val"><span class="bad">Blocked</span> by ${depLinks.join(", ")}</span>`
+          ? `<span class="cell-val" data-detail-key="deps-${escapeHtml(goal.repoSlug)}-${escapeHtml(issue.number)}"><span class="bad">Blocked</span> by ${depLinks.join(", ")}</span>`
           : '<span class="bad">Blocked</span>';
         return [td(renderIssueTitleLink(issue)), td(depHtml), td(`<span class="cell-val">${renderIssueLabels(issue.labels)}</span>`)];
       });
@@ -1169,8 +1169,8 @@ function renderProjectCard(project, plan, history, histFresh, titleMap, metadata
     goalStatus,
     `<dl class="project-triage">`
       + `<dt>Delivered</dt><dd>${renderDeliveredLine(project, history, histFresh)}</dd>`
-      + `<dt>Blocked</dt><dd>${renderBlockedLine(project, plan, titleMap, gap)}</dd>`
-      + `<dt>Can start</dt><dd>${renderCanStartLine(project, plan, titleMap, gap)}</dd>`
+      + `<dt>Blocked</dt><dd data-detail-key="blocked-${escapeHtml(project.anchorId)}">${renderBlockedLine(project, plan, titleMap, gap)}</dd>`
+      + `<dt>Can start</dt><dd data-detail-key="ready-${escapeHtml(project.anchorId)}">${renderCanStartLine(project, plan, titleMap, gap)}</dd>`
       + `</dl>`,
   ];
 
@@ -1457,7 +1457,7 @@ function renderBlockedRefTable(list, plan, titleMap = null) {
     const deps = (Array.isArray(row.blocked_by) ? row.blocked_by : []).map(ref => issueWithTitleLink(ref, titleMap));
     const privateText = privateBlockersText(row.private_blockers, plan);
     if (privateText) deps.push(escapeHtml(privateText));
-    return [td(issueWithTitleLink(row.ref, titleMap)), td(`<span class="cell-val">${deps.join(", ") || "—"}</span>`)];
+    return [td(issueWithTitleLink(row.ref, titleMap)), td(`<span class="cell-val" data-detail-key="deps-${escapeHtml(row.ref)}">${deps.join(", ") || "—"}</span>`)];
   });
   return renderTable(["Issue", "Open dependencies"], rows);
 }
@@ -1537,8 +1537,8 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
 function countChip(href, count, label, gap, positiveTone, scope = null) {
   const qualifiers = [scope, gap].filter(Boolean);
   const labelText = qualifiers.length ? `${label} (${qualifiers.join(", ")})` : label;
-  if (gap || !isNonNegInt(count)) return chip(href, "unknown", labelText, "warn");
-  return chip(href, count, labelText, count > 0 ? positiveTone : "");
+  if (gap || !isNonNegInt(count)) return chip(href, "unknown", labelText, "warn", label);
+  return chip(href, count, labelText, count > 0 ? positiveTone : "", label);
 }
 
 function renderProjectChips(latest, now = Date.now(), planningReading = null, milestoneReading = null, captured = null) {
@@ -1553,17 +1553,17 @@ function renderProjectChips(latest, now = Date.now(), planningReading = null, mi
   const out = [];
 
   if (!plan.usable) {
-    out.push(chip("#top-blockers", "unknown", "blocked", "warn"));
+    out.push(chip("#top-blockers", "unknown", "blocked", "warn", "blocked"));
   } else {
     const blockedCount = plan.blockedList.length;
     if (planGap && blockedCount > 0) {
-      out.push(chip("#top-blockers", `${blockedCount}+`, `blocked (${[planScope, planGap].filter(Boolean).join(", ")})`, "bad"));
+      out.push(chip("#top-blockers", `${blockedCount}+`, `blocked (${[planScope, planGap].filter(Boolean).join(", ")})`, "bad", "blocked"));
     } else {
       out.push(countChip("#top-blockers", blockedCount, "blocked", planGap, "bad", planScope));
     }
     const readyCount = plan.readyList.length;
     if (planGap && readyCount > 0) {
-      out.push(chip("#ready-now", `${readyCount}+`, `ready (${[planScope, planGap].filter(Boolean).join(", ")})`, ""));
+      out.push(chip("#ready-now", `${readyCount}+`, `ready (${[planScope, planGap].filter(Boolean).join(", ")})`, "", "ready"));
     } else if (!planGap) {
       out.push(countChip("#ready-now", readyCount, "ready", null, "", planScope));
     }
@@ -1573,15 +1573,15 @@ function renderProjectChips(latest, now = Date.now(), planningReading = null, mi
     const {entries, repoProblems, repos} = collected;
     const allReposFailed = !repos.length || repos.every(repo => !repo || (repo.status !== "ok" && repo.status !== "partial"));
     if (allReposFailed) {
-      out.push(chip("#projects", "unknown", "open goals", "warn"));
+      out.push(chip("#projects", "unknown", "open goals", "warn", "open goals"));
     } else {
       const repoGap = repoProblems.some(problem => problem.stale) ? "stale"
         : repoProblems.length > 0 ? "partial" : null;
       const allPrivate = entries.length > 0 && entries.every(entry => entry.isPrivate);
       if (allPrivate) {
-        out.push(chip("#projects", "withheld", "overdue", ""));
+        out.push(chip("#projects", "withheld", "overdue", "", "overdue"));
       } else if (collected.fresh.stale) {
-        out.push(chip("#projects", "unknown", "overdue (stale)", "warn"));
+        out.push(chip("#projects", "unknown", "overdue (stale)", "warn", "overdue"));
       } else {
         const overdue = entries.filter(entry => entry.due.overdue).length;
         const dueGap = repoGap || (entries.some(entry => !entry.isPrivate && entry.due.unknown) ? "incomplete" : null);
@@ -1589,7 +1589,7 @@ function renderProjectChips(latest, now = Date.now(), planningReading = null, mi
         out.push(countChip("#projects", overdue, "overdue", dueGap, "bad", dueScope));
       }
       if (collected.fresh.stale) {
-        out.push(chip("#projects", "unknown", "open goals (stale)", "warn"));
+        out.push(chip("#projects", "unknown", "open goals (stale)", "warn", "open goals"));
       } else {
         out.push(countChip("#projects", entries.length, "open goals", repoGap, ""));
       }

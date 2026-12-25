@@ -276,14 +276,15 @@ function pageHref(offset) {
   return text ? `?${text}` : "?";
 }
 
-function renderLinks(links) {
+function renderLinks(links, entryId) {
   if (!Array.isArray(links) || !links.length) return "";
   const items = [];
   for (const link of links) {
     if (!link || typeof link !== "object" || typeof link.label !== "string" || !link.label) continue;
     const href = safeHttpUrl(link.url);
     if (href) {
-      items.push(`<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.label)}</a>`);
+      const key = escapeHtml(JSON.stringify([entryId, link.label]));
+      items.push(`<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" data-detail-key="${key}">${escapeHtml(link.label)}</a>`);
     } else {
       items.push(`<span class="muted">${escapeHtml(link.label)}</span>`);
     }
@@ -322,7 +323,7 @@ function renderEntry(entry, projectMap, isNew) {
     + "</div>"
     + `<h3 class="journal-headline"><strong>${escapeHtml(entry.headline)}</strong></h3>`
     + bodyHtml
-    + renderLinks(entry.links)
+    + renderLinks(entry.links, entry.id)
     + "</article>";
 }
 
@@ -393,10 +394,10 @@ function renderChips(latest, lastSeenId = readLastSeenId()) {
   const out = [];
   const newCount = countNewEntries(payload, lastSeenId);
   if (newCount > 0) {
-    out.push(chip("#journal", newCount, "new", "info"));
+    out.push(chip("#journal", newCount, "new", "info", "new"));
   }
   if (typeof payload.total === "number" && Number.isInteger(payload.total) && payload.total >= 0) {
-    out.push(chip("#journal", payload.total, payload.total === 1 ? "entry" : "entries"));
+    out.push(chip("#journal", payload.total, payload.total === 1 ? "entry" : "entries", "", "entries"));
   }
   return out.join("");
 }

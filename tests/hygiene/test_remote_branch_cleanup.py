@@ -73,6 +73,10 @@ def _keep(text: str = "main\n") -> dict:
     }
 
 
+def _ref(name, head, date="2026-12-20T12:00:00Z"):
+    return {"name": name, "prefix": "refs/heads/", "target": {"oid": head, "committedDate": date}}
+
+
 class StubAPI(m.GitHub):
     def __init__(self, *, private: bool = False) -> None:
         super().__init__(REPO, "fixture")
@@ -91,6 +95,37 @@ class StubAPI(m.GitHub):
         }
         self.calls: list[str] = []
         self.on_get = None
+        self.batches: list[list[str]] = []
+
+    def batch(self, names, cursors):
+        self.batches.append(list(names))
+        result = {}
+        for i, name in enumerate(names):
+            head = self.objects[f"branches/{quote(name, safe='')}"]["commit"]["sha"]
+            date = self.objects[f"git/commits/{head}"]["committer"]["date"]
+            result[f"r{i}"] = _ref(name, head, date)
+            if cursors is not None:
+                key = "pulls?state=closed&head=" + quote(f"{REPO.split('/')[0]}:{name}", safe="")
+                pages = self.pages_by_endpoint.get(key, [[]])
+                index = int(cursors.get(name) or 0)
+                rows = pages[index]
+                result[f"p{i}"] = {
+                    "totalCount": sum(map(len, pages)),
+                    "pageInfo": {"hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1) if rows else None},
+                    "nodes": [
+                        {
+                            "number": row["number"],
+                            "state": row["state"].upper(),
+                            "headRefName": row["head"]["ref"],
+                            "headRefOid": row["head"]["sha"],
+                            "headRepository": {"nameWithOwner": repo["full_name"]}
+                            if (repo := row["head"]["repo"])
+                            else None,
+                        }
+                        for row in rows
+                    ],
+                }
+        return result
 
     def get(self, endpoint: str) -> tuple[object, str]:
         self.calls.append(endpoint)
@@ -456,20 +491,25 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
         _branch("vanished-reread", OLD, False),
         _branch("stale", OLD, False),
     ]
-    reread_count = 0
     error_status: dict[str, int] = {"branches/vanished-first": 404}
+    branch_reads = []
 
     def open_request(request, timeout):
-        nonlocal reread_count
+        if request.full_url == f"{m.API}/graphql":
+            refs = {
+                f"r{i}": None if row["name"] == "vanished-first" else _ref(row["name"], row["commit"]["sha"])
+                for i, row in enumerate(branch_listing[1:])
+            }
+            return _response({"data": {"repository": {"databaseId": REPO_ID, "nameWithOwner": REPO, **refs}}})
         root = f"{m.API}/repos/{REPO}"
         endpoint = "" if request.full_url == root else request.full_url.removeprefix(f"{root}/")
         parsed = urlsplit(endpoint)
         query = parse_qs(parsed.query)
         status = 200
+        if endpoint.startswith("branches/vanished"):
+            branch_reads.append(endpoint)
         if endpoint == "branches/vanished-reread":
-            reread_count += 1
-            if reread_count == 2:
-                status = 404
+            status = 404
         elif endpoint in error_status:
             status = error_status[endpoint]
         if status != 200:
@@ -478,10 +518,7 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
             payload = branch_listing if parsed.path == "branches" else []
         else:
             payload = objects[endpoint]
-        response = io.BytesIO(json.dumps(payload).encode())
-        response.status = status
-        response.headers = {}
-        return response
+        return _response(payload, status)
 
     monkeypatch.setattr(client.opener, "open", open_request)
     deleted: list[m.Candidate] = []
@@ -491,6 +528,7 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
     assert report["failures"] == []
     assert report["deleted"] == [{"name": "stale", "sha": OLD}]
     retained = {item["name"]: item["reason"] for item in report["retained"]}
+    assert branch_reads == ["branches/vanished-reread"]
     assert retained["vanished-first"] == "gone before read"
     assert retained["vanished-reread"] == "gone before read"
 
@@ -511,3 +549,248 @@ def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch:
     commit_404_report = m.cleanup(client, NOW)
     assert commit_404_report["deleted"] == []
     assert commit_404_report["failures"] == [{"name": "missing-commit", "reason": "API unavailable or malformed"}]
+
+
+def _response(payload, status=200, **headers):
+    response = io.BytesIO(json.dumps(payload).encode())
+    response.status = status
+    response.headers = headers
+    return response
+
+
+@pytest.mark.parametrize(("size", "requests"), [(149, 9), (300, 14)])
+def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkeypatch, size, requests):
+    """Defect class: discovery spends O(branches) per-branch API calls and exhausts budget on large inventories."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    branches = [_branch("main", HEAD, True)]
+    for i in range(size - 1):
+        row = _branch(f"topic-{i}")
+        api.objects[f"branches/topic-{i}"] = row
+        branches.append(row)
+    api.pages_by_endpoint["branches"] = [branches[i : i + 100] for i in range(0, size, 100)]
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("unmatched branch deleted"))
+    report = m.cleanup(api, NOW, require_closed_pr=True)
+    assert not report["failures"] and len(report["retained"]) == size
+    assert len(api.calls) + len(api.batches) == requests
+    assert [name for batch in api.batches for name in batch] == [row["name"] for row in branches[1:]]
+
+
+def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
+    """Defect class: statically excluded branches spend per-branch REST calls or GraphQL batch slots."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    names = ["salvage/a", "claude/cto-opus56-seatX", "locked", "keep", "topic", "base", "gh-readonly-queue/q"]
+    api.objects[f"contents/{m.KEEP_PATH}?ref={HEAD}"] = _keep("keep")
+    api.pages_by_endpoint["pulls?state=open"] = [[_pr(name="topic", base_name="base")]]
+    api.pages_by_endpoint["branches"] = [[_branch("main", HEAD), *[_branch(n, protected=n == "locked") for n in names]]]
+    for name in names:
+        api.objects["branches/" + quote(name, safe="")] = _branch(name)
+    report = m.cleanup(api, NOW)
+    assert not report["failures"] and len(report["retained"]) == len(names) + 1
+    assert not api.batches and len(api.calls) == 5
+
+
+def test_discovery_cannot_authorize_moved_head_or_closed_pr_that_no_longer_matches(monkeypatch):
+    """Defect class: cached batch discovery authorizes deletion after head SHA or closed PR evidence changes."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    key = "pulls?state=closed&head=agentic-machinery%3Astale"
+    api.pages_by_endpoint[key] = [[_pr(state="closed")]]
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("stale batch authorized deletion"))
+    for change in ("head", "pr"):
+
+        def changed(endpoint, change=change):
+            if change == "head" and endpoint == "branches/stale":
+                return _branch(head=MOVED), ""
+            if change == "pr" and endpoint.startswith(key):
+                return [_pr(state="closed", head_sha=MOVED)], ""
+            return None
+
+        api.on_get = changed
+        report = m.cleanup(api, NOW, require_closed_pr=True)
+        assert not report["failures"] and not report["deleted"]
+        assert {"name": "stale", "reason": "eligibility evidence changed"} in report["retained"]
+
+
+def _wire_http(monkeypatch, api, mutate, remaining=1000):
+    """Serve the real HTTP client and charge actual requests against one REST window."""
+    calls = []
+
+    def open_request(request, timeout):
+        nonlocal remaining
+        calls.append(request.full_url)
+        if request.full_url == f"{m.API}/graphql":
+            body = json.loads(request.data)
+            names = [
+                value.removeprefix("refs/heads/") for key, value in body["variables"].items() if key.startswith("ref")
+            ]
+            assert names and "committedDate" in body["query"]
+            cursors = {name: body["variables"].get(f"after{i}") for i, name in enumerate(names)}
+            fields = api.batch(names, cursors if "pullRequests" in body["query"] else None)
+            result = {"data": {"repository": {"databaseId": REPO_ID, "nameWithOwner": REPO, **fields}}}
+            mutate(result)
+            return _response(result)
+        remaining -= 1
+        endpoint = request.full_url.removeprefix(f"{m.API}/repos/{REPO}").lstrip("/")
+        payload, link = api.get(endpoint)
+        return _response(payload, link=link, **{"x-ratelimit-remaining": str(remaining)})
+
+    client = m.GitHub(REPO, "fixture")
+    monkeypatch.setattr(client.opener, "open", open_request)
+    return client, calls
+
+
+@pytest.mark.parametrize(
+    "fault", ["errors", "alias", "repository", "name", "prefix", "bad-sha", "date", "cut", "duplicate", "missing-fork"]
+)
+def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, fault):
+    """Defect class: incomplete, contradictory, or truncated GraphQL batch proceeds to deletion instead of failing closed."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"][0].append(_branch("other"))
+    api.objects["branches/other"] = _branch("other")
+    api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [[_pr(state="closed")]]
+
+    def break_batch(result):
+        repo = result["data"]["repository"]
+        if fault == "errors":
+            result["errors"] = [{"message": "partial"}]
+        elif fault == "alias":
+            del repo["r1"]
+        elif fault == "repository":
+            repo["databaseId"] += 1
+        elif fault == "name":
+            repo["r1"]["name"] = "wrong"
+        elif fault == "prefix":
+            repo["r1"]["prefix"] = "refs/tags/"
+        elif fault == "bad-sha":
+            repo["r1"]["target"]["oid"] = "not-a-sha"
+        elif fault == "date":
+            repo["r1"]["target"]["committedDate"] = None
+        elif fault == "cut":
+            repo["p1"]["totalCount"] = 1
+        elif fault == "duplicate":
+            repo["p0"]["nodes"] *= 2
+            repo["p0"]["totalCount"] = 2
+        else:
+            del repo["p0"]["nodes"][0]["headRepository"]
+
+    client, calls = _wire_http(monkeypatch, api, break_batch)
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("accepted incomplete discovery"))
+    report = m.cleanup(client, NOW, require_closed_pr=True)
+    assert report["failures"] and not report["deleted"]
+    assert calls[-1] == f"{m.API}/graphql"
+
+
+@pytest.mark.parametrize("require_closed_pr", [False, True])
+def test_moved_head_between_listing_and_batch_retains_branch_and_continues(
+    monkeypatch: pytest.MonkeyPatch, require_closed_pr: bool
+) -> None:
+    """Defect class: concurrent push between REST listing and GraphQL batch aborts cleanup instead of retaining the moved branch."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"][0].append(_branch("active", OLD, False))
+    api.objects["branches/active"] = _branch("active", OLD, False)
+    if require_closed_pr:
+        api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [[_pr(state="closed")]]
+        api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Aactive"] = [
+            [_pr(name="active", number=2, state="closed", head_sha=MOVED)]
+        ]
+
+    def move_active(result):
+        repo = result["data"]["repository"]
+        repo["r1"]["target"]["oid"] = MOVED
+
+    client, _ = _wire_http(monkeypatch, api, move_active)
+    deleted: list[m.Candidate] = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+
+    report = m.cleanup(client, NOW, require_closed_pr=require_closed_pr)
+    assert report["failures"] == []
+    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    assert [item.name for item in deleted] == ["stale"]
+    retained = {item["name"]: item["reason"] for item in report["retained"]}
+    assert retained["active"] == "head changed before read"
+
+
+def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monkeypatch, capsys):
+    """Defect class: budget exhaustion during removals fails the run or drops deferred candidates instead of resuming next day."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"][0].append(_branch("second"))
+    api.objects["branches/second"] = _branch("second")
+    for number, name in enumerate(("stale", "second"), 1):
+        key = f"pulls?state=closed&head=agentic-machinery%3A{name}"
+        api.pages_by_endpoint[key] = [[_pr(name=name, state="closed", number=number)]]
+    deleted = []
+
+    def remove(candidate):
+        deleted.append(candidate.name)
+        api.pages_by_endpoint["branches"][0].remove(api.objects[f"branches/{candidate.name}"])
+
+    monkeypatch.setattr(m, "delete", remove)
+    first, calls = _wire_http(monkeypatch, api, lambda _: None, remaining=514)
+    second, _ = _wire_http(monkeypatch, api, lambda _: None)
+    monkeypatch.setattr(m, "GitHub", lambda *args: first)
+    assert m.main(["--repo", REPO, "--require-closed-pr"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert deleted == ["stale"] and report["deferred"] == 1
+    assert len(calls) <= 15
+    next_day = m.cleanup(second, NOW + timedelta(days=1), require_closed_pr=True)
+    assert not next_day["failures"] and next_day["deferred"] == 0
+    assert deleted == ["stale", "second"]
+
+
+def test_reused_name_requires_all_pages_and_retains_fork_collision_at_age_boundary(monkeypatch):
+    """Defect class: reused branch names miss closed PRs on later pages, accept fork collisions, or delete below 48h."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.objects[f"git/commits/{OLD}"]["committer"]["date"] = "2026-12-23T12:00:00Z"
+    api.objects[f"git/commits/{MOVED}"]["committer"]["date"] = "2026-12-23T12:00:01Z"
+    for name, head in [("fork", OLD), ("young", MOVED)]:
+        row = _branch(name, head)
+        api.pages_by_endpoint["branches"][0].append(row)
+        api.objects[f"branches/{name}"] = row
+    prefix = "pulls?state=closed&head=agentic-machinery%3A"
+    api.pages_by_endpoint[prefix + "stale"] = [
+        [_pr(number=1, state="closed", head_sha=MOVED)],
+        [_pr(number=2, state="closed")],
+    ]
+    api.pages_by_endpoint[prefix + "fork"] = [[_pr(name="fork", number=3, state="closed", repo="other/machinery")]]
+    api.pages_by_endpoint[prefix + "young"] = [[_pr(name="young", number=4, state="closed", head_sha=MOVED)]]
+    deleted = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+    report = m.cleanup(api, NOW, require_closed_pr=True)
+    assert not report["failures"] and [item.name for item in deleted] == ["stale"]
+    assert {row["name"]: row["reason"] for row in report["retained"]} == {
+        "main": "ineligible",
+        "fork": "no matching closed PR",
+        "young": "ineligible",
+    }
+
+
+def test_extra_final_pr_page_cannot_overrun_budget_or_authorize_partial_match(monkeypatch):
+    """Defect class: multi-page final closed-PR check overruns the request reserve or deletes on partial pagination."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [
+        [_pr(state="closed")],
+        [_pr(state="closed", number=2)],
+    ]
+    client, calls = _wire_http(monkeypatch, api, lambda _: None)
+    client.remaining = 15  # 5 inventory + 2 discovery + 8 final, one short of the second REST page
+    monkeypatch.setattr(m, "delete", lambda _: pytest.fail("partial final PR evidence"))
+    report = m.cleanup(client, NOW, require_closed_pr=True)
+    assert not report["failures"] and report["deferred"] == 1
+    assert len(calls) == 15 and "state=closed" in calls[-1]
+
+
+def test_non_utc_clock_fails_closed_when_all_branches_excluded(monkeypatch):
+    """Defect class: skipping excluded branches bypasses UTC clock validation when no pending branches remain."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"] = [[_branch("main", HEAD, True)]]
+    report = m.cleanup(api, NOW.replace(tzinfo=None))
+    assert report["deleted"] == []
+    assert report["failures"] == [{"reason": "clock must be UTC"}]

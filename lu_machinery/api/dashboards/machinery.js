@@ -280,12 +280,12 @@
     return out;
   }
 
-  function ownerWaitLinksHtml(links) {
+  function ownerWaitLinksHtml(links, itemId) {
     const valid = ownerWaitValidLinks(links);
     if (!valid.length) return "";
     const items = valid.map(link => {
       const ext = link.external ? ' target="_blank" rel="noopener noreferrer"' : "";
-      return `<li><a class="owner-wait-link" href="${escapeHtml(link.href)}"${ext}>${escapeHtml(link.label)}</a></li>`;
+      return `<li data-detail-key="${escapeHtml(JSON.stringify([itemId, link.label]))}"><a class="owner-wait-link" href="${escapeHtml(link.href)}"${ext}>${escapeHtml(link.label)}</a></li>`;
     }).join("");
     return `<div class="owner-wait-links"><span class="owner-wait-links-label"><b>Open</b></span>`
       + `<ul class="owner-wait-link-list">${items}</ul></div>`;
@@ -356,10 +356,10 @@
 
   function renderOwnerWait(item, lead = false) {
     const tag = lead ? "h3" : "strong";
-    return `<${tag}>${escapeHtml(item.what)}</${tag}><div class="owner-wait-meta">`
+    return `<${tag}>${escapeHtml(item.what)}</${tag}><div class="owner-wait-meta" data-detail-key="wait-${escapeHtml(item.id)}">`
       + `<p><b>${escapeHtml(item.lane)}</b> is waiting · <time datetime="${escapeHtml(item.since)}" data-wait-since></time>`
       + ` <span class="muted">since ${escapeHtml(utc(item.since))}</span></p>`
-      + ownerWaitLinksHtml(item.links)
+      + ownerWaitLinksHtml(item.links, item.id)
       + `<p><b>Blocks</b> · ${ownerWaitBlocks(item.blocks)}</p></div>`;
   }
 
@@ -409,6 +409,7 @@
     heading.textContent = String(item.what ?? "");
     const meta = document.createElement("div");
     meta.className = "owner-wait-meta";
+    meta.setAttribute("data-detail-key", `wait-${item.id}`);
 
     const waitLine = document.createElement("p");
     const laneEl = document.createElement("b");
@@ -441,6 +442,7 @@
       ul.className = "owner-wait-link-list";
       for (const link of validLinks) {
         const li = document.createElement("li");
+        li.setAttribute("data-detail-key", JSON.stringify([item.id, link.label]));
         const a = document.createElement("a");
         a.className = "owner-wait-link";
         a.setAttribute("href", link.href);
@@ -781,8 +783,9 @@
   const unknown = reason => `<p class="muted">Unknown: ${escapeHtml(String(reason || "no reason given").replaceAll("_", " "))}.</p>`;
   const clockUtc = (moment = Date.now()) => new Date(moment).toISOString().slice(11, 19) + " UTC";
 
-  function chip(href, count, label, cls = "") {
-    return `<a class="chip${cls ? ` ${cls}` : ""}" href="${escapeHtml(href)}"><b>${escapeHtml(count)}</b> ${escapeHtml(label)}</a>`;
+  function chip(href, count, label, cls = "", key = "") {
+    const identity = key ? ` data-detail-key="${escapeHtml(key)}"` : "";
+    return `<a class="chip${cls ? ` ${cls}` : ""}" href="${escapeHtml(href)}"${identity}><b>${escapeHtml(count)}</b> ${escapeHtml(label)}</a>`;
   }
 
   // ---- Shared domain helpers (subscriptions & PRs) ----
@@ -943,12 +946,12 @@
     if (unknownCount) extras.push(`${unknownCount} unknown`);
     const suffix = extras.length ? ` (${extras.join(", ")})` : "";
     const cls = redCount ? "bad" : (amberCount || unknownCount) ? "warn" : "";
-    out.push(chip(href, unspent, noun + suffix, cls));
+    out.push(chip(href, unspent, noun + suffix, cls, "headroom"));
     if (runsOut) {
       const roNoun = runsOut === 1 ? "account runs out before reset" : "accounts run out before reset";
-      out.push(chip(href, runsOut, roNoun, "warn"));
+      out.push(chip(href, runsOut, roNoun, "warn", "runs-out"));
     }
-    if (signedOut) out.push(chip(href, signedOut, "signed out", "bad"));
+    if (signedOut) out.push(chip(href, signedOut, "signed out", "bad", "signed-out"));
     return out;
   }
 
@@ -1487,6 +1490,14 @@
       }
     }
     if (key) restoreFocus(container, key);
+    // A removed link (or one now hidden in a closed disclosure) needs a local Tab restart.
+    if (hasFocus && active.tagName?.toLowerCase() === "a" && document.activeElement === document.body) {
+      const heading = container.closest?.("section, header")?.querySelector("h1, h2");
+      if (heading) {
+        heading.setAttribute("tabindex", "-1");
+        heading.focus();
+      }
+    }
   }
 
   function createPanelRunner(options) {
