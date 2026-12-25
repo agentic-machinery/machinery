@@ -496,6 +496,7 @@ unpinned task goes to an account that is not ahead of its line, if the seat has 
 | An orchestrator turn | A turn cannot queue; it would be refused. |
 | `--pace-override "<reason>"` | The reason is in the task record as `pace_override`. Every other limit still applies. |
 | An account in its last 24 hours with more than 5 % left | What is left is lost at the reset. |
+| An account whose verdict is `too_slow`: at the use of the last three hours, more than 8 % would expire | The same. Without a measured recent use the line still holds. |
 | An account that spends down bought credits (`spend_down`) | It has no weekly pace. |
 
 New work that an orchestrator turn dispatches is held too, and still starts if the turn has ended meanwhile. From a turn

@@ -104,7 +104,7 @@ _RECENT_REVIEW_MAX_LINE_BYTES = 1024 * 1024
 _CODE_INFRA_REVIEW_CLASSES = frozenset(
     f"{profile}/{risk}" for profile in VALID_REVIEW_PROFILES for risk in (*VALID_RISKS, "unknown")
 )
-_AGY_POOL_SPENT = "AGY pool at its limit or ahead of its pace: the review runs on the Gemini API credit (#3162)"
+_AGY_POOL_SPENT = "AGY pool used up or held by its plan: the review runs on the Gemini API credit (#3162)"
 _BROWSER_UNAVAILABLE = "REVIEW_BROWSER_UNAVAILABLE"
 _ROUTING_STALE = "REVIEW_ROUTING_STALE"
 
@@ -1538,11 +1538,11 @@ def _gemini_api_refusal(provider: str, inputs: ResolverInputs) -> str | None:
 
 
 def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:
-    """Whether ``candidate``'s AGY pool is used up or ahead of its even line now, or its plan holds it.
+    """Whether ``candidate``'s AGY pool is used up now, or its plan holds it.
 
-    Monitor's ``pools`` row is the one source for each account, and :func:`~lu_machinery.dispatcher.pool_pace.line` the
-    one measure, as for work that waits on an account: a plan's deadline moves the line, and nothing holds a pool in its
-    last day. An old snapshot and a week that has reset say nothing, not even about a plan's hold.
+    Monitor's ``pools`` row is the one source for each account. An account that is only ahead of its even line is not
+    spent: both subscriptions are used up before a review costs API credit (owner rule, #3584). An old snapshot and a
+    week that has reset say nothing, not even about a plan's hold.
     """
     from lu_machinery.dispatcher import pool_pace
 
@@ -1561,13 +1561,7 @@ def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:
     used = pool_pace._used(row)
     if row.get("status") == "unknown" or used is None:  # so Monitor also marks an old reading
         return False
-    if used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT:
-        return True
-    if reset is not None and row.get("window_started_at") is None:
-        # Monitor names no start of the week on a host with one account.
-        week = timedelta(days=7)  # not-a-parameter: the provider's weekly window
-        row = {**row, "window_started_at": (reset - week).isoformat()}
-    return pool_pace.line(row, now)["starts_at"] is not None
+    return used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
 
 
 def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverInputs) -> bool:
@@ -2368,7 +2362,7 @@ def _preferred_note(seats: Iterable[CandidateResult], preferred: frozenset[str])
 
 def _billing_note(seats: Iterable[CandidateResult]) -> str | None:
     """Name the account that pays for each chosen seat on the Gemini API credit (#3162)."""
-    why = "every AGY pool this review could draw is at its limit or ahead of its pace"
+    why = "every AGY pool this review could draw is used up or held by its plan"
     notes = [
         f"selected {seat.name}: {why}, so it bills the Gemini API credit of {provider} (#3162)"
         for seat in seats if (provider := gemini_api_provider(seat)) is not None
