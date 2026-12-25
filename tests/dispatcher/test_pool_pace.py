@@ -273,14 +273,19 @@ def test_choose_prefers_earliest_reset_unless_reserved_for_reviews() -> None:
             },
         },
     }
-    ordinary = pool_pace.choose("agy", "a", agy_budget, lambda _label: None, now=now, for_review=False)
+
+    def chosen_gemini(*, for_review: bool) -> dict[str, Any]:
+        served = state_router._public_routing_budget(agy_budget)  # the dispatcher sees only what Monitor serves
+        return pool_pace.choose("agy", "a", served, lambda _label: None, now=now, for_review=for_review)
+
+    ordinary = chosen_gemini(for_review=False)
     assert ordinary["chosen"] == "a"
     # Reviews may use agy:gemini:b directly when it resets first.
-    review = pool_pace.choose("agy", "a", agy_budget, lambda _label: None, now=now, for_review=True)
+    review = chosen_gemini(for_review=True)
     assert review["chosen"] == "b"
     # If agy:gemini is exhausted, ordinary work can still fall back to agy:gemini:b.
     agy_budget["pools"]["agy:gemini"]["status"] = "near_cap"
-    fallback = pool_pace.choose("agy", "a", agy_budget, lambda _label: None, now=now, for_review=False)
+    fallback = chosen_gemini(for_review=False)
     assert fallback["chosen"] == "b"
 
 
@@ -439,3 +444,48 @@ def test_cli_choose_account_offers_review_reserved_agy_b_only_to_reviews(monkeyp
     review = cli.choose_account(review_args, "agy")
     assert review is not None and review["chosen"] == "b"
     assert review_args.agy_account == "b"
+
+
+def _claude_a_dec25(*, burn: float | None, **fields: Any) -> dict[str, Any]:
+    """Claude a on the evening of 25 December: 31 % used 22 hours after an early reset, so its even line is at 27 %."""
+    return {
+        "route": {"agent": "claude", "account": "a"}, "status": "cool", "stale": False, "target_model": "fixed_anchor",
+        "used_pct": 31.0, "used_pct_exact": 31.0, "unspent_headroom": {"status": "ok", "burn_pct_per_hour": burn}, "pace_deficit_pct_per_hour": 0.5,
+        "window_started_at": "2026-12-24T21:48:00Z", "weekly_resets_at": "2026-12-28T07:00:00Z",
+        "meter_read_at": "2026-12-25T20:00:00Z", **fields,
+    }
+
+
+def test_an_account_that_would_expire_is_not_held_by_its_even_line() -> None:
+    """Defect class (#3584): the dispatcher holds every start for an account ahead of its line although a large share
+    would expire: on 25 December Claude a waited until 22:09 UTC while 29 % would have been lost at the reset."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    now = datetime(2026, 12, 25, 20, 0, tzinfo=UTC)
+
+    def held(row: dict[str, Any]) -> tuple[str | None, bool, str | None]:
+        """What admission, the verdict that pages show, and the account choice each say about the line."""
+        budget = state_router._public_routing_budget({"generated_at": _iso(now), "pools": {"claude:a": row}})
+        verdict = pool_pace.pool_verdicts(budget["pools"], now)["claude:a"]
+        chosen = pool_pace.choose("claude", "a", budget, lambda _label: None, now=now)["candidates"]["a"]
+        assert verdict["line_starts_at"] == chosen["starts_at"]
+        return (dispatch_admission._meter_line("claude:a", budget, now)["starts_at"], verdict["held_by_line"],
+                chosen["starts_at"])
+
+    slow = _claude_a_dec25(burn=40.0 / 59.0)  # 69 % is left for 59 hours
+    assert pool_pace.account_verdict(slow, now)["projected_expire_pct"] == 29.0
+    assert held(slow) == (None, False, None)
+    # The line still holds an account that uses its share, and one whose recent use nobody measured or read lately.
+    until = "2026-12-25T22:09:36Z"
+    assert held(_claude_a_dec25(burn=69.0 / 59.0)) == (until, True, until)
+    assert held(_claude_a_dec25(burn=None)) == (until, True, until)
+    old = _claude_a_dec25(burn=40.0 / 59.0, meter_read_at="2026-12-25T19:00:00Z")
+    assert pool_pace.line(old, now)["starts_at"] == until
+    # 30 hours before its reset an account runs at full speed if another of its kind can take over, and only then.
+    starts = {}
+    for fallback in (False, True):
+        row = _claude_a_dec25(burn=None, weekly_resets_at="2026-12-27T02:00:00Z", used_pct=60.0, used_pct_exact=60.0,
+                              has_fallback=fallback)
+        served = state_router._public_routing_budget({"generated_at": _iso(now), "pools": {"claude:a": row}})
+        starts[fallback] = dispatch_admission._meter_line("claude:a", served, now)["starts_at"]
+    assert starts == {False: "2026-12-26T02:00:00Z", True: None}

@@ -231,6 +231,21 @@ stands in a trace of its own. A merge that went through is on the task's span (`
 only failed merge-group runs. A message sent through `fleet_comms channel publish` carries the page of the sending
 task as `Page` in its provenance.
 
+## Permanent history of a content page
+
+Telemetry and messages are deleted after 30 days. What was done to a page stays in
+`batch_state/page-history/<kind>/<slug>.json` (`page-history.v1`): its tasks, review verdicts and messages, one row
+per event. The dispatcher adds a task when it settles, and the page collector adds on each refresh what telemetry, the
+task records and the message store still show. Rows are added or completed, never removed. The nightly backup keeps
+the directory.
+
+`GET /api/state/page/v1/<kind>/<slug>` shows it: recorded tasks and verdicts stand among the page's own, and
+`history` holds the messages, private tasks without their names, and the state. `state: fault` names in `reason` why
+the record could not be read or written: `record_damaged`, `record_unreadable`, `record_too_large`, `lock_busy` or
+`record_not_written`. A record that cannot be read is never overwritten; restore it from the backup.
+`messages_reason` says that the message store could not be read. A record holds no secrets, server paths or private
+tutor texts, and of a private task only its id, times and status.
+
 ## Test runs in task spans
 
 `lu.tools.tests.runs` counts commands with evidence of a test call, once per command. A zero exit from

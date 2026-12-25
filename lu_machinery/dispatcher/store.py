@@ -629,6 +629,7 @@ def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement:
 
             pace_ledger.settle(path.parent, record)
         _record_summary_row(path, record, version)
+        _record_page_history(path, record)
         if emit_settlement:
             _record_settlement_event(path, record, export_otlp=export_otlp)
 
@@ -667,6 +668,23 @@ def _record_summary_row(path: Path, record: dict, version: int) -> None:
         model_stats_rows.record_settled(path, record, path.parent.parent, version)
     except Exception as exc:
         logging.getLogger(__name__).warning("model-stats summary row not written: %s", type(exc).__name__)
+
+
+def _record_page_history(path: Path, record: dict) -> None:
+    """Add the settled task to its page's permanent history (#2805); a failure only logs, never unsettles.
+
+    The page-life collector adds a row that is missing here on its next refresh and shows a fault on the page while
+    it cannot. A task without a page has no row, and like the summary row a record outside a task store gets none.
+    """
+    if path.parent.name != "tasks" or str(record.get("status")) not in TERMINAL or not record.get("page"):
+        return
+    try:
+        from lu_machinery.api import page_history
+
+        page_history.record_settled(record, path.parent.parent)
+    except (AttributeError, ImportError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("page history not written for a settled task: %s",
+                                            getattr(exc, "code", type(exc).__name__))
 
 
 def create(record: dict, prompt: bytes) -> Path:

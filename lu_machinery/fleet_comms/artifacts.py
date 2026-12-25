@@ -99,6 +99,25 @@ RETENTION_COLLECTABLE_CLASSES = frozenset(
 RETENTION_EXPIRED_PREFIX = "expired:"
 RETENTION_DEFAULT_DAYS = 30
 RETENTION_GRACE_SECONDS = 3600
+# #2897: the cleaning shares the store with every reader and sender, so it works
+# in batches with one short writer lock each. The pause after a lock is longer
+# than SQLite's longest wait between two lock attempts (100 ms), so a waiting
+# writer always gets a turn. A batch halves when its lock was held longer than
+# the target. A run stops after the time limit; the next one continues.
+RETENTION_BATCH_SIZE = 50  # not-a-parameter: only the start size, the measured lock time adapts it
+RETENTION_PAUSE_SECONDS = 0.12  # not-a-parameter: follows from SQLite's 100 ms wait
+RETENTION_LOCK_TARGET_SECONDS = 0.1  # not-a-parameter: half of the 0.2 s promised in #2897
+RETENTION_MAX_SECONDS = 900  # not-a-parameter: a fixed end, the next run continues
+# Without these two, each re-check scans every message ever stored. They are made
+# by the first cleaning that applies, not by a numbered migration: the rule is
+# right without them, and a new schema version would shut out every process that
+# still runs an older release.
+_RETENTION_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_message_artifacts_artifact ON message_artifacts(artifact_id)",
+    "CREATE INDEX IF NOT EXISTS idx_comms_messages_body_artifact ON comms_messages(body_artifact_id) "
+    "WHERE body_artifact_id IS NOT NULL",
+)
+_IN_BATCH = " AND {column} IN (SELECT value FROM json_each(:artifact_ids))"
 _OPEN_DELIVERY_STATES = ("queued", "running")
 # An expired delivery was never acknowledged. It still pins the message body,
 # so expiry cannot make an unread body eligible for retention deletion.
@@ -217,22 +236,22 @@ _INVENTORY_ENTRY = re.compile(rb'"(?:[^"\\]*/)?blobs/sha256/([0-9a-f]{2})/\1[0-9
 _INVENTORY_MAX_BYTES = 256 * 1024 * 1024
 
 
-def _retention_candidate_sql(*, single: bool) -> str:
+def _retention_candidate_sql(*, batch: bool) -> str:
     """Artifacts whose blob the retention rule may remove (sqlite).
 
-    Named parameters: ``:cutoff`` and ``:now`` (ISO-Z), plus ``:artifact_id``
-    when ``single`` (the per-artifact re-check under the writer lock, which
-    narrows every set to that artifact). An artifact qualifies only when it
+    Named parameters: ``:cutoff`` and ``:now`` (ISO-Z), plus ``:artifact_ids``
+    (a JSON list) when ``batch`` (the re-check under the writer lock, which
+    narrows every set to those artifacts). An artifact qualifies only when it
     is linked to at least one message, its class is collectable or already
     expired, nothing outside message links names it, and EVERY message that
     links it is older than the cutoff with no queued, running, or expired
     delivery, no pending request and no open ACP discussion. An expired
     delivery was never acknowledged, so it keeps an unread body ineligible.
-    Set-based on purpose: the reference
+    Set-based on purpose: most reference
     columns carry no artifact index, so per-row correlated scans cost
     minutes on the live store.
     """
-    only = " AND {column} = :artifact_id" if single else ""
+    only = _IN_BATCH if batch else ""
     classes = ", ".join(f"'{name}'" for name in sorted(RETENTION_COLLECTABLE_CLASSES))
     deliveries = ", ".join(f"'{state}'" for state in _UNREAD_BODY_PIN_STATES)
     requests = ", ".join(f"'{state}'" for state in _OPEN_REQUEST_STATES)
@@ -274,17 +293,17 @@ ORDER BY a.created_at, a.artifact_id
 """
 
 
-def _unreferenced_candidate_sql(*, single: bool) -> str:
+def _unreferenced_candidate_sql(*, batch: bool) -> str:
     """Artifacts nothing names whose blob the unreferenced rule may remove.
 
-    Named parameters: ``:cutoff`` (ISO-Z) and, when ``single``, ``:artifact_id``
-    (the per-artifact re-check under the writer lock). An artifact qualifies
+    Named parameters: ``:cutoff`` (ISO-Z) and, when ``batch``, ``:artifact_ids``
+    (a JSON list, for the re-check under the writer lock). An artifact qualifies
     only when no column in ``_ALL_REFERENCES`` names it, its base class (the
     ``expired:`` prefix stripped, so the allow-list is never bypassed) is in
     ``UNREFERENCED_EXPIRING_CLASSES`` and it is older than the cutoff. Citation
     is judged by the caller from its scanned sources, not here.
     """
-    only = " AND {column} = :artifact_id" if single else ""
+    only = _IN_BATCH if batch else ""
     classes = ", ".join(f"'{name}'" for name in sorted(UNREFERENCED_EXPIRING_CLASSES))
     held = "\n      UNION ALL ".join(
         f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL" + only.format(column=column)
@@ -322,6 +341,12 @@ class RetentionReport:
     by_class: dict[str, dict[str, int]]
     backup_dir: str | None = None
     held_acknowledged: int = 0
+    # True when the time limit ended the run; the next run continues.
+    stopped_at_limit: bool = False
+    # The longest hold by a batch. The index builds of a store's first applying
+    # run are timed apart, their wait for the lock included.
+    longest_lock_seconds: float = 0.0
+    index_build_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -350,6 +375,11 @@ class UnreferencedReport:
     sources: list[dict[str, Any]]
     acknowledged_truncated: list[dict[str, Any]]
     backup_dir: str | None = None
+    stopped_at_limit: bool = False
+    # The longest hold by a batch. The index builds of a store's first applying
+    # run are timed apart, their wait for the lock included.
+    longest_lock_seconds: float = 0.0
+    index_build_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1613,21 +1643,29 @@ class ArtifactStore:
         self,
         rows: list[sqlite3.Row],
         *,
-        single_sql: str,
+        batch_sql: str,
         params: dict[str, str],
         mtime_floor: float,
         apply: bool,
         backup_dir: Path | None,
+        max_seconds: float,
         cited: frozenset[str] = frozenset(),
         held_sha: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
-        """Tally candidate rows and, when ``apply``, expire each one.
+        """Tally candidate rows and, when ``apply``, expire them batch by batch.
 
         ``cited`` (artifact ids) and ``held_sha`` (digests of acknowledged
         cut-short blobs) are never candidates, here or in the locked re-checks.
+        No batch starts after ``max_seconds``, but every run does at least one,
+        so repeated runs always finish the backlog.
         """
+        if apply and self._conn.in_transaction:
+            # The caller could roll the markers back after the blobs are gone.
+            raise ArtifactStoreError("retention refuses to run inside an open transaction")
+        started = time.monotonic()
+        pending: list[sqlite3.Row] = []
         by_class: dict[str, dict[str, int]] = {}
-        n = dict.fromkeys(
+        n: dict[str, Any] = dict.fromkeys(
             (
                 "candidates", "candidate_bytes", "already_expired", "present_blobs",
                 "present_bytes", "removed", "removed_bytes", "recent", "changed",
@@ -1664,22 +1702,42 @@ class ArtifactStore:
                 bucket["present_bytes"] += size
             if not apply:
                 continue
-            outcome = self._expire_one_blob(
-                str(row["artifact_id"]),
+            pending.append(row)
+        n["stopped_at_limit"] = False
+        n["longest_lock_seconds"] = 0.0
+        n["index_build_seconds"] = 0.0
+        if pending:
+            build_started = time.monotonic()
+            for statement in _RETENTION_INDEXES:
+                self._conn.execute(statement)
+            n["index_build_seconds"] = round(time.monotonic() - build_started, 3)
+        size = RETENTION_BATCH_SIZE
+        done = 0
+        while done < len(pending):
+            if done:
+                time.sleep(RETENTION_PAUSE_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+                if time.monotonic() - started >= max_seconds:
+                    n["stopped_at_limit"] = True
+                    break
+            batch = pending[done : done + size]
+            done += len(batch)
+            outcomes, held = self._expire_batch(
+                batch,
                 params,
                 mtime_floor,
                 backup_dir=backup_dir,
-                single_sql=single_sql,
+                batch_sql=batch_sql,
                 cited=cited,
                 held_sha=held_sha,
             )
-            if outcome == "removed":
-                n["removed"] += 1
-                n["removed_bytes"] += size
-            elif outcome == "recent":
-                n["recent"] += 1
-            elif outcome == "changed":
-                n["changed"] += 1
+            for row in batch:
+                outcome = outcomes[str(row["artifact_id"])]
+                n[outcome] += 1
+                if outcome == "removed":
+                    n["removed_bytes"] += int(row["bytes"])
+            n["longest_lock_seconds"] = max(n["longest_lock_seconds"], round(held, 3))
+            if held > RETENTION_LOCK_TARGET_SECONDS:
+                size = max(1, size // 2)
         n["by_class"] = dict(sorted(by_class.items()))
         return n
 
@@ -1692,6 +1750,7 @@ class ArtifactStore:
         now: datetime | None = None,
         backup_dir: Path | None = None,
         held_sha: frozenset[str] = frozenset(),
+        max_seconds: float = RETENTION_MAX_SECONDS,
     ) -> RetentionReport:
         """Remove blobs of finished messages older than the cutoff (#12530).
 
@@ -1702,13 +1761,19 @@ class ArtifactStore:
         IMMEDIATE`` (the store's writer lock, which authority writes,
         artifact inserts, dedup reuse and ``reference`` also take) in two
         phases: mark and commit, then re-check and unlink
-        (``_expire_one_blob``). Sqlite only.
+        (``_expire_batch``). Sqlite only.
+
+        The run works in batches and pauses between two locks, so readers and
+        senders keep their turn (#2897). After ``max_seconds`` it starts no
+        further batch and reports ``stopped_at_limit``. A run that stopped
+        there, or was killed, needs no repair: the next one selects what is
+        left, a marked row whose blob is still present included.
 
         ``backup_dir`` (apply only) copies each blob there, sha256-verified,
-        inside the locked phase that unlinks it, persists the copy and its
+        before the lock that marks it, persists the copy and its
         directory entries, and appends one fsynced ``manifest.jsonl`` line,
-        so every removed blob has a durable verified copy (a rolled-back
-        removal can leave an extra one). Restoring a copy through
+        so every removed blob has a durable verified copy (a blob that was
+        kept in the end can leave an extra one). Restoring a copy through
         ``store_bytes`` rewrites the blob and clears the expired marker.
 
         ``held_sha`` names blobs this run must keep whatever the rule says:
@@ -1729,16 +1794,17 @@ class ArtifactStore:
         stamp = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
         cutoff = (moment - timedelta(days=older_than_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
         params = {"cutoff": cutoff, "now": stamp}
-        rows = self._conn.execute(_retention_candidate_sql(single=False), params).fetchall()
+        rows = self._conn.execute(_retention_candidate_sql(batch=False), params).fetchall()
         if not apply and self._conn.in_transaction:
             self._conn.commit()
         n = self._expire_rows(
             rows,
-            single_sql=_retention_candidate_sql(single=True),
+            batch_sql=_retention_candidate_sql(batch=True),
             params=params,
             mtime_floor=moment.timestamp() - max(0, grace_seconds),
             apply=apply,
             backup_dir=backup_dir,
+            max_seconds=max_seconds,
             held_sha=held_sha,
         )
         return RetentionReport(
@@ -1757,6 +1823,9 @@ class ArtifactStore:
             by_class=n["by_class"],
             backup_dir=str(backup_dir) if backup_dir is not None else None,
             held_acknowledged=n["held_acknowledged"],
+            stopped_at_limit=n["stopped_at_limit"],
+            longest_lock_seconds=n["longest_lock_seconds"],
+            index_build_seconds=n["index_build_seconds"],
         )
 
     def expire_unreferenced_blobs(
@@ -1768,6 +1837,7 @@ class ArtifactStore:
         apply: bool = False,
         now: datetime | None = None,
         backup_dir: Path | None = None,
+        max_seconds: float = RETENTION_MAX_SECONDS,
     ) -> UnreferencedReport:
         """Remove blobs of unreferenced, uncited artifacts past the window (#12574).
 
@@ -1796,16 +1866,17 @@ class ArtifactStore:
         moment = now or datetime.now(UTC)
         cutoff = (moment - timedelta(days=older_than_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
         params = {"cutoff": cutoff}
-        rows = self._conn.execute(_unreferenced_candidate_sql(single=False), params).fetchall()
+        rows = self._conn.execute(_unreferenced_candidate_sql(batch=False), params).fetchall()
         if not apply and self._conn.in_transaction:
             self._conn.commit()
         n = self._expire_rows(
             rows,
-            single_sql=_unreferenced_candidate_sql(single=True),
+            batch_sql=_unreferenced_candidate_sql(batch=True),
             params=params,
             mtime_floor=moment.timestamp() - max(0, grace_seconds),
             apply=apply,
             backup_dir=backup_dir,
+            max_seconds=max_seconds,
             cited=citations.cited,
             held_sha=frozenset(str(entry["sha256"]) for entry in citations.acknowledged_truncated),
         )
@@ -1829,28 +1900,33 @@ class ArtifactStore:
             sources=[dict(entry) for entry in citations.coverage],
             acknowledged_truncated=[dict(entry) for entry in citations.acknowledged_truncated],
             backup_dir=str(backup_dir) if backup_dir is not None else None,
+            stopped_at_limit=n["stopped_at_limit"],
+            longest_lock_seconds=n["longest_lock_seconds"],
+            index_build_seconds=n["index_build_seconds"],
         )
 
-    def _expire_one_blob(
+    def _expire_batch(
         self,
-        artifact_id: str,
+        batch: list[sqlite3.Row],
         params: dict[str, str],
         mtime_floor: float,
         *,
-        single_sql: str,
+        batch_sql: str,
         cited: frozenset[str] = frozenset(),
         held_sha: frozenset[str] = frozenset(),
         backup_dir: Path | None = None,
-    ) -> str:
-        """Expire one candidate in two locked phases (#12530).
+    ) -> tuple[dict[str, str], float]:
+        """Expire one batch of candidates in two locked phases (#12530).
 
-        Phase 1 re-checks the rule and the grace window, marks the row
-        expired and commits while the blob is still readable. Phase 2
-        re-checks under the lock again, backs the blob up and unlinks it; it
-        writes no row, so a crash at any point leaves either readable bytes or
-        a durable expired marker, never an unmarked row without bytes. A row
-        that stops qualifying between the phases (a reviver, a new reference,
-        a touched blob) gets its class restored if its blob is still there.
+        The backup copies are made first, without a lock: a blob never changes
+        under its digest. Phase 1 re-checks the rule and the grace window,
+        marks the rows expired and commits while the blobs are still readable.
+        Phase 2 re-checks under the lock again and unlinks; it removes no
+        blob whose row is not durably marked, so a crash at any point leaves
+        either readable bytes or an expired marker, never an unmarked row
+        without bytes. A row that stops qualifying between the phases (a
+        reviver, a new reference, a touched blob) gets its class restored if
+        its blob is still there.
 
         #12573 AC-02: finish_delivery refuses an expired-marked acknowledgment
         artifact, even between these phases while its blob is present. Its
@@ -1858,60 +1934,72 @@ class ArtifactStore:
         so an acknowledgment cannot revive a marked blob. An acknowledgment
         committed before phase 1 instead makes this artifact ineligible.
 
-        Returns ``removed``, ``recent`` (blob touched inside the grace
+        Returns the outcome of each artifact and the longest time a lock was
+        held. Outcomes: ``removed``, ``recent`` (blob touched inside the grace
         window) or ``changed`` (no longer a candidate).
         """
-        locked = {**params, "artifact_id": artifact_id}
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = self._candidate_row(single_sql, locked, cited, held_sha)
-            outcome = self._grace_outcome(row, mtime_floor)
-            if outcome is None:
-                klass = str(row["retention_class"])
+        ids = [str(row["artifact_id"]) for row in batch]
+        copied: set[str] = set()
+        if backup_dir is not None:
+            for row in batch:
+                if self._grace_outcome(row, mtime_floor) is None and self._back_up_blob(
+                    self.blob_path_for(str(row["sha256"])), row, backup_dir
+                ):
+                    copied.add(str(row["artifact_id"]))
+        outcomes: dict[str, str] = {}
+        with self._transaction():
+            locked_at = time.monotonic()
+            rows = self._candidate_rows(batch_sql, params, ids, cited, held_sha)
+            for artifact_id in ids:
+                current = rows.get(artifact_id)
+                outcome = self._grace_outcome(current, mtime_floor)
+                if current is None or outcome is not None:
+                    outcomes[artifact_id] = outcome or "changed"
+                    continue
+                klass = str(current["retention_class"])
                 if not klass.startswith(RETENTION_EXPIRED_PREFIX):
                     self._conn.execute(
                         "UPDATE artifacts SET retention_class = ? WHERE artifact_id = ?",
                         (RETENTION_EXPIRED_PREFIX + klass, artifact_id),
                     )
-        except Exception:
-            self._conn.rollback()
-            raise
-        self._conn.commit()
-        if outcome is not None:
-            return outcome
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = self._candidate_row(single_sql, locked, cited, held_sha)
-            outcome = self._grace_outcome(row, mtime_floor)
-            if outcome is None and not str(row["retention_class"]).startswith(
-                RETENTION_EXPIRED_PREFIX
-            ):
-                outcome = "changed"
-            if outcome is not None:
-                self._restore_if_present(artifact_id)
-            else:
-                path = self.blob_path_for(str(row["sha256"]))
-                if backup_dir is not None:
-                    self._back_up_blob(path, row, backup_dir)
-                path.unlink(missing_ok=True)
-        except Exception:
-            self._conn.rollback()
-            raise
-        self._conn.commit()
-        return outcome or "removed"
+        held = time.monotonic() - locked_at
+        marked = [artifact_id for artifact_id in ids if artifact_id not in outcomes]
+        if not marked:
+            return outcomes, held
+        time.sleep(RETENTION_PAUSE_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+        with self._transaction():
+            locked_at = time.monotonic()
+            rows = self._candidate_rows(batch_sql, params, marked, cited, held_sha)
+            for artifact_id in marked:
+                current = rows.get(artifact_id)
+                outcome = self._grace_outcome(current, mtime_floor)
+                if current is not None and outcome is None:
+                    path = self.blob_path_for(str(current["sha256"]))
+                    uncopied = backup_dir is not None and artifact_id not in copied and path.is_file()
+                    if uncopied or not str(current["retention_class"]).startswith(RETENTION_EXPIRED_PREFIX):
+                        outcome = "changed"
+                    else:
+                        path.unlink(missing_ok=True)
+                if outcome is not None:
+                    self._restore_if_present(artifact_id)
+                outcomes[artifact_id] = outcome or "removed"
+        return outcomes, max(held, time.monotonic() - locked_at)
 
-    def _candidate_row(
+    def _candidate_rows(
         self,
-        single_sql: str,
-        locked: dict[str, str],
+        batch_sql: str,
+        params: dict[str, str],
+        artifact_ids: list[str],
         cited: frozenset[str],
         held_sha: frozenset[str] = frozenset(),
-    ) -> sqlite3.Row | None:
-        """Re-run the rule for one artifact; a cited or acknowledged artifact is never one."""
-        row = self._conn.execute(single_sql, locked).fetchone()
-        if row is not None and (str(row["artifact_id"]) in cited or str(row["sha256"]) in held_sha):
-            return None
-        return row
+    ) -> dict[str, sqlite3.Row]:
+        """Re-run the rule for these artifacts; a cited or acknowledged one never qualifies."""
+        found = self._conn.execute(batch_sql, {**params, "artifact_ids": json.dumps(artifact_ids)})
+        return {
+            str(row["artifact_id"]): row
+            for row in found.fetchall()
+            if str(row["artifact_id"]) not in cited and str(row["sha256"]) not in held_sha
+        }
 
     def _grace_outcome(self, row: sqlite3.Row | None, mtime_floor: float) -> str | None:
         """``changed`` for a non-candidate, ``recent`` inside grace, else None."""
@@ -1941,19 +2029,20 @@ class ArtifactStore:
                 (klass.removeprefix(RETENTION_EXPIRED_PREFIX), artifact_id),
             )
 
-    def _back_up_blob(self, path: Path, row: sqlite3.Row, backup_dir: Path) -> None:
+    def _back_up_blob(self, path: Path, row: sqlite3.Row, backup_dir: Path) -> bool:
         """Copy one blob into ``backup_dir`` and record it, or raise.
 
         The source must hash to its digest (a corrupt blob is refused, never
         removed), the copy is written temp, fsync, rename and re-hashed, and
         the manifest line is fsynced before the caller unlinks the source.
-        A blob that is already gone has nothing to copy and gets no line.
+        A blob that is already gone has nothing to copy, gets no line and
+        returns False.
         """
         digest = str(row["sha256"])
         try:
             data = path.read_bytes()
         except FileNotFoundError:
-            return
+            return False
         if hashlib.sha256(data).hexdigest() != digest:
             raise ArtifactStoreError(f"refusing to expire corrupt blob {digest}")
         dest = backup_dir / digest[:2] / digest
@@ -1981,6 +2070,7 @@ class ArtifactStore:
             handle.flush()
             os.fsync(handle.fileno())
         _fsync_directory(backup_dir)
+        return True
 
     def scan_citations(
         self,

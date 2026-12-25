@@ -719,6 +719,27 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="page-life-detail.v1",
     ),
     RouteContract(
+        "/api/state/seat/v1",
+        "exact",
+        "http",
+        "Unified per-seat operational snapshot (#3584): account verdicts from pool_pace.account_verdict, unread "
+        "Fleet Comms deliveries and waiting senders (body-free), running/queued/just-ended tasks of the seat, "
+        "its open pull requests with what each waits for, pages with missing workflow steps, open owner questions, "
+        "and load/memory/disk of both servers.",
+        "Stored Monitor snapshots and bounded local/loopback readers only: subscriptions/pool_pace, read-only "
+        "Fleet Comms authority store, fleet_workers_router, git_hygiene_router, page_life_router, journal_router, "
+        "and telemetry_router server health (15 s TTL cache).",
+        "Local-only (shared body-read guard), Cache-Control: no-store. Sub-second read; each section reports its "
+        "own fresh/stale/partial/unknown state and isolates reader failures.",
+        ("coordinators", "agents"),
+        "Single sub-second call replacing separate CTO-cycle calls across pace, inbox, tasks, PRs, pages, owner "
+        "waits, and server health.",
+        "low; missing, unreadable, or stale sources stay explicitly marked per section",
+        "keep as the unified per-seat operational read API",
+        locality="mixed",
+        response_schema_version="state-seat.v1",
+    ),
+    RouteContract(
         "/api/state/manifest",
         "exact",
         "http",

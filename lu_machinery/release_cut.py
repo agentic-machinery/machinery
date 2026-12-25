@@ -49,7 +49,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
-from lu_machinery import host_context
+from lu_machinery import host_context, release_proofs
 from lu_machinery.common import json_depth, task_scratch, test_slots
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import (
@@ -295,6 +295,16 @@ class CutDeferredError(CutError):
     def __init__(self, message: str, *, deferred: SlotDeferredResult) -> None:
         super().__init__(message)
         self.deferred = deferred
+
+
+class CutNotAdmittedError(CutError):
+    """Preflight refused for a reason that passes by itself: nothing was built and the same cut may work later."""
+
+
+# The exit code of a CutNotAdmittedError. Not 75: that cut waited for test slots after its build.
+EXIT_NOT_ADMITTED = 4
+# The dispatch_admission.LimitFailure limits that pass by themselves. Any other refusal, or none named, needs a person.
+_PASSING_LIMITS = frozenset({"load", "memory_pressure", "worker_memory_pool", "release_hold"})
 
 
 def _decode_output(data: str | bytes | None) -> str:
@@ -2529,6 +2539,10 @@ class Cut:
     scheduled: bool = False
     now: dt.datetime | None = None
     windows: tuple[tuple[int, int], ...] = SCHEDULED_RELEASE_WINDOWS_UTC
+    product_tests_mode: Literal["auto", "github", "local"] = "auto"
+    github_proof_shards: int = release_proofs.DEFAULT_SHARDS
+    github_startup_timeout_s: float = release_proofs.STARTUP_TIMEOUT_S
+    github_workflow_ref: str = "main"
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
@@ -2992,8 +3006,9 @@ class Cut:
             self.say(f"contract canary admission: unread ({type(exc).__name__}); the canary decides")
             return
         if refused is not None:
-            raise CutError(f"contract canary cannot be admitted: {refused}; cut when the shared pool has room "
-                           "(nothing built or published)")
+            error = CutNotAdmittedError if getattr(refused, "limit", None) in _PASSING_LIMITS else CutError
+            raise error(f"contract canary cannot be admitted: {refused}; cut when the shared pool has room "
+                        "(nothing built or published)")
         self.say(f"contract canary admission: {status}")
 
     def verify_ci_receipt(self, clone: Path, run_rows: Sequence[Mapping[str, object]]) -> None:
@@ -3042,25 +3057,33 @@ class Cut:
         archive = self.run(["git", "-C", self.work / "machinery", "archive", "--format=tar", "-o",
                             self.work / "src.tar", self.head])
         del archive
-        self.run(["tar", "-x", "-f", self.work / "src.tar", "-C", src])
-        uv = self.uv or shutil.which("uv")
-        if uv is None:
-            raise CutError("uv is not on PATH; the release build tools are exported from uv.lock")
-        pins = self.work / "build-requirements.txt"
-        exported = self.run(
-            [uv, "export", "--locked", "--quiet", "--format", "requirements.txt",
-             "--no-emit-project", "--only-group", "build",
-             "--no-python-downloads", "--python", self.host_python],
-            cwd=src,
-            env=self.scratch_env(),
-        ).stdout
-        pins.write_text(exported, encoding="utf-8")
-        build_python = self.venv(self.work / "build-venv")
-        self.run([build_python, "-I", "-m", "pip", "install", "--no-cache-dir",
-                  "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary=:all:",
-                  "--no-deps", "--requirement", pins], env=self.scratch_env())
-        self.run([build_python, "-I", "-m", "build", "--sdist", "--wheel", "--no-isolation",
-                  "--outdir", dist, src], env=self.scratch_env())
+        previous_umask = os.umask(0o022)
+        try:
+            self.run(["tar", "-x", "-f", self.work / "src.tar", "-C", src])
+            uv = self.uv or shutil.which("uv")
+            if uv is None:
+                raise CutError("uv is not on PATH; the release build tools are exported from uv.lock")
+            pins = self.work / "build-requirements.txt"
+            exported = self.run(
+                [uv, "export", "--locked", "--quiet", "--format", "requirements.txt",
+                 "--no-emit-project", "--only-group", "build",
+                 "--no-python-downloads", "--python", self.host_python],
+                cwd=src,
+                env=self.scratch_env(),
+            ).stdout
+            pins.write_text(exported, encoding="utf-8")
+            build_python = self.venv(self.work / "build-venv")
+            self.run([build_python, "-I", "-m", "pip", "install", "--no-cache-dir",
+                      "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary=:all:",
+                      "--no-deps", "--requirement", pins], env=self.scratch_env())
+            commit_epoch = self.git(self.work / "machinery", "show", "-s", "--format=%ct", self.head)
+            if not commit_epoch.isdigit():
+                raise CutError(f"cannot determine commit timestamp for {self.head}: {commit_epoch!r}")
+            self.run([build_python, "-I", "-m", "build", "--sdist", "--wheel", "--no-isolation",
+                      "--outdir", dist, src],
+                     env=self.scratch_env(SOURCE_DATE_EPOCH=commit_epoch, PYTHONHASHSEED="0", LC_ALL="C.UTF-8"))
+        finally:
+            os.umask(previous_umask)
         files = {"wheel": dist / f"lu_machinery-{built_version}-py3-none-any.whl",
                  "sdist": dist / f"lu_machinery-{built_version}.tar.gz"}
         if sorted(path.name for path in dist.iterdir()) != sorted(path.name for path in files.values()):
@@ -3543,6 +3566,51 @@ class Cut:
                  f"({reads}) {len(targets)} changed wheel file(s) since v{self.baseline}")
         if not selected:
             return f"no product test imports or reads the {len(targets)} changed wheel file(s)"
+        fallback_note = ""
+        use_github = self.product_tests_mode == "github" or (
+            self.product_tests_mode == "auto"
+            and release_proofs.is_github_remote(self.machinery_remote)
+            and release_proofs.is_github_remote(self.product_remote)
+        )
+        if use_github:
+            if not wheel.is_file():
+                raise CutError(f"candidate wheel missing before GitHub proof: {wheel}")
+            wheel_sha = sha256(wheel)
+            product_head = self.git(product, "rev-parse", "HEAD")
+            try:
+                proof = release_proofs.run_github_product_tests(
+                    repository=self.machinery_repo,
+                    commit_sha=self.head,
+                    baseline_tag=f"v{self.baseline}",
+                    product_commit=product_head,
+                    wheel_sha256=wheel_sha,
+                    expected_files=selected,
+                    work_dir=self.work,
+                    workflow_ref=self.github_workflow_ref,
+                    shards=self.github_proof_shards,
+                    startup_timeout_s=self.github_startup_timeout_s,
+                    say=self.say,
+                )
+            except release_proofs.GitHubProofFailure as exc:
+                raise CutError(str(exc)) from exc
+            except release_proofs.GitHubProofFallback as exc:
+                if self.product_tests_mode == "github":
+                    raise CutError(
+                        f"product tests on GitHub unavailable ({exc}); --product-tests=github disables local fallback"
+                    ) from exc
+                waited = f" after {exc.waited_s:g}s" if exc.waited_s > 0 else ""
+                fallback_note = (
+                    f"GitHub product tests fell back to our server{waited} ({exc.reason}); "
+                    "ran locally instead."
+                )
+                self.say(fallback_note)
+                self._append_cut_log(fallback_note)
+                with suppress(CutError, OSError, subprocess.SubprocessError):
+                    self.alert_cto(fallback_note, f"release-cut-{self.head or 'nohead'}-github-fallback")
+            else:
+                summary = proof.summary()
+                self.say(f"product tests the release changes: {summary}")
+                return summary
         if _needs_product_history(product, selected):
             self.say("selected product tests need Git history; unshallowing the product checkout")
             # Fetch main's history without moving the checkout or its origin/main snapshot.
@@ -3588,6 +3656,8 @@ class Cut:
             raise CutError(f"{failure} (exit {result.returncode}, {len(cases)} case(s) reported, no failing node); "
                            "see cut.log")
         summary = f"{len(selected)} file(s), {len(cases)} case(s) passed with the candidate"
+        if fallback_note:
+            summary = f"{summary} ({fallback_note})"
         self.say(f"product tests the release changes: {summary}")
         return summary
 
@@ -5311,6 +5381,16 @@ def _utc_windows_value(value: str) -> tuple[tuple[int, int], ...]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _github_shards_value(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected integer in 1..{release_proofs.MAX_SHARDS}, got {value!r}") from exc
+    if not 1 <= parsed <= release_proofs.MAX_SHARDS:
+        raise argparse.ArgumentTypeError(f"expected integer in 1..{release_proofs.MAX_SHARDS}, got {parsed}")
+    return parsed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.release_cut",
@@ -5333,7 +5413,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "until scheduled scratch recovery expires it. Use --work to keep caller-managed outputs.\n"
         "Exit codes: 0 released, skipped as unchanged, dry run passed, consumer collection passed, adoption\n"
         "snapshot refreshed or not configured, or changelog check passed; 1 refused or failed (cut and\n"
-        "post-release alert claude-cto); 2 invalid input; 75 deferred (host test slots busy; retry later).\n"
+        "post-release alert claude-cto); 2 invalid input; 4 the contract canary cannot be admitted now (load, memory\n"
+        "or another release's hold; nothing built, no work directory kept; retry later); 75 deferred (host test\n"
+        "slots busy; retry later).\n"
         "Related: docs/release.md#cut-a-release.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -5357,6 +5439,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                                  help="Optional ISO-8601 UTC timestamp override for scheduled window evaluation")
             command.add_argument("--windows-utc", type=_utc_windows_value, default=SCHEDULED_RELEASE_WINDOWS_UTC,
                                  help="Optional comma-separated HH:MM UTC window starts for --scheduled (default: 04:00,17:00)")
+            command.add_argument("--product-tests", choices=release_proofs.PRODUCT_TESTS_MODES, default="auto",
+                                 help="Where to run affected product tests: auto (GitHub with 60s local fallback), github (no fallback), or local")
+            command.add_argument("--github-shards", type=_github_shards_value, default=release_proofs.DEFAULT_SHARDS,
+                                 help=f"Parallel shards for GitHub release-proof.yml (1..{release_proofs.MAX_SHARDS}, default: {release_proofs.DEFAULT_SHARDS})")
         elif name == "post-release":
             command.add_argument(
                 "--product-commit",
@@ -5847,7 +5933,9 @@ def _run(args: argparse.Namespace) -> int:
                   machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue,
                   scheduled=bool(getattr(args, "scheduled", False)),
                   now=getattr(args, "now", None),
-                  windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC))
+                  windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC),
+                  product_tests_mode=getattr(args, "product_tests", "auto"),
+                  github_proof_shards=getattr(args, "github_shards", release_proofs.DEFAULT_SHARDS))
         cut.say(f"work directory {work}")
         name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
         if name and email:
@@ -5890,6 +5978,21 @@ def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None
         except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
             print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
         return test_slots.EXIT_REFUSED
+    except CutNotAdmittedError as exc:
+        cut.say(f"DEFERRED at {cut.step}: {exc}")
+        try:
+            cut.alert_cto(f"release-cut DEFERRED ({'dry run' if cut.dry_run else 'cut'}) at {cut.step}: {exc}\n"
+                          f"main {cut.head or 'unknown'}; nothing was built and no version was used.",
+                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{cut.step}-deferred-{attempt}")
+        except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
+            print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
+        if scratch is not None:
+            try:
+                scratch.remove()
+            except (OSError, task_scratch.TaskScratchError) as cleanup_exc:
+                cut.say(f"FAILED at work cleanup of a refused cut: {cleanup_exc}; work directory: {work}")
+                return 1  # another try would leave another directory
+        return EXIT_NOT_ADMITTED
     except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         failed_step = cut.step
         cause = f"{failed_step}: {exc}"

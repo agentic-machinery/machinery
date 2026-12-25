@@ -3474,6 +3474,8 @@ _ROUTING_FLAGS = frozenset({
     "allowlist_applies", "raw_deficit", "model_allowed", "snapshot_stale", "window_exhausted", "credit_relief",
     "model_permission", "pace_visible", "is_free_tier", "local_only", "is_available", "conserve", "spend_allowed",
     "spend_down", "full_speed",
+    # What the dispatcher decides by: an account kept for reviews, and one with another of its kind to fall back on.
+    "reserved_for_reviews", "has_fallback",
 })
 _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",

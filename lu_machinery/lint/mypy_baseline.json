@@ -3829,16 +3829,6 @@
     },
     {
       "path": "lu_machinery/fleet_comms/artifacts.py",
-      "code": "arg-type",
-      "message": "Argument 2 to \"_back_up_blob\" of \"ArtifactStore\" has incompatible type \"None | Row\"; expected \"Row\""
-    },
-    {
-      "path": "lu_machinery/fleet_comms/artifacts.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"dict[str, dict[str, int]]\", target has type \"int\")"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/artifacts.py",
       "code": "attr-defined",
       "message": "Module \"lu_machinery.fleet_comms.contracts\" has no attribute \"new_id\""
     },
@@ -3861,26 +3851,6 @@
       "path": "lu_machinery/fleet_comms/artifacts.py",
       "code": "attr-defined",
       "message": "Module \"lu_machinery.fleet_comms.pg_schema\" has no attribute \"verify_pg_schema\""
-    },
-    {
-      "path": "lu_machinery/fleet_comms/artifacts.py",
-      "code": "index",
-      "message": "Value of type \"None | Row\" is not indexable"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/artifacts.py",
-      "code": "index",
-      "message": "Value of type \"None | Row\" is not indexable"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/artifacts.py",
-      "code": "index",
-      "message": "Value of type \"None | Row\" is not indexable"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/artifacts.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"None | Row\""
     },
     {
       "path": "lu_machinery/fleet_comms/artifacts.py",

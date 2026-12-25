@@ -12,7 +12,7 @@ and the verdict and account choice live in one place:
   within 36 hours (``FALLBACK_FULL_SPEED_HOURS``) that has another usable account of the same kind
   to fall back on (:func:`fallback_siblings`) runs at full speed; the even line does not hold it
   back. Without a fallback sibling, the existing 24-hour final-day rule (:func:`in_final_day`)
-  applies.
+  applies. A ``too_slow`` verdict also wins over the even line, at any distance from the reset.
 * **Account choice** (:func:`choose`): among eligible routes of the dispatch's agent, the account
   that resets first is used first, unless an account is kept for reviews
   (:func:`is_review_reserved`, currently ``agy:gemini:b``). Pools already at or below
@@ -254,7 +254,7 @@ def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> b
     return in_full_speed_window(reset, room, now, has_fallback=False)
 
 
-def line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | None = None) -> dict[str, Any]:
+def _even_line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | None = None) -> dict[str, Any]:
     """The pool's use beside its even line: all of it spread evenly from the last real reset to the next one.
 
     A bound drain plan's deadline ends the line instead of the reset, and after it the line stays at its end.
@@ -285,6 +285,19 @@ def line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | None = N
         opens = min(opens, reset - timedelta(hours=full_speed_hours))
     if opens > now:
         result["starts_at"] = opens.isoformat(timespec="seconds").replace("+00:00", "Z")
+    return result
+
+
+def line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | None = None) -> dict[str, Any]:
+    """:func:`_even_line`, which holds no account whose verdict is ``too_slow``.
+
+    What is not used at the reset is lost, so an account that would let more than ``TOO_SLOW_EXPIRE_PCT`` expire takes
+    work now, however far ahead of its line one busy day put it. Without a measured recent burn the line still holds.
+    """
+    result = _even_line(row, now, has_fallback=has_fallback)
+    if (result["starts_at"] is not None
+            and account_verdict(row, now, has_fallback=has_fallback)["verdict"] == "too_slow"):
+        result["starts_at"] = None
     return result
 
 
@@ -380,7 +393,7 @@ def account_verdict(
     if row.get("reset_passed") is True or (resets_in_s is not None and resets_in_s <= 0):
         return build("unknown", "reset_passed", used_pct=shown_used, resets_in_s=resets_in_s)
 
-    even = line(row, now, has_fallback=fallback)
+    even = _even_line(row, now, has_fallback=fallback)
     line_starts_at = even.get("starts_at")
     held_by_line = line_starts_at is not None
     room = max(0.0, 100.0 - used)
@@ -465,7 +478,7 @@ def account_verdict(
             "too_slow", "too_slow",
             used_pct=shown_used, projected_expire_pct=projected_expire,
             required_burn=required, burn=burn,
-            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            held_by_line=False, line_starts_at=None,  # the verdict wins over the line, as in :func:`line`
             full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
         )
     return build(

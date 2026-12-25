@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import hashlib
@@ -2525,6 +2526,138 @@ def test_cut_that_dies_without_a_stop_record_reports_the_end_of_its_output(
     with pytest.raises(release_advance.AdvanceStopError) as stop:
         _live_ports(tmp_path).start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z")
     assert stop.value.reason.endswith("MemoryError: no memory") and "work directory /w" not in stop.value.reason
+
+
+_LOAD_REFUSAL = (
+    "[00:00] work directory /w\n[00:52] DEFERRED at preflight: contract canary cannot be admitted: "
+    "load_defer=above_limit: load 1.63187 per CPU exceeds the limit of 1.5\n"
+)
+
+
+def _window_ports(root: Path, monkeypatch: pytest.MonkeyPatch, answers: list[tuple[int, str]]) -> RolloutReplayPorts:
+    """An idle fleet on 0.1.134 with 0.1.135 due, whose live cut command answers in turn with an exit code and output."""
+    ports = RolloutReplayPorts(task_root=root / "tasks", release=_release_134(REL_134_COMMIT), installed="0.1.134")
+    ports.candidate = _sample_candidate(
+        changed_paths=("lu_machinery/release_advance.py",),
+        runs=({"headSha": "e" * 40, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 50},),
+    )
+    live = _live_ports(ports.task_root)
+
+    def run(cmd: list[Any], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ports.events.append(("cut", None))
+        code, output = answers.pop(0)
+        return subprocess.CompletedProcess(cmd, code, output, "")
+
+    monkeypatch.setattr(live, "_run", run)
+    monkeypatch.setattr(ports, "start_scheduled_cut", live.start_scheduled_cut)
+    return ports
+
+
+def _advance_at(ports: ReplayPorts, root: Path, hour: int, minute: int, **config: Any) -> release_advance.AdvanceReport:
+    import datetime as dt
+
+    cfg = root / "release_advance.json"
+    cfg.write_text(json.dumps({"scheduled_cut": True, "x_agent": "claude/claude-opus-5-6", **config}), encoding="utf-8")
+    return release_advance.advance_release(
+        ports, state_dir=root / "state", environ={release_advance.CONFIG_ENV: str(cfg)},
+        now=dt.datetime(2026, 12, 25, hour, minute, tzinfo=dt.UTC),
+    )
+
+
+def _window_record(root: Path) -> dict[str, Any]:
+    return json.loads((root / "state/state.json").read_text(encoding="utf-8"))["windows"]["2026-12-25T17:00Z"]
+
+
+def test_cut_refused_for_load_is_tried_again_until_it_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3191): a load refusal of seconds ends the release window, as on 25 December at 17:03."""
+    refused = (release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL)
+    ports = _window_ports(tmp_path, monkeypatch, [refused, refused, (0, "[41:07] done: v0.1.135 released\n")])
+    first = _advance_at(ports, tmp_path, 17, 3)
+    record = _window_record(tmp_path)
+    assert (first.status, first.step) == ("waiting", "scheduled_cut_start") and "load 1.63187 per CPU" in first.detail
+    assert (record["status"], record["tries"]) == ("waiting", 1) and "load 1.63187 per CPU" in record["reason"]
+    later = [_advance_at(ports, tmp_path, 17, minute) for minute in (7, 12, 17)]
+    assert [report.status for report in later] == ["waiting", "advanced", "idle"]
+    assert _window_record(tmp_path)["status"] == "cut_started"
+    assert (len(ports.events), ports.messages) == (3, [])
+
+
+def test_second_driver_run_during_a_repeated_try_starts_no_second_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3191): a waiting window lets two driver runs start two releases."""
+    refused = (release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL)
+    ports = _window_ports(tmp_path, monkeypatch, [refused, (0, "[41:07] done: v0.1.135 released\n")])
+    assert _advance_at(ports, tmp_path, 17, 3).status == "waiting"
+    start, overlapping = ports.start_scheduled_cut, []
+
+    def start_while_another_run_comes(x_agent: str, *, window_slot: str) -> str | None:
+        overlapping.append(_advance_at(ports, tmp_path, 17, 9).status)
+        return start(x_agent, window_slot=window_slot)
+
+    monkeypatch.setattr(ports, "start_scheduled_cut", start_while_another_run_comes)
+    assert _advance_at(ports, tmp_path, 17, 7).status == "advanced"
+    assert overlapping == ["busy"] and len(ports.events) == 2
+
+
+@pytest.mark.parametrize("github_unreadable", [False, True])
+def test_window_that_closes_while_waiting_sends_one_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_unreadable: bool,
+) -> None:
+    """Defect class (#3191): a release that was never admitted ends in silence, or with a notice on every run."""
+    ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL)] * 2)
+    assert [_advance_at(ports, tmp_path, 17, minute).status for minute in (22, 27)] == ["waiting", "waiting"]
+    if github_unreadable:
+        limited = release_advance.AdvanceProbeError("gh release view failed: rate limit")
+        monkeypatch.setattr(ports, "latest_release", lambda _repo: (_ for _ in ()).throw(limited))
+    for minute in (32, 37):
+        with pytest.raises(release_advance.AdvanceProbeError) if github_unreadable else contextlib.nullcontext():
+            _advance_at(ports, tmp_path, 17, minute)
+    assert sum(kind == "cut" for kind, _ in ports.events) == 2
+    assert (_window_record(tmp_path)["status"], len(ports.messages)) == ("stopped", 1)
+    assert "2 refused tries" in ports.messages[0][1] and "load 1.63187 per CPU" in ports.messages[0][1]
+
+
+@pytest.mark.parametrize("minute", [12, 32])
+def test_waiting_window_whose_version_was_released_by_hand_cuts_nothing_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, minute: int,
+) -> None:
+    """Defect class (#3191): the window cuts a second release after a cut by hand, or reports the released one as stopped."""
+    ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL), (0, "")])
+    assert _advance_at(ports, tmp_path, 17, 3).status == "waiting"
+    ports.release = _make_release("0.1.135", commit="e" * 40, wheel="a" * 64, sdist="b" * 64, sums="c" * 64)
+    ports.installed = "0.1.135"
+    ports.candidate = dataclasses.replace(
+        ports.candidate, head="f" * 40, last_tag="v0.1.135", baseline="v0.1.135", tags=("v0.1.134", "v0.1.135"),
+        versions=dict.fromkeys(ports.candidate.versions, "0.1.136"),
+        runs=({**ports.candidate.runs[0], "headSha": "f" * 40},),
+    )
+    _advance_at(ports, tmp_path, 17, minute)
+    assert sum(kind == "cut" for kind, _ in ports.events) == 1
+    assert (_window_record(tmp_path)["status"], ports.messages) == ("cut_skipped", [])
+
+
+def test_new_window_is_tried_in_the_run_that_closes_a_waiting_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3191): the stop of an old window uses up the only run inside the next one."""
+    ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL), (0, "")])
+    windows = {"windows_utc": ["17:00", "17:05"], "window_grace_minutes": 5}
+    assert _advance_at(ports, tmp_path, 17, 3, **windows).status == "waiting"
+    assert _advance_at(ports, tmp_path, 17, 8, **windows).status == "advanced"
+    assert (_window_record(tmp_path)["status"], len(ports.messages)) == ("stopped", 1)
+
+
+@pytest.mark.parametrize("code", [1, 2, os.EX_TEMPFAIL, -9, 99])
+def test_any_other_cut_failure_ends_the_window_whatever_its_text_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int,
+) -> None:
+    """Defect class (#3191): a failure that needs a person is retried, because of its wording or an unknown exit code."""
+    ports = _window_ports(tmp_path, monkeypatch, [(code, _LOAD_REFUSAL)])
+    assert [_advance_at(ports, tmp_path, 17, minute).status for minute in (3, 7)] == ["stopped", "stopped"]
+    assert sum(kind == "cut" for kind, _ in ports.events) == 1 and len(ports.messages) == 1
 
 
 def test_window_history_stays_loadable_and_keeps_unsent_alerts(tmp_path: Path) -> None:

@@ -124,7 +124,7 @@ def _login(code=None, since=None, account="b-sub", ends_at=END):
 def fleet(monkeypatch):
     """Whole refreshes with invented answers: ``logins`` are main's by account, ``servers`` those of each server or
     ``None``, ``sent`` what Fleet Comms took, ``run(minutes)`` a refresh that much later."""
-    state = SimpleNamespace(logins={"sub": [_login(account="sub")], "b-sub": [_login()]}, servers={}, sent=[], takes=True, now=1.8e9)
+    state = SimpleNamespace(logins={"sub": [_login(account="sub")], "b-sub": [_login()]}, servers={}, sent=[], interpreters=[], takes=True, now=1.8e9)
 
     def answers(server, timeout):
         if state.servers[server] is None:
@@ -133,6 +133,7 @@ def fleet(monkeypatch):
 
     def publish(argv, **options):
         if state.takes:
+            state.interpreters.append(argv[0])
             state.sent.append((argv[argv.index("--idempotency-key") + 1], options["input"]))
         return SimpleNamespace(returncode=0 if state.takes else 1)
 
@@ -158,8 +159,12 @@ def fleet(monkeypatch):
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(
         servers=state.servers, hands=lambda server: SimpleNamespace(logins=lambda *, timeout: answers(server, timeout))))
     monkeypatch.setattr(account_logins, "subprocess", SimpleNamespace(run=publish, SubprocessError=OSError))
+    state.is_service = account_logins._is_service
+    monkeypatch.setattr(account_logins, "_is_service", lambda: True)
+    monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
+    monkeypatch.setenv("LU_PYTHON", sys.executable)
     monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
-    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", [])):
+    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", []), ("_told_ends", set())):
         monkeypatch.setattr(account_logins, name, empty)
     state.run = run
     state.shown = lambda: [(row["server"], row["account"], row["logged_in"], row.get("expires_at"), row["reason_code"])
@@ -243,6 +248,48 @@ def test_an_unanswered_question_does_not_end_a_loss(fleet):
     assert [fleet.run(minutes) for minutes in (28, 3, 10)] == [1, 2, 2] and "unreadable_status" in fleet.sent[1][1]
     fleet.native["AGY b"] = lost
     assert fleet.run() == 3
+
+
+def test_only_the_installed_service_sends_a_message(fleet, monkeypatch):
+    """Defect class (#3609 on main): a test, a sweep of the routes or a Monitor from a checkout tells the owner about its
+    own empty logins, or starts a process that is forbidden there; or the service itself sends nothing any more."""
+    def run_as(name, packages):
+        monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__spec__=name and SimpleNamespace(name=name)))
+        monkeypatch.setattr(account_logins, "sysconfig", SimpleNamespace(get_path=lambda kind: str(packages)))
+        account_logins._problems.clear()
+        return fleet.run()
+
+    monkeypatch.setattr(account_logins, "_is_service", fleet.is_service)
+    fleet.logins["b-sub"] = [_login(REJECTED, 7)]
+    here = Path(account_logins.__file__).parents[2]
+    for other in ("pytest.__main__", None, "lu_machinery.api.main"):
+        assert run_as(other, here) == 0
+    assert run_as(account_logins._SERVICE, here / "elsewhere") == 0
+    assert account_logins._unsent == []
+    assert run_as(account_logins._SERVICE, here) == 1
+
+
+def test_a_message_is_sent_with_the_configured_interpreter(fleet, monkeypatch, tmp_path):
+    """Defect class: the Monitor sends with its own interpreter, which Fleet Comms refuses, and no alarm ever arrives."""
+    python = tmp_path / "python"
+    python.symlink_to(sys.executable)
+    monkeypatch.setenv("LU_PYTHON", str(python))
+    fleet.logins["b-sub"] = [_login(REJECTED, 7)]
+    assert fleet.run() == 1 and fleet.interpreters == [str(python)]
+    monkeypatch.setenv("LU_PYTHON", str(tmp_path / "gone"))
+    fleet.logins["b-sub"] = [_login(REJECTED, 9)]
+    assert fleet.run() == 1 and len(account_logins._unsent) == 1  # kept for the next refresh
+
+
+def test_the_service_is_started_by_the_name_that_may_send(monkeypatch):
+    """Defect class: the collector gets another name, and no alarm about a sign-in is ever sent again."""
+    from lu_machinery.api import snapshot_collector
+
+    started = []
+    monkeypatch.setattr(snapshot_collector.subprocess, "Popen", lambda argv, **options: started.append(argv))
+    snapshot_collector.CollectorSubprocess._spawn(SimpleNamespace(db_path=Path("snapshots.sqlite3")))
+    [argv] = started
+    assert argv[argv.index("-m") + 1] == account_logins._SERVICE
 
 
 def test_a_message_that_was_not_taken_is_sent_later(fleet):
@@ -599,6 +646,95 @@ def test_an_answer_after_the_limit_counts_for_nothing_while_others_are_still_wai
     monkeypatch.setattr(account_logins, "claude_login_report", late)
     rows = {row["account"]: row["code"] for row in account_logins._probe_all(account_logins._LOGIN_NAMES)}
     assert late_done.is_set() and rows["a"] == "probe_timeout" and rows["b-sub"] is None
+
+
+def _end_in(fleet, hours):
+    return datetime.fromtimestamp(fleet.now + hours * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize(("server", "account", "name"), [
+    ("main", "b-sub", "Codex b"), ("peer-x", "b-sub", "Codex b"), ("peer-x", "a", "Claude a")])
+def test_a_known_end_is_told_a_day_and_two_hours_before(fleet, server, account, name):
+    """Defect class (#2942): a sign-in ends overnight and nobody was told, or a reminder comes at every refresh or again
+    after a restart of the Monitor."""
+    end, row = _end_in(fleet, 30), None
+    row = [_login(account=account, ends_at=end)]
+    fleet.servers["peer-x"] = row if server == "peer-x" else []
+    if server == "main":
+        fleet.logins[account] = row
+    hours_left, told = 30.0, {}
+    while hours_left > 0.5:
+        before = len(fleet.sent)
+        fleet.run(30)
+        hours_left -= 0.5
+        if len(fleet.sent) > before:
+            told[hours_left] = fleet.sent[-1][1]
+    assert list(told) == [24.0, 2.0] and all("the sign-in ends at" in text for text in told.values())
+    assert all(f"{name} on server {server}" in text and end in text for text in told.values())
+    account_logins._told_ends.clear()  # the Monitor starts again
+    fleet.run(1)
+    assert len(fleet.sent) == 3 and len({key for key, _ in fleet.sent}) == 2  # Fleet Comms takes a key once
+
+
+def test_a_renewed_sign_in_is_not_announced_any_more(fleet):
+    """Defect class: the message for two hours comes although the login was renewed, also when it waited for Fleet Comms."""
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 24))]
+    assert fleet.run() == 1
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 240))]
+    assert fleet.run(23 * 60) == 1
+    fleet.logins["b-sub"], fleet.takes = [_login(ends_at=_end_in(fleet, 2))], False
+    fleet.run()
+    fleet.takes = True
+    assert fleet.run() == 2  # made again while it is true
+    fleet.logins["b-sub"], fleet.takes = [_login(ends_at=_end_in(fleet, 2))], False
+    fleet.run()
+    fleet.logins["b-sub"], fleet.takes = [_login(ends_at=_end_in(fleet, 240))], True
+    assert fleet.run() == 2
+
+
+def test_a_slow_delivery_does_not_make_a_message_due(fleet, monkeypatch):
+    """Defect class (PR 3615 round 1): the alarms before it take a while to send, so an end that was further away when the
+    login was read is announced, although the login was renewed meanwhile."""
+    raise_alarms = account_logins._raise_alarms
+
+    def slow(answers):
+        raise_alarms(answers)
+        fleet.now += 35
+
+    monkeypatch.setattr(account_logins, "_raise_alarms", slow)
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 3))]
+    assert fleet.run(0) == 1 and "in less than 24 hours" in fleet.sent[0][1]
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 2 + 10 / 3600))]
+    account_logins._told_ends.add(("main", "b-sub", _end_in(fleet, 2 + 10 / 3600), 24))
+    assert fleet.run(0) == 1
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 240))]
+    assert fleet.run() == 1
+
+
+def test_claudes_eight_hours_are_told_only_when_the_timer_did_not_renew_them(fleet, monkeypatch):
+    """Defect class: every Claude access, which a timer renews within its eight hours, is announced as an ending sign-in,
+    or nobody hears that its renewal failed and it ends soon."""
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"logged_in": True, "expires_at": _end_in(fleet, 500)})
+    fleet.logins["b"] = [_login(account="b", ends_at=_end_in(fleet, 1.5))]  # the report names the access
+    assert fleet.run() == 0
+    late = _login("claude_account_renewal_late", 7, "b", _end_in(fleet, 5))
+    fleet.logins["b"] = [late]
+    assert [fleet.run(), fleet.run()] == [1, 1] and "claude_account_renewal_late" in fleet.sent[0][1]
+    assert fleet.run(3 * 60) == 2 and "in less than 2 hours" in fleet.sent[1][1]
+    assert "eight-hour access ends" in fleet.sent[1][1] and "sign-in ends" not in fleet.sent[1][1]  # nobody has to sign in
+    fleet.logins["b"] = [_login("claude_account_policy_cache_present", None, "b", _end_in(fleet, 1.5))]
+    assert [fleet.run(), fleet.run()] == [3, 3]  # another fault: the alarm is enough, the access may well be renewed
+
+
+def test_a_broken_or_silent_login_gets_no_reminder(fleet):
+    """Defect class: a login that is signed out already is announced as one that works until its end, or a server that
+    does not answer is judged by an end it named long ago."""
+    fleet.servers["peer-x"] = [_login(REJECTED, 7, ends_at=_end_in(fleet, 23)), _login(UNANSWERED, ends_at=_end_in(fleet, 23))]
+    assert fleet.run() == 1 and REJECTED in fleet.sent[0][1]
+    fleet.servers["peer-x"] = [_login(ends_at=_end_in(fleet, 24.1))]
+    assert fleet.run(1) == 1
+    fleet.servers["peer-x"] = None
+    assert fleet.run(20) == 1
 
 
 def test_a_check_that_hangs_on_main_is_an_outage(fleet, monkeypatch):

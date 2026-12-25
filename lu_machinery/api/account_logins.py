@@ -9,7 +9,7 @@ or missing login is signed out; one that could not be checked is unknown.
 After the probes, each refresh asks every placement server for its own logins. The server runs
 the same probes (``placed_logins``) and answers with labels, dates and codes. These answers and
 main's own feed the page (``servers``), the Monitor's first line (``needed_sign_ins``) and the
-alarms (``_raise_alarms``), so nobody asks a provider a second time.
+alarms (``_raise_alarms``, ``_warn_of_ends``), so nobody asks a provider a second time.
 Each AGY account reads the account quota response from ``agy usage --json`` on its own home.
 Grok, on main only, reads the login message from ``grok models``. Both use the CLI's explicit signed-out
 response. A row carries the account label, provider and sign-in state, with
@@ -60,6 +60,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -96,6 +97,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     login_report,
 )
 from lu_machinery.common import json_depth, user_config
+from lu_machinery.common.repo_root import MachineryConfigError, project_interpreter
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
@@ -130,6 +132,7 @@ _ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
 _SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server's probes run side by side and end within 35 seconds
 _PUBLISH_TIMEOUT_S = 60.0  # not-a-parameter: one local command
+_SERVICE = "lu_machinery.api.snapshot_collector"  # the Monitor's process that collects, by the name it is started with
 _SERVER_SILENT = "codex_account_server_silent"
 _NOT_CHECKED = "codex_account_login_unverified"
 _SILENT_LOGIN = "silent"
@@ -140,6 +143,7 @@ _SILENT = {_NOT_CHECKED, _SERVER_SILENT, "claude_account_identity_unavailable", 
            "unreadable_status", "claude_cli_not_found", "agy_cli_not_found", "grok_cli_not_found"}
 # One unanswered question can be a short outage: this is how long it must last before it is an alarm.
 _SILENCE_S = 1800.0  # not-a-parameter: three refreshes in a row
+_EARLY_HOURS = (2, 24)  # not-a-parameter: the two times before a known end that #2942 asks for
 
 _lock = threading.Lock()
 _snapshot: dict[str, Any] | None = None
@@ -159,6 +163,7 @@ class _Problem:
 # Only the refresh thread uses these, and only one runs at a time.
 _problems: dict[tuple[str, str | None, str], _Problem] = {}  # by server, account and code, any silence as _SILENT_LOGIN
 _had: set[tuple[str, str]] = set()  # each server's accounts, since this process started
+_told_ends: set[tuple[str, str, str, int]] = set()  # by server, account, end and hours before it
 _unsent: list[str] = []  # messages that Fleet Comms did not take yet, also when all is well again
 
 
@@ -509,24 +514,39 @@ def _server_rows(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]
     return [{"server": server, **row} for row in _account_rows(rows)]
 
 
-def _account_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Each account of ``rows``, with the first and so the gravest thing about it."""
+def _gravest(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The first and so the gravest row of each account."""
     gravest: dict[str, dict[str, Any]] = {}
     for row in rows:
         gravest.setdefault(row["account"], row)
-    return [_login_row(row) for row in gravest.values()]
+    return [*gravest.values()]
+
+
+def _account_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_login_row(row) for row in _gravest(rows)]
+
+
+def _is_service() -> bool:
+    """Whether this process is the collector of the installed Monitor. A test, a check of the routes or a Monitor that
+    somebody starts from a checkout reads logins that nobody works with."""
+    started_as = getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", None)
+    return started_as == _SERVICE and Path(__file__).resolve().is_relative_to(Path(sysconfig.get_path("purelib")).resolve())
 
 
 def _publish(message: str) -> bool:
-    """Send ``message`` to the owner of health findings. Fleet Comms takes the same text only once."""
+    """Send ``message`` to the owner of health findings; whether nothing is left to send. Fleet Comms takes the same text
+    only once. Only the service tells anybody anything, and it needs the configured interpreter for that: the Monitor runs
+    in the product's environment, from which Fleet Comms takes no message."""
+    if not _is_service():
+        return True
     key = hashlib.sha256(message.encode()).hexdigest()
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [sys.executable, "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
+            [str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
              "--sender", "codex-logins", "--source", "codex-logins",
              "--recipient", load_config_data("health_round.yaml")["default_owner"], "--idempotency-key", f"codex-login:{key}"],
             input=message, capture_output=True, text=True, timeout=_PUBLISH_TIMEOUT_S, check=False).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, MachineryConfigError, subprocess.SubprocessError):
         return False
 
 
@@ -563,6 +583,35 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
     _unsent[:] = [message for message in _unsent if not _publish(message)]
 
 
+def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]], asked_at: float) -> None:
+    """One message when a known end was 24 hours away at ``asked_at`` and one at 2 hours, per server, account and end.
+
+    A renewed login names another end, so nothing more comes about the old one. That is why a message that Fleet Comms
+    did not take is not kept for later but made again while it is still true. Its text is the same after a restart of
+    the Monitor, and Fleet Comms takes the same text once. A login that a timer renews gets here only when that failed:
+    Codex starts seven days before the end. For Claude a row with a code names the end of the eight-hour access, which
+    is always less than 24 hours away, so only the later message is due.
+    """
+    _told_ends.intersection_update({key for key in _told_ends if datetime.fromisoformat(key[2]).timestamp() > asked_at})
+    for server, rows in answers.items():
+        for row in _gravest(rows):
+            if row["ends_at"] is None:
+                continue  # no end is known, or the server is silent
+            works, claude = _login_row(row)["logged_in"], row["account"] in _CLAUDE_NAMES
+            if works is False or (claude and works is None):
+                continue  # the login is broken already and the alarm says so
+            end, access = datetime.fromisoformat(row["ends_at"]).timestamp(), claude and row["code"] is not None
+            hours = next((hours for hours in _EARLY_HOURS if end - asked_at <= hours * 3600), None)
+            if hours is None or end <= time.time() or (hours == _EARLY_HOURS[-1] and access):
+                continue
+            key = (server, row["account"], row["ends_at"], hours)
+            section, what = "Claude" if claude else "Codex", "eight-hour access" if access else "sign-in"
+            if key not in _told_ends and _publish(
+                    f"{_LOGIN_NAMES[row['account']]} on server {server}: the {what} ends at {row['ends_at']}, in less than "
+                    f"{hours} hours, and was not renewed. See docs/runbooks/account-watch.md, section {section} sign-ins.\n"):
+                _told_ends.add(key)
+
+
 def needed_sign_ins() -> tuple[datetime, list[dict[str, Any]]] | None:
     """From the last refresh that asked every server: its time, and each login that only a person repairs."""
     with _lock:
@@ -584,6 +633,7 @@ def _refresh() -> None:
             _snapshot = {**before, "accounts": rows, "read_at": read_at}
             _snapshot_at = started
         others = {server: _expected(server, found) for server, found in _server_answers().items()}
+        asked_at = time.time()  # what is sent below can take minutes, in which a login is renewed
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
         sign_ins = [{"server": server, **_login_row(row)}
@@ -591,6 +641,7 @@ def _refresh() -> None:
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
         _raise_alarms({**own, **others})
+        _warn_of_ends({**own, **others}, asked_at)
     finally:
         with _lock:
             _refreshing = False

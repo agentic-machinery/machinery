@@ -37,7 +37,17 @@ using the same gate as `release_cut cut --scheduled`:
 `window_grace_minutes`, or a clone that finishes after the grace ends, cannot make the cut skip a
 window `advance` already approved. If the cut's own preflight still skips (for example, `main` was
 already released), the slot is recorded as `cut_skipped`, not as a started cut, and nothing is
-sent. A cut that fails, or is stopped at its one-hour limit, halts the window and alerts
+sent.
+
+**A preflight refused for a passing reason waits.** When dispatch admission cannot start the contract
+canary now (load above the limit, high memory pressure, no room in the shared pool, or another
+release's hold), the cut exits 4: nothing is built, no version is used and its work directory is removed.
+`advance` records the slot as `waiting` with the reason and the number of tries, sends nothing, and tries
+again on every run until the window closes. Then the window stops with one alert that names both. If that
+version is released by hand meanwhile, the slot becomes `cut_skipped` and nothing is sent. A work
+directory that cannot be removed ends the window at once.
+
+Any other cut that fails, or is stopped at its one-hour limit, halts the window at once and alerts
 `claude-cto` once (`step: scheduled_cut_start`); the state and the alert keep the cut's exit code,
 failed step and failed tests. The state keeps the newest 60 windows. An unpublished alert is resent
 on a later tick, even after its window has closed.

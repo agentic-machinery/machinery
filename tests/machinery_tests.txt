@@ -36,6 +36,7 @@ tests/ci/test_queue_review_gate.py
 tests/api/test_preload_closed_fitz_stream.py
 tests/dispatcher/test_admission_ports.py
 tests/dispatcher/test_allowance_pacing.py
+tests/dispatcher/test_prepared_work.py
 tests/orchestration/test_install_worktree_cleanup_launchd.py
 tests/orchestration/test_issue_quality_report.py
 tests/orchestration/test_unit_installers_refuse_symlinks.py
@@ -302,7 +303,9 @@ tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
 tests/api/test_pace_endpoint.py
+tests/api/test_page_history.py
 tests/api/test_page_life.py
+tests/api/test_seat_view.py
 tests/api/test_pages_view.py
 tests/api/test_orientation_packet.py
 tests/api/test_pace_reserve_routing.py
@@ -445,6 +448,7 @@ tests/fleet/test_terminal_abandon.py
 tests/fleet/test_terminal_abandon_10624.py
 tests/fleet/test_terminal_abandon_bundle.py
 tests/fleet/test_usage_cli.py
+tests/fleet_comms/test_artifact_retention.py
 tests/fleet_comms/test_artifacts_byteplane_integrity.py
 tests/fleet_comms/test_cold_start_board.py
 tests/fleet_comms/test_cto_recipient.py
@@ -682,6 +686,7 @@ tests/test_merged_delivery.py
 tests/test_record_cf_verdict.py
 tests/test_release_advance.py
 tests/test_release_cut.py
+tests/test_release_proofs.py
 tests/test_repo_root.py
 tests/test_session_supervisor.py
 tests/test_agent_github_identity.py
