@@ -477,7 +477,9 @@ def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, i
 
     links: set[tuple[int, bool]] = set()
     sha_reverts: set[int] = set()
+    body_reverts: set[int] = set()
     quoted_revert: int | None = None
+    unquoted_revert_refs: set[int] = set()
 
     bounded_title = title[:_MAX_LINK_LINE_CHARS].lstrip()
     if bounded_title and not bounded_title.startswith(">"):
@@ -486,14 +488,20 @@ def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, i
                 if squash := stats._SQUASH_SUBJECT.fullmatch(quoted[1]):
                     quoted_revert = int(squash[2])
             else:
+                explicit_title_revert = False
                 for ref in stats._PR_REFERENCE.finditer(bounded_title):
                     url_slug, url_pr, named_slug, named_pr = ref.groups()
                     slug = url_slug or named_slug
                     if slug and slug.lower() not in slugs:
                         continue
+                    pr_num = int(url_pr or named_pr)
+                    unquoted_revert_refs.add(pr_num)
                     end = ref.start()
                     if end <= _PREFIX_LOOKBACK and _REVERT_TITLE_LEAD.match(bounded_title, 0, end):
-                        links.add((int(url_pr or named_pr), True))
+                        links.add((pr_num, True))
+                        explicit_title_revert = True
+                if explicit_title_revert:
+                    unquoted_revert_refs.clear()
         else:
             fix_title = bool(_FIX_TITLE.match(bounded_title))
             for ref in stats._PR_REFERENCE.finditer(bounded_title):
@@ -531,7 +539,10 @@ def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, i
             end = ref.start()
             reverting = bool(end <= _PREFIX_LOOKBACK and _REVERT_LEAD.match(stripped, 0, end))
             if reverting or _has_body_repair(stripped, end):
-                links.add((int(url_pr or named_pr), reverting))
+                pr_num = int(url_pr or named_pr)
+                links.add((pr_num, reverting))
+                if reverting:
+                    body_reverts.add(pr_num)
         for finding in _FINDING.finditer(stripped):
             target = findings.get((finding[1], finding[2].rstrip(".:")))
             end = finding.start()
@@ -540,6 +551,8 @@ def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, i
 
     if quoted_revert is not None and not sha_reverts:
         links.add((quoted_revert, True))
+    elif len(unquoted_revert_refs) == 1 and not sha_reverts and not body_reverts:
+        links.add((next(iter(unquoted_revert_refs)), True))
     return links
 
 

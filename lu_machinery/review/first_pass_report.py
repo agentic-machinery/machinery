@@ -272,8 +272,6 @@ def delivered_findings(inputs: FirstPassInputs, merged: Mapping[tuple[str, int],
     by_pr: dict[tuple[str, int], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
     for entries in inputs.publications.values():
         for pub in entries:
-            if pub.get("carried_from"):
-                continue
             repo = inputs.repo_keys.get(pub["repository"].lower())
             if repo is None:
                 continue

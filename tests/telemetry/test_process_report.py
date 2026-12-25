@@ -1526,6 +1526,9 @@ def test_links_rejects_body_prose_and_misplaced_revert_title_numbers() -> None:
     ) == {(11, True)}
     assert process_report._links("revert(ci): restore #10 behavior after #11", "", slugs, earlier, findings) == set()
     assert process_report._links(
+        "revert(ci): restore pytest shard weights from before the #2049 refresh", "", slugs, earlier, findings,
+    ) == {(2049, True)}
+    assert process_report._links(
         "revert(ci): roll back trial (#20)", "Reverts PR #10 (merge commit abcdef).", slugs, earlier, findings,
     ) == {(10, True)}
     assert process_report._links("Revert PR #13", "", slugs, earlier, findings) == {(13, True)}
@@ -1598,8 +1601,7 @@ def test_delivered_findings_counts_carried_approval_once(
         {"task_id": "rev-301-r2", "repository": "example-org/pub", "pr": 301, "head": head_2,
          "verdict": "APPROVED", "published_at": (THIS_WEEK - timedelta(hours=2)).isoformat()},
         {"task_id": "rev-301-r2", "repository": "example-org/pub", "pr": 301, "head": head_3,
-         "verdict": "APPROVED", "carried_from": head_2,
-         "published_at": (THIS_WEEK - timedelta(hours=1)).isoformat()},
+         "verdict": "APPROVED", "published_at": (THIS_WEEK - timedelta(hours=1)).isoformat()},
     ]
     rows = [
         *inputs.rows[0],
