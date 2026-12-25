@@ -1564,11 +1564,20 @@ def _enforce_delivery(record: dict) -> None:
     # merged pull request is the evidence; it refuses an outside-owned path the same way.
     rescuable = cause is None or cause.split(":", 1)[0] in MERGE_RESCUABLE
     merged = None
+    open_scoped = None
     if (provider_failed or cause) and rescuable and (
             record.get("worktree_dirty_on_exit") is False or record.get("worktree_untracked_only_on_exit") is True):
         if merged := git.merged_delivery(record):
             _record_delivery(record, merged)
             paths = merged["paths"]
+            cause = _outside_cause(paths, owned) if owned else None
+            record.update(status="done", error=None)
+            record.pop("no_deliverable_reason", None)
+        elif (not provider_failed and cause == "no_commits_or_unknown"
+              and record.get("worktree_dirty_on_exit") is False
+              and (open_scoped := git.open_scoped_pr_delivery(record))):
+            _record_open_scoped_delivery(record, open_scoped)
+            paths = open_scoped["paths"]
             cause = _outside_cause(paths, owned) if owned else None
             record.update(status="done", error=None)
             record.pop("no_deliverable_reason", None)
@@ -1610,6 +1619,15 @@ def _record_delivery(record: dict, merged: dict) -> None:
     record["delivery_pr_merged_at"] = {
         f"{pr['repo']}#{pr['number']}": _forge_merge_timestamp(pr.get("merged_at")) for pr in prs
     }
+
+
+def _record_open_scoped_delivery(record: dict, scoped: dict) -> None:
+    """Name the open ``--pr-scope`` pull requests carrying this task's published commits (#3167)."""
+    if "audit_before" in record or "change_audit" in record or "audit_peer" in record:
+        change_audit.merged(record, scoped.get("paths", []))
+    prs = scoped.get("pull_requests") or [scoped]
+    record["delivery_pr"] = f"{scoped['repo']}#{scoped['number']}"
+    record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in prs]
 
 
 def _answer_merged_refusal(record: dict, merged: dict) -> None:
@@ -3246,7 +3264,14 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 _mark_provider_ended(record, path)
                 status = 0 if lingered else child.returncode
                 if start is None and status == 0:
-                    placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
+                    try:
+                        placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
+                    except placement.PlacementError:
+                        # Never throw away a finished read-only answer because its artifact tree is invalid (#3494):
+                        # leave out/ clean so main settles the answer, then collect_artifacts records the refusal
+                        # and keeps trash/<run> on the peer.
+                        for blob in run_dir.glob("artifact-*"):
+                            blob.unlink(missing_ok=True)
                 return status
             except DeadlineExpired:
                 child.terminate()
@@ -3433,32 +3458,65 @@ def _merged_without_commits(record: dict) -> bool:
     return git.merged_delivery(dict(record, head_sha=record["worktree_start_sha"], commits_ahead=0)) is not None
 
 
+def _open_scoped_without_commits(record: dict) -> bool:
+    """Whether explicit open ``--pr-scope`` pull requests carry a placed run's published commits (#3167)."""
+    return git.open_scoped_pr_delivery(
+        dict(record, head_sha=record["worktree_start_sha"], commits_ahead=0, worktree_dirty_on_exit=False)
+    ) is not None
+
+
+def _bundle_head(tree: Path, bundle: Path) -> str | None:
+    """Return the exact ``HEAD`` commit SHA advertised by a placed bundle, or None."""
+    try:
+        listing = git._verification_git(tree, "bundle", "list-heads", str(bundle))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    for raw_line in listing.splitlines():
+        parts = raw_line.split()
+        if len(parts) == 2 and parts[1] == "HEAD":
+            return parts[0]
+    return None
+
+
+def _tip_on_upstream(record: dict, tree: Path, tip: str) -> bool:
+    """Whether ``tip`` is already an ancestor of the remote default branch."""
+    remote = record["worktree_remote_url"]
+    try:
+        _, upstream = git.remote_default(record)
+        git._verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, upstream,
+                              credential_remote=remote, timeout=git.VERIFICATION_FETCH_TIMEOUT)
+        git._verification_git(tree, "merge-base", "--is-ancestor", tip, upstream)
+    except (OSError, ValueError, IndexError, TaskScratchError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def _merged_and_moved_on(record: dict, tree: Path, bundle: Path) -> bool:
     """Whether a placed run's tip is already on the default branch and merged pull requests carry its work.
 
     A worker that merged its pull requests and moved to new main has nothing left to land, and no pull request has
     that tip as its head. Settlement then reads the merged delivery itself, owned paths included.
     """
-    remote = record["worktree_remote_url"]
-    try:
-        tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
-        _, upstream = git.remote_default(record)
-        git._verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, upstream,
-                              credential_remote=remote, timeout=git.VERIFICATION_FETCH_TIMEOUT)
-        git._verification_git(tree, "merge-base", "--is-ancestor", tip, upstream)
-    except (OSError, ValueError, IndexError, TaskScratchError, subprocess.SubprocessError):
+    tip = _bundle_head(tree, bundle)
+    if not tip or not _tip_on_upstream(record, tree, tip):
         return False  # own commits, or no proof that there are none: the refusal stands
     return _merged_without_commits(record)
 
 
-def _tip_merged(record: dict, tree: Path, bundle: Path) -> bool:
-    """Whether a merged pull request of the run has its tip: one it took over may start from an older main than the run."""
-    try:
-        tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return False
-    # Without a count, only the run's own and accepted pull requests are asked, as settlement asks them after this.
-    return git.merged_delivery(dict(record, head_sha=tip, commits_ahead=0), covered=True) is not None
+def _tip_merged(record: dict, tree: Path, bundle: Path) -> str | None:
+    """Return the bundle's ``HEAD`` tip when a merged pull request of the run covers it, else None.
+
+    Covers both older-base takeovers and squash-merged pull requests on renamed or follow-up branches
+    (passing ``commits_ahead=1`` when ``tip != start`` so commit-PR association finds them while
+    ``merged_delivery(..., covered=True)`` still enforces task attribution and exact coverage).
+    Never queries commit-PR association for a commit already on the remote default branch.
+    """
+    tip = _bundle_head(tree, bundle)
+    if not tip or tip == record.get("worktree_start_sha") or _tip_on_upstream(record, tree, tip):
+        return None
+    if git.merged_delivery(dict(record, head_sha=tip, commits_ahead=1), covered=True) is not None:
+        return tip
+    return None
 
 
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
@@ -3497,12 +3555,19 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside)
         except git.PlacedLandingRefused as exc:
-            if (exc.code in {"placement_landing_refused:publication_unverifiable",
-                             "placement_landing_refused:paths_unverifiable"}
-                    and _merged_and_moved_on(record, spec.worktree, Path(stream.name))):
-                return None
-            if exc.code == "placement_landing_refused:not_descendant" and _tip_merged(record, spec.worktree, Path(stream.name)):
-                return None  # settlement reads the merged delivery itself, owned paths included
+            if exc.code in (
+                "placement_landing_refused:publication_unverifiable",
+                "placement_landing_refused:paths_unverifiable",
+                "placement_landing_refused:not_descendant",
+            ):
+                if (
+                    exc.code != "placement_landing_refused:not_descendant"
+                    and _merged_and_moved_on(record, spec.worktree, Path(stream.name))
+                ):
+                    return None
+                if (merged_tip := _tip_merged(record, spec.worktree, Path(stream.name))) is not None:
+                    record["placement_merged_tip"] = merged_tip
+                    return None  # settlement reads the merged delivery itself, owned paths included
             if exc.pushed is not None:
                 record["placement_landing_unconfirmed"] = exc.pushed  # the ref and tip a push may have published
             return exc.code
@@ -3891,7 +3956,9 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             # or carry only refs/placed/unfinished (which never lands and stays in the recovery bundle).
             peer = run.read()["launches"][str(n)].get("change_capture")
             head = peer.get("head") if isinstance(peer, dict) else None
-            if head and head == record.get("worktree_start_sha") and _merged_without_commits(record):
+            if head and head == record.get("worktree_start_sha") and (
+                _merged_without_commits(record) or _open_scoped_without_commits(record)
+            ):
                 run.commit(spec.final_file, response=text.encode())
                 return
             run.abandon("no_deliverable", "placement_commits_missing")

@@ -1841,8 +1841,9 @@ class PlacementRun:
             if record.get("mode") != "workspace-write" or record.get("status") == "done":
                 return {"state": "none"}
             existing = record.get("recovery_bundle")
+            retained = existing if isinstance(existing, dict) and existing.get("path") else {}
             if isinstance(existing, dict) and existing.get("error"):
-                return {"state": "kept", "error": existing["error"],
+                return {**retained, "state": "kept", "error": existing["error"],
                         "server": record["server"], "run": record["h"]}
             if record.get("recovery_checked"):
                 if isinstance(existing, dict) and existing.get("state") in ("promoted", "kept", "none"):
@@ -1857,7 +1858,8 @@ class PlacementRun:
                     outcome, tree_state = self._collect_recovery(record, n, staged, existing=existing)
             except (PlacementError, OSError) as exc:
                 code = exc.code if isinstance(exc, PlacementError) else "placement_artifact_store_unavailable"
-                outcome = {"state": "kept", "error": code, "server": record["server"], "run": record["h"]}
+                outcome = {**retained, "state": "kept", "error": code,
+                           "server": record["server"], "run": record["h"]}
             finally:
                 shutil.rmtree(staged, ignore_errors=True)
             with self._locked() as record:
@@ -1957,9 +1959,10 @@ class PlacementRun:
                     "has_commits": has_commits,
                     "has_unfinished": has_unfinished,
                 }
+        retained = existing if isinstance(existing, dict) and existing.get("path") else {}
         if raw_unbundled > 0:
             kept: dict[str, Any] = {
-                **(promoted or {}),
+                **(promoted or retained),
                 "state": "kept",
                 "error": "placement_recovery_unbundled_files",
                 "unbundled_count": raw_unbundled,
@@ -1971,6 +1974,7 @@ class PlacementRun:
             return promoted, tree_state
         if meta["dirty"]:
             return {
+                **retained,
                 "state": "kept",
                 "error": "placement_recovery_unbundled_files",
                 "server": record["server"],

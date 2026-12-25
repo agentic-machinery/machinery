@@ -1667,3 +1667,108 @@ def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_f
     assert launched.returncode == 0, launched.stderr
     found = json.loads(sandbox.cli("wait", "lost-shell", "--timeout", "15", "--poll-interval", "0.02").stdout)
     assert sandbox.settle(("lost-shell", found["run_nonce"]))["status"] == "done"
+
+
+@pytest.mark.parametrize("case", ["valid", "outside_owned", "no_task_commit"])
+def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, monkeypatch, case):
+    """Defect class (#3167 / #3494, cto-opus56-livesfix): a write task given explicit --pr-scope numbers that
+    pushes X-Agent commits to those open PRs and exits on a clean worktree settles as no_deliverable
+    (no_commits_or_unknown), or fails to enforce owned_paths on its PR-scope commits."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+
+    def run_git(cwd: Path, *args: str) -> str:
+        git_bin = worker.git.GIT_BINARY or "git"
+        return subprocess.run(
+            [git_bin, "-C", str(cwd), "-c", "core.hooksPath=/dev/null", *args],
+            check=True, capture_output=True, text=True,
+            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+        ).stdout.strip()
+
+    remote = tmp_path / "origin.git"
+    run_git(tmp_path, "init", "--bare", "-q", "-b", "main", str(remote))
+    repo = tmp_path / "work"
+    run_git(tmp_path, "clone", "-q", str(remote), str(repo))
+    (repo / "base.txt").write_text("base\n")
+    run_git(repo, "add", "base.txt")
+    run_git(repo, *identity, "commit", "-qm", "base")
+    run_git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    start = run_git(repo, "rev-parse", "HEAD")
+
+    # Open PR #14532 with a predecessor commit touching predecessor.txt, plus optional task commit.
+    run_git(repo, "checkout", "-q", "-b", "pr-14532", start)
+    (repo / "predecessor.txt").write_text("other worker\n")
+    run_git(repo, "add", "predecessor.txt")
+    run_git(repo, *identity, "commit", "-qm", "Predecessor\n\nX-Agent: codex/other-task")
+    if case != "no_task_commit":
+        target = "unowned.txt" if case == "outside_owned" else "owned-a.txt"
+        (repo / target).write_text("fix a\n")
+        run_git(repo, "add", target)
+        run_git(repo, *identity, "commit", "-qm", "Fix 14532\n\nX-Agent: claude/livesfix-test")
+    head_14532 = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "push", "-q", "origin", "HEAD:refs/heads/pr-14532")
+
+    # Open PR #14533 with a task commit touching owned-b.txt (only when case != no_task_commit).
+    run_git(repo, "checkout", "-q", "-b", "pr-14533", start)
+    if case != "no_task_commit":
+        (repo / "owned-b.txt").write_text("fix b\n")
+        run_git(repo, "add", "owned-b.txt")
+        run_git(repo, *identity, "commit", "-qm", "Fix 14533\n\nX-Agent: claude/livesfix-test")
+    else:
+        (repo / "other2.txt").write_text("other\n")
+        run_git(repo, "add", "other2.txt")
+        run_git(repo, *identity, "commit", "-qm", "Other\n\nX-Agent: codex/other-task")
+    head_14533 = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "push", "-q", "origin", "HEAD:refs/heads/pr-14533")
+    run_git(repo, "checkout", "-q", "main")
+
+    slug = "learn-ukrainian/learn-ukrainian.github.io"
+    monkeypatch.setattr(worker.git, "_repo_and_base", lambda _rec: (slug, "main"))
+    monkeypatch.setattr(worker.git, "merged_delivery", lambda _rec: None)
+    monkeypatch.setattr(worker.store, "record_path", lambda tid: tmp_path / f"{tid}.json")
+
+    def fake_gh(*args, **_kwargs):
+        if args[:3] == ("pr", "view", "14532"):
+            return json.dumps({
+                "state": "OPEN", "baseRefName": "main", "headRefOid": head_14532,
+                "headRefName": "pr-14532", "isCrossRepository": False,
+            })
+        if args[:3] == ("pr", "view", "14533"):
+            return json.dumps({
+                "state": "OPEN", "baseRefName": "main", "headRefOid": head_14533,
+                "headRefName": "pr-14533", "isCrossRepository": False,
+            })
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(worker.git, "_gh", fake_gh)
+
+    record = {
+        "task_id": "livesfix-test",
+        "agent": "claude",
+        "mode": "workspace-write",
+        "status": "done",
+        "error": None,
+        "started_at": "2026-12-25T01:00:00+00:00",
+        "worktree_path": str(repo),
+        "worktree_branch": "claude/livesfix-test",
+        "worktree_base_ref": "origin/main",
+        "worktree_base_sha": start,
+        "worktree_start_sha": start,
+        "worktree_remote_url": str(remote),
+        "head_sha": start,
+        "commits_ahead": 0,
+        "worktree_dirty_on_exit": False,
+        "push_state": "not_pushed",
+        "owned_paths": ["owned-a.txt", "owned-b.txt"],
+        "pr_scope": ["14532", "14533"],
+    }
+    worker._enforce_delivery(record)
+    if case == "valid":
+        assert (record["status"], record["error"]) == ("done", None)
+        assert record["delivery_prs"] == [f"{slug}#14532", f"{slug}#14533"]
+        assert "delivery_merge_sha" not in record
+    elif case == "outside_owned":
+        assert record["status"] == "no_deliverable"
+        assert record["error"] == "outside_owned_paths: unowned.txt"
+    else:
+        assert record["status"] == "no_deliverable"
+        assert record["error"] == "no_commits_or_unknown"
