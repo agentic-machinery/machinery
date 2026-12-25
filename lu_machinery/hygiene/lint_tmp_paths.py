@@ -2685,7 +2685,8 @@ def main(argv: list[str] | None = None) -> int:
         epilog='Examples:\n  .venv/bin/python -m ' + _mod("hygiene", "lint_tmp_paths") + '\n  .venv/bin/python -m ' + _mod("hygiene", "lint_tmp_paths") + ' --repo .\n  .venv/bin/python -m ' + _mod("hygiene", "lint_tmp_paths") + ' scripts/a.py tests/b.py\n  .venv/bin/python -m ' + _mod("hygiene", "lint_tmp_paths") + ' --changed-from origin/main\nOutputs: source locations, counted fingerprints and remediation; no writes or literal path contents.\nExit codes: 0 clean; 1 findings; 2 invalid arguments or source read/parse error.\nRelated: #8755; workflow.md; ' + _mod("hygiene", "lint_raw_rm_rf") + '.',
     )
     parser.add_argument(
-        "--repo", type=Path, default=None, help="Repository to scan (default: the selected product checkout; example .)."
+        "--repo", type=Path, default=None,
+        help="Repository to scan (default: checkout at the working directory, otherwise the selected product checkout; example .).",
     )
     parser.add_argument(
         "paths", nargs="*", help="Changed-file mode: scan only these files (same allowlist and results as repo-wide)."

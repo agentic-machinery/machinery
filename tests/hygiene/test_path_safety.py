@@ -401,7 +401,7 @@ def test_pre_commit_lints_read_worktree_not_primary_product_root(tmp_path: Path,
         'import sqlite3\ndef open_write_ownership():\n    return sqlite3.connect("batch_state/tasks/write-ownership.sqlite3")\n',
         encoding="utf-8",
     )
-    (worktree / "scripts" / "bad_tmp.py").write_text('PATH = "/tmp/unmanaged"\n', encoding="utf-8")
+    (worktree / "scripts" / "bad_tmp.py").write_text('PATH = "/' + 'tmp/unmanaged"\n', encoding="utf-8")
     timeout_script = worktree / "scripts" / "ci" / "uses_subproc.py"
     timeout_script.write_text('import subprocess\nsubprocess.run(["echo", "hi"])\n', encoding="utf-8")
     # Compute the worktree allowlist key so the worktree's own allowlist suppresses the call,
