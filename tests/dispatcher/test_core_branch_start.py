@@ -1359,16 +1359,22 @@ def test_scheduled_settlement_does_not_retain_regenerable_dependencies_as_unique
 
 @pytest.mark.usefixtures('configured_roots')
 @pytest.mark.parametrize("primary", ["same-bytes", "same-size-other-bytes", "file-links-to-task", "folder-links-to-task",
-                                     "copy-of-a-name-with-another-line-break"])
-def test_scheduled_settlement_compares_ignored_output_with_the_primary_copy(sandbox, monkeypatch, primary):
+                                     "copy-of-a-name-with-another-line-break", "ignored-by-the-user-only"])
+def test_scheduled_settlement_compares_ignored_output_with_the_primary_copy(sandbox, monkeypatch, tmp_path, primary):
     """Defect class: a copy of data the primary checkout holds keeps a finished tree for ever.
 
     A primary path that only links into the task's tree is no second copy: removal would destroy the only one. Nor
     is the copy of another file whose name differs in CR and LF only, which a text read of the names makes equal.
+    A file that only the user's own Git configuration ignores counts like any other.
     """
     from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
 
-    (sandbox.repo / ".gitignore").write_text("*.db\n/store\n")
+    user_only = primary == "ignored-by-the-user-only"
+    if user_only:
+        (tmp_path / "user/git").mkdir(parents=True)
+        (tmp_path / "user/git/ignore-rules").write_text("*.db\n")
+        (tmp_path / "user/git/config").write_text(f"[core]\n\texcludesFile = {tmp_path / 'user/git/ignore-rules'}\n")
+    (sandbox.repo / ".gitignore").write_text("*.tmp\n" if user_only else "*.db\n/store\n")
     run_git(sandbox.repo, "add", ".gitignore")
     run_git(sandbox.repo, "commit", "-m", "ignored data")
     run_git(sandbox.repo, "push", "origin", "main")
@@ -1399,6 +1405,9 @@ def test_scheduled_settlement_compares_ignored_output_with_the_primary_copy(sand
     successor = run_git(tree, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "successor publication")
     run_git(tree, "push", str(sandbox.remote), f"{successor}:refs/heads/successor")
     in_process_repo(sandbox, monkeypatch)
+    if user_only:
+        monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user"))
     (sandbox.repo / "batch_state").mkdir(exist_ok=True)
     (sandbox.repo / "batch_state/tasks").symlink_to(sandbox.tasks, target_is_directory=True)
     report = cleanup.settle_terminal_worktrees(apply=True, github=cleanup.GitHubReads())

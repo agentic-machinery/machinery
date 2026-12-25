@@ -340,9 +340,11 @@ a nested repository with unpushed or uncommitted work
 output (`large_ignored_output`). An ignored file does not count when the primary
 checkout has a regular file with the same bytes at the same path, and Git tracks
 or ignores that file there. A link, a file below a linked folder, a file inside a
-worktree and an untracked file that Git does not ignore are no such copy. Where
-the primary checkout has nothing at that path, a file with the same bytes in the
-task's preserved archive qualifies. A publication read that the shared GitHub
+worktree and an untracked file that Git does not ignore are no such copy. Files
+below `batch_state/preserved/` of the primary checkout, the archive of preserved
+output, need no such Git rule. Where the primary checkout has nothing at that
+path, a file with the same bytes in the task's own part of that archive
+qualifies. A publication read that the shared GitHub
 client's admission refused keeps a tree as `github_deferred` in any
 settlement. A range the public push gate refuses stays as `opsec_refused`
 and is not pushed or retried; the hourly alert names it with the other safety

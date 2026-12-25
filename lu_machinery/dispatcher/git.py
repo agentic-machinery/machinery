@@ -336,16 +336,20 @@ def sparse_excludes(includes=(), owned_paths=()) -> list[str]:
     return sorted(SPARSE_EXCLUDE_DEFAULT - includes)
 
 
-def _git(path: Path, *args: str, isolate: bool = False, strip: bool = True, env: dict | None = None) -> str:
+def _git(path: Path, *args: str, isolate: bool = False, strip: bool = True, env: dict | None = None,
+         raw: bool = False) -> str:
+    """Git's output as text. ``raw`` keeps every byte of file names: text mode folds CR and CRLF into LF."""
     output = subprocess.run(
         ["git", "-C", str(path), *args],
         capture_output=True,
-        text=True,
+        text=not raw,
         check=True,
         timeout=30,
         env={**(sanitized_git_env(strip_config_injection=True) if isolate else os.environ), "GIT_TERMINAL_PROMPT": "0",
              **(env or {})},
     ).stdout
+    if raw:
+        return os.fsdecode(output)
     return output.strip() if strip else output
 
 
@@ -2116,12 +2120,16 @@ def _salvage_hold(tree: Path, primary: Path, untracked: list[str]) -> tuple[str,
         copy_proof_run,
         is_regenerable_ignored_path,
     )
-    from lu_machinery.orchestration.worktree_artifacts import _git_paths, is_disposable_path
+    from lu_machinery.orchestration.worktree_artifacts import is_disposable_path
 
-    # Names are read as bytes: text output folds CR into LF, and one file's proof would then cover another file.
-    ignored = _git_paths(tree, "--others", "--ignored", "--exclude-standard")
+    def listed(*args: str) -> list[str]:
+        # Raw: with folded line breaks, one file's proof would cover another file. The user's own ignore rules apply,
+        # as in the status check: what they hide there has to be listed here.
+        return [name for name in _git(tree, "ls-files", "-z", *args, isolate=True, raw=True).split("\0") if name]
+
+    ignored = listed("--others", "--ignored", "--exclude-standard")
     # Tracked submodules (mode 160000) are staged as a bare commit pointer too, so they are held the same way.
-    gitlinks = [entry.partition("\t")[2] for entry in _git_paths(tree, "--stage") if entry.startswith("160000 ")]
+    gitlinks = [entry.partition("\t")[2] for entry in listed("--stage") if entry.startswith("160000 ")]
     for name in (*(n for n in (*untracked, *ignored) if n.endswith("/")), *gitlinks):
         nested = tree / name
         if os.path.lexists(nested / ".git"):
@@ -2130,7 +2138,7 @@ def _salvage_hold(tree: Path, primary: Path, untracked: list[str]) -> tuple[str,
             if probe(["status", "--porcelain"]).stdout or probe(
                     ["rev-list", "-n1", "--all", "--not", "--remotes"]).stdout:
                 return "nested_repository_unpushed", name
-    tracked = set(_git_paths(tree, "--cached"))
+    tracked = set(listed("--cached"))
     ignored_names = set(ignored)
     release_pins = committed_release_pins(tree, tracked)
     dependency_locks: dict[str, bool] = {}  # one lock verdict per dependency directory, not per file
