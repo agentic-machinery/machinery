@@ -2200,7 +2200,10 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             code = _refusal(exc.code, **exc.details)
         else:
             if request["verb"] == "scope":
-                print(json.dumps({"scope": _scope(record), "status": record["status"], "content_included": False}))
+                from lu_machinery.fleet_comms.authority import unread_stop
+
+                print(json.dumps({"scope": _scope(record), "status": record["status"],
+                                  "unread_stop": unread_stop(request["task"]), "content_included": False}))
                 code = 0
             elif request["verb"] == "request-paths":
                 try:
@@ -2327,7 +2330,7 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
     return done.returncode
 
 
-def task_scope(alias: str, task: str, *, include_status: bool = False) -> dict[str, Any]:
+def task_scope(alias: str, task: str, *, include_status: bool = False, include_stop: bool = False) -> dict[str, Any]:
     """The peer's half of ``scope``: main's ownership fields for ``task``. Any failure is a ``ValueError``."""
     try:
         done = _ssh(alias, {"verb": "scope", "task": task}, None)
@@ -2348,6 +2351,8 @@ def task_scope(alias: str, task: str, *, include_status: bool = False) -> dict[s
         nonce = scope.get("run_nonce")
         if not isinstance(nonce, str) or not launch.startswith(f"{task}:{run_hash(task, nonce)}:"):
             raise ValueError("relay_scope_run_mismatch")
+    if include_stop:
+        scope = {**scope, "unread_stop": reply.get("unread_stop")}
     if include_status:
         from lu_machinery.dispatcher import store
 

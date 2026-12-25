@@ -374,6 +374,12 @@ def main(argv: list[str] | None = None) -> int:
     if not os.environ.get(TASK_ID_ENV):
         return 0
     try:
+        if args.stage == "push":
+            from lu_machinery.fleet_comms.authority import stop_refusal
+
+            if reason := stop_refusal(landing=True):
+                print(reason, file=sys.stderr)
+                return 1
         record = _task_record(args.worktree)
         if record is None:
             return 0

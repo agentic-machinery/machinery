@@ -965,3 +965,180 @@ def test_a_waiting_digest_is_no_mail_that_wakes_a_seat(plane, capsys):
     due = batch(capsys, *pending)
     assert (due["count"], len(due["ids"]), due["truncated"], due["notice_digests"]) == (1, 1, False, 1)
     assert len(batch(capsys, *ALL)["deliveries"]) == 2
+
+
+def test_stop_preempts_a_held_letter_and_questions_and_reports_remaining_mail(plane, capsys):
+    """A receive that resumes its old lease first can hide a newer stop indefinitely."""
+    with AuthorityService(root=plane) as service:
+        service.create_channel("orders")
+    fill(plane, ("older", "message"), recipient="worker-task")
+    older = claim(capsys, recipient="worker-task")
+    fill(plane, ("later", "question"), recipient="worker-task")
+    assert main(["channel", "publish", "orders", "pause", "--kind", "stop", "--sender", "operator",
+                 "--recipient", "worker-task", "--idempotency-key", "pause-1"]) == EXIT_OK
+    capsys.readouterr()
+    args = ("receive", "--recipient", "worker-task", "--worker-id", "seat-1")
+    got = batch(capsys, *args)
+    assert got["delivery"]["body"] == "pause" and got["waiting"] == 2
+    assert invoke(capsys, *fenced("ack", got["delivery"]))["state"] == "acknowledged"
+    rows = batch(capsys, "receive-all", *args[1:])["deliveries"]
+    assert [row["body"] for row in rows] == ["later", "older"]
+    assert rows[-1]["fence_token"] == older["fence_token"]
+
+
+def test_stop_cannot_be_acknowledged_from_a_body_free_claim(plane, capsys):
+    """Claim gives a fence but no order, so acknowledging it would defeat every stop check."""
+    publish(plane, kind="stop")
+    letter = claim(capsys)
+    assert invoke(capsys, *fenced("ack", letter), expected=EXIT_ERROR)["error"] == "stop_read_required"
+    assert read_body(capsys, letter)["body"] == "private body sentinel"
+    assert invoke(capsys, *fenced("ack", letter))["state"] == "acknowledged"
+
+
+def test_stop_precedes_question_in_batch_after_expired_last_attempt(plane, capsys):
+    """A lost final lease must not silently release a stopped task."""
+    fill(plane, ("pause", "stop"))
+    with AuthorityService(root=plane) as service:
+        service.claim_next_delivery("claude-cto", "lost", now="2000-01-01T00:00:00Z", max_attempts=1)
+    fill(plane, ("later", "question"))
+    rows = batch(capsys, *ALL, "--max-attempts", "1")["deliveries"]
+    assert [row["body"] for row in rows] == ["pause", "later"]
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_unread_stop_prevents_child_and_review_dispatch(plane, capsys, monkeypatch, review):
+    from lu_machinery.dispatcher import cli as dispatcher
+
+    publish(plane, kind="stop", recipient="worker-task")
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-task")
+    monkeypatch.setattr(dispatcher, "_dispatch", lambda *args: 0)
+    args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol"]
+    if review:
+        args += ["--require-review-verdict", "--pr", "42"]
+    assert dispatcher.main(args) == 2
+    assert "deliveries receive --recipient worker-task --worker-id worker-task" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_unread_order_stops_manual_and_automatic_verdict_recording(plane, monkeypatch, automatic):
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    publish(plane, kind="stop", recipient="worker-task")
+    task = {"parent_task_id": "worker-task"} if automatic else {}
+    if not automatic:
+        monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-task")
+    monkeypatch.setattr(recorder, "_task", lambda *_: (task, ""))
+    with pytest.raises(recorder.RecordError, match="deliveries receive --recipient worker-task"):
+        recorder.record("review", task_root=plane, lock_root=plane)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_push_refuses_unconsumed_stop_or_missing_store_without_stopping_commits(
+    plane, monkeypatch, capsys, unavailable,
+):
+    from lu_machinery.dispatcher import ownership
+
+    if not unavailable:
+        publish(plane, kind="stop", recipient="worker-task")
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "worker-task")
+    monkeypatch.setattr(ownership, "_task_record", lambda _: {"task_id": "worker-task", "owned_paths": ["docs"]})
+    monkeypatch.setattr(ownership, "_staged_paths", lambda _: ["docs/guide.md"])
+    monkeypatch.setattr(ownership, "_pushed_paths", lambda *_: ["docs/guide.md"])
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert ownership.main(["--worktree", str(plane), "staged"]) == 0
+    assert ownership.main(["--worktree", str(plane), "push"]) == 1
+    assert ("STOP_STATUS_UNKNOWN" if unavailable else "deliveries receive") in capsys.readouterr().err
+
+
+def test_stop_precedes_ordinary_seat_wake_and_never_auto_files(plane):
+    """A routine-looking stop cannot disappear into the journal without waking the seat."""
+    from lu_machinery.fleet_comms import seat_wait
+
+    fill(plane, ("older", "message"), ("pause", "stop"))
+    candidates = seat_wait._list_open_deliveries(plane, "claude-cto", now_iso="2026-12-24T00:00:00Z")
+    assert [c.kind for c in candidates] == ["stop", "message"]
+
+
+def test_settlement_push_cannot_bypass_unread_order_by_skipping_git_hooks(plane, monkeypatch):
+    from lu_machinery.orchestration import dispatch_settle
+
+    publish(plane, kind="stop", recipient="worker-task")
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-task")
+    calls = []
+
+    def git(_path, *args, **kwargs):
+        calls.append(args[0])
+        return {"symbolic-ref": "refs/heads/topic", "rev-parse": "1" * 40,
+                "remote": "https://github.com/example/unit.git"}.get(args[0], "")
+
+    monkeypatch.setattr(dispatch_settle.write_boundary, "_git", git)
+    monkeypatch.setattr(dispatch_settle, "verification_credentials", lambda url: [])
+    result = dispatch_settle.push_and_maybe_open_pr(plane, "topic", open_pr=False, title=None, body=None)
+    assert "push" not in calls
+    assert "deliveries receive --recipient worker-task" in result[0]
+
+
+def test_reclaimed_stop_requires_a_fresh_read_before_ack(plane):
+    """Reading the order under a previous fence cannot count as the new reader's receipt."""
+    (did,) = fill(plane, ("pause", "stop"))
+    with AuthorityService(root=plane) as service:
+        first = service.claim_next_delivery("claude-cto", "first")
+        service.read_delivery_body(did, worker_id="first", fence_token=first.fence_token)
+        second = service.claim_next_delivery("claude-cto", "second", now="2098-01-01T00:00:00Z")
+        with pytest.raises(AuthorityServiceError, match="stop_read_required"):
+            service.acknowledge_delivery(did, worker_id="second", fence_token=second.fence_token)
+        service.read_delivery_body(did, worker_id="second", fence_token=second.fence_token)
+        service.acknowledge_delivery(did, worker_id="second", fence_token=second.fence_token)
+
+
+def test_unread_stop_blocks_republication_of_withheld_findings(plane, monkeypatch):
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    publish(plane, kind="stop", recipient="worker-task")
+    monkeypatch.setattr(recorder, "_task", lambda *_: ({"parent_task_id": "worker-task"}, ""))
+    with pytest.raises(recorder.RecordError, match="STOP_UNREAD"):
+        recorder.republish_withheld("review", pr_number=1, task_root=plane, lock_root=plane)
+
+
+def test_deadline_and_lost_lease_cannot_strand_a_live_workers_stop(plane, capsys):
+    """A stop must remain readable after expiry, while ordinary mail still expires."""
+    from lu_machinery.fleet_comms import authority
+
+    task = "worker-task"
+    with AuthorityService(root=plane) as service:
+        for kind in ("stop", "message"):
+            service.publish_message(sender="operator", recipients=(task,), kind=kind, body=kind,
+                                    deadline_at="2000-01-02T00:00:00Z", created_at="2000-01-01T00:00:00Z")
+        first = service.claim_next_delivery(task, "lost", now="2000-01-01T01:00:00Z", max_attempts=1)
+        service.reclaim_expired_deliveries(recipient=task, max_attempts=1)
+    assert authority.stop_refusal(task, landing=True).startswith("STOP_UNREAD")
+    letter = batch(capsys, "receive", "--recipient", task, "--worker-id", "seat-1")
+    assert letter["delivery"] is not None
+    assert letter["delivery"]["body"] == "stop" and letter["waiting"] == 0
+    assert letter["delivery"]["fence_token"] > first.fence_token
+    invoke(capsys, *fenced("ack", letter["delivery"]))
+    assert authority.stop_refusal(task, landing=True) is None
+
+
+def test_settled_parents_expired_stop_cannot_strand_another_recorders_review(plane, monkeypatch):
+    """The recorder can proceed for a settled parent, but a stop for the recorder still blocks."""
+    from lu_machinery.fleet_comms import authority
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    parent = "task-parent"
+    monkeypatch.setattr(authority, "_recipient_standing", lambda name, _: "live_task" if name == parent else "registered")
+    order = publish(plane, kind="stop", recipient=parent)
+    monkeypatch.setattr(authority, "_task_standing", lambda name: "settled" if name == parent else None)
+    monkeypatch.setattr(authority, "_recipient_standing", lambda name, _: "settled_task" if name == parent else "registered")
+    with AuthorityService(root=plane) as service:
+        service.reclaim_expired_deliveries()
+        assert service.get_delivery(order.delivery_ids[0]).state == "expired"
+    monkeypatch.setattr(recorder, "_task", lambda *_: ({"parent_task_id": parent}, ""))
+    monkeypatch.setattr(recorder, "is_pr_review_dispatch", lambda _: False)
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "current-recorder")
+    with pytest.raises(recorder.RecordError, match="was not dispatched as a PR review"):
+        recorder.record("review", task_root=plane, lock_root=plane)
+    with AuthorityService(root=plane) as service:
+        service.publish_message(sender="operator", recipients=("current-recorder",), body="Pause", kind="stop")
+    with pytest.raises(recorder.RecordError, match="STOP_UNREAD"):
+        recorder.record("review", task_root=plane, lock_root=plane)

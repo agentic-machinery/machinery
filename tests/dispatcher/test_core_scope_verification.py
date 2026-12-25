@@ -322,6 +322,12 @@ class TestHooksAndSettlementShareScope:
     @pytest.mark.parametrize("file_count", [1, 10_000])
     def test_paused_task_resumes_in_same_worktree_and_wait_reports_usage(self, sandbox, file_count):
         """The same running task accepts a grant at both hook stages and settlement only."""
+        from lu_machinery.fleet_comms.authority import AuthorityService
+
+        plane = sandbox.repo.parent / "plane"
+        with AuthorityService(root=plane):
+            pass
+        sandbox.env["FLEET_COMMS_ROOT"] = str(plane)
         sandbox.env.pop(ownership.TASK_ID_ENV, None)
         sandbox.env["PYTHONDONTWRITEBYTECODE"] = "1"
         task_id, nonce = task = sandbox.dispatch("blocked", "--mode", "workspace-write",

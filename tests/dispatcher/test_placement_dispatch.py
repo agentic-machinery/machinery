@@ -469,6 +469,11 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
 
 @pytest.fixture
 def local_origin(world, tmp_path, monkeypatch):
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "plane"))
+    with AuthorityService(root=tmp_path / "plane"):
+        pass
     remote = tmp_path / "remote.git"
     run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
     run_git(world.repo, "remote", "set-url", "origin", str(remote))
@@ -2108,8 +2113,13 @@ def test_dispatch_never_places_a_task_on_a_peer_without_its_model_or_account(
     assert store.read(TASK, missing_ok=True) is None
 
 
-@pytest.mark.parametrize(("path", "allowed"), [("owned.txt", True), ("outside.txt", False)])
-def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp_path, path, allowed):
+@pytest.mark.parametrize(("path", "inbox", "allowed"), [
+    ("owned.txt", {"unread_stop": False}, True),
+    ("outside.txt", {"unread_stop": False}, False),
+    ("owned.txt", {}, False),  # An older authority cannot confirm that the worker may push.
+    ("owned.txt", {"unread_stop": True}, False),
+])
+def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp_path, path, inbox, allowed):
     """Defect class: the Hands checkout shadows the installed checker with one that cannot read placed scope."""
     layout = build_host_layout(tmp_path / "host")
     primary = Path(layout.data["repos"]["machinery"])
@@ -2136,7 +2146,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     ssh = bin_dir / "ssh"
-    response = shlex.quote(json.dumps({"scope": scope}))
+    response = shlex.quote(json.dumps({"scope": scope, **inbox}))
     ssh.write_text(f"#!/bin/sh\nprintf '%s\\n' {response}\n")
     ssh.chmod(0o700)
 
@@ -2155,11 +2165,15 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == (0 if allowed else 1), result.stderr
-    if not allowed:
+    if not inbox:
+        assert "STOP_STATUS_UNKNOWN" in result.stderr
+    elif inbox["unread_stop"]:
+        assert "STOP_UNREAD" in result.stderr
+    elif not allowed:
         assert "owned-path check refused this push" in result.stderr and path in result.stderr
 
 
-@pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
+@pytest.mark.parametrize("case", ["lands", "stopped", "granted_during_run", "cancel_during_landing", "remote_moved",
                                   "branch_deleted", "takeover_pushed", "outside_owned_paths", "reverted_outside_owned_paths",
                                   "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged",
                                   "advanced_unpublished", "advanced_live", "advanced_squash", "advanced_merge",
@@ -2451,7 +2465,18 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
         (world.tasks / f"{TASK}.artifacts").symlink_to(elsewhere, target_is_directory=True)
+    if case == "stopped":
+        # The authority must not push on behalf of a worker with an unread order.
+        from lu_machinery.fleet_comms import authority
+
+        monkeypatch.setattr(authority, "_load_roster", lambda: (frozenset({TASK}), True))
+        with authority.AuthorityService(root=tmp_path / "plane") as service:
+            service.publish_message(sender="owner", recipients=(TASK,), kind="stop", body="Stop landing")
     record = world.supervise()
+    if case == "stopped":
+        assert record["status"] == "failed" and "STOP_UNREAD" in record["error"]
+        assert not pushes and not run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}")
+        return
     if case.startswith("moved_pr"):
         assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}") == ""
         branch = "moved"
@@ -2707,7 +2732,9 @@ def test_codex_turn_is_never_placed_on_a_peer(world, monkeypatch):
 @pytest.mark.parametrize(("mode", "account"), [
     ("read-only", "a"), ("read-only", "b"), ("workspace-write", "a"), ("workspace-write", "b"), ("orchestrator", "b"),
 ])
-def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe):
+def test_agy_peer_preserves_account_and_delivers(
+    world, local_origin, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe,
+):
     """Defect class: placement-dependent artifact loss, double sandboxing, wrong login or missing inputs."""
     from lu_machinery.agent_runtime import agy_accounts
     from lu_machinery.orchestration import dispatch_isolation
@@ -2735,13 +2762,7 @@ def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, mon
         monkeypatch.setattr(worker.admission, "spawn_supervisor", lambda *a, **kw: (
             spawn(*a, **kw)[0], {"launch_mode": "scope"}))
 
-    remote = tmp_path / "remote.git"
-    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
-    run_git(world.repo, "remote", "set-url", "origin", str(remote))
-    run_git(world.repo, "fetch", "-q", "origin")
-    world.metadata.update(github=str(remote), transport="file")
-    world.hands.origin = str(remote)
-    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    remote = local_origin
     monkeypatch.setattr(git, "_require_public_push", lambda *_: None)  # disposable local bare repository
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
