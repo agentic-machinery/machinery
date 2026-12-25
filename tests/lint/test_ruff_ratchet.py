@@ -615,3 +615,475 @@ def test_local_rule_freezes_existing_sites_once_and_then_only_shrinks(
     baseline.write_text(baseline.read_text(encoding="utf-8").replace('"LU001"\n  ]', "]"), encoding="utf-8")
     assert ratchet.main(args) == 1
     assert "baseline may only shrink" in capsys.readouterr().err
+
+
+def _make_recording_ruff(path: Path, log_path: Path, *, version: str = "0.15.21") -> Path:
+    script = (
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        f"    print('ruff {version}')\n"
+        "    raise SystemExit(0)\n"
+        f"log = pathlib.Path({str(log_path)!r})\n"
+        "existing = json.loads(log.read_text(encoding='utf-8')) if log.exists() else []\n"
+        "existing.append(sys.argv[1:])\n"
+        "log.write_text(json.dumps(existing), encoding='utf-8')\n"
+        "sys.stdout.write('[]')\n"
+        "raise SystemExit(0)\n"
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@_NEEDS_RUFF
+def test_project_config_freezes_refuses_new_and_lowers_baseline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: --project-config fails to enforce a project's own Ruff rules across freeze, new-finding refusal, and pruning."""
+    assert _REAL_RUFF is not None
+    root = tmp_path / "external_project"
+    (root / "src").mkdir(parents=True)
+    (root / "tests").mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n\n'
+        "[tool.ruff.lint]\n"
+        'select = ["F401"]\n\n'
+        "[tool.ruff.lint.per-file-ignores]\n"
+        '"tests/*.py" = ["F401"]\n',
+        encoding="utf-8",
+    )
+    # Two F401 sites (project rule) plus unshielded LU001 and BLE001 sites (machinery-only rules that must not trigger).
+    src_file = root / "src" / "app.py"
+    src_file.write_text(
+        "import os\n"
+        "import sys\n"
+        "\n"
+        "def run(data: dict[str, object]) -> bool:\n"
+        "    ok = data.get('state') in {'ok'}\n"
+        "    try:\n"
+        "        return ok\n"
+        "    except Exception:\n"
+        "        return False\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_app.py").write_text(
+        "import json\n\ndef test_ok() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    baseline = root / "lint" / "ruff_baseline.json"
+    base_args = [
+        "--root",
+        str(root),
+        "--baseline",
+        str(baseline),
+        "--ruff-bin",
+        str(_REAL_RUFF),
+        "--project-config",
+    ]
+
+    # Initial freeze under the project's own rules.
+    assert ratchet.main([*base_args, "--write-baseline", "--allow-initial-write"]) == 0
+    capsys.readouterr()
+    frozen = load_entries(baseline)
+    assert len(frozen) == 2
+    assert {entry.code for entry in frozen} == {"F401"}
+    assert {entry.path for entry in frozen} == {"src/app.py"}
+    payload = json.loads(baseline.read_text(encoding="utf-8"))
+    assert payload["local_rules"] == []
+
+    # Matching check passes.
+    assert ratchet.main(base_args) == 0
+    capsys.readouterr()
+
+    # Commit on git main so shrink-only guard is also exercised for project-config baselines.
+    git = ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+    for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "initial"]):
+        subprocess.run([*git, *cmd], check=True, capture_output=True, timeout=30)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, timeout=30)
+
+    # A new finding under the project's rules is refused by both check and --write-baseline.
+    src_file.write_text("import math\n" + src_file.read_text(encoding="utf-8"), encoding="utf-8")
+    assert ratchet.main(base_args) == 1
+    assert "new F401" in capsys.readouterr().err
+    before_bytes = baseline.read_bytes()
+    assert ratchet.main([*base_args, "--write-baseline"]) == 1
+    assert "new F401" in capsys.readouterr().err
+    assert baseline.read_bytes() == before_bytes
+
+    # Removing one frozen finding fails as stale until --write-baseline lowers the baseline.
+    src_file.write_text(
+        "import os\n"
+        "\n"
+        "def run(data: dict[str, object]) -> bool:\n"
+        "    ok = data.get('state') in {'ok'}\n"
+        "    try:\n"
+        "        return ok\n"
+        "    except Exception:\n"
+        "        return False\n",
+        encoding="utf-8",
+    )
+    assert ratchet.main(base_args) == 1
+    assert "stale baseline F401" in capsys.readouterr().err
+    assert ratchet.main([*base_args, "--write-baseline"]) == 0
+    capsys.readouterr()
+    assert len(load_entries(baseline)) == 1
+    assert ratchet.main(base_args) == 0
+
+
+@_NEEDS_RUFF
+def test_project_config_discovery_precedence_explicit_path_and_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: --project-config breaks Ruff config precedence (.ruff.toml > ruff.toml > pyproject.toml), explicit PATH, cwd default, or scoped pruning."""
+    assert _REAL_RUFF is not None
+    root = tmp_path / "precedence_repo"
+    (root / "src").mkdir(parents=True)
+    (root / "extra").mkdir(parents=True)
+    (root / "src" / "a.py").write_text("import os\nassert True\n", encoding="utf-8")
+    (root / "extra" / "b.py").write_text("import sys\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["S101"]\n', encoding="utf-8")
+    (root / "ruff.toml").write_text('[lint]\nselect = ["F401"]\n', encoding="utf-8")
+    (root / ".ruff.toml").write_text('[lint]\nselect = ["S101", "F401"]\n', encoding="utf-8")
+    custom = root / "custom-ruff.toml"
+    custom.write_text('[lint]\nselect = ["S101"]\n', encoding="utf-8")
+
+    # .ruff.toml wins over ruff.toml and pyproject.toml.
+    found_dot, fatal = ratchet.collect(root, _REAL_RUFF, project_config=True)
+    assert fatal == []
+    assert {item.code for item in found_dot} == {"F401", "S101"}
+
+    # Explicit PATH overrides .ruff.toml.
+    found_custom, fatal = ratchet.collect(root, _REAL_RUFF, project_config=Path("custom-ruff.toml"))
+    assert fatal == []
+    assert {item.code for item in found_custom} == {"S101"}
+
+    # Removing .ruff.toml falls through to ruff.toml (not pyproject.toml).
+    (root / ".ruff.toml").unlink()
+    found_ruff_toml, fatal = ratchet.collect(root, _REAL_RUFF, project_config=True)
+    assert fatal == []
+    assert {item.code for item in found_ruff_toml} == {"F401"}
+
+    # Omitting --root with --project-config defaults to cwd even without lu_machinery/ or tests/.
+    baseline = root / "ruff_baseline.json"
+    monkeypatch.chdir(root)
+    assert (
+        ratchet.main([
+            "--project-config",
+            "--baseline",
+            "ruff_baseline.json",
+            "--ruff-bin",
+            str(_REAL_RUFF),
+            "--write-baseline",
+            "--allow-initial-write",
+        ])
+        == 0
+    )
+    capsys.readouterr()
+    assert len(load_entries(baseline)) == 2
+    assert ratchet.main(["--project-config", "--baseline", "ruff_baseline.json", "--ruff-bin", str(_REAL_RUFF)]) == 0
+
+    # --write-baseline with --targets refuses to drop out-of-scope baseline entries.
+    assert (
+        ratchet.main([
+            "--project-config",
+            "--baseline",
+            "ruff_baseline.json",
+            "--ruff-bin",
+            str(_REAL_RUFF),
+            "--targets",
+            "src",
+            "--write-baseline",
+        ])
+        == 1
+    )
+    assert "out-of-scope entries" in capsys.readouterr().err
+    assert len(load_entries(baseline)) == 2
+
+
+@_NEEDS_RUFF
+def test_without_project_config_preserves_machinery_behavior(tmp_path: Path) -> None:
+    """Defect class: omitting --project-config lets pyproject.toml alter built-in rules or changes this repository's result."""
+    assert _REAL_RUFF is not None
+    # 1. Fixture with a conflicting pyproject.toml must still use machinery's isolated rules + LU001.
+    source = (
+        "import os\n"
+        "\n"
+        "def f(data: dict[str, object]) -> bool:\n"
+        "    ok = data.get('k') in {'v'}\n"
+        "    try:\n"
+        "        return ok\n"
+        "    except Exception:\n"
+        "        return False\n"
+    )
+    root, _baseline = _fixture_tree(tmp_path, prod_source=source)
+    (root / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["F401"]\n', encoding="utf-8")
+
+    default_findings, default_fatal = ratchet.collect(root, _REAL_RUFF)
+    assert default_fatal == []
+    assert {item.code for item in default_findings} == {"BLE001", "LU001"}
+
+    project_findings, project_fatal = ratchet.collect(root, _REAL_RUFF, project_config=True)
+    assert project_fatal == []
+    assert {item.code for item in project_findings} == {"F401"}
+
+    # 2. This repository's own committed baseline still passes identically without --project-config.
+    # Copy the baseline outside repo_root so unrelated origin/main shrink updates do not flake the unit test.
+    repo_root = Path(__file__).resolve().parents[2]
+    baseline_copy = tmp_path / "repo_ruff_baseline.json"
+    shutil.copy2(repo_root / ratchet.BASELINE_PATH, baseline_copy)
+    assert (
+        evaluate(
+            repo_root,
+            baseline_copy,
+            ruff_bin=_REAL_RUFF,
+            targets=["lu_machinery/lint"],
+        )
+        == []
+    )
+
+
+def test_without_project_config_cli_flags_and_targets_guard_unchanged(tmp_path: Path) -> None:
+    """Defect class: omitting --project-config drops --isolated/--select/--ignore flags or weakens --write-baseline --targets refusal."""
+    root, baseline = _fixture_tree(tmp_path, prod_source="def f() -> None:\n    pass\n")
+    (root / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["F401"]\n', encoding="utf-8")
+    write_baseline(baseline, [], ruff_version="0.15.21")
+
+    default_log = tmp_path / "default_argv.json"
+    fake_default = _make_recording_ruff(tmp_path / "ruff_default", default_log)
+    assert ratchet.main(["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(fake_default)]) == 0
+    default_calls = json.loads(default_log.read_text(encoding="utf-8"))
+    assert len(default_calls) == 1
+    assert "--isolated" in default_calls[0]
+    assert "--select" in default_calls[0]
+    assert "--ignore" in default_calls[0]
+    assert "--config" not in default_calls[0]
+
+    project_log = tmp_path / "project_argv.json"
+    fake_project = _make_recording_ruff(tmp_path / "ruff_project", project_log)
+    assert (
+        ratchet.main([
+            "--root",
+            str(root),
+            "--baseline",
+            str(baseline),
+            "--ruff-bin",
+            str(fake_project),
+            "--project-config",
+        ])
+        == 0
+    )
+    project_calls = json.loads(project_log.read_text(encoding="utf-8"))
+    assert len(project_calls) == 1
+    assert "--config" in project_calls[0]
+    assert "--no-fix" in project_calls[0]
+    assert "--no-fix-only" in project_calls[0]
+    assert str((root / "pyproject.toml").resolve()) in project_calls[0]
+    assert project_calls[0][-1] == "."
+    assert "--isolated" not in project_calls[0]
+    assert "--select" not in project_calls[0]
+    assert "--ignore" not in project_calls[0]
+    assert "--target-version" not in project_calls[0]
+
+    # Without --project-config, --write-baseline + --targets remains a CLI error.
+    with pytest.raises(SystemExit) as exc_info:
+        ratchet.main([
+            "--root",
+            str(root),
+            "--baseline",
+            str(baseline),
+            "--ruff-bin",
+            str(fake_default),
+            "--targets",
+            "lu_machinery",
+            "--write-baseline",
+        ])
+    assert exc_info.value.code == 2
+
+
+def test_project_config_missing_or_unreadable_fails_with_clear_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: missing, malformed, table-less, or unreadable project config passes silently instead of exiting 1."""
+    fake_ruff = _make_fake_ruff(tmp_path / "ruff", diagnostics=[])
+
+    # 1. No config file at all.
+    empty_root = tmp_path / "empty_repo"
+    empty_root.mkdir()
+    baseline = empty_root / "baseline.json"
+    write_baseline(baseline, [], ruff_version="0.15.21")
+    rc = ratchet.main(["--root", str(empty_root), "--baseline", str(baseline), "--ruff-bin", str(fake_ruff), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "no project Ruff configuration found" in err
+
+    # 2. pyproject.toml without [tool.ruff].
+    no_table_root = tmp_path / "no_table_repo"
+    no_table_root.mkdir()
+    (no_table_root / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    no_table_base = no_table_root / "baseline.json"
+    write_baseline(no_table_base, [], ruff_version="0.15.21")
+    rc = ratchet.main(["--root", str(no_table_root), "--baseline", str(no_table_base), "--ruff-bin", str(fake_ruff), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "no project Ruff configuration found" in err
+
+    # Explicit pyproject.toml without [tool.ruff] also fails with a clear message.
+    rc = ratchet.main([
+        "--root",
+        str(no_table_root),
+        "--baseline",
+        str(no_table_base),
+        "--ruff-bin",
+        str(fake_ruff),
+        "--project-config",
+        "pyproject.toml",
+    ])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "no [tool.ruff] table" in err
+
+    # 3. Malformed TOML in .ruff.toml must NOT silently fall through to a valid pyproject.toml.
+    bad_toml_root = tmp_path / "bad_toml_repo"
+    bad_toml_root.mkdir()
+    (bad_toml_root / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["F401"]\n', encoding="utf-8")
+    (bad_toml_root / ".ruff.toml").write_text("[lint\nselect = ['F401']\n", encoding="utf-8")
+    bad_toml_base = bad_toml_root / "baseline.json"
+    write_baseline(bad_toml_base, [], ruff_version="0.15.21")
+    rc = ratchet.main(["--root", str(bad_toml_root), "--baseline", str(bad_toml_base), "--ruff-bin", str(fake_ruff), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "invalid TOML" in err
+
+    # 4. Non-UTF-8 bytes in ruff.toml.
+    bad_utf8_root = tmp_path / "bad_utf8_repo"
+    bad_utf8_root.mkdir()
+    (bad_utf8_root / "ruff.toml").write_bytes(b"\xff\xfe[lint]\n")
+    bad_utf8_base = bad_utf8_root / "baseline.json"
+    write_baseline(bad_utf8_base, [], ruff_version="0.15.21")
+    rc = ratchet.main(["--root", str(bad_utf8_root), "--baseline", str(bad_utf8_base), "--ruff-bin", str(fake_ruff), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "UTF-8" in err
+
+    # 5. Missing explicit path, empty path, directory path, and broken symlink.
+    rc = ratchet.main(["--root", str(empty_root), "--baseline", str(baseline), "--ruff-bin", str(fake_ruff), "--project-config", "missing.toml"])
+    assert rc == 1
+    assert "does not exist" in capsys.readouterr().err
+
+    rc = ratchet.main(["--root", str(empty_root), "--baseline", str(baseline), "--ruff-bin", str(fake_ruff), "--project-config", ""])
+    assert rc == 1
+    assert "must not be empty" in capsys.readouterr().err
+
+    dir_cfg = empty_root / "cfg_dir"
+    dir_cfg.mkdir()
+    rc = ratchet.main(["--root", str(empty_root), "--baseline", str(baseline), "--ruff-bin", str(fake_ruff), "--project-config", "cfg_dir"])
+    assert rc == 1
+    assert "not a regular file" in capsys.readouterr().err
+
+    broken_root = tmp_path / "broken_symlink_repo"
+    broken_root.mkdir()
+    (broken_root / "ruff.toml").symlink_to(broken_root / "target_missing.toml")
+    broken_base = broken_root / "baseline.json"
+    write_baseline(broken_base, [], ruff_version="0.15.21")
+    rc = ratchet.main(["--root", str(broken_root), "--baseline", str(broken_base), "--ruff-bin", str(fake_ruff), "--project-config"])
+    assert rc == 1
+    assert "broken symlink" in capsys.readouterr().err
+
+    # 6. Unreadable file permissions (non-root).
+    if os.geteuid() != 0:
+        unreadable_root = tmp_path / "unreadable_repo"
+        unreadable_root.mkdir()
+        cfg = unreadable_root / "ruff.toml"
+        cfg.write_text('[lint]\nselect = ["F401"]\n', encoding="utf-8")
+        cfg.chmod(0o000)
+        unreadable_base = unreadable_root / "baseline.json"
+        write_baseline(unreadable_base, [], ruff_version="0.15.21")
+        try:
+            rc = ratchet.main([
+                "--root",
+                str(unreadable_root),
+                "--baseline",
+                str(unreadable_base),
+                "--ruff-bin",
+                str(fake_ruff),
+                "--project-config",
+            ])
+            assert rc == 1
+            assert "cannot read project Ruff config" in capsys.readouterr().err
+        finally:
+            cfg.chmod(0o600)
+
+
+@_NEEDS_RUFF
+def test_project_config_invalid_ruff_schema_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: syntactically valid TOML with an unknown Ruff option fails silently instead of exiting 1."""
+    assert _REAL_RUFF is not None
+    root = tmp_path / "bad_ruff_schema"
+    root.mkdir()
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "ruff.toml").write_text("not-a-valid-ruff-setting = true\n", encoding="utf-8")
+    baseline = root / "baseline.json"
+    write_baseline(baseline, [], ruff_version="0.15.21")
+
+    rc = ratchet.main(["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(_REAL_RUFF), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "ruff failed on ." in err
+
+
+@_NEEDS_RUFF
+@pytest.mark.parametrize("fix_setting", ["fix = true", "fix-only = true"])
+def test_project_config_disables_config_fix_settings(
+    tmp_path: Path,
+    fix_setting: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: project config with fix=true or fix-only=true rewrites source files and lets a new finding pass."""
+    assert _REAL_RUFF is not None
+    root = tmp_path / "autofix_repo"
+    root.mkdir()
+    (root / "ruff.toml").write_text(f'{fix_setting}\n[lint]\nselect = ["F401"]\n', encoding="utf-8")
+    src = root / "app.py"
+    original = "import os\nx = 1\n"
+    src.write_text(original, encoding="utf-8")
+    baseline = root / "baseline.json"
+    write_baseline(baseline, [], ruff_version="0.15.21")
+
+    rc = ratchet.main(["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(_REAL_RUFF), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "new F401" in err
+    assert src.read_text(encoding="utf-8") == original
+
+
+def test_notebook_diagnostic_fails_closed(tmp_path: Path) -> None:
+    """Defect class: notebook (.ipynb) cell-relative row hashes an unrelated JSON line and allows silent violation swaps."""
+    root = tmp_path / "nb_repo"
+    root.mkdir()
+    nb = root / "demo.ipynb"
+    nb.write_text('{"cells": [{"cell_type": "code", "source": ["import os\\n"]}]}\n', encoding="utf-8")
+    (root / "ruff.toml").write_text('[lint]\nselect = ["F401"]\n', encoding="utf-8")
+    baseline = root / "baseline.json"
+    write_baseline(baseline, [], ruff_version="0.15.21", local_rules=())
+    fake_ruff = _make_fake_ruff(
+        tmp_path / "ruff_nb",
+        diagnostics=[{
+            "cell": 1,
+            "code": "F401",
+            "filename": str(nb),
+            "location": {"row": 1, "column": 8},
+            "message": "`os` imported but unused",
+        }],
+    )
+
+    violations = evaluate(root, baseline, ruff_bin=fake_ruff, project_config=True)
+    assert len(violations) == 1
+    assert "notebook (.ipynb) diagnostics are not supported" in violations[0]
