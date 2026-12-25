@@ -1943,13 +1943,14 @@ def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", "")
     reply, _ = peer.call("codex_logins")
-    sub, other = reply["accounts"]
+    sub, other, *claude = reply["accounts"]
+    assert [row["account"] for row in claude] == ["a", "b"]
     assert (sub["account"], sub["code"], type(sub["since"])) == ("sub", "codex_account_login_unreadable", int)
     assert "secret" not in json.dumps(reply) and str(tmp_path) not in json.dumps(reply)
 
     hands = SshHands.__new__(SshHands)
     monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
-    assert hands.codex_logins(timeout=1) == [sub, other]
+    assert hands.codex_logins(timeout=1) == [sub, other, *claude]
     for bad in ({"since": "1"}, {"since": True}, {"since": 10**11}, {"account": "someone"}, {"ends_at": "soon"},
                 {"ends_at": "2026-02-30T00:00:00Z"}, {"ends_at": "2026-02-03T00:00:00"}, {"code": "a b"}, {"path": "/x"}, None):
         accounts = [{**sub, "code": f"code_{n}"} for n in range(9)] if bad is None else [{**sub, **bad}]
@@ -2405,3 +2406,24 @@ def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatc
     assert f"task_input_refused: {code}" in capsys.readouterr().err
     assert "task_inputs" not in json.loads(record.read_text())
     assert case == "settled_meanwhile" or not inputs.exists() or not list(inputs.iterdir())
+
+
+def test_peer_reports_both_claude_accounts_without_exposing_login_data(
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: the peer drops Claude or the reader accepts arbitrary credential fields."""
+    from lu_machinery.agent_runtime import codex_accounts
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", "")
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", "")
+    monkeypatch.setattr(codex_accounts, "login_report", lambda label: [])
+    reply, _ = peer.call("codex_logins")
+    hands = SshHands.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
+    rows = hands.codex_logins(timeout=1)
+    assert [r["account"] for r in rows] == ["a", "b"]
+    assert all(row["code"] and set(row) == {"account", "code", "since", "ends_at"} for row in rows)
+    rows[0]["accessToken"] = "fixture"
+    with pytest.raises(pl.HandsReplyLost):
+        hands.codex_logins(timeout=1)

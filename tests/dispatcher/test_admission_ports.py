@@ -968,3 +968,129 @@ def test_short_rules_never_skip_content_or_verification(tmp_path, monkeypatch, c
     else:
         record, = tasks.glob("*.json")
         assert json.loads(record.read_text())["refusal_reason"] == "short_rules_" + reason
+
+
+_EXPIRED = "Failed to authenticate: OAuth session expired and could not be refreshed"
+_WARNING = 'strict mode: missing type "object"'
+
+
+def _failed_stream(*events, **fields):
+    result = {"type": "result", "subtype": "success", "is_error": True, "result": _EXPIRED,
+              "usage": {"input_tokens": 0, "output_tokens": 0}, "modelUsage": {}, "total_cost_usd": 0, **fields}
+    return "\n".join(map(json.dumps, [*events, result]))
+
+
+@pytest.mark.parametrize("worked,repaired", [(False, False), (False, True), (True, False)])
+def test_expired_login_rechecks_admission_once_and_never_replays_work(headroom_box, monkeypatch, worked, repaired):
+    """Defect class: the same stale invocation runs twice, work is repeated, or a stderr warning hides expiry."""
+
+    admissions = []
+
+    def admit(spec, invocation):
+        admissions.append(spec.claude_account)
+        if repaired and len(admissions) == 2:
+            return invocation
+        activity = [{"type": "tool_progress"}] if worked else []
+        script = f"import sys; print({_WARNING!r},file=sys.stderr); print({_failed_stream(*activity)!r}); sys.exit(1)"
+        return Invocation([sys.executable, "-c", script], None, invocation.env, None)
+
+    monkeypatch.setattr(admission, "claude_launch", admit)
+    record = headroom_box.supervise("b")
+    assert admissions == ["b"] * (1 if worked else 2)
+    assert record["status"] == ("done" if repaired else "failed")
+    if not repaired:
+        assert _EXPIRED in record["error"] and _WARNING not in record["error"]
+
+
+def test_placed_claude_failure_reports_expiry_without_echoing_stderr(tmp_path):
+    """Defect class: placement appends strict-mode noise to a generic exit and loses the authentication cause."""
+    output = {"stdout": _failed_stream().encode(), "stderr": _WARNING.encode()}
+    failures = []
+    run = SimpleNamespace(imported_output=lambda n, name: output.get(name),
+                          abandon=lambda status, error: failures.append((status, error)))
+    spec = TaskSpec("peer", "claude", "m", None, "read-only", tmp_path, tmp_path / "p", tmp_path / "f", "b")
+    worker._settle_placed_provider(run, spec, {}, SimpleNamespace(n=2, returncode=1),
+                                   tmp_path / "stdout", tmp_path / "stderr", None)
+    assert failures[0][0] == "failed" and _EXPIRED in failures[0][1] and _WARNING not in failures[0][1]
+
+
+def test_retry_needs_an_unambiguous_prework_claude_expiry():
+    """Defect class: a partial, malformed, already charged or ordinary model answer is replayed."""
+    from lu_machinery.dispatcher.providers import claude
+
+    first = _failed_stream()
+    for stream in (first + "\n{}", "bad\n" + first, first + "\n" + first, _failed_stream(total_cost_usd=1),
+                   _failed_stream(usage={"server_tool_use": {"future_requests": 1}}),
+                   _failed_stream(usage={"input_tokens": 1}), _failed_stream(modelUsage={"other": {}}),
+                   _failed_stream({"type": "assistant", "message": {"model": "claude-opus-5-6"}}),
+                   _failed_stream({"type": "user", "message": {"content": [{"type": "tool_result"}]}}),
+                   _failed_stream(is_error=False), _failed_stream(result="some other error")):
+        parsed = claude.parse(stream, _EXPIRED, 1, None)
+        assert not getattr(parsed, "retry_login", False)
+    first = _failed_stream(usage={"input_tokens": 0, "output_tokens": 0, "iterations": [], "speed": "standard"})
+    parsed = claude.parse(first, _WARNING, 1, None, output_schema={"type": "object"})
+    assert getattr(parsed, "retry_login", False) and parsed.text is None
+
+
+def test_confined_login_has_no_renewal_key_and_guard_still_binds_access(accounts, monkeypatch, tmp_path):  # noqa: F811
+    """Defect class: the boundary mounts a renewable login or its projection breaks the exact access-token guard."""
+    from lu_machinery.agent_runtime import env_sanitize
+    from lu_machinery.dispatcher import write_boundary
+
+    spec, invocation = _labelled(accounts, monkeypatch, mode="read-only")
+    invocation.env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
+    admitted = worker._admit_invocation(spec, invocation, {})
+    args = SimpleNamespace(claude_login=str(accounts.config_dir), worktree=spec.worktree, scratch=tmp_path, mode=spec.mode)
+    boundary = write_boundary._Boundary(args, {})
+    projection, _ = boundary._claude_login(accounts.home, spec.worktree)
+    file = projection[0] / ".credentials.json"
+    assert file.exists()
+    credential = json.loads(file.read_text())
+    assert "refreshToken" not in credential["claudeAiOauth"]
+    assert credential["claudeAiOauth"]["accessToken"] == accounts.bound_token
+    assert "--credential" not in write_boundary.launcher(spec, admitted, tmp_path / "task.json")
+    accounts.config_dir.rename(tmp_path / "original")
+    projection[0].rename(accounts.config_dir)
+    command = dict(cwd=spec.worktree, env=admitted.env, input=admitted.stdin, capture_output=True, timeout=30)
+    assert subprocess.run(admitted.argv, check=False, **command).returncode == 0
+    credential["claudeAiOauth"]["accessToken"] = accounts.default_token
+    _private_json(accounts.config_dir / ".credentials.json", credential)
+    assert subprocess.run(admitted.argv, check=False, **command).returncode == env_sanitize.CLAUDE_LAUNCH_GUARD_EXIT
+
+
+@pytest.mark.parametrize("label", ["a", "b"])
+def test_writer_uses_only_selected_access_for_cli_auth(accounts, monkeypatch, label):  # noqa: F811
+    """Defect class: an unconfined writer invokes Claude's automatic token exchange."""
+    spec, invocation = _labelled(accounts, monkeypatch, label=label)
+    admitted = worker._admit_invocation(spec, invocation, {})
+    expected = accounts.default_token if label == "a" else accounts.bound_token
+    assert admitted.env.get("CLAUDE_CODE_OAUTH_TOKEN") == expected
+    assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in admitted.env
+    assert expected not in repr(admitted.argv)
+
+
+def test_placed_expiry_relaunches_once_on_the_same_peer(tmp_path, monkeypatch):
+    """Defect class: the sealed no-work expiry ends a peer run or gives the next launch its own retry budget."""
+    starts, failures = [], []
+    state = {"h": "c" * 24, "status": "running", "launches": {}}
+
+    def start(n, digest):
+        starts.append((n, digest))
+        return SimpleNamespace(n=n, returncode=1)
+
+    def abandon(status, message):
+        state["status"] = status
+        failures.append(message)
+
+    run = SimpleNamespace(prepare=lambda data: True, hands=object(), settings=SimpleNamespace(upload_budget_bytes=512),
+                          read=lambda: state, start=start, cancel_marked=lambda: False, abandon=abandon,
+                          imported_output=lambda n, name: {"stdout": _failed_stream().encode()}.get(name))
+    monkeypatch.setattr(worker.placement, "launch_blobs", lambda *_a, **_kw: {"prompt": b"test"})
+    monkeypatch.setattr(worker.placement, "upload", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.store, "replace", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: None)
+    spec = TaskSpec("peer", "claude", "m", None, "read-only", tmp_path, tmp_path / "p", tmp_path / "f", "b")
+    worker._supervise_placed_provider(run, spec, {"placement_prepare": {}}, tmp_path / "task",
+                                     tmp_path / "stdout", tmp_path / "stderr", 100, None, lambda: False)
+    assert [n for n, _ in starts] == [1, 2] and starts[0][1] == starts[1][1]
+    assert len(failures) == 1 and _EXPIRED in failures[0]

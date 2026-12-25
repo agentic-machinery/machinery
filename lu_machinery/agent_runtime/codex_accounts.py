@@ -1,4 +1,4 @@
-"""Labelled Codex homes, the proof that their sign-ins work, and the one owner that renews them.
+"""Labelled Codex and Claude homes, the proof that their sign-ins work, and the one owner that renews them.
 
 Bindings contain locations and budget, never credentials. ``python -m lu_machinery.agent_runtime.codex_accounts renew``
 is the only process that renews a login: a Codex renewal key works once, so a renewal in a disposable copy, in a sandbox
@@ -32,6 +32,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 
+from lu_machinery.agent_runtime import attempt_boundary as claude
 from lu_machinery.agent_runtime.attempt_boundary import (
     ClaudeAccountRefused,
     _read_private_bytes,
@@ -622,9 +623,16 @@ def _is_renewal(before: bytes, after: bytes) -> bool:
 
 
 def _attempt(key: str, group: int, directory: str) -> dict[str, Any]:
-    """The record of a key, by its digest, the process group of the Codex that gets it, and that Codex's own home."""
+    """Journal a key digest, owner (Codex process group or Claude lock holder) and private recovery folder."""
     return {"key": key, "group": group, "directory": directory,
             "sum": hashlib.sha256(f"{key} {group} {directory}".encode()).hexdigest()}
+
+
+def _record_attempt(lock: int, attempt: dict[str, Any]) -> None:
+    from lu_machinery.dispatcher.write_boundary import _replace_below
+
+    _replace_below(lock, _ATTEMPT_FILE, json.dumps(attempt).encode())
+    os.fsync(lock)
 
 
 def _last_attempt(home: Path) -> dict[str, Any] | None:
@@ -711,8 +719,6 @@ def renew_codex_login(label: object, environ: Mapping[str, str] | None = None) -
 
 
 def _renew_locked(lock: int, home: Path) -> bool:
-    from lu_machinery.dispatcher.write_boundary import _replace_below
-
     version, current = _login_version(home), _login(home)
     left = _login_end(current) - time.time()
     if left > RENEW_BEFORE_S:
@@ -738,8 +744,7 @@ def _renew_locked(lock: int, home: Path) -> bool:
         nonlocal attempt
         attempt = _attempt(key, group, own.name)
         try:
-            _replace_below(lock, _ATTEMPT_FILE, json.dumps(attempt).encode())
-            os.fsync(lock)
+            _record_attempt(lock, attempt)
         except OSError:  # nothing is sent now, so nothing may say that it was
             attempt = None
             (home / _ATTEMPT_FILE).unlink(missing_ok=True)
@@ -776,19 +781,170 @@ def _renewal_round(label: str) -> tuple[dict[str, Any], bool]:
     return {**report[0], "renewed": renewed, "renewal": problem}, problem not in named
 
 
+# An eight-hour login should cover a six-hour dispatch even just before the next ten-minute tick.
+_CLAUDE_RENEW_BEFORE_S = 6.5 * 3600  # not-a-parameter: six hours plus three timer ticks
+_CLAUDE_FILE = ".credentials.json"
+
+
+def _claude_record(directory: int) -> dict:
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    try:
+        selected = claude._claude_oauth_state(Path(_CLAUDE_FILE), dir_fd=directory)
+    except ReviewIsolationError as exc:
+        suffix = str(exc).removeprefix("attempt_claude_auth_")
+        raise ClaudeAccountRefused(f"claude_account_credentials_{suffix}") from None
+    if selected is None:
+        raise ClaudeAccountRefused("claude_account_credentials_missing")
+    return selected[2]
+
+
+def _claude_owner(label: str, directory: int) -> dict:
+    """The default account is recorded beside its home. A labelled one must pass the launch gates."""
+    if label == claude.DEFAULT_CLAUDE_ACCOUNT:
+        claude.refuse_claude_machine_policy()
+        claude._refuse_profile_store(os.environ)
+        data = _read_private_json(Path.home() / ".claude.json", limit=claude._CLAUDE_GLOBAL_CONFIG_MAX_BYTES,
+                                  code="claude_account_config")
+        account = data.get("oauthAccount") if isinstance(data, dict) else None
+        if not isinstance(account, dict) or not claude._CLAUDE_ACCOUNT_UUID_RE.fullmatch(str(account.get("accountUuid"))):
+            raise ClaudeAccountRefused("claude_account_unverified")
+        return account
+    binding = claude.load_claude_account_binding(label)
+    if (not os.path.samestat(os.fstat(directory), binding.config_dir.stat())
+            or claude._claude_config_account_uuid(Path.home() / ".claude.json") == binding.account_uuid):
+        raise ClaudeAccountRefused("claude_account_unverified")
+    return claude._refuse_claude_launch(directory, binding.account_uuid, os.environ)
+
+
+def _prove_claude_login(record: dict, account: dict) -> None:
+    owner, organization = claude._claude_selected_identity(record["accessToken"], distinguish_rejection=True)
+    if owner != account["accountUuid"]:
+        raise ClaudeAccountRefused("claude_account_unverified")
+    claude._refuse_non_consumer_plan(organization, record, account)
+
+
+def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, current: dict, *, renew: bool) -> dict:
+    """Use the same lock, journal and private recovery folder as Codex. Never send an uncertain key again."""
+    from lu_machinery.agent_runtime.adapters.claude import _default_claude_bin
+    from lu_machinery.dispatcher.write_boundary import _replace_below
+
+    key, scopes = current.get("refreshToken"), current.get("scopes")
+    if (not isinstance(key, str) or not 0 < len(key) <= 8192 or not key.isprintable() or not key.strip()
+            or not isinstance(scopes, list) or not scopes
+            or not all(isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9_:.-]+", s) for s in scopes)):
+        raise ClaudeAccountRefused("claude_account_renewal_failed")
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    last = _last_attempt(home)
+    if last and last["key"] == digest:
+        own = home / last["directory"]
+        if not renew:
+            raise ClaudeAccountRefused("claude_account_renewal_unknown")
+    else:
+        if not renew:
+            if current["expiresAt"] / 1000 - time.time() < _CLAUDE_RENEW_BEFORE_S - 1800:
+                raise ClaudeAccountRefused("claude_account_renewal_late")
+            return current
+        if current["expiresAt"] / 1000 > time.time():
+            _prove_claude_login(current, account)
+        program = _default_claude_bin()
+        if not program:
+            raise ClaudeAccountRefused("claude_account_renewal_failed")
+        own = Path(tempfile.mkdtemp(prefix=_RENEWAL_DIR, dir=home))
+        _record_attempt(lock, _attempt(digest, os.getpid(), own.name))
+        if not claude._run_claude_renewal(program, own, key, " ".join(scopes), lock):
+            # Popen could not start the program. There is no exchange to recover.
+            os.unlink(_ATTEMPT_FILE, dir_fd=lock)
+            shutil.rmtree(own, ignore_errors=True)
+            raise ClaudeAccountRefused("claude_account_renewal_failed")
+    try:
+        with claude._open_claude_directory(own) as source:
+            replacement = _claude_record(source)
+    except ClaudeAccountRefused:
+        raise ClaudeAccountRefused("claude_account_renewal_unknown") from None
+    if (replacement["expiresAt"] <= max(current["expiresAt"], time.time() * 1000)
+            or replacement["accessToken"] == current["accessToken"]
+            or not isinstance(replacement.get("refreshToken"), str) or not replacement["refreshToken"].strip()
+            or len(replacement["refreshToken"]) > 8192 or not replacement["refreshToken"].isprintable()
+            or replacement["refreshToken"] == key or replacement.get("subscriptionType") != current.get("subscriptionType")
+            or not isinstance(replacement.get("scopes"), list) or not all(isinstance(s, str) for s in replacement["scopes"])
+            or set(replacement["scopes"]) != set(scopes)):
+        raise ClaudeAccountRefused("claude_account_renewal_refused")
+    _prove_claude_login(replacement, account)
+    if _claude_owner(label, lock) != account:
+        raise ClaudeAccountRefused("claude_account_renewal_refused")
+    data = _read_private_json(Path(_CLAUDE_FILE), dir_fd=lock, limit=65536, code="claude_account_credentials")
+    if not isinstance(data, dict) or data.get("claudeAiOauth") != current:
+        raise ClaudeAccountRefused("claude_account_renewal_refused")
+    data["claudeAiOauth"] = replacement
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    if len(encoded) > 65536:
+        raise ClaudeAccountRefused("claude_account_renewal_refused")
+    _replace_below(lock, _CLAUDE_FILE, encoded)
+    os.fsync(lock)
+    shutil.rmtree(own, ignore_errors=True)
+    return replacement
+
+
+def _claude_round(label: str, *, renew: bool) -> tuple[dict[str, Any], bool]:
+    """One checked Claude login. The peer sends only a label, dates and a closed refusal code."""
+    code, end, renewed, since = None, None, False, None
+    try:
+        home = (Path.home() / ".claude" if label == claude.DEFAULT_CLAUDE_ACCOUNT
+                else claude.load_claude_account_binding(label).config_dir)
+        with claude._open_claude_directory(home) as directory, _login_lock(home) as lock:
+            if not os.path.samestat(os.fstat(directory), os.fstat(lock)):
+                raise ClaudeAccountRefused("claude_account_config_dir_unavailable")
+            since = _changed_at(home / _CLAUDE_FILE)
+            current = _claude_record(lock)
+            end = current["expiresAt"] / 1000
+            account = _claude_owner(label, lock)
+            if not renew and end <= time.time():
+                raise ClaudeAccountRefused("claude_account_credentials_expired")
+            # A recovered exchange can have invalidated the old access token. Prove the
+            # replacement directly, before asking anything of the account it supersedes.
+            if not renew or end - time.time() > _CLAUDE_RENEW_BEFORE_S:
+                _prove_claude_login(current, account)
+            if end - time.time() <= _CLAUDE_RENEW_BEFORE_S:
+                new = _exchange_claude_login(home, lock, label, account, current, renew=renew)
+                renewed = new is not current
+                end = new["expiresAt"] / 1000
+    except ClaudeAccountRefused as exc:
+        code = exc.code
+    except (CodexAccountRefused, OSError, ValueError, OverflowError, RecursionError):
+        code = "claude_account_renewal_failed"
+    if end is not None and end <= time.time():
+        code = "claude_account_credentials_expired"
+    ends_at = None
+    if end is not None:
+        try:
+            ends_at = datetime.fromtimestamp(end, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (ValueError, OSError, OverflowError):
+            code = "claude_account_credentials_invalid"
+    return {"account": label, "ends_at": ends_at, "code": code,
+            "since": int(since) if since and code else None}, renewed
+
+
+def claude_login_report(label: str) -> list[dict[str, Any]]:
+    return [_claude_round(label, renew=False)[0]]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.agent_runtime.codex_accounts", formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Renew this server's Codex subscription logins ahead of time and check that the provider accepts them.\n"
+        description="Renew this server's Claude and Codex subscription logins ahead of time and check that the provider accepts them.\n"
                     "For a timer, as the user who owns the logins. Never try it on a login whose owner did not agree.",
         epilog="Example: .venv/bin/python -m lu_machinery.agent_runtime.codex_accounts renew\n"
                "Outputs: one JSON object with a row per account, never a credential. It may replace a login by its renewal.\n"
                "Exit codes: 0 all is well, or main's Monitor finds and tells what is wrong; 1 a renewal could not start.\n"
                "Related: docs/runbooks/account-watch.md, section Codex sign-ins.")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("renew", help="renew each login that ends within seven days; run it every ten minutes")
+    commands.add_parser("renew", help="renew due Claude and Codex logins; run it every ten minutes")
     parser.parse_args(argv)
     rounds = [_renewal_round(label) for label in CODEX_SUBSCRIPTION_ACCOUNTS]
+    for label in claude.CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
+        row, renewed = _claude_round(label, renew=True)
+        rounds.append(({**row, "renewed": renewed, "renewal": row["code"]}, row["code"] == "claude_account_renewal_failed"))
     print(json.dumps({"accounts": [row for row, _ in rounds]}))
     return int(any(failed for _, failed in rounds))
 

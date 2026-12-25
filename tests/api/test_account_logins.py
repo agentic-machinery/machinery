@@ -1006,3 +1006,22 @@ def test_subscriptions_cli_prints_every_account_without_the_api(usage_files):
     rows = _accounts(json.loads(as_json))
     assert rows["Claude a"]["weekly"] == {"status": "unknown", "reason": "no_reading"}
     assert "Muse" not in rows
+
+
+def test_dead_claude_logins_on_either_server_alarm_once_and_clear(fleet, monkeypatch):
+    """Defect class: the peer is missing, a dead login looks usable, or an account's recovery is never noticed."""
+    rejected = "claude_account_login_rejected"
+    dead = "claude_account_credentials_expired"
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {
+        "account": f"Claude {label}", "provider": "claude", "logged_in": label == "a",
+        "error": None if label == "a" else dead, "expires_at": END})
+    fleet.servers["peer-x"] = [_login(rejected, 8, "a"), _login(account="b"), _login()]
+    assert [fleet.run(), fleet.run()] == [2, 2]
+    assert ("peer-x", "Claude a", False, END, rejected) in fleet.shown()
+    assert ("peer-x", "Claude b", True, END, None) in fleet.shown()
+    assert {row["account"] for row in account_logins.needed_sign_ins()[1]} == {"Claude a", "Claude b"}
+    assert any("Claude a on server peer-x" in message for _, message in fleet.sent)
+    assert any("Claude b on server main" in message for _, message in fleet.sent)
+    fleet.servers["peer-x"] = [_login(account="a"), _login(account="b")]
+    assert fleet.run() == 2
+    assert [row["account"] for row in account_logins.needed_sign_ins()[1]] == ["Claude b"]

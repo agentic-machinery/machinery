@@ -6,7 +6,7 @@ labelled launch). A Codex subscription label is signed in only when the
 provider accepted its login (``codex_accounts.login_report``): ``codex login
 status`` says "Logged in" for any login file, an ended one too. An ended, rejected
 or missing login is signed out; one that could not be checked is unknown.
-After the probes, each refresh asks every placement server for its Codex logins
+After the probes, each refresh asks every placement server for its Claude and Codex logins
 (``codex_logins``). These answers and main's own feed the page (``servers``), the
 Monitor's first line (``needed_sign_ins``) and the alarms (``_raise_alarms``).
 AGY reads the account quota response from ``agy usage --json``. Grok reads the
@@ -103,8 +103,13 @@ _MAX_BANKED_COUNT = 999
 # Display names: account a/b, the names the usage rows use.
 _CLAUDE_NAMES = {DEFAULT_CLAUDE_ACCOUNT: "Claude a", "b": "Claude b"}
 _CODEX_NAMES = {DEFAULT_CODEX_ACCOUNT: "Codex a", "b-sub": "Codex b"}
+_LOGIN_NAMES = {**_CODEX_NAMES, **_CLAUDE_NAMES}
+_CLAUDE_SIGNED_OUT = {"claude_account_credentials_expired", "claude_account_credentials_missing",
+                      "claude_account_login_rejected", "claude_account_config_dir_missing"}
+_CLAUDE_SIGN_IN = _CLAUDE_SIGNED_OUT | {"claude_account_renewal_unknown", "claude_account_renewal_refused"}
+_ABSENT = NOT_HERE_CODES | {"claude_account_binding_missing"}
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
-_SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server checks two logins, about a second each
+_SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server checks four logins, about a second each
 _PUBLISH_TIMEOUT_S = 60.0  # not-a-parameter: one local command
 _SERVER_SILENT = "codex_account_server_silent"
 _NOT_CHECKED = "codex_account_login_unverified"
@@ -274,6 +279,16 @@ def _claude_row(label: str) -> dict[str, Any]:
     return row
 
 
+def _login_row(login: Mapping[str, Any]) -> dict[str, Any]:
+    if login["account"] not in _CLAUDE_NAMES:
+        return _codex_row(login)
+    code = login["code"]
+    works = code is None or (code.startswith("claude_account_renewal_") and login["ends_at"] is not None)
+    return {"account": _CLAUDE_NAMES[login["account"]], "provider": "claude",
+            "logged_in": True if works else False if code in _CLAUDE_SIGNED_OUT else None,
+            "error": code, "expires_at": login["ends_at"], "expiry_reported": login["ends_at"] is not None}
+
+
 def _codex_row(login: Mapping[str, Any]) -> dict[str, Any]:
     """A ``login_report`` row as the page shows it. A login whose renewal has a problem still works."""
     code = login["code"]
@@ -347,12 +362,21 @@ def _native_row(
 
 def _probe_all(logins: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """A row per account; ``logins`` gets what each ``login_report`` said, so that nobody asks the provider again."""
+    def claude(label: str) -> dict[str, Any]:
+        row = _claude_row(label)
+        code = row.get("error")
+        if row.get("logged_in") is False and not code:
+            code = "claude_account_credentials_missing"
+        report = {"account": label, "code": code, "ends_at": row.get("expires_at"), "since": None}
+        logins[label] = [report]
+        return {**row, **_login_row(report)} if code else row
+
     def codex(label: str) -> dict[str, Any]:
         logins[label] = login_report(label)
         return _codex_row(logins[label][0])  # the gravest thing about it
 
     probes: list[Callable[[], dict[str, Any]]] = [
-        *(lambda label=label: _claude_row(label) for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
+        *(lambda label=label: claude(label) for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
         *(lambda label=label: codex(label) for label in CODEX_SUBSCRIPTION_ACCOUNTS),
         lambda: _native_row("AGY", ("agy", "usage", "--json"), "AGY_APP_DATA_DIR", _agy_login),
         lambda: _native_row("Grok", ("grok", "models"), "GROK_HOME", _grok_login),
@@ -396,16 +420,17 @@ def _server_answers() -> dict[str, list[dict[str, Any]]]:
 
 def _expected(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """``rows`` without the accounts that ``server`` never had. One that it had and no longer has is a problem."""
-    _had.update((server, row["account"]) for row in rows if row["account"] and row["code"] not in NOT_HERE_CODES)
-    return [row for row in rows if row["code"] not in NOT_HERE_CODES or (server, row["account"]) in _had]
+    _had.update((server, row["account"]) for row in rows if row["account"] and row["code"] not in _ABSENT)
+    return [row for row in rows if row["code"] not in _ABSENT or (server, row["account"]) in _had]
 
 
 def _server_rows(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What the page shows for ``server``: each account with the gravest thing about it."""
     if rows and rows[0]["account"] is None:  # the server is silent
-        rows = [{**rows[0], "account": label} for label in CODEX_SUBSCRIPTION_ACCOUNTS]
+        rows = [{**rows[0], "account": label} for label in _LOGIN_NAMES
+                if label in _CODEX_NAMES or (server, label) in _had]
     gravest = {row["account"]: row for row in reversed(rows)}
-    return [{"server": server, **_codex_row(gravest[label])} for label in CODEX_SUBSCRIPTION_ACCOUNTS if label in gravest]
+    return [{"server": server, **_login_row(gravest[label])} for label in _LOGIN_NAMES if label in gravest]
 
 
 def _publish(message: str) -> bool:
@@ -434,14 +459,15 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
             if problem is None or (None not in (since, problem.since) and since != problem.since):
                 problem = _problems[key] = _Problem(since, since or now)  # another time is another incident
             problem.since = since or problem.since
-            if problem.told or (row["code"] in (_NOT_CHECKED, _SERVER_SILENT) and now - problem.started < _SILENCE_S):
+            if problem.told or (row["code"] in (_NOT_CHECKED, _SERVER_SILENT, "claude_account_identity_unavailable", "probe_failed", "probe_timeout") and now - problem.started < _SILENCE_S):
                 continue
             problem.told = True
-            name = _CODEX_NAMES.get(row["account"], "Every Codex login")
+            name = _LOGIN_NAMES.get(row["account"], "Every subscription login")
             began = datetime.fromtimestamp(problem.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             ends = f" The login ends at {row['ends_at']}." if row["ends_at"] else ""
+            section = "Claude" if row["account"] in _CLAUDE_NAMES else "Codex"
             _unsent.append(f"{name} on server {server}: the sign-in needs attention ({row['code']}, since {began}).{ends} "
-                           "See docs/runbooks/account-watch.md, section Codex sign-ins.\n")
+                           f"See docs/runbooks/account-watch.md, section {section} sign-ins.\n")
     _unsent[:] = [message for message in _unsent if not _publish(message)]
 
 
@@ -462,7 +488,8 @@ def _refresh() -> None:
         logins: dict[str, list[dict[str, Any]]] = {}
         rows = _probe_all(logins)
         own = {placement.MAIN: _expected(placement.MAIN, [
-            row for label in CODEX_SUBSCRIPTION_ACCOUNTS for row in logins.get(label) or [_login_problem(label, _NOT_CHECKED)]])}
+            row for label in _LOGIN_NAMES for row in logins.get(label) or [
+                _login_problem(label, _NOT_CHECKED if label in _CODEX_NAMES else "probe_timeout")]])}
         with _lock:  # a server that is slow to answer does not hold up main's own rows
             before = _snapshot or {"servers": [], "servers_read_at": None}
             _snapshot = {**before, "accounts": rows, "read_at": read_at}
@@ -470,8 +497,8 @@ def _refresh() -> None:
         others = {server: _expected(server, found) for server, found in _server_answers().items()}
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
-        sign_ins = [{"server": server, **_codex_row(row)}
-                    for server, found in {**own, **others}.items() for row in found if row["code"] in SIGN_IN_CODES]
+        sign_ins = [{"server": server, **_login_row(row)}
+                    for server, found in {**own, **others}.items() for row in found if row["code"] in SIGN_IN_CODES | _CLAUDE_SIGN_IN]
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
         _raise_alarms({**own, **others})

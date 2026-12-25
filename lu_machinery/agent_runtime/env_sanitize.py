@@ -968,6 +968,12 @@ def claude_credential_fingerprint(record: object) -> str:
     return _canonical_digest(record)
 
 
+def claude_access_record(record: dict) -> dict:
+    """The selected login as seen by a confined run. No other key or unrelated credential enters."""
+    return {key: record[key] for key in ("accessToken", "expiresAt", "scopes", "subscriptionType", "rateLimitTier")
+            if key in record}
+
+
 def claude_login_credential_fingerprint(login_dir: str) -> str:
     """``claude_credential_fingerprint`` of the credential in ``login_dir`` now, or why there is none."""
     return _json_fingerprint(
@@ -1040,7 +1046,8 @@ def _checkout_settings_roots(cwd: Path) -> list[Path]:
 
 
 def claude_labelled_inputs_digest(
-    *, login_dir: str, cwd: Path, settings: str, setting_sources: str, environ: Mapping[str, str]
+    *, login_dir: str, cwd: Path, settings: str, setting_sources: str, environ: Mapping[str, str],
+    projected_credential: str | None = None,
 ) -> str:
     """One digest over every input a labelled run's verification depended on (#10619).
 
@@ -1063,7 +1070,7 @@ def claude_labelled_inputs_digest(
         "user_settings": _file_fingerprint(login / "settings.json"),
         "global_config": _json_fingerprint(login / ".claude.json", _global_config_inputs),
         "legacy_global_config": _file_fingerprint(login / CLAUDE_LEGACY_GLOBAL_CONFIG),
-        "credential": claude_login_credential_fingerprint(login_dir),
+        "credential": projected_credential or claude_login_credential_fingerprint(login_dir),
         "policy_caches": {name: _file_fingerprint(login / name) for name in CLAUDE_POLICY_CACHE_NAMES},
         "profile_stores": {
             str(store / name): _file_fingerprint(store / name)
