@@ -20,6 +20,40 @@ from tests.test_fleet_repos import transferred_catalog
 bound_case = closeout_fixtures.bound_case
 
 
+@pytest.mark.parametrize("depth", [1, 2], ids=["missing-parent", "missing-fork"])
+def test_shallow_closeout_fetch_advice_recovers_missing_ancestry(tmp_path, depth):
+    source = tmp_path / "source"
+    git(tmp_path, "init", "-b", "main", str(source))
+    git(source, "config", "user.email", "tester@example.invalid")
+    git(source, "config", "user.name", "Test")
+    workflow = "filter.yml"
+    (source / workflow).write_text("on: {pull_request: {paths: ['src/**']}}\n")
+    git(source, "add", workflow)
+    git(source, "commit", "-m", "Shared workflow")
+    git(source, "switch", "-c", "topic")
+    (source / "notes.md").write_text("change")
+    git(source, "add", "notes.md")
+    git(source, "commit", "-m", "Outside filter")
+    head = git(source, "rev-parse", "HEAD")
+    git(source, "update-ref", "refs/pull/77/head", head)
+    git(source, "switch", "main")
+    git(source, "commit", "--allow-empty", "-m", "Advance base")
+    base = git(source, "rev-parse", "HEAD")
+    git(source, "cherry-pick", head)
+    pull = {"number": 77, "base": {"sha": base, "ref": "main"}, "head": {"sha": head},
+            "merge_commit_sha": git(source, "rev-parse", "HEAD"), "changed_files": 1}
+    repo = tmp_path / "shallow"
+    git(tmp_path, "clone", "--depth", str(depth), source.as_uri(), str(repo))
+    git(repo, "fetch", "--depth=1", "origin", "refs/pull/77/head")
+    with lo.repository_context(repo):
+        with pytest.raises(lo.ObservationRefusal) as refusal:
+            lo._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+        command = str(refusal.value).partition("; run git ")[2].partition(" in the closeout checkout")[0]
+        assert command.startswith("fetch ")
+        git(repo, *shlex.split(command))
+        assert not lo._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+
+
 @pytest.mark.parametrize("case", ["capture", "binding_only", "wrong_branch", "no_ledger"])
 def test_delivery_recipe_preserves_only_witnessed_worktree_through_clean_settlement(
     tmp_path, monkeypatch, capsys, case,
