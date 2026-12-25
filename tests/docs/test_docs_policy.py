@@ -422,3 +422,38 @@ def test_followup_commit_does_not_discard_a_valid_trailer(repo, capsys):
     write(repo, "test.txt", "pass")
     commit(repo)
     assert "spacing only" in str(check(repo, capsys, 0)["warnings"])
+
+
+def test_quoted_dates_and_ordinal_days_do_not_count_as_edits():
+    for line in ('last_verified: "2026-12-25"', "Date: 2026-12-25 (UTC)", "_Last verified: 25 December 2026_",
+                 "Last updated: 2026-01-01 12:00 UTC", "January 1st, 2026", "2026-03-14T01:23:45+02:00"):
+        assert not policy.content(line)
+
+
+def test_move_cannot_weaken_exact_mapping_to_directory(repo, capsys):
+    (repo / "app.py").unlink()
+    write(repo, "app/core.py", "print(2)")
+    configure(repo, mappings={"app/": ["manual.md"]})
+    commit(repo)
+    assert "app.py" in str(check(repo, capsys)["errors"])
+
+
+def test_moved_document_can_clear_deferral(repo, capsys):
+    configure(repo, deferrable=["app.py"], deferrals={"app.py": {"due": "2000-01-01", "owner": "ops", "reason": "urgent"}})
+    baseline(repo)
+    (repo / "app.py").rename(repo / "core.py")
+    configure(repo, mappings={"core.py": ["manual.md"]}, deferrals={}, deferrable=[])
+    write(repo, "manual.md", "Run core.py instead.")
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+
+
+def test_nested_prose_contradiction_is_scoped_to_its_own_sentence():
+    flow = {"kind": "guide", "workflow_file": FLOW, "steps": [
+        {"id": "write", "title": "Write the page", "required_for_publish": True,
+         "needs": [], "proof": {"kind": "file", "path": "report.json"}}]}
+    table = policy.table(flow)
+    for wrapper in ("<details>\n{}\n</details>", "```\n{}\n```"):
+        with pytest.raises(ValueError, match=r"manual\.md"):
+            policy.check_table(table + "\n\n" + wrapper.format("Write the page is optional."), "manual.md", flow)
+    policy.check_table(table + "\n\nThe screenshot is optional.\nWrite the page first.", "manual.md", flow)
