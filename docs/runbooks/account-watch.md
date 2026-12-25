@@ -109,11 +109,11 @@ signed out. So dispatched runs cannot renew (`codex_accounts.NO_RENEWAL_ENV`). N
 person signs in again on that server before the end that the sign-in page shows.
 
 - **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew.
-  `/api/runtime/logins` and the accounts a peer reports use the same check, one at a time for each login, and keep its
-  answer for five minutes in `.login-proof.json` beside the login. It counts only for exactly that login file.
-- **Placement.** A peer stops reporting an account when its login has ended, is missing, or is rejected (401 or 403). A
-  check without an answer (network, time limit) keeps the provider's last answer for that login, and the page shows
-  "unknown". A new sign-in is reported after its first accepted check.
+  Main's Monitor does it about every ten minutes for its own logins and those of each placement server, one check at a
+  time for each login. The answer is kept in `.login-proof.json` beside the login and counts only for exactly that file.
+- **Placement.** A peer reads the kept answer and never waits for the provider. It stops reporting an account when its
+  login has ended, is missing, or was rejected (401 or 403). A check without an answer (network, time limit) keeps the provider's last answer for that login, and the page shows
+  "unknown". A new sign-in, or the first one after an update, is reported after the next check, so within ten minutes.
 - **Alert.** Main's Monitor checks its own logins and asks each placement server for its logins (`codex_logins`) about
   every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
   reason: at once for an ended, rejected or missing login, and after 30 minutes when the check gets no answer. A login
@@ -132,5 +132,5 @@ person signs in again on that server before the end that the sign-in page shows.
 | `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
 | `codex_account_server_silent` | Main gets no answer about the logins of that server | Check that the server is up and has the same release as main |
 
-A new sign-in (`codex login`, for account b with `CODEX_HOME` set to its Codex home) is checked at once and clears the
-state.
+A new sign-in (`codex login`, for account b with `CODEX_HOME` set to its Codex home) clears the state with the next
+check.

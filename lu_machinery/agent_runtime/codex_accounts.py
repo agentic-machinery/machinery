@@ -85,7 +85,8 @@ class _Incident:
     """One problem of one login from its first report to its end, so that it is told once."""
 
     ends_at: str | None  # tells a login that replaced the first one
-    version: int
+    since: int  # as its server reports it; 0 while that cannot say
+    version: int  # what the message is sent under
     told: bool = False
 
 
@@ -371,14 +372,21 @@ class _LoginState:
     accepted: bool | None = None  # the provider's last clear answer
 
 
-def _login_state(home: Path, max_age_s: float) -> _LoginState:
-    """The login in use and what is wrong with it, with an answer of the provider that is at most ``max_age_s`` old."""
+def _login_state(home: Path, max_age_s: float | None) -> _LoginState:
+    """The login in use and what is wrong with it, with an answer of the provider that is at most ``max_age_s`` old.
+
+    With ``None`` nobody is asked: the last answer kept for this login counts, however old it is.
+    """
     started, version = time.time(), _login_version(home)
     for _ in range(3):  # a login that is replaced meanwhile is looked at again
-        end = None
+        state = _LoginState(version, None, {"codex_account_login_unverified": None})
+        end, checked = None, cast("tuple[dict[str, Any], bool] | None", None)
         try:
             end = _login_end(_login(home))
-            checked = _checked_answer(home, version, started - max_age_s) if end > time.time() else None
+            if max_age_s is None:
+                checked = _kept_proof(home, version) or {"accepted": None, "since": 0.0, "silent_since": started}, True
+            else:
+                checked = _checked_answer(home, version, started - max_age_s) if end > time.time() else None
             if end <= time.time():  # also when it ended while the provider was asked
                 raise CodexAccountRefused("codex_account_login_expired")
         except CodexAccountRefused as exc:
@@ -411,12 +419,13 @@ def codex_login_end(label: object, environ: Mapping[str, str] | None = None, *,
 
 
 def require_usable_codex_login(label: object, environ: Mapping[str, str] | None = None) -> None:
-    """Refuse unless work may be placed on ``label``'s login.
+    """Refuse unless work may be placed on ``label``'s login, from what is on disk.
 
-    A login that cannot be checked now stays usable when the provider accepted it at its last answer: an outage of the
-    check says nothing about the login. An ended or rejected login, and one never yet accepted, refuses.
+    A placement waits for this answer, so nobody is asked here: ``login_reports`` does that, for main's Monitor. A login
+    that could not be checked stays usable when the provider accepted it at its last answer: an outage of the check says
+    nothing about the login. An ended or rejected login, and one never yet accepted, refuses.
     """
-    state = _login_state(codex_account_home(label, environ).resolve(), LOGIN_PROOF_MAX_AGE_S)
+    state = _login_state(codex_account_home(label, environ).resolve(), None)
     for code in state.problems:
         if code != "codex_account_login_unverified" or not state.accepted:
             raise CodexAccountRefused(code)
@@ -476,7 +485,8 @@ def _keep_answer(lock: int, version: list[int], code: str | None, last: Mapping[
 
     What the provider last said (``accepted``, ``since``) and how long it has said nothing (``silent_since``) are two
     facts: a check without an answer changes only the second. A contradicting answer removes the old one before it is
-    written, so a full disk cannot leave the old one in force.
+    written, so a full disk cannot leave the old one in force. A check that is killed before this counts as no answer
+    too, even if a rejection had just come: nothing can tell, and taking a good login out in an outage does more harm.
     """
     from lu_machinery.dispatcher.write_boundary import _replace_below
 
@@ -557,14 +567,13 @@ def _login_report(label: str) -> list[dict[str, Any]]:
     state = _login_state(home, LOGIN_PROOF_MAX_AGE_S)
     if state.end is not None:
         row["ends_at"] = datetime.fromtimestamp(state.end, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    row["version"] = state.version[1]
     rows = []
     for code, since in sorted(state.problems.items()):
-        report = {**row, "code": code, "alert": True}
-        if since is not None:  # one alert for each time it breaks, not one for each login
-            report["version"] = int(since)
-            if code == "codex_account_login_unverified":
-                report["alert"] = time.time() - since >= _UNVERIFIED_ALERT_AFTER_S
+        # The provider's word has a time, so that each time it breaks is told, and 0 when it could not be kept.
+        by_provider = code in ("codex_account_login_rejected", "codex_account_login_unverified")
+        report = {**row, "code": code, "alert": True, "version": int(since or 0) if by_provider else state.version[1]}
+        if since is not None and code == "codex_account_login_unverified":
+            report["alert"] = time.time() - since >= _UNVERIFIED_ALERT_AFTER_S
         rows.append(report)
     return rows or [row]
 
@@ -616,10 +625,11 @@ def alert_broken_logins() -> None:
                 continue  # this server never had the account; otherwise its binding is gone
             if code is None:
                 continue
-            incident = _incidents.get((*account, code))
-            if incident is None or incident.ends_at != row["ends_at"]:
-                # Without a login file or an answer, only the time tells this incident from the last one.
-                incident = _incidents[(*account, code)] = _Incident(row["ends_at"], row["version"] or int(time.time()))
+            incident, since = _incidents.get((*account, code)), row["version"]
+            if incident is None or incident.ends_at != row["ends_at"] or (since and incident.since not in (0, since)):
+                # When its server cannot say since when, only the time tells this incident from the last one.
+                incident = _incidents[(*account, code)] = _Incident(row["ends_at"], since, since or int(time.time()))
+            incident.since = since
             due = row["alert"] or code == "codex_account_unbound" or (
                 code == _SERVER_SILENT and time.time() - incident.version >= _UNVERIFIED_ALERT_AFTER_S)
             if due and not incident.told:
