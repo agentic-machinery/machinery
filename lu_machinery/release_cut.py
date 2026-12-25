@@ -4025,7 +4025,7 @@ class Cut:
         if current == proven:
             return True
         try:
-            self.git(product, "fetch", "--quiet", "--depth", "50", "--no-tags", "origin", "main", timeout=120)
+            self.git(product, "fetch", "--quiet", "--depth", "50", "--no-tags", "origin", "main", timeout=120)  # not-a-parameter: bounded git fetch timeout
             first_parents = self.git(product, "rev-list", "--first-parent", "HEAD").splitlines()
             if proven not in first_parents:
                 return False
@@ -4067,7 +4067,7 @@ class Cut:
         for route in routes:
             receipt_file = root_dir / self.head / f"{route}.json"
             try:
-                receipt = json_depth.loads(receipt_file.read_text(encoding="utf-8"), max_depth=128)
+                receipt = json_depth.loads(receipt_file.read_text(encoding="utf-8"), max_depth=128)  # not-a-parameter: flat canary receipt JSON depth guard
             except (OSError, ValueError):
                 return None
             if not isinstance(receipt, dict) or receipt.get("head") != self.head or receipt.get("route") != route:
@@ -4136,7 +4136,7 @@ class Cut:
                 "check", "--head", self.head, "lu_machinery/review/contract_canary.py",
             ],
             env=child_env,
-            timeout=60,
+            timeout=60,  # not-a-parameter: bounded local candidate gate check timeout
             check=False,
         )
         if result.returncode != 0 or result.stdout.strip() != "ok":
@@ -5600,7 +5600,7 @@ def execute_pre_cut(
             return "reused"
         return cut.contract_canary()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:  # not-a-parameter: fixed 2-task parallel join (GitHub proof + canary)
         gh_fut = pool.submit(run_github)
         canary_fut = pool.submit(run_canary)
         try:
