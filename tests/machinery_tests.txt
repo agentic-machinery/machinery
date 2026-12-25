@@ -36,6 +36,7 @@ tests/ci/test_queue_review_gate.py
 tests/api/test_preload_closed_fitz_stream.py
 tests/dispatcher/test_admission_ports.py
 tests/dispatcher/test_allowance_pacing.py
+tests/dispatcher/test_prepared_work.py
 tests/orchestration/test_install_worktree_cleanup_launchd.py
 tests/orchestration/test_issue_quality_report.py
 tests/orchestration/test_unit_installers_refuse_symlinks.py

@@ -73,20 +73,20 @@ STATES = {
     "new week, first use": (lambda m: _pool(0.4, 0.2, modelled=m), False),
     "behind its line": (lambda m: _pool(10.0, modelled=m), False),
     "within a point of its line": (lambda m: _pool(50.8, modelled=m), False),
-    "ahead of its line": (lambda m: _pool(62.0, modelled=m), True),
+    "ahead of its line": (lambda m: _pool(62.0, modelled=m), False),
     "last day, 6% left": (lambda m: _pool(94.0, 90.0, modelled=m), False),
-    "last day, 4% left, ahead": (lambda m: _pool(96.0, 90.0, modelled=m), True),
+    "last day, 4% left, ahead": (lambda m: _pool(96.0, 90.0, modelled=m), False),
     "last day, 1.04% left": (lambda m: _pool(98.96, 99.0, modelled=m), False),
     "last day, 0.8% left": (lambda m: _pool(99.2, 99.5, modelled=m), True),
     "used up": (lambda m: _pool(100.0, modelled=m), True),
     "used up, reset unknown": (lambda m: _pool(100.0, modelled=m, reset_known=False), True),
     "five hours used up, week behind": (lambda m: _pool(10.0, modelled=m, session=FIVE_HOURS_OUT), False),
-    "five hours used up, week ahead": (lambda m: _pool(62.0, modelled=m, session=FIVE_HOURS_OUT), True),
+    "five hours used up, week ahead": (lambda m: _pool(62.0, modelled=m, session=FIVE_HOURS_OUT), False),
     "deadline, behind its line": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(hours=12)}), False),
-    "deadline, ahead of its line": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(days=2)}), True),
+    "deadline, ahead of its line": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(days=2)}), False),
     "deadline passed, room left": (lambda m: _pool(77.0, 57.0, modelled=m, plan={"deadline": _in(hours=-1)}), False),
     "plan of another week, ahead": (
-        lambda m: _pool(62.0, modelled=m, plan={"conserve": True, "window_resets_at": _in(days=9)}), True),
+        lambda m: _pool(62.0, modelled=m, plan={"conserve": True, "window_resets_at": _in(days=9)}), False),
     "plan of another week, behind": (
         lambda m: _pool(10.0, modelled=m, plan={"conserve": True, "window_resets_at": _in(days=9)}), False),
     "held": (lambda m: _pool(10.0, modelled=m, plan={"conserve": True}), True),
@@ -185,12 +185,12 @@ def test_no_signed_in_account_does_not_open_the_paid_route(monkeypatch):
 
 
 @pytest.mark.parametrize(("a", "b"), [
-    (USED_UP, USED_UP), (AHEAD, AHEAD), (USED_UP, AHEAD), (STILL_COOL, STILL_COOL), (HELD, HELD), (HELD, USED_UP),
+    (USED_UP, USED_UP), (HELD, HELD), (HELD, USED_UP),
 ])
 @pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
 def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, profile):
-    """Defect class: both subscription pools are used up, ahead of pace or held, and Neon's review still goes to
-    them or to nobody; or the choice does not say which route and account pay."""
+    """Defect class: both subscription pools are used up or held, and Neon's review still goes to them or to nobody;
+    or the choice does not say which route and account pay."""
     resolution = _resolve(_snapshot(a, b), review_profile=profile,
                           risk="high" if profile == "ukrainian" else "critical")  # Ukrainian has no critical tier
     assert resolution.selected.name == API_A, [(row.name, row.status, row.reason) for row in resolution.trace]
@@ -200,7 +200,8 @@ def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, prof
 
 
 @pytest.mark.parametrize(("a", "b"), [
-    (ROOM, ROOM), (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), ({}, USED_UP), (USED_UP, {}),
+    (ROOM, ROOM), (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), (AHEAD, AHEAD), (USED_UP, AHEAD),
+    (STILL_COOL, STILL_COOL), ({}, USED_UP), (USED_UP, {}),
     ({"status": "unhealthy"}, {"status": "unhealthy"}),
     # Monitor calls a merely rate-limited lane hot, and keeps a dollar estimate after a failed probe.
     (USED_UP, {**ROOM, "status": "hot", "runtime": {"headroom_blocked": True}}),
@@ -208,8 +209,8 @@ def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, prof
                "pool": {"status": "unknown", "pace_reason": "no_reading", "stale": False, "used_pct": None}}),
 ])
 def test_the_api_credit_is_not_offered_while_a_pool_may_have_room(a, b):
-    """Defect class: paid credit is spent although one subscription pool has room, reads unknown or expired, or is
-    only unhealthy or rate-limited for the moment."""
+    """Defect class: paid credit is spent although one subscription pool has room, also when it is only ahead of its
+    even line, reads unknown or expired, or is only unhealthy or rate-limited for the moment."""
     resolution = _resolve(_snapshot(a, b))
     assert not [row.name for row in resolution.trace if row.route == "opencode"]
 
@@ -275,7 +276,7 @@ def test_only_the_automatic_choice_offers_the_api_credit():
 def test_an_account_without_known_credit_is_not_offered(credit, chosen):
     """Defect class: a review is offered on an account whose credit is used up or unknown, where the same key bills
     the paid balance; or Neon is lost although its nearly spent subscription seat can still run."""
-    nearly = _meter(80.0, "hot")
+    nearly = _meter(99.2, "hot")
     resolution = _resolve(_snapshot(nearly, nearly, credit=credit))
     if chosen:
         assert resolution.selected.name == chosen

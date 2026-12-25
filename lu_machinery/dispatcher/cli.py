@@ -351,6 +351,13 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--worklist-start", action="store_true", default=argparse.SUPPRESS,
                           help="Revalidate an open worklist card for immediate dispatch with --no-queue "
                                "and --brief-sha256 (default: off). See docs/runbooks/account-watch.md.")
+    dispatch.add_argument("--when", choices=("expiring",), default=argparse.SUPPRESS,
+                          help="Store prepared work in admission-queue/ for sweep when an account would expire "
+                               "(10-minute timer connects in PR 2); requires --deadline, --job-kind and --task-card "
+                               "(default: start now)")
+    dispatch.add_argument("--deadline", default=argparse.SUPPRESS, metavar="ISO8601",
+                          help="Future UTC ISO-8601 deadline for --when prepared work, e.g. 2026-12-26T18:00:00Z "
+                               "(default: unset)")
     dispatch.add_argument("--print-advisory-binding", action="store_true",
                           help="Print this request's envelope binding; needs --task-id, creates nothing (default: off)")
     dispatch.add_argument(
@@ -1230,6 +1237,21 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 and any(code in {"brief_input_unreadable", "brief_path_invalid"} for code, _ in report.refusals)):
             raise placement.PlacementError("placement_request_invalid", str(exc)) from exc
         raise
+    if getattr(args, "when", None) is not None or getattr(args, "deadline", None) is not None:
+        from lu_machinery.dispatcher import prepared_work
+
+        _repo, prepared_info = target or git.resolve_repo(args.repo)
+        prompt_bytes = report.prompt.encode()
+        return prepared_work.handle_cli_hand_in(
+            args,
+            agent=agent,
+            repo_info=prepared_info,
+            task_id=task_id,
+            brief_bytes=prompt_bytes,
+            raw_argv=submission.argv if submission is not None else [],
+            public_card=queue._public_card(args, prepared_info["key"], prompt_bytes),
+            job_kind=observation["kind"],
+        )
     for change in report.header_changes:
         print(f"dispatcher: brief header: {brief_gate.sanitize_for_display(change)}", file=sys.stderr)
     prompt_text = report.prompt
@@ -2769,7 +2791,8 @@ def main(
             # Only the executable owns the caller's streams. A queued retry already runs under
             # its detached waiter. Relays call main(argv) in their own host process.
             if (initialize_process and argv is None and not detached and queue.TICKET_ENV not in os.environ
-                    and not args.dry_run and not args.print_advisory_binding):
+                    and not args.dry_run and not args.print_advisory_binding
+                    and getattr(args, "when", None) is None and getattr(args, "deadline", None) is None):
                 return queue.first_attempt(words, read_stdin=(args.prompt, args.prompt_file) in (("-", None), (None, "-")))
             if initialize_process:
                 _initialize_process_roots()
