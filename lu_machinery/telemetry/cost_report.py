@@ -133,7 +133,8 @@ def _load_price_document(path: Path | None = None) -> dict[str, Any]:
         data = load_runtime_config(MODEL_PRICES_CONFIG).data
     else:
         data = load_config(MODEL_PRICES_CONFIG, base_path=path, env={}).data
-    assert isinstance(data, dict)
+    if not isinstance(data, dict):
+        raise TypeError(f"{MODEL_PRICES_CONFIG}: expected a mapping, got {type(data).__name__}")
     return data
 
 
