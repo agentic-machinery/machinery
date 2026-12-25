@@ -15,8 +15,16 @@ import pytest
 from lu_machinery.fleet.agent_success import main
 from lu_machinery.fleet_comms.agent_success_metrics import collect_agent_success
 
-NOW = datetime(2026, 10, 28, 12, tzinfo=UTC)
+_FIXTURE_ANCHOR = datetime(2026, 10, 28, 12, tzinfo=UTC)
 FIXTURE = Path(__file__).parent / "fixtures/fleet/agent_success.json"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _write(root: Path, record: dict, *, filename: str | None = None) -> Path:
@@ -33,21 +41,32 @@ def _write(root: Path, record: dict, *, filename: str | None = None) -> Path:
 
 
 @pytest.fixture
-def ledger(tmp_path):
+def now() -> datetime:
+    return _now()
+
+
+@pytest.fixture
+def ledger(tmp_path, now):
+    delta = now - _FIXTURE_ANCHOR
+    stamp = now.strftime("%Y%m%dT000000Z")
     fixture = json.loads(FIXTURE.read_text())
     for source, records in fixture.items():
         root = tmp_path / "archive" if source == "archive" else tmp_path
         for i, record in enumerate(records):
-            _write(root, record, filename=f"{record['task_id']}.20261028T000000Z.{i}.archived.json")
+            shifted = dict(record)
+            if isinstance(shifted.get("started_at"), str):
+                ts = datetime.fromisoformat(shifted["started_at"].replace("Z", "+00:00"))
+                shifted["started_at"] = _iso(ts + delta)
+            _write(root, shifted, filename=f"{shifted['task_id']}.{stamp}.{i}.archived.json")
     return tmp_path
 
 
-def test_hand_counted_model_agent_and_window_denominators(ledger):
+def test_hand_counted_model_agent_and_window_denominators(ledger, now):
     """Duplicate records and typed pre-start refusals must not inflate the run denominator."""
     _write(ledger, {"task_id": "refused-at-admission", "agent": "codex", "model": "gpt-6.1-terra",
-                    "status": "failed", "started_at": "2026-10-28T10:00:00Z",
+                    "status": "failed", "started_at": _iso(now - timedelta(hours=2)),
                     "never_started_reason": "admission_capacity", "duration_s": 0})
-    report = collect_agent_success(tasks_dir=ledger, until=NOW)
+    report = collect_agent_success(tasks_dir=ledger, until=now)
     assert report["complete"] is True
     assert report["tasks"] == 21
     assert report["coverage"]["duplicate_runs"] == 1
@@ -98,13 +117,13 @@ def test_hand_counted_model_agent_and_window_denominators(ledger):
     assert terra["failure_classes"]["stream"] == 1
     assert report["by_model"]["gpt-6.1-sol"]["no_deliverable_reasons"]["unknown"] == 1
     assert report["by_agent"]["agy"]["failure_classes"]["unknown"] == 1
-    assert collect_agent_success(tasks_dir=ledger, until=NOW, since=NOW - timedelta(days=1))["tasks"] == 14
-    assert collect_agent_success(tasks_dir=ledger, until=NOW, since=NOW - timedelta(days=14))["tasks"] == 22
+    assert collect_agent_success(tasks_dir=ledger, until=now, since=now - timedelta(days=1))["tasks"] == 14
+    assert collect_agent_success(tasks_dir=ledger, until=now, since=now - timedelta(days=14))["tasks"] == 22
 
 
-def test_muse_reviews_tokens_and_missing_delivery_evidence(ledger):
+def test_muse_reviews_tokens_and_missing_delivery_evidence(ledger, now):
     """Adapter usage is nested; a review's target PR and an approval never prove a merge."""
-    report = collect_agent_success(tasks_dir=ledger, until=NOW)
+    report = collect_agent_success(tasks_dir=ledger, until=now)
     muse = report["by_model"]["muse-wonder-full-1.0"]
     assert muse["tokens"]["input_tokens"] == {"value": 170, "observed": 2, "unknown": 1}
     assert muse["tokens"]["output_tokens"]["value"] == 35
@@ -145,19 +164,19 @@ def test_muse_reviews_tokens_and_missing_delivery_evidence(ledger):
             "agent": "codex",
             "model": "gpt-6.1-terra",
             "status": "done",
-            "started_at": "2026-10-28T01:00:00Z",
+            "started_at": _iso(now - timedelta(hours=11)),
             "pr": 123,
             "pr_opened": True,
         },
     )
-    assert collect_agent_success(tasks_dir=ledger, until=NOW)["by_model"]["gpt-6.1-terra"]["pr_opened"] == {
+    assert collect_agent_success(tasks_dir=ledger, until=now)["by_model"]["gpt-6.1-terra"]["pr_opened"] == {
         "value": 1,
         "observed": 2,
         "unknown": 4,
     }
 
 
-def test_cli_and_collector_never_emit_content_or_paths(ledger, capsys):
+def test_cli_and_collector_never_emit_content_or_paths(ledger, now, capsys):
     """Private bodies, prompts, errors, reasons and invalid labels must not reach either format."""
     _write(
         ledger,
@@ -166,13 +185,13 @@ def test_cli_and_collector_never_emit_content_or_paths(ledger, capsys):
             "agent": "/home/PRIVATE_SENTINEL",
             "model": "secret\nPRIVATE_SENTINEL",
             "status": "failed",
-            "started_at": "2026-10-28T11:59:59Z",
+            "started_at": _iso(now - timedelta(seconds=1)),
             "prompt": "PRIVATE_SENTINEL",
             "body": "PRIVATE_SENTINEL",
         },
     )
     for flag in ([], ["--json"]):
-        assert main(["--tasks-dir", str(ledger), "--until", NOW.isoformat(), *flag]) == 0
+        assert main(["--tasks-dir", str(ledger), "--until", now.isoformat(), *flag]) == 0
         output = capsys.readouterr().out
         assert "PRIVATE_SENTINEL" not in output
         assert "/home/" not in output
@@ -181,13 +200,13 @@ def test_cli_and_collector_never_emit_content_or_paths(ledger, capsys):
         assert "unknown" in output
 
 
-def test_incomplete_ledger_and_window_boundaries_are_visible(tmp_path, capsys):
+def test_incomplete_ledger_and_window_boundaries_are_visible(tmp_path, now, capsys):
     """Malformed, undated and unknown-status records cannot silently improve the success rate."""
     base = {"agent": "agy", "model": "gemini-3.8-flash-high", "status": "done"}
     for task, start in (
-        ("at-start", "2026-10-25T12:00:00Z"),
-        ("at-end", NOW.isoformat()),
-        ("future", "2026-10-29"),
+        ("at-start", _iso(now - timedelta(days=3))),
+        ("at-end", now.isoformat()),
+        ("future", (now + timedelta(days=1)).date().isoformat()),
         ("bad-date", "bad"),
     ):
         _write(tmp_path, {**base, "task_id": task, "started_at": start})
@@ -195,9 +214,9 @@ def test_incomplete_ledger_and_window_boundaries_are_visible(tmp_path, capsys):
     _write(tmp_path, {**base, "task_id": "float-version", "schema_version": 2.0})
     _write(tmp_path, {**base, "task_id": "no-nonce", "run_nonce": None})
     _write(tmp_path, {**base, "task_id": "dry", "dry_run": True})
-    _write(tmp_path, {**base, "task_id": "odd-status", "status": ["PRIVATE_SENTINEL"], "started_at": "2026-10-27"})
+    _write(tmp_path, {**base, "task_id": "odd-status", "status": ["PRIVATE_SENTINEL"], "started_at": (now - timedelta(days=1)).date().isoformat()})
     (tmp_path / "bad.json").write_text("{PRIVATE_SENTINEL")
-    report = collect_agent_success(tasks_dir=tmp_path, until=NOW)
+    report = collect_agent_success(tasks_dir=tmp_path, until=now)
     assert report["tasks"] == 2
     assert report["complete"] is False
     assert report["coverage"] == {
@@ -213,18 +232,18 @@ def test_incomplete_ledger_and_window_boundaries_are_visible(tmp_path, capsys):
         "model_catalog_unavailable": 0,
     }
     assert report["by_agent"]["agy"]["status"]["unknown"] == 1
-    assert main(["--tasks-dir", str(tmp_path), "--until", NOW.isoformat(), "--json"]) == 1
+    assert main(["--tasks-dir", str(tmp_path), "--until", now.isoformat(), "--json"]) == 1
     assert "PRIVATE_SENTINEL" not in capsys.readouterr().out
-    assert collect_agent_success(tasks_dir=tmp_path / "missing", until=NOW)["available"] is False
+    assert collect_agent_success(tasks_dir=tmp_path / "missing", until=now)["available"] is False
     with pytest.raises(SystemExit) as error:
         main(["--until", "bad"])
     assert error.value.code == 2
     with pytest.raises(SystemExit) as error:
-        main(["--since", "2026-10-29", "--until", "2026-10-28"])
+        main(["--since", (now + timedelta(days=1)).date().isoformat(), "--until", now.date().isoformat()])
     assert error.value.code == 2
 
 
-def test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink(tmp_path):
+def test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink(tmp_path, now):
     """Result digest and sidecar locality prevent attribution of a different run's verdict."""
     base = {
         "task_id": "reused",
@@ -233,7 +252,7 @@ def test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink(tmp_pa
         "status": "done",
         "mode": "read-only",
         "require_review_verdict": True,
-        "started_at": "2026-10-27",
+        "started_at": (now - timedelta(days=1)).date().isoformat(),
     }
     hot = _write(tmp_path, {**base, "result": "VERDICT: APPROVE"})
     record = json.loads(hot.read_text())
@@ -241,7 +260,7 @@ def test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink(tmp_pa
         tmp_path / "archive",
         {**record, "run_nonce": "old", "result_sha256": hashlib.sha256(b"VERDICT: REQUEST_CHANGES").hexdigest()},
     )
-    report = collect_agent_success(tasks_dir=tmp_path, until=NOW)
+    report = collect_agent_success(tasks_dir=tmp_path, until=now)
     assert report["by_agent"]["muse"]["reviews"]["verdicts"] == {
         "APPROVED": 1,
         "CHANGES_REQUESTED": 0,
@@ -263,14 +282,14 @@ def test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink(tmp_pa
         },
     )
     assert (
-        collect_agent_success(tasks_dir=tmp_path, until=NOW)["by_agent"]["muse"]["reviews"]["verdicts"]["unknown"] == 2
+        collect_agent_success(tasks_dir=tmp_path, until=now)["by_agent"]["muse"]["reviews"]["verdicts"]["unknown"] == 2
     )
 
 
-def test_fresh_process_cli_resolves_primary_store_override(ledger):
+def test_fresh_process_cli_resolves_primary_store_override(ledger, now):
     """A linked-worktree CLI must honor LU_TASKS_DIR instead of reading a relative checkout path."""
     proc = subprocess.run(
-        [sys.executable, "-m", "lu_machinery.fleet.agent_success", "--json", "--until", NOW.isoformat()],
+        [sys.executable, "-m", "lu_machinery.fleet.agent_success", "--json", "--until", now.isoformat()],
         env={**os.environ, "LU_TASKS_DIR": str(ledger)},
         capture_output=True,
         text=True,
@@ -312,7 +331,7 @@ def test_metrics_api_uses_context_ledger_even_when_comms_store_is_missing(tmp_pa
             assert "PRIVATE_SENTINEL" not in response.text
 
 
-def test_review_scores_aggregate_by_reviewer_and_author_model(tmp_path):
+def test_review_scores_aggregate_by_reviewer_and_author_model(tmp_path, now):
     """C-3020: advisory scores group by reviewer and author model; missing or malformed stay absent."""
     reviews = [
         ("terra-1", "codex", "gpt-6.1-terra", "claude-opus-5-5", "VERDICT: APPROVE\nSCORE: 8/10 one nit.\nF1 [P3] a.py:1 nit."),
@@ -327,19 +346,20 @@ def test_review_scores_aggregate_by_reviewer_and_author_model(tmp_path):
         ("grok-2", "cursor", "grok-4.7", "claude-sonnet-5-5", "VERDICT: REQUEST_CHANGES\nSCORE: 2/10\n"
          "F1 [P2] c.py:3 wrong approach."),
     ]
+    started_at = _iso(now - timedelta(hours=11))
     for task_id, agent, model, author, result in reviews:
         _write(tmp_path, {
             "task_id": task_id, "agent": agent, "model": model, "status": "done", "mode": "read-only",
-            "started_at": "2026-10-28T01:00:00Z", "review_author_model": author, "result": result,
+            "started_at": started_at, "review_author_model": author, "result": result,
             "resolved_model": model, "resolved_model_known": True, "resolved_model_source": "test",
         })
     _write(tmp_path, {
         "task_id": "sol-failed", "agent": "codex", "model": "gpt-6.1-sol", "status": "failed", "mode": "read-only",
-        "started_at": "2026-10-28T01:00:00Z", "review_author_model": "claude-opus-5-5",
+        "started_at": started_at, "review_author_model": "claude-opus-5-5",
         "error": "review_structured_reply_invalid",
         "schema_rejection_detail": "structured output is not valid JSON",
     })
-    report = collect_agent_success(tasks_dir=tmp_path, until=NOW)
+    report = collect_agent_success(tasks_dir=tmp_path, until=now)
     assert report["by_agent"]["codex"]["failure_classes"]["review_structured_reply_invalid"] == 1
     scores = report["review_scores"]
     assert scores["by_reviewer_model"]["gpt-6.1-terra"] == {
@@ -363,12 +383,13 @@ def test_review_scores_aggregate_by_reviewer_and_author_model(tmp_path):
 
 
 def _agreement(tmp_path, result, **extra):
+    now = _now()
     _write(tmp_path, {
         "task_id": "r1", "agent": "codex", "model": "gpt-6.1-sol", "status": "done", "mode": "read-only",
-        "started_at": "2026-10-28T01:00:00Z", "review_author_model": "claude-opus-5-5", "result": result,
+        "started_at": _iso(now - timedelta(hours=11)), "review_author_model": "claude-opus-5-5", "result": result,
         "resolved_model": "gpt-6.1-sol", "resolved_model_known": True, "resolved_model_source": "test", **extra,
     })
-    scores = collect_agent_success(tasks_dir=tmp_path, until=NOW)["review_scores"]
+    scores = collect_agent_success(tasks_dir=tmp_path, until=now)["review_scores"]
     return scores["by_reviewer_model"]["gpt-6.1-sol"]["rubric_agreement"]
 
 

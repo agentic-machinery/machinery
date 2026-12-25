@@ -1495,3 +1495,124 @@ def test_a_settlement_written_after_midnight_keeps_its_day(
     # Without a segment of its own the log cannot tell whether other runs of that day are gone.
     assert [(row["day"], row["not_done"], row["complete"]) for row in rows] == [
         (end.date().isoformat(), 1, 0 in written_after_min), ((end + timedelta(days=1)).date().isoformat(), 0, True)]
+
+
+def test_links_rejects_body_prose_and_misplaced_revert_title_numbers() -> None:
+    """Defect class: body prose counted as a repair or revert, or a PR number taken from the wrong place in a revert title."""
+    slugs = frozenset({"example-org/pub"})
+    sha_11 = "a" * 40
+    earlier = {sha_11: 11}
+    findings = {("rev-1", "F1"): 12}
+
+    # Negated, prepositional, and descriptive body prose must never register as a repair or revert.
+    prose_body = "\n".join([
+        "Re-verified 155 claims after repair #10: 196 passed.",
+        "This change does not fix #11.",
+        "Do not revert PR #12.",
+        "No regression from PR #13 was observed.",
+        "The earlier commit that fixed #14 also touched this file.",
+        "This does not fix finding rev-1:F1.",
+    ])
+    assert process_report._links("docs: record verification round", prose_body, slugs, earlier, findings) == set()
+    assert process_report._links("fix: unrelated bug", prose_body, slugs, earlier, findings) == set()
+
+    # Revert titles must not pick up PR numbers embedded inside the reverted subject or parenthetical context.
+    assert process_report._links('Revert "fix: repair #10 (#11)"', "", slugs, earlier, findings) == {(11, True)}
+    assert process_report._links(
+        'Revert "fix: repair #10"', f"This reverts commit {sha_11}.", slugs, earlier, findings,
+    ) == {(11, True)}
+    assert process_report._links(
+        'Revert "feat: follow up (#10)"', f"This reverts commit {sha_11}.", slugs, earlier, findings,
+    ) == {(11, True)}
+    assert process_report._links("revert(ci): restore #10 behavior after #11", "", slugs, earlier, findings) == set()
+    assert process_report._links(
+        "revert(ci): restore pytest shard weights from before the #2049 refresh", "", slugs, earlier, findings,
+    ) == {(2049, True)}
+    assert process_report._links(
+        "revert(ci): roll back trial (#20)", "Reverts PR #10 (merge commit abcdef).", slugs, earlier, findings,
+    ) == {(10, True)}
+    assert process_report._links("Revert PR #13", "", slugs, earlier, findings) == {(13, True)}
+
+    # Explicit body declarations still register as repairs or reverts.
+    explicit_body = "\n".join([
+        "- Address #10 R2 residuals.",
+        "Root cause was cached validation (regression from PR #11 / deadbeef).",
+        "This PR fixes finding rev-1:F1.",
+        "This reverts #14.",
+    ])
+    assert process_report._links("fix(api): repair regressions", explicit_body, slugs, earlier, findings) == {
+        (10, False), (11, False), (12, False), (14, True),
+    }
+
+
+def test_links_bounds_long_lines_without_quadratic_prefix_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a very long commit line or huge body causes unbounded or quadratic scanning in _links."""
+    from lu_machinery.api import model_stats_router as stats
+
+    slugs = frozenset({"example-org/pub"})
+    seen_lengths: list[int] = []
+    real_pr_ref = stats._PR_REFERENCE
+
+    class _LengthRecorder:
+        def finditer(self, text: str) -> Any:
+            seen_lengths.append(len(text))
+            return real_pr_ref.finditer(text)
+
+    monkeypatch.setattr(stats, "_PR_REFERENCE", _LengthRecorder())
+
+    long_line = "#1 " * 4_000  # 12,000 chars of repeated references on one line
+    assert process_report._links("docs: long line", long_line, slugs, {}, {}) == set()
+    assert seen_lengths and max(seen_lengths) < len(long_line)
+
+    # Links placed far beyond the per-line or per-body scan bound are not read.
+    beyond_line = ("x" * 20_000) + " (regression from PR #10)"
+    assert process_report._links("fix: long line", beyond_line, slugs, {}, {}) == set()
+    beyond_body = ("note\n" * 20_000) + "Fixes PR #10"
+    assert process_report._links("fix: huge body", beyond_body, slugs, {}, {}) == set()
+
+
+def test_delivered_findings_counts_carried_approval_once(
+        batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: an approval carried to a new head counts a review task twice or corrupts later-round counts."""
+    from lu_machinery.review import first_pass_report as fp
+
+    monkeypatch.setattr(fp.msr, "fleet_catalog", lambda: REPOS)
+    inputs = fp.read_first_pass_inputs(batch_state, rows=_stable_rows)
+    inputs.publication_counts.clear()
+    inputs.outcome_counts.clear()
+    head_1, head_2, head_3 = "1" * 40, "2" * 40, "3" * 40
+    merged = {("pub", 300): THIS_WEEK, ("pub", 301): THIS_WEEK}
+
+    # PR 300: single round approved on head_1 with 1 nonblocking finding, then carried to head_2 (legacy shape).
+    inputs.publications["rev-300"] = [
+        {"task_id": "rev-300", "repository": "example-org/pub", "pr": 300, "head": head_1,
+         "verdict": "APPROVED", "published_at": (THIS_WEEK - timedelta(hours=2)).isoformat()},
+        {"task_id": "rev-300", "repository": "example-org/pub", "pr": 300, "head": head_2,
+         "verdict": "APPROVED", "published_at": (THIS_WEEK - timedelta(hours=1)).isoformat()},
+    ]
+    # PR 301: round 1 rejected on head_1 (1 finding), round 2 approved on head_2 (1 finding), carried to head_3.
+    started = THIS_WEEK - timedelta(hours=4)
+    pub_r1 = {"task_id": "rev-301-r1", "repository": "example-org/pub", "pr": 301, "head": head_1,
+              "verdict": "CHANGES_REQUESTED", "published_at": (THIS_WEEK - timedelta(hours=3)).isoformat()}
+    inputs.publications["rev-301-r1"] = [pub_r1]
+    key_r1 = fp.msr.publication_key(pub_r1)
+    inputs.outcome_requirements[(*key_r1[:4], started)] = ("F1",)
+    inputs.publications["rev-301-r2"] = [
+        {"task_id": "rev-301-r2", "repository": "example-org/pub", "pr": 301, "head": head_2,
+         "verdict": "APPROVED", "published_at": (THIS_WEEK - timedelta(hours=2)).isoformat()},
+        {"task_id": "rev-301-r2", "repository": "example-org/pub", "pr": 301, "head": head_3,
+         "verdict": "APPROVED", "published_at": (THIS_WEEK - timedelta(hours=1)).isoformat()},
+    ]
+    rows = [
+        *inputs.rows[0],
+        {"role": "review", "repo": "pub", "pr": 300, "task_id": "rev-300",
+         "pinned_head": head_1, "review": {"priorities": {"P2": 1}}},
+        {"role": "review", "repo": "pub", "pr": 301, "task_id": "rev-301-r2",
+         "pinned_head": head_2, "review": {"priorities": {"P3": 1}}},
+    ]
+    counts = fp.delivered_findings(replace(inputs, rows=(rows, {})), merged, NOW)
+    assert counts["findings"] == 3  # 1 on PR 300 + 2 on PR 301 (carried approvals never double-count)
+    assert counts["later_prs"] == 1  # only PR 301 had a real later round
+    assert counts["later_findings"] == 1
+    assert counts["known_prs"] == 2
+    assert counts["prs_without_counts"] == 0
