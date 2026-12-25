@@ -623,18 +623,25 @@ def _task_owners_map(ctx: MonitorContext, now: datetime) -> dict[str, set[str]]:
 
 def _stored_work_sources(
     ctx: MonitorContext, now: datetime,
-) -> tuple[tuple[dict[str, Any], float] | None, tuple[dict[str, Any], float] | None]:
-    """Return ``(running_work, ended_work)`` from the snapshot store (snapshot mode) or cache (legacy)."""
+) -> tuple[tuple[dict[str, Any], float] | None, tuple[dict[str, Any], float] | None, float]:
+    """Return ``(running_work, ended_work, stale_after_s)`` from snapshot store or cache."""
+    default_bound = float(fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
     if snapshot_store.is_snapshot_serve_mode(ctx):
         brief = _read_snapshot_json(ctx, "monitor:brief:v1", now)
         if brief is None:
-            return None, None
-        payload, brief_age, _rec = brief
+            return None, None, default_bound
+        payload, brief_age, record = brief
+        proof = snapshot_store.get_snapshot_reader(ctx).current_visibility()
+        confirmed = proof.confirmed if proof is not None else frozenset()
+        snapshot_store._withhold_unconfirmed_titles(payload, confirmed)
         running_raw = payload.get("running")
         ended_raw = payload.get("ended")
+        bounds: list[float] = [record.stale_after_s] if record.stale_after_s > 0 else []
         running_tuple: tuple[dict[str, Any], float] | None = None
         if isinstance(running_raw, Mapping):
             r_state = running_raw.get("state")
+            if isinstance(running_raw.get("bound_s"), (int, float)) and running_raw["bound_s"] > 0:
+                bounds.append(float(running_raw["bound_s"]))
             r_age = (
                 float(running_raw["age_s"]) + brief_age
                 if isinstance(running_raw.get("age_s"), (int, float))
@@ -652,6 +659,8 @@ def _stored_work_sources(
         ended_tuple: tuple[dict[str, Any], float] | None = None
         if isinstance(ended_raw, Mapping):
             e_state = ended_raw.get("state")
+            if isinstance(ended_raw.get("bound_s"), (int, float)) and ended_raw["bound_s"] > 0:
+                bounds.append(float(ended_raw["bound_s"]))
             e_age = (
                 float(ended_raw["age_s"]) + brief_age
                 if isinstance(ended_raw.get("age_s"), (int, float))
@@ -666,21 +675,21 @@ def _stored_work_sources(
                 },
                 e_age,
             )
-        return running_tuple, ended_tuple
+        return running_tuple, ended_tuple, (max(bounds) if bounds else default_bound)
 
     return (
         fleet_workers_router.stored_work(ctx, fleet_workers_router.RUNNING_WORK),
         fleet_workers_router.stored_work(ctx, fleet_workers_router.ENDED_WORK),
+        default_bound,
     )
 
 
 def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[str, Any], set[str]]:
     """Running, queued, and recently ended tasks of ``seat`` from stored worker snapshots."""
-    bound = float(fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
     seat_ids = set(_seat_recipients(seat))
     owners = _task_owners_map(ctx, now)
 
-    running_stored, ended_stored = _stored_work_sources(ctx, now)
+    running_stored, ended_stored, bound = _stored_work_sources(ctx, now)
 
     running_items: list[dict[str, Any]] = []
     queued_items: list[dict[str, Any]] = []
@@ -1108,48 +1117,82 @@ def _owner_questions_section(ctx: MonitorContext, now: datetime) -> dict[str, An
     }
 
 
-def _cached_server_health(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
-    """Read server health from the snapshot store in snapshot mode, or a short-TTL cache in legacy mode.
+def _cached_server_health(ctx: MonitorContext, now: datetime) -> tuple[dict[str, Any], float]:
+    """Read server health and its stale bound from snapshot store (snapshot mode) or short-TTL cache (legacy).
 
-    In legacy mode, cached readings are served only while younger than ``_SERVERS_CACHE_TTL_S`` (15 s).
-    Once expired, Prometheus is queried fresh and only ``availability == 'ok'`` responses are cached.
+    In snapshot mode, ``record.stale_after_s`` governs staleness (matching ``monitor_schedule.yaml``).
+    In legacy mode, cached readings are served only while younger than ``_SERVERS_CACHE_TTL_S`` (15 s);
+    once expired, Prometheus is queried fresh and only ``availability == 'ok'`` responses are cached.
     """
     if snapshot_store.is_snapshot_serve_mode(ctx):
         snap = _read_snapshot_json(ctx, "telemetry:servers:trusted", now)
         if snap is not None:
-            return snap[0]
-        return {
-            "availability": "unknown",
-            "reason": "servers_snapshot_warming",
-            "generated_at": _iso(now),
-            "result": {"servers": []},
-        }
+            payload, _age, record = snap
+            bound = record.stale_after_s if record.stale_after_s > 0 else _SERVERS_STALE_AFTER_S
+            return payload, bound
+        return (
+            {
+                "availability": "unknown",
+                "reason": "servers_snapshot_warming",
+                "generated_at": _iso(now),
+                "result": {"servers": []},
+            },
+            _SERVERS_STALE_AFTER_S,
+        )
     key = ctx_scoped_ttl_key(ctx, "seat-view", "servers")
     stored = cache_get_stored(key)
     if stored is not None:
-        payload, age = stored
-        if isinstance(payload, dict) and payload.get("availability") == "ok" and age < _SERVERS_CACHE_TTL_S:
-            return payload
+        cached_payload, age = stored
+        if isinstance(cached_payload, dict) and cached_payload.get("availability") == "ok" and age < _SERVERS_CACHE_TTL_S:
+            return cached_payload, _SERVERS_STALE_AFTER_S
     reading = telemetry_router._server_health_reading(ctx)
     if reading.get("availability") == "ok":
         cache_set(key, reading)
-    return reading
+    return reading, _SERVERS_STALE_AFTER_S
 
 
 def _live_workers_by_server(ctx: MonitorContext, now: datetime) -> dict[str, int] | None:
     if snapshot_store.is_snapshot_serve_mode(ctx):
-        snap = _read_snapshot_json(ctx, "delegate:active", now)
-        if snap is None:
+        brief = _read_snapshot_json(ctx, "monitor:brief:v1", now)
+        if brief is None:
             return None
-        payload, age, _rec = snap
-    else:
-        reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
-        if reading is None:
+        payload, brief_age, record = brief
+        running = payload.get("running")
+        if not isinstance(running, Mapping) or running.get("state") == "unknown":
             return None
-        payload, age = reading
-    if age > git_hygiene_router.LIVE_WORKERS_MAX_AGE_S or not isinstance(payload, Mapping):
+        r_bound = (
+            float(running["bound_s"])
+            if isinstance(running.get("bound_s"), (int, float)) and running["bound_s"] > 0
+            else (record.stale_after_s if record.stale_after_s > 0 else float(fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S))
+        )
+        r_age = (
+            float(running["age_s"]) + brief_age
+            if isinstance(running.get("age_s"), (int, float))
+            else brief_age
+        )
+        if r_age > r_bound:
+            return None
+        counts_map: dict[str, int] = {}
+        items = running.get("items")
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("state") in ("waiting", "waiting_gone", "gone"):
+                continue
+            srv = item.get("server")
+            key = srv if isinstance(srv, str) and srv else ""
+            counts_map[key] = counts_map.get(key, 0) + 1
+        return counts_map
+
+    reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
+    if reading is None:
         return None
-    counts = payload.get("live_by_server")
+    legacy_payload, age = reading
+    if age > git_hygiene_router.LIVE_WORKERS_MAX_AGE_S or not isinstance(legacy_payload, Mapping):
+        return None
+    counts = legacy_payload.get("live_by_server")
     if not isinstance(counts, Mapping):
         return None
     return {str(k): int(v) for k, v in counts.items() if isinstance(k, str) and type(v) is int}
@@ -1173,7 +1216,7 @@ def _disk_census_by_server(ctx: MonitorContext, now: datetime) -> dict[str, Mapp
 
 def _servers_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     """Load, memory, disk, and live worker counts for both servers (main and second)."""
-    health = _cached_server_health(ctx, now)
+    health, stale_after_s = _cached_server_health(ctx, now)
     live_by_server = _live_workers_by_server(ctx, now)
     disk_census = _disk_census_by_server(ctx, now)
     raw_servers = (
@@ -1267,10 +1310,12 @@ def _servers_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     if health.get("availability") != "ok" or not any_up:
         sec_state = "unknown"
         reason = str(health.get("reason") or "servers_unavailable")
-    elif age is not None and age > _SERVERS_STALE_AFTER_S:
+    elif age is not None and age > stale_after_s:
         sec_state, reason = "stale", "servers_metrics_stale"
     elif any_down_or_unknown:
         sec_state, reason = "partial", "some_servers_unavailable"
+    elif live_by_server is None:
+        sec_state, reason = "partial", "live_workers_unavailable"
     else:
         sec_state, reason = "fresh", None
 

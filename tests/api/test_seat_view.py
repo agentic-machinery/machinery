@@ -489,14 +489,16 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
     writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
     now_ts = _NOW.timestamp()
 
-    def write(key: str, payload: dict[str, Any], *, stale_after_s: float = 300.0) -> None:
+    def write(
+        key: str, payload: dict[str, Any], *, stale_after_s: float = 300.0, age_s: float = 5.0,
+    ) -> None:
         writer.write_snapshot(
             key=key,
             status_code=200,
             content_type="application/json",
             body=json.dumps(payload).encode("utf-8"),
-            collected_at=now_ts - 5.0,
-            observed_at=now_ts - 5.0,
+            collected_at=now_ts - age_s,
+            observed_at=now_ts - age_s,
             stale_after_s=stale_after_s,
         )
 
@@ -519,23 +521,33 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
             },
         },
     )
+    # Use the real HTTP /active projection (which omits live_by_server, R2-F1).
     write(
         "delegate:active",
-        {
-            "tasks": [{"task_id": "fix-queue-3601", "agent": "codex", "owner": "codex-infra"}],
-            "live_by_server": {"main": 1, "host-peer": 0},
-        },
+        delegate_router._panel_tasks(
+            {
+                "total": 1,
+                "tasks": [{"task_id": "fix-queue-3601", "agent": "codex", "owner": "codex-infra", "status": "running"}],
+            }
+        ),
     )
     write(
         "delegate:tasks:all:500",
-        {"tasks": [{"task_id": "fix-queue-3602", "agent": "codex", "owner": "codex-infra"}]},
+        delegate_router._panel_tasks(
+            {
+                "total": 1,
+                "tasks": [{"task_id": "fix-queue-3602", "agent": "codex", "owner": "codex-infra", "status": "failed"}],
+            }
+        ),
     )
+    # Write monitor:brief:v1 aged 100 s (< bound_s=180 s, R2-F2) with an unconfirmed title (R2-F3).
     write(
         "monitor:brief:v1",
         {
             "running": {
                 "state": "fresh",
                 "age_s": 5.0,
+                "bound_s": 180,
                 "waiting": 1,
                 "items": [
                     {
@@ -554,6 +566,7 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
             "ended": {
                 "state": "fresh",
                 "age_s": 5.0,
+                "bound_s": 180,
                 "window_hours": 12,
                 "items": [
                     {
@@ -569,6 +582,8 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
                 ],
             },
         },
+        stale_after_s=180.0,
+        age_s=100.0,
     )
     write(
         "git:pull-requests",
@@ -637,12 +652,13 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
             ],
         },
     )
+    # Write telemetry:servers:trusted aged 118 s with samples 25 s older (total 143 s < stale_after_s=360 s, R2-F2).
     write(
         "telemetry:servers:trusted",
         {
             "availability": "ok",
             "reason": None,
-            "generated_at": _iso(_NOW),
+            "generated_at": _iso(_NOW - timedelta(seconds=118)),
             "result": {
                 "servers": [
                     {
@@ -650,7 +666,7 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
                         "label": "Main server",
                         "host_id": "host-teacher",
                         "scrape_state": "up",
-                        "observed_at": _iso(_NOW - timedelta(seconds=10)),
+                        "observed_at": _iso(_NOW - timedelta(seconds=143)),
                         "load_1m": 2.0,
                         "load_5m": 1.8,
                         "cpus": 16,
@@ -662,7 +678,7 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
                         "label": "Second server",
                         "host_id": "host-peer",
                         "scrape_state": "up",
-                        "observed_at": _iso(_NOW - timedelta(seconds=10)),
+                        "observed_at": _iso(_NOW - timedelta(seconds=140)),
                         "load_1m": 1.0,
                         "load_5m": 1.0,
                         "cpus": 16,
@@ -672,6 +688,8 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
                 ]
             },
         },
+        stale_after_s=360.0,
+        age_s=118.0,
     )
     write(
         "ops:disk",
@@ -694,17 +712,24 @@ def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
         assert resp.status_code == 200
         data = resp.json()
         assert data["unknown"] == []
+        assert data["stale"] == []
         assert data["accounts"]["items"][0]["verdict"] == "too_slow"
         assert round(data["accounts"]["items"][0]["projected_expire_pct"]) == 31
+        assert data["tasks"]["state"] == "fresh"
         assert data["tasks"]["counts"]["running"] == 1
         assert data["tasks"]["counts"]["just_ended_failed"] == 1
+        # R2-F3: without a visibility proof, task title and repository from stored brief are withheld.
+        assert data["tasks"]["running"][0]["title"] is None
+        assert data["tasks"]["running"][0]["repository"] is None
         assert data["pull_requests"]["total"] == 1
         assert data["pull_requests"]["items"][0]["waits_for"] == "enqueue"
         assert data["pages"]["total_with_missing"] == 1
         assert data["owner_questions"]["total"] == 1
+        assert data["servers"]["state"] == "fresh"
         srvs = {s["server_key"]: s for s in data["servers"]["items"]}
         assert srvs["main"]["disk_census"] is not None
         assert srvs["main"]["live_workers"] == 1
+        assert srvs["second"]["live_workers"] == 0
 
         # Non-CTO seat (codex-infra) matches non-prefixed task IDs via delegate:active + delegate:tasks:all:500 owners (F3).
         resp_infra = client.get("/api/state/seat/v1?seat=codex-infra")
@@ -776,9 +801,10 @@ def test_seat_view_refreshes_expired_server_cache_and_never_caches_failures(
 
     monkeypatch.setattr(telemetry_router, "_server_health_reading", fake_health)
 
-    # First read caches ok (load 1.0).
+    # First read caches ok (load 1.0); without active worker counts, state is partial (R2-F1).
     s0 = seat_view._servers_section(ctx, _NOW)
-    assert s0["state"] == "fresh" and s0["items"][0]["load_1m"] == 1.0
+    assert s0["state"] == "partial" and s0["reason"] == "live_workers_unavailable"
+    assert s0["items"][0]["load_1m"] == 1.0
     assert len(calls) == 1
 
     # Simulate expiry (> 15 s) by making cache_get_stored report age 1800 s: must NOT return old load 1.0.
@@ -790,7 +816,8 @@ def test_seat_view_refreshes_expired_server_cache_and_never_caches_failures(
 
     # Next read after recovery succeeds immediately (failure was never cached).
     s2 = seat_view._servers_section(ctx, _NOW + timedelta(minutes=31))
-    assert s2["state"] == "fresh" and s2["items"][0]["load_1m"] == 4.0
+    assert s2["state"] == "partial" and s2["reason"] == "live_workers_unavailable"
+    assert s2["items"][0]["load_1m"] == 4.0
     assert len(calls) == 3
 
 
