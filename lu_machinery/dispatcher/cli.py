@@ -865,8 +865,11 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
         budget = None
     gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
+    from lu_machinery.orchestration.dispatch_admission import is_read_only_review
+
     record = pool_pace.choose(
-        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated))
+        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated),
+        for_review=is_read_only_review(gated))
     record["default_source"] = default_source
     if record["source"] == "pace":
         if agent == "claude":

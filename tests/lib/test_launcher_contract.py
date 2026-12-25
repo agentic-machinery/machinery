@@ -47,6 +47,7 @@ from tests.rules_core_view import (
     install_loader_bypass,
     rules_core_absent_when_marked,  # noqa: F401  (autouse: serves @rules_core_absent)
 )
+from tests.wait_helpers import wait_until
 
 CURRENT_SOL = current_sol()
 
@@ -744,13 +745,15 @@ def _wait_for_launcher_readiness(
     *,
     timeout: float = _LAUNCHER_READY_TIMEOUT_S,
 ) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if all(path.is_file() for path in ready_paths):
-            return
-        if process.poll() is not None:
-            break
-        time.sleep(0.05)
+    with suppress(AssertionError):
+        wait_until(
+            lambda: all(path.is_file() for path in ready_paths) or process.poll() is not None,
+            timeout=timeout,
+            interval=0.05,
+            message="launcher readiness",
+        )
+    if all(path.is_file() for path in ready_paths):
+        return
     with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
     stdout, stderr = process.communicate(timeout=10)
@@ -1085,11 +1088,18 @@ launcher_exec_command fixture-cli
             start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + 15
-            while not polls.exists() or len(polls.read_text().splitlines()) < 5:
-                assert time.monotonic() < deadline, "restarted watcher did not retry the retained delivery"
+            def _retried_five_times() -> bool:
+                if polls.exists() and len(polls.read_text().splitlines()) >= 5:
+                    return True
                 assert process.poll() is None, process.communicate(timeout=5)
-                time.sleep(0.02)
+                return False
+
+            wait_until(
+                _retried_five_times,
+                timeout=15,
+                interval=0.02,
+                message="restarted watcher did not retry the retained delivery",
+            )
             assert events.read_text().splitlines() == ["prepared"]
             assert service.get_delivery(did).attempt_count == 1
             assert service.supervisory_delivery_status(did) == "live_driver_consumed"
@@ -2136,10 +2146,13 @@ fi
         start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 30  # start-up alone takes about 15 s on a loaded host
-        while not heartbeats.exists() and time.monotonic() < deadline:
+        def _first_heartbeat() -> bool:
+            if heartbeats.exists():
+                return True
             assert process.poll() is None
-            time.sleep(0.05)
+            return False
+
+        wait_until(_first_heartbeat, timeout=30, interval=0.05, message="first renewal heartbeat")
         assert heartbeats.exists() and owner.exists()
         launcher_pid = int(owner.read_text())
         assert launcher_pid > 1 and os.getsid(launcher_pid) == process.pid

@@ -843,6 +843,8 @@ tests/signals/test_ledger_postgres.py
 tests/signals/test_loop_integration.py
 tests/signals/test_registry_and_coverage.py
 tests/signals/test_stalls.py
+# Unified account verdict and 36-hour fallback rule (machinery#3584).
+tests/dispatcher/test_pool_pace.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py

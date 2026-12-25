@@ -45,9 +45,8 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
-from lu_machinery.agent_runtime.adapters.acpx import ACPX_PARTICIPANT_CATALOG_TRANSPORTS, ACPX_SUPPORTED_PARTICIPANTS
 from lu_machinery.agent_runtime.agent_identity import resolve_retired_agent_alias
 from lu_machinery.common import json_depth
 from lu_machinery.fleet import credit_lane
@@ -128,6 +127,12 @@ def _finite_float(token: str) -> float:
     return value
 
 
+_REVERSE_LEDGER_CHUNK_BYTES = 64 * 1024  # not-a-parameter: fixed reverse-scan I/O read buffer size
+_STATS_ROWS_DIR = "model-stats"
+_STATS_PUBLICATIONS_FILE = "publications.jsonl"
+_STATS_ROWS_FILE = "rows.jsonl"
+
+
 def _bounded_ledger_lines(stream: BinaryIO) -> Iterator[bytes]:
     """Each ledger line of at most the byte limit; a longer line is drained in bounded chunks and skipped."""
     limit = _RECENT_REVIEW_MAX_LINE_BYTES
@@ -139,6 +144,55 @@ def _bounded_ledger_lines(stream: BinaryIO) -> Iterator[bytes]:
             line = stream.readline(limit + 1)
             if not line:
                 break
+
+
+def _bounded_reverse_ledger_lines(stream: BinaryIO) -> Iterator[bytes]:
+    """Each ledger line of at most ``_RECENT_REVIEW_MAX_LINE_BYTES`` from EOF to BOF.
+
+    Lines longer than the byte limit are skipped without buffering more than the limit plus
+    one read chunk. Handles missing trailing newlines, empty lines, and truncated tails
+    identically to :func:`_bounded_ledger_lines` in reverse order.
+    """
+    limit = _RECENT_REVIEW_MAX_LINE_BYTES
+    pos = stream.seek(0, os.SEEK_END)
+    if pos == 0:
+        return
+    pending: bytes | None = b""
+    pending_has_nl = False
+
+    while pos > 0:
+        read_size = min(_REVERSE_LEDGER_CHUNK_BYTES, pos)
+        pos -= read_size
+        stream.seek(pos)
+        chunk = stream.read(read_size)
+        if not chunk:
+            break
+        end = len(chunk)
+        while True:
+            nl = chunk.rfind(b"\n", 0, end)
+            if nl == -1:
+                piece = chunk[:end]
+                if pending is not None:
+                    if len(piece) + len(pending) + (1 if pending_has_nl else 0) > limit:
+                        pending = None
+                    else:
+                        pending = piece + pending
+                break
+            piece = chunk[nl + 1 : end]
+            if pending is not None:
+                line_len = len(piece) + len(pending) + (1 if pending_has_nl else 0)
+                if 0 < line_len <= limit:
+                    yield piece + pending + (b"\n" if pending_has_nl else b"")
+            pending = b""
+            pending_has_nl = True
+            end = nl
+            if end == 0:
+                break
+
+    if pending is not None:
+        line_len = len(pending) + (1 if pending_has_nl else 0)
+        if 0 < line_len <= limit:
+            yield pending + (b"\n" if pending_has_nl else b"")
 
 
 def _load_ledger_line(line: bytes) -> Any:
@@ -227,18 +281,26 @@ def _published_review_rows(
     nothing), its pinned head and, when the row names one, its PR. No model or fleet catalog is read. Missing or
     unsafe state paths fail closed to ``[]``.
     """
-    from lu_machinery.api import model_stats_rows
-
-    stats_dir = batch_state_dir / model_stats_rows.ROWS_DIR
+    stats_dir = batch_state_dir / _STATS_ROWS_DIR
     try:
         dir_fd = os.open(stats_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return []
 
     try:
-        pubs_fd = _open_regular_in_dir(dir_fd, model_stats_rows.PUBLICATIONS_FILE)
+        pubs_fd = _open_regular_in_dir(dir_fd, _STATS_PUBLICATIONS_FILE)
         if pubs_fd is None:
             return []
+        try:
+            if os.fstat(pubs_fd).st_size == 0:
+                os.close(pubs_fd)
+                return []
+        except OSError:
+            os.close(pubs_fd)
+            return []
+
+        from lu_machinery.api import model_stats_rows
+
         # Each task's in-window publications.
         published: dict[str, list[dict[str, Any]]] = {}
         try:
@@ -259,7 +321,7 @@ def _published_review_rows(
         except OSError:
             return []
 
-        rows_fd = _open_regular_in_dir(dir_fd, model_stats_rows.ROWS_FILE)
+        rows_fd = _open_regular_in_dir(dir_fd, _STATS_ROWS_FILE)
         if rows_fd is None:
             return []
         if not published:
@@ -267,9 +329,17 @@ def _published_review_rows(
             return []
 
         latest_rows: dict[str, dict[str, object]] = {}
+        remaining = set(published)
+        tid_pattern = re.compile(b"|".join(re.escape(tid.encode("ascii")) for tid in remaining))
         try:
             with os.fdopen(rows_fd, "rb") as stream:
-                for line in _bounded_ledger_lines(stream):
+                for line in _bounded_reverse_ledger_lines(stream):
+                    # Fast byte filter: a valid ASCII JSON review row for a remaining task id
+                    # must carry both `"review"` and one of the remaining ASCII task ids.
+                    # Lines containing `\u` escapes bypass the filter so Unicode-escaped JSON
+                    # still goes through the strict parser.
+                    if b"\\u" not in line and (b'"review"' not in line or tid_pattern.search(line) is None):
+                        continue
                     try:
                         row = _load_ledger_line(line)
                     except (ValueError, RecursionError):
@@ -279,16 +349,19 @@ def _published_review_rows(
                     tid = row.get("task_id")
                     if (
                         not isinstance(tid, str)
-                        or tid not in published
+                        or tid not in remaining
                         or not model_stats_rows.valid_task_id(tid)
                         or not model_stats_rows._well_formed(row, check_sample_visibility=False)
                         or not _persisted_row_shape(row)
                     ):
                         continue
-                    # Last row wins only among rows that pass every check above, so a later
-                    # code/infra review row drops stale credit and any other row never
-                    # replaces an earlier valid one.
+                    # Walking EOF -> BOF means the first row for ``tid`` that passes every check
+                    # above is the last valid row in the file; stop as soon as all published task
+                    # ids are resolved.
                     latest_rows[tid] = row
+                    remaining.remove(tid)
+                    if not remaining:
+                        break
         except OSError:
             return []
     finally:
@@ -429,11 +502,13 @@ def approval_audit_sample(
     }
 
 
-def _normalize_recent_review_counts(counts: Mapping[str, int]) -> dict[str, int]:
+def _normalize_recent_review_counts(
+    counts: Mapping[str, int], *, catalog: dict[str, Any] | None = None, candidates: Mapping[str, ReviewerCandidate] | None = None
+) -> dict[str, int]:
     if not isinstance(counts, Mapping):
         raise ValueError("recent_review_counts must be a mapping")
-    catalog = _current_catalog()
-    candidates = REVIEW_CANDIDATES
+    active_catalog = catalog if catalog is not None else _current_catalog()
+    active_candidates = candidates if candidates is not None else REVIEW_CANDIDATES
     normalized: dict[str, int] = {}
     for key, value in counts.items():
         if not isinstance(key, str) or not key.strip():
@@ -441,10 +516,10 @@ def _normalize_recent_review_counts(counts: Mapping[str, int]) -> dict[str, int]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"recent_review_counts[{key!r}] must be a non-negative integer")
         stripped = key.strip()
-        if stripped in candidates:
-            model = candidates[stripped].concrete_model
+        if stripped in active_candidates:
+            model = active_candidates[stripped].concrete_model
         else:
-            model = resolve_catalog_model_id(stripped, catalog) or stripped
+            model = resolve_catalog_model_id(stripped, active_catalog) or stripped
         normalized[model] = normalized.get(model, 0) + value
     return normalized
 
@@ -923,9 +998,6 @@ def formal_cursor_review_models() -> frozenset[str]:
     )
 
 
-FORMAL_CURSOR_REVIEW_MODELS: frozenset[str] = formal_cursor_review_models()
-
-
 def _catalog_ladder(risk: str) -> tuple[tuple[ReviewerCandidate, ...], ...]:
     return _current_derived_views()[1][risk]
 
@@ -939,12 +1011,32 @@ def _live_scheduler_policy() -> dict[str, Any]:
 REVIEW_LADDERS: dict[str, tuple[tuple[ReviewerCandidate, ...], ...]] = _LiveCatalogDict(_live_review_ladders)
 _SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_live_scheduler_policy)
 
-# Compatibility constants for direct candidate evaluation and callers that
-# explicitly imported the old default. Medium is the balanced default risk.
-OPENAI_FRONTIER = REVIEW_CANDIDATES["openai_frontier"]
-# Medium = practical formal CF default ladder (not authority-first).
-DEFAULT_CODE_LADDER = REVIEW_LADDERS["medium"]
-CRITICAL_CODE_LADDER = REVIEW_LADDERS["critical"]
+
+if TYPE_CHECKING:
+    FORMAL_CURSOR_REVIEW_MODELS: frozenset[str]
+    OPENAI_FRONTIER: ReviewerCandidate
+    DEFAULT_CODE_LADDER: tuple[tuple[ReviewerCandidate, ...], ...]
+    CRITICAL_CODE_LADDER: tuple[tuple[ReviewerCandidate, ...], ...]
+
+_LAZY_CONSTANTS: dict[str, Any] = {}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve legacy catalog-derived module constants lazily so importing the module parses no YAML."""
+    if name in _LAZY_CONSTANTS:
+        return _LAZY_CONSTANTS[name]
+    if name == "FORMAL_CURSOR_REVIEW_MODELS":
+        value: Any = formal_cursor_review_models()
+    elif name == "OPENAI_FRONTIER":
+        value = REVIEW_CANDIDATES["openai_frontier"]
+    elif name == "DEFAULT_CODE_LADDER":
+        value = REVIEW_LADDERS["medium"]
+    elif name == "CRITICAL_CODE_LADDER":
+        value = REVIEW_LADDERS["critical"]
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    _LAZY_CONSTANTS[name] = value
+    return value
 
 _HEALTH_RANK: dict[str, int] = {"healthy": 0, "degraded": 1, "near_cap": 2, "degraded_telemetry": 3, "unhealthy": 4}
 _HEALTH_ALIASES: dict[str, str | None] = {
@@ -1502,7 +1594,9 @@ def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverIn
     return bool(pools) and all(_pool_spent(pool, inputs) for pool in pools.values())
 
 
-def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs) -> str | None:
+def _hard_exclusion_reason(
+    candidate: ReviewerCandidate, inputs: ResolverInputs, *, catalog: dict[str, Any] | None = None
+) -> str | None:
     """Non-family exclusions: cost policy, domain carve-out, data-egress
     (fail-closed), missing required capability. Family/advisory handling is
     the caller's job — this only covers filters that apply regardless."""
@@ -1554,9 +1648,9 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
         return paused
     # Custom ladders and pins cannot fabricate review authority for a
     # mechanical-only catalog model, even by supplying reviewer metadata.
-    catalog = _current_catalog()
-    identity = resolve_catalog_model_id(candidate.concrete_model, catalog)
-    if identity and "mechanical_only" in catalog["models"][identity]["roles"]:
+    active_catalog = catalog if catalog is not None else _current_catalog()
+    identity = resolve_catalog_model_id(candidate.concrete_model, active_catalog)
+    if identity and "mechanical_only" in active_catalog["models"][identity]["roles"]:
         return "mechanical-only catalog seats never perform review or approval (#9996)"
     if (
         inputs.review_profile.strip().casefold() in {"code", "infra"}
@@ -1613,15 +1707,18 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
                 return "Muse review requires contributor mode off (operator order C-2401)"
         elif candidate.adapter_transport != "acp":
             return "formal-review candidate is not bound to the ACP adapter transport"
-        if not native_review and candidate.sealed_executable != _SEALED_REVIEW_EXECUTABLE:
-            return "candidate is not bound to the sealed ACP executable"
-        if not native_review and candidate.participant not in ACPX_SUPPORTED_PARTICIPANTS:
-            return "candidate ACP participant is not enabled by the runner-owned adapter registry"
-        if (
-            not native_review
-            and ACPX_PARTICIPANT_CATALOG_TRANSPORTS.get(candidate.participant) != candidate.catalog_transport
-        ):
-            return "candidate catalog transport does not match its runner-owned ACP participant"
+        if not native_review:
+            if candidate.sealed_executable != _SEALED_REVIEW_EXECUTABLE:
+                return "candidate is not bound to the sealed ACP executable"
+            from lu_machinery.agent_runtime.adapters.acpx import (
+                ACPX_PARTICIPANT_CATALOG_TRANSPORTS,
+                ACPX_SUPPORTED_PARTICIPANTS,
+            )
+
+            if candidate.participant not in ACPX_SUPPORTED_PARTICIPANTS:
+                return "candidate ACP participant is not enabled by the runner-owned adapter registry"
+            if ACPX_PARTICIPANT_CATALOG_TRANSPORTS.get(candidate.participant) != candidate.catalog_transport:
+                return "candidate catalog transport does not match its runner-owned ACP participant"
         if candidate.transport != candidate.catalog_transport:
             return "candidate transport does not match its ACPX catalog transport"
         if (
@@ -1672,7 +1769,9 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
     return None
 
 
-def _suitability_rank(candidate: ReviewerCandidate, inputs: ResolverInputs) -> int | None:
+def _suitability_rank(
+    candidate: ReviewerCandidate, inputs: ResolverInputs, *, catalog: Mapping[str, Any] | None = None
+) -> int | None:
     """Return catalog-backed semantic suitability, or fail closed.
 
     This intentionally precedes quality and all resource pressure. It is not a
@@ -1686,7 +1785,7 @@ def _suitability_rank(candidate: ReviewerCandidate, inputs: ResolverInputs) -> i
     profile = inputs.review_profile.strip().casefold()
     risk = inputs.risk.strip().casefold()
     try:
-        ordered_roles = _scheduler_policy()["profile_risk_role_order"][profile][risk]
+        ordered_roles = _scheduler_policy(catalog)["profile_risk_role_order"][profile][risk]
     except (KeyError, TypeError):
         return None
     roles = candidate.suitability_roles or candidate.model_roles
@@ -1803,10 +1902,10 @@ def evaluate_candidate(
 
 def _target_risk(inputs: ResolverInputs) -> str:
     """Apply the same repository and security floors to the ladder and direct pins."""
-    from lu_machinery.orchestration.fleet_repos import repository_review_risk
-
     risk = effective_review_risk(inputs.risk, inputs.changed_paths, inputs.owned_paths, profile=inputs.review_profile)
     if inputs.repository and risk.strip().casefold() in VALID_RISKS:
+        from lu_machinery.orchestration.fleet_repos import repository_review_risk
+
         floor = repository_review_risk(inputs.repository)
         if floor:
             return max(floor, risk.strip().casefold(), key=("low", "medium", "high", "critical").index)
@@ -1819,6 +1918,7 @@ def _evaluate_candidate(
     *,
     author_family: str | None,
     review_mode: str,
+    catalog: dict[str, Any] | None = None,
 ) -> CandidateResult:
     """:func:`evaluate_candidate` on inputs whose snapshot is already the account's view."""
     if review_mode not in {"cross_family", "red_team"}:
@@ -1833,7 +1933,7 @@ def _evaluate_candidate(
     if bound is not candidate and _agy_account_usable(bound):
         # An AGY seat (Gemini or Claude/GPT) runs on account b when b has more room and every gate passes it
         # on b's own reading; otherwise it is judged on account a as before.
-        on_b = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode)
+        on_b = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode, catalog=catalog)
         if on_b.status != "excluded":
             return on_b
     candidate = bind_codex_review_account(candidate, inputs.routing_snapshot)
@@ -1900,19 +2000,19 @@ def _evaluate_candidate(
 
     # Catalog validation protects the installed ladders; this independent gate
     # also protects explicit pins and custom candidates before any quality prior.
-    catalog = _current_catalog()
-    refusal = retired_model_refusal(candidate.concrete_model, catalog, review_context={
+    active_catalog = catalog if catalog is not None else _current_catalog()
+    refusal = retired_model_refusal(candidate.concrete_model, active_catalog, review_context={
         "review_mode": review_mode, "review_profile": inputs.review_profile,
         "transport": candidate.transport, "author_model": inputs.author_model,
         "author_models": (*inputs.author_models, *inputs.author_task_models),
         "unknown_history": inputs.unknown_history, "app_bot_commits": inputs.app_bot_commits,
         "requested_role": inputs.requested_role,
     })
-    if (catalog["models"].get(resolve_catalog_model_id(candidate.concrete_model, catalog), {}).get("red_team_only")
+    if (active_catalog["models"].get(resolve_catalog_model_id(candidate.concrete_model, active_catalog), {}).get("red_team_only")
             and (not inputs.formal_review or inputs.language_lane or is_ukrainian_content_change(inputs))):
         refusal = "Temporary red-team exception excludes advisory and Ukrainian review"
-    model_id = resolve_catalog_model_id(candidate.concrete_model, catalog)
-    model_family = catalog["models"].get(model_id, {}).get("family")
+    model_id = resolve_catalog_model_id(candidate.concrete_model, active_catalog)
+    model_family = active_catalog["models"].get(model_id, {}).get("family")
     if candidate.family not in _VALID_CONCRETE_FAMILIES:
         refusal = "reviewer family unknown: a known concrete family is required"
     if candidate.family == "deepseek" or model_family == "deepseek" or candidate.route == "deepseek":
@@ -2078,11 +2178,11 @@ def _evaluate_candidate(
     if advisory is not None:
         return replace(advisory, capacity=capacity)
 
-    reason = _hard_exclusion_reason(candidate, inputs)
+    reason = _hard_exclusion_reason(candidate, inputs, catalog=active_catalog)
     if not reason and inputs.formal_review:
         # Operator decision 2026-10-02 (#9538): the catalog names the only
         # models that perform a formal review at this risk, on any transport.
-        reason = risk_reviewer_refusal(candidate.concrete_model, inputs.risk, catalog)
+        reason = risk_reviewer_refusal(candidate.concrete_model, inputs.risk, active_catalog)
     if reason:
         return CandidateResult(
             name=candidate.name,
@@ -2194,7 +2294,7 @@ def _evaluate_candidate(
         if exhausted:
             capacity = replace(capacity, hard_reason=None)
 
-    suitability_rank = _suitability_rank(candidate, inputs)
+    suitability_rank = _suitability_rank(candidate, inputs, catalog=active_catalog)
     if suitability_rank is None:
         requested_role = (inputs.requested_role or "").strip()
         requested = (
@@ -2371,13 +2471,16 @@ def resolve_reviewer(
     if review_mode not in {"cross_family", "red_team"}:
         raise ValueError("unsupported review mode")
     catalog = _current_catalog()
+    candidates_view = dict(REVIEW_CANDIDATES)
     policy_version = _scheduler_policy_version(catalog)
     reviewed_on = catalog["reviewed_on"]
     quality_tiers = catalog["quality_tiers"]
     review_counts = _normalize_recent_review_counts(
         recent_review_counts
         if recent_review_counts is not None
-        else ({} if inputs.structural else read_recent_review_counts())
+        else ({} if inputs.structural else read_recent_review_counts()),
+        catalog=catalog,
+        candidates=candidates_view,
     )
     resolution_type = RedTeamResolution if review_mode == "red_team" else ReviewerResolution
     if review_mode == "red_team":
@@ -2432,7 +2535,7 @@ def resolve_reviewer(
     active_ladder = ladder if ladder is not None else REVIEW_LADDERS[risk]
     if ladder is None and review_mode == "red_team":
         # Temporary seats never enter the ordinary cross-family ladders.
-        extra = tuple(candidate for candidate in REVIEW_CANDIDATES.values()
+        extra = tuple(candidate for candidate in candidates_view.values()
                       if catalog["models"][candidate.concrete_model].get("red_team_only"))
         if extra:
             active_ladder = (*active_ladder, extra)
@@ -2440,7 +2543,7 @@ def resolve_reviewer(
     active_ladder = tuple(
         tuple(candidate for candidate in rung if gemini_api_provider(candidate) is None) for rung in active_ladder)
     if inputs.pinned_candidate:
-        pinned_definition = REVIEW_CANDIDATES.get(inputs.pinned_candidate)
+        pinned_definition = candidates_view.get(inputs.pinned_candidate)
         if pinned_definition is None:
             return resolution_type(
                 selected=None,
@@ -2614,7 +2717,7 @@ def resolve_reviewer(
     # remain binding even when their evidence exists only in this map.
     capacity_exclusions = {}
     for name, supplied_cause in (inputs.routing_snapshot or {}).get("review_capacity_exclusions", {}).items():
-        candidate = REVIEW_CANDIDATES.get(name)
+        candidate = candidates_view.get(name)
         if candidate is None:
             continue
         blocked, cause = review_capacity_action(
@@ -2643,7 +2746,7 @@ def resolve_reviewer(
         tuple[bool, int, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
     ] = {}
     tier_for_candidate = {
-        name: quality_tiers[candidate.quality_tier] for name, candidate in REVIEW_CANDIDATES.items()
+        name: quality_tiers[candidate.quality_tier] for name, candidate in candidates_view.items()
     }
 
     # The automatic choice alone offers the Gemini API credit, and only here, before a review starts (#3162). A caller
@@ -2652,11 +2755,13 @@ def resolve_reviewer(
         [candidate for rung in active_ladder for candidate in rung], inputs,
     ):
         active_ladder = (*active_ladder, tuple(
-            candidate for candidate in REVIEW_CANDIDATES.values() if gemini_api_provider(candidate) is not None
+            candidate for candidate in candidates_view.values() if gemini_api_provider(candidate) is not None
         ))
     for rung_index, rung in enumerate(active_ladder):
         for candidate_index, candidate in enumerate(rung):
-            result = _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode=review_mode)
+            result = _evaluate_candidate(
+                candidate, inputs, author_family=author_family, review_mode=review_mode, catalog=catalog
+            )
             capacity_reason = capacity_exclusions.get(candidate.name)
             if candidate.route == "codex" and result.credit and capacity_reason in ALLOWANCE_EXHAUSTION_REASONS:
                 capacity_reason = None
@@ -2738,7 +2843,9 @@ def resolve_reviewer(
             candidate.name
             for entries in eligible_by_fit_and_tier.values()
             for candidate, _, _ in entries
-            if _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode="cross_family").status
+            if _evaluate_candidate(
+                candidate, inputs, author_family=author_family, review_mode="cross_family", catalog=catalog
+            ).status
             == "eligible"
         }
         if outside_family:
@@ -2882,7 +2989,7 @@ def resolve_reviewer(
         )
     if selected is not None and selected_rung_index is not None:
         higher_quality_tier_exists = any(
-            _suitability_rank(candidate, inputs) == selected.suitability_rank
+            _suitability_rank(candidate, inputs, catalog=catalog) == selected.suitability_rank
             and quality_tiers[candidate.quality_tier]
             < quality_tiers[selected.quality_tier]
             for rung in active_ladder
@@ -2944,7 +3051,7 @@ def resolve_reviewer(
             for candidate in rung:
                 if candidate.name not in reasons:
                     excluded = _evaluate_candidate(
-                        candidate, inputs, author_family=author_family, review_mode="cross_family"
+                        candidate, inputs, author_family=author_family, review_mode="cross_family", catalog=catalog
                     )
                     reasons[candidate.name] = excluded.reason or "excluded from dispatch review ladder"
         failure = "REVIEW_CAPACITY_UNAVAILABLE: " + "; ".join(f"{name}: {reason}" for name, reason in reasons.items())
