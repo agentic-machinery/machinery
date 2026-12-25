@@ -521,16 +521,24 @@ def work_store(tmp_path: Path, monkeypatch):
     return SimpleNamespace(ctx=ctx, tasks=tasks, add=add, wait=wait, public=public, hidden=hidden, unconfirmed=unconfirmed)
 
 
-def _peer_report(store, *workers: tuple[str, int]) -> None:
+def _own_report(store, monkeypatch) -> dict:
+    """What this store's server would report of it, as the main server receives it."""
+    from lu_machinery.api import config
+
+    monkeypatch.setattr(config, "BATCH_STATE_DIR", store.tasks.parent)
+    return json.loads(json.dumps(workers_collect.own_work()))
+
+
+def _peer_report(store, running_work: object) -> None:
     upsert_report({
         "host_id": "host-peer", "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "workers": [{"kind": "delegate", "agent": "codex", "id": name, "state": "live", "age_s": age} for name, age in workers],
+        "workers": [], "running_work": running_work,
     }, store=store.ctx.stores.report_store)
 
 
 def test_running_work_names_every_active_record_below_its_starter(work_store) -> None:
     """Defect class: a running task is missing from the list or its count (an id too long for a worker row, a helper,
-    a queued start, a helper that the other server started itself), has no plain title, is given a server or an
+    a queued start), has no plain title, is given a server or an
     account that no record names, or shows or stores a title that is private or not confirmed as public; a process that
     is gone counts as running."""
     long_id = "writer-" + "x" * 90
@@ -548,18 +556,14 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     work_store.wait("queued-old", 14, review=False)  # an older release wrote no title
     work_store.wait("queued-odd", 15, review=False, title={"not": "a title"})
     work_store.add("unconfirmed", 16, "# Not yet confirmed\n", repo=work_store.unconfirmed)
-    ended_id = "settled-" + "y" * 90
-    work_store.add(ended_id, 17, status="done")
-    _peer_report(work_store, ("reviewer", 60), ("ended", 60), ("peer-helper", 5), (workers_collect._short_id(ended_id), 60),
-                 (workers_collect._short_id(long_id), 60))
 
     with _snapshot_client(work_store.ctx) as running:
         stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.RUNNING_WORK)
         public_text = running.get("/api/fleet/workers/v1").text
     assert stored is not None
     work = stored[0]
-    assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, [])
-    assert (work["total"], work["waiting"], work["other_servers"]) == (6, 5, ["host-peer"])
+    assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, ["host-peer"])
+    assert (work["total"], work["waiting"]) == (5, 5)
     assert [(row["title"], row["private"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
         ("Repair the queue", False, "in_review", "main", 0),
         ("Review of pull request #77", False, "working", "host-peer", 1),
@@ -573,7 +577,6 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
         (None, False, "waiting", None, 0),
         (None, False, "waiting", None, 0),
         (None, False, "working", "main", 0),
-        (None, None, "working", "host-peer", 0),
     ]
     rows = {row["task_id"]: row for row in work["items"]}
     assert rows["queued"]["limits"] == ["host_memory"] and rows["queued"]["project"] is not None
@@ -733,6 +736,67 @@ def test_a_reused_task_id_does_not_lend_its_new_title_to_the_old_run(work_store)
     assert [(row["task_id"], row["title"]) for row in (*ended["failures"], *running["items"])] == [("again", None), ("next", None)]
 
 
+def test_running_work_has_the_tasks_that_another_server_started_itself(work_store, monkeypatch) -> None:
+    """Defect class: a helper or a waiting start in the other server's own store is missing, has no title, stands on the
+    wrong server or not below its starter; its report carries a private title, or the page shows one that GitHub has not
+    confirmed; a public route serves the list; a task that this server knows is shown twice or as still running."""
+    long_id = "helper-" + "x" * 90
+    work_store.add(long_id, 2, "# Find the slow test\n", parent_task_id="starter", server=None)
+    work_store.add("their-review", 3, parent_task_id="starter", pr=78, server=None)
+    work_store.add("secret", 4, "# Rotate the vault\n", repo=work_store.hidden)
+    work_store.add("unconfirmed", 5, "# Not yet confirmed\n", repo=work_store.unconfirmed)
+    work_store.add("ended", 6, "# Ended meanwhile\n")
+    work_store.add("starter", 7, "# The other copy\n")
+    work_store.wait("next", 8, review=False, title="Sort the shelves", submitter=long_id)
+    report = _own_report(work_store, monkeypatch)
+    assert (report["complete"], report["queue_readable"], len(report["items"])) == (True, True, 7)
+    assert "Rotate the vault" not in json.dumps(report)
+    for path in work_store.tasks.rglob("*.*"):
+        path.unlink()
+    work_store.add("starter", 1, "# Repair the queue\n")
+    work_store.add("ended", 6, status="done")
+    _peer_report(work_store, report)
+
+    with _snapshot_client(work_store.ctx) as running:
+        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.RUNNING_WORK)
+        public_text = running.get("/api/fleet/workers/v1").text + running.get("/api/fleet/projects/v1").text
+    assert stored is not None
+    work = stored[0]
+    assert (work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, [])
+    assert (work["total"], work["waiting"], [report["server"] for report in work["server_reports"]]) == (5, 1, ["host-peer"])
+    assert [(row["title"], row["private"], row["title_withheld"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
+        ("Repair the queue", False, False, "in_review", "main", 0),
+        ("Find the slow test", False, False, "working", "host-peer", 1),
+        ("Sort the shelves", False, False, "waiting", None, 2),
+        ("Review of pull request #78", False, False, "working", "host-peer", 1),
+        (None, True, False, "working", "host-peer", 0),
+        (None, False, True, "working", "host-peer", 0),
+    ]
+    assert (work["items"][1]["claude_account"], work["items"][1]["model"]) == ("a", "claude-opus-5-6")
+    assert "host-peer" in public_text
+    assert not any(title in public_text for title in ("Repair the queue", "Find the slow test", "Sort the shelves", "running_work"))
+
+
+def test_a_damaged_list_of_another_server_is_told_and_costs_only_its_own_rows(work_store, monkeypatch) -> None:
+    """Defect class: a malformed or partly read list of another server passes for complete, or hides its healthy rows."""
+    work_store.add("helper", 2, "# Find the slow test\n")
+    report = _own_report(work_store, monkeypatch)
+    (work_store.tasks / "helper.json").unlink()
+    good = report["items"][0]
+    for change, whole, tickets in (
+        ({}, True, True), ({"complete": False}, False, True), ({"queue_readable": None}, True, False),
+        ({"items": [good, {**good, "id": "../helper"}]}, False, True), ({"items": [good, {**good, "id": "b", "limits": "disk"}]}, False, True),
+        ({"items": [good, None]}, False, True), ({"items": [{**good, "of_a_newer_release": 1}]}, True, True),
+    ):
+        _peer_report(work_store, {**report, **change})
+        work = workers_collect.running_work(work_store.ctx)
+        assert (work["complete"], work["queue_readable"], work["total"], work["unseen_servers"]) == (whole, tickets, 1, []), change
+    _peer_report(work_store, {**report, "items": "none"})
+    assert workers_collect.running_work(work_store.ctx)["complete"] is False
+    _peer_report(work_store, None)  # an older release, or a store that it could not read
+    assert workers_collect.running_work(work_store.ctx)["unseen_servers"] == ["host-peer"]
+
+
 @pytest.mark.parametrize("ticket_gone", [True, False])
 def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(work_store, ticket_gone: bool) -> None:
     """Defect class: a start that gets its place after the collector pinned its inventory is in neither list, also while
@@ -761,20 +825,16 @@ def test_running_work_says_what_it_could_not_read(work_store) -> None:
     assert (first["complete"], first["queue_readable"], first["unseen_servers"]) == (True, True, ["host-peer"])
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks) == []
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks / "missing") is None
-    for name in ("a", "b"):  # names that dispatch accepts and that differ only behind the width of a row
-        work_store.add("writer-" + "x" * 90 + name, 1)
-    reported = {row["id"] for row in workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks)}
-    assert len(reported) == 2 and all(name.startswith("writer-xxx") for name in reported)
-    assert workers_collect._build_workers_payload(tasks_dir=work_store.tasks)["counts"]["skipped"] == 2  # the public route's contract
     (work_store.tasks / "damaged.json").write_text('{"task_id": "damaged", "status": "runn', encoding="utf-8")
     for _again in range(2):  # a second look at the same damaged file still says so
         assert workers_collect.running_work(work_store.ctx)["complete"] is False
     (work_store.tasks / "damaged.json").unlink()
+    work_store.add("healthy", 1)
     work_store.add("odd", 2, repo=["not", "text"])
     odd = workers_collect.running_work(work_store.ctx)
-    assert (odd["complete"], odd["total"]) == (False, 2)
-    work_store.wait("healthy", 3)
-    for wrong in ({"task_id": ["not", "text"]}, {"repo": ["not", "text"]}, {"limits": [None]}):
+    assert (odd["complete"], odd["total"]) == (False, 1)
+    work_store.wait("next", 3)
+    for wrong in ({"task_id": ["not", "text"]}, {"repo": ["not", "text"]}, {"limits": [None]}, {"limits": "disk"}, {"limits": {"disk": 1}}):
         work_store.wait("strange", 4, **wrong)
         odd = workers_collect.running_work(work_store.ctx)
         assert (odd["queue_readable"], odd["waiting"]) == (False, 1)
@@ -793,5 +853,5 @@ def test_running_work_says_what_it_could_not_read(work_store) -> None:
 def test_running_work_keeps_tasks_that_name_each_other_as_starter() -> None:
     """Defect class: two records that name each other as their starter both vanish from the list."""
     row = {"started_at": "2026-12-25T00:00:00Z"}
-    ordered = workers_collect._below_their_starter({"a": ("b", {**row, "task_id": "a"}), "b": ("a", {**row, "task_id": "b"})})
+    ordered = workers_collect._below_their_starter({"a": {**row, "task_id": "a", "parent": "b"}, "b": {**row, "task_id": "b", "parent": "a"}})
     assert sorted(item["task_id"] for item in ordered) == ["a", "b"]

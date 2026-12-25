@@ -124,7 +124,7 @@ def validate_lane_usage_block(lane_usage: Any) -> None:
 
 
 def validate_report_document(document: dict[str, Any]) -> None:
-    body = {key: value for key, value in document.items() if key not in {"collected_at", "workers", "lane_usage"}}
+    body = {key: value for key, value in document.items() if key not in {"collected_at", "workers", "running_work", "lane_usage"}}
     if _scan_value(body):
         raise ProjectStateValidationError("forbidden token in report")
 

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 WORKER_KINDS = frozenset({"driver", "delegate", "job", "service"})
 WORKER_STATES = frozenset({"live", "starting", "zombie", "needs_attention"})
@@ -14,8 +14,7 @@ WORKER_SOURCES = frozenset({"driver", "delegate", "job", "marker", "project_stat
 MAX_WORKERS_PER_REPORT = 200
 
 _AGENT_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
-_ID_CHARS = 64  # not-a-parameter: the width of a worker id in the row schema
-_ID_RE = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9._:-]{{0,{_ID_CHARS - 1}}}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 _EPIC_RE = re.compile(r"^epic:[1-9][0-9]{0,6}$")
 
@@ -88,3 +87,32 @@ class WorkerRow(BaseModel):
 
 def worker_row_dict(row: WorkerRow) -> dict[str, object]:
     return row.model_dump(mode="json")
+
+
+_ReportText = Annotated[str, StringConstraints(max_length=200)]
+
+
+class PeerWork(BaseModel):
+    """One task in another server's report of its own store (``own_work``). A field of a newer release is ignored."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")]
+    parent: _ReportText | None
+    review: bool
+    state: Literal["starting", "working", "gone", "waiting", "waiting_gone"]
+    task_id: _ReportText | None
+    agent: _ReportText | None
+    model: _ReportText | None
+    observed_model: _ReportText | None
+    project: _ReportText | None
+    claude_account: _ReportText | None
+    codex_account: _ReportText | None
+    agy_account: _ReportText | None
+    endpoint: _ReportText | None
+    repository: _ReportText | None
+    title: str | None
+    private: bool
+    started_at: _ReportText | None
+    limits: list[Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,64}$")]]
+    server: _ReportText | None

@@ -1553,7 +1553,8 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
             "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "title_withheld": False}
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 1, "waiting": 0, "items": [item]}
+    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "server_reports": [{"server": "host-peer", "age_s": 100.4}],
+            "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert (unconfirmed["title"], unconfirmed["title_withheld"], unconfirmed["repository"]) == (None, True, None)
@@ -1561,6 +1562,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
+    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104}]
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
