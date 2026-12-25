@@ -1,33 +1,30 @@
-"""The account an unpinned dispatch runs on: the eligible route furthest under its pace (min-max).
+"""One subscription account verdict and account choice rule for Monitor, pages, and dispatch.
 
-Owner order 2026-12-05: every paid pool should be used up at its target, and the choice is code,
-never a person or a model. Monitor publishes each pool's pace on ``/api/state/routing-budget``:
-``pools`` (weekly subscription windows, :func:`lu_machinery.api.subscriptions.pool_status`) and
-``credit_pools`` (:func:`lu_machinery.api.subscriptions.credit_pool_status`), both computed with the
-reset models in ``lu_machinery/config/pool_pace.yaml``. ``pace_deficit_pct_per_hour`` is the burn the
-pool needs to reach its target minus its current burn; above zero the pool is behind.
+Owner order 2026-12-05 and 2026-12-25 (#3584): every paid pool should be used before its reset,
+and the verdict and account choice live in one place:
 
-:func:`choose` reads that snapshot (cache-only, the same reader as the shadow funding selector) and
-picks, among the routes of the dispatch's agent, the one whose usable pools have the highest signed
-deficit: the most behind pace or, when every route is ahead of pace, the least ahead, so no account
-runs dry while a sibling still has room (#2906). Equal deficits take the earliest future reset, then
-the most remaining room, then the default, then the first label in sorted order.
-
-A subscription window in its last day goes before all of that (:func:`in_final_day`, owner order
-2026-12-20): what it has left is lost at the reset, so it takes the work first, earliest reset first,
-even when its own or a sibling's pace is unknown.
-
-An account ahead of its even line (:func:`line`, operator order 2026-12-24) is taken only when no other
-account can be: admission lets ordinary new work wait there until the line has caught up.
+* **Verdict** (:func:`account_verdict`, :func:`pool_verdicts`): computed from the measured burn
+  of the last three hours (``VERDICT_BURN_WINDOW_HOURS``): ``ok``, ``too_fast`` (empties before
+  the reset), ``too_slow`` (more than ``TOO_SLOW_EXPIRE_PCT`` = 8 % would expire unused),
+  ``used_up``, or ``unknown``. Carries ``projected_expire_pct``, ``runs_out_at``, and
+  ``required_burn_pct_per_hour``.
+* **36-hour full-speed rule** (:func:`in_full_speed_window`, :func:`line`): an account resetting
+  within 36 hours (``FALLBACK_FULL_SPEED_HOURS``) that has another usable account of the same kind
+  to fall back on (:func:`fallback_siblings`) runs at full speed; the even line does not hold it
+  back. Without a fallback sibling, the existing 24-hour final-day rule (:func:`in_final_day`)
+  applies.
+* **Account choice** (:func:`choose`): among eligible routes of the dispatch's agent, the account
+  that resets first is used first, unless an account is kept for reviews
+  (:func:`is_review_reserved`, currently ``agy:gemini:b``). Pools already at or below
+  ``TARGET_LEFT_PCT`` remaining do not crowd out siblings with more room; equal resets break ties
+  by highest pace deficit, most remaining room, default label, then sorted label.
 
 Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
 ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
 model pauses, credit period, recent rate limits). A credit pool that only API or batch jobs can
 spend (``use: api_batch``) is never a route. Anything unknown keeps the default account: an
-unreadable, old or malformed snapshot, or, with no account in its last day, an eligible subscription
-pool whose pace is unknown. So does
-having no eligible route (``none_behind_pace``). The returned record lists every candidate's inputs; the
-sign of the chosen ``deficit_pct_per_hour`` tells a route behind pace from the least-ahead one.
+unreadable, old or malformed snapshot, or, with no account in its full-speed window, an eligible
+subscription pool whose pace is unknown. So does having no eligible route (``none_behind_pace``).
 """
 
 from __future__ import annotations
@@ -42,12 +39,34 @@ SCHEMA = "account-choice.v1"
 MAX_BUDGET_AGE_S = 900.0
 # Owner order 2026-12-20: in the last 24 hours before a reset, spend the allowance down to about 5% left.
 FINAL_DAY_HOURS, TARGET_LEFT_PCT = 24.0, 5.0
+# Owner rule 2026-12-25 (#3584): within 36 hours of reset with another usable account of the same kind,
+# run at full speed and do not let the even line hold the account back.
+FALLBACK_FULL_SPEED_HOURS = 36.0  # not-a-parameter: owner rule (#3584)
+# Owner rule 2026-12-25 (#3584): verdict window (3h burn) and expiring-allowance threshold (>8% -> too_slow).
+VERDICT_BURN_WINDOW_HOURS = 3.0  # not-a-parameter: owner rule (#3584)
+TOO_SLOW_EXPIRE_PCT = 8.0  # not-a-parameter: owner rule (#3584)
+# Same exhaustion floor and early-runout tolerance as Monitor's routing verdict.
+EXHAUSTED_USED_PCT = 99.0  # not-a-parameter: routing near-cap line (#2216)
+EARLY_RUNOUT_TOLERANCE_S = 3600.0  # not-a-parameter: runs out >1h before reset
+_MAX_ETA_S = 400 * 86400.0  # not-a-parameter: beyond any monthly or weekly window
 # Operator order 2026-12-24: further ahead of its even line than this, an account takes no ordinary new work.
 LINE_TOLERANCE_PCT = 1.0  # not-a-parameter: one step of the meters, which report whole points
+
+VERDICTS = ("ok", "too_fast", "too_slow", "used_up", "unknown")
+VERDICT_LABELS: dict[str, str] = {
+    "ok": "ok",
+    "too_fast": "too fast",
+    "too_slow": "too slow",
+    "used_up": "used up",
+    "unknown": "unknown",
+}
+# Current review-reserved pool when pool_pace.yaml does not specify reserved_for_reviews explicitly.
+REVIEW_RESERVED_POOLS = frozenset({"agy:gemini:b"})
+
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
                 "pace_deficit_pct_per_hour", "in_flight", "extra_workers",
-                "spend_down", "credit_balance", "headroom_source")
+                "spend_down", "credit_balance", "headroom_source", "reserved_for_reviews", "has_fallback")
 
 
 def _number(value: object) -> float | None:
@@ -57,6 +76,8 @@ def _number(value: object) -> float | None:
 
 
 def _moment(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else None
     if not isinstance(value, str):
         return None
     try:
@@ -64,6 +85,40 @@ def _moment(value: object) -> datetime | None:
     except ValueError:
         return None
     return moment.astimezone(UTC) if moment.tzinfo is not None else None
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pool_kind(pool_id: str | None, row: Mapping[str, Any] | None = None) -> str | None:
+    """Group accounts of the same kind so fallback siblings are matched accurately.
+
+    AGY's Gemini and Claude/GPT quotas are distinct kinds; Claude and Codex pair by provider.
+    Synthetic pool keys fall back to ``row["route"]["agent"]`` when present.
+    """
+    if isinstance(pool_id, str):
+        if pool_id.startswith("claude:"):
+            return "claude"
+        if pool_id.startswith("codex:"):
+            return "codex"
+        if pool_id == "agy:gemini" or pool_id.startswith("agy:gemini:"):
+            return "agy:gemini"
+        if pool_id == "agy:claude_gpt" or pool_id.startswith("agy:claude_gpt:"):
+            return "agy:claude_gpt"
+        if pool_id == "grok":
+            return "grok"
+    if isinstance(row, Mapping):
+        route = row.get("route")
+        if isinstance(route, Mapping) and isinstance(route.get("agent"), str) and route["agent"]:
+            return route["agent"]
+    return None
+
+
+def is_review_reserved(pool_id: str | None, row: Mapping[str, Any] | None = None) -> bool:
+    """Whether an account is kept for reviews (configured via ``reserved_for_reviews`` in ``pool_pace.yaml``)."""
+    del pool_id
+    return isinstance(row, Mapping) and row.get("reserved_for_reviews") is True
 
 
 def _routes(agent: str, budget: Mapping[str, Any]) -> dict[str, list[tuple[str, str, Mapping[str, Any]]]] | None:
@@ -150,20 +205,69 @@ def _pool_room(row: Mapping[str, Any]) -> float | None:
     return 100.0 - used if used is not None and 0.0 <= used <= 100.0 else None
 
 
-def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> bool:
-    """Whether a weekly window resets within a day and still has more than the target left to spend."""
+def _usable_fallback(row: Mapping[str, Any], now: datetime) -> bool:
+    """Whether ``row`` is an active, usable account another account of the same kind can fall back on."""
+    if (row.get("status") != "cool" or row.get("stale") is True
+            or row.get("conserve") is True or row.get("ended") is True):
+        return False
+    reset = _moment(row.get("weekly_resets_at") or row.get("resets_at"))
+    if reset is not None and reset <= now:
+        return False
+    if row.get("spend_down") is True and funded(row):
+        return True
+    room = _pool_room(row)
+    return room is None or room > TARGET_LEFT_PCT
+
+
+def fallback_siblings(pools: Mapping[str, Mapping[str, Any]] | None, now: datetime) -> dict[str, bool]:
+    """For each pool in ``pools``, whether another usable account of the same kind exists to fall back on."""
+    if not isinstance(pools, Mapping):
+        return {}
+    by_kind: dict[str, list[tuple[str, bool]]] = {}
+    kinds: dict[str, str | None] = {}
+    for pool_id, row in pools.items():
+        if not isinstance(pool_id, str) or not isinstance(row, Mapping):
+            continue
+        kind = pool_kind(pool_id, row)
+        kinds[pool_id] = kind
+        if kind is not None:
+            by_kind.setdefault(kind, []).append((pool_id, _usable_fallback(row, now)))
+    result: dict[str, bool] = {}
+    for pool_id, kind in kinds.items():
+        if kind is None:
+            result[pool_id] = False
+        else:
+            result[pool_id] = any(other_id != pool_id and usable for other_id, usable in by_kind.get(kind, ()))
+    return result
+
+
+def in_full_speed_window(
+    reset: datetime | None, room: float | None, now: datetime, *, has_fallback: bool = False,
+) -> bool:
+    """Whether a weekly window is in its full-speed drain window and still has more than ``TARGET_LEFT_PCT`` left.
+
+    36 hours before reset when another usable account of the same kind exists to fall back on;
+    24 hours otherwise (:func:`in_final_day`).
+    """
+    window_hours = FALLBACK_FULL_SPEED_HOURS if has_fallback else FINAL_DAY_HOURS
     return (reset is not None and room is not None and room > TARGET_LEFT_PCT
-            and 0 < (reset - now).total_seconds() <= FINAL_DAY_HOURS * 3600.0)
+            and 0 < (reset - now).total_seconds() <= window_hours * 3600.0)
 
 
-def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> bool:
+    """Whether a weekly window resets within 24 hours and still has more than the target left to spend."""
+    return in_full_speed_window(reset, room, now, has_fallback=False)
+
+
+def line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | None = None) -> dict[str, Any]:
     """The pool's use beside its even line: all of it spread evenly from the last real reset to the next one.
 
     A bound drain plan's deadline ends the line instead of the reset, and after it the line stays at its end.
     An unused week without a reset time has not begun: nothing in it is ahead. ``starts_at`` is when an account that is
     more than ``LINE_TOLERANCE_PCT`` ahead takes ordinary new work again if nothing more is spent; it is None
     for an account that takes it now. Without a current reading ``unknown`` says why, and nobody waits for it.
-    A pool that spends down credits has no line, and in its last day (:func:`in_final_day`) nothing holds a pool.
+    A pool that spends down credits has no line. Nothing holds a pool in its full-speed window
+    (:func:`in_full_speed_window`: 36 hours with a fallback sibling, 24 hours without).
     """
     if row.get("spend_down") is True:
         return {"starts_at": None}
@@ -176,25 +280,239 @@ def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
         return {"used_pct": used, "line_pct": 0.0, "starts_at": None}
     if start is None or reset is None or not start <= now < reset:
         return {"unknown": "no_window", "starts_at": None}
+    fallback = bool(row.get("has_fallback")) if has_fallback is None else bool(has_fallback)
+    full_speed_hours = FALLBACK_FULL_SPEED_HOURS if fallback else FINAL_DAY_HOURS
     end = deadline if deadline is not None and deadline > start else reset
     line_pct = round(100.0 * min(1.0, (now - start) / (end - start)), 1)
     result: dict[str, Any] = {"used_pct": round(used, 1), "line_pct": line_pct, "starts_at": None}
     opens = start + (end - start) * ((used - LINE_TOLERANCE_PCT) / 100.0)
     if 100.0 - used > TARGET_LEFT_PCT:
-        opens = min(opens, reset - timedelta(hours=FINAL_DAY_HOURS))
+        opens = min(opens, reset - timedelta(hours=full_speed_hours))
     if opens > now:
         result["starts_at"] = opens.isoformat(timespec="seconds").replace("+00:00", "Z")
     return result
 
 
+def account_verdict(
+    row: Mapping[str, Any],
+    now: datetime,
+    *,
+    pool: str | None = None,
+    has_fallback: bool | None = None,
+    reserved_for_reviews: bool | None = None,
+    burn_pct_per_hour: float | None = None,
+    use_row_burn: bool = True,
+    too_slow_pct: float = TOO_SLOW_EXPIRE_PCT,
+    read_at: datetime | str | None = None,
+    reading_status: str | None = None,
+    reading_age_s: float | None = None,
+    reading_reason: str | None = None,
+    deadline_at: datetime | str | None = None,
+) -> dict[str, Any]:
+    """The single pace verdict for one subscription account from its last-3-hour burn.
+
+    Returns one of ``VERDICTS`` (``ok``, ``too_fast``, ``too_slow``, ``used_up``, ``unknown``),
+    along with ``projected_expire_pct``, ``runs_out_at``, ``runs_out_before_reset_s``,
+    ``required_burn_pct_per_hour``, ``burn_pct_per_hour``, ``held_by_line``, ``line_starts_at``,
+    ``full_speed``, ``has_fallback``, ``reserved_for_reviews``, ``ends_with``, and ``reason``.
+    """
+    now = now.astimezone(UTC)
+    fallback = bool(row.get("has_fallback")) if has_fallback is None else bool(has_fallback)
+    reserved = is_review_reserved(pool, row) if reserved_for_reviews is None else bool(reserved_for_reviews)
+
+    read_dt = _moment(read_at) if read_at is not None else _moment(row.get("meter_read_at") or row.get("read_at"))
+    age_s = _number(reading_age_s)
+    if age_s is None and read_dt is not None:
+        age_s = (now - read_dt).total_seconds()
+
+    def build(
+        verdict: str,
+        reason: str | None,
+        *,
+        used_pct: float | None = None,
+        projected_expire_pct: float | None = None,
+        runs_out_at: str | None = None,
+        runs_out_before_reset_s: int | None = None,
+        required_burn: float | None = None,
+        burn: float | None = None,
+        held_by_line: bool = False,
+        line_starts_at: str | None = None,
+        full_speed: bool = False,
+        ends_with: str | None = None,
+        resets_in_s: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "verdict": verdict,
+            "verdict_label": VERDICT_LABELS[verdict],
+            "reason": reason,
+            "used_pct": used_pct,
+            "projected_expire_pct": projected_expire_pct,
+            "runs_out_at": runs_out_at,
+            "runs_out_before_reset_s": runs_out_before_reset_s,
+            "required_burn_pct_per_hour": required_burn,
+            "burn_pct_per_hour": burn,
+            "held_by_line": held_by_line,
+            "line_starts_at": line_starts_at,
+            "full_speed": full_speed,
+            "has_fallback": fallback,
+            "reserved_for_reviews": reserved,
+            "ends_with": ends_with,
+            "resets_in_s": resets_in_s,
+        }
+
+    stale_row = row.get("stale") is True
+    if reading_status is not None:
+        if reading_status not in ("fresh", "stale", "stale_last_good") or (read_dt is None and age_s is None):
+            return build("unknown", str(reading_reason or "no_reading"))
+        if (reading_status != "fresh" or stale_row
+                or (age_s is not None and age_s > MAX_BUDGET_AGE_S)
+                or (read_dt is not None and (now - read_dt).total_seconds() > MAX_BUDGET_AGE_S)):
+            return build("unknown", "stale_reading")
+    else:
+        if stale_row or (age_s is not None and age_s > MAX_BUDGET_AGE_S):
+            return build("unknown", "stale_reading")
+        if row.get("status") == "unknown" and _used(row) is None:
+            return build("unknown", str(reading_reason or row.get("pace_reason") or "no_reading"))
+
+    used = _used(row)
+    if used is None or not 0.0 <= used <= 100.0:
+        return build("unknown", str(reading_reason or "no_weekly"))
+    shown_used = round(used, 1)
+    reset = _moment(row.get("weekly_resets_at") or row.get("resets_at"))
+    resets_in_s = None if reset is None else (reset - now).total_seconds()
+    if row.get("reset_passed") is True or (resets_in_s is not None and resets_in_s <= 0):
+        return build("unknown", "reset_passed", used_pct=shown_used, resets_in_s=resets_in_s)
+
+    even = line(row, now, has_fallback=fallback)
+    line_starts_at = even.get("starts_at")
+    held_by_line = line_starts_at is not None
+    room = max(0.0, 100.0 - used)
+    full_speed = in_full_speed_window(reset, room, now, has_fallback=fallback)
+
+    burn = _number(burn_pct_per_hour) if burn_pct_per_hour is not None else (
+        _number(row.get("burn_3h_pct_per_hour")) if use_row_burn and "burn_3h_pct_per_hour" in row
+        else (_number(row.get("burn_pct_per_hour")) if use_row_burn else None)
+    )
+    if burn is not None and burn < 0:
+        burn = None
+
+    dl = _moment(deadline_at) if deadline_at is not None else _moment(row.get("drain_deadline_at"))
+    by_plan = dl is not None and reset is not None and now < dl < reset
+    end = dl if by_plan and dl is not None else reset
+    ends_with = ("plan" if by_plan else "reset") if end is not None else None
+    required = (room * 3600.0 / (end - now).total_seconds()) if (end is not None and end > now) else None
+    anchor = read_dt or now
+
+    if used >= 100.0 or (used >= EXHAUSTED_USED_PCT and (end is None or burn is None)):
+        return build(
+            "used_up", "weekly_used_up",
+            used_pct=shown_used, projected_expire_pct=0.0,
+            runs_out_at=_iso(anchor),
+            runs_out_before_reset_s=max(0, round((end - now).total_seconds())) if end is not None else None,
+            required_burn=required, burn=burn,
+            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+        )
+    if reset is None or end is None:
+        return build(
+            "unknown", "reset_unknown",
+            used_pct=shown_used, required_burn=None, burn=burn,
+            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            full_speed=full_speed, ends_with=None, resets_in_s=resets_in_s,
+        )
+    if burn is None:
+        return build(
+            "unknown", "recent_use_unknown",
+            used_pct=shown_used, required_burn=required, burn=None,
+            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+        )
+
+    runs_out_dt: datetime | None = None
+    if burn > 0.0:
+        eta_s = room * 3600.0 / burn
+        if 0.0 <= eta_s <= _MAX_ETA_S:
+            runs_out_dt = anchor + timedelta(seconds=eta_s)
+    remaining_s = max(0.0, (end - anchor).total_seconds())
+    runout_tolerance_s = max(EARLY_RUNOUT_TOLERANCE_S, (too_slow_pct / 100.0) * remaining_s)
+    if runs_out_dt is not None and (short_s := (end - runs_out_dt).total_seconds()) > runout_tolerance_s:
+        if used >= EXHAUSTED_USED_PCT:
+            return build(
+                "used_up", "weekly_used_up",
+                used_pct=shown_used, projected_expire_pct=0.0,
+                runs_out_at=_iso(anchor),
+                runs_out_before_reset_s=max(0, round((end - now).total_seconds())),
+                required_burn=required, burn=burn,
+                held_by_line=held_by_line, line_starts_at=line_starts_at,
+                full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+            )
+        return build(
+            "too_fast", "runs_out_before_reset",
+            used_pct=shown_used, projected_expire_pct=0.0,
+            runs_out_at=_iso(runs_out_dt),
+            runs_out_before_reset_s=round(short_s),
+            required_burn=required, burn=burn,
+            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+        )
+
+    hours_from_read = max(0.0, (end - anchor).total_seconds() / 3600.0)
+    left = max(0.0, room - burn * hours_from_read)
+    projected_expire = round(left, 1)
+    if left > too_slow_pct:
+        return build(
+            "too_slow", "too_slow",
+            used_pct=shown_used, projected_expire_pct=projected_expire,
+            required_burn=required, burn=burn,
+            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+        )
+    return build(
+        "ok", "on_pace",
+        used_pct=shown_used, projected_expire_pct=projected_expire,
+        required_burn=required, burn=burn,
+        held_by_line=held_by_line, line_starts_at=line_starts_at,
+        full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+    )
+
+
+def pool_verdicts(
+    pools: Mapping[str, Mapping[str, Any]],
+    now: datetime,
+    *,
+    too_slow_pct: float = TOO_SLOW_EXPIRE_PCT,
+) -> dict[str, dict[str, Any]]:
+    """Compute :func:`account_verdict` for every pool in ``pools``, resolving sibling fallbacks once."""
+    fallbacks = fallback_siblings(pools, now)
+    return {
+        pool_id: account_verdict(
+            row,
+            now,
+            pool=pool_id,
+            has_fallback=fallbacks.get(pool_id, False),
+            too_slow_pct=too_slow_pct,
+        )
+        for pool_id, row in pools.items()
+        if isinstance(pool_id, str) and isinstance(row, Mapping)
+    }
+
+
 def rank_key(
-    final_day: bool, deficit: float, reset: datetime | None, room: float | None,
-) -> tuple[tuple[int, float], float, tuple[int, float], tuple[int, float]]:
-    """Sort key (smaller is preferred): final day by earliest reset, highest deficit, earliest reset, most room."""
+    full_speed: bool,
+    deficit: float,
+    reset: datetime | None,
+    room: float | None,
+    *,
+    reserved: bool = False,
+) -> tuple[int, tuple[int, float], int, tuple[int, float], float, tuple[int, float]]:
+    """Sort key (smaller is preferred): non-reserved, full-speed window, room above target, earliest reset, deficit, room."""
+    at_target = room is not None and room <= TARGET_LEFT_PCT
     return (
-        (0, reset.timestamp()) if final_day and reset is not None else (1, 0.0),
-        -deficit,
+        1 if reserved else 0,
+        (0, reset.timestamp()) if full_speed and reset is not None else (1, 0.0),
+        1 if at_target else 0,
         (0, reset.timestamp()) if reset is not None else (1, 0.0),
+        -deficit,
         (0, -room) if room is not None else (1, 0.0),
     )
 
@@ -206,11 +524,14 @@ def choose(
     refusal: Callable[[str], str | None],
     *,
     now: datetime | None = None,
+    for_review: bool = False,
 ) -> dict[str, Any]:
     """The account choice record; ``chosen`` is the label to run on, ``source`` ``pace`` or ``default``.
 
     ``budget`` is the routing-budget snapshot, or ``None`` when it could not be read.
     ``refusal(label)`` returns why the label cannot run this dispatch now, or ``None``.
+    ``for_review`` allows review-reserved accounts (currently ``agy:gemini:b``) to take priority
+    instead of staying reserved behind non-reserved siblings.
     """
     now = now or datetime.now(UTC)
     record: dict[str, Any] = {"schema": SCHEMA, "agent": agent, "default": default, "chosen": default,
@@ -232,37 +553,50 @@ def choose(
     if not routes:
         return keep_default("no_paced_route")
 
-    ranked: dict[str, tuple[bool, float, datetime | None, float | None]] = {}
+    raw_pools = budget.get("pools")
+    fallbacks = fallback_siblings(raw_pools, now) if isinstance(raw_pools, Mapping) else {}
+
+    ranked: dict[str, tuple[bool, float, datetime | None, float | None, bool]] = {}
     unknown: list[str] = []
-    on_line: dict[str, tuple[bool, float, datetime | None, float | None]] = {}  # pace unknown, but not ahead of its line
+    on_line: dict[str, tuple[bool, float, datetime | None, float | None, bool]] = {}  # pace unknown, not ahead of line
     for label in sorted(routes):
         candidate: dict[str, Any] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": None, "starts_at": None}
         record["candidates"][label] = candidate
-        usable: list[tuple[bool, float, datetime | None, float | None]] = []
+        usable: list[tuple[bool, float, datetime | None, float | None, bool]] = []
         pace_unknown = follows_line = False
+        sub_reserved = False
         for kind, pool, row in routes[label]:
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
             reset, room = _pool_reset(row, now), _pool_room(row)
+            has_fb = bool(row["has_fallback"]) if isinstance(row.get("has_fallback"), bool) else fallbacks.get(pool, False)
+            reserved = (not for_review) and is_review_reserved(pool, row)
             if kind == "subscription":
-                even = line(row, now)
+                sub_reserved = reserved
+                even = line(row, now, has_fallback=has_fb)
                 candidate["starts_at"] = even["starts_at"]
+                candidate["has_fallback"] = has_fb
+                candidate["reserved_for_reviews"] = is_review_reserved(pool, row)
+                candidate["verdict"] = account_verdict(
+                    row, now, pool=pool, has_fallback=has_fb,
+                )["verdict"]
                 follows_line = row.get("status") == "cool" and "used_pct" in even and even["starts_at"] is None
-            final_day = kind == "subscription" and in_final_day(reset, room, now)
+            full_speed = kind == "subscription" and in_full_speed_window(reset, room, now, has_fallback=has_fb)
             if row.get("status") == "near_cap":
                 continue
             if kind == "subscription" and row.get("spend_down") is True:
                 credit_balance = _number(row.get("credit_balance"))
                 if row.get("status") == "cool" and credit_balance is not None and credit_balance > 0:
                     effective_deficit = max(0.0, deficit) if deficit is not None else 0.0
-                    usable.append((final_day, effective_deficit, reset, room))
+                    usable.append((full_speed, effective_deficit, reset, room, reserved))
                 else:
                     pace_unknown = True
                 continue
-            # A cool row has a fresh reading, and in its last day the reset decides: a missing pace does not exclude it.
-            if (row.get("status") == "cool" and (deficit is not None or final_day)
+            # A cool row has a fresh reading, and in its full-speed window the reset decides:
+            # a missing pace does not exclude it.
+            if (row.get("status") == "cool" and (deficit is not None or full_speed)
                     and (kind == "credit" or row.get("target_model"))):
-                usable.append((final_day, deficit if deficit is not None else -math.inf, reset, room))
+                usable.append((full_speed, deficit if deficit is not None else -math.inf, reset, room, reserved))
             elif kind == "subscription":
                 pace_unknown = True  # an unmeasured credit pool adds nothing; an unknown window is unknown
         if not usable and not pace_unknown:
@@ -275,24 +609,30 @@ def choose(
             candidate["excluded"] = "pace_unknown"
             unknown.append(label)
             if follows_line:
-                on_line[label] = (False, -math.inf, reset, room)
+                on_line[label] = (False, -math.inf, reset, room, sub_reserved)
             continue
-        best = min(usable, key=lambda item: rank_key(*item))
+        best = min(usable, key=lambda item: rank_key(item[0], item[1], item[2], item[3], reserved=item[4]))
         ranked[label] = best
         candidate["final_day"] = best[0]
+        candidate["full_speed"] = best[0]
         candidate["deficit_pct_per_hour"] = best[1] if math.isfinite(best[1]) else None
     default_waits = (record["candidates"].get(default) or {}).get("starts_at") is not None
     if default_waits:  # new work would only wait there: an account on its line takes it, its burn measured or not
         ranked.update(on_line)
         if any(record["candidates"][label]["starts_at"] is None for label in ranked):
             unknown = []
-    if unknown and not any(rank[0] for rank in ranked.values()):  # a proven last-day account needs no sibling's pace
+    if unknown and not any(rank[0] for rank in ranked.values()):  # a proven full-speed account needs no sibling's pace
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
         return keep_default("none_behind_pace")
     ahead = {label for label in ranked if record["candidates"][label]["starts_at"] is not None}
     chosen = min(ranked, key=lambda label: (
-        label in ahead, *rank_key(*ranked[label]), 0 if label == default else 1, label))
+        1 if ranked[label][4] else 0,
+        label in ahead,
+        *rank_key(ranked[label][0], ranked[label][1], ranked[label][2], ranked[label][3], reserved=ranked[label][4]),
+        0 if label == default else 1,
+        label,
+    ))
     record.update(chosen=chosen, source="pace",
                   reason="default_ahead_of_line" if default_waits and chosen in on_line else "largest_deficit")
     return record
@@ -303,7 +643,7 @@ def summary(record: Mapping[str, Any]) -> str:
     parts = []
     for label, candidate in (record.get("candidates") or {}).items():
         deficit = candidate.get("deficit_pct_per_hour")
-        parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded') or 'last day, pace unknown'}")
+        parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded') or 'full speed, pace unknown'}")
         if candidate.get("starts_at"):
             parts[-1] += f", ahead of its line until {candidate['starts_at']}"
     detail = "; ".join(parts) or "no candidates"
