@@ -404,3 +404,34 @@ def test_escaped_space_before_hash_does_not_hide_a_runner_or_heredoc(tmp_path: P
     assert usage is not None
     assert usage.test_runs == 1
     assert usage.test_runners == {"pytest": 1}
+
+
+@pytest.mark.parametrize(("command", "exit_code", "runs"), [
+    ("prepare && pytest -q", 1, 0),  # either command could have failed
+    ("prepare && pytest -q", None, 0),
+    ("prepare && pytest -q; true", 0, 0),
+    ("prepare && pytest -q || true", 0, 0),
+    ("prepare && pytest -q", 0, 1),
+    ("pytest -q && cleanup", 1, 1),
+    ("echo 'a && b'; pytest -q", 1, 1),
+])
+def test_short_circuit_does_not_invent_test_execution(
+        tmp_path: Path, command: str, exit_code: int | None, runs: int) -> None:
+    usage = tool_usage.summarize_log(_log(tmp_path, [{"type": "item.completed", "item": {
+        "type": "command_execution", "command": command, "aggregated_output": "", "exit_code": exit_code}}]))
+    assert usage is not None
+    assert (usage.test_runs, usage.test_runners["pytest"]) == (runs, runs)
+    assert (usage.test_runs_unparsed, usage.commands_skipped) == (1, 0)
+
+
+def test_unconfirmed_runner_does_not_inherit_an_earlier_runs_execution(tmp_path: Path) -> None:
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": "prepare && pytest"}),
+        _claude_result("a", "preparation failed"),
+        _claude_call("b", "Bash", {"command": "prepare && pytest"}),
+        _claude_call("c", "Bash", {"command": "pytest && cargo test"}),
+        _claude_result("c", "1 failed in 1.0s"),
+    ]))
+    assert usage is not None
+    assert (usage.test_runs, usage.test_runs_unparsed) == (1, 3)
+    assert usage.test_runners == {"pytest": 1}

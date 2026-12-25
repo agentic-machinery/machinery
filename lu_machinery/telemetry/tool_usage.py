@@ -90,6 +90,7 @@ class ToolUsage:
 
     ``commands_skipped`` counts the shell commands left unparsed by the size caps, whose tests and reads are not here.
     ``test_runs`` counts commands that call a test runner, once each: which of several calls ran is not in the log.
+    Unconfirmed conditional calls count only towards ``test_runs_unparsed``.
     """
 
     calls: int = 0
@@ -282,27 +283,27 @@ def _strip_heredocs(script: str) -> str:
     return "\n".join(out)
 
 
-def _split_segments(command: str) -> list[tuple[str, str]]:
-    """Split ``command`` into ``(raw_segment, blanked_segment)`` pairs in one linear pass.
+def _split_segments(command: str) -> list[tuple[str, str, str]]:
+    """Split into raw segment, blanked segment and following operator in one linear pass.
 
     Quoted text is replaced with ``''`` in ``blanked_segment`` so quoted strings (grep patterns, arguments) are never
     treated as shell operators or executables, while ``raw_segment`` retains URLs for loopback/external checks.
     """
     script = _strip_heredocs(command)
-    segments: list[tuple[str, str]] = []
+    segments: list[tuple[str, str, str]] = []
     raw_buf: list[str] = []
     blank_buf: list[str] = []
     quote: str | None = None
     i = 0
     n = len(script)
 
-    def flush() -> None:
+    def flush(operator: str = "") -> None:
         raw = "".join(raw_buf).strip()
         blank = "".join(blank_buf).strip()
         raw_buf.clear()
         blank_buf.clear()
         if raw or blank:
-            segments.append((raw, blank))
+            segments.append((raw, blank, operator))
 
     while i < n:
         ch = script[i]
@@ -324,12 +325,13 @@ def _split_segments(command: str) -> list[tuple[str, str]]:
                 i += 1
                 continue
             if ch == "$" and i + 1 < n and script[i + 1] == "(":
-                flush()
+                flush("$(")
                 i += 2
                 continue
             if ch in ";|\n()" or (ch == "&" and not (i > 0 and script[i - 1] in {">", "<"})):
-                flush()
-                i += 1
+                operator = script[i:i + 2] if script.startswith(("&&", "||"), i) else ch
+                flush(operator)
+                i += len(operator)
                 continue
             raw_buf.append(ch)
             blank_buf.append(ch)
@@ -518,11 +520,11 @@ def _text(output: object) -> str:
 class _Collector:
     def __init__(self) -> None:
         self.usage = ToolUsage()
-        self._pending_tests: dict[str, str] = {}  # Claude tool_use ids of test runs awaiting their tool_result
+        self._pending_tests: dict[str, tuple[str, bool]] = {}  # Claude id -> runner, needs execution evidence
         self._command_chars = 0
 
     def call(self, name: str, arguments: object, *, output: object = None, has_output: bool = False,
-             call_id: str | None = None) -> None:
+             call_id: str | None = None, exit_code: object = None) -> None:
         usage = self.usage
         usage.calls += 1
         if sources := _SOURCES_TOOL.match(name):
@@ -557,8 +559,19 @@ class _Collector:
         command = _unwrap_shell(command)
         saw_browser = _has_browser_script(command)
         runners: list[str] = []
+        confirmed: set[str] = set()
         looped = False
-        for raw_seg, blank_seg in _split_segments(command):
+        segments = _split_segments(command)
+        # A zero exit proves an entire straight && chain ran. A later command can mask a failed guard.
+        chain_passed = (type(exit_code) is int and exit_code == 0
+                        and all(op in {"&&", ""} for _, _, op in segments))
+        guarded = False
+        for raw_seg, blank_seg, operator in segments:
+            conditional = guarded and not chain_passed
+            if operator in {"&&", "||"}:
+                guarded = True
+            elif operator in {";", "\n", "&"}:
+                guarded = False
             try:
                 tokens = shlex.split(blank_seg)
             except ValueError:
@@ -591,19 +604,22 @@ class _Collector:
                 usage.web_fetches += 1
             if (runner := _match_test_runner(tokens, idx)) is not None:
                 runners.append(runner)
+                if not conditional:
+                    confirmed.add(runner)
         if saw_browser:
             usage.browser_runs += 1
         if not runners:
             return
-        usage.test_runs += 1
-        usage.test_runners.update(set(runners))
+        if confirmed:
+            usage.test_runs += 1
+            usage.test_runners.update(confirmed)
         if len(runners) > 1 or looped:
             # Which calls ran, and whose summary the output holds, is unknown: the last one could hide a failure.
             usage.test_runs_unparsed += 1
         elif has_output:
-            self.result(output, runner=runners[0])
+            self.result(output, runner=runners[0], needs_evidence=not confirmed)
         elif call_id is not None:
-            self._pending_tests[call_id] = runners[0]
+            self._pending_tests[call_id] = runners[0], not confirmed
         else:
             usage.test_runs_unparsed += 1
 
@@ -623,15 +639,19 @@ class _Collector:
                 continue
             self.usage.edited_paths.add(path)
 
-    def result(self, output: object, call_id: str | None = None, *, runner: str = "") -> None:
+    def result(self, output: object, call_id: str | None = None, *, runner: str = "",
+               needs_evidence: bool = False) -> None:
         if call_id is not None:
             if call_id not in self._pending_tests:
                 return
-            runner = self._pending_tests.pop(call_id)
+            runner, needs_evidence = self._pending_tests.pop(call_id)
         counts = test_counts(_text(output), runner)
         if counts is None:
             self.usage.test_runs_unparsed += 1
             return
+        if needs_evidence:
+            self.usage.test_runs += 1
+            self.usage.test_runners[runner] += 1
         self.usage.tests_passed += counts[0]
         self.usage.tests_failed += counts[1]
 
@@ -668,7 +688,7 @@ def _codex(event: Mapping[str, Any], collector: _Collector) -> bool:
         collector.call(f"mcp__{item['server']}__{item['tool']}", item.get("arguments"))
     elif kind == "command_execution":
         collector.call("exec_command", {"cmd": item.get("command")}, output=item.get("aggregated_output"),
-                       has_output=True)
+                       has_output=True, exit_code=item.get("exit_code"))
     elif kind == "web_search":
         collector.call("web_search", {"query": item.get("query")})
     elif kind == "file_change":

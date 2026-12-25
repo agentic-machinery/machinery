@@ -213,6 +213,15 @@ symlinked scope directory; the route answers `503 telemetry_unavailable`). Argum
 read, so malformed query arguments return 422 or exit 2. Requests that arrive during two active scans wait
 for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
+## Test runs in task spans
+
+`lu.tools.tests.runs` counts commands with evidence of a test call, once per command. A zero exit from
+a simple `&&` chain establishes that the guarded runner was reached. A runner-specific summary can also
+confirm a single call. A failed chain alone does not distinguish a failed prerequisite from a failed test.
+An unconfirmed call contributes only to `lu.tools.tests.unparsed_runs`, with no runner name or test totals.
+This counter also includes confirmed runs with unreadable results, so it can exceed the run count.
+`lu.tools.commands_skipped` tracks parser size limits.
+
 ## Weekly process report
 
 The daily improvement loop's data pack (#1880, #1938):
