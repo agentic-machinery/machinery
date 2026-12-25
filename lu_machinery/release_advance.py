@@ -1220,6 +1220,7 @@ def _settle_waiting_windows(
     release: ReleaseInfo | None,
     *,
     now: dt.datetime,
+    note: str = "",
 ) -> None:
     """Stop, with one notice, each window that closed while its cut was still waiting for admission.
 
@@ -1247,7 +1248,7 @@ def _settle_waiting_windows(
             window_slot=slot,
             version=version,
             step=str(record.get("step") or "scheduled_cut_start"),
-            reason=f"window {slot} closed after {record.get('tries')} refused tries; the last one: {record.get('reason')}",
+            reason=f"window {slot} closed after {record.get('tries')} refused tries{note}; the last one: {record.get('reason')}",
         )
 
 
@@ -2018,7 +2019,14 @@ def advance_release(
 
         state = _load_state(resolved_state_dir)
         _retry_stranded_window_alerts(ports, resolved_state_dir, state, settings, now=effective_now)
-        release = ports.latest_release(ports.machinery_repo)
+        try:
+            release = ports.latest_release(ports.machinery_repo)
+        except AdvanceProbeError:
+            _settle_waiting_windows(
+                ports, resolved_state_dir, state, settings, None, now=effective_now,
+                note=" (GitHub unreadable: a release by hand is not ruled out)",
+            )
+            raise
         _settle_waiting_windows(ports, resolved_state_dir, state, settings, release, now=effective_now)
         if release is None:
             scheduled_report = _maybe_trigger_scheduled_cut(

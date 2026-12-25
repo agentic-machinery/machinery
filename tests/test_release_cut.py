@@ -1407,6 +1407,7 @@ def test_preflight_refuses_when_canary_routes_cannot_be_admitted(tmp_path, monke
     ("load", release_cut.EXIT_NOT_ADMITTED), ("pool", release_cut.EXIT_NOT_ADMITTED),
     ("memory pressure", release_cut.EXIT_NOT_ADMITTED), ("hold", release_cut.EXIT_NOT_ADMITTED),
     ("unreadable load", 1), ("unreadable hold", 1), ("pause", 1), ("allowance", 1), ("load, cleanup fails", 1),
+    ("pool too small", 1),
 ])
 def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_path, monkeypatch, capsys, cause, code):
     """Defect class (#3191): a refusal that passes by itself reads as a failure, one that needs a person as a wait,
@@ -1429,11 +1430,12 @@ def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_pat
     elif cause == "memory pressure":
         calm = admission.probe_memory_pressure()
         monkeypatch.setattr(admission, "probe_memory_pressure", lambda: replace(calm, avg10=99.0, avg60=99.0))
-    elif cause == "pool":
+    elif cause.startswith("pool"):
+        used, high = (24, 24) if cause == "pool" else (0, 0.25)
         pool = tmp_path / "lu.slice"
         pool.mkdir()
-        for name, gib in (("memory.current", 24), ("memory.high", 24), ("memory.max", 26)):
-            (pool / name).write_text(f"{gib * 1024**3}\n", encoding="ascii")
+        for name, gib in (("memory.current", used), ("memory.high", high), ("memory.max", 26)):
+            (pool / name).write_text(f"{int(gib * 1024**3)}\n", encoding="ascii")
         (pool / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
         monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     elif cause == "hold":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import hashlib
@@ -2601,12 +2602,19 @@ def test_second_driver_run_during_a_repeated_try_starts_no_second_cut(
     assert overlapping == ["busy"] and len(ports.events) == 2
 
 
-def test_window_that_closes_while_waiting_sends_one_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("github_unreadable", [False, True])
+def test_window_that_closes_while_waiting_sends_one_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_unreadable: bool,
+) -> None:
     """Defect class (#3191): a release that was never admitted ends in silence, or with a notice on every run."""
     ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL)] * 2)
     assert [_advance_at(ports, tmp_path, 17, minute).status for minute in (22, 27)] == ["waiting", "waiting"]
+    if github_unreadable:
+        limited = release_advance.AdvanceProbeError("gh release view failed: rate limit")
+        monkeypatch.setattr(ports, "latest_release", lambda _repo: (_ for _ in ()).throw(limited))
     for minute in (32, 37):
-        _advance_at(ports, tmp_path, 17, minute)
+        with pytest.raises(release_advance.AdvanceProbeError) if github_unreadable else contextlib.nullcontext():
+            _advance_at(ports, tmp_path, 17, minute)
     assert sum(kind == "cut" for kind, _ in ports.events) == 2
     assert (_window_record(tmp_path)["status"], len(ports.messages)) == ("stopped", 1)
     assert "2 refused tries" in ports.messages[0][1] and "load 1.63187 per CPU" in ports.messages[0][1]

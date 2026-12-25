@@ -5752,7 +5752,9 @@ def read_only_routes_admission(
     )
     if outcome.failure is None:
         return None, status
-    return LimitFailure("worker_memory_pool", f"read-only routes cannot be admitted together now: {status}"), status
+    # A reserve above the whole limit is a wrong setting: no worker's end makes room for it.
+    limit = "worker_memory_pool" if total * _GIB <= memory.limit else "worker_memory_reserve"
+    return LimitFailure(limit, f"read-only routes cannot be admitted together now: {status}"), status
 
 
 def _worker_ids(workers: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
