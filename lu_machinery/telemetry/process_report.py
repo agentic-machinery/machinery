@@ -14,10 +14,9 @@ denominator, how many items in it are known, and its unknown share. ``None`` is 
 item never counts as a success. A metric with no recorded source is listed as a gap. The top bottleneck is the flow
 metric with the largest adverse relative change between the weeks, among metrics with enough known items in both.
 
-The telemetry log keeps whole UTC days for ``EventLogLimits.age_days`` (14): last week's start is older than that
-whenever the report runs after midnight, so each telemetry week states the share of its window the log still holds
-(``retained_share``). A telemetry change is then measured on matched windows (the part of last week the log holds and
-the same span of this week), never on unequal coverage. The durable ledgers cover both weeks.
+The telemetry log keeps ``EventLogLimits.age_days`` UTC dates including today. Each telemetry week states the
+share of its window within that age limit (``retained_share``). If last week starts before the cutoff, the report
+compares its remaining span with the same span of this week. The durable ledgers cover both weeks.
 Model-stats sources are read only for the trusted caller: they mix private repositories, so a public caller gets
 ``None`` with the reason ``trusted_scope_only`` for them.
 The text for a trusted caller with ledger inputs also includes the reviewer and pool anomaly scan
