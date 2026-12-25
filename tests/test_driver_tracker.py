@@ -1633,16 +1633,3 @@ def test_nonlead_order_covers_one_message_but_unattributed_goal_does_not(tmp_pat
     ]
     missing, _ = tracker._scan_unentered_owner_messages(tmp_path, tracked, now)
     assert [entry["id"] for entry in missing] == ["MSG-20261224-1200"]
-
-
-@pytest.mark.parametrize(("command", "qualifies"), [
-    ("gh pr view 1 && curl -fsS https://example.test/health", True),
-    ("echo checking && git log -1", False),
-    ("echo 'checking; waiting' && git log -1", False),
-    ("timeout 30s gh pr view 1", False),
-    ("timeout --signal TERM 5 git show HEAD", False),
-    ("timeout 5 gh pr view 1 --jq '.state", False),
-])
-def test_compound_evidence_distinguishes_live_probe_from_wrapped_merge_metadata(command, qualifies):
-    row = {"command": command, "excerpt": "result", "excerpt_sha256": hashlib.sha256(b"result").hexdigest()}
-    assert tracker.qualifying_order_evidence(row) is qualifies

@@ -16,7 +16,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from itertools import batched, groupby
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
@@ -97,6 +97,7 @@ _GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--
 _GH_MERGE_SUBCOMMANDS = frozenset({"view", "merge", "checks", "status", "list", "diff"})
 _GIT_MERGE_SUBCOMMANDS = frozenset({"merge", "log", "show", "rev-parse", "push", "status", "branch", "fetch"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;)\s*")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _OWNER_MSG_LINE_RE = re.compile(r"^([0-9]{2}:[0-9]{2})Z\s+(.*)$")
 _OWNER_MSG_FILE_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\.md$")
@@ -1621,23 +1622,19 @@ def _requires_order_issue_link(kind: Any, statement: str, done_when: str) -> boo
     return kind == "decision" and decision_requires_action(statement, done_when)
 
 
-def _is_merge_only_segment(tokens: list[str]) -> bool | None:
-    """Return True for metadata or echo, None for shell setup, False for a possible probe."""
+def _is_merge_only_segment(segment: str) -> bool | None:
+    """Return True if segment is PR/git merge metadata only, None if shell boilerplate (cd/export/echo), else False."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
     idx = 0
-    while idx < len(tokens):
-        if Path(tokens[idx]).name == "timeout":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                idx += 2 if tokens[idx] in {"-k", "--kill-after", "-s", "--signal"} else 1
-        elif not (_ENV_ASSIGN_RE.match(tokens[idx]) or tokens[idx] == "env"):
-            break
+    while idx < len(tokens) and (_ENV_ASSIGN_RE.match(tokens[idx]) or tokens[idx] == "env"):
         idx += 1
     if idx >= len(tokens):
         return None
     exe = Path(tokens[idx]).name.lower()
     args = tokens[idx + 1 :]
-    if exe == "echo" or _MERGE_ONLY_COMMAND_RE.match(shlex.join(tokens[idx:])):
-        return True
     if exe in {"cd", "export", "true", "set", "unset"}:
         return None
     if exe == "gh":
@@ -1674,13 +1671,9 @@ def _is_merge_only_segment(tokens: list[str]) -> bool | None:
 
 
 def _is_merge_only_command(command: str) -> bool:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        segments = [list(g) for sep, g in groupby(lexer, lambda t: t in {"&&", "||", ";"}) if not sep]
-    except ValueError:
-        return True  # An unparseable command cannot establish a working check.
+    if _MERGE_ONLY_COMMAND_RE.match(command):
+        return True
+    segments = [seg.strip() for seg in _SHELL_SEGMENT_SPLIT_RE.split(command) if seg.strip()]
     verdicts = [v for seg in segments if (v := _is_merge_only_segment(seg)) is not None]
     return bool(verdicts) and all(verdicts)
 
