@@ -33,6 +33,8 @@ from lu_machinery.session_streams.model import STREAM_ID_RE
 ADOPTED_CHILDREN_KEY = "adopted_children"
 _SUCCESSOR_LINE = b"Successor-of:"
 _SUCCESSOR_OF = re.compile(rb"Successor-of: ([A-Za-z0-9_.-]+) ([0-9a-f]{32}) ([0-9a-f]{64})")
+_SUCCESSOR_LINE_RE = re.compile(rb"(?:^|\n)[ \t]*Successor-of:")
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class LineageRefusal(ValueError):
@@ -189,6 +191,42 @@ def continues(prompt: bytes, stream: str, turn: dict[str, Any]) -> bool:
         print(f"dispatcher: the brief's Successor-of line adopts no children: {exc}", file=sys.stderr)
         return False
     return predecessor is not None and all(predecessor[key] == turn.get(key) for key in ("task_id", "run_nonce"))
+
+
+def successor_line(turn: dict[str, Any]) -> str | None:
+    """The exact first line a successor brief needs to adopt ``turn``'s live children, or None if not receipted."""
+    if store.handoff_receipt_refusal(turn) is not None:
+        return None
+    tid = turn.get("task_id")
+    nonce = turn.get("run_nonce")
+    receipt = turn.get(store.HANDOFF_RECEIPT_KEY)
+    receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
+    if isinstance(tid, str) and _TASK_ID_RE.fullmatch(tid) and _hex(nonce, 32) and _hex(receipt_id, 64):
+        return f"Successor-of: {tid} {nonce} {receipt_id}"
+    return None
+
+
+def successor_adoption_hint(prompt: bytes, stream: str, turn: dict[str, Any]) -> str | None:
+    """Why ``prompt`` did not adopt ``turn``'s live children and the exact first line required, or None if valid."""
+    expected = successor_line(turn)
+    if expected is None:
+        return None
+    if not prompt:
+        return f"to adopt live children, start the brief with first line: {expected}"
+    if not prompt.startswith(_SUCCESSOR_LINE):
+        if _SUCCESSOR_LINE_RE.search(prompt):
+            return (
+                "Successor-of must be the first line of the brief (found later or indented); "
+                f"first line must be: {expected}"
+            )
+        return f"missing Successor-of first line; first line must be: {expected}"
+    try:
+        predecessor = handed_off_by(prompt, stream)
+    except LineageRefusal as exc:
+        return f"invalid Successor-of first line ({exc}); first line must be: {expected}"
+    if predecessor is None or not all(predecessor[key] == turn.get(key) for key in ("task_id", "run_nonce")):
+        return f"Successor-of names another turn; first line must be: {expected}"
+    return None
 
 
 def adopt(successor: dict[str, Any], prompt: bytes) -> dict[str, Any] | None:

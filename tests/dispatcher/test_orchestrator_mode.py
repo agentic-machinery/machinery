@@ -1398,7 +1398,8 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     task_store, monitor, cto_seat, dispatch_slice_probe, tmp_path, monkeypatch, capsys, request,
 ):
     """Defect class: a coordinator that handed off keeps its stream until its last worker ends, so its successor is
-    refused for hours and the workers report to a settled turn that nobody reads (turn-kd-opus3)."""
+    refused for hours and the workers report to a settled turn that nobody reads (turn-kd-opus3); or a missing,
+    misplaced, or invalid Successor-of first line is silently ignored without showing the exact line needed (#3494)."""
     from lu_machinery.dispatcher import checks, cli, headroom, lineage, pool_selector
     from lu_machinery.fleet_comms import authority
     from lu_machinery.orchestration import coordinator_handoff
@@ -1481,14 +1482,27 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     link = hand_off(first)
     assert (holder(), store.read("turn-first")["turn_lease_disposition"]) == ("turn-first", "held")
 
-    # Neither a brief without the link nor one naming another receipt takes the stream over.
-    for brief in ("Carry on.\n", link.replace(link.split()[-1], "f" * 64)):
+    # Neither a brief without the link nor one naming another receipt takes the stream over, and the refusal names
+    # what is missing or misplaced alongside the exact Successor-of line required first (#3494).
+    expected_line = link.strip()
+    cases = (
+        ("Carry on.\n", "missing Successor-of first line"),
+        (f"# Title\n{link}Carry on.\n", "Successor-of must be the first line"),
+        (f"  {link}Carry on.\n", "Successor-of must be the first line"),
+        (link.replace(link.split()[-1], "f" * 64), "invalid Successor-of first line (handoff_receipt_mismatch)"),
+    )
+    for brief, expected_reason in cases:
         for flags in (["--dry-run"], []):
             code, error = dispatch("turn-unlinked", brief, *flags)
             assert code == 3 and "children_unsettled: live=worker-a, worker-b" in error
-    # Nor does the linked successor while a child cannot be read: only live children can be adopted.
+            assert expected_line in error, error
+            if not flags:
+                assert expected_reason in error, error
+    # Nor does the linked successor while a child cannot be read: only live children can be adopted,
+    # and the refusal must not falsely blame a valid Successor-of line.
     (unreadable := task_store / "worker-c.json").write_text("{", encoding="utf-8")
-    assert dispatch("turn-second", link)[0] == 3
+    code, unreadable_err = dispatch("turn-second", link)
+    assert code == 3 and "Successor-of" not in unreadable_err
     assert worker._release_stream(store.read("turn-first"), evidence_lost=False, adopted=True) is False
     unreadable.unlink()
     assert holder() == "turn-first"

@@ -704,7 +704,7 @@ def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: 
             if not _released_predecessor and _release_cleared_predecessor(stream, detail, prompt):
                 return claim_turn(stream, task_id, run_nonce, agent=agent, ttl_s=ttl_s, _released_predecessor=True)
             match = _LEASE_DIGEST_RE.search(detail)
-            note = _held_turn_lease_note(stream, lease_digest=match.group(1)) if match else None
+            note = _held_turn_lease_note(stream, lease_digest=match.group(1), prompt=prompt) if match else None
             suffix = f"; {note}" if note else ""
             raise _lease_refused(f"orchestrator_stream_leased: {stream} has an active lease that no turn supersedes "
                                  f"({detail:.300}){suffix}", diagnostic=RefusalReason.TURN_STREAM_LEASED) from None
@@ -957,7 +957,9 @@ def _held_turn_lease_reason(record: dict) -> str | None:
     return None
 
 
-def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_id: str | None = None) -> str | None:
+def _held_turn_lease_note(
+    stream: str, *, lease_digest: str | None = None, task_id: str | None = None, prompt: bytes = b"",
+) -> str | None:
     """Best-effort explanation from the matching local turn record for an active ``dispatch-turn`` lease.
 
     Matches only by exact ``lease_digest`` on ``stream`` so an unrelated or overwritten task record is never
@@ -983,9 +985,15 @@ def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_
             return None
         if status in store.ACTIVE:
             return f"holder_task={tid} status={status}"
-        if held := _held_turn_lease_reason(matched):
-            return f"holder_task={tid} status={status} held_reason={held}"
-        return f"holder_task={tid} status={status}"
+        held = _held_turn_lease_reason(matched)
+        base = f"holder_task={tid} status={status} held_reason={held}" if held else f"holder_task={tid} status={status}"
+        from lu_machinery.dispatcher import lineage, worker
+
+        if worker._children_hold_may_rerelease(matched) and (
+            hint := lineage.successor_adoption_hint(prompt, stream, matched)
+        ):
+            return f"{base}; {hint}"
+        return base
     except Exception:
         return None
 
