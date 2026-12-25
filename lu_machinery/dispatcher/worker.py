@@ -3171,10 +3171,11 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     run, and with the new task's ID the host binding refuses the view (#3193), so on a bound host they end at this
     boundary. Without a binding the view is this process's task store too, so the supervisor keeps it.
     """
+    from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
     from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
-    env = canonical_host_roots({name: value for name, value in os.environ.items()
+    env = canonical_host_roots({name: value for name, value in without_parent_claude_login(os.environ).items()
                                 if name not in (emit.TRACEPARENT_ENV, "PYTHONPATH", "BASH_ENV", "LU_COMMAND_SHELL")})
     if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
         for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):

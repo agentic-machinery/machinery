@@ -968,6 +968,27 @@ def claude_credential_fingerprint(record: object) -> str:
     return _canonical_digest(record)
 
 
+_CLAUDE_PARENT_PIN = "LU_CLAUDE_PARENT_PIN"
+
+
+def pin_claude_access(env: dict[str, str], access: str) -> None:
+    """Identify just the worker's own pin, so a nested dispatch can discard it before selection."""
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = access
+    env[_CLAUDE_PARENT_PIN] = _canonical_digest([access, env.get("CLAUDE_CONFIG_DIR")])
+
+
+def without_parent_claude_login(env: Mapping[str, str]) -> dict[str, str]:
+    """Never use a parent's CLI login to authenticate a child. Other ambient conflicts still refuse."""
+    result = dict(env)
+    pin = result.pop(_CLAUDE_PARENT_PIN, None)
+    if pin and claude_fingerprints_match(pin, _canonical_digest([
+        result.get("CLAUDE_CODE_OAUTH_TOKEN"), result.get("CLAUDE_CONFIG_DIR")
+    ])):
+        result.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        result.pop("CLAUDE_CONFIG_DIR", None)
+    return result
+
+
 def claude_access_record(record: dict) -> dict:
     """The selected login as seen by a confined run. No other key or unrelated credential enters."""
     return {key: record[key] for key in ("accessToken", "expiresAt", "scopes", "subscriptionType", "rateLimitTier")

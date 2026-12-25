@@ -1053,8 +1053,14 @@ def test_confined_login_has_no_renewal_key_and_guard_still_binds_access(accounts
     projection[0].rename(accounts.config_dir)
     command = dict(cwd=spec.worktree, env=admitted.env, input=admitted.stdin, capture_output=True, timeout=30)
     assert subprocess.run(admitted.argv, check=False, **command).returncode == 0
-    credential["claudeAiOauth"]["accessToken"] = accounts.default_token
-    _private_json(accounts.config_dir / ".credentials.json", credential)
+    # Swap in the other account's actual projection. Only the access token should differ.
+    args.claude_login = str(accounts.home / ".claude")
+    other, _ = boundary._claude_login(accounts.home, spec.worktree)
+    replacement = other[0] / ".credentials.json"
+    assert json.loads(replacement.read_text())["claudeAiOauth"] == {
+        **credential["claudeAiOauth"], "accessToken": accounts.default_token,
+    }
+    replacement.replace(accounts.config_dir / ".credentials.json")
     assert subprocess.run(admitted.argv, check=False, **command).returncode == env_sanitize.CLAUDE_LAUNCH_GUARD_EXIT
 
 
@@ -1094,3 +1100,22 @@ def test_placed_expiry_relaunches_once_on_the_same_peer(tmp_path, monkeypatch):
                                      tmp_path / "stdout", tmp_path / "stderr", 100, None, lambda: False)
     assert [n for n, _ in starts] == [1, 2] and starts[0][1] == starts[1][1]
     assert len(failures) == 1 and _EXPIRED in failures[0]
+
+
+@pytest.mark.parametrize("parent", ["a", "b"])
+def test_worker_login_cannot_override_a_child_account_or_refuse_a_label(accounts, monkeypatch, parent):  # noqa: F811
+    """Defect class: the parent writer's pinned login reaches a supervisor or blocks a labelled child."""
+    from lu_machinery.agent_runtime.attempt_boundary import linux_claude_auth
+
+    spec, invocation = _labelled(accounts, monkeypatch, label=parent)
+    admitted = worker._admit_invocation(spec, invocation, {})
+    for name, value in admitted.env.items():
+        if name.startswith(("CLAUDE_", "LU_CLAUDE_")):
+            monkeypatch.setenv(name, value)
+    child = worker._supervisor_trace_env({})
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in child and "CLAUDE_CONFIG_DIR" not in child
+    assert admission.claude_account("claude", "b")["claude_account"] == "b"
+    assert linux_claude_auth("a") == {"CLAUDE_CODE_OAUTH_TOKEN": accounts.default_token}
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-override")
+    with pytest.raises(ValueError, match="claude_account_ambient_conflict"):
+        admission.claude_account("claude", "b")

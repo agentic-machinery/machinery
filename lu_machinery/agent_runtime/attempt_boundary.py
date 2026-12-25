@@ -868,9 +868,10 @@ def _validated_claude_selection(
     label: str, *, environ: Mapping[str, str] | None = None
 ) -> tuple[ClaudeAccountBinding, str]:
     """Validate and select once, reading both files through the same checked directory."""
+    from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
     from lu_machinery.review.isolation import ReviewIsolationError
 
-    env = os.environ if environ is None else environ
+    env = without_parent_claude_login(os.environ if environ is None else environ)
     if any(env.get(key) for key in _CLAUDE_AMBIENT_AUTH_ENV):
         raise ClaudeAccountRefused("claude_account_ambient_conflict")
     try:
@@ -1086,8 +1087,8 @@ def linux_claude_auth(account: str | None = None) -> dict[str, str]:
     The existing auth staging supports keychain selection on Darwin. Linux
     needs equivalent selection from its credential file, never a home grant,
     refresh token, login mutation or copied credential store. A renewable
-    default credential refuses as expired before any sandbox is built; a bound
-    label's preflight renews it first.
+    default credential refuses as expired before any sandbox is built; only the
+    sign-in timer renews it.
 
     ``account`` is the run's label. The default label (or none) keeps the
     legacy selection: an ambient credential, else the default credential file.
@@ -1107,8 +1108,11 @@ def linux_claude_auth(account: str | None = None) -> dict[str, str]:
             return {"CLAUDE_CODE_OAUTH_TOKEN": token}
     except ClaudeAccountRefused as exc:
         raise ReviewIsolationError(exc.code) from None
+    from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
+
+    env = without_parent_claude_login(os.environ)
     for key in _CLAUDE_AMBIENT_AUTH_ENV:
-        if value := os.environ.get(key):
+        if value := env.get(key):
             return {key: value}
     if platform.system() != "Linux":
         return {}

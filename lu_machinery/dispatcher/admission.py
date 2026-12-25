@@ -351,6 +351,7 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
         claude_fingerprints_match,
         claude_labelled_inputs_digest,
         claude_login_credential_fingerprint,
+        pin_claude_access,
     )
     from lu_machinery.dispatcher.types import Invocation
     from lu_machinery.dispatcher.write_boundary import BROKER_ENV
@@ -366,7 +367,7 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
                 login = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude")
                 selected = _claude_oauth_record(login / ".credentials.json")
                 if selected:
-                    env["CLAUDE_CODE_OAUTH_TOKEN"] = selected[0]
+                    pin_claude_access(env, selected[0])
             return invocation
         binding = verify_claude_account(label)
         if binding is None:  # only the default label verifies without a binding
@@ -412,7 +413,7 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
         refuse_claude_machine_policy()
         if access is not None:
             # Only after the status checks, and only the exact access token whose plan we proved.
-            env["CLAUDE_CODE_OAUTH_TOKEN"] = access
+            pin_claude_access(env, access)
         note_claude_account_verified(
             label, CLAUDE_AUTH_API_KEY_HELPER if binding.api_key else CLAUDE_AUTH_SUBSCRIPTION_LOGIN
         )
