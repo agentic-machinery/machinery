@@ -21,6 +21,7 @@
 
 # [run]
 tests/docs/test_docs_policy.py
+tests/docs/test_incident_replay.py
 tests/guards/test_no_hardcoded_parameters.py
 tests/host_context/test_host_context.py
 tests/host_context/test_state_paths.py
