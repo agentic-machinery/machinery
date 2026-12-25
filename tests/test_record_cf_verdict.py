@@ -4142,6 +4142,7 @@ def merge(monkeypatch, comments, *, files=None):
         elif args[1:5] == ["api", "--method", "POST", "graphql"]:
             body = {"data": {"repository": {"pullRequest": {
                 "id": "PR_fixture_42", "headRefOid": SHA, "isMergeQueueEnabled": False,
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "clean (#42)", "viewerMergeBodyText": "clean"}}}}
         elif args[1:4] == ["api", "--method", "GET"]:
             if "/issues/42/comments" in args[4]:
