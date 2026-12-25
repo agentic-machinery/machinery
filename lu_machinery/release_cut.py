@@ -2360,11 +2360,6 @@ def _running_module_base(module: str) -> tuple[list[str | Path], Path | None]:
     return [python, "-P", "-s", "-m", module], package_root
 
 
-def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
-    """Command prefix and optional PYTHONPATH for ``lu_machinery.publish`` from the running package."""
-    return _running_module_base("lu_machinery.publish")
-
-
 def canary_plan(
     source: str, *, accounts_path: Path | None, env: Mapping[str, str],
 ) -> dict[str, tuple[str, dict[str, str]]] | None:

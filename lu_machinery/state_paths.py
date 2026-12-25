@@ -23,7 +23,6 @@ BATCH_STATE_DIRNAME = "batch_state"
 # inspect or compare relative store layouts without spelling "batch_state"
 # outside this module.
 TASKS_PARTS: tuple[str, ...] = (BATCH_STATE_DIRNAME, "tasks")
-TASKS_ARCHIVE_PARTS: tuple[str, ...] = (BATCH_STATE_DIRNAME, "tasks", "archive")
 PRESERVED_PARTS: tuple[str, ...] = (BATCH_STATE_DIRNAME, "preserved")
 REVIEW_RECEIPTS_PARTS: tuple[str, ...] = (BATCH_STATE_DIRNAME, "review-receipts")
 REVIEW_FINDINGS_PARTS: tuple[str, ...] = (BATCH_STATE_DIRNAME, "review-findings")

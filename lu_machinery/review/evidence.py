@@ -30,16 +30,6 @@ UNVERIFIED_FOLLOW_UP_OUTCOMES = frozenset(
     {OUTCOME_QUOTE_MISSING, OUTCOME_LINE_MISMATCH, OUTCOME_OUT_OF_SCOPE}
 )
 
-EVIDENCE_OUTCOMES = frozenset(
-    {
-        OUTCOME_VERIFIED,
-        OUTCOME_LINE_MISMATCH,
-        OUTCOME_QUOTE_MISSING,
-        OUTCOME_MALFORMED,
-        OUTCOME_OUT_OF_SCOPE,
-    }
-)
-
 _DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:")
 _HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
 
