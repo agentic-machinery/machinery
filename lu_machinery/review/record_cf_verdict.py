@@ -5352,11 +5352,14 @@ def finding_outcome_main(argv: list[str]) -> int:
                 "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
             }, args.evidence or "")
         if peer_relay.placed_review():
-            if args.finding_class is not None:
-                raise RecordError("--finding-class is not yet supported through placed peer relay")
-            return peer_relay.print_review_call("review-finding", {
+            code = peer_relay.print_review_call("review-finding", {
                 "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
+                "finding_class": args.finding_class,
             }, args.evidence or "")
+            if code == peer_relay.EXIT_REFUSED and args.finding_class is not None:
+                print("Relay refused the request. Both releases must support --finding-class. "
+                      "No retry without the class was made.", file=sys.stderr)
+            return code
         finding_class_kwarg = {"finding_class": args.finding_class} if args.finding_class is not None else {}
         result = record_finding_outcome(args.task_id, pr_number=args.pr, finding_id=args.finding, label=args.label,
                                         evidence=args.evidence, **finding_class_kwarg)

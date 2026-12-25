@@ -106,7 +106,9 @@ Before each round and after each wait, drain the inbox for a
      --finding F2 --label wrong --evidence '<one line that shows it>'
    ```
 
-   With `--label fixed`, add `--finding-class <slug>` only with `--finding` and outside the peer relay. Choose a
+   With `--label fixed`, add `--finding-class <slug>` only with `--finding`. Placed workers need
+   [support on both sides](../../../../docs/runbooks/review-to-lint.md#compatibility-note).
+   Placed coordinator turns still omit the flag. Choose a
    [listed class](../../../../docs/runbooks/review-to-lint.md#canonical-slug-list-and-wave-2-candidates) or a new slug.
    A class seen in two PRs becomes a lint rule.
 
