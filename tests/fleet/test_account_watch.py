@@ -704,9 +704,8 @@ def test_pool_pace_schema_validates_new_keys_and_refuses_unknown_keys(tmp_path: 
                 raise subscriptions.PaceConfigError("headroom_withheld")
 
 
-def test_account_watch_prometheus_gauges_cli_and_systemd_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """Defect class: PoolPaceCollector omits watch gauges, CLI queue lifecycle breaks, or the existing
-    quota-history timer/service is not wired to 10-minute account_watch ticks."""
+def test_account_watch_prometheus_gauges_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Defect class: PoolPaceCollector omits watch gauges, or the CLI queue lifecycle breaks."""
     now = dt.datetime.now(dt.UTC)
     state_dir = tmp_path / "cli-state"
     brief, _digest = _brief(tmp_path)
@@ -733,13 +732,30 @@ def test_account_watch_prometheus_gauges_cli_and_systemd_units(tmp_path: Path, m
     assert aw.main(["--state-dir", str(state_dir), "remove", "--item-id", "cli-job-1"]) == 0
     assert aw.load_queue(state_dir) == []
 
-    # Existing quota-history systemd units run every 10 minutes and invoke account_watch tick.
-    packaging = Path(__file__).resolve().parents[2] / "packaging" / "systemd"
-    timer_text = (packaging / "learn-ukrainian-quota-history.timer").read_text(encoding="utf-8")
-    service_text = (packaging / "learn-ukrainian-quota-history.service").read_text(encoding="utf-8")
-    assert "OnCalendar=*:0/10" in timer_text
-    assert "lu_machinery.fleet.quota_history collect" in service_text
-    assert "lu_machinery.fleet.account_watch tick" in service_text
+
+def test_a_timer_runs_the_watch_and_the_sweep_in_a_unit_that_may_start_workers() -> None:
+    """Defect class (#3584): no timer runs the watch or the sweep of prepared work, so nothing starts without a
+    coordinator; or their unit forbids what the worker sandbox needs, and every start fails."""
+    units = Path(__file__).resolve().parents[2] / "packaging" / "systemd"
+
+    def settings(name: str) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for line in (units / name).read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and not line.startswith("#"):
+                found.setdefault(key, []).append(value)
+        return found
+
+    timer = settings("learn-ukrainian-account-watch.timer")
+    assert timer["Unit"] == ["learn-ukrainian-account-watch.service"] and timer["OnCalendar"] == ["*:0/10"]
+    service = settings("learn-ukrainian-account-watch.service")
+    commands = [line.split(" -m ", 1)[1].split() for line in service["ExecStart"]]
+    assert commands == [["lu_machinery.fleet.account_watch", "tick"], ["lu_machinery.dispatcher.prepared_work", "sweep"]]
+    assert not {"NoNewPrivileges", "RestrictAddressFamilies"} & service.keys()
+    # The watch bounds itself; a shorter limit would stop it between a launch and its receipt.
+    assert service["TimeoutStartSec"] == ["8min"] and aw.TICK_BUDGET_S < 8 * 60
+    history = settings("learn-ukrainian-quota-history.service")
+    assert not any("account_watch" in line for key in history if key.startswith("Exec") for line in history[key])
 
 
 def test_build_dispatch_command_parses_with_real_dispatcher_cli_for_every_pool(tmp_path: Path) -> None:

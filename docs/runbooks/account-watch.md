@@ -2,8 +2,31 @@
 
 `lu_machinery.fleet.account_watch` monitors every subscription pool in the routing budget and
 starts prepared readers and writers throughout the week. It runs every ten minutes from
-`learn-ukrainian-quota-history.timer` right after `quota_history collect`, using cached Monitor
-readings and local history only.
+`learn-ukrainian-account-watch.timer`, after the sample that `learn-ukrainian-quota-history.timer`
+collects in the same minute, using cached Monitor readings and local history only.
+
+The same unit then runs `lu_machinery.dispatcher.prepared_work sweep`, which releases work handed in
+with `dispatch --when expiring`. If either command fails, the unit fails. The alerts for failed units watch
+system units only, so check a user unit with `systemctl --user status`.
+
+## Install
+
+The unit starts workers, so it has neither `NoNewPrivileges` nor `RestrictAddressFamilies`. The
+quota-history unit keeps both, which is why the watch is not a step of it. Remove an
+`ExecStartPost` line with `account_watch tick` from an installed quota-history unit first: two ticks
+in one minute would wait for each other's lock.
+
+```bash
+for unit in service timer; do
+  sed "s#@REPO_ROOT@#<deployed-checkout>#g" packaging/systemd/learn-ukrainian-account-watch.$unit \
+    > ~/.config/systemd/user/learn-ukrainian-account-watch.$unit
+done
+systemctl --user daemon-reload
+systemctl --user enable --now learn-ukrainian-account-watch.timer
+systemctl --user list-timers learn-ukrainian-account-watch.timer
+```
+
+To stop it, disable the timer. The kill switch below stops new starts without touching the unit.
 
 ## Kill switch
 
@@ -85,7 +108,7 @@ Removing a queued job does not cancel a running task or release an uncertain res
 
 - Warns `claude-cto` once at 48h (>=5% projected left).
 - At most two confirmed or uncertain starts per tick. The watch budgets five minutes, allowing
-  two minutes per dispatch attempt. The packaged unit allows eight minutes including collection.
+  two minutes per dispatch attempt. The packaged unit allows each of its two commands eight minutes.
 - Ordinary jobs must fit above the protected balance. In the last 24h before a reset, jobs must
   leave more than 5% of the window after projected burn. Only in that final day does the watch
   skip an account whose current workers could use all its spendable balance before reset.
