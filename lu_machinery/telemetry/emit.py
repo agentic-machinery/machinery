@@ -547,7 +547,8 @@ def _claude_request_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
 # verified as this run's delivery (#1752); ``opened_prs``: the PRs (any state) the task opened from its own branch
-# (#1786). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified merged delivery, else the one PR
+# (#1786). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified delivery (``merged_delivery``
+# when ``delivery_merge_sha`` is recorded, else ``opened`` for an open ``--pr-scope`` delivery), else the one PR
 # it opened, and ``pr_source`` (``dispatched``, ``merged_delivery`` or ``opened``) says which; ``requested_task_id`` the id an admission refusal's caller asked for; ``delegated_children`` the
 # live children an orchestrator turn handed on, and ``settle_cause`` the typed cause of the settlement (#1780).
 # ``invalid_fields`` stays last.

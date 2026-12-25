@@ -212,8 +212,15 @@ def _crash_reason(record: Mapping[str, Any], error: str) -> str:
     return "unnamed_crash"
 
 
+def _strip_orphaned_prefix(error: str) -> str:
+    """Strip a leading ``orphaned_child_tasks: ...; `` wrapper added by worker settlement."""
+    if error.startswith("orphaned_child_tasks:") and ";" in error:
+        return error.split(";", 1)[1].lstrip()
+    return error
+
+
 def _has_error_prefix(error: str, prefix: str) -> bool:
-    """Whether ``error`` or any semicolon-separated segment (e.g. after ``orphaned_child_tasks: ...; ``) starts with ``prefix``."""
+    """Whether ``error`` or any semicolon-separated segment starts with ``prefix``."""
     return any(part.strip().startswith(prefix) for part in error.split(";"))
 
 
@@ -227,7 +234,7 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     if not isinstance(status, str) or status not in TERMINAL or status == "done":
         return None, None
     nsr = str(record.get("never_started_reason") or "")
-    error = str(record.get("error") or "")
+    error = _strip_orphaned_prefix(str(record.get("error") or ""))
 
     if nsr == "admission_capacity" or error.startswith("admission_capacity:"):
         return "start_refused_no_room", "admission_capacity"
@@ -281,7 +288,7 @@ def is_work_done_recorded_failed(record: Mapping[str, Any]) -> bool:
     ``worktree_dirty_or_unknown`` return ``False``.
     """
     status = record.get("status")
-    error = str(record.get("error") or "")
+    error = _strip_orphaned_prefix(str(record.get("error") or ""))
     if status == "failed" and (record.get("delivery_merge_sha") or error == "changes_report_missing_or_invalid"):
         return True
     return status == "no_deliverable" and bool(record.get("pr_scope")) and error == "no_commits_or_unknown"
