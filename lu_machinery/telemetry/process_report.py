@@ -6,8 +6,11 @@ the loop reads data, not memory:
 - the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``): lead time from dispatch to merge, review rounds
   per merged PR, PR CI failure rate (with failure causes), merge-queue re-entry and the share of
   delivered tasks with a complete stage split;
-- the durable model-stats ledgers: first-pass review approval (``lu_machinery.review.first_pass_report``) and worker
-  outcomes (``model_stats_rows.read_rows``).
+- the durable model-stats ledgers: first-pass review approval (``lu_machinery.review.first_pass_report``), worker
+  outcomes (``model_stats_rows.read_rows``), and four review-quality measures beside first-pass approval:
+  ``later_round_findings``, ``confirmed_real_share``, ``rework_after_merge`` and ``revert_after_merge``;
+- each delivering repository's local ``origin/main`` first-parent history (read without fetching), which supplies the
+  14-day follow-up repairs and reverts for ``rework_after_merge`` and ``revert_after_merge``.
 
 Every metric is shown for this week (the 7 days ending at ``until``) and last week (the 7 days before), each with its
 denominator, how many items in it are known, and its unknown share. ``None`` is unknown, never zero, and an unknown
@@ -392,9 +395,30 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
 
 _Pr = tuple[str, int]
 _FOLLOW_UP = 2 * WEEK
-_REPAIR = re.compile(r"\b(?:fix(?:es|ed)?|repair(?:s|ed)?|address(?:es|ed)?|regression (?:from|in|introduced by))"
-                     r"\s+(?:PR\s+)?$", re.I)
-_REVERT = re.compile(r"\brevert(?:s|ed)?\s+(?:PR\s+)?$", re.I)
+_MAX_LINK_BODY_CHARS = 65_536  # not-a-parameter: per-commit body scan cap to keep _links bounded
+_MAX_LINK_LINE_CHARS = 4_096  # not-a-parameter: per-line scan cap to keep _links bounded
+_PREFIX_LOOKBACK = 64  # not-a-parameter: fixed prefix slice bound for explicit relation prefixes
+_FIX_TITLE = re.compile(r"^(?:fix|bugfix|hotfix)\b", re.I)
+_REVERT_TITLE = re.compile(r"^revert\b", re.I)
+_QUOTED_REVERT = re.compile(r'^revert\s+"(.+)"\s*$', re.I)
+_REVERT_TITLE_LEAD = re.compile(
+    r"^(?:revert(?:\([^)]*\))?!?:\s*(?:revert(?:s|ed)?(?::\s*|\s+))?|revert(?:s|ed)?(?::\s*|\s+))(?:pr\s+)?$",
+    re.I,
+)
+_FIX_TITLE_REVERT = re.compile(
+    r"^(?:fix|bugfix|hotfix)(?:\([^)]*\))?!?:\s*revert(?:s|ed)?(?::\s*|\s+)(?:pr\s+)?$",
+    re.I,
+)
+_BODY_LEAD = r"^(?:[-*+]\s+)?(?:this(?:\s+(?:pr|commit|change))?\s+)?"
+_REPAIR_LEAD = re.compile(_BODY_LEAD + r"(?:fix(?:es|ed)?|repair(?:s|ed)?|address(?:es|ed)?)(?::\s*|\s+)(?:pr\s+)?$", re.I)
+_REVERT_LEAD = re.compile(_BODY_LEAD + r"revert(?:s|ed)?(?::\s*|\s+)(?:pr\s+)?$", re.I)
+_REGRESSION = re.compile(
+    r"(?:^|[(;:]\s*|"
+    + _BODY_LEAD
+    + r"(?:fix(?:es|ed)?|repair(?:s|ed)?|address(?:es|ed)?)\s+(?:a\s+|the\s+)?)"
+    r"regression\s+(?:from|in|introduced by)\s+(?:pr\s+)?$",
+    re.I,
+)
 _FINDING = re.compile(r"\bfinding\s+([A-Za-z0-9._-]+):([A-Za-z0-9][A-Za-z0-9._:-]{0,63})", re.I)
 
 
@@ -439,31 +463,96 @@ def _history(repo: str, since: datetime) -> tuple[frozenset[str], list[tuple[str
         return frozenset(), []
 
 
+def _has_body_repair(line: str, end: int) -> bool:
+    return bool(
+        (end <= _PREFIX_LOOKBACK and _REPAIR_LEAD.match(line, 0, end))
+        or _REGRESSION.search(line, max(0, end - _PREFIX_LOOKBACK), end)
+    )
+
+
 def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, int],
            findings: Mapping[tuple[str, str], int]) -> set[tuple[int, bool]]:
-    """Named PRs and whether each was reverted. Prose in a fix body needs an explicit relation."""
+    """Named PRs and whether each was reverted. Body prose and misplaced revert-title numbers are ignored."""
     from lu_machinery.api import model_stats_router as stats  # lazy-ok: shared GitHub reference grammar
 
     links: set[tuple[int, bool]] = set()
-    for pos, line in enumerate(stats._unfenced_lines(f"{title}\n{body}")):
-        if line.lstrip().startswith(">"):
+    sha_reverts: set[int] = set()
+    body_reverts: set[int] = set()
+    quoted_revert: int | None = None
+    unquoted_revert_refs: set[int] = set()
+
+    bounded_title = title[:_MAX_LINK_LINE_CHARS].lstrip()
+    if bounded_title and not bounded_title.startswith(">"):
+        if _REVERT_TITLE.match(bounded_title):
+            if quoted := _QUOTED_REVERT.fullmatch(bounded_title.rstrip()):
+                if squash := stats._SQUASH_SUBJECT.fullmatch(quoted[1]):
+                    quoted_revert = int(squash[2])
+            else:
+                explicit_title_revert = False
+                for ref in stats._PR_REFERENCE.finditer(bounded_title):
+                    url_slug, url_pr, named_slug, named_pr = ref.groups()
+                    slug = url_slug or named_slug
+                    if slug and slug.lower() not in slugs:
+                        continue
+                    pr_num = int(url_pr or named_pr)
+                    unquoted_revert_refs.add(pr_num)
+                    end = ref.start()
+                    if end <= _PREFIX_LOOKBACK and _REVERT_TITLE_LEAD.match(bounded_title, 0, end):
+                        links.add((pr_num, True))
+                        explicit_title_revert = True
+                if explicit_title_revert:
+                    unquoted_revert_refs.clear()
+        else:
+            fix_title = bool(_FIX_TITLE.match(bounded_title))
+            for ref in stats._PR_REFERENCE.finditer(bounded_title):
+                url_slug, url_pr, named_slug, named_pr = ref.groups()
+                slug = url_slug or named_slug
+                if slug and slug.lower() not in slugs:
+                    continue
+                end = ref.start()
+                reverting = bool(
+                    end <= _PREFIX_LOOKBACK
+                    and (_FIX_TITLE_REVERT.match(bounded_title, 0, end) if fix_title
+                         else _REVERT_LEAD.match(bounded_title, 0, end))
+                )
+                if reverting or fix_title or _has_body_repair(bounded_title, end):
+                    links.add((int(url_pr or named_pr), reverting))
+            for finding in _FINDING.finditer(bounded_title):
+                target = findings.get((finding[1], finding[2].rstrip(".:")))
+                if target is not None and (fix_title or _has_body_repair(bounded_title, finding.start())):
+                    links.add((target, False))
+
+    for raw_line in stats._unfenced_lines(body[:_MAX_LINK_BODY_CHARS]):
+        line = raw_line[:_MAX_LINK_LINE_CHARS]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith(">"):
             continue
         if (revert := stats._REVERT_SHA.fullmatch(line)) and revert[1] in earlier:
-            links.add((earlier[revert[1]], True))
-        subject = pos == 0 and stats._REWORK_TITLE.match(title)
-        for ref in stats._PR_REFERENCE.finditer(line):
+            target = earlier[revert[1]]
+            sha_reverts.add(target)
+            links.add((target, True))
+        for ref in stats._PR_REFERENCE.finditer(stripped):
             url_slug, url_pr, named_slug, named_pr = ref.groups()
             slug = url_slug or named_slug
             if slug and slug.lower() not in slugs:
                 continue
-            prefix = line[:ref.start()]
-            reverting = bool((subject and title.lower().startswith("revert")) or _REVERT.search(prefix))
-            if reverting or subject or _REPAIR.search(prefix):
-                links.add((int(url_pr or named_pr), reverting))
-        for finding in _FINDING.finditer(line):
+            end = ref.start()
+            reverting = bool(end <= _PREFIX_LOOKBACK and _REVERT_LEAD.match(stripped, 0, end))
+            if reverting or _has_body_repair(stripped, end):
+                pr_num = int(url_pr or named_pr)
+                links.add((pr_num, reverting))
+                if reverting:
+                    body_reverts.add(pr_num)
+        for finding in _FINDING.finditer(stripped):
             target = findings.get((finding[1], finding[2].rstrip(".:")))
-            if target is not None and (subject or _REPAIR.search(line[:finding.start()])):
+            end = finding.start()
+            if target is not None and end <= _PREFIX_LOOKBACK and _REPAIR_LEAD.match(stripped, 0, end):
                 links.add((target, False))
+
+    if quoted_revert is not None and not sha_reverts:
+        links.add((quoted_revert, True))
+    elif len(unquoted_revert_refs) == 1 and not sha_reverts and not body_reverts:
+        links.add((next(iter(unquoted_revert_refs)), True))
     return links
 
 
