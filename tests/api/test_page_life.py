@@ -1826,14 +1826,44 @@ def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: 
     assert listing["pages"][0]["summary"]["done_with_proof"] == 1
     assert listing["pages"][0]["summary"]["next"]["id"] == "run:a1/lesson-01:write"
 
-    # Active in-flight task on this page prevents starting a second action for the same difference.
+    # Active in-flight task (running, spawning, re-dispatched over settled telemetry, or private) prevents duplicate start.
     tasks_dir = ctx.roots.resolved_tasks_dir
     tasks_dir.mkdir(parents=True, exist_ok=True)
+    pub_dir = ctx.roots.batch_state_dir / "telemetry/events/public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    now_dt = datetime(2026, 12, 25, 11, 0, 0, tzinfo=UTC)
+
+    # 1. Spawning task blocks duplicate start.
     _write_json(
         tasks_dir / "write-l1-active.json",
         {
             "task_id": "write-l1-active",
             "run_nonce": "a" * 32,
+            "status": "spawning",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+            "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
+        },
+    )
+    snap_spawning = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    act_spawning = snap_spawning["pages"]["a1/lesson-01"]["summary"]["next"]
+    assert act_spawning["in_progress"] is True
+    assert act_spawning["active_task_id"] == "write-l1-active"
+    assert act_spawning["starts_by_itself"] is False
+
+    # 2. Re-dispatched task (same task_id has an older failed settlement event) still blocks duplicate start.
+    old_failed = telemetry_emit.settlement_event(
+        {"task_id": "write-l1-active", "run_nonce": "0" * 32, "status": "failed", "repo": "public", "page": "a1/lesson-01"},
+        now=now_dt,
+    )
+    (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(old_failed) + "\n", encoding="utf-8")
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "b" * 32,
             "status": "running",
             "agent": "claude",
             "model": "claude-opus-5-6",
@@ -1842,14 +1872,37 @@ def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: 
             "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
         },
     )
-    snap_running = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    snap_running = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
     act_running = snap_running["pages"]["a1/lesson-01"]["summary"]["next"]
     assert act_running["in_progress"] is True
     assert act_running["active_task_id"] == "write-l1-active"
     assert act_running["starts_by_itself"] is False
 
-    # Once write is completed, owner_read needs a decision (never starts by itself).
+    # 3. Private active task blocks duplicate start anonymously without exposing task metadata or ID.
     (tasks_dir / "write-l1-active.json").unlink()
+    (pub_dir / "2026-12-25.jsonl").unlink()
+    _write_json(
+        tasks_dir / "private-l1-active.json",
+        {
+            "task_id": "private-l1-active",
+            "run_nonce": "c" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "options": {"data_class": "private-code"},
+            "page": "a1/lesson-01",
+        },
+    )
+    snap_priv = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    act_priv = snap_priv["pages"]["a1/lesson-01"]["summary"]["next"]
+    assert act_priv["in_progress"] is True
+    assert act_priv["active_task_id"] is None
+    assert act_priv["starts_by_itself"] is False
+    assert "private-l1-active" not in json.dumps(snap_priv)
+
+    # Once write is completed, owner_read needs a decision (never starts by itself).
+    (tasks_dir / "private-l1-active.json").unlink()
     lesson_ts = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
     lesson_ts.parent.mkdir(parents=True)
     lesson_ts.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
@@ -2004,6 +2057,75 @@ def test_plan_version_changed_workflow_marks_only_invalidated_steps_and_never_gu
     assert v3_steps["prompt_only_check"]["status"] == "done under an older plan"
     assert "prompt" in v3_steps["prompt_only_check"]["actual"]["plan_version"]["changed_fields"]
 
+    # F2: teacher_read tutor_sha256 only compares against a private tutor prompt, and packet plan_sha256 is never compared against plan.md.
+    tr_repo = tmp_path / "tr-content"
+    _init_git_repo(tr_repo)
+    tutor_sha = "3" * 64
+    packet_sha = "9" * 64
+    (tr_repo / "scripts/review").mkdir(parents=True)
+    (tr_repo / "scripts/review/teacher_read.py").write_text("# disposition script\n", encoding="utf-8")
+    (tr_repo / "plans/a1-course/lessons/lesson-01").mkdir(parents=True)
+    (tr_repo / "plans/a1-course/lessons/lesson-01/plan.md").write_text("# Raw plan file\n", encoding="utf-8")
+    _write_json(
+        tr_repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_field": "title",
+                "published_field": None,
+                "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+            },
+            "steps": [
+                {
+                    "id": "teacher_read",
+                    "title": "Teacher reading",
+                    "old_proofs_valid": False,
+                    "needs": [],
+                    "prompt": {"name": "tutor", "sha256": tutor_sha, "private": True},
+                    "inputs": ["plans/a1-course/lessons/{slug}/plan.md"],
+                    "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json"},
+                },
+                {
+                    "id": "teacher_repairs",
+                    "title": "Teacher repairs",
+                    "old_proofs_valid": False,
+                    "needs": ["teacher_read"],
+                    "prompt": {"name": "Disposition script", "path": "scripts/review/teacher_read.py", "private": False},
+                    "inputs": ["plans/teacher-reads/a1/{slug}.json"],
+                    "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json", "require_settled": True},
+                },
+            ],
+        },
+    )
+    lesson_p = tr_repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson_p.parent.mkdir(parents=True)
+    lesson_p.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _write_json(
+        tr_repo / "plans/teacher-reads/a1/lesson-01.json",
+        {
+            "page": "a1/lesson-01",
+            "model": "gemini-4-neon",
+            "date": "2026-12-25",
+            "tutor_sha256": tutor_sha,
+            "plan_sha256": packet_sha,
+            "fingerprint": "sha256-b64:" + "A" * 43,
+            "could_count": 0,
+            "must": [],
+        },
+    )
+    _git_commit_all(tr_repo, "feat(a1): teacher read with tutor_sha256 and packet plan_sha256")
+    tr_snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "tr-ctx"), repo_root=tr_repo)
+    tr_steps = {s["id"]: s for s in tr_snap["pages"]["a1/lesson-01"]["steps"]}
+    assert tr_steps["teacher_read"]["status"] == "done"
+    assert tr_steps["teacher_read"]["actual"]["plan_version"]["status"] == "current"
+    assert tr_steps["teacher_repairs"]["status"] == "done"
+    assert tr_steps["teacher_repairs"]["actual"]["plan_version"]["status"] == "not_recorded"
+    assert tr_steps["teacher_repairs"]["actual"]["plan_version"]["label"] == "version not recorded"
+
 
 def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_and_hist(tmp_path: Path) -> None:
     """Defect class: planned pages without files or public pages not named in a plan are missing from page comparison."""
@@ -2032,6 +2154,11 @@ def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_an
     _write_json(
         repo / "site/src/data/bio/entries/stray-person/entry.json",
         {"person": 999, "title": "Незапланована", "published": True},
+    )
+    # F5: a non-scalar match_page_field (e.g. list) never aborts snapshot collection with TypeError.
+    _write_json(
+        repo / "site/src/data/bio/entries/malformed-person/entry.json",
+        {"person": [1, 2], "title": "Список", "published": False},
     )
 
     # 3. History workflow with explicit pages.planned_list (baturyn-1708 exists, kruty-1918 planned without files, stray-hist unplanned).
@@ -2137,10 +2264,11 @@ def test_three_places_merged_but_not_public_and_stale_public_baseline(
     _write_json(repo / "site/src/data/history/lessons/hidden-one/lesson.json", {"title": "Hidden", "published": False})
     _write_json(repo / "site/src/data/history/lessons/merged-only/lesson.json", {"title": "Merged", "published": True})
     _write_json(repo / "site/src/data/history/lessons/live-one/lesson.json", {"title": "Live", "published": True})
+    _write_json(repo / "site/src/data/history/lessons/still-live/lesson.json", {"title": "Still Live", "published": True})
     _write_json(repo / "site/src/data/history/lessons/stale-one/lesson.json", {"title": "Stale v1", "published": True})
     _write_json(
         repo / "plans/teacher-reads/before-check.json",
-        {"hist/live-one": "a" * 64, "hist/stale-one": "b" * 64},
+        {"hist/live-one": "a" * 64, "hist/still-live": "c" * 64, "hist/stale-one": "b" * 64},
     )
     _git_commit_all(repo, "feat(hist): initial pages and baseline")
 
@@ -2149,6 +2277,12 @@ def test_three_places_merged_but_not_public_and_stale_public_baseline(
     monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T12:00:00Z")
     _write_json(repo / "site/src/data/history/lessons/stale-one/lesson.json", {"title": "Stale v2", "published": True})
     _git_commit_all(repo, "fix(hist): update stale-one")
+
+    # F4: removing a DIFFERENT entry (live-one) from shrink-only before-check.json never marks stale-one public again.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T14:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T14:00:00Z")
+    _write_json(repo / "plans/teacher-reads/before-check.json", {"hist/still-live": "c" * 64, "hist/stale-one": "b" * 64})
+    _git_commit_all(repo, "docs(hist): remove live-one from before-check baseline")
 
     snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
     pages = snap["pages"]
@@ -2162,13 +2296,68 @@ def test_three_places_merged_but_not_public_and_stale_public_baseline(
     assert pages["hist/merged-only"]["places"]["public_site"]["state"] == "not_confirmed"
     assert pages["hist/merged-only"]["places"]["merged_not_public"] is True
 
-    assert pages["hist/live-one"]["places"]["repository"]["state"] == "merged_published"
-    assert pages["hist/live-one"]["places"]["public_site"]["state"] == "public"
-    assert pages["hist/live-one"]["places"]["merged_not_public"] is False
+    # still-live stayed in before-check.json and was not edited -> public.
+    assert pages["hist/still-live"]["places"]["public_site"]["state"] == "public"
+    assert pages["hist/still-live"]["places"]["merged_not_public"] is False
 
+    # live-one was removed from before-check.json and has no live_check receipt yet -> not_confirmed.
+    assert pages["hist/live-one"]["places"]["public_site"]["state"] == "not_confirmed"
+    assert pages["hist/live-one"]["places"]["merged_not_public"] is True
+
+    # stale-one remains stale even though before-check.json had a later commit removing live-one!
     assert pages["hist/stale-one"]["places"]["repository"]["state"] == "merged_published"
     assert pages["hist/stale-one"]["places"]["public_site"]["state"] == "stale"
     assert pages["hist/stale-one"]["places"]["merged_not_public"] is True
+
+    # F3: a valid current live_check receipt stays public (merged_not_public=False) even if an unrelated earlier step is missing.
+    lc_repo = tmp_path / "lc-content"
+    _init_git_repo(lc_repo)
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T10:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T10:00:00Z")
+    _write_json(
+        lc_repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_field": "title",
+                "published_field": None,
+                "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+            },
+            "steps": [
+                {"id": "new_early_step", "title": "Newly added step", "needs": [], "proof": {"kind": "file", "path": "plans/a1-course/lessons/{slug}/missing.md"}},
+                {"id": "teacher_read", "title": "Teacher read", "needs": ["new_early_step"], "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json"}},
+                {"id": "publish", "title": "Publish", "needs": ["teacher_read"], "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"}},
+                {"id": "live_check", "title": "Live check", "required_for_publish": False, "needs": ["publish"], "proof": {"kind": "live_check", "path": "plans/teacher-reads/live-checks/a1/{slug}.json", "required_fields": ["page", "url", "checked_at", "fingerprint"]}},
+            ],
+        },
+    )
+    fp = "sha256-b64:" + "A" * 43
+    ts_p = lc_repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    ts_p.parent.mkdir(parents=True)
+    ts_p.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _write_json(
+        lc_repo / "plans/teacher-reads/a1/lesson-01.json",
+        {"page": "a1/lesson-01", "fingerprint": fp, "model": "gemini-4-neon", "date": "2026-12-25", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": "2026-12-25T09:00:00Z", "step_timestamps": {"publish": "2026-12-25T10:00:00Z"}},
+    )
+    _git_commit_all(lc_repo, "feat(a1): lesson 1 published")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T11:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T11:00:00Z")
+    _write_json(
+        lc_repo / "plans/teacher-reads/live-checks/a1/lesson-01.json",
+        {"page": "a1/lesson-01", "fingerprint": fp, "checked_at": "2026-12-25T11:00:00Z", "url": "https://example.org/a1/lesson-01/"},
+    )
+    _git_commit_all(lc_repo, "docs(a1): valid live check")
+    lc_snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "lc-ctx"), repo_root=lc_repo)
+    lc_page = lc_snap["pages"]["a1/lesson-01"]
+    lc_steps = {s["id"]: s for s in lc_page["steps"]}
+    assert lc_steps["live_check"]["status"] == "does not count"
+    assert lc_page["places"]["public_site"]["state"] == "public"
+    assert lc_page["places"]["public_site"]["source"] == "live_check"
+    assert lc_page["places"]["merged_not_public"] is False
 
 
 def test_older_v1_snapshot_projection_stays_backwards_compatible() -> None:

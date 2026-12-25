@@ -34,6 +34,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_product_root
 from lu_machinery.config_layer import load_config_data
+from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
 
@@ -78,7 +79,7 @@ _MAX_TITLE_SCAN_BYTES = 16 * 1024  # not-a-parameter: structural prefix cap for 
 
 _RECEIPT_KINDS = {"owner_read", "live_check", "a1_sound"}
 _OWNER_IDENTITIES = {"owner", "site-owner", "operator"}
-_ACTIVE_TASK_STATUSES = ("queued", "admitted", "starting", "running", "in_progress")
+_ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued")
 _PLAN_FP_KEYS = frozenset({
     "workflow_sha256",
     "workflow_version",
@@ -324,13 +325,13 @@ def _extract_plan_fingerprints(data: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(wf_ver_raw, bool) and isinstance(wf_ver_raw, (str, int)) and str(wf_ver_raw).strip():
         recorded["workflow_version"] = _safe_text(str(wf_ver_raw), max_chars=_TEXT_TAG)
 
-    prompt_sha = (
-        _normalize_digest(nested.get("prompt_sha256"))
-        or _normalize_digest(data.get("prompt_sha256"))
-        or _normalize_digest(data.get("tutor_sha256"))
-    )
+    prompt_sha = _normalize_digest(nested.get("prompt_sha256")) or _normalize_digest(data.get("prompt_sha256"))
     if prompt_sha is not None:
         recorded["prompt_sha256"] = prompt_sha
+
+    tutor_sha = _normalize_digest(data.get("tutor_sha256"))
+    if tutor_sha is not None:
+        recorded["tutor_sha256"] = tutor_sha
 
     inputs_raw = nested.get("inputs_sha256") if "inputs_sha256" in nested else data.get("inputs_sha256")
     if isinstance(inputs_raw, Mapping):
@@ -366,6 +367,7 @@ def _evaluate_plan_version(
     workflow_sha256: str,
     workflow_version: str | None,
     current_prompt_sha: str | None,
+    current_prompt_is_private: bool = False,
     current_input_hashes: Mapping[str, str],
     old_proofs_valid: bool,
 ) -> dict[str, Any]:
@@ -377,12 +379,14 @@ def _evaluate_plan_version(
         "prompt_sha256": current_prompt_sha,
         "inputs_sha256": current_inputs_digest,
     }
-    recorded_summary = {
+    recorded_summary: dict[str, Any] = {
         "workflow_sha256": recorded.get("workflow_sha256"),
         "workflow_version": recorded.get("workflow_version"),
         "prompt_sha256": recorded.get("prompt_sha256"),
         "inputs_sha256": recorded.get("inputs_sha256"),
     }
+    if "tutor_sha256" in recorded:
+        recorded_summary["tutor_sha256"] = recorded["tutor_sha256"]
     if "plan_sha256" in recorded:
         recorded_summary["plan_sha256"] = recorded["plan_sha256"]
 
@@ -402,9 +406,15 @@ def _evaluate_plan_version(
             changed_fields.append("workflow_version")
 
     rec_prompt = recorded.get("prompt_sha256")
+    rec_tutor = recorded.get("tutor_sha256")
     if isinstance(rec_prompt, str) and current_prompt_sha is not None:
         comparable += 1
         if rec_prompt != current_prompt_sha:
+            changed_fields.append("prompt")
+    elif current_prompt_is_private and isinstance(rec_tutor, str) and current_prompt_sha is not None:
+        # Only compare tutor_sha256 when the step explicitly configures a private tutor prompt digest.
+        comparable += 1
+        if rec_tutor != current_prompt_sha:
             changed_fields.append("prompt")
 
     rec_inputs = recorded.get("inputs_sha256")
@@ -416,17 +426,6 @@ def _evaluate_plan_version(
         comparable += 1
         if rec_inputs != current_inputs_digest:
             changed_fields.append("inputs")
-
-    rec_plan = recorded.get("plan_sha256")
-    if isinstance(rec_plan, str):
-        plan_input_sha = next(
-            (sha for rel_p, sha in current_input_hashes.items() if rel_p == "plan.md" or rel_p.endswith("/plan.md")),
-            None,
-        )
-        if plan_input_sha is not None:
-            comparable += 1
-            if rec_plan != plan_input_sha and "inputs" not in changed_fields:
-                changed_fields.append("inputs")
 
     if comparable == 0:
         return {
@@ -443,7 +442,7 @@ def _evaluate_plan_version(
             rec_ver
             or (rec_wf[:12] if isinstance(rec_wf, str) else None)
             or (rec_prompt[:12] if isinstance(rec_prompt, str) else None)
-            or (rec_plan[:12] if isinstance(rec_plan, str) else None)
+            or (rec_tutor[:12] if current_prompt_is_private and isinstance(rec_tutor, str) else None)
             or (rec_inputs[:12] if isinstance(rec_inputs, str) else None)
             or "older"
         )
@@ -1113,6 +1112,8 @@ def _workflow_git_prefixes(workflows: Sequence[Mapping[str, Any]]) -> list[str]:
 def collect_git_file_index(
     repo_root: Path,
     prefixes: Sequence[str],
+    *,
+    out_earliest_commit: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]], dict[str, list[int]]]:
     """Run one ``git log`` pass over workflow path prefixes to map files to newest commits and PRs."""
     if not prefixes:
@@ -1170,6 +1171,8 @@ def collect_git_file_index(
             continue
         if line not in latest_commit:
             latest_commit[line] = current
+        if out_earliest_commit is not None:
+            out_earliest_commit[line] = current
         pr_num = current.get("pr_number")
         if isinstance(pr_num, int):
             prs = file_prs.setdefault(line, [])
@@ -1283,6 +1286,8 @@ def collect_task_and_verdict_index(
     now: datetime | None = None,
     content_repos: frozenset[str] | None = None,
     fleet_repos: Mapping[str, Any] | None = None,
+    out_private_active_pages: set[str] | None = None,
+    out_private_active_paths: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Read local telemetry events and task records once per collector cycle (zero GitHub calls)."""
     clock = now or datetime.now(UTC)
@@ -1411,6 +1416,14 @@ def collect_task_and_verdict_index(
                 continue
             if _is_private_task(rec, fleet_repos):
                 # Fail closed: private-classified tasks never expose metadata or prompts here.
+                # Retain only anonymous active page/path flags so the duplicate-start guard still blocks.
+                rec_status = rec.get("status")
+                if isinstance(rec_status, str) and rec_status in _ACTIVE_TASK_STATUSES:
+                    priv_page = rec.get("page")
+                    if out_private_active_pages is not None and isinstance(priv_page, str) and parse_page_ref(priv_page):
+                        out_private_active_pages.add(priv_page.strip())
+                    if out_private_active_paths is not None:
+                        out_private_active_paths.update(_extract_task_paths(rec))
                 tasks_by_key.pop(tid, None)
                 continue
             owned_paths = _extract_task_paths(rec)
@@ -1461,7 +1474,7 @@ def collect_task_and_verdict_index(
                 existing["prs"] = merged_prs
                 existing["owned_paths"] = owned_paths or existing["owned_paths"]
                 existing["page"] = page_label or existing["page"]
-                existing["model"] = existing["model"] or model
+                existing["model"] = model or existing["model"]
                 existing["prompt_sha256"] = prompt_sha or existing["prompt_sha256"]
                 existing["prompt_path"] = prompt_path or existing["prompt_path"]
                 existing["result_sha256"] = (
@@ -1469,6 +1482,19 @@ def collect_task_and_verdict_index(
                 )
                 if not existing.get("review_profile") and isinstance(rec_profile, str):
                     existing["review_profile"] = rec_profile
+                # Live task record overrides an older settled telemetry event when re-dispatched or active.
+                rec_status = rec.get("status")
+                rec_nonce = rec.get("run_nonce")
+                if (
+                    (isinstance(rec_status, str) and rec_status in _ACTIVE_TASK_STATUSES)
+                    or (rec_nonce is not None and rec_nonce != existing.get("run_nonce"))
+                ):
+                    existing["status"] = rec_status
+                    existing["run_nonce"] = rec_nonce
+                    existing["started_at"] = (
+                        rec.get("running_at") or rec.get("started_at") or rec.get("admitted_at") or existing["started_at"]
+                    )
+                    existing["finished_at"] = rec.get("finished_at")
 
     for rows in (*verdicts_by_pr.values(), *verdicts_by_page.values()):
         for row in rows:
@@ -2753,7 +2779,9 @@ def _read_page_match_value(
     if not isinstance(data, Mapping):
         return None
     found, val = _get_nested_field(data, match_field)
-    return val if found else None
+    if not found or isinstance(val, bool) or not isinstance(val, (str, int)):
+        return None
+    return val
 
 
 def _format_planned_slug(template: str, raw_id: Any) -> str | None:
@@ -2944,6 +2972,7 @@ def _load_public_records_for_kind(
     *,
     waiting_lists_getter: Any,
     file_commits: Mapping[str, dict[str, Any]],
+    earliest_commits: Mapping[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Load already-recorded public-site entries for ``kind`` (no crawler).
 
@@ -2957,7 +2986,9 @@ def _load_public_records_for_kind(
         raw_map = waiting_lists_getter(rel)
         if not raw_map:
             return
-        commit = file_commits.get(rel)
+        # Shrink-only baseline lists are dated by the commit that introduced the file so removing
+        # an unrelated page in a later commit never refreshes stale entries.
+        commit = (earliest_commits or {}).get(rel) or file_commits.get(rel)
         for full_key, fp in raw_map.items():
             parsed = parse_page_ref(full_key)
             if parsed is None or parsed[0] != kind:
@@ -3145,6 +3176,7 @@ def _build_next_action(
     pages_cfg: Mapping[str, Any],
     publication_step_ids: set[str],
     active_task_id: str | None,
+    private_in_progress: bool = False,
 ) -> dict[str, Any]:
     sid = step["id"]
     needs_dec, dec_reason = _step_needs_decision(
@@ -3171,10 +3203,12 @@ def _build_next_action(
         separators=(",", ":"),
     )
     difference_key = _sha256_bytes(diff_sig.encode())[:16]
-    in_progress = active_task_id is not None
+    in_progress = active_task_id is not None or private_in_progress
     starts_by_itself = (not needs_dec) and (not in_progress)
-    if in_progress:
+    if active_task_id is not None:
         summary = f"Step '{sid}' already has active task '{active_task_id}'; do not start a second time."
+    elif private_in_progress:
+        summary = f"Step '{sid}' already has an active task on this page; do not start a second time."
     elif needs_dec:
         summary = f"Needs decision ({dec_reason or 'approval'}) for step '{sid}' ({step['title']})."
     elif status == "done under an older plan":
@@ -3205,6 +3239,7 @@ def _build_page_decision_action(
     sig: str,
     summary: str,
     active_task_id: str | None,
+    private_in_progress: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": f"decide:{page_key}:{action_slug}",
@@ -3215,7 +3250,7 @@ def _build_page_decision_action(
         "needs_decision": True,
         "decision_reason": decision_reason,
         "difference_key": _sha256_bytes(sig.encode())[:16],
-        "in_progress": active_task_id is not None,
+        "in_progress": active_task_id is not None or private_in_progress,
         "active_task_id": active_task_id,
         "summary": summary,
     }
@@ -3277,6 +3312,7 @@ def _evaluate_places(
     published: bool | None,
     page_commit: Mapping[str, Any] | None,
     live_check_step: Mapping[str, Any] | None,
+    live_check_proved: bool = False,
     live_check_url: str | None,
     public_record: Mapping[str, Any] | None,
     default_url: str,
@@ -3335,7 +3371,7 @@ def _evaluate_places(
     pub_fp: str | None = None
     pub_note = "No public-site record exists."
 
-    if live_check_step is not None and live_check_step.get("status") == "done":
+    if live_check_step is not None and (live_check_proved or live_check_step.get("status") == "done"):
         pub_state = "public"
         pub_is_public = True
         pub_source = "live_check"
@@ -3440,14 +3476,22 @@ def collect_page_life_snapshot(
         }
 
     prefixes = _workflow_git_prefixes(workflows)
-    git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes)
+    earliest_commits: dict[str, dict[str, Any]] = {}
+    git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes, out_earliest_commit=earliest_commits)
     try:
         fleet_repos = telemetry_emit.load_fleet_repos()
     except (OSError, ValueError):
         fleet_repos = {}
     content_repos = _content_repo_keys(root, fleet_repos)
+    private_active_pages: set[str] = set()
+    private_active_paths: set[str] = set()
     all_tasks, verdicts_by_pr, verdicts_by_page = collect_task_and_verdict_index(
-        ctx, now=clock, content_repos=content_repos, fleet_repos=fleet_repos,
+        ctx,
+        now=clock,
+        content_repos=content_repos,
+        fleet_repos=fleet_repos,
+        out_private_active_pages=private_active_pages,
+        out_private_active_paths=private_active_paths,
     )
 
     # Load shared language-checks accepted words if present ({"words": {...}} or flat mapping).
@@ -3545,7 +3589,11 @@ def collect_page_life_snapshot(
             workflow_errors.append({"file": Path(wf["workflow_file"]).name, "error": plan_err})
 
         public_records, pub_errs = _load_public_records_for_kind(
-            root, wf, waiting_lists_getter=_get_waiting_list, file_commits=file_commits,
+            root,
+            wf,
+            waiting_lists_getter=_get_waiting_list,
+            file_commits=file_commits,
+            earliest_commits=earliest_commits,
         )
         for pub_err in pub_errs:
             workflow_errors.append({"file": Path(wf["workflow_file"]).name, "error": pub_err})
@@ -3837,10 +3885,20 @@ def collect_page_life_snapshot(
             step_dates: list[str] = []
             status_by_id: dict[str, str] = {}
             live_check_step_obj: dict[str, Any] | None = None
+            live_check_proved_val = False
             live_check_url_val: str | None = None
             active_page_task_id = next(
                 (t["task_id"] for t in public_tasks if isinstance(t.get("status"), str) and t["status"] in _ACTIVE_TASK_STATUSES),
                 None,
+            )
+            page_private_in_progress = (
+                page_key in private_active_pages
+                or bool(private_active_paths & page_exact_paths)
+                or any(
+                    pp.startswith(pref)
+                    for pp in private_active_paths
+                    for pref in page_dir_prefixes
+                )
             )
 
             for idx, (step, ev) in enumerate(zip(steps, raw_evals, strict=True)):
@@ -3908,8 +3966,10 @@ def collect_page_life_snapshot(
                     tutor_sha256=ev.get("tutor_sha256"),
                 )
                 planned_prompt_sha: str | None = None
+                planned_prompt_private = False
                 step_prompt_cfg = step.get("prompt")
                 if isinstance(step_prompt_cfg, Mapping):
+                    planned_prompt_private = bool(step_prompt_cfg.get("private", False))
                     explicit_p_sha = _normalize_digest(step_prompt_cfg.get("sha256"))
                     if explicit_p_sha is not None:
                         planned_prompt_sha = explicit_p_sha
@@ -3926,6 +3986,7 @@ def collect_page_life_snapshot(
                         workflow_sha256=wf_sha256,
                         workflow_version=wf_version,
                         current_prompt_sha=planned_prompt_sha,
+                        current_prompt_is_private=planned_prompt_private,
                         current_input_hashes=current_input_hashes,
                         old_proofs_valid=old_proofs_valid,
                     )
@@ -4061,6 +4122,7 @@ def collect_page_life_snapshot(
                         pages_cfg=wf["pages"],
                         publication_step_ids=publication_step_ids,
                         active_task_id=active_step_task_id or active_page_task_id,
+                        private_in_progress=page_private_in_progress,
                     )
                     if step_actionable
                     else None
@@ -4128,6 +4190,7 @@ def collect_page_life_snapshot(
                 evaluated_steps.append(step_entry)
                 if pkind == "live_check":
                     live_check_step_obj = step_entry
+                    live_check_proved_val = proved
                     if isinstance(ev.get("live_url"), str):
                         live_check_url_val = ev["live_url"]
 
@@ -4142,6 +4205,7 @@ def collect_page_life_snapshot(
                 published=published,
                 page_commit=page_commit,
                 live_check_step=live_check_step_obj,
+                live_check_proved=live_check_proved_val,
                 live_check_url=live_check_url_val,
                 public_record=public_records.get(slug),
                 default_url=url,
@@ -4187,6 +4251,7 @@ def collect_page_life_snapshot(
                     sig=f"{page_key}|unplanned_public|{wf_sha256}",
                     summary="Public page is not named in the plan; decide whether to add it to the plan or take it offline.",
                     active_task_id=active_page_task_id,
+                    private_in_progress=page_private_in_progress,
                 )
             else:
                 page_next_action = next(
@@ -4202,6 +4267,7 @@ def collect_page_life_snapshot(
                         sig=f"{page_key}|unplanned_public|{wf_sha256}",
                         summary="Public page is not named in the plan; decide whether to add it to the plan or take it offline.",
                         active_task_id=active_page_task_id,
+                        private_in_progress=page_private_in_progress,
                     )
                 elif page_next_action is None and places["merged_not_public"]:
                     page_sha = page_commit["sha"] if page_commit else ""
@@ -4213,6 +4279,7 @@ def collect_page_life_snapshot(
                         sig=f"{page_key}|merged_not_public|{page_sha}",
                         summary="Merged in repository but not confirmed public; decide whether to publish or record a live check.",
                         active_task_id=active_page_task_id,
+                        private_in_progress=page_private_in_progress,
                     )
 
             if plan_status == "unplanned_public":
