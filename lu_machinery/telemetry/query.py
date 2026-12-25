@@ -60,7 +60,7 @@ class QuerySettings:
 
     default_window_hours: int = 24
     stage_window_hours: int = 7 * 24  # stage-aggregate's default window: the card's 7-day denominator (#1752)
-    max_window_hours: int = 14 * 24
+    max_window_hours: int = emit.DEFAULT_LIMITS.age_days * 24
     max_items: int = 200  # timeline entries, failures and per-head rows returned
     deploy_min_samples: int = 5  # settlements each window needs before a regression verdict
     junit_max_files: int = 64
@@ -1778,10 +1778,11 @@ def open_read(batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | N
 
 
 def _parser() -> argparse.ArgumentParser:
+    max_hours = DEFAULT_SETTINGS.max_window_hours
     parser = argparse.ArgumentParser(
         prog=".venv/bin/python -m lu_machinery.telemetry.query",
         description="Query the local telemetry-event.v2 log: trace, errors, review triggers, failing tests, "
-                    "deploy regressions and admission constraints. Prints one JSON document.",
+                    "deploy regressions and admission constraints. Only retained events are available.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
@@ -1794,6 +1795,8 @@ def _parser() -> argparse.ArgumentParser:
             "  .venv/bin/python -m lu_machinery.telemetry.query capacity --task-id cto-1234-fix-opus\n"
             "  .venv/bin/python -m lu_machinery.telemetry.query --scope all stage-aggregate --hours 168\n"
             "Global options (--scope, --batch-state, --junit-root) go before the subcommand.\n"
+            f"Windows: 1 to {max_hours} hours. Deploy time must be within the last {max_hours // 2} hours.\n"
+            "Outputs: one JSON document on stdout. No files are written.\n"
             "Scope: 'public' (default) reads only confirmed-public events; 'all' also reads the private scope and "
             "is for callers that already hold read access to the state root. Never paste private results into a "
             "public repository.\n"
@@ -1810,34 +1813,35 @@ def _parser() -> argparse.ArgumentParser:
                         help="Staged attempt JUnit root (default <batch-state>/telemetry/junit)")
     sub = parser.add_subparsers(dest="query", required=True)
     one = sub.add_parser("trace", help="one task's ticket, timeline, failed stage and records of every kind")
-    one.add_argument("task_id")
+    one.add_argument("task_id", help="dispatch task ID, e.g. cto-1234-fix-opus")
     one.add_argument("--offset", type=int, default=0, help="skip this many newest timeline events")
     work = sub.add_parser("work-item", help="the timeline for a ticket or a repository PR")
     work.add_argument("--ticket", help="qualified issue reference, e.g. owner/repository#123")
     work.add_argument("--repo", help="fleet repository key, e.g. machinery")
-    work.add_argument("--pr", type=int)
+    work.add_argument("--pr", type=int, help="pull request number to use with --repo")
     work.add_argument("--offset", type=int, default=0, help="skip this many newest timeline events")
     err = sub.add_parser("errors", help="failures in a window by stage and code")
-    err.add_argument("--hours", type=int, default=None, help="window length in hours (default 24)")
-    err.add_argument("--since", default=None, help="window start, ISO 8601 with offset")
     trig = sub.add_parser("triggers", help="per reviewed head: observed trigger, exact pass or missing coverage")
     trig.add_argument("--repo", required=True, help="fleet repository key, e.g. machinery")
-    trig.add_argument("--pr", type=int, required=True)
+    trig.add_argument("--pr", type=int, required=True, help="pull request number")
     tst = sub.add_parser("tests", help="exact failing tests of one CI run attempt")
-    tst.add_argument("--repo", required=True)
-    tst.add_argument("--run-id", type=int, required=True)
+    tst.add_argument("--repo", required=True, help="fleet repository key, e.g. machinery")
+    tst.add_argument("--run-id", type=int, required=True, help="CI workflow run ID")
     tst.add_argument("--run-attempt", type=int, default=None, help="default: newest recorded attempt")
     dep = sub.add_parser("deploy-check", help="live revision and failure rate against the pre-deploy baseline")
-    dep.add_argument("--deployed-at", required=True, help="deploy time, ISO 8601 with offset")
+    dep.add_argument("--deployed-at", required=True,
+                     help=f"deploy time within the last {max_hours // 2} hours, ISO 8601 with offset")
     dep.add_argument("--live-revision", default=None, help="live service_code.commit_sha (GET /api/health)")
     dep.add_argument("--expected-sha", default=None, help="commit the deploy should be running")
     agg = sub.add_parser("stage-aggregate", help="per-stage split (queue, review, CI, authoring) of delivered tasks")
-    agg.add_argument("--hours", type=int, default=None, help="window length in hours (default 168)")
-    agg.add_argument("--since", default=None, help="window start, ISO 8601 with offset")
     cap = sub.add_parser("capacity", help="recorded admission constraints versus unknown")
-    cap.add_argument("--task-id", default=None)
-    cap.add_argument("--hours", type=int, default=None)
-    cap.add_argument("--since", default=None)
+    cap.add_argument("--task-id", default=None, help="one dispatch task ID instead of a time window")
+    for command in (err, agg, cap):
+        default = DEFAULT_SETTINGS.stage_window_hours if command is agg else DEFAULT_SETTINGS.default_window_hours
+        command.add_argument("--hours", type=int, default=None,
+                             help=f"window length in hours, 1 to {max_hours} (default {default})")
+        command.add_argument("--since", default=None,
+                             help=f"start within the last {max_hours} hours, ISO 8601 with offset, instead of --hours")
     for command in (one, work, err, cap):
         command.add_argument("--host-id", help="Filter by opaque server ID or 'unknown' (default: all servers)")
     return parser
