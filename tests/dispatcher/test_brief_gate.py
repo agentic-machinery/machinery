@@ -788,3 +788,49 @@ def test_dry_run_of_a_relaunch_judges_what_the_earlier_run_left(admission_dispat
         assert refusal is None or (refusal in error and (left == "archived" or "task_id_relaunch_refused" in error))
         assert not extra or state() == before
     assert len(admission_dispatch.spawned) == (refusal is None)
+
+
+@pytest.mark.usefixtures("fixed_pool")
+@pytest.mark.parametrize("via_file", [True, False], ids=["prompt-file", "inline-prompt"])
+def test_bounded_driver_write_admits_post_gate_rewritten_brief_for_sonnet_5_6(
+    admission_dispatch, tmp_path, capsys, via_file,
+):
+    """Defect class (#3494): bounded driver write dispatch refuses with BOUNDED_DRIVER_BRIEF_REFUSED because
+    validate_driver_brief hashes the unmodified --prompt-file/--prompt against brief_gate's rewritten prompt."""
+    raw_brief = "Card: example/project#42\nFull-send. Fix the parser.\n"
+    if via_file:
+        brief_file = tmp_path / "bounded-brief.md"
+        brief_file.write_text(raw_brief, encoding="utf-8")
+        prompt_flags = ["--prompt-file", str(brief_file)]
+    else:
+        prompt_flags = ["--prompt", raw_brief]
+    common = [
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--effort", "high",
+        "--mode", "workspace-write", "--task-id", "bounded-sonnet",
+        "--research-role", "implementation", "--research-task-family", "bounded_implementation",
+        "--verify-command", "pytest -q tests/src/test_parser.py",
+        "--owned-path", "src/parser.py", "--owned-path", "tests/src/test_parser.py",
+        *prompt_flags,
+    ]
+    assert cli.main([*common, "--print-advisory-binding"]) == 0
+    printed_binding = capsys.readouterr().out.strip()
+    assert cli.main(common) == 0, capsys.readouterr().err
+    capsys.readouterr()
+    record, = admission_dispatch.spawned
+    sent_prompt = Path(record["prompt_file"]).read_bytes()
+    assert b"- SIMPLEST-FIRST:" in sent_prompt
+    assert record["driver_brief"]["prompt_sha256"] == record["prompt_sha256"] == store.digest(sent_prompt)
+    assert record["driver_brief"]["dispatch_args_sha256"] == printed_binding
+
+    # Mechanical content checks still run on the post-gate brief text (Cyrillic stays refused).
+    bad_file = tmp_path / "bounded-cyrillic.md"
+    bad_file.write_text(raw_brief + "Привіт\n", encoding="utf-8")
+    assert cli.main([
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--effort", "high",
+        "--mode", "workspace-write", "--task-id", "bounded-sonnet-cyrillic",
+        "--research-role", "implementation", "--research-task-family", "bounded_implementation",
+        "--verify-command", "pytest -q tests/src/test_parser.py",
+        "--owned-path", "src/parser.py", "--owned-path", "tests/src/test_parser.py",
+        "--prompt-file", str(bad_file),
+    ]) == 2
+    assert "BOUNDED_DRIVER_BRIEF_REFUSED" in capsys.readouterr().err

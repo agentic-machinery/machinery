@@ -354,7 +354,15 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
             if model in advisory.driver_brief_models() and args.research_task_family in {
                 "bounded_implementation", "readonly_recon", "mechanical_classification",
             }:
-                owned = advisory.validate_driver_brief(bound, repo_root=repo, brief_sha256=prompt_sha, model_id=model)
+                try:
+                    brief_text = prompt.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise advisory.AdvisoryRefused(
+                        advisory.DRIVER_BRIEF_REFUSED, "the bound driver brief is not valid UTF-8",
+                    ) from None
+                owned = advisory.validate_driver_brief(
+                    bound, repo_root=repo, brief_sha256=prompt_sha, model_id=model, brief_text=brief_text,
+                )
                 return {"driver_brief": dict(advisory_args=bound, prompt_sha256=prompt_sha,
                                              dispatch_args_sha256=binding, owned_paths=owned)}
             raise advisory.AdvisoryRefused(advisory.ENVELOPE_REQUIRED, f"{requirement}; use --advisory-task TASK_ID")
