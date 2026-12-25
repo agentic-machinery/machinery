@@ -1003,6 +1003,8 @@ _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
     (_CODEX_CAUSE + r"network\]", "The network failed"),
     (_CODEX_CAUSE + r"permission\]", "It was not allowed to do something it needed"),
     (_CODEX_CAUSE + r"process_terminated\]", "Its process was killed"),
+    (r'^codex: (?:\{"type":"error","error":\{"message":")?This organization cannot be used for Codex usage\b', "This account may not be used for Codex"),
+    (r"^codex: To use Codex with your ChatGPT plan, upgrade\b", "This account may not be used for Codex"),
     (r"^claude: .*(?:\b529\b|[Oo]verloaded)", "The provider was overloaded"),
     (r"^agy: NOT_FOUND \(HTTP 404\)", "The provider did not find what was asked for"),
     (_CODE + r"placement_agy_login_unavailable\b", "The account is not signed in"),
@@ -1019,10 +1021,21 @@ _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
 ))
 _FAILED_WITH_STATUS = {
     "timeout": "It hit a time limit", "crashed": "It crashed",
-    "no_deliverable": "It ended without delivering its work", "needs_finalize": "It ended, but its result was never settled",
     "blocked": "It reported that it was blocked",
+}
+_FAILED_UNEXPLAINED = {
+    "no_deliverable": "It ended without delivering its work", "needs_finalize": "It ended, but its result was never settled",
     # The dispatcher settles a spent account and a full provider with this one status.
     "rate_limited": "The provider turned it away: the account's limit or its own load, the record does not say which",
+}
+_NOT_DELIVERED = {
+    "outside_owned_paths": "It changed files that were not part of its task",
+    "owned_paths_verification_failed": "Its changes could not be checked",
+    "worktree_dirty_or_unknown": "It left work that was not committed, or its files could not be read",
+    "no_commits_or_unknown": "It committed nothing, or its commits could not be read",
+    "work_not_pushed_or_unknown": "It did not push its work, or the push could not be confirmed",
+    "missing_final_message": "It ended without a final answer",
+    "orchestrator_blocked": "It reported that it was blocked",
 }
 _CODEX_MESSAGES = {
     "rate_limited": "The account reached its limit or has no credit", "provider_overloaded": "The provider was overloaded",
@@ -1035,23 +1048,31 @@ _PROVIDER_CODES: dict[str, str] = {
 }
 
 
-def _failure_reason(record: Mapping[str, Any]) -> str:
-    """Why a task failed, in words. A cause that its record does not name is called unknown, never guessed."""
-    error = str(record.get("error") or "")
+def _failure_reason(record: Mapping[str, Any]) -> tuple[str, bool]:
+    """Why a task failed, in words, and whether they name a cause. One that its record does not name is never guessed."""
+    error, undelivered = str(record.get("error") or ""), _delivery_code(record)
     named = (
         _PROVIDER_CODES.get(record.get("provider_terminal_error_code") or "")
-        or (_CODEX_MESSAGES.get(classify_provider_message(error.removeprefix("codex: "))) if error.startswith("codex: ") else None)
+        or _NOT_DELIVERED.get(undelivered or "")
         or next((words for pattern, words in _FAILED_BECAUSE if pattern.search(error)), None)
+        or (_CODEX_MESSAGES.get(classify_provider_message(error.removeprefix("codex: "))) if error.startswith("codex: ") else None)
     )
     refused = record.get("never_started_reason")
     if refused is not None:
         code = refusal_diagnostic(record)
         detail = f" ({code.value.replace('_', ' ')})" if code is not None else ""
         words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "the cause is not known")
-        return f"Did not start: {words}{detail}"
-    if named:
-        return named
-    return _FAILED_WITH_STATUS.get(record["status"], "It stopped with an error; the cause is not known")
+        return f"Did not start: {words}{detail}", bool(named or detail)
+    if named := named or _FAILED_WITH_STATUS.get(record["status"]):
+        return named, True
+    words = _FAILED_UNEXPLAINED.get(record["status"], "It stopped with an error; the cause is not known")
+    return (f"{words} ({undelivered.replace('_', ' ')})", True) if undelivered else (words, False)
+
+
+def _delivery_code(record: Mapping[str, Any]) -> str | None:
+    """The dispatcher's code for work that was not delivered: what its reason has before the first colon."""
+    code = str(record.get("no_deliverable_reason") or "").partition(":")[0]
+    return code if record["status"] == "no_deliverable" and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else None
 
 
 def ended_work(ctx: MonitorContext) -> dict[str, Any]:
@@ -1059,9 +1080,10 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
 
     Like :func:`running_work` this is for the local-only brief. ``count`` says how many failures an entry stands for;
     it names the latest of them. ``total`` and ``failed`` count tasks. A stop on request is no failure.
+    While a record is on its way into the archive this raises ``BlockingIOError``: the last reading stays the best one.
     """
-    tasks_dir = delegate_router._tasks_dir(ctx)
-    since = (datetime.now(UTC) - _ENDED_WINDOW).timestamp()
+    tasks_dir, read_at = delegate_router._tasks_dir(ctx), datetime.now(UTC)
+    since = (read_at - _ENDED_WINDOW).timestamp()
     found, complete = delegate_router.records_since(tasks_dir, since, archive=True)
     finished: list[dict[str, Any]] = []
     causes: dict[tuple[str, ...], list[dict[str, Any]]] = {}
@@ -1082,12 +1104,13 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
             if ended < since:
                 continue
             row = {**shown(record, _work_title(path, record)), "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()}
-            if status in {"done", "cancelled"}:
+            # A coordinator's turn that handed over is settled without a deliverable, and is no failure.
+            if status in {"done", "cancelled"} or _delivery_code(record) == "orchestrator_handoff":
                 finished.append({**row, "stopped": status == "cancelled"})
-            elif status in {"failed", *_FAILED_WITH_STATUS}:
+            elif status in {"failed", *_FAILED_WITH_STATUS, *_FAILED_UNEXPLAINED}:
                 accounts = [str(record.get(name) or "") for name in ("claude_account", "codex_account", "agy_account", "provider")]
-                reason = _failure_reason(record)
-                if not any(accounts) and "account" in reason:  # whose account it was is not known, so it may be another one
+                reason, explained = _failure_reason(record)
+                if not explained or (not any(accounts) and "account" in reason):  # it may be another cause, or another account
                     accounts.append(path.name)
                 causes.setdefault((reason, str(record.get("agent") or ""), *accounts), []).append({**row, "reason": reason})
             else:
@@ -1099,11 +1122,11 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
         return sorted(rows, key=lambda row: (row["ended_at"], row["task_id"] or ""), reverse=True)
 
     return {
-        "readable": found is not None, "complete": complete, "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
+        "readable": found is not None, "complete": complete, "read_at": read_at.isoformat(), "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
         "other_servers": _other_servers(),
         "total": len(finished), "failed": sum(len(rows) for rows in causes.values()),
         "failures": newest({**newest(rows)[0], "count": len(rows)} for rows in causes.values()),
-        "items": newest(finished)[:delegate_router.RECENT_FINISHED_LIMIT],
+        "items": newest(finished),
     }
 
 

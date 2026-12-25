@@ -559,9 +559,9 @@ def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
     if stored is None or not stored[0]["readable"]:
         reason = "task_store_not_read_yet" if stored is None else "task_store_unreadable"
         return {**_brief_src("task_store", None, bound, now, reason=reason), **_NOTHING_ENDED}
-    work, age = stored
-    gap = {} if work["complete"] else {"state": "partial", "reason": "some_task_records_unreadable"}
-    meta = _brief_src("task_store", None, bound, now, age_s=age, **gap)
+    work = stored[0]
+    state, gap = (None, None) if work["complete"] else ("partial", "some_task_records_unreadable")
+    meta = _brief_src("task_store", work["read_at"], bound, now, state=state, reason=gap)
     return {**meta, **{name: work[name] for name in ("window_hours", "other_servers", "total", "failed")},
             **{name: [_confirmed_title(item, confirmed, readers) for item in work[name]] for name in ("failures", "items")}}
 
