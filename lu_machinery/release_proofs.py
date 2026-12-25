@@ -47,6 +47,7 @@ MAX_SHARDS = 12  # not-a-parameter: upper bound keeping a release well inside th
 STARTUP_TIMEOUT_S = 60.0  # not-a-parameter: AC-05 one-minute startup budget before local fallback
 RUN_TIMEOUT_S = 900.0  # not-a-parameter: outer wall-clock ceiling for one sharded GitHub proof run
 POLL_INTERVAL_S = 5.0  # not-a-parameter: REST polling interval for workflow run state
+_CANCEL_CONFIRM_TIMEOUT_S = 15.0  # not-a-parameter: short bounded window to confirm gh run cancel took effect
 _GH_COMMAND_TIMEOUT_S = 60  # not-a-parameter: single gh CLI call timeout
 _GH_DOWNLOAD_TIMEOUT_S = 120  # not-a-parameter: single artifact download timeout
 _DISPATCH_CLOCK_SKEW_S = 120.0  # not-a-parameter: tolerance for host-vs-GitHub clock skew on run matching
@@ -677,8 +678,10 @@ def _any_test_shard_started(jobs: Sequence[Mapping[str, object]]) -> bool:
         if not name.startswith("Product tests"):
             continue
         status = str(job.get("status") or "")
-        started = job.get("startedAt") or job.get("started_at")
-        if status in ("in_progress", "completed") or (isinstance(started, str) and bool(started)):
+        conclusion = job.get("conclusion")
+        if conclusion == "skipped":
+            continue
+        if status == "in_progress" or (status == "completed" and conclusion != "skipped"):
             return True
     return False
 
@@ -688,32 +691,42 @@ def _cancel_and_confirm_no_shard_started(
     repository: str,
     run_id: int,
     run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]],
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = _default_sleep,
+    poll_interval_s: float = POLL_INTERVAL_S,
+    confirm_timeout_s: float = _CANCEL_CONFIRM_TIMEOUT_S,
 ) -> tuple[bool, bool]:
-    """Cancel ``run_id`` and read back its jobs. Returns ``(cancelled_confirmed, any_shard_started)``."""
+    """Cancel ``run_id`` and poll until completed/cancelled. Returns ``(cancelled_confirmed, any_shard_started)``."""
     with suppress(subprocess.SubprocessError, OSError):
         run_gh(["gh", "run", "cancel", str(run_id), "-R", repository], _GH_COMMAND_TIMEOUT_S)
-    try:
-        viewed = run_gh(
-            ["gh", "run", "view", str(run_id), "-R", repository, "--json", "status,conclusion,jobs"],
-            _GH_COMMAND_TIMEOUT_S,
-        )
-    except (subprocess.SubprocessError, OSError):
-        return False, False
-    if viewed.returncode != 0:
-        return False, False
-    try:
-        data = json_depth.loads(viewed.stdout, max_depth=_JSON_DEPTH)
-    except ValueError:
-        return False, False
-    if not isinstance(data, dict):
-        return False, False
-    raw_jobs = data.get("jobs")
-    jobs = [j for j in raw_jobs if isinstance(j, Mapping)] if isinstance(raw_jobs, list) else []
-    shard_started = _any_test_shard_started(jobs)
-    status = str(data.get("status") or "")
-    conclusion = str(data.get("conclusion") or "")
-    cancelled_confirmed = conclusion == "cancelled" or status in ("completed", *_QUEUED_STATUSES)
-    return cancelled_confirmed, shard_started
+    deadline = monotonic() + float(confirm_timeout_s)
+    shard_started = False
+    while True:
+        try:
+            viewed = run_gh(
+                ["gh", "run", "view", str(run_id), "-R", repository, "--json", "status,conclusion,jobs"],
+                _GH_COMMAND_TIMEOUT_S,
+            )
+        except (subprocess.SubprocessError, OSError):
+            viewed = None
+        if viewed is not None and viewed.returncode == 0:
+            try:
+                data = json_depth.loads(viewed.stdout, max_depth=_JSON_DEPTH)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                raw_jobs = data.get("jobs")
+                jobs = [j for j in raw_jobs if isinstance(j, Mapping)] if isinstance(raw_jobs, list) else []
+                if _any_test_shard_started(jobs):
+                    shard_started = True
+                status = str(data.get("status") or "")
+                conclusion = str(data.get("conclusion") or "")
+                if status == "completed":
+                    return conclusion == "cancelled", shard_started
+        now_m = monotonic()
+        if now_m >= deadline:
+            return False, shard_started
+        sleep(min(poll_interval_s, max(0.0, deadline - now_m)))
 
 
 def _find_matching_run(
@@ -847,6 +860,7 @@ def run_github_product_tests(
     run_attempt = 1
     run_head_sha = ""
     run_workflow_path = PROOF_WORKFLOW_PATH
+    list_ever_succeeded = False
 
     while True:
         try:
@@ -856,10 +870,14 @@ def run_github_product_tests(
             )
         except (subprocess.SubprocessError, OSError) as exc:
             if monotonic() >= start_deadline:
-                waited_s = round(max(0.0, monotonic() - started_wall), 1)
                 if run_id is not None:
                     confirmed, shard_started = _cancel_and_confirm_no_shard_started(
-                        repository=repository, run_id=run_id, run_gh=run_gh,
+                        repository=repository,
+                        run_id=run_id,
+                        run_gh=run_gh,
+                        monotonic=monotonic,
+                        sleep=sleep,
+                        poll_interval_s=poll_interval_s,
                     )
                     if shard_started or not confirmed:
                         raise GitHubProofFailure(
@@ -867,11 +885,11 @@ def run_github_product_tests(
                             reason="cancel_unconfirmed",
                             run_id=run_id,
                         ) from exc
-                raise GitHubProofFallback(
-                    f"GitHub Actions API unreachable during startup window ({type(exc).__name__})",
-                    reason="api_unreachable",
+                raise GitHubProofFailure(
+                    f"GitHub Actions API unreachable during startup window after dispatch ({type(exc).__name__}); "
+                    "cannot confirm zero started shards",
+                    reason="listing_unavailable",
                     run_id=run_id,
-                    waited_s=waited_s,
                 ) from exc
             sleep(min(poll_interval_s, max(0.0, start_deadline - monotonic())))
             continue
@@ -879,9 +897,11 @@ def run_github_product_tests(
         if listed.returncode == 0:
             try:
                 payload = json_depth.loads(listed.stdout, max_depth=_JSON_DEPTH)
-                runs = payload.get("workflow_runs", []) if isinstance(payload, dict) else []
+                runs = payload.get("workflow_runs", []) if isinstance(payload, dict) else None
             except ValueError:
-                runs = []
+                runs = None
+            if isinstance(runs, list):
+                list_ever_succeeded = True
             match = _find_matching_run(runs, proof_nonce=proof_nonce, dispatched_at=dispatched_at) if isinstance(runs, list) else None
             if match is not None:
                 raw_id = match.get("id")
@@ -909,7 +929,12 @@ def run_github_product_tests(
             waited_s = round(max(0.0, now_m - started_wall), 1)
             if run_id is not None:
                 confirmed, shard_started = _cancel_and_confirm_no_shard_started(
-                    repository=repository, run_id=run_id, run_gh=run_gh,
+                    repository=repository,
+                    run_id=run_id,
+                    run_gh=run_gh,
+                    monotonic=monotonic,
+                    sleep=sleep,
+                    poll_interval_s=poll_interval_s,
                 )
                 if shard_started:
                     raise GitHubProofFailure(
@@ -928,6 +953,12 @@ def run_github_product_tests(
                     reason="startup_slow",
                     run_id=run_id,
                     waited_s=waited_s,
+                )
+            if not list_ever_succeeded:
+                raise GitHubProofFailure(
+                    f"GitHub Actions runs listing never succeeded within {startup_timeout_s:g}s after dispatch; "
+                    "cannot confirm whether the run started",
+                    reason="listing_unavailable",
                 )
             raise GitHubProofFallback(
                 f"GitHub did not register dispatched run (nonce {proof_nonce[:8]}) within {startup_timeout_s:g}s",

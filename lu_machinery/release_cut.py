@@ -3046,29 +3046,33 @@ class Cut:
         archive = self.run(["git", "-C", self.work / "machinery", "archive", "--format=tar", "-o",
                             self.work / "src.tar", self.head])
         del archive
-        self.run(["tar", "-x", "-f", self.work / "src.tar", "-C", src])
-        uv = self.uv or shutil.which("uv")
-        if uv is None:
-            raise CutError("uv is not on PATH; the release build tools are exported from uv.lock")
-        pins = self.work / "build-requirements.txt"
-        exported = self.run(
-            [uv, "export", "--locked", "--quiet", "--format", "requirements.txt",
-             "--no-emit-project", "--only-group", "build",
-             "--no-python-downloads", "--python", self.host_python],
-            cwd=src,
-            env=self.scratch_env(),
-        ).stdout
-        pins.write_text(exported, encoding="utf-8")
-        build_python = self.venv(self.work / "build-venv")
-        self.run([build_python, "-I", "-m", "pip", "install", "--no-cache-dir",
-                  "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary=:all:",
-                  "--no-deps", "--requirement", pins], env=self.scratch_env())
-        commit_epoch = self.git(self.work / "machinery", "show", "-s", "--format=%ct", self.head)
-        if not commit_epoch.isdigit():
-            raise CutError(f"cannot determine commit timestamp for {self.head}: {commit_epoch!r}")
-        self.run([build_python, "-I", "-m", "build", "--sdist", "--wheel", "--no-isolation",
-                  "--outdir", dist, src],
-                 env=self.scratch_env(SOURCE_DATE_EPOCH=commit_epoch, PYTHONHASHSEED="0", LC_ALL="C.UTF-8"))
+        previous_umask = os.umask(0o022)
+        try:
+            self.run(["tar", "-x", "-f", self.work / "src.tar", "-C", src])
+            uv = self.uv or shutil.which("uv")
+            if uv is None:
+                raise CutError("uv is not on PATH; the release build tools are exported from uv.lock")
+            pins = self.work / "build-requirements.txt"
+            exported = self.run(
+                [uv, "export", "--locked", "--quiet", "--format", "requirements.txt",
+                 "--no-emit-project", "--only-group", "build",
+                 "--no-python-downloads", "--python", self.host_python],
+                cwd=src,
+                env=self.scratch_env(),
+            ).stdout
+            pins.write_text(exported, encoding="utf-8")
+            build_python = self.venv(self.work / "build-venv")
+            self.run([build_python, "-I", "-m", "pip", "install", "--no-cache-dir",
+                      "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary=:all:",
+                      "--no-deps", "--requirement", pins], env=self.scratch_env())
+            commit_epoch = self.git(self.work / "machinery", "show", "-s", "--format=%ct", self.head)
+            if not commit_epoch.isdigit():
+                raise CutError(f"cannot determine commit timestamp for {self.head}: {commit_epoch!r}")
+            self.run([build_python, "-I", "-m", "build", "--sdist", "--wheel", "--no-isolation",
+                      "--outdir", dist, src],
+                     env=self.scratch_env(SOURCE_DATE_EPOCH=commit_epoch, PYTHONHASHSEED="0", LC_ALL="C.UTF-8"))
+        finally:
+            os.umask(previous_umask)
         files = {"wheel": dist / f"lu_machinery-{built_version}-py3-none-any.whl",
                  "sdist": dist / f"lu_machinery-{built_version}.tar.gz"}
         if sorted(path.name for path in dist.iterdir()) != sorted(path.name for path in files.values()):

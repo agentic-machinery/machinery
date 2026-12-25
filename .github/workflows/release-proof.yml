@@ -133,13 +133,14 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
-          if ! git rev-list --first-parent HEAD | grep -qx "$COMMIT_SHA"; then
-            echo "::error::commit_sha ${COMMIT_SHA} is not a first-parent commit on refs/heads/main"
-            exit 1
-          fi
           work="$RUNNER_TEMP/release-proof"
           rm -rf "$work"
           mkdir -p "$work/src" "$work/dist" "$work/wheelhouse" "$work/bundle"
+          git rev-list --first-parent HEAD > "$work/main-first-parent.txt"
+          if ! grep -Fxq -- "$COMMIT_SHA" "$work/main-first-parent.txt"; then
+            echo "::error::commit_sha ${COMMIT_SHA} is not a first-parent commit on refs/heads/main"
+            exit 1
+          fi
           git archive --format=tar "$COMMIT_SHA" | tar -x -C "$work/src"
           commit_epoch="$(git show -s --format=%ct "$COMMIT_SHA")"
           if ! [[ "$commit_epoch" =~ ^[0-9]+$ ]]; then
@@ -203,10 +204,14 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/release-proof"
           product="$GITHUB_WORKSPACE/product"
-          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
-            git -C "$product" fetch --quiet --unshallow --no-tags origin main
+          git -C "$product" rev-list --first-parent HEAD > "$work/product-first-parent.txt"
+          if ! grep -Fxq -- "$PRODUCT_COMMIT" "$work/product-first-parent.txt"; then
+            if [ "$(git -C "$product" rev-parse --is-shallow-repository)" = true ]; then
+              git -C "$product" fetch --quiet --unshallow --no-tags origin main
+              git -C "$product" rev-list --first-parent HEAD > "$work/product-first-parent.txt"
+            fi
           fi
-          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
+          if ! grep -Fxq -- "$PRODUCT_COMMIT" "$work/product-first-parent.txt"; then
             echo "::error::product_commit ${PRODUCT_COMMIT} is not a first-parent commit on product main"
             exit 1
           fi
@@ -237,7 +242,11 @@ jobs:
             --out "$work/bundle/shard-plan.json")"
           shard_count="$(jq -er '.shard_count' <<< "$summary")"
           matrix_json="$(jq -ec '.matrix' <<< "$summary")"
-          needs_history="$(jq -er '.needs_history' <<< "$summary")"
+          needs_history="$(jq -r '.needs_history | tostring' <<< "$summary")"
+          if [ "$needs_history" != true ] && [ "$needs_history" != false ]; then
+            echo "::error::Unexpected needs_history value: ${needs_history}"
+            exit 1
+          fi
           elapsed="$(( $(date +%s) - STARTED_AT ))"
           {
             printf 'matrix=%s\n' "$matrix_json"
@@ -324,10 +333,14 @@ jobs:
           work="$RUNNER_TEMP/release-proof"
           bundle="$work/bundle"
           product="$GITHUB_WORKSPACE/product"
-          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
-            git -C "$product" fetch --quiet --unshallow --no-tags origin main
+          git -C "$product" rev-list --first-parent HEAD > "$work/product-first-parent.txt"
+          if ! grep -Fxq -- "$PRODUCT_COMMIT" "$work/product-first-parent.txt"; then
+            if [ "$(git -C "$product" rev-parse --is-shallow-repository)" = true ]; then
+              git -C "$product" fetch --quiet --unshallow --no-tags origin main
+              git -C "$product" rev-list --first-parent HEAD > "$work/product-first-parent.txt"
+            fi
           fi
-          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
+          if ! grep -Fxq -- "$PRODUCT_COMMIT" "$work/product-first-parent.txt"; then
             echo "::error::product_commit ${PRODUCT_COMMIT} is not a first-parent commit on product main"
             exit 1
           fi

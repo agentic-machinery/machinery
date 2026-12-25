@@ -281,7 +281,16 @@ def test_slow_github_queue_falls_back_within_60s_and_cancels_run(tmp_path: Path)
                 json.dumps({
                     "status": "completed",
                     "conclusion": "cancelled",
-                    "jobs": [{"name": "Prepare candidate wheel and shard plan", "status": "queued"}],
+                    "jobs": [
+                        {"name": "Prepare candidate wheel and shard plan", "status": "completed", "conclusion": "cancelled"},
+                        # F4: GitHub reports skipped matrix jobs as completed + skipped with startedAt set.
+                        {
+                            "name": "Product tests (shard ${{ matrix.shard }})",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                            "startedAt": "2026-12-25T18:01:00Z",
+                        },
+                    ],
                 }),
                 "",
             )
@@ -630,7 +639,157 @@ def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check()
     assert "retention-days: 1" in text
     assert "persist-credentials: false" in text
     assert "refs/heads/main" in text
-    assert "rev-list --first-parent HEAD" in text
+    assert "grep -Fxq --" in text
+    assert "--is-shallow-repository" in text
+
+
+def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pipefail(tmp_path: Path) -> None:
+    """Defect class (F1 & F2): pipefail SIGPIPE in first-parent check or jq -e on needs_history=false breaks prepare."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    shas: list[str] = []
+    for idx in range(60):
+        (repo / "f.txt").write_text(f"{idx}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", f"c{idx}"],
+            check=True,
+        )
+        shas.append(subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip())
+
+    # Execute the exact workflow first-parent check logic on HEAD, an older commit, a complete clone, and a foreign SHA.
+    check_script = (
+        "set -euo pipefail\n"
+        'git -C "$REPO" rev-list --first-parent HEAD > "$WORK/fp.txt"\n'
+        'if ! grep -Fxq -- "$TARGET" "$WORK/fp.txt"; then\n'
+        '  if [ "$(git -C "$REPO" rev-parse --is-shallow-repository)" = true ]; then\n'
+        '    exit 99\n'
+        "  fi\n"
+        "fi\n"
+        'grep -Fxq -- "$TARGET" "$WORK/fp.txt"\n'
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    for valid_sha in (shas[-1], shas[-3], shas[0]):
+        res = subprocess.run(
+            ["bash", "-c", check_script],
+            env={**os.environ, "REPO": str(repo), "WORK": str(work), "TARGET": valid_sha},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"valid commit {valid_sha} rejected: {res.stderr}"
+
+    bad = subprocess.run(
+        ["bash", "-c", check_script],
+        env={**os.environ, "REPO": str(repo), "WORK": str(work), "TARGET": "0" * 40},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+
+    # Execute the exact workflow jq extraction for both needs_history=false and needs_history=true.
+    jq_script = (
+        "set -euo pipefail\n"
+        'needs_history="$(jq -r \'.needs_history | tostring\' <<< "$SUMMARY")"\n'
+        'if [ "$needs_history" != true ] && [ "$needs_history" != false ]; then exit 1; fi\n'
+        'printf "%s" "$needs_history"\n'
+    )
+    for expected in ("false", "true"):
+        r_jq = subprocess.run(
+            ["bash", "-c", jq_script],
+            env={**os.environ, "SUMMARY": json.dumps({"needs_history": expected == "true"})},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_jq.returncode == 0 and r_jq.stdout == expected
+
+
+def test_unconfirmed_cancel_and_listing_errors_fail_closed_instead_of_falling_back(tmp_path: Path) -> None:
+    """Defect class (F3): failed cancel on queued run or persistent listing errors fall back while run stays live."""
+    # Case 1: cancel fails and run remains queued -> must raise GitHubProofFailure(cancel_unconfirmed).
+    clock = [0.0]
+
+    def fake_gh_queued_cancel_fail(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "workflow_runs": [{
+                        "id": 9201,
+                        "event": "workflow_dispatch",
+                        "head_branch": "main",
+                        "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                        "status": "queued",
+                        "conclusion": "",
+                        "created_at": "2026-12-25T18:00:00Z",
+                    }]
+                }),
+                "",
+            )
+        if cmd[:3] == ["gh", "run", "cancel"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 500")
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "queued", "conclusion": "", "jobs": []}), "")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as exc_cancel:
+        release_proofs.run_github_product_tests(
+            repository=REPO,
+            commit_sha=COMMIT_SHA,
+            baseline_tag=BASELINE,
+            product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA,
+            expected_files=["tests/test_a.py"],
+            work_dir=tmp_path,
+            startup_timeout_s=20.0,
+            poll_interval_s=5.0,
+            run_gh=fake_gh_queued_cancel_fail,
+            monotonic=lambda: clock[0],
+            sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+            utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
+            nonce_factory=lambda: NONCE,
+        )
+    assert exc_cancel.value.reason == "cancel_unconfirmed"
+
+    # Case 2: dispatch succeeded but runs listing fails for entire startup window -> listing_unavailable, not fallback.
+    clock2 = [0.0]
+
+    def fake_gh_list_fail(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as exc_list:
+        release_proofs.run_github_product_tests(
+            repository=REPO,
+            commit_sha=COMMIT_SHA,
+            baseline_tag=BASELINE,
+            product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA,
+            expected_files=["tests/test_a.py"],
+            work_dir=tmp_path,
+            startup_timeout_s=20.0,
+            poll_interval_s=5.0,
+            run_gh=fake_gh_list_fail,
+            monotonic=lambda: clock2[0],
+            sleep=lambda s: clock2.__setitem__(0, clock2[0] + s),
+            utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
+            nonce_factory=lambda: NONCE,
+        )
+    assert exc_list.value.reason == "listing_unavailable"
 
 
 def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path) -> None:
