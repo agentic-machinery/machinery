@@ -4116,6 +4116,9 @@ def _cached_public_logins(now: datetime) -> dict[str, Any]:
     return _public_logins(raw, {})
 
 
+_SIGN_IN_EXPIRING_SOON_DAYS = 7.0  # not-a-parameter: matches UI sign-in expiring-soon window
+
+
 def _pace_sign_in(
     account: str,
     login_row: Mapping[str, Any] | None,
@@ -4135,7 +4138,7 @@ def _pace_sign_in(
             s_exp_iso = subscriptions._iso(s_exp_dt) if s_exp_dt is not None else None
             s_reason = srow.get("reason_code")
             if s_logged is not True or (
-                s_exp_dt is not None and (s_exp_dt - now).total_seconds() / 86400.0 < 7.0
+                s_exp_dt is not None and (s_exp_dt - now).total_seconds() / 86400.0 < _SIGN_IN_EXPIRING_SOON_DAYS
             ):
                 peer_problem = True
             peers.append({
@@ -4204,7 +4207,7 @@ def _pace_sign_in(
             "problem": True,
             "reason": "sign_in_expired",
         })
-    if days_left < 7.0:
+    if days_left < _SIGN_IN_EXPIRING_SOON_DAYS:
         return _finish({
             "status": "expiring_soon",
             "logged_in": True,
@@ -4678,6 +4681,7 @@ def build_pace_snapshot(
         and isinstance(model.get("account"), str)
     }
     accounts: list[dict[str, Any]] = []
+    seen_login_keys: set[str] = set()
     fallbacks = dispatch_pace.fallback_siblings(states, current_time)
     for provider_entry in subs_snap.get("providers") or []:
         if not isinstance(provider_entry, Mapping):
@@ -4686,9 +4690,11 @@ def build_pace_snapshot(
         for row in provider_entry.get("accounts") or []:
             if not isinstance(row, Mapping):
                 continue
+            account_name = row.get("account")
+            if isinstance(account_name, str):
+                seen_login_keys.add(_SIGN_IN_ACCOUNT_BY_ROW.get(account_name, account_name))
             if panel_values.mapping(row.get("plan")).get("ended") is True:
                 continue
-            account_name = row.get("account")
             if not isinstance(account_name, str) or account_name not in active_pools:
                 continue
             pool_id = active_pools[account_name]
@@ -4767,6 +4773,22 @@ def build_pace_snapshot(
     }
     if credit_pools is not None:
         out["credit_pools"] = credit_pools
+    other_server_sign_ins = [
+        {
+            "account": login_acct,
+            "sign_in": _pace_sign_in(
+                login_acct,
+                None,
+                logins_state,
+                current_time,
+                server_rows=server_rows,
+            ),
+        }
+        for login_acct, server_rows in login_servers_by_account.items()
+        if login_acct not in seen_login_keys
+    ]
+    if other_server_sign_ins:
+        out["other_server_sign_ins"] = other_server_sign_ins
     return out
 
 

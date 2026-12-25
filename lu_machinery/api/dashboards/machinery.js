@@ -1677,6 +1677,7 @@
 
   // ---- Shared full account table (#3608): used by /machinery and /subscriptions ----
 
+  const ACCOUNT_DEFAULT_BOUND_S = 900; // not-a-parameter: fallback display bound when server omits bound_s
   const ACCOUNT_TABLE_HEADERS = Object.freeze([
     "Account",
     "Verdict",
@@ -1691,36 +1692,28 @@
     "Reading",
   ]);
 
-  const ACCOUNT_VERDICT_META = Object.freeze({
-    used_up: Object.freeze({symbol: "✖", label: "Used up", cls: "is-used-up", textCls: "bad", tier: 0}),
-    too_fast: Object.freeze({symbol: "▲", label: "Too fast", cls: "is-too-fast", textCls: "bad", tier: 1}),
-    too_slow: Object.freeze({symbol: "▽", label: "Too slow", cls: "is-too-slow", textCls: "warn", tier: 2}),
-    unknown: Object.freeze({symbol: "?", label: "Unknown", cls: "is-unknown", textCls: "warn", tier: 3}),
-    ok: Object.freeze({symbol: "●", label: "Ok", cls: "is-ok", textCls: "ok", tier: 4}),
-  });
-
   const ACCOUNT_NUM = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
   const ACCOUNT_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const ACCOUNT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
   const ACCOUNT_POOL_LABELS = Object.freeze({
-    "claude:a": "Claude a",
-    "claude:b": "Claude b",
-    "codex:a": "Codex a",
-    "codex:b": "Codex b",
-    "agy:gemini": "Gemini account a (Gemini)",
-    "agy:gemini:b": "Gemini account b (Gemini)",
-    "agy:claude_gpt": "Gemini account a (Claude/GPT)",
-    "agy:claude_gpt:b": "Gemini account b (Claude/GPT)",
-    grok: "Grok bot",
+    "claude:a": "Claude a", // not-a-parameter: UI display label lookup
+    "claude:b": "Claude b", // not-a-parameter: UI display label lookup
+    "codex:a": "Codex a", // not-a-parameter: UI display label lookup
+    "codex:b": "Codex b", // not-a-parameter: UI display label lookup
+    "agy:gemini": "Gemini account a (Gemini)", // not-a-parameter: UI display label lookup
+    "agy:gemini:b": "Gemini account b (Gemini)", // not-a-parameter: UI display label lookup
+    "agy:claude_gpt": "Gemini account a (Claude/GPT)", // not-a-parameter: UI display label lookup
+    "agy:claude_gpt:b": "Gemini account b (Claude/GPT)", // not-a-parameter: UI display label lookup
+    grok: "Grok bot", // not-a-parameter: UI display label lookup
   });
 
   const ACCOUNT_POOL_IDS_BY_NAME = Object.freeze({
     ...Object.fromEntries(Object.entries(ACCOUNT_POOL_LABELS).map(([id, label]) => [label, id])),
-    "AGY Gemini": "agy:gemini",
-    "AGY b Gemini": "agy:gemini:b",
-    "AGY Claude/GPT": "agy:claude_gpt",
-    "AGY b Claude/GPT": "agy:claude_gpt:b",
+    "AGY Gemini": "agy:gemini", // not-a-parameter: legacy UI display alias
+    "AGY b Gemini": "agy:gemini:b", // not-a-parameter: legacy UI display alias
+    "AGY Claude/GPT": "agy:claude_gpt", // not-a-parameter: legacy UI display alias
+    "AGY b Claude/GPT": "agy:claude_gpt:b", // not-a-parameter: legacy UI display alias
   });
 
   const ACCOUNT_REASONS = Object.freeze({
@@ -1743,6 +1736,16 @@
     not_reported: "not reported by provider",
     ...PLAN_PROBLEMS,
   });
+
+  function accountVerdictMeta(verdict) {
+    return {
+      used_up: {symbol: "✖", label: "Used up", cls: "is-used-up", textCls: "bad", tier: 0},
+      too_fast: {symbol: "▲", label: "Too fast", cls: "is-too-fast", textCls: "bad", tier: 1},
+      too_slow: {symbol: "▽", label: "Too slow", cls: "is-too-slow", textCls: "warn", tier: 2},
+      unknown: {symbol: "?", label: "Unknown", cls: "is-unknown", textCls: "warn", tier: 3},
+      ok: {symbol: "●", label: "Ok", cls: "is-ok", textCls: "ok", tier: 4},
+    }[verdict] || null;
+  }
 
   function accountPlainReason(code) {
     if (!code) return "";
@@ -1819,7 +1822,7 @@
     return d ? Math.ceil((d.getTime() - now) / 86400000) : null;
   }
 
-  function normalizeCreditEntries(creditPools, staleAfterS = 900, now = Date.now(), elapsedS = 0) {
+  function normalizeCreditEntries(creditPools, staleAfterS = ACCOUNT_DEFAULT_BOUND_S, now = Date.now(), elapsedS = 0) {
     const byAccount = new Map();
     const standalone = [];
     const list = Array.isArray(creditPools) ? creditPools : [];
@@ -1854,7 +1857,7 @@
       };
       if (id === "gemini:a:api_credit" || id === "gemini:b:api_credit") {
         standalone.push(entry);
-      } else if (id !== "openrouter:api_credit" && id !== "deepseek:api_credit") {
+      } else if (id !== "openrouter:api_credit" && id !== "deepseek:api_credit") { // not-a-parameter: UI credit table excludes external API-only keys
         const key = poolDisplayLabel(account);
         if (!byAccount.has(key)) byAccount.set(key, []);
         byAccount.get(key).push(entry);
@@ -1960,12 +1963,40 @@
     };
   }
 
+  function signInOnlyAccountRow(account, signIn, boundS) {
+    return {
+      kind: "sign_in_only",
+      pool: "",
+      account,
+      watchOnly: false,
+      reading: {status: "sign_in_only", ageS: null, boundS, reason: "sign_in_only"},
+      verdict: "unknown",
+      verdictDetail: "not read here",
+      routingHeld: null,
+      planProblem: null,
+      fullSpeed: false,
+      leftPct: null,
+      shouldBeLeftPct: null,
+      resetsAt: null,
+      resetPassed: false,
+      runsOutAt: null,
+      runsOutBeforeResetS: null,
+      projectedExpirePct: null,
+      burnPpPerH: null,
+      needPpPerH: null,
+      inFlight: null,
+      fiveHour: null,
+      credits: [],
+      creditSourceMissing: false,
+      plan: null,
+      signIn,
+    };
+  }
+
   function resolveRowLoginKey(account) {
     if (SIGN_IN_ACCOUNTS.has(account)) return SIGN_IN_ACCOUNTS.get(account);
     const label = poolDisplayLabel(account);
-    if (SIGN_IN_ACCOUNTS.has(label)) return SIGN_IN_ACCOUNTS.get(label);
-    if (label === "Gemini account b (Gemini)" || label === "Gemini account b (Claude/GPT)") return "AGY b";
-    return account;
+    return signInAccount(label);
   }
 
   function buildSignInServersFromLogins(account, logins) {
@@ -1998,9 +2029,20 @@
   function buildSignInServersFromPace(signIn) {
     if (!signIn || typeof signIn !== "object") return {kind: "oauth", state: "unavailable", servers: []};
     if (signIn.reason === "pending") return {kind: "oauth", state: "pending", servers: []};
-    if (signIn.reason === "no_sign_in_reader") return {kind: "oauth", state: "no_reader", servers: []};
-    if (signIn.reason === "unavailable") return {kind: "oauth", state: "unavailable", servers: []};
-    const peers = Array.isArray(signIn.servers) ? signIn.servers : [];
+    if (signIn.reason === "unavailable" || signIn.reason === "stale_reading") {
+      return {kind: "oauth", state: "unavailable", servers: []};
+    }
+    const peers = (Array.isArray(signIn.servers) ? signIn.servers : []).map(item => ({
+      server: item.server || "peer",
+      loggedIn: item.logged_in,
+      expiresAt: item.expires_at || null,
+      reasonCode: item.reason_code || item.reason || null,
+    }));
+    if (signIn.reason === "no_sign_in_reader") {
+      return peers.length
+        ? {kind: "oauth", state: "ok", servers: peers}
+        : {kind: "oauth", state: "no_reader", servers: []};
+    }
     const syntheticReasons = new Set(["signed_out", "sign_in_expired", "sign_in_expiring_soon"]);
     const main = {
       server: peers.length ? "main" : null,
@@ -2008,13 +2050,7 @@
       expiresAt: signIn.expires_at || null,
       reasonCode: signIn.status === "signed_in" || syntheticReasons.has(signIn.reason) ? null : (signIn.reason || null),
     };
-    const servers = [main, ...peers.map(item => ({
-      server: item.server || "peer",
-      loggedIn: item.logged_in,
-      expiresAt: item.expires_at || null,
-      reasonCode: item.reason_code || item.reason || null,
-    }))];
-    return {kind: "oauth", state: "ok", servers};
+    return {kind: "oauth", state: "ok", servers: [main, ...peers]};
   }
 
   function signInSeverity(signIn, now = Date.now()) {
@@ -2032,7 +2068,7 @@
 
   function deriveCentralVerdict(rawVerdict, rawStatus, exhausted, readingFresh, rawPaceReason = null) {
     if (!readingFresh) return "unknown";
-    if (rawVerdict && Object.hasOwn(ACCOUNT_VERDICT_META, rawVerdict)) return rawVerdict;
+    if (rawVerdict && accountVerdictMeta(rawVerdict)) return rawVerdict;
     if (exhausted || rawPaceReason === "weekly_used_up" || rawPaceReason === "ran_out_before_reset") return "used_up";
     if (rawStatus === "runs_dry" || rawStatus === "runs_out" || rawPaceReason === "runs_out_before_reset") return "too_fast";
     if (rawStatus === "leaves_unused" || rawStatus === "red" || rawStatus === "amber") return "too_slow";
@@ -2051,7 +2087,7 @@
   }
 
   function buildVerdictDetail(row, now = Date.now()) {
-    if (row.kind === "credit_only") return row.verdictDetail || "";
+    if (row.kind === "credit_only" || row.kind === "sign_in_only") return row.verdictDetail || "";
     if (row.reading.status === "stale") return "reading is stale";
     if (row.reading.status === "missing") return accountPlainReason(row.reading.reason) || "no reading yet";
     if (row.verdict === "used_up") {
@@ -2110,7 +2146,7 @@
 
   function accountRowsFromBriefPace(section, reading = null, now = Date.now(), elapsedS = 0) {
     const boundS = typeof section?.bound_s === "number" && Number.isFinite(section.bound_s) && section.bound_s > 0
-      ? section.bound_s : 900;
+      ? section.bound_s : ACCOUNT_DEFAULT_BOUND_S;
     const sectionStale = section?.state === "stale"
       || (typeof section?.age_s === "number" && Number.isFinite(section.age_s) && (section.age_s + (elapsedS || 0)) > boundS);
     const hasCreditPools = Array.isArray(section?.credit_pools);
@@ -2174,7 +2210,7 @@
         kind: "subscription",
         pool: acct.pool || "",
         account: acct.account || acct.pool || "Unknown",
-        watchOnly: acct.watch_only === true || acct.pool === "grok",
+        watchOnly: acct.watch_only === true || acct.pool === "grok", // not-a-parameter: UI watch-only display flag
         reading: {
           status: readingStatus,
           ageS: baseAge,
@@ -2209,12 +2245,19 @@
     for (const entry of creditIndex.standalone) {
       rows.push(standaloneCreditAccountRow(entry, boundS));
     }
+    for (const item of Array.isArray(section?.other_server_sign_ins) ? section.other_server_sign_ins : []) {
+      if (!item || typeof item !== "object" || typeof item.account !== "string" || !item.account) continue;
+      const si = sectionStale
+        ? {kind: "oauth", state: "unavailable", servers: []}
+        : buildSignInServersFromPace(item.sign_in);
+      rows.push(signInOnlyAccountRow(item.account, si, boundS));
+    }
     rows.sort((a, b) => compareAccountRows(a, b, now));
     return {rows, hidden: [], boundS, snapshotStale: sectionStale, receivedAt: reading?.receivedAt ?? now};
   }
 
   function accountRowsFromSubscriptions(subs, budget, logins, aiAccounts = null, now = Date.now(), receivedAt = now) {
-    const staleAfter = typeof subs?.stale_after_s === "number" && subs.stale_after_s > 0 ? subs.stale_after_s : 900;
+    const staleAfter = typeof subs?.stale_after_s === "number" && subs.stale_after_s > 0 ? subs.stale_after_s : ACCOUNT_DEFAULT_BOUND_S;
     const snapshotStale = budget?.diagnostics?.stale === true;
     const pools = budget?.pools && typeof budget.pools === "object" ? budget.pools : null;
     const rawCreditPools = Array.isArray(aiAccounts?.credit_pools)
@@ -2227,6 +2270,7 @@
     const hidden = [];
     const seenPools = new Set();
     const endedPools = new Set();
+    const seenLogins = new Set();
 
     const makeSubRow = (row, poolId, pool) => {
       const rdState = readingState(row.reading?.status, row.reading?.age_s, staleAfter);
@@ -2290,7 +2334,7 @@
         kind: "subscription",
         pool: poolId || "",
         account: row.account,
-        watchOnly: row.watch_only === true || poolId === "grok",
+        watchOnly: row.watch_only === true || poolId === "grok", // not-a-parameter: UI watch-only display flag
         reading: {
           status: readingStatus,
           ageS: typeof row.reading?.age_s === "number" && Number.isFinite(row.reading.age_s) ? row.reading.age_s : null,
@@ -2326,6 +2370,7 @@
     for (const provider of Array.isArray(subs?.providers) ? subs.providers : []) {
       for (const row of Array.isArray(provider.accounts) ? provider.accounts : []) {
         const poolId = ACCOUNT_POOL_IDS_BY_NAME[row.account] || null;
+        seenLogins.add(resolveRowLoginKey(row.account));
         if (row.plan?.ended) {
           if (poolId) endedPools.add(poolId);
           hidden.push(`${poolDisplayLabel(row.account)} (ended ${row.plan.ends_on})`);
@@ -2340,6 +2385,7 @@
     if (pools) {
       for (const [id, label] of Object.entries(ACCOUNT_POOL_LABELS)) {
         if (!Object.hasOwn(pools, id) || seenPools.has(id) || endedPools.has(id)) continue;
+        seenLogins.add(resolveRowLoginKey(label));
         const pool = pools[id];
         const stale = snapshotStale || pool?.stale === true;
         const fresh = !stale && pool?.status !== "unknown";
@@ -2352,7 +2398,7 @@
           kind: "subscription",
           pool: id,
           account: label,
-          watchOnly: id === "grok",
+          watchOnly: id === "grok", // not-a-parameter: UI watch-only display flag
           reading: {status: stale ? "stale" : "fresh", ageS: null, boundS: staleAfter, reason: stale ? "stale_reading" : "routing_budget_only"},
           verdict,
           unknownReason: stale ? "stale_reading" : (uh.reason || pool?.pace_reason || null),
@@ -2384,12 +2430,20 @@
     for (const entry of creditIndex.standalone) {
       rows.push(standaloneCreditAccountRow(entry, staleAfter));
     }
+    const peerAccounts = [...new Set(
+      (Array.isArray(logins?.servers) ? logins.servers : [])
+        .map(item => item?.account)
+        .filter(acct => typeof acct === "string" && acct),
+    )].filter(acct => !seenLogins.has(acct));
+    for (const account of peerAccounts) {
+      rows.push(signInOnlyAccountRow(account, buildSignInServersFromLogins(account, logins), staleAfter));
+    }
     rows.sort((a, b) => compareAccountRows(a, b, now));
     return {rows, hidden, boundS: staleAfter, snapshotStale, receivedAt};
   }
 
   function renderAccountVerdictCell(row, now) {
-    const meta = ACCOUNT_VERDICT_META[row.verdict] || ACCOUNT_VERDICT_META.unknown;
+    const meta = accountVerdictMeta(row.verdict) || accountVerdictMeta("unknown");
     const detail = buildVerdictDetail(row, now);
     const parts = [
       `<span class="acct-verdict ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span> ${escapeHtml(meta.label)}</span>`,
@@ -2401,6 +2455,7 @@
   }
 
   function renderAccountWeeklyCell(row) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") return text("credit only", "muted");
     if (row.reading.status === "stale") return text("stale", "warn");
     if (row.reading.status === "missing") return text("no reading", "bad");
@@ -2413,6 +2468,7 @@
   }
 
   function renderAccountResetCell(row, now) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") {
       if (!row.resetsAt) return text("no end date", "muted");
       const dt = accountReportedDate(row.resetsAt);
@@ -2434,6 +2490,7 @@
   }
 
   function renderAccountSpeedCell(row) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") return text("not measured", "muted");
     if (row.reading.status === "stale") return text("stale", "warn");
     if (row.reading.status === "missing") return text("no reading", "bad");
@@ -2447,6 +2504,7 @@
   }
 
   function renderAccountAgentsCell(row) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.watchOnly) return text("watch only", "muted");
     if (row.kind === "credit_only") return text("—", "muted");
     if (row.reading.status === "stale") return text("stale", "warn");
@@ -2455,6 +2513,7 @@
   }
 
   function renderAccountFiveHourCell(row, now) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") return text("—", "muted");
     if (row.reading.status === "stale") return text("stale", "warn");
     if (row.reading.status === "missing") return text("no reading", "bad");
@@ -2476,6 +2535,7 @@
   }
 
   function renderAccountCreditCell(row, now) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     const items = Array.isArray(row.credits) ? row.credits : [];
     if (!items.length) {
       return row.creditSourceMissing ? text("not measured", "warn") : text("none", "muted");
@@ -2501,6 +2561,7 @@
   }
 
   function renderAccountPlanCell(row) {
+    if (row.kind === "sign_in_only") return text("not read here", "muted");
     const plan = row.plan;
     if (!plan || typeof plan !== "object") return text("unknown", "muted");
     if (plan.status === "credit_expiry") {
@@ -2531,18 +2592,18 @@
     const servers = Array.isArray(si.servers) ? si.servers : [];
     if (!servers.length) return text("no reader", "muted");
     const lines = servers.map(s => {
-      const prefix = s.server ? `${s.server}: ` : "";
+      const prefix = s.server ? `${s.server} · ` : "";
       const exp = accountReportedDate(s.expiresAt);
       const ended = Boolean(exp && exp.getTime() <= now);
       const why = s.reasonCode ? ` (${String(s.reasonCode).replaceAll("_", " ")})` : "";
-      if (ended) return [`${prefix}⚠ SIGNED OUT · ended ${relative(s.expiresAt)}`, "bad"];
-      if (s.loggedIn === false) return [`${prefix}⚠ SIGNED OUT`, "bad"];
+      if (ended) return [`⚠ ${prefix}SIGNED OUT · ended ${relative(s.expiresAt)}`, "bad"];
+      if (s.loggedIn === false) return [`⚠ ${prefix}SIGNED OUT`, "bad"];
       const ends = exp ? ` · ${formatAccountTimeLeft((exp.getTime() - now) / 1000)}` : "";
-      if (s.loggedIn !== true) return [`${prefix}⚠ unknown${why}${ends}`, "bad"];
+      if (s.loggedIn !== true) return [`⚠ ${prefix}unknown${why}${ends}`, "bad"];
       const daysLeft = exp ? (exp.getTime() - now) / 86400000 : Infinity;
       const cls = daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok";
       const mark = daysLeft < 7 ? "⚠ " : "";
-      return [`${prefix}${mark}signed in${why}${ends}`, cls];
+      return [`${mark}${prefix}signed in${why}${ends}`, cls];
     });
     return td(lines.map(([val, cls]) => `<div class="acct-signin-line ${cls}">${escapeHtml(val)}</div>`).join(""));
   }
@@ -2550,9 +2611,12 @@
   function renderAccountReadingCell(row, receivedAt) {
     const rd = row.reading || {};
     const ageS = typeof rd.ageS === "number" && Number.isFinite(rd.ageS) ? rd.ageS : null;
-    const boundS = typeof rd.boundS === "number" && Number.isFinite(rd.boundS) ? rd.boundS : 900;
+    const boundS = typeof rd.boundS === "number" && Number.isFinite(rd.boundS) ? rd.boundS : ACCOUNT_DEFAULT_BOUND_S;
     const ageText = ageS !== null ? (ageS < 60 ? `${Math.floor(ageS)} s old` : plainAge(ageS)) : "age unknown";
     const attrs = ageS !== null ? ` data-acct-age="${ageS}" data-acct-received="${receivedAt}" data-acct-bound="${boundS}"` : "";
+    if (rd.reason === "sign_in_only") {
+      return td('<div class="acct-main muted">sign-in only</div>');
+    }
     if (rd.reason === "routing_budget_only") {
       return td('<div class="acct-main muted">routing budget only</div>');
     }
@@ -2575,7 +2639,7 @@
     const receivedAt = typeof model?.receivedAt === "number" ? model.receivedAt : now;
     const head = `<thead><tr>${ACCOUNT_TABLE_HEADERS.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
     const body = rows.map(row => {
-      const meta = ACCOUNT_VERDICT_META[row.verdict] || ACCOUNT_VERDICT_META.unknown;
+      const meta = accountVerdictMeta(row.verdict) || accountVerdictMeta("unknown");
       const label = poolDisplayLabel(row.account);
       const nameHtml = `<strong>${escapeHtml(label)}</strong>`
         + (row.watchOnly ? '<div class="acct-sub muted">watch only</div>' : "");
@@ -2602,7 +2666,7 @@
     for (const el of document.querySelectorAll("[data-acct-age]")) {
       const base = Number(el.dataset?.acctAge);
       const received = Number(el.dataset?.acctReceived);
-      const bound = Number(el.dataset?.acctBound) || 900;
+      const bound = Number(el.dataset?.acctBound) || ACCOUNT_DEFAULT_BOUND_S;
       if (!Number.isFinite(base) || !Number.isFinite(received)) continue;
       const total = base + Math.max(0, (now - received) / 1000);
       const next = total < 60 ? `${Math.floor(total)} s old` : plainAge(total);
@@ -2704,7 +2768,6 @@
     replaceHtmlPreservingFocus,
     createPanelRunner,
     ACCOUNT_TABLE_HEADERS,
-    ACCOUNT_VERDICT_META,
     formatAccountTimeLeft,
     accountRowsFromBriefPace,
     accountRowsFromSubscriptions,

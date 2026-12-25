@@ -1952,6 +1952,21 @@ def _apply_dynamic_aging(
                         cp[fig_key] = aged_fig
                 withdrawn_credits.append(cp)
             data["credit_pools"] = withdrawn_credits
+        if isinstance(data.get("other_server_sign_ins"), list):
+            data["other_server_sign_ins"] = [
+                {
+                    **item,
+                    "sign_in": {
+                        "status": "unknown",
+                        "logged_in": None,
+                        "expires_at": None,
+                        "problem": False,
+                        "reason": "stale_reading",
+                    },
+                }
+                for item in data["other_server_sign_ins"]
+                if isinstance(item, dict)
+            ]
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), True
 

@@ -197,15 +197,18 @@ assert.doesNotMatch(uncheckedCell({...endedLogin, logged_in: false, expires_at: 
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [{...endedLogin, account: 'Codex a'},
   {account: 'Codex b', logged_in: true, expires_at: null}]}).signedOut, 1);
 // Each server's login stands in the cell of its account, with its own state and end.
-const codexCell = logins => Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [{label: 'Codex', accounts: [{...row, account: 'Codex a'}]}]},
+const codexTable = logins => Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [{label: 'Codex', accounts: [{...row, account: 'Codex a'}]}]},
   null, {state: 'ok', ...logins}));
 const onMain = {account: 'Codex a', logged_in: true, expires_at: '2099-02-03T00:00:00Z'};
 const everywhere = {accounts: [onMain], servers: [{...onMain, server: 'peer-w', logged_in: false},
   {...onMain, server: 'peer-v', reason_code: 'codex_account_renewal_late'}, {...onMain, server: 'peer-x', account: 'Codex b'}]};
-assert.match(codexCell(everywhere), /class="acct-signin-line ok">main: signed in · in [^<]*<\/div><div class="acct-signin-line bad">peer-w: ⚠ SIGNED OUT<\/div>/);
-assert.match(codexCell(everywhere), /peer-v: signed in \(codex account renewal late\) · in /);
-assert.doesNotMatch(codexCell(everywhere), /peer-x/);
-assert.doesNotMatch(codexCell({accounts: [onMain]}), /main: /);
+const everywhereHtml = codexTable(everywhere);
+const codexARow = everywhereHtml.split('<tr').find(r => r.includes('<strong>Codex a</strong>')) || '';
+assert.match(codexARow, /class="acct-signin-line ok">main · signed in · in [^<]*<\/div><div class="acct-signin-line bad">⚠ peer-w · SIGNED OUT<\/div>/);
+assert.match(codexARow, /peer-v · signed in \(codex account renewal late\) · in /);
+assert.doesNotMatch(codexARow, /peer-x/);
+assert.match(everywhereHtml, /<strong>Codex b<\/strong>(?:(?!<\/tr>).)*peer-x · signed in/);
+assert.doesNotMatch(codexTable({accounts: [onMain]}), /main · /);
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, everywhere).signedOut, 1);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};

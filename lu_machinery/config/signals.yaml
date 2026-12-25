@@ -166,7 +166,7 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:all_clis_signed_in"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:cli_signed_out"}
       - {kind: ui_predicate, ref: "machinery.js:signInCell"}
-      - {kind: ui_predicate, ref: "index.html:renderPaceSignInFlag"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountSignInCell"}
 
   # Stall alarms. The ladder sends them, so `mode: observe` runs no handler. `escalate_after_s` is the clock.
   - id: worker-question-unanswered
@@ -707,19 +707,24 @@ signals:
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:waste"}
       - {kind: ui_predicate, ref: "machinery.js:formatHeadroomCell"}
       - {kind: ui_predicate, ref: "machinery.js:subscriptionChips"}
+      - {kind: ui_predicate, ref: "machinery.js:accountVerdictMeta"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountVerdictCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountWeeklyCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountResetCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountSpeedCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountAgentsCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountFiveHourCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountCreditCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountPlanCell"}
+      - {kind: ui_predicate, ref: "machinery.js:renderAccountReadingCell"}
+      - {kind: ui_predicate, ref: "machinery.js:tickAccountReadingAges"}
       - {kind: ui_predicate, ref: "index.html:formatLimitLine"}
       - {kind: ui_predicate, ref: "index.html:renderBriefLimits"}
       - {kind: ui_predicate, ref: "index.html:renderBriefPace"}
       - {kind: ui_predicate, ref: "subscriptions.html:routingSummary"}
       - {kind: ui_predicate, ref: "subscriptions.html:renderLimitRow"}
-      - {kind: ui_predicate, ref: "subscriptions.html:weeklyResetCell"}
-      - {kind: ui_predicate, ref: "subscriptions.html:planCell"}
-      - {kind: ui_predicate, ref: "subscriptions.html:dispatchPaceCell"}
-      - {kind: ui_predicate, ref: "subscriptions.html:subscriptionRows"}
       - {kind: ui_predicate, ref: "subscriptions.html:apiRows"}
-      - {kind: ui_predicate, ref: "subscriptions.html:poolVerdictParts"}
-      - {kind: ui_predicate, ref: "subscriptions.html:poolPaceCell"}
-      - {kind: ui_predicate, ref: "subscriptions.html:poolSessionCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:renderUsage"}
       - {kind: ui_predicate, ref: "subscriptions.html:tickLimitAges"}
 
 exempt_surfaces:

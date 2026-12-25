@@ -1233,7 +1233,7 @@ assert.match(out, /28% lost at reset/);
 assert.match(out, /too early in window/);
 assert.match(out, /0\.95 pp\/h[\s\S]*need 0\.43 pp\/h/);
 assert.match(out, /now unknown[\s\S]*need 0\.59 pp\/h/);
-assert.match(out, /main: signed in[\s\S]*host-peer: signed in/);
+assert.match(out, /main · signed in[\s\S]*host-peer · signed in/);
 assert.match(out, /renews 2027-01-03/);
 assert.match(out, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*ends 2027-01-01/);
 assert.match(out, /Google AI plan b[\s\S]*not measured[\s\S]*ends 2027-01-01/);
@@ -2034,6 +2034,13 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
                 "expires_at": _iso(now + timedelta(days=9)),
                 "reason_code": None,
             },
+            {
+                "server": "host-peer",
+                "account": "AGY b",
+                "logged_in": False,
+                "expires_at": None,
+                "reason_code": None,
+            },
         ]
         account_logins._snapshot = snap
 
@@ -2108,6 +2115,10 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
     assert all(a["verdict"] == "unknown" for a in aged["accounts"])
     aged_credits = {c["id"]: c for c in aged.get("credit_pools") or []}
     assert aged_credits["gemini:a:api_credit"]["left"]["value"] is None
+    assert all(
+        item["sign_in"]["status"] == "unknown" and item["sign_in"]["logged_in"] is None
+        for item in aged.get("other_server_sign_ins") or []
+    )
 
     # Cross-page parity (AC-03): /machinery and /subscriptions render the exact same table rows and numbers.
     monkeypatch.delenv(snapshot_store.SNAPSHOT_MODE_ENV, raising=False)
@@ -2116,7 +2127,7 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
     pace_cfg = subscriptions.pace_config_or_none()
     states = subscriptions.pool_statuses(subs_snap, config=pace_cfg, now=now, readings=subscriptions.READINGS)
     rb_pools = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, {}, now=now)
-    public_logins = state_router._cached_public_logins()
+    public_logins = state_router._cached_public_logins(now)
     dashboards = machinery_path("api/dashboards")
     node_code = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
@@ -2152,7 +2163,9 @@ for (let i = 0; i < briefRows.length; i += 1) {
   }
 }
 const codexA = briefRows.find(r => r.pool === "codex:a");
-assert.ok(codexA.cells[9].includes("main:") && codexA.cells[9].includes("host-peer:"), codexA.cells[9]);
+assert.ok(codexA.cells[9].includes("main · ") && codexA.cells[9].includes("host-peer · "), codexA.cells[9]);
+const peerOnly = briefRows.find(r => r.cells[0] === "AGY b");
+assert.ok(peerOnly && peerOnly.cells[9].includes("host-peer · SIGNED OUT"), JSON.stringify(peerOnly));
 const gemA = briefRows.find(r => r.pool === "gemini:a:api_credit");
 const gemB = briefRows.find(r => r.pool === "gemini:b:api_credit");
 assert.ok(gemA.cells[7].includes("$63.72 USD"), gemA.cells[7]);

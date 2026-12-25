@@ -861,7 +861,7 @@ def _brief_credit_rows(
         valid = valid_through is not None and valid_through.date() >= now.date()
         expires_at = None
         if valid_through is not None and valid_through.date() < date.max:
-            expires_at = ai.panel_values.isoformat_z(valid_through + timedelta(days=1))
+            expires_at = ai.panel_values.isoformat_z(valid_through + timedelta(days=1))  # not-a-parameter: inclusive valid_until date ends at next UTC midnight
         spent = ai._nonnegative(gdata.get("usage_usd")) if valid else None
         left = ai._nonnegative(gdata.get("estimated_remaining_usd")) if valid else None
         credit_rows.append(ai._credit(
