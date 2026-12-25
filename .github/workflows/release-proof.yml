@@ -609,7 +609,7 @@ jobs:
           collect_rc=$?
           set -e
           printf '%s\n' "$collect_out"
-          collect_summary="$(printf '%s\n' "$collect_out" | grep 'product collection at ' | tail -n 1 | sed 's/^.*product collection at [^:]*: //')"
+          collect_summary="$(printf '%s\n' "$collect_out" | sed -n 's/^.*product collection at [^:]*: //p' | tail -n 1)"
           if [ -z "$collect_summary" ]; then
             collect_summary="$(printf '%s\n' "$collect_out" | tail -n 1)"
           fi
@@ -620,11 +620,21 @@ jobs:
             LEARN_UKRAINIAN_PYTHON="$candidate" \
             "$candidate" -m pytest -q -p no:cacheprovider --maxfail=1 "--junitxml=${junit}" -- "${key_tests[@]}"
           key_rc=$?
-          deploy_state="$(mktemp -d "$work/deploy-state.XXXXXX")"
-          env -u PYTHONPATH LU_PYTHON="$candidate" LEARN_UKRAINIAN_PYTHON="$candidate" \
-            LU_PRODUCT_ROOT="$product" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$product" \
-            LU_STATE_ROOT="$deploy_state" npm_config_offline=true PATH="$(dirname "$candidate"):$PATH" \
-            npm run --silent --if-present=false --script-shell=/bin/sh agents:deploy
+          "$candidate" -I - "$work" "$product" "$VERSION" <<'PYTHON'
+          import os, sys, tempfile
+          from pathlib import Path
+          from lu_machinery.release_cut import Cut
+
+          product, candidate = Path(sys.argv[2]), Path(sys.executable)
+          scratch = Path(tempfile.mkdtemp(prefix="deploy-", dir=sys.argv[1]))
+          for name in ("home", "tmp"):
+              (scratch / name).mkdir()
+          cut = Cut(work=scratch, dry_run=True, machinery_remote="", product_remote="", machinery_repo="",
+                    product_repo="", host_python=candidate, primary=product, alert=False, x_agent="", built=sys.argv[3])
+          env = cut._consumer_env(scratch, candidate, product)
+          env.update(LU_PYTHON=str(candidate), PATH=f"{candidate.parent}:{env['PATH']}", npm_config_offline="true")
+          os.execvpe("npm", ["npm", "run", "--silent", "--if-present=false", "--script-shell=/bin/sh", "agents:deploy"], env)
+          PYTHON
           deploy_rc=$?
           set -e
           elapsed="$(( $(date +%s) - started ))"

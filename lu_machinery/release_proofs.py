@@ -466,7 +466,7 @@ def _parse_consumer_acceptance(
     snap = str(raw.get("snapshot_sha256") or "")
     if snap and _HEX64.fullmatch(snap) is None:
         raise GitHubProofFailure("consumer acceptance snapshot_sha256 is invalid", reason="invalid_consumer_receipt", run_id=run_id)
-    if expected_snapshot_sha256 and snap and snap != expected_snapshot_sha256:
+    if expected_snapshot_sha256 and snap != expected_snapshot_sha256:
         raise GitHubProofFailure(
             f"consumer acceptance snapshot_sha256 mismatch: {snap} != {expected_snapshot_sha256}",
             reason="consumer_snapshot_mismatch", run_id=run_id,
@@ -489,7 +489,7 @@ def _parse_consumer_acceptance(
     raw_skip, raw_files = raw.get("key_tests_skipped_nodes"), raw.get("key_tests_files")
     return ConsumerAcceptanceProof(
         commit_sha=expected_commit, product_commit=expected_product_commit, wheel_sha256=expected_wheel_sha256,
-        snapshot_sha256=snap or expected_snapshot_sha256, collection_summary=collection_summary,
+        snapshot_sha256=snap, collection_summary=collection_summary,
         key_tests_passed=passed, key_tests_skipped=skipped,
         key_tests_skipped_nodes=tuple(n for n in raw_skip if isinstance(n, str)) if isinstance(raw_skip, list) else (),
         key_tests_files=tuple(p for p in raw_files if isinstance(p, str)) if isinstance(raw_files, list) else (),

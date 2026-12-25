@@ -8,6 +8,8 @@ import json
 import os
 import stat
 import subprocess
+import sys
+import sysconfig
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -662,6 +664,53 @@ def _extract_block(script: str, start_marker: str, end_marker: str) -> str:
     return "\n".join(lines[start_idx : end_idx + 1]) + "\n"
 
 
+def _consumer_workflow() -> str:
+    return _extract_workflow_step_run(
+        WORKFLOW, "consumer-acceptance", "Run consumer collection, key tests, and Verify Agent Deployment",
+    )
+
+
+def test_failed_collection_still_reaches_receipt_under_pipefail() -> None:
+    """A missing success line must not abort the workflow before recording the collection error."""
+    block = _extract_block(_consumer_workflow(), "collect_rc=$?", "fi")
+    result = subprocess.run(
+        ["bash", "-c", 'set -uo pipefail\ncollect_out="collection failed"\n(exit 2)\n' + block
+         + 'printf "%s/%s" "$collect_rc" "$collect_summary"'],
+        text=True, capture_output=True, check=True,
+    )
+    assert result.stdout.endswith("2/collection failed")
+
+
+def test_workflow_deploy_binds_the_candidate_in_private_state(tmp_path: Path) -> None:
+    """A runner without a host binding must still resolve the candidate through the product launcher."""
+    product = tmp_path / "product"
+    candidate = product / ".venv/bin/python"
+    subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", candidate.parent.parent], check=True)
+    site = next((product / ".venv/lib").glob("python*/site-packages"))
+    (site / "fixture.pth").write_text(f"{ROOT}\n{sysconfig.get_path('purelib')}\n", encoding="utf-8")
+    npm = candidate.parent / "npm"
+    npm.write_text(
+        '#!/bin/sh\nexec "$LU_PYTHON" -I - <<\'PY\'\n'
+        'import os, sys\n'
+        'from pathlib import Path\n'
+        'from lu_machinery.host_context import load_host_context\n'
+        'assert Path(os.environ["LU_HOST_CONTEXT"]).is_relative_to(Path.cwd().parent)\n'
+        'context = load_host_context(role="state")\n'
+        'assert context.products[context.default_product].python == Path(sys.executable)\n'
+        'assert context.state_root == Path(os.environ["LU_STATE_ROOT"])\n'
+        'assert context.state_root.is_relative_to(Path.cwd().parent)\n'
+        'PY\n', encoding="utf-8",
+    )
+    npm.chmod(0o755)
+    block = _extract_block(_consumer_workflow(), "key_rc=$?", "deploy_rc=$?")
+    result = subprocess.run(
+        ["bash", "-c", 'set -uo pipefail\ntrue\n' + block + 'exit "$deploy_rc"'], cwd=product,
+        env={"PATH": os.environ["PATH"], "work": str(tmp_path), "candidate": str(candidate),
+             "product": str(product), "VERSION": "0.1.999"}, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def _make_linear_repo(repo: Path, commits: int = 2000) -> dict[str, str]:
     """Build a synthetic linear Git repo on branch `main` (>64 KB rev-list), independent of checkout depth."""
     subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(repo)], check=True)
@@ -1314,10 +1363,8 @@ def test_pre_cut_hint_record_is_private_fail_closed_and_aligns_first_parent_prod
     assert cut._align_product_to_pre_cut(product2, {"product_commit": c1}) is False
 
 
-def test_execute_reuses_verified_pre_cut_canary_and_starts_live_canary_parallel_otherwise(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Defect class: execute re-runs live canary despite valid pre-cut receipts, or serializes live canary after affected_product_tests."""
+@pytest.fixture
+def setup_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def _setup_cut(label: str) -> tuple[release_cut.Cut, Path]:
         work = tmp_path / label
         for name in ("dist", "wheelhouse", "product"):
@@ -1353,8 +1400,15 @@ def test_execute_reuses_verified_pre_cut_canary_and_starts_live_canary_parallel_
         monkeypatch.setattr(cut, "consumer_collection", lambda *_a, **_k: "10 collected")
         return cut, work
 
+    return _setup_cut
+
+
+def test_execute_reuses_verified_pre_cut_canary_and_starts_live_canary_parallel_otherwise(
+    setup_cut, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: execute re-runs live canary despite valid pre-cut receipts, or serializes live canary after affected_product_tests."""
     # Case 1: valid pre-cut canary receipts skip live contract_canary() completely and appear in Acceptance notes.
-    cut1, _ = _setup_cut("reused")
+    cut1, _ = setup_cut("reused")
     promoted_notes: list[str] = []
     monkeypatch.setattr(cut1, "promote", promoted_notes.append)
     monkeypatch.setattr(cut1, "affected_product_tests", lambda *_: "2 file(s), 10 case(s) passed")
@@ -1364,7 +1418,7 @@ def test_execute_reuses_verified_pre_cut_canary_and_starts_live_canary_parallel_
     assert "agy: PASS (pre-cut t-agy)" in promoted_notes[0]
 
     # Case 2: without pre-cut receipts, live contract_canary starts in parallel with affected_product_tests.
-    cut2, _ = _setup_cut("parallel")
+    cut2, _ = setup_cut("parallel")
     monkeypatch.setattr(cut2, "promote", lambda _notes: None)
     monkeypatch.setattr(cut2, "verify_pre_cut_canary", lambda *_: None)
     barrier = threading.Barrier(2, timeout=5.0)
@@ -1682,6 +1736,15 @@ def test_consumer_acceptance_receipt_enforces_collection_key_tests_agent_deploy_
     )
     assert ok_snap is False
 
+    # A missing consumer digest cannot inherit the shard digest.
+    without_digest = dict(good_consumer)
+    del without_digest["snapshot_sha256"]
+    _, accepted = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=shard_rec, repository=REPO, run_id=9904,
+        consumer_receipt=without_digest, require_consumer=True,
+    )
+    assert not accepted
+
 
 def test_snapshot_fingerprint_cache_reuses_by_fingerprint_and_rejects_tampered_or_mismatched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1846,23 +1909,16 @@ def test_download_only_wheel_and_npm_caches_use_offline_first_with_hash_enforcem
 
 
 def test_execute_reuses_verified_github_consumer_acceptance_and_refuses_snapshot_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    setup_cut, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Defect class: execute re-runs local consumer_collection despite verified GitHub consumer acceptance, or reuses it on snapshot mismatch."""
-    work = tmp_path / "work"
-    (work / "product").mkdir(parents=True)
-    wheel = work / "w.whl"
+    cut, work = setup_cut("consumer")
+    wheel = work / "dist/w.whl"
     wheel.write_bytes(b"exact-wheel")
     wheel_sha = hashlib.sha256(b"exact-wheel").hexdigest()
     snap_body = '{"ok": true}\n'
     snap_sha = hashlib.sha256(snap_body.encode("utf-8")).hexdigest()
 
-    cut = release_cut.Cut(
-        work=work, dry_run=True, machinery_remote="", product_remote="",
-        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
-        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test",
-        head=COMMIT_SHA,
-    )
     monkeypatch.setattr(cut, "git", lambda *_a, **_k: PRODUCT_SHA)
     ca = release_proofs.ConsumerAcceptanceProof(
         commit_sha=COMMIT_SHA, product_commit=PRODUCT_SHA, wheel_sha256=wheel_sha,
@@ -1876,9 +1932,15 @@ def test_execute_reuses_verified_github_consumer_acceptance_and_refuses_snapshot
         snapshot_sha256=snap_sha, consumer_acceptance=ca,
     )
 
-    # Exact match -> reusable!
-    verified = cut._verified_github_consumer_acceptance(work / "product", wheel, ("checks/route_snapshot.json", snap_body))
-    assert verified == ca
+    monkeypatch.setattr(cut, "verify_pre_cut_canary", lambda *_: ["agy: PASS"])
+    monkeypatch.setattr(cut, "affected_product_tests", lambda *_: "10 passed")
+    monkeypatch.setattr(cut, "prepare_local_adoption", lambda *_: ("checks/route_snapshot.json", snap_body))
+    monkeypatch.setattr(cut, "consumer_collection", lambda *a, **kw: pytest.fail("repeated local acceptance"))
+    promoted: list[str] = []
+    monkeypatch.setattr(cut, "promote", promoted.append)
+    assert release_cut.execute(cut) == 0
+    assert cut.key_tests == ca.key_tests_summary()
+    assert promoted
 
     # Planted fault: 1-byte difference in local snapshot refuses reuse (forces local consumer_collection).
     assert cut._verified_github_consumer_acceptance(work / "product", wheel, ("checks/route_snapshot.json", snap_body + " ")) is None
