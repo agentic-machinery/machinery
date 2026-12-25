@@ -923,6 +923,7 @@ def _placement_released(record: dict) -> bool:
 
 def _terminal_child_unsettled_state(other: dict) -> str | None:
     """Return ``'live'`` or ``'unknown'`` when a terminal child lacks proof that its processes and services stopped."""
+    from lu_machinery.dispatcher import queue
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.dispatch_admission import (
         NEVER_STARTED_LAUNCH_FIELDS,
@@ -945,7 +946,13 @@ def _terminal_child_unsettled_state(other: dict) -> str | None:
     if rc_reason is not None and not isinstance(rc_reason, str):
         return "unknown"
 
-    pre_launch_terminated = is_pre_launch_refusal or (
+    queued_cancelled = (
+        other.get("status") == "cancelled"
+        and isinstance(other.get("admission_queue"), dict)
+        and other.get("error") == queue._CANCELLED
+        and all(other.get(k) is None for k in NEVER_STARTED_LAUNCH_FIELDS)
+    )
+    pre_launch_terminated = is_pre_launch_refusal or queued_cancelled or (
         isinstance(rc_reason, str)
         and rc_reason in _PRE_LAUNCH_TERMINAL_REASONS
         and all(other.get(k) is None for k in NEVER_STARTED_LAUNCH_FIELDS)
@@ -1027,6 +1034,7 @@ def _scan_turn_children(record: dict) -> dict:
     adopted child can be older, so the scan then goes back to the start of the oldest one, and reads every
     file when the record of one of those runs cannot say when it started.
     """
+    from lu_machinery.dispatcher import placement, queue
     from lu_machinery.orchestration.dispatch_admission import (
         _is_valid_run_identity,
         is_safe_identical_copy,
@@ -1127,6 +1135,43 @@ def _scan_turn_children(record: dict) -> dict:
 
     try:
         with task_archive_lock(root):
+            # Snapshot admission-queue tickets BEFORE scanning hot/archive records so a child that
+            # transitions from ticket to task record mid-scan is guaranteed to be seen in at least one.
+            queued_snapshot: list[dict] = []
+            queue_dir = root / queue.DIRECTORY
+            try:
+                queue_stat = queue_dir.lstat()
+            except FileNotFoundError:
+                queue_present = False
+            except OSError:
+                queue_present = False
+                unreadable.append(queue.DIRECTORY)
+            else:
+                if stat.S_ISDIR(queue_stat.st_mode):
+                    queue_present = True
+                else:
+                    queue_present = False
+                    unreadable.append(queue.DIRECTORY)
+            if queue_present:
+                try:
+                    queue_names = sorted(name for name in os.listdir(queue_dir) if name.endswith(".json"))
+                except OSError:
+                    unreadable.append(queue.DIRECTORY)
+                    queue_names = []
+                for name in queue_names:
+                    ticket_path = queue_dir / name
+                    try:
+                        raw = read_regular_no_follow(ticket_path)
+                        parsed_ticket = json_depth.loads(raw, max_depth=placement._JSON_MAX_DEPTH)
+                    except FileNotFoundError:
+                        continue  # unlinked concurrently; the hot record scan below sees any created record
+                    except (OSError, ValueError, RecursionError):
+                        unreadable.append(f"{queue.DIRECTORY}/{name}")
+                        continue
+                    if not isinstance(parsed_ticket, dict):
+                        unreadable.append(f"{queue.DIRECTORY}/{name}")
+                        continue
+                    queued_snapshot.append(parsed_ticket)
             for listed in scan_record_candidates(root):
                 if not written_before(listed, cutoff):
                     scan_entry(listed, "", "hot")
@@ -1149,6 +1194,43 @@ def _scan_turn_children(record: dict) -> dict:
                 for listed in archive_candidates:
                     if not written_before(listed, cutoff):
                         scan_entry(listed, f"{ARCHIVE_DIR_NAME}/", "archive")
+            for ticket in queued_snapshot:
+                t_id = ticket.get("task_id")
+                t_nonce = ticket.get("run_nonce")
+                t_turn = ticket.get("turn")
+                if t_id == own_id:
+                    continue
+                if (t_id, t_nonce) not in adopted and not (
+                    _is_valid_run_identity(own_nonce) and t_turn == own_nonce
+                ):
+                    continue
+                if (isinstance(t_id, str) and isinstance(t_nonce, str)
+                        and _is_valid_run_identity(t_id) and _is_valid_run_identity(t_nonce)):
+                    if (t_id, t_nonce, None) in children:
+                        continue
+                    try:
+                        own_rec = queue._own_record(ticket, root)
+                    except (OSError, ValueError):
+                        unreadable.append(f"{queue.DIRECTORY}/{t_id}")
+                        continue
+                    if own_rec is not None:
+                        classify(own_rec, t_id, f"{queue.DIRECTORY}:{t_id}")
+                        continue
+                    if (ticket.get("cancelling") or "pid" not in ticket
+                            or "process_start" not in ticket or not queue._alive(ticket)):
+                        continue
+                    children[(t_id, t_nonce, None)] = {
+                        "task_id": t_id,
+                        "run_nonce": t_nonce,
+                        "status": "queued",
+                        "started_at": ticket.get("queued_at") if isinstance(ticket.get("queued_at"), str) else None,
+                        "finished_at": None,
+                    }
+                    live.append(t_id)
+                elif not ticket.get("cancelling") and "pid" in ticket and "process_start" in ticket and queue._alive(ticket):
+                    unknown.append(
+                        t_id if isinstance(t_id, str) and t_id else str(ticket.get("file") or queue.DIRECTORY)
+                    )
     except (OSError, ValueError):
         unreadable.append("task_store_unreadable")
     return {
@@ -1162,13 +1244,11 @@ def _scan_turn_children(record: dict) -> dict:
 def _child_state_refusal(scan: dict) -> str | None:
     """Why the turn's children keep it from settling ``done``, or None.
 
-    A turn hands its running children to the next turn and its stream lease stays held for them
-    (``_release_stream``), so a running child does not block ``done``. A child still ``spawning``
-    never proved it started, and an unknown or unreadable child proves nothing, so those block.
+    A turn hands its running, spawning, and queued children to the next turn and its stream lease
+    stays held for them (``_release_stream``), so those do not block ``done`` or handoff verification.
+    An unknown or unreadable child proves nothing, so those block.
     """
     parts: list[str] = []
-    if spawning := sorted({row["task_id"] for row in scan["children"] if row.get("status") == "spawning"}):
-        parts.append(f"not_started={', '.join(spawning)}")
     if scan["unknown"]:
         parts.append(f"unknown={', '.join(scan['unknown'])}")
     if scan["unreadable"]:
@@ -1209,9 +1289,9 @@ def _record_turn_children(record: dict, scan: dict) -> None:
 def _enforce_orchestrator(record: dict) -> None:
     """An orchestrator turn delivers its verified handoff receipt, never a product change (DRIVERS-1122).
 
-    It settles ``done`` only when its worktree is clean and still at its start commit, every child task
-    is proven started (running or terminal, none spawning, unknown or unreadable; running children are
-    listed in ``orphaned_child_tasks`` and keep the stream lease held), its record holds the one valid receipt
+    It settles ``done`` only when its worktree is clean and still at its start commit, no child task
+    is unknown or unreadable (running, spawning, and queued children are listed in ``orphaned_child_tasks``
+    and keep the stream lease held until settled or adopted), its record holds the one valid receipt
     for its stream, task and run with ``outcome == "done"``, and ``lu-driver-state show`` verifies that
     the referenced handoff_note exists, has kind ``handoff_note``, belongs to the stream's lane and was
     created after the turn started. ``blocked`` and ``handoff`` outcomes settle ``no_deliverable`` with
