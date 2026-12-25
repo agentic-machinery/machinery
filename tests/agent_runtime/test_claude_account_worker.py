@@ -1767,3 +1767,149 @@ def test_real_cli_stored_key_in_global_config_is_refused(real_cli):
         _plan(real_cli, claude_account="b")
 
     assert refused.value.code == "claude_account_auth_method_conflict"
+
+
+@pytest.fixture
+def timed_logins(accounts, monkeypatch, tmp_path):
+    """Two private logins and a stand-in CLI. No provider or host account is reachable."""
+    import time
+    from string import Template
+
+    from lu_machinery.agent_runtime import codex_accounts
+
+    homes = {"a": accounts.home / ".claude", "b": accounts.config_dir}
+    # Entirely synthetic, like the static credentials-with-plan fixture. Never rewrite a read login.
+    template = Template('{"other":"keep","claudeAiOauth":{"accessToken":"fixture-timer-access-$label",'
+                        '"refreshToken":"fixture-$label","expiresAt":$end,"subscriptionType":"max",'
+                        '"scopes":["user:inference","user:profile"]}}')
+    for label, directory in homes.items():
+        path = directory / ".credentials.json"
+        path.write_text(template.substitute(label=label, end=int((time.time() + 3600) * 1000)))
+    _private_json(accounts.home / ".claude.json", {"oauthAccount": _login_identity(DEFAULT_ACCOUNT_UUID)})
+    calls = tmp_path / "exchanges"
+    accounts.binary.write_text(f"""#!{sys.executable} -I
+import json, os, sys, time
+from pathlib import Path
+assert sys.argv[-2:] == ["auth", "login"]
+assert os.environ["CLAUDE_CODE_OAUTH_SCOPES"] == "user:inference user:profile"
+assert "LU_FAKE_CLAUDE_DUMP" not in os.environ
+home = Path(os.environ["CLAUDE_CONFIG_DIR"])
+assert not (home / ".credentials.json").exists()
+label = os.environ["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"].removeprefix("fixture-")
+with Path({str(calls)!r}).open("a") as out:
+    print(label, file=out)
+if Path({str(tmp_path / 'lost')!r}).exists():
+    sys.exit(1)
+record = dict(accessToken="fixture-access-new-" + label * 20, refreshToken="fixture-next-" + label,
+              expiresAt=int((time.time() + 28800) * 1000), scopes=["user:inference","user:profile"],
+              subscriptionType="max")
+os.umask(0o077)
+(home / ".credentials.json").write_text(json.dumps(dict(claudeAiOauth=record)))
+print("fixture-sensitive-output")
+""")
+    monkeypatch.setattr(claude, "_default_claude_bin", lambda: str(accounts.binary))
+    monkeypatch.setattr(codex_accounts, "CODEX_SUBSCRIPTION_ACCOUNTS", ())
+
+    def identity(token, **kwargs):
+        owner = DEFAULT_ACCOUNT_UUID if token.endswith(("d", "a")) else BOUND_ACCOUNT_UUID
+        return owner, PROFILE_ORGANIZATIONS[owner]
+
+    profile = attempt_boundary._claude_selected_identity
+    monkeypatch.setattr(attempt_boundary, "_claude_selected_identity", identity)
+    return SimpleNamespace(profile=profile, homes=homes, calls=calls, timer=codex_accounts, lost=tmp_path / "lost")
+
+
+def test_timer_rotates_both_idle_logins_once_under_contention(timed_logins, capsys):
+    """Defect class: the timer skips an idle account or two processes spend the same single-use key."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(timed_logins.timer.main, [["renew"], ["renew"]]))
+    assert results == [0, 0]
+    output = capsys.readouterr()
+    assert "fixture-" not in output.out + output.err
+    assert sorted(timed_logins.calls.read_text().split()) == ["a", "b"]
+    for label, home in timed_logins.homes.items():
+        file = home / ".credentials.json"
+        saved = json.loads(file.read_text())
+        assert saved["other"] == "keep" and file.stat().st_mode & 0o777 == 0o600
+        assert saved["claudeAiOauth"]["refreshToken"] == f"fixture-next-{label}"
+
+
+def test_unknown_claude_exchange_never_reuses_a_possibly_spent_key(timed_logins):
+    """Defect class: lost CLI output makes the following timer spend the same key a second time."""
+    timed_logins.lost.touch()
+    timed_logins.timer.main(["renew"])
+    timed_logins.lost.unlink()
+    timed_logins.timer.main(["renew"])
+    assert sorted(timed_logins.calls.read_text().split()) == ["a", "b"]
+    assert timed_logins.timer.claude_login_report("b")[0]["code"] == "claude_account_renewal_unknown"
+
+
+def test_recover_replacement_only_after_proving_its_owner(timed_logins, monkeypatch):
+    """Defect class: wrong-account renewal replaces a good login or recovery spends the key again."""
+    identity = attempt_boundary._claude_selected_identity
+    monkeypatch.setattr(attempt_boundary, "_claude_selected_identity",
+                        lambda token, **kw: identity("a") if token.startswith("fixture-access-new-") else identity(token))
+    path = timed_logins.homes["b"] / ".credentials.json"
+    before = path.read_bytes()
+    timed_logins.timer.main(["renew"])
+    assert path.read_bytes() == before
+    monkeypatch.setattr(attempt_boundary, "_claude_selected_identity", identity)
+    timed_logins.timer.main(["renew"])
+    assert path.read_bytes() != before
+    assert sorted(timed_logins.calls.read_text().split()) == ["a", "b"]
+
+
+def test_renewal_refuses_unsafe_settings_before_sending_a_key(timed_logins, tmp_path):
+    """Defect class: an ambient endpoint override or machine policy reaches a renewal exchange."""
+    config = timed_logins.homes["b"] / ".claude.json"
+    _private_json(config, {"oauthAccount": _login_identity(BOUND_ACCOUNT_UUID), "env": {"ANTHROPIC_BASE_URL": "x"}})
+    timed_logins.timer.main(["renew"])
+    assert timed_logins.calls.read_text().split() == ["a"]
+    _private_json(config, {"oauthAccount": _login_identity(BOUND_ACCOUNT_UUID)})
+    _machine = tmp_path / "machine-policy"
+    _machine.mkdir()
+    (_machine / "managed-settings.json").write_text("{}")
+    timed_logins.timer.main(["renew"])
+    assert timed_logins.calls.read_text().split() == ["a"]
+    (_machine / "managed-settings.json").unlink()
+    timed_logins.timer.main(["renew"])
+    assert timed_logins.calls.read_text().split() == ["a", "b"]
+
+
+def test_rejected_claude_login_cannot_look_signed_in(timed_logins, monkeypatch):
+    """Defect class: a valid date hides a revoked login, or an outage wrongly orders a new sign-in."""
+    import http.client
+
+    class Provider:
+        status = 401
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return SimpleNamespace(status=self.status, read=lambda _: b"{}")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Provider)
+    monkeypatch.setattr(attempt_boundary, "_claude_selected_identity", timed_logins.profile)
+    assert timed_logins.timer.claude_login_report("a")[0]["code"] == "claude_account_login_rejected"
+    Provider.status = 503
+    assert timed_logins.timer.claude_login_report("b")[0]["code"] == "claude_account_identity_unavailable"
+    assert not timed_logins.calls.exists()
+
+
+def test_rejected_replacement_stays_refused_on_the_read_only_probe(timed_logins, accounts):
+    """Defect class: the observer reports a rejected replacement as merely lost or installs it itself."""
+    accounts.binary.write_text(accounts.binary.read_text().replace('subscriptionType="max"', 'subscriptionType="pro"'))
+    login = timed_logins.homes["b"] / ".credentials.json"
+    before = login.read_bytes()
+    assert timed_logins.timer._claude_round("b", renew=True)[0]["code"] == "claude_account_renewal_refused"
+    assert timed_logins.timer.claude_login_report("b")[0]["code"] == "claude_account_renewal_refused"
+    assert login.read_bytes() == before and timed_logins.calls.read_text().split() == ["b"]

@@ -677,3 +677,30 @@ def test_mcp_failures_group_by_server_name_not_anonymous_transport(journal):
     }
     workers = report.report(digest.date.fromisoformat(_DAY), 0, 5)["tasks"]["workers"]
     assert workers == [{"agent": "codex", "model": "fixture-model", "error": 11, "warning": 2}]
+
+
+def test_out_of_window_payloads_are_released_but_their_names_still_redact_the_journal(journal, monkeypatch):
+    """Discarding past days must not expose old task identifiers or count their errors again."""
+    import weakref
+
+    class Row(dict):
+        pass
+
+    retained = weakref.WeakValueDictionary()
+    parse = store.parse_task_record
+
+    def track(path, raw):
+        row = Row(parse(path, raw))
+        retained[path.name] = row
+        assert len(retained) <= 3
+        return row
+
+    monkeypatch.setattr(store, "parse_task_record", track)
+    for i in range(20):
+        row = dict(task_id=f"past-job-{i}", agent="pastagent", status="failed", finished_at="2025-01-30T00:00:00Z")
+        (store.tasks_dir() / f"{i}.json").write_text(json.dumps(row))
+    directory = journal([_entry(PRIORITY="3", MESSAGE="pastagent refused past-job-17")])
+    assert _run(directory) == 0
+    report = json.loads((directory / f"error-digest-{_DAY}.json").read_text())
+    assert report["tasks"]["settled"] == 0
+    assert report["kinds"] and "pastagent" not in str(report) and "past-job" not in str(report)

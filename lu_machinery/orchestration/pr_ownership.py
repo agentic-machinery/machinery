@@ -1003,10 +1003,14 @@ def _owner_records(
     """
     from lu_machinery.dispatcher import store
     from lu_machinery.fleet.pr_identity import ACTIVE_TASK_STATUSES, RecordRepositoryRefusal, record_repository
+    from lu_machinery.orchestration.task_record_store import TaskIndexRow
 
     branches = {pr["headRefName"] for prs in open_prs.values() for pr in prs if not pr.get("isCrossRepository")}
     named = set(handoffs.values())
     latest: dict[tuple[str, str], tuple[dict[str, Any], bool]] = {}
+
+    def candidate_index(row: TaskIndexRow) -> bool:
+        return row.task_id in named or (bool(row.worktree_branch) and row.worktree_branch in branches)
 
     def candidate(record: dict[str, Any]) -> bool:
         if record.get("status") in ACTIVE_TASK_STATUSES:
@@ -1023,7 +1027,7 @@ def _owner_records(
                 latest[key] = record, keep
         return keep
 
-    candidates = store.list_tasks(strict=True, match_record=candidate)
+    candidates = store.list_tasks(strict=True, match_record=candidate, match_index=candidate_index)
     # max() takes the first equal timestamp, including when an older run ties an active one.
     return [record for record, kept in latest.values() if not kept] + candidates
 
@@ -1387,6 +1391,12 @@ def _rerun_allowance(repo: str, number: int, head: str) -> str:
     return recovery.spent_reason(first) if first else "unspent"
 
 
+def _wrote_branch(record: Mapping[str, Any], repo: str, pr: Mapping[str, Any]) -> bool:
+    return (record.get("mode") != "read-only"
+            and pr.get("headRefName") in (record.get("publish_branch"), record.get("worktree_branch"))
+            and same_repository(record.get("repository"), repo))
+
+
 def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: str, number: int,
                   pr: Mapping[str, Any]) -> set[str]:
     """The tasks that held the PR: those the ledger ever accepted for it, the writers its commits name and the
@@ -1403,8 +1413,7 @@ def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: 
         task_id for commit in pr.get("commits") or [] for task_id in _commit_task_ids(commit)
     } | {
         record["task_id"] for record in records
-        if record.get("mode") != "read-only" and same_repository(record.get("repository"), repo)
-        and pr.get("headRefName") in (record.get("publish_branch"), record.get("worktree_branch"))
+        if _wrote_branch(record, repo, pr)
     }
 
 
@@ -2348,6 +2357,74 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _live_candidates(
+    *named: str | None,
+    also_keep: Callable[[dict], bool] | None = None,
+    also_keep_index: Callable[[Any], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Only active tasks can be live. Preserve last-run wins for each lookup by task id."""
+    from lu_machinery.dispatcher import store
+
+    selected = set(named)
+
+    def candidate(record: dict) -> bool:
+        status = record.get("status")
+        if isinstance(status, (dict, list)):
+            raise ValueError("unreadable task status")
+        if status in store.ACTIVE:
+            selected.add(record["task_id"])
+        return (also_keep is not None and also_keep(record)) or record["task_id"] in selected
+
+    def candidate_index(row: Any) -> bool:
+        return (also_keep_index is not None and also_keep_index(row)) or row.task_id in selected
+
+    index_filter = None if (also_keep is not None and also_keep_index is None) else candidate_index
+    return store.list_tasks(strict=True, match_record=candidate, match_index=index_filter)
+
+
+def _transfer_records(
+    data: Mapping[str, Any], repo: str, number: int, pr: Mapping[str, Any], to: str,
+) -> list[dict[str, Any]]:
+    """Keep live contenders, reviews of this head and every run of every past holder.
+
+    Ledger and commit holders are known up front. A branch writer may first appear after a run of
+    the same id on another branch. In that case repeat the strict read with all holders known,
+    refusing if it discovers another such conflict. Never use a partial stop history.
+    """
+    holders = _past_holders(data, [], repo, number, pr) | {to}
+    skipped: set[str] = set()
+    head_branch = pr.get("headRefName")
+    head_oid = pr.get("headRefOid")
+
+    def candidate_index(row: Any) -> bool:
+        task_id = row.task_id
+        if (task_id in holders
+                or (row.mode != "read-only" and bool(head_branch)
+                    and head_branch in (row.publish_branch, row.worktree_branch))
+                or (row.pr == number and bool(head_oid) and row.pinned_head == head_oid)):
+            return True
+        skipped.add(task_id)
+        return False
+
+    def candidate(record: dict) -> bool:
+        task_id = record["task_id"]
+        if _wrote_branch(record, repo, pr):
+            holders.add(task_id)
+        if (task_id in holders
+                or (record.get("pr") == number and record.get("pinned_head") == head_oid)):
+            return True
+        skipped.add(task_id)
+        return False
+
+    records = _live_candidates(also_keep=candidate, also_keep_index=candidate_index)
+    if not skipped.isdisjoint(holders):
+        skipped.clear()
+        records = _live_candidates(also_keep=candidate, also_keep_index=candidate_index)
+        if not skipped.isdisjoint(holders):
+            raise OwnershipError("the PR's past holders changed during the transfer")
+    return records
+
+
 def _coordinator_accept(args: argparse.Namespace, path: Path) -> int:
     """Record or release decision custody. Does not require a dispatch task id."""
     # An empty --from is still supplied. Truthiness would treat it as absent and run the other form.
@@ -2365,14 +2442,13 @@ def _coordinator_accept(args: argparse.Namespace, path: Path) -> int:
             "recorded custody needs --reason and --decision-owner, and not --custody",
             [RECORDED_CUSTODY_USAGE],
         )
-    from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     repos = load_fleet_repos()
     repo = args.repo
     pr = _gh_pr(repo, args.pr)
     now = datetime.now(UTC)
-    records = [] if args.release else store.list_tasks(strict=True)
+    records = [] if args.release else _live_candidates()
     rerun = "unspent" if args.release else _rerun_allowance(repo, args.pr, pr["headRefOid"])
     with locked(path) as data:
         try:
@@ -2410,7 +2486,7 @@ def accept_task_pr(
         except ValueError as exc:
             raise OwnershipError(str(exc)) from None
         return {"accepted": True, **receipt}
-    records = store.list_tasks(strict=True)
+    records = _live_candidates(successor, predecessor, os.environ.get(TASK_ENV))
     rerun = _rerun_allowance(repo, number, pr["headRefOid"])
     with locked(state_path()) as data:
         receipt = accept(
@@ -2441,7 +2517,7 @@ def _give_pr(
     store.read(to)  # an unknown task never creates a lock file
     # The task's lock keeps it out of settlement until it owns the PR. The relay takes the two locks in this order too.
     with store.task_state_lock(store.record_path(to)), locked(state_path()) as data:
-        records = store.list_tasks(strict=True)  # under the lock, so whoever the ledger names is among them
+        records = _transfer_records(data, repo, number, pr, to)
         target = next((record for record in records if record.get("task_id") == to), None)
         if target is None or not same_repository(target.get("repository"), repo):
             raise OwnershipError(f"{to} is not a task of {repo}")
@@ -2542,7 +2618,6 @@ def main(argv: list[str] | None = None) -> int:
         me = os.environ.get(TASK_ENV)
         if not me:
             raise OwnershipError(f"{TASK_ENV} is unset: only a dispatch task can accept or exit")
-        from lu_machinery.dispatcher import store
         from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
         repo = args.repo
@@ -2555,7 +2630,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(json.dumps(receipt))
             return 0
-        records = store.list_tasks(strict=True)
+        records = _live_candidates(me)
         now = datetime.now(UTC)
         if args.command == "keeper-transfer":
             nonce = args.nonce if args.nonce is not None else os.environ.get(NONCE_ENV, "")

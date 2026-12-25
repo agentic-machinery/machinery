@@ -96,7 +96,6 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     _open_claude_directory,
     claude_accounts_file,
     load_claude_account_binding,
-    renew_claude_login,
 )
 from lu_machinery.api import subscription_usage as _subscription_usage
 from lu_machinery.api.subscription_usage import (
@@ -346,9 +345,7 @@ def account_binding(label: str, *, verified: _Watch | None = None) -> Iterator[_
     for a missing, invalid or unsafe binding, one that names the default
     directory (that would count one account twice), or one whose directory does
     not hold the bound account. Either label is refused unless the provider names
-    the bound account as the owner of the directory's credentials. A renewable
-    login is renewed before its credentials are read, and only where the
-    launch gates admit that directory (``renew_claude_login``).
+    the bound account as the owner of the directory's credentials. Only the timer can renew a login.
     Background only: it reads, parses and may ask the provider.
     """
     if label == DEFAULT_CLAUDE_ACCOUNT:
@@ -360,7 +357,6 @@ def account_binding(label: str, *, verified: _Watch | None = None) -> Iterator[_
             account = recorded.strip().lower() if isinstance(recorded, str) else ""
             if not _CLAUDE_ACCOUNT_UUID_RE.fullmatch(account):
                 raise ClaudeAccountRefused("claude_account_unverified")  # no recorded account to prove
-            renew_claude_login(default, directory, account)  # its private home leaves ``record`` untouched
             yield _proven(label, default, directory, account, [(record, False, recorded_facts)], verified)
         return
     binding_file = claude_accounts_file()
@@ -376,7 +372,6 @@ def account_binding(label: str, *, verified: _Watch | None = None) -> Iterator[_
             info = None
         if info is not None and (selected.st_dev, selected.st_ino) == (info.st_dev, info.st_ino):
             raise ClaudeAccountRefused("claude_account_binding_is_default")
-        renew_claude_login(binding.config_dir, directory, binding.account_uuid)
         recorded_facts = _facts_before_reading(_LOGIN_RECORD, "claude_account_config", dir_fd=directory)
         if _claude_config_account_uuid(Path(_LOGIN_RECORD), dir_fd=directory) != binding.account_uuid:
             raise ClaudeAccountRefused("claude_account_unverified")

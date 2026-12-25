@@ -1864,3 +1864,30 @@ def test_pr_ownership_rejects_non_ascii_handoff_keys_and_verdict_repos(tmp_path)
             head=HEAD,
             repo=REPO,
         )
+
+
+def test_transfer_keeps_every_run_of_a_past_holder_without_retaining_unrelated_payloads(tmp_path, monkeypatch):
+    """The branch writer can be discovered after an earlier run whose surviving process still blocks a move."""
+    from lu_machinery.dispatcher import store
+
+    monkeypatch.setattr(store, "tasks_dir", lambda: tmp_path)
+    for i in range(30):
+        (tmp_path / f"old-{i}.json").write_text(json.dumps(task(f"old-{i}", "other", "done")))
+    rows = [
+        {**task("writer", "other", "failed"), "fallback_survivors": {"42": "unknown"}},
+        task("writer", "codex/x", "done"),
+        task("taker", "elsewhere"),
+        {**task("review", "elsewhere", "failed"), "pr": 42, "pinned_head": HEAD},
+        task("trailer", "elsewhere", "timeout"),
+        task("other-live", "other"),
+        task("other-live", "other", "done"),
+    ]
+    pr = {"headRefName": "codex/x", "headRefOid": HEAD, "commits": [{"messageBody": "X-Agent: codex/trailer"}]}
+    for i, row in enumerate(rows):
+        (tmp_path / f"run-{i}.json").write_text(json.dumps(row))
+    records = own._transfer_records(own._empty(), REPO, 42, pr, "taker")
+    assert [r["task_id"] for r in records] == [r["task_id"] for r in rows]
+    assert records[0]["fallback_survivors"]
+    (tmp_path / "unrelated.json").write_text("{")
+    with pytest.raises(ValueError, match="unreadable task record"):
+        own._transfer_records(own._empty(), REPO, 42, pr, "taker")
