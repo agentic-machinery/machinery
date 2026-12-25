@@ -393,3 +393,14 @@ def test_a_comment_is_neither_a_command_nor_a_heredoc(tmp_path: Path) -> None:
     ]))
     assert usage is not None
     assert usage.test_runs == 1
+
+
+def test_escaped_space_before_hash_does_not_hide_a_runner_or_heredoc(tmp_path: Path) -> None:
+    usage = tool_usage.summarize_log(_log(tmp_path, [
+        _claude_call("a", "Bash", {"command": r"echo a\ #b; pytest -q"}),
+        _claude_call("b", "Bash", {"command": r"echo a\\ #b; cargo test"}),
+        _claude_call("c", "Bash", {"command": "cat a\\ #b <<EOF\ncargo test\nEOF"}),
+    ]))
+    assert usage is not None
+    assert usage.test_runs == 1
+    assert usage.test_runners == {"pytest": 1}

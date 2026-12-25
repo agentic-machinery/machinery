@@ -221,6 +221,18 @@ def _unwrap_shell(command: str) -> str:
     return command
 
 
+def _starts_comment(script: str, i: int) -> bool:
+    """An unquoted # starts a comment only after an unescaped word boundary."""
+    if i == 0:
+        return True
+    if script[i - 1] not in " \t\n;|&()":
+        return False
+    start = i - 1
+    while start and script[start - 1] == "\\":
+        start -= 1
+    return (i - 1 - start) % 2 == 0
+
+
 def _heredoc_opener(line: str) -> re.Match[str] | None:
     """First unquoted ``<<`` heredoc opener on ``line``, or None."""
     quote: str | None = None
@@ -232,7 +244,7 @@ def _heredoc_opener(line: str) -> re.Match[str] | None:
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
-            if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            if ch == "#" and _starts_comment(line, i):
                 return None  # a comment
             if ch in {"'", '"'}:
                 quote = ch
@@ -301,7 +313,7 @@ def _split_segments(command: str) -> list[tuple[str, str]]:
                 blank_buf.append(pair)
                 i += 2
                 continue
-            if ch == "#" and (i == 0 or script[i - 1] in " \t\n;|&()"):
+            if ch == "#" and _starts_comment(script, i):
                 while i < n and script[i] != "\n":  # a comment
                     i += 1
                 continue
