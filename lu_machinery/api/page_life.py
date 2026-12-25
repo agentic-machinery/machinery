@@ -6,8 +6,9 @@ steps: any curriculum that drops a workflow file in ``plans/workflow/`` appears
 automatically once the collector refreshes the stored snapshot.
 
 Every ``done`` step names explicit proof (file + git commit, structured check
-record, task, or recorded review verdict). Unproved steps are ``missing`` when
-due, else ``unknown`` — never guessed from a task name.
+record, task, or recorded review verdict). Each step resolves to one of five
+states: ``done``, ``missing``, ``does not count`` (with a plain-English
+explanation), ``next``, or ``not yet`` — never guessed from a task name.
 """
 
 from __future__ import annotations
@@ -67,6 +68,8 @@ _MAX_RECORDINGS_PER_PAGE = 500  # not-a-parameter: UI recordings list truncation
 _MAX_TASK_FILES = 5000  # not-a-parameter: structural scan cap on task directory
 _MAX_MD_POINTS = 80  # not-a-parameter: UI markdown notes truncation bound
 _DEFAULT_MIN_CHECKERS = 2  # not-a-parameter: workflow schema default when min_checkers is omitted
+_MAX_TITLE_REGEX_LEN = 256  # not-a-parameter: structural safety cap on workflow title_regex length
+_MAX_TITLE_SCAN_BYTES = 16 * 1024  # not-a-parameter: structural prefix cap for title_regex scan
 
 _PROOF_KINDS = frozenset({
     "file",
@@ -77,6 +80,26 @@ _PROOF_KINDS = frozenset({
     "a1_receipt",
     "github_verdict",
 })
+
+_ALLOWED_PROOF_KEYS: dict[str, frozenset[str]] = {
+    "file": frozenset({"kind", "path", "paths", "extract_points"}),
+    "json_field": frozenset({"kind", "path", "field", "equals"}),
+    "source_check": frozenset({
+        "kind", "path", "min_checkers", "one_checker_until",
+        "section", "required_section", "check_version", "min_version",
+    }),
+    "language_check": frozenset({
+        "kind", "path", "section", "required_section", "check_version", "min_version",
+    }),
+    "teacher_read": frozenset({
+        "kind", "path", "waiting_list", "section", "required_section",
+        "check_version", "min_version", "require_settled", "require_exact_fingerprint",
+    }),
+    "a1_receipt": frozenset({
+        "kind", "path", "section", "required_section", "check_version", "min_version",
+    }),
+    "github_verdict": frozenset({"kind", "profile", "actor", "path"}),
+}
 
 # Markers that indicate a prompt contains private tutor material and must never be returned as text.
 _PRIVATE_PROMPT_MARKERS = (
@@ -201,11 +224,63 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _expand_template(template: str, *, kind: str, slug: str) -> str | None:
-    try:
-        expanded = template.format(kind=kind, slug=slug)
-    except (KeyError, ValueError, IndexError):
+    if not isinstance(template, str):
+        return None
+    expanded = template.replace("{kind}", kind).replace("{slug}", slug)
+    if "{" in expanded or "}" in expanded:
         return None
     return _safe_rel_path(expanded)
+
+
+def _expand_url_template(template: str, *, kind: str, slug: str) -> str | None:
+    if not isinstance(template, str) or not template.startswith("/"):
+        return None
+    expanded = template.replace("{kind}", kind).replace("{slug}", slug)
+    if "{" in expanded or "}" in expanded or _has_control_or_bidi(expanded):
+        return None
+    return expanded
+
+
+def _validate_proof_spec(sid: str, proof: Mapping[str, Any], *, kind: str) -> str | None:
+    pkind = proof.get("kind")
+    if not isinstance(pkind, str) or pkind not in _PROOF_KINDS:
+        return f"step_{sid}_invalid_proof"
+    unknown_keys = set(proof) - _ALLOWED_PROOF_KEYS[pkind]
+    if unknown_keys:
+        return f"step_{sid}_unknown_proof_keys:{','.join(sorted(str(k) for k in unknown_keys))}"
+    if "path" in proof and (
+        not isinstance(proof["path"], str) or _expand_template(proof["path"], kind=kind, slug="sample-slug") is None
+    ):
+        return f"step_{sid}_invalid_proof_path"
+    if "paths" in proof:
+        paths_val = proof["paths"]
+        if (
+            not isinstance(paths_val, list)
+            or not paths_val
+            or not all(isinstance(p, str) and _expand_template(p, kind=kind, slug="sample-slug") is not None for p in paths_val)
+        ):
+            return f"step_{sid}_invalid_proof_paths"
+    if "waiting_list" in proof and (
+        not isinstance(proof["waiting_list"], str)
+        or _expand_template(proof["waiting_list"], kind=kind, slug="sample-slug") is None
+    ):
+        return f"step_{sid}_invalid_waiting_list"
+    if "min_checkers" in proof:
+        mc = proof["min_checkers"]
+        if type(mc) is not int or mc < 1:
+            return f"step_{sid}_invalid_min_checkers"
+    for str_key in ("field", "one_checker_until", "section", "required_section", "profile", "actor"):
+        if str_key in proof and (not isinstance(proof[str_key], str) or not proof[str_key].strip()):
+            return f"step_{sid}_invalid_{str_key}"
+    for bool_key in ("extract_points", "require_settled", "require_exact_fingerprint"):
+        if bool_key in proof and not isinstance(proof[bool_key], bool):
+            return f"step_{sid}_invalid_{bool_key}"
+    for ver_key in ("check_version", "min_version"):
+        if ver_key in proof:
+            ver_val = proof[ver_key]
+            if isinstance(ver_val, bool) or not isinstance(ver_val, (str, int)):
+                return f"step_{sid}_invalid_{ver_key}"
+    return None
 
 
 _TEXT_SHORT = 80  # not-a-parameter: display truncation width for short labels
@@ -348,14 +423,49 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
     if not title:
         return None, "missing_title"
     url_template = data.get("url_template")
-    if not isinstance(url_template, str) or not url_template.startswith("/") or "{slug}" not in url_template:
+    if (
+        not isinstance(url_template, str)
+        or not url_template.startswith("/")
+        or "{slug}" not in url_template
+        or _expand_url_template(url_template, kind=kind, slug="sample-slug") is None
+    ):
         return None, "invalid_url_template"
     pages_cfg = data.get("pages")
     if not isinstance(pages_cfg, dict):
         return None, "missing_pages_config"
+    page_file_tmpl = pages_cfg.get("page_file")
+    if page_file_tmpl is not None and (
+        not isinstance(page_file_tmpl, str)
+        or _expand_template(page_file_tmpl, kind=kind, slug="sample-slug") is None
+    ):
+        return None, "invalid_page_file"
     discovery = pages_cfg.get("discovery")
-    if not isinstance(discovery, list) or not discovery or not all(isinstance(p, str) for p in discovery):
+    if (
+        not isinstance(discovery, list)
+        or not discovery
+        or not all(
+            isinstance(p, str)
+            and "{slug}" in p
+            and _expand_template(p, kind=kind, slug="sample-slug") is not None
+            for p in discovery
+        )
+    ):
         return None, "invalid_discovery"
+    exclude_raw = pages_cfg.get("exclude_slugs")
+    if exclude_raw is not None and (
+        not isinstance(exclude_raw, list) or not all(isinstance(s, str) for s in exclude_raw)
+    ):
+        return None, "invalid_exclude_slugs"
+    title_regex_raw = pages_cfg.get("title_regex")
+    if title_regex_raw is not None:
+        if not isinstance(title_regex_raw, str) or len(title_regex_raw) > _MAX_TITLE_REGEX_LEN:
+            return None, "invalid_title_regex"
+        try:
+            compiled_title = re.compile(title_regex_raw)
+        except re.error:
+            return None, "invalid_title_regex"
+        if compiled_title.groups < 1:
+            return None, "invalid_title_regex_no_group"
     steps_raw = data.get("steps")
     if not isinstance(steps_raw, list) or not steps_raw or len(steps_raw) > _MAX_STEPS_PER_WORKFLOW:
         return None, "invalid_steps"
@@ -373,18 +483,36 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         if not stitle:
             return None, f"step_{sid}_missing_title"
         proof = raw_step.get("proof")
-        proof_kind = proof.get("kind") if isinstance(proof, dict) else None
-        if not isinstance(proof, dict) or not isinstance(proof_kind, str) or proof_kind not in _PROOF_KINDS:
+        if not isinstance(proof, dict):
             return None, f"step_{sid}_invalid_proof"
+        proof_err = _validate_proof_spec(sid, proof, kind=kind)
+        if proof_err is not None:
+            return None, proof_err
         needs_raw = raw_step.get("needs", [])
         if not isinstance(needs_raw, list) or not all(isinstance(n, str) for n in needs_raw):
             return None, f"step_{sid}_invalid_needs"
         inputs_raw = raw_step.get("inputs", [])
-        if not isinstance(inputs_raw, list) or not all(isinstance(i, str) for i in inputs_raw):
+        if not isinstance(inputs_raw, list) or not all(
+            isinstance(i, str)
+            and (
+                _expand_url_template(i, kind=kind, slug="sample-slug") is not None
+                if i.startswith("/")
+                else _expand_template(i, kind=kind, slug="sample-slug") is not None
+            )
+            for i in inputs_raw
+        ):
             return None, f"step_{sid}_invalid_inputs"
         prompt_raw = raw_step.get("prompt")
         if prompt_raw is not None and not isinstance(prompt_raw, dict):
             return None, f"step_{sid}_invalid_prompt"
+        redo_raw = raw_step.get("redo")
+        if redo_raw is not None and (
+            not isinstance(redo_raw, dict)
+            or not isinstance(redo_raw.get("role"), str)
+            or not isinstance(redo_raw.get("invalidates"), list)
+            or not all(isinstance(inv, str) for inv in redo_raw["invalidates"])
+        ):
+            return None, f"step_{sid}_invalid_redo"
         steps.append({
             "id": sid,
             "title": stitle,
@@ -393,6 +521,7 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
             "needs": list(needs_raw),
             "inputs": list(inputs_raw),
             "prompt": dict(prompt_raw) if isinstance(prompt_raw, dict) else None,
+            "redo": dict(redo_raw) if isinstance(redo_raw, dict) else None,
             "proof": dict(proof),
         })
 
@@ -402,7 +531,13 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         if unknown_needs:
             return None, f"step_{step['id']}_unknown_needs:{','.join(unknown_needs)}"
 
-    rel_workflow = rel_override or path.relative_to(repo_root.resolve()).as_posix()
+    if rel_override:
+        rel_workflow = rel_override
+    else:
+        try:
+            rel_workflow = path.relative_to(repo_root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return None, "unresolvable_workflow_path"
     return {
         "schema": WORKFLOW_SCHEMA,
         "kind": kind,
@@ -411,16 +546,14 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         "workflow_file": rel_workflow,
         "workflow_sha256": _sha256_bytes(raw_bytes),
         "pages": {
-            "page_file": pages_cfg.get("page_file") if isinstance(pages_cfg.get("page_file"), str) else None,
+            "page_file": page_file_tmpl if isinstance(page_file_tmpl, str) else None,
             "title_field": pages_cfg.get("title_field") if isinstance(pages_cfg.get("title_field"), str) else None,
-            "title_regex": pages_cfg.get("title_regex") if isinstance(pages_cfg.get("title_regex"), str) else None,
+            "title_regex": title_regex_raw if isinstance(title_regex_raw, str) else None,
             "published_field": (
                 pages_cfg.get("published_field") if isinstance(pages_cfg.get("published_field"), str) else None
             ),
             "discovery": list(discovery),
-            "exclude_slugs": [
-                s for s in (pages_cfg.get("exclude_slugs") or []) if isinstance(s, str)
-            ],
+            "exclude_slugs": list(exclude_raw) if isinstance(exclude_raw, list) else [],
         },
         "steps": steps,
     }, None
@@ -432,13 +565,19 @@ def load_workflows(
     workflow_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], str | None]:
     """Load every workflow definition from ``plans/workflow/`` (or an override directory)."""
-    base = workflow_dir.resolve() if workflow_dir is not None else _resolve_under(repo_root, WORKFLOW_DIR_REL)
+    try:
+        base = workflow_dir.resolve() if workflow_dir is not None else _resolve_under(repo_root, WORKFLOW_DIR_REL)
+    except OSError:
+        base = None
     if base is None or not base.is_dir():
         return [], [], "workflow_dir_missing"
-    candidates = sorted(
-        p for p in base.iterdir()
-        if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".json", ".yaml", ".yml"}
-    )[:_MAX_WORKFLOW_FILES]
+    try:
+        candidates = sorted(
+            p for p in base.iterdir()
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".json", ".yaml", ".yml"}
+        )[:_MAX_WORKFLOW_FILES]
+    except OSError:
+        return [], [], "workflow_dir_unreadable"
     workflows: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     seen_kinds: set[str] = set()
@@ -479,7 +618,10 @@ def _discover_pattern_slugs(repo_root: Path, pattern: str, *, kind: str) -> list
         return []
 
     prefix, _, suffix = slug_segment.partition("{slug}")
-    parent_dir = repo_root.resolve()
+    try:
+        parent_dir = repo_root.resolve()
+    except OSError:
+        return []
     for p in parent_parts:
         parent_dir = parent_dir / p
     if not parent_dir.is_dir():
@@ -636,12 +778,40 @@ def collect_git_file_index(
 # --- Task store & telemetry index --------------------------------------------------------------
 
 
-def _is_private_task(record: Mapping[str, Any]) -> bool:
-    dc = record.get("data_class")
-    if isinstance(dc, str) and dc.lower().startswith("private"):
-        return True
-    repo = record.get("repo")
-    return isinstance(repo, str) and repo.lower() in {"infra-private", "hramatka", "mnq-orb", "willow"}
+def _is_private_task(record: Mapping[str, Any], repos: Mapping[str, Any] | None = None) -> bool:
+    """Fail-closed visibility check delegating to ``telemetry_emit.record_visibility``."""
+    return telemetry_emit.record_visibility(record, repos) != telemetry_emit.PUBLIC
+
+
+def _content_repo_keys(repo_root: Path, repos: Mapping[str, Any]) -> frozenset[str]:
+    """Return registry keys and slugs that identify the content repository at ``repo_root``."""
+    try:
+        resolved_root = repo_root.resolve()
+    except OSError:
+        resolved_root = None
+    matched: set[str] = set()
+    if resolved_root is not None:
+        for key, spec in repos.items():
+            path_val = getattr(spec, "path", None)
+            if path_val is not None:
+                try:
+                    if Path(path_val).resolve() == resolved_root:
+                        matched.add(key)
+                        for slug in getattr(spec, "slugs", ()):
+                            if isinstance(slug, str):
+                                matched.add(slug)
+                except OSError:
+                    continue
+    if matched:
+        return frozenset(matched)
+    # Default public content repository keys when scanning a fixture checkout.
+    default_keys = {"public"}
+    pub = repos.get("public")
+    if pub is not None:
+        for slug in getattr(pub, "slugs", ()):
+            if isinstance(slug, str):
+                default_keys.add(slug)
+    return frozenset(default_keys)
 
 
 def _prompt_looks_private(text: str, name: str = "") -> bool:
@@ -708,9 +878,17 @@ def collect_task_and_verdict_index(
     ctx: MonitorContext,
     *,
     now: datetime | None = None,
+    content_repos: frozenset[str] | None = None,
+    fleet_repos: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Read local telemetry events and task records once per collector cycle (zero GitHub calls)."""
     clock = now or datetime.now(UTC)
+    if fleet_repos is None:
+        try:
+            fleet_repos = telemetry_emit.load_fleet_repos()
+        except (OSError, ValueError):
+            fleet_repos = {}
+    allowed_repos = content_repos if content_repos is not None else frozenset({"public"})
     tasks_by_key: dict[str, dict[str, Any]] = {}
     verdicts_by_pr: dict[int, list[dict[str, Any]]] = {}
     verdicts_by_page: dict[str, list[dict[str, Any]]] = {}
@@ -730,6 +908,7 @@ def collect_task_and_verdict_index(
         events = []
 
     task_models: dict[str, str] = {}
+    task_profiles: dict[str, str] = {}
     for ev in events:
         etype = ev.get("event_type")
         if etype == telemetry_emit.SETTLEMENT_EVENT:
@@ -739,6 +918,9 @@ def collect_task_and_verdict_index(
             model = ev.get("model")
             if isinstance(model, str) and model:
                 task_models[tid] = model
+            rp = ev.get("review_profile")
+            if isinstance(rp, str) and rp:
+                task_profiles[tid] = rp
             prs = _extract_task_prs(ev)
             page_label = telemetry_emit.page_reference(ev.get("page")) if hasattr(telemetry_emit, "page_reference") else None
             if page_label is None and isinstance(ev.get("page"), str) and parse_page_ref(ev.get("page")):
@@ -763,33 +945,45 @@ def collect_task_and_verdict_index(
                 "prompt_path": None,
                 "result_sha256": None,
                 "ticket": ev.get("ticket"),
+                "review_profile": rp if isinstance(rp, str) else None,
             }
         elif etype == telemetry_emit.REVIEW_EVENT:
             pr = ev.get("pr")
             verdict = ev.get("verdict")
             tid = ev.get("task_id")
+            ev_repo = ev.get("repo")
             if type(pr) is not int or not isinstance(verdict, str):
                 continue
+            if isinstance(ev_repo, str) and ev_repo not in allowed_repos:
+                continue
+            rp = ev.get("review_profile")
+            if not isinstance(rp, str) and isinstance(tid, str):
+                rp = task_profiles.get(tid)
             row = {
                 "task_id": tid if isinstance(tid, str) else None,
-                "repo": ev.get("repo"),
+                "repo": ev_repo,
                 "pr": pr,
                 "reviewed_sha": ev.get("reviewed_sha"),
                 "review_round": ev.get("review_round"),
                 "verdict": verdict,
                 "ts": ev.get("ts"),
                 "model": task_models.get(tid) if isinstance(tid, str) else None,
+                "review_profile": rp if isinstance(rp, str) else None,
             }
             verdicts_by_pr.setdefault(pr, []).append(row)
             page_raw = ev.get("page")
             if isinstance(page_raw, str) and parse_page_ref(page_raw):
                 verdicts_by_page.setdefault(page_raw.strip(), []).append(row)
 
-    # Backfill reviewer model onto review.round rows from settled tasks.
-    for rows in verdicts_by_pr.values():
+    # Backfill reviewer model and profile onto review.round rows from settled tasks.
+    for rows in (*verdicts_by_pr.values(), *verdicts_by_page.values()):
         for row in rows:
-            if row["model"] is None and isinstance(row["task_id"], str):
-                row["model"] = task_models.get(row["task_id"])
+            tid_val = row.get("task_id")
+            if isinstance(tid_val, str):
+                if row["model"] is None:
+                    row["model"] = task_models.get(tid_val)
+                if row.get("review_profile") is None:
+                    row["review_profile"] = task_profiles.get(tid_val)
 
     # 2. Enrich from local task store records (owned_paths, prompt_sha256, page label, live tasks).
     tasks_dir = ctx.roots.resolved_tasks_dir
@@ -807,10 +1001,14 @@ def collect_task_and_verdict_index(
             if path.is_symlink():
                 continue
             rec = _read_json_file(path, max_bytes=_MAX_WORKFLOW_BYTES)
-            if not isinstance(rec, dict) or _is_private_task(rec):
+            if not isinstance(rec, dict):
                 continue
             tid = rec.get("task_id")
             if not isinstance(tid, str) or not tid:
+                continue
+            if _is_private_task(rec, fleet_repos):
+                # Fail closed: private-classified tasks never expose metadata or prompts here.
+                tasks_by_key.pop(tid, None)
                 continue
             owned_paths = _extract_task_paths(rec)
             prs = _extract_task_prs(rec)
@@ -819,6 +1017,11 @@ def collect_task_and_verdict_index(
             model = rec.get("resolved_model") or rec.get("model")
             if isinstance(model, str) and model and tid not in task_models:
                 task_models[tid] = model
+            raw_opts = rec.get("options")
+            rec_opts: Mapping[str, Any] = raw_opts if isinstance(raw_opts, Mapping) else {}
+            rec_profile = rec.get("review_profile") or rec_opts.get("review_profile")
+            if isinstance(rec_profile, str) and rec_profile:
+                task_profiles[tid] = rec_profile
             prompt_sha = rec.get("prompt_sha256") if isinstance(rec.get("prompt_sha256"), str) else None
             prompt_candidate = tasks_dir / f"{tid}.prompt"
             prompt_path = prompt_candidate if prompt_candidate.is_file() and not prompt_candidate.is_symlink() else None
@@ -845,6 +1048,7 @@ def collect_task_and_verdict_index(
                     "prompt_path": prompt_path,
                     "result_sha256": rec.get("result_sha256") if isinstance(rec.get("result_sha256"), str) else None,
                     "ticket": rec.get("ticket"),
+                    "review_profile": rec_profile if isinstance(rec_profile, str) else None,
                 }
             else:
                 merged_prs = list(existing["prs"])
@@ -860,11 +1064,17 @@ def collect_task_and_verdict_index(
                 existing["result_sha256"] = (
                     rec.get("result_sha256") if isinstance(rec.get("result_sha256"), str) else existing["result_sha256"]
                 )
+                if not existing.get("review_profile") and isinstance(rec_profile, str):
+                    existing["review_profile"] = rec_profile
 
-    for rows in verdicts_by_pr.values():
+    for rows in (*verdicts_by_pr.values(), *verdicts_by_page.values()):
         for row in rows:
-            if row["model"] is None and isinstance(row["task_id"], str):
-                row["model"] = task_models.get(row["task_id"])
+            tid_val = row.get("task_id")
+            if isinstance(tid_val, str):
+                if row["model"] is None:
+                    row["model"] = task_models.get(tid_val)
+                if row.get("review_profile") is None:
+                    row["review_profile"] = task_profiles.get(tid_val)
 
     return list(tasks_by_key.values()), verdicts_by_pr, verdicts_by_page
 
@@ -953,7 +1163,16 @@ def _evaluate_source_check(
 
     for check in checks:
         checker = _safe_text(check.get("checker"), max_chars=_TEXT_SHORT)
-        wrote = {str(w) for w in (check.get("wrote") or []) if isinstance(w, str)}
+        raw_wrote = check.get("wrote")
+        if raw_wrote is not None and not isinstance(raw_wrote, list):
+            return {
+                "proved": False,
+                "has_record": True,
+                "reason": "invalid_source_check_json",
+                "explanation": "Source-check record has a malformed 'wrote' field.",
+                "expected_path": rel,
+            }
+        wrote = {str(w) for w in (raw_wrote or []) if isinstance(w, str)}
         date_val = _parse_iso_day(check.get("date"))
         if date_val:
             dates.append(date_val)
@@ -970,7 +1189,16 @@ def _evaluate_source_check(
         ):
             completed_checkers.append(checker)
 
-        for fault in check.get("faults") or []:
+        raw_faults = check.get("faults")
+        if raw_faults is not None and not isinstance(raw_faults, list):
+            return {
+                "proved": False,
+                "has_record": True,
+                "reason": "invalid_source_check_json",
+                "explanation": "Source-check record has a malformed 'faults' field.",
+                "expected_path": rel,
+            }
+        for fault in raw_faults or []:
             if not isinstance(fault, dict):
                 continue
             total_faults += 1
@@ -1152,6 +1380,7 @@ def _evaluate_teacher_read(
     slug: str,
     waiting_set: Mapping[str, str],
     file_commits: Mapping[str, dict[str, Any]],
+    page_rel: str | None = None,
 ) -> dict[str, Any]:
     rel = _expand_template(str(proof_cfg.get("path") or ""), kind=kind, slug=slug)
     if rel is None:
@@ -1211,14 +1440,41 @@ def _evaluate_teacher_read(
 
     commit = file_commits.get(rel)
     older_err = _check_required_section(data, proof_cfg) or _check_version_too_old(data, proof_cfg)
-    proved = older_err is None and open_must == 0
-    reason = "checked_with_older_check" if older_err else (f"open_must_items:{open_must}" if not proved else None)
-    explanation = older_err or (
-        f"Has {open_must} open teacher-read point(s) not repaired or declined with proof." if not proved else None
-    )
+    require_settled = proof_cfg.get("require_settled")
+    check_settled = require_settled is not False
+    require_exact_fp = proof_cfg.get("require_exact_fingerprint") is True
+    fingerprint_verified = False
+    fp_err: str | None = None
+    if require_exact_fp:
+        page_path = _resolve_under(repo_root, page_rel) if page_rel else None
+        page_bytes = _read_regular_bytes(page_path) if page_path is not None and page_path.is_file() else None
+        page_sha = _sha256_bytes(page_bytes) if page_bytes is not None else None
+        recorded_file_sha = data.get("page_file_sha256") if isinstance(data.get("page_file_sha256"), str) else None
+        if page_sha is not None and (fp == page_sha or recorded_file_sha == page_sha):
+            fingerprint_verified = True
+        else:
+            fp_err = "Recorded teacher-read fingerprint does not match the current page text."
+
+    if older_err is not None:
+        proved = False
+        reason: str | None = "checked_with_older_check"
+        explanation: str | None = older_err
+    elif fp_err is not None:
+        proved = False
+        reason = "fingerprint_mismatch"
+        explanation = fp_err
+    elif check_settled and open_must > 0:
+        proved = False
+        reason = f"open_must_items:{open_must}"
+        explanation = f"Has {open_must} open teacher-read point(s) not repaired or declined with proof."
+    else:
+        proved = True
+        reason = None
+        explanation = None
     return {
         "proved": proved,
         "has_record": True,
+        "fingerprint_verified": fingerprint_verified,
         "reason": reason,
         "explanation": explanation,
         "who": [model],
@@ -1542,6 +1798,34 @@ def _evaluate_github_verdict(
             }
         approved = page_approved
 
+    required_profile = proof_cfg.get("profile")
+    if isinstance(required_profile, str) and required_profile.strip():
+        profile_approved = [row for row in approved if row.get("review_profile") == required_profile]
+        if not profile_approved:
+            seen_profiles = sorted({str(row.get("review_profile") or "unknown") for row in approved})
+            return {
+                "proved": False,
+                "has_record": True,
+                "reason": "wrong_review_profile",
+                "explanation": (
+                    f"Recorded review approval used profile {', '.join(seen_profiles)}, "
+                    f"but this step requires '{required_profile}'."
+                ),
+                "who": [approved[0]["model"]] if isinstance(approved[0].get("model"), str) else [],
+                "when": approved[0].get("ts"),
+                "proof": {
+                    "kind": "github_verdict",
+                    "pr": approved[0].get("pr"),
+                    "reviewed_sha": approved[0].get("reviewed_sha"),
+                    "review_round": approved[0].get("review_round"),
+                    "verdict": approved[0].get("verdict"),
+                    "task_id": approved[0].get("task_id"),
+                    "review_profile": approved[0].get("review_profile"),
+                },
+                "verdicts": matched,
+            }
+        approved = profile_approved
+
     best = approved[0]
     who = [best["model"]] if isinstance(best.get("model"), str) and best["model"] else []
 
@@ -1658,8 +1942,8 @@ def _read_page_meta(
             text = raw.decode("utf-8", errors="replace")
             if isinstance(title_regex, str):
                 try:
-                    m = re.search(title_regex, text)
-                    if m and m.group(1).strip():
+                    m = re.search(title_regex, text[:_MAX_TITLE_SCAN_BYTES])
+                    if m and m.lastindex and m.lastindex >= 1 and m.group(1).strip():
                         title = _safe_text(m.group(1), max_chars=_TEXT_MEDIUM)
                 except re.error:
                     pass
@@ -1681,12 +1965,13 @@ def _collect_page_paths_and_dirs(
     kind: str,
     slug: str,
 ) -> tuple[set[str], set[str]]:
-    """Return ``(exact_paths, directory_prefixes)`` belonging to ``(kind, slug)``."""
+    """Return ``(exact_paths, directory_prefixes)`` belonging strictly to ``(kind, slug)``."""
     exact: set[str] = set()
     dirs: set[str] = set()
 
     def _add(tmpl: object) -> None:
-        if not isinstance(tmpl, str):
+        # Shared course-wide inputs without {slug} never attribute PRs or tasks to one page.
+        if not isinstance(tmpl, str) or "{slug}" not in tmpl:
             return
         rel = _expand_template(tmpl, kind=kind, slug=slug)
         if rel is None:
@@ -1719,6 +2004,7 @@ def _match_tasks_to_page(
     page_exact_paths: set[str],
     page_dir_prefixes: set[str],
     page_prs: set[int],
+    content_repos: frozenset[str],
 ) -> list[dict[str, Any]]:
     matched: list[dict[str, Any]] = []
     for task in all_tasks:
@@ -1733,7 +2019,7 @@ def _match_tasks_to_page(
                     match_kind = "found_by_path"
                     matched_by = op
                     break
-            if match_kind is None and page_prs:
+            if match_kind is None and page_prs and task.get("repo") in content_repos:
                 for pr in task.get("prs") or []:
                     if pr in page_prs:
                         match_kind = "found_by_path"
@@ -1869,7 +2155,14 @@ def collect_page_life_snapshot(
 
     prefixes = _workflow_git_prefixes(workflows)
     git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes)
-    all_tasks, verdicts_by_pr, verdicts_by_page = collect_task_and_verdict_index(ctx, now=clock)
+    try:
+        fleet_repos = telemetry_emit.load_fleet_repos()
+    except (OSError, ValueError):
+        fleet_repos = {}
+    content_repos = _content_repo_keys(root, fleet_repos)
+    all_tasks, verdicts_by_pr, verdicts_by_page = collect_task_and_verdict_index(
+        ctx, now=clock, content_repos=content_repos, fleet_repos=fleet_repos,
+    )
 
     # Load shared language-checks accepted words if present ({"words": {...}} or flat mapping).
     accepted_words: set[str] = set()
@@ -1965,6 +2258,7 @@ def collect_page_life_snapshot(
                 page_exact_paths=page_exact_paths,
                 page_dir_prefixes=page_dir_prefixes,
                 page_prs=page_pr_set,
+                content_repos=content_repos,
             )
 
             # Store task prompt texts (deduplicated by sha256, non-private only) and strip host path.
@@ -2007,7 +2301,13 @@ def collect_page_life_snapshot(
                 elif pkind == "teacher_read":
                     wlist = _get_waiting_list(proof_cfg.get("waiting_list"))
                     ev = _evaluate_teacher_read(
-                        root, proof_cfg, kind=kind, slug=slug, waiting_set=wlist, file_commits=file_commits,
+                        root,
+                        proof_cfg,
+                        kind=kind,
+                        slug=slug,
+                        waiting_set=wlist,
+                        file_commits=file_commits,
+                        page_rel=page_rel,
                     )
                 elif pkind == "a1_receipt":
                     ev = _evaluate_a1_receipt(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
@@ -2030,23 +2330,28 @@ def collect_page_life_snapshot(
                 else:
                     ev = {"proved": False, "reason": f"unsupported_proof_kind:{pkind}"}
 
-                # Finding 7: check steps count only for the page text they checked; a newer page commit marks them outdated.
-                if (
-                    ev.get("proved")
-                    and pkind in {"source_check", "language_check", "teacher_read", "a1_receipt"}
-                    and page_commit is not None
-                ):
-                    proof_obj_tmp = ev.get("proof")
-                    proof_rel_tmp = proof_obj_tmp.get("path") if isinstance(proof_obj_tmp, Mapping) else None
-                    proof_commit = file_commits.get(proof_rel_tmp) if isinstance(proof_rel_tmp, str) else None
-                    if _page_changed_after_proof(page_commit, proof_commit):
+                # Finding 7 & F8: check steps count only when the page file's change history is known and not newer.
+                if ev.get("proved") and pkind in {"source_check", "language_check", "teacher_read", "a1_receipt"}:
+                    if not git_ok and not ev.get("fingerprint_verified"):
                         ev = {
                             **ev,
                             "proved": False,
                             "has_record": True,
-                            "reason": "outdated",
-                            "explanation": "Outdated: the page file changed after this check was recorded.",
+                            "reason": "git_unavailable",
+                            "explanation": "Cannot confirm whether the page file changed after this check because git history is unavailable.",
                         }
+                    elif page_commit is not None:
+                        proof_obj_tmp = ev.get("proof")
+                        proof_rel_tmp = proof_obj_tmp.get("path") if isinstance(proof_obj_tmp, Mapping) else None
+                        proof_commit = file_commits.get(proof_rel_tmp) if isinstance(proof_rel_tmp, str) else None
+                        if _page_changed_after_proof(page_commit, proof_commit):
+                            ev = {
+                                **ev,
+                                "proved": False,
+                                "has_record": True,
+                                "reason": "outdated",
+                                "explanation": "Outdated: the page file changed after this check was recorded.",
+                            }
                 raw_evals.append(ev)
 
             title_by_id = {step["id"]: step["title"] for step in wf["steps"]}
@@ -2131,7 +2436,7 @@ def collect_page_life_snapshot(
                 # Match tasks specifically tied to this step's proof path or PR.
                 proof_obj = ev.get("proof") if isinstance(ev.get("proof"), dict) else None
                 step_path = proof_obj.get("path") if proof_obj else ev.get("expected_path")
-                step_pr = proof_obj.get("pr_number") if proof_obj else (proof_obj.get("pr") if proof_obj else None)
+                step_pr = (proof_obj.get("pr_number") or proof_obj.get("pr")) if proof_obj else None
                 pkind = step["proof"]["kind"]
                 is_writer_step = pkind in {"file", "json_field", "language_check", "a1_receipt"}
                 step_tasks = [
@@ -2224,7 +2529,7 @@ def collect_page_life_snapshot(
                 for pr_num in page_prs
             ]
 
-            url = wf["url_template"].format(kind=kind, slug=slug)
+            url = _expand_url_template(wf["url_template"], kind=kind, slug=slug) or f"/{kind}/{slug}/"
             pages_by_key[page_key] = {
                 "kind": kind,
                 "kind_title": wf["title"],

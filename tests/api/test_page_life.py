@@ -24,15 +24,15 @@ from lu_machinery.telemetry import emit as telemetry_emit
 
 def _init_git_repo(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, timeout=30)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True, timeout=30)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True, timeout=30)
 
 
 def _git_commit_all(root: Path, message: str) -> str:
-    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, timeout=30)
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True, timeout=30)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=30).strip()
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -539,7 +539,9 @@ def test_dispatch_and_telemetry_page_label_validation_and_emission() -> None:
     assert telemetry_emit.validate_event(bad_event) is not None
 
 
-def test_legacy_mode_cold_request_warms_without_blocking_and_serves_after_warm(tmp_path: Path) -> None:
+def test_legacy_mode_cold_request_warms_without_blocking_and_serves_after_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Defect class: cold legacy route fails with 5xx instead of returning warming state and then fresh data."""
     repo = tmp_path / "content"
     _populate_sample_repo(repo)
@@ -550,11 +552,33 @@ def test_legacy_mode_cold_request_warms_without_blocking_and_serves_after_warm(t
     app = api_main.create_app(ctx, snapshot_mode="legacy", disable_background_loops=True)
     client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
 
+    # Capture background refresh scheduling deterministically so both cold routes are exercised before warming.
+    scheduled: list[str] = []
+    monkeypatch.setattr(
+        page_life_router,
+        "schedule_cache_refresh",
+        lambda key, _ttl, _fn: scheduled.append(key),
+    )
+
+    cold_list = client.get("/api/state/pages/v1")
+    assert cold_list.status_code == 200
+    assert cold_list.json()["availability"] == "warming"
+
+    cold_detail = client.get("/api/state/page/v1/bio/oleksa-dovbush")
+    assert cold_detail.status_code == 503
+    assert "Retry-After" in cold_detail.headers
+    assert cold_detail.json()["availability"] == "warming"
+    assert len(scheduled) == 2
+
     page_life_router.warm_page_life(ctx, force=True)
     resp = client.get("/api/state/pages/v1")
     assert resp.status_code == 200
     assert resp.json()["availability"] == "ok"
     assert resp.json()["total_pages"] == 2
+
+    warm_detail = client.get("/api/state/page/v1/bio/oleksa-dovbush")
+    assert warm_detail.status_code == 200
+    assert warm_detail.json()["availability"] == "ok"
 
 
 def test_telemetry_review_verdict_and_nested_accepted_words_drive_step_proof(tmp_path: Path) -> None:
@@ -611,6 +635,7 @@ def test_telemetry_review_verdict_and_nested_accepted_words_drive_step_proof(tmp
     assert by_id["review"]["who"] == ["gemini-4-neon-high"]
     assert by_id["review"]["proof"]["pr"] == 14558
     assert by_id["review"]["proof"]["verdict"] == "APPROVED"
+    assert [t["task_id"] for t in by_id["review"]["tasks"]] == ["rev-dovbush-1"]
 
 
 def test_finding1_owner_step_rejects_agent_review_verdict(tmp_path: Path) -> None:
@@ -903,7 +928,7 @@ def test_finding7_page_edit_after_check_or_verdict_marks_step_outdated(tmp_path:
     # Edit entry.json in a newer commit without updating source-checks or language-checks!
     entry_path = repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"
     _write_json(entry_path, {"title": "Олекса Довбуш (edited)", "published": True, "whats_new": {"date": "2026-12-25"}})
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, timeout=30)
     env = {
         "GIT_AUTHOR_DATE": "2026-12-26T12:00:00Z",
         "GIT_COMMITTER_DATE": "2026-12-26T12:00:00Z",
@@ -912,7 +937,9 @@ def test_finding7_page_edit_after_check_or_verdict_marks_step_outdated(tmp_path:
         "GIT_COMMITTER_NAME": "Test",
         "GIT_COMMITTER_EMAIL": "test@example.com",
     }
-    subprocess.run(["git", "commit", "-q", "-m", "fix(bio): edit Dovbush text (#14600)"], cwd=repo, env=env, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "fix(bio): edit Dovbush text (#14600)"], cwd=repo, env=env, check=True, timeout=30,
+    )
 
     snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
     by_id = {s["id"]: s for s in snap["pages"]["bio/oleksa-dovbush"]["steps"]}
@@ -921,3 +948,385 @@ def test_finding7_page_edit_after_check_or_verdict_marks_step_outdated(tmp_path:
     assert "outdated" in (by_id["source_check"]["explanation"] or "").lower()
     assert by_id["language_check"]["status"] == "does not count"
     assert by_id["language_check"]["reason"] == "outdated"
+
+
+def test_r1_f1_workflow_proof_conditions_enforced_and_unknown_keys_rejected(tmp_path: Path) -> None:
+    """Defect class: require_exact_fingerprint, review profile, or unknown workflow proof keys are silently ignored."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(
+        repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_field": "title",
+                "published_field": None,
+                "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+            },
+            "steps": [
+                {
+                    "id": "write",
+                    "title": "Lesson page",
+                    "required_for_publish": True,
+                    "needs": [],
+                    "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"},
+                },
+                {
+                    "id": "teacher_read",
+                    "title": "First teacher reading",
+                    "required_for_publish": True,
+                    "needs": ["write"],
+                    "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json"},
+                },
+                {
+                    "id": "teacher_reread",
+                    "title": "Second teacher reading",
+                    "required_for_publish": True,
+                    "needs": ["teacher_read"],
+                    "proof": {
+                        "kind": "teacher_read",
+                        "path": "plans/teacher-reads/a1/{slug}.json",
+                        "require_exact_fingerprint": True,
+                    },
+                },
+                {
+                    "id": "review_of_record",
+                    "title": "Ukrainian review of record",
+                    "required_for_publish": True,
+                    "needs": ["write"],
+                    "proof": {"kind": "github_verdict", "profile": "ukrainian"},
+                },
+            ],
+        },
+    )
+    # Also write a second workflow with an unknown proof key; it must land in workflow_errors.
+    _write_json(
+        repo / "plans/workflow/bad.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "bad",
+            "title": "Bad",
+            "url_template": "/bad/{slug}/",
+            "pages": {"page_file": "p/{slug}.json", "discovery": ["p/{slug}.json"]},
+            "steps": [
+                {
+                    "id": "s1",
+                    "title": "Step 1",
+                    "needs": [],
+                    "proof": {"kind": "file", "path": "p/{slug}.json", "unknown_condition": True},
+                }
+            ],
+        },
+    )
+    lesson_path = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson_path.parent.mkdir(parents=True, exist_ok=True)
+    lesson_path.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _write_json(
+        repo / "plans/teacher-reads/a1/lesson-01.json",
+        {
+            "page": "a1/lesson-01",
+            "model": "gemini-4-neon-high",
+            "date": "2026-12-25",
+            "tutor_sha256": "1" * 64,
+            "fingerprint": "0" * 64,
+            "could_count": 0,
+            "must": [],
+        },
+    )
+    _git_commit_all(repo, "feat(a1): lesson 1 and teacher read (#14527)")
+
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 25, 11, 0, 0, tzinfo=UTC)
+    pub_dir = ctx.roots.batch_state_dir / "telemetry/events/public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    infra_rev = {
+        "task_id": "rev-a1-infra",
+        "run_nonce": "a" * 32,
+        "status": "done",
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "mode": "read-only",
+        "repo": "public",
+        "pr": 14527,
+        "review_profile": "infra",
+    }
+    tasks_dir = ctx.roots.resolved_tasks_dir
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(tasks_dir / "rev-a1-infra.json", infra_rev)
+    ev_s = telemetry_emit.settlement_event(infra_rev, now=now)
+    ev_r = telemetry_emit.review_round_event(infra_rev, pr=14527, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=now)
+    (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(ev_s) + "\n" + json.dumps(ev_r) + "\n", encoding="utf-8")
+
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
+    assert any(err["file"] == "bad.json" and "unknown_proof_keys" in err["error"] for err in snap["workflow_errors"])
+    by_id = {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
+    assert by_id["teacher_read"]["status"] == "done"
+    assert by_id["teacher_reread"]["status"] == "does not count"
+    assert by_id["teacher_reread"]["reason"] == "fingerprint_mismatch"
+    assert by_id["review_of_record"]["status"] == "does not count"
+    assert by_id["review_of_record"]["reason"] == "wrong_review_profile"
+
+
+def test_r1_f2_shared_course_inputs_do_not_leak_prs_or_verdicts_across_lessons(tmp_path: Path) -> None:
+    """Defect class: shared course inputs without {slug} leak one lesson's PRs, tasks, and verdicts onto other lessons."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(
+        repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_field": "title",
+                "published_field": None,
+                "discovery": [
+                    "plans/a1-course/lessons/{slug}/plan.md",
+                    "site/src/data/a1/lessons/{slug}/lesson.ts",
+                ],
+            },
+            "steps": [
+                {
+                    "id": "plan",
+                    "title": "Plan",
+                    "required_for_publish": True,
+                    "needs": [],
+                    "inputs": ["plans/a1-course/words.tsv"],
+                    "proof": {"kind": "file", "path": "plans/a1-course/lessons/{slug}/plan.md"},
+                },
+                {
+                    "id": "write",
+                    "title": "Write",
+                    "required_for_publish": True,
+                    "needs": ["plan"],
+                    "inputs": ["plans/a1-course/lessons/{slug}/plan.md", "plans/a1-course/words.tsv"],
+                    "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"},
+                },
+                {
+                    "id": "review_of_record",
+                    "title": "Review",
+                    "required_for_publish": True,
+                    "needs": ["write"],
+                    "proof": {"kind": "github_verdict"},
+                },
+            ],
+        },
+    )
+    (repo / "plans/a1-course/lessons/lesson-01").mkdir(parents=True, exist_ok=True)
+    (repo / "plans/a1-course/lessons/lesson-01/plan.md").write_text("# Plan 1\n", encoding="utf-8")
+    (repo / "plans/a1-course/lessons/lesson-02").mkdir(parents=True, exist_ok=True)
+    (repo / "plans/a1-course/lessons/lesson-02/plan.md").write_text("# Plan 2\n", encoding="utf-8")
+    (repo / "plans/a1-course/words.tsv").write_text("word\tlesson\nпривіт\t1\n", encoding="utf-8")
+    _git_commit_all(repo, "docs(a1): initial plans (#14500)")
+
+    lesson1 = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson1.parent.mkdir(parents=True, exist_ok=True)
+    lesson1.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    (repo / "plans/a1-course/words.tsv").write_text("word\tlesson\nпривіт\t1\nтак\t1\n", encoding="utf-8")
+    _git_commit_all(repo, "feat(a1): lesson 1 and words update (#14527)")
+
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 25, 11, 0, 0, tzinfo=UTC)
+    pub_dir = ctx.roots.batch_state_dir / "telemetry/events/public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    rev_rec = {
+        "task_id": "rev-lesson-1",
+        "run_nonce": "b" * 32,
+        "status": "done",
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "mode": "read-only",
+        "repo": "public",
+        "pr": 14527,
+    }
+    ev_s = telemetry_emit.settlement_event(rev_rec, now=now)
+    ev_r = telemetry_emit.review_round_event(rev_rec, pr=14527, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=now)
+    (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(ev_s) + "\n" + json.dumps(ev_r) + "\n", encoding="utf-8")
+
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
+    l2 = snap["pages"]["a1/lesson-02"]
+    l2_steps = {s["id"]: s for s in l2["steps"]}
+    assert 14527 not in [pr["number"] for pr in l2["pull_requests"]]
+    assert l2["tasks"] == []
+    assert l2_steps["write"]["status"] == "next"
+    assert l2_steps["review_of_record"]["status"] == "not yet"
+    assert l2["invalid_count"] == 0
+
+
+def test_r1_f3_private_classified_tasks_never_expose_prompts(tmp_path: Path) -> None:
+    """Defect class: private-classified tasks (ticket_source_private, options.data_class, unregistered repo) leak prompt text."""
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.resolved_tasks_dir
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+
+    private_cases = [
+        (
+            "task-priv-ticket",
+            {
+                "task_id": "task-priv-ticket",
+                "repo": "public",
+                "ticket_source_private": True,
+                "page": "bio/oleksa-dovbush",
+                "status": "done",
+                "model": "gpt-6.2-sol",
+            },
+            "SECRET_TICKET_PROMPT_BODY",
+        ),
+        (
+            "task-priv-options-dc",
+            {
+                "task_id": "task-priv-options-dc",
+                "repo": "public",
+                "options": {"data_class": "private-code"},
+                "page": "bio/oleksa-dovbush",
+                "status": "done",
+                "model": "gpt-6.2-sol",
+            },
+            "SECRET_OPTIONS_DC_PROMPT_BODY",
+        ),
+        (
+            "task-priv-unregistered-repo",
+            {
+                "task_id": "task-priv-unregistered-repo",
+                "repo": "unregistered-secret-repo",
+                "page": "bio/oleksa-dovbush",
+                "status": "done",
+                "model": "gpt-6.2-sol",
+            },
+            "SECRET_UNREGISTERED_PROMPT_BODY",
+        ),
+    ]
+    for tid, rec, body in private_cases:
+        _write_json(tasks_dir / f"{tid}.json", rec)
+        (tasks_dir / f"{tid}.prompt").write_text(body, encoding="utf-8")
+
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    dumped = json.dumps(snap, ensure_ascii=False)
+    for _, _, body in private_cases:
+        assert body not in dumped
+    matched_ids = {t["task_id"] for t in snap["pages"]["bio/oleksa-dovbush"]["tasks"]}
+    for tid, _, _ in private_cases:
+        assert tid not in matched_ids
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_error_substr"),
+    [
+        (lambda wf: wf.update({"url_template": "/bad/{slug}/{extra}/"}), "invalid_url_template"),
+        (lambda wf: wf["pages"].update({"title_regex": "no_capture_group"}), "invalid_title_regex"),
+        (lambda wf: wf["pages"].update({"exclude_slugs": "not-a-list"}), "invalid_exclude_slugs"),
+        (lambda wf: wf["steps"][0]["proof"].update({"path": "p/{slug.x}.json"}), "invalid_proof_path"),
+        (
+            lambda wf: wf["steps"][0].update(
+                {"proof": {"kind": "source_check", "path": "s/{slug}.json", "min_checkers": "two"}}
+            ),
+            "invalid_min_checkers",
+        ),
+        (
+            lambda wf: wf["steps"][0].update({"proof": {"kind": "file", "paths": "not-a-list"}}),
+            "invalid_proof_paths",
+        ),
+    ],
+)
+def test_r1_f5_malformed_workflow_or_source_check_isolated_without_aborting_snapshot(
+    tmp_path: Path, mutator: Any, expected_error_substr: str,
+) -> None:
+    """Defect class: one malformed workflow file or non-list source-check field crashes collection for all kinds."""
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    bad_wf: dict[str, Any] = {
+        "schema": "page-workflow.v1",
+        "kind": "badkind",
+        "title": "Bad kind",
+        "url_template": "/badkind/{slug}/",
+        "pages": {
+            "page_file": "p/{slug}.json",
+            "discovery": ["p/{slug}.json"],
+        },
+        "steps": [
+            {
+                "id": "step1",
+                "title": "Step 1",
+                "needs": [],
+                "proof": {"kind": "file", "path": "p/{slug}.json"},
+            }
+        ],
+    }
+    mutator(bad_wf)
+    _write_json(repo / "plans/workflow/badkind.json", bad_wf)
+    # Also write a malformed source-check record with non-list faults/wrote.
+    _write_json(
+        repo / "site/src/data/source-checks/bio/oleksa-dovbush.json",
+        {"checks": [{"checker": "gpt-6.2-sol", "wrote": "not-a-list", "read": 1, "of": 1, "faults": "bad"}]},
+    )
+
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["availability"] == "ok"
+    assert any(k["kind"] == "bio" for k in snap["kinds"])
+    assert any(
+        err["file"] == "badkind.json" and expected_error_substr in err["error"]
+        for err in snap["workflow_errors"]
+    )
+    sc_step = next(s for s in snap["pages"]["bio/oleksa-dovbush"]["steps"] if s["id"] == "source_check")
+    assert sc_step["status"] == "does not count"
+    assert sc_step["reason"] == "invalid_source_check_json"
+
+
+def test_r1_f7_and_f8_repo_scoped_prs_and_git_unavailable_fail_closed(tmp_path: Path) -> None:
+    """Defect class: machinery PR collisions or missing git history produce false done verdicts on content checks."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(repo / "plans/workflow/bio.json", _sample_bio_workflow())
+    _write_json(repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json", {"title": "Олекса Довбуш", "published": True})
+    _git_commit_all(repo, "feat(bio): add page (#350)")
+
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 25, 11, 0, 0, tzinfo=UTC)
+    pub_dir = ctx.roots.batch_state_dir / "telemetry/events/public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    machinery_rev = {
+        "task_id": "rev-machinery-350",
+        "run_nonce": "c" * 32,
+        "status": "done",
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "mode": "workspace-write",
+        "repo": "machinery",
+        "pr": 350,
+    }
+    ev_s = telemetry_emit.settlement_event(machinery_rev, now=now)
+    ev_r = telemetry_emit.review_round_event(machinery_rev, pr=350, reviewed_sha="d" * 40, review_round=1, verdict="APPROVED", now=now)
+    (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(ev_s) + "\n" + json.dumps(ev_r) + "\n", encoding="utf-8")
+
+    snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
+    page = snap["pages"]["bio/oleksa-dovbush"]
+    by_id = {s["id"]: s for s in page["steps"]}
+    assert by_id["review"]["status"] == "missing"
+    assert page["tasks"] == []
+
+    # F8: without .git, check steps cannot verify freshness and must report does not count (git_unavailable).
+    nogit_repo = tmp_path / "nogit"
+    _write_json(nogit_repo / "plans/workflow/bio.json", _sample_bio_workflow())
+    _write_json(nogit_repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json", {"title": "Олекса Довбуш", "published": True})
+    _write_json(
+        nogit_repo / "site/src/data/source-checks/bio/oleksa-dovbush.json",
+        {
+            "checks": [
+                {"checker": "gpt-6.2-sol", "wrote": [], "date": "2026-12-25", "read": 2, "of": 2, "faults": []},
+                {"checker": "claude-opus-5-6", "wrote": [], "date": "2026-12-25", "read": 2, "of": 2, "faults": []},
+            ]
+        },
+    )
+    snap_nogit = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "s2"), repo_root=nogit_repo, now=now)
+    assert snap_nogit["git_available"] is False
+    sc = next(s for s in snap_nogit["pages"]["bio/oleksa-dovbush"]["steps"] if s["id"] == "source_check")
+    assert sc["status"] == "does not count"
+    assert sc["reason"] == "git_unavailable"
