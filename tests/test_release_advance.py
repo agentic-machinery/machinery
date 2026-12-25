@@ -2906,6 +2906,22 @@ def test_deferred_review_start_waits_for_the_next_run_up_to_the_limit(
     assert len(ports.messages) == 1 and "retry in 12.00s" in ports.messages[0][1]
 
 
+@pytest.mark.parametrize("stage", ["adopt", "post_release"])
+def test_zero_admission_wait_stops_on_first_deferral_without_scheduling_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    from lu_machinery.orchestration import dispatch_admission
+
+    monkeypatch.setattr(dispatch_admission, "limits_section", lambda _env: {"release_wait_s": 0.0})
+    ports = _review_ports(tmp_path, monkeypatch, stage, [(os.EX_TEMPFAIL, "dispatch admission deferred")])
+    first = _advance_after(ports, tmp_path, 0)
+    assert (first.status, first.step, first.notified) == ("stopped", f"{stage}_dispatch_review", True)
+    state = json.loads((tmp_path / "state/state.json").read_text(encoding="utf-8"))["releases"]["0.1.134"]
+    assert "retry" not in state
+    second = _advance_after(ports, tmp_path, 5)
+    assert (second.status, second.notified, len(ports.messages)) == ("stopped", False, 1)
+
+
 def test_unreadable_review_checkout_is_tried_once_more_before_the_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

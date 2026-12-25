@@ -78,10 +78,6 @@ CONTENT_AGENT_TYPES = frozenset({"curriculum-orchestrator"})
 FILE_SEP = "\n\n---\n\n"
 BLOCK_OPEN = "<rules-core"
 BLOCK_CLOSE = "</rules-core>"
-# Seeds a first turn where the harness only accepts the core as an initial prompt.
-ACK_PROMPT = (
-    "The rules core above is loaded for this session. Reply only 'Rules core loaded.' and wait for instructions."
-)
 PILLAR_HEADING = re.compile(r"^## (P\d+) — .*$", re.MULTILINE)
 
 _SKILLS = "agents_extensions/shared/skills"

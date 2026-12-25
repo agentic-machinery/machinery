@@ -8,7 +8,6 @@ from lu_machinery.common import github_client, json_depth
 
 # Native AGY admits code and infra review at every risk tier through the reviewer resolver.
 # ACP bridge reviews remain restricted to Ukrainian content.
-GEMINI_REVIEW_PROFILE_CHOICES = ("code", "ukrainian")
 GEMINI_REVIEW_AGENTS = frozenset({"agy", "gemini"})
 GEMINI_CODE_REVIEW_FORBIDDEN = (
     "gemini_code_review_forbidden: this route requires Ukrainian content. "

@@ -70,7 +70,6 @@ PLAYGROUND_PERF_TEST = "tests/test_playground_api_stability.py::test_playground_
 SERIAL_TESTS = (PLAYGROUND_PERF_TEST,)
 # Identical expression everywhere the required gate collects or filters.
 REQUIRED_MARKEXPR = "not atlas_release and not slow"
-SLOW_MARKEXPR = "slow and not atlas_release"
 COMMON_ARGS = (
     "tests/",
     f"--deselect={PLAYGROUND_PERF_TEST}",

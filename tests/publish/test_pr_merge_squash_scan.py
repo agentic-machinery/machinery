@@ -20,7 +20,7 @@ _UNVERIFIABLE_RECORDER = (
 
 
 def enqueue_transport(writes, *, state="CLEAN", draft=False, priority=False, head=HEAD, queued=False, outcome="queued",
-                      queue=True, subject="Safe change", body="Safe change description"):
+                      queue=True, subject="Safe change", body="Safe change description", hold_fields=None):
     """Stub GitHub reads, recording every write including legacy merge commands.
 
     ``outcome`` is what a successful enqueue leaves on GitHub: ``queued``, ``armed``
@@ -49,6 +49,12 @@ def enqueue_transport(writes, *, state="CLEAN", draft=False, priority=False, hea
                 after["autoMergeRequest"] = {"enabledAt": "2026-11-10T00:00:00Z"} if outcome == "armed" else None
                 value = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"position": 1}}}}
             else:
+                if "viewerMergeHeadlineText" in payload["query"]:
+                    labels = pull["labels"]
+                    pull.update(title="Change", labels={
+                        "nodes": labels, "totalCount": len(labels), "pageInfo": {"hasNextPage": False},
+                    })
+                    pull.update(hold_fields or {})
                 value = {"data": {"repository": {"pullRequest": pull}}}
         elif args[:4] == ["gh", "api", "--method", "GET"]:
             value = {"login": "fleet"} if args[4].startswith("user") else [[]]
@@ -86,6 +92,29 @@ def test_non_ready_pr_cannot_arm_auto_merge(queue_publisher, capsys, priority, s
     ) == 2
     assert reason in capsys.readouterr().err
     assert writes == []
+
+
+@pytest.mark.parametrize("queue", [True, False])
+@pytest.mark.parametrize("fields,code", [
+    ({"labels": {"nodes": [{"name": "HoLd"}], "totalCount": 1, "pageInfo": {"hasNextPage": False}}}, "PR_ON_HOLD"),
+    ({"title": "Work [needs operator go]"}, "PR_ON_HOLD"),
+    ({"title": None}, "PR_HOLD_UNKNOWN"),
+    ({"labels": None}, "PR_HOLD_UNKNOWN"),
+    ({"labels": {"nodes": []}}, "PR_HOLD_UNKNOWN"),
+    ({"labels": {"nodes": [], "totalCount": 1, "pageInfo": {"hasNextPage": False}}}, "PR_HOLD_UNKNOWN"),
+    ({"labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": True}}}, "PR_HOLD_UNKNOWN"),
+    ({"labels": {"nodes": [None], "totalCount": 1, "pageInfo": {"hasNextPage": False}}}, "PR_HOLD_UNKNOWN"),
+])
+def test_held_or_unreadable_pr_cannot_land_with_explicit_squash_text(queue_publisher, capsys, queue, fields, code):
+    """A hold added after green checks must block both squash and enqueue even with caller-supplied text."""
+    writes = []
+    result = publisher.main(
+        ["pr-merge", "--repo", "unit/public", "--number", "1", "--match-head", HEAD,
+         "--subject", "Clean", "--body", "Clean"],
+        runner=enqueue_transport(writes, queue=queue, hold_fields=fields),
+    )
+    assert writes == []
+    assert result == 2 and code in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("jump", [False, True])

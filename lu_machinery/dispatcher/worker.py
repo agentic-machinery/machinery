@@ -4346,7 +4346,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     stdout_path, stderr_path = store.name_stream_logs(record, path)
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
-        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))):
+        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))) or _client_cancel_marked():
             cancel_requested = True  # only ever set: a signal may set it during the look
         checkpoint()
         try:
@@ -5370,20 +5370,32 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
         time.sleep(max(0.0, sleep_s))
 
 
-def _mark_client_cancel(task_id: str, run_nonce: str) -> None:
-    """Persist an explicit per-run client-cancellation marker before signalling SIGTERM."""
+def _mark_client_cancel(task_id: str, run_nonce: str) -> dict | None:
+    """Mark the run before signalling and return its state at the mark, serialized with PID publication."""
     path = store.record_path(task_id)
     with store.task_state_lock(path):
         current = store.read(task_id, run_nonce, missing_ok=True)
         if isinstance(current, dict) and current.get("status") in store.ACTIVE:
             current[store.CLIENT_CANCEL_NONCE_KEY] = run_nonce
             store.replace(current, path, require_existing=True)
+        return current
 
 
 def cancel(task_id: str, nonce: str | None = None) -> dict:
+    from lu_machinery.orchestration.dispatch_admission import is_admission_hold_record
+
     record = _observe(store.read(task_id, nonce))
     if record.get("schema_version") != 2:
         raise ValueError("legacy task cancellation belongs to its original supervisor")
+    if record["status"] in store.ACTIVE and is_admission_hold_record(record):
+        # Serialize with PID publication. The store carries this mark across both the prompt
+        # and supervisor writes. Never signal the dispatcher, which still owns setup and cleanup.
+        current = _mark_client_cancel(task_id, record["run_nonce"])
+        if current is None:
+            raise ValueError("task not found")
+        if is_admission_hold_record(current):
+            return current
+        record = current
     if record["status"] in store.ACTIVE:
         if _placed_server(record):
             path = store.record_path(task_id)

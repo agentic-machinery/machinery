@@ -202,7 +202,7 @@ function laneRow(name, chooser, counts, laneRows = null) {
     stage("Admission: host and pool limits", `${admittedCount} <small class="ok">admitted</small>`, admissionSplit(adm),
       checked ? "" : "unchecked"),
     stage("Ran", `${liveCount} <small>running or starting</small>`,
-      counts.substitutions ? `<a class="warn" href="#decisions" data-outcome="substituted">${counts.substitutions} ran another model</a>` : "no substitutions recorded"),
+      counts.substitutions ? `<a class="warn" href="#decisions" data-outcome="substituted" data-decision-key="${escapeHtml(name)}">${counts.substitutions} ran another model</a>` : "no substitutions recorded"),
   ].join("");
 }
 
@@ -269,7 +269,8 @@ function workCell(row) {
   if (row.task_id) meta.push(`task ${escapeHtml(row.task_id)}`);
   else if (!row.ticket) meta.push('<span class="muted">id withheld</span>');
   meta.push(when);
-  return `${escapeHtml(desc)}<span class="why">${meta.join(" · ")}</span>`;
+  const key = JSON.stringify([row.task_id, row.started_at]);
+  return `${escapeHtml(desc)}<span class="why" data-decision-key="${escapeHtml(key)}">${meta.join(" · ")}</span>`;
 }
 
 function decisionRow(row) {

@@ -62,7 +62,8 @@ def transport(calls, *, subject="clean (#1)", body="* clean", queue=True, head=H
                 value = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"position": 1}}}}
             else:
                 value = {"data": {"repository": {"pullRequest": {
-                    **pull, "headRefOid": head if "viewerMergeHeadlineText" in payload["query"] else HEAD
+                    **pull, "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
+                    "headRefOid": head if "viewerMergeHeadlineText" in payload["query"] else HEAD
                 }}}}
         else:
             raise AssertionError(args)

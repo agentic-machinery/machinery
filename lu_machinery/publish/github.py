@@ -32,6 +32,7 @@ from lu_machinery.ci.pr_issue_link import ISSUE_LINK_RE as _ISSUE_LINK_RE
 from lu_machinery.ci.pr_issue_link import _markdown_parser, classify_compare_files, has_inline_card
 from lu_machinery.ci.pr_issue_link import markdown_prose as _markdown_prose
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.pr_hold import on_hold
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.guardrails.worktree_containment import NotAGitRepositoryError, resolve_main_root_without_git
@@ -645,13 +646,14 @@ def merge_readiness_runner(runner=None):
 
 SQUASH_TEXT_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
-    "pullRequest(number:$number){id headRefOid isMergeQueueEnabled "
+    "pullRequest(number:$number){id headRefOid isMergeQueueEnabled title "
+    "labels(first:100){totalCount pageInfo{hasNextPage} nodes{name}} "
     "viewerMergeHeadlineText(mergeType:SQUASH) viewerMergeBodyText(mergeType:SQUASH)}}}"
 )
 
 
 def _squash_text(gh_repo, fields, dest, temp, runner, cwd, environment):
-    """Read GitHub's default squash subject and body for the pinned head."""
+    """Check holds and read squash defaults together for every landing, including recovery."""
     owner, name = gh_repo.split("/", 1)
     query = temp / "squash-text.json"
     variables = {"owner": owner, "name": name, "number": fields["number"]}
@@ -684,6 +686,23 @@ def _squash_text(gh_repo, fields, dest, temp, runner, cwd, environment):
         raise
     except Exception:
         raise gate.PublishBlocked("OPSEC: merge refused: squash text unverifiable.") from None
+    # A missing or truncated connection cannot establish the absence of a hold.
+    labels = pull.get("labels")
+    if (
+        not isinstance(labels, dict)
+        or not isinstance(labels.get("pageInfo"), dict)
+        or labels["pageInfo"].get("hasNextPage") is not False
+        or not isinstance(labels.get("nodes"), list)
+        or type(labels.get("totalCount")) is not int
+        or labels["totalCount"] != len(labels["nodes"])
+        or (held := on_hold(pull)) is None
+    ):
+        raise gate.PublishBlocked("PR_HOLD_UNKNOWN: merge refused, cannot verify PR title and complete labels.")
+    if held:
+        raise gate.PublishBlocked(
+            "PR_ON_HOLD: merge refused. Ask whoever placed the hold to clear it with pr-edit "
+            "--remove-labels LABEL or --title TITLE after resolution. Operator holds require operator approval."
+        )
     return {"subject": subject, "body": body, "queue": pull["isMergeQueueEnabled"], "id": pull["id"]}
 
 
@@ -7785,6 +7804,23 @@ def _parse_args(argv):
                 "  2 invalid input, preflight refusal, publishing refusal or transport error; 75 rate-limit refusal.\n"
                 "Related: docs/dev/agent-public-text.md; read run; read jobs; run-cancel."
             )
+        if verb == "pr-merge":
+            sub.description = (
+                "Enqueue an approved pull request or squash it directly when the queue is off.\n"
+                "Use after review and CI pass. A hold or unverifiable title or labels blocks landing."
+            )
+            sub.formatter_class = argparse.RawDescriptionHelpFormatter
+            sub.epilog = (
+                "Example:\n"
+                f"  .venv/bin/python -m {_PUBLISHER} pr-merge --repo unit/public --number 42 "
+                "--match-head 0123456789abcdef0123456789abcdef01234567 --expect-queue true\n"
+                "Outputs: enqueues or merges the checked head. Confirm MERGED separately.\n"
+                "  Holds include the labels hold, blocked, do-not-merge and needs-operator-go,\n"
+                "  and the title markers [hold] and [needs operator go]. Only the person who\n"
+                "  placed a hold should clear it with pr-edit after resolving it.\n"
+                "Exit codes: 0 success, 1 GitHub failure, 2 invalid input or refusal, 75 rate limit.\n"
+                "Related: read queue-status, pr-edit, pr-dequeue, run-rerun, #3166."
+            )
         if verb == "run-rerun":
             sub.description = (
                 "Rerun failed jobs in an existing GitHub Actions run or recover eligible whole PR runs.\n"
@@ -7814,7 +7850,8 @@ def _parse_args(argv):
                 "  spends the allowance once and reruns the failed jobs of all of them, or refuses all if one is unproven.\n"
                 "  A completed cancelled merge_group run of the configured CI workflow with no failing job or step and\n"
                 "  no ci-queue-candidate artifact recovers instead through the same one-per-head allowance by enqueueing\n"
-                "  once at the approved PR head after the merge-readiness gates pass and the posted evidence carries\n"
+                "  once at the approved PR head. A hold or unreadable title or labels blocks re-enqueue before\n"
+                "  spending the allowance. The merge-readiness gates must pass and the posted evidence must carry\n"
                 "  diagnosis=\"infrastructure\" and undermines_approval=false (when still queued, it refuses with\n"
                 "  RECOVERY_STILL_QUEUED without consuming the allowance so the owner can run pr-dequeue manually).\n"
                 "  An unclassified run lookup failure stays RECOVERY_LOOKUP_UNKNOWN, sends no write and consumes no allowance.\n"
@@ -8131,6 +8168,15 @@ def _parse_args(argv):
                         "Required Actions run ID from /actions/runs/<RUN_ID> (e.g. 12345678901), "
                         "not a PR number; no default"
                     ),
+                }[key]
+            if verb == "pr-merge" and key not in {"expect_queue", "recovery_run_id"}:
+                kwargs["help"] = {
+                    "repo": "Repository owner/name, e.g. unit/public. Defaults to GH_REPO or Git origin",
+                    "number": "Required pull request number, e.g. 42",
+                    "subject": "Direct squash subject, defaults to GitHub's headline",
+                    "body": "Direct squash body text, defaults to GitHub's body",
+                    "body_file": "Read the body from a file, e.g. message.md, instead of --body",
+                    "match_head": "Reviewed 40-digit commit SHA, defaults to the current PR head",
                 }[key]
             if verb == "pr-merge" and key == "expect_queue":
                 kwargs["help"] = (

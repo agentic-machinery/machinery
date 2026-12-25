@@ -59,7 +59,6 @@ _PARAMETERS_CACHE_LOCK = threading.Lock()
 _PARAMETERS_CACHE_KEY: tuple[Any, ...] | None = None
 _PARAMETERS_CACHE_VALUE: dict[str, Any] | None = None
 SCHEMA_VERSION = 6
-DB_DIRECTORY = state_paths.REVIEW_FINDINGS_PARTS
 LEVEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 
 VERDICTS = ("APPROVE", "REVISE", "REJECTED", "FAILED")
@@ -67,7 +66,6 @@ ROLES = ("first", "second")
 SETTLE_KINDS = ("unsupported_by_source", "second_seat_disagreement")
 MOOT_SUPERSEDED = "moot_superseded"
 SEAT_OUTCOMES = ("supported_defect", "refuted", "source_conflict", "unresolved")  # what the settle seat may decide
-SETTLE_OUTCOMES = (*SEAT_OUTCOMES, MOOT_SUPERSEDED)  # ``moot_superseded`` is written only by ``record``
 OPERATOR_OUTCOMES = frozenset({"source_conflict", "unresolved"})
 BUDGET_FIELDS = ("revise_rounds", "regenerations", "review_failures")
 PLAN_LESSON_N = 0  # the budgets row of a module's plan review
