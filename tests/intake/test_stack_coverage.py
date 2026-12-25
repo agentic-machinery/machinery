@@ -78,6 +78,7 @@ def test_coverage_guard_fails_on_newly_added_unmapped_pin_tool_or_role(tmp_path:
 
 
 def test_watch_config_and_inventory_cannot_disagree_on_new_or_invalid_feeds(tmp_path: Path) -> None:
+    """Defect class: stack_inventory maps a watch differently from cli_watch or treats an invalid release_watch as mapped."""
     config = tmp_path / "lu_machinery" / "config"
     config.mkdir(parents=True)
     (config / "stack_pins.yaml").write_text(
