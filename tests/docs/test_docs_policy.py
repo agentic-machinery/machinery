@@ -547,3 +547,17 @@ def test_numbers_only_trailer_cannot_waive_unchanged_document(repo, capsys):
     write(repo, "app.py", "print(30)")
     commit(repo, "explain\n\nDoc-Impact: numbers only (longer waiting period)")
     assert "manual.md" in str(check(repo, capsys)["errors"])
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("As of 1st May 2026 run hourly.", "As of 2nd May 2026 run hourly."),
+    ("This page was\nlast verified on 1 May.", "This page was last\nverified on 25 December."),
+    ("This page was\nlast verified on 1 May.", "This page was last\nverified on 1 May."),
+])
+def test_ordinal_and_wrapped_verification_cannot_substitute_for_a_document_edit(repo, capsys, before, after):
+    write(repo, "manual.md", before)
+    baseline(repo)
+    write(repo, "app.py", "print('second')")
+    write(repo, "manual.md", after)
+    commit(repo)
+    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
