@@ -121,8 +121,8 @@ def prepared_env(tmp_path, monkeypatch):
     monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
     spawned: list[SimpleNamespace] = []
 
-    def fake_spawn(cmd, **_kwargs):
-        proc = SimpleNamespace(pid=os.getpid(), stdin=_Pipe(), cmd=list(cmd))
+    def fake_spawn(cmd, **kwargs):
+        proc = SimpleNamespace(pid=os.getpid(), stdin=_Pipe(), cmd=list(cmd), env=dict(kwargs.get("env") or {}))
         spawned.append(proc)
         return proc, None
 
@@ -556,3 +556,221 @@ def test_cli_prepared_flags_keep_advisory_binding_unchanged_and_refuse_disallowe
             public_card="agentic-machinery/machinery#3584",
             job_kind="fact_gathering",
         )
+
+
+def test_status_wait_and_rows_follow_launched_prepared_job_through_running_to_done_without_another_sweep(prepared_env):
+    """Defect class (F1): stale .prepared shadows answered task record so status stays prepared and wait never finishes."""
+    item = _hand_in(task_id="prep-follow", brief=b"Card: #3584\n\nFollow lifecycle.")["ticket"]
+    snap = _budget({"codex:b": _pool_row("codex:b", used=20.0, reset_hours=20.0, projected_expire_pct=60.0)})
+    rel = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    nonce = rel["released"][0]["run_nonce"]
+    [ticket] = queue.tickets()
+
+    # Supervisor launches with a live PID (no provider_started_at yet) and waiter exits.
+    rec = {
+        "schema_version": 2, "task_id": "prep-follow", "run_nonce": nonce, "status": "running",
+        "server": "main", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
+        "pid": os.getpid(), "provider_pgid": None, "provider_started_at": None, "usage": None,
+        "started_at": store.now(),
+    }
+    store._write(store.record_path("prep-follow"), rec, exclusive=True)
+    (prepared_env.tasks / queue.DIRECTORY / f"{item['key']}.json").unlink()
+    assert prepared_work.after_waiter_exit(ticket, now=NOW, notify_fn=prepared_env.notify) == "active"
+    assert len(prepared_work.list_prepared()) == 1  # .prepared stays until provider_started_at
+
+    # Even with .prepared still on disk, find(), rows() and taken() defer to the answered record.
+    assert queue.find("prep-follow", nonce) is None
+    assert queue.taken("prep-follow") is False
+    assert all(row["task_id"] != "prep-follow" for row in queue.rows(prepared_env.tasks))
+
+    # Advance to provider_started_at and done WITHOUT another sweep -> worker.wait sees done immediately.
+    rec.update(provider_started_at=store.now(), status="done", finished_at=store.now(), duration_s=12)
+    store.replace(rec)
+    waited_rec, rc = worker.wait("prep-follow", nonce=nonce, timeout=1.0, poll_interval=0.05)
+    assert rc == 0 and waited_rec["status"] == "done"
+
+
+def test_consecutive_sweeps_subtract_prior_unobserved_releases_and_claimed_scopes(prepared_env):
+    """Defect class (F2): separate sweeps forget earlier releases, overshooting pool budget and overlapping owned paths."""
+    snap = _budget({
+        "codex:b": _pool_row("codex:b", verdict="too_slow", used=40.0, reset_hours=60.0, projected_expire_pct=5.0, full_speed=False),
+    }, generated_at=NOW)
+
+    # Hand in and sweep five 2-hour jobs (4% each) one at a time -> only 1 releases against the 5% budget.
+    released_total: list[str] = []
+    for idx in range(5):
+        _hand_in(
+            task_id=f"prep-seq-{idx}",
+            brief=f"Card: #3584\n\nSeq job {idx}.\n".encode(),
+            owned_paths=[f"lu_machinery/dispatcher/seq_{idx}.py"],
+            max_duration_s=7200,
+        )
+        rep = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+        released_total.extend(r["task_id"] for r in rep["released"])
+    assert released_total == ["prep-seq-0"]
+
+    # Even after job 0 starts (deleting its .prepared) before snapshot refreshes, a subsequent sweep still counts it.
+    first_nonce = prepared_work.find_prepared("prep-seq-0")["run_nonce"]
+    store._write(
+        store.record_path("prep-seq-0"),
+        {
+            "schema_version": 2, "task_id": "prep-seq-0", "run_nonce": first_nonce, "status": "running",
+            "server": "main", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
+            "pid": os.getpid(), "provider_started_at": _utc_str(NOW + timedelta(seconds=10)),
+            "started_at": _utc_str(NOW + timedelta(seconds=5)), "hard_timeout_s": 7200,
+            "account_choice": {"chosen": "b-sub", "source": "explicit", "reason": "prepared expiring codex:b"},
+        },
+        exclusive=True,
+    )
+    rep_after_start = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW + timedelta(seconds=20), notify_fn=prepared_env.notify)
+    assert rep_after_start["released"] == []
+
+    # Separate sweeps also respect claimed owned paths of still-active waiters.
+    snap_plenty = _budget({"codex:b": _pool_row("codex:b", verdict="too_slow", used=20.0, reset_hours=60.0, projected_expire_pct=60.0, full_speed=False)})
+    _hand_in(task_id="prep-ov-1", brief=b"Card: #3584\n\nOverlap 1.", owned_paths=["lu_machinery/dispatcher/shared.py"])
+    rep_ov1 = prepared_work.sweep(budget=snap_plenty, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    assert "prep-ov-1" in [r["task_id"] for r in rep_ov1["released"]]
+    _hand_in(task_id="prep-ov-2", brief=b"Card: #3584\n\nOverlap 2.", owned_paths=["lu_machinery/dispatcher/shared.py"])
+    rep_ov2 = prepared_work.sweep(budget=snap_plenty, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    assert rep_ov2["released"] == []
+    assert any(s["task_id"] == "prep-ov-2" and s["reason"] == "owned_path_overlap" for s in rep_ov2["skipped"])
+
+
+def _utc_str(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def test_prepared_waiter_strips_sweeper_run_identity_so_parent_linkage_is_clean(prepared_env, monkeypatch):
+    """Defect class (F3): waiter inherits sweeper's task id/trace/turn env and attaches job to an unrelated parent."""
+    _hand_in(task_id="prep-env-clean", submitter="seat-B")
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-of-seat-A")
+    monkeypatch.setenv("TRACEPARENT", "00-" + "a" * 32 + "-" + "b" * 16 + "-01")
+    monkeypatch.setenv("LU_TURN_NONCE", "c" * 32)
+    monkeypatch.setenv("LU_RUN_ID", "run-123")
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-123")
+
+    snap = _budget({"codex:b": _pool_row("codex:b", used=20.0, reset_hours=20.0, projected_expire_pct=60.0)})
+    rep = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    assert len(rep["released"]) == 1
+    spawned_env = prepared_env.spawned[0].env
+    assert spawned_env and "PATH" in spawned_env
+    for forbidden in ("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "TRACEPARENT", "LU_TURN_NONCE", "LU_RUN_ID", "CLAUDE_SESSION_ID"):
+        assert forbidden not in spawned_env
+    # Under the cleaned waiter environment, cli._parent_linkage produces no foreign parent.
+    with monkeypatch.context() as mp:
+        for key in list(os.environ):
+            if key not in spawned_env:
+                mp.delenv(key, raising=False)
+        assert cli._parent_linkage("prep-env-clean") == {}
+
+
+def test_live_owned_path_overlap_defers_release_and_raced_overlap_refusal_never_burns_retries(prepared_env):
+    """Defect class (F4): ordinary owned-path contention burns crash retries and deletes prepared work before deadline."""
+    # 1) Live active writer on the same path causes sweep() to skip release without spawning.
+    store._write(
+        store.record_path("live-writer"),
+        {
+            "schema_version": 2, "task_id": "live-writer", "run_nonce": "a" * 32, "status": "running",
+            "server": "main", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
+            "repo": "machinery", "owned_paths": ["lu_machinery/dispatcher/prepared_work.py"],
+            "pid": os.getpid(), "started_at": store.now(),
+        },
+        exclusive=True,
+    )
+    item = _hand_in(task_id="prep-contend", owned_paths=["lu_machinery/dispatcher/prepared_work.py"])["ticket"]
+    snap = _budget({"codex:b": _pool_row("codex:b", used=20.0, reset_hours=20.0, projected_expire_pct=60.0)})
+    rep = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    assert rep["released"] == [] and prepared_env.spawned == []
+    assert any(s["task_id"] == "prep-contend" and s["reason"] == "owned_path_overlap" for s in rep["skipped"])
+
+    # Remove the live writer so a raced owned_path_overlap_refused can be simulated across 4 rounds.
+    store.record_path("live-writer").unlink()
+    for _ in range(4):
+        rel = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+        assert len(rel["released"]) == 1
+        tid, nonce = rel["released"][0]["task_id"], rel["released"][0]["run_nonce"]
+        (prepared_env.tasks / queue.DIRECTORY / f"{item['key']}.json").unlink()
+        store._write(
+            store.record_path(tid),
+            {
+                "schema_version": 2, "task_id": tid, "run_nonce": nonce, "status": "failed",
+                "server": "main", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
+                "pid": None, "provider_pgid": None, "provider_started_at": None, "usage": None,
+                "never_started_reason": "setup", "error": "owned_path_overlap_refused: live-writer holds path",
+                "started_at": store.now(), "finished_at": store.now(),
+            },
+            exclusive=True,
+        )
+    # After 4 overlap races, attempts is still 0 and the prepared job is NOT deleted.
+    prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    [still_there] = prepared_work.list_prepared()
+    assert still_there["attempts"] == 0 and still_there["task_id"] == "prep-contend"
+
+
+@pytest.mark.parametrize(
+    "extra_flag",
+    [
+        ["--pinned-head", "a" * 40],
+        ["--base", "origin/release"],
+        ["--verify-command", "pytest -q"],
+        ["--output-schema", "code-review-findings.v1"],
+        ["--silence-timeout", "120"],
+        ["--full-checkout"],
+        ["--sparse-include", "lu_machinery/"],
+        ["--input-from-task", "src:" + "a" * 32],
+        ["--claude-account", "a"],
+        ["--pr", "3599"],
+        ["--branch", "agy/feature"],
+        ["--server", "peer1"],
+        ["--worktree", "/tmp/custom-tree"],
+    ],
+)
+def test_hand_in_allowlist_refuses_unsupported_cli_options(prepared_env, extra_flag):
+    """Defect class (F5): hand-in silently accepts options that _launch_argv() drops at launch."""
+    parsed = cli.build_parser().parse_args([
+        "dispatch", "--agent", "codex", "--model", CURRENT_SOL, "--mode", "read-only",
+        "--job-kind", "fact_gathering", "--task-card", "#3584",
+        "--when", "expiring", "--deadline", DEADLINE, "--prompt", "Read it.",
+        *extra_flag,
+    ])
+    with pytest.raises(ValueError, match="prepared_work_refused"):
+        prepared_work.handle_cli_hand_in(
+            parsed,
+            agent="codex",
+            repo_info={"key": "machinery", "github": "agentic-machinery/machinery"},
+            task_id="prep-bad-opt",
+            brief_bytes=b"Read it.",
+            raw_argv=[],
+            public_card="agentic-machinery/machinery#3584",
+            job_kind="fact_gathering",
+        )
+
+
+def test_held_prepared_job_expires_past_deadline_without_overwriting_uncertain_record(prepared_env):
+    """Defect class (F6): a held prepared job ignores its deadline and stays on disk forever."""
+    item = _hand_in(task_id="prep-held-exp", submitter="claude-cto", deadline=DEADLINE)["ticket"]
+    snap = _budget({"codex:b": _pool_row("codex:b", used=20.0, reset_hours=20.0, projected_expire_pct=60.0)})
+    rel = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    nonce = rel["released"][0]["run_nonce"]
+    (prepared_env.tasks / queue.DIRECTORY / f"{item['key']}.json").unlink()
+    store._write(
+        store.record_path("prep-held-exp"),
+        {
+            "schema_version": 2, "task_id": "prep-held-exp", "run_nonce": nonce, "status": "failed",
+            "server": "peer1", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
+            "pid": 12345, "provider_started_at": None, "usage": {"input_tokens": 10},
+            "started_at": store.now(), "finished_at": store.now(),
+        },
+        exclusive=True,
+    )
+    rep_held = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+    assert any(r["outcome"] == "held" for r in rep_held["reconciled"])
+    assert len(prepared_work.list_prepared()) == 1
+
+    # Past deadline -> .prepared is removed, submitter is notified, and the uncertain record stays intact.
+    expired = prepared_work.expire_due(now=NOW + timedelta(hours=25), notify_fn=prepared_env.notify)
+    assert expired == ["prep-held-exp"]
+    assert prepared_work.list_prepared() == []
+    rec = store.read("prep-held-exp")
+    assert rec["status"] == "failed" and rec["usage"] == {"input_tokens": 10}
+    assert any("deadline" in body and "prep-held-exp" in body for _rcpt, body, _k in prepared_env.notices)

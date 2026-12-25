@@ -2,10 +2,10 @@
 
 One store, no new service: each prepared job is one private (``0600``) ``<key>.prepared`` file
 inside ``<tasks_dir>/admission-queue/``, invisible to ``queue.tickets()`` (``*.json``) and older
-waiters. ``sweep()`` runs at hand-in and on the ten-minute quota-history timer, checking the single
-shared account verdict (:mod:`lu_machinery.dispatcher.pool_pace`) and the four overshoot/safety
-limits before releasing matching jobs into ordinary ``queue.py`` tickets launched by the existing
-detached waiter.
+waiters. ``sweep()`` runs at hand-in and via ``python -m lu_machinery.dispatcher.prepared_work sweep``
+(the ten-minute quota-history timer connects in PR 2), checking the single shared account verdict
+(:mod:`lu_machinery.dispatcher.pool_pace`) and the four overshoot/safety limits before releasing
+matching jobs into ordinary ``queue.py`` tickets launched by the existing detached waiter.
 """
 
 from __future__ import annotations
@@ -155,9 +155,18 @@ def view(item: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def has_answered_record(item: Mapping[str, Any], *, tasks: Path | None = None) -> bool:
+    """True once the prepared item's current attempt has an answered task record (pid or terminal status)."""
+    current_id = str(item.get("current_task_id") or item["task_id"])
+    record = store.read(current_id, str(item["run_nonce"]), missing_ok=True, tasks_root=tasks)
+    return queue._answered(record)
+
+
 def find_view(task_id: str, run_nonce: str | None = None, *, tasks: Path | None = None) -> dict[str, Any] | None:
     item = find_prepared(task_id, run_nonce, tasks=tasks)
-    return None if item is None else view(item)
+    if item is None or has_answered_record(item, tasks=tasks):
+        return None
+    return view(item)
 
 
 def read_verified_brief(item: Mapping[str, Any]) -> bytes:
@@ -728,27 +737,52 @@ def _reconcile_item_locked(
                 )
                 _unlink_prepared(item)
                 return "permanent_refusal"
-            attempts = int(item.get("attempts", 0)) + 1
-            if attempts >= MAX_UNSPAWNED_RETRIES:
-                _notify_once(
-                    item,
-                    f"exhausted:{task_id}",
-                    f"Prepared work {task_id} failed to start after {attempts} unspawned attempts; stopping.",
-                    notify=notify,
-                )
-                _unlink_prepared(item)
-                return "retries_exhausted"
-            # Retryable unspawned failure/crash: mint a fresh nonce (and suffixed task_id if old ID is spent).
+            is_overlap_race = "owned_path_overlap_refused" in str(record.get("error") or "")
+            attempts = int(item.get("attempts", 0))
+            if not is_overlap_race:
+                attempts += 1
+                if attempts >= MAX_UNSPAWNED_RETRIES:
+                    _notify_once(
+                        item,
+                        f"exhausted:{task_id}",
+                        f"Prepared work {task_id} failed to start after {attempts} unspawned attempts; stopping.",
+                        notify=notify,
+                    )
+                    _unlink_prepared(item)
+                    return "retries_exhausted"
+            # Retryable unspawned failure/crash (or raced owned-path overlap): mint a fresh nonce.
             next_nonce = uuid.uuid4().hex
             next_id = current_id
             if is_unspawned_terminal_record(record):
                 with contextlib.suppress(OSError, ValueError):
                     worker.retire_unspawned_run(record)
             if store.read(next_id, missing_ok=True) is not None:
-                next_id = f"{task_id}-r{attempts + 1}"
-            item.update(attempts=attempts, current_task_id=next_id, run_nonce=next_nonce, active_ticket_file=None)
+                suffix_n = attempts + 1
+                while store.read(f"{task_id}-r{suffix_n}", missing_ok=True) is not None:
+                    suffix_n += 1
+                next_id = f"{task_id}-r{suffix_n}"
+            item.update(
+                attempts=attempts,
+                current_task_id=next_id,
+                run_nonce=next_nonce,
+                active_ticket_file=None,
+                released_pool=None,
+                released_est_pct=None,
+                released_at=None,
+            )
             _save_prepared(item)
         else:
+            deadline = _moment(item.get("deadline"))
+            if deadline is None or now >= deadline:
+                _notify_once(
+                    item,
+                    f"expired:{task_id}",
+                    f"Prepared work {task_id} reached its deadline ({item.get('deadline')}) while held on an "
+                    "uncertain attempt and expired.",
+                    notify=notify,
+                )
+                _unlink_prepared(item)
+                return "expired"
             reason = f"uncertain_attempt:{current_id}:{record.get('status')}"
             item["held_reason"] = reason
             _notify_once(
@@ -767,16 +801,17 @@ def _reconcile_item_locked(
         active_ticket = queue._load(queue.directory() / active_file, item["run_nonce"])
         if active_ticket is not None and queue._alive(active_ticket):
             return "active"
-        item["active_ticket_file"] = None
+        item.update(active_ticket_file=None, released_pool=None, released_est_pct=None, released_at=None)
         _save_prepared(item)
 
     deadline = _moment(item.get("deadline"))
     if deadline is None or now >= deadline:
-        _record_terminal_unstarted(
-            item,
-            status="cancelled",
-            error="prepared_deadline_expired: deadline passed before an eligible expiring account started the job",
-        )
+        if not item.get("held_reason"):
+            _record_terminal_unstarted(
+                item,
+                status="cancelled",
+                error="prepared_deadline_expired: deadline passed before an eligible expiring account started the job",
+            )
         _notify_once(
             item,
             f"expired:{task_id}",
@@ -803,7 +838,42 @@ def expire_due(*, now: datetime | None = None, notify_fn: NotifyFn | None = None
     return expired
 
 
-def _release_to_waiter_locked(item: dict[str, Any], pool_id: str, brief: bytes, *, now: datetime) -> dict[str, Any]:
+_PREPARED_STRIPPED_ENV = frozenset({
+    "LEARN_UKRAINIAN_DISPATCH_TASK_ID",
+    "LEARN_UKRAINIAN_RUN_NONCE",
+    "LEARN_UKRAINIAN_DISPATCH_RUN_NONCE",
+    "LU_DISPATCH_RUN_NONCE",
+    "LU_PLACED_LAUNCH",
+    "LU_PLACED_WORKTREE",
+    "LU_ADMISSION_TICKET",
+    "TRACEPARENT",
+    "TRACESTATE",
+    "LU_RUN_ID",
+    "LU_SESSION_ID",
+    "LU_TELEMETRY_SOURCE",
+    "SESSION_HANDOFF_AGENT",
+    "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "LU_TURN_NONCE",
+    "LU_PARENT_TASK_ID",
+    "LU_PARENT_RUN_NONCE",
+})
+
+
+def _prepared_waiter_env() -> dict[str, str]:
+    """Environment for a prepared waiter: drop the sweeper's run, turn, trace, and session identity."""
+    return {key: val for key, val in os.environ.items() if key not in _PREPARED_STRIPPED_ENV}
+
+
+def _release_to_waiter_locked(
+    item: dict[str, Any],
+    pool_id: str,
+    brief: bytes,
+    *,
+    now: datetime,
+    est_use_pct: float,
+) -> dict[str, Any]:
     """Create the ordinary ``admission-queue/<key>.json`` ticket and spawn the existing waiter. Under ``queue._locked()``."""
     from lu_machinery.dispatcher.worker import _identity
     from lu_machinery.orchestration import dispatch_admission
@@ -852,7 +922,7 @@ def _release_to_waiter_locked(item: dict[str, Any], pool_id: str, brief: bytes, 
         "cwd": item["cwd"],
         "brief": base64.b64encode(brief).decode("ascii"),
     }).encode("utf-8")
-    process = queue._spawn(ticket)
+    process = queue._spawn(ticket, env=_prepared_waiter_env())
     ticket.update(pid=process.pid, process_start=_identity(process.pid))
     queue._save(ticket)
     try:
@@ -862,6 +932,9 @@ def _release_to_waiter_locked(item: dict[str, Any], pool_id: str, brief: bytes, 
         (queue.directory() / ticket_file).unlink(missing_ok=True)
         raise
     item["active_ticket_file"] = ticket_file
+    item["released_pool"] = pool_id
+    item["released_est_pct"] = round(float(est_use_pct), 4)
+    item["released_at"] = _utc(now)
     _save_prepared(item)
     return ticket
 
@@ -888,6 +961,70 @@ def _rank_pool(info: Mapping[str, Any]) -> tuple[int, float, float, str]:
     )
 
 
+def _seed_unobserved_releases(
+    active_items: Sequence[Mapping[str, Any]],
+    started_items: Sequence[Mapping[str, Any]],
+    snap_generated_at: datetime | None,
+) -> tuple[dict[str, int], dict[str, float], list[tuple[str, list[str]]]]:
+    """Seed burn and write scopes from active/just-started prepared work not yet reflected in ``snap``."""
+    released_count: dict[str, int] = {}
+    released_pct: dict[str, float] = {}
+    claimed_scopes: list[tuple[str, list[str]]] = []
+    counted_ids: set[str] = set()
+
+    def _add_burn(pool_id: str, est_pct: float, task_id: str) -> None:
+        if task_id in counted_ids:
+            return
+        counted_ids.add(task_id)
+        released_count[pool_id] = released_count.get(pool_id, 0) + 1
+        released_pct[pool_id] = released_pct.get(pool_id, 0.0) + max(0.0, est_pct)
+
+    for item in active_items:
+        current_id = str(item.get("current_task_id") or item["task_id"])
+        pool_id = item.get("released_pool")
+        est_pct = _number(item.get("released_est_pct"))
+        released_at = _moment(item.get("released_at"))
+        has_record = store.read(current_id, str(item["run_nonce"]), missing_ok=True) is not None
+        # Waiters with no active record are never in snapshot in_flight; active records started on/after
+        # snap_generated_at are also absent from the cached snapshot.
+        unobserved = (not has_record) or snap_generated_at is None or released_at is None or released_at >= snap_generated_at
+        if isinstance(pool_id, str) and est_pct is not None and unobserved:
+            _add_burn(pool_id, est_pct, current_id)
+        paths, _ = scope.with_generated_outputs(list(item.get("owned_paths") or ()), item["repo"])
+        if paths:
+            claimed_scopes.append((str(item["repo"]), paths))
+
+    for item in started_items:
+        current_id = str(item.get("current_task_id") or item["task_id"])
+        pool_id = item.get("released_pool")
+        est_pct = _number(item.get("released_est_pct"))
+        released_at = _moment(item.get("released_at"))
+        if (isinstance(pool_id, str) and est_pct is not None
+                and (snap_generated_at is None or released_at is None or released_at >= snap_generated_at)):
+            _add_burn(pool_id, est_pct, current_id)
+
+    # Also include active tasks launched by an earlier sweep whose .prepared was already removed on start.
+    prefix = "prepared expiring "
+    with contextlib.suppress(OSError, ValueError):
+        for rec in store.list_tasks(statuses=frozenset(store.ACTIVE)):
+            choice = rec.get("account_choice")
+            reason = choice.get("reason") if isinstance(choice, Mapping) else rec.get("account_reason")
+            if not isinstance(reason, str) or not reason.startswith(prefix):
+                continue
+            pool_id = reason[len(prefix):].strip()
+            if not pool_id:
+                continue
+            started_at = _moment(rec.get("provider_started_at") or rec.get("started_at"))
+            if snap_generated_at is not None and started_at is not None and started_at < snap_generated_at:
+                continue
+            tid = str(rec.get("task_id") or "")
+            dur = _number(rec.get("hard_timeout_s")) or float(account_watch.MAX_DURATION_S)
+            per_worker = _CODEX_BURN_RATE if pool_id.startswith("codex") else _DEFAULT_BURN_RATE
+            _add_burn(pool_id, (dur / 3600.0) * per_worker, tid)
+
+    return released_count, released_pct, claimed_scopes
+
+
 def sweep(
     *,
     budget: Mapping[str, Any] | None = None,
@@ -899,10 +1036,13 @@ def sweep(
 ) -> dict[str, Any]:
     """Reconcile prepared jobs and release all eligible ones into existing queue waiters.
 
-    Runs at hand-in and on the ten-minute timer. Re-checks snapshot freshness and the four
+    Runs at hand-in and via ``python -m lu_machinery.dispatcher.prepared_work sweep`` (the
+    ten-minute quota-history timer connects in PR 2). Re-checks snapshot freshness and the four
     overshoot limits before every release, subtracting estimated burn of running and
-    just-released jobs instead of using 1-per-pool or 2-per-tick caps.
+    just-released jobs across consecutive sweeps instead of using 1-per-pool or 2-per-tick caps.
     """
+    from lu_machinery.dispatcher import checks
+
     clock = now_fn or (lambda: datetime.now(UTC))
     notify = notify_fn or _default_notify
     read_budget = budget_fn or (lambda: budget if budget is not None else _read_budget_safe())
@@ -916,6 +1056,8 @@ def sweep(
     }
 
     ready_files: list[str] = []
+    active_items: list[dict[str, Any]] = []
+    started_items: list[dict[str, Any]] = []
     with queue._locked():
         now = clock().astimezone(UTC)
         for item in list_prepared():
@@ -923,6 +1065,10 @@ def sweep(
             if outcome == "ready":
                 ready_files.append(str(item["file"]))
             else:
+                if outcome == "active":
+                    active_items.append(dict(item))
+                elif outcome == "started":
+                    started_items.append(dict(item))
                 report["reconciled"].append({"task_id": item["task_id"], "outcome": outcome})
 
     if not report["enabled"] or not ready_files:
@@ -931,6 +1077,7 @@ def sweep(
     released_count: dict[str, int] = {}
     released_pct: dict[str, float] = {}
     claimed_scopes: list[tuple[str, list[str]]] = []
+    seeded_for_snap: str | None = None
 
     for filename in ready_files:
         now = clock().astimezone(UTC)
@@ -941,6 +1088,14 @@ def sweep(
         if not verdicts or not isinstance(pools, Mapping):
             report["skipped"].append({"file": filename, "reason": "budget_unavailable_or_stale"})
             break
+
+        snap_tag = str(snap.get("generated_at") or "") if isinstance(snap, Mapping) else ""
+        if seeded_for_snap is None:
+            snap_gen = _moment(snap.get("generated_at")) if isinstance(snap, Mapping) else None
+            released_count, released_pct, claimed_scopes = _seed_unobserved_releases(
+                active_items, started_items, snap_gen,
+            )
+            seeded_for_snap = snap_tag
 
         with queue._locked():
             loaded = _load_prepared(_prepared_path(filename))
@@ -961,7 +1116,11 @@ def sweep(
                 continue
 
             paths, _ = scope.with_generated_outputs(list(item.get("owned_paths") or ()), item["repo"])
-            if _paths_conflict(str(item["repo"]), paths, claimed_scopes):
+            live_overlap = (
+                bool(paths)
+                and bool(checks.owned_path_overlap(paths, str(item["current_task_id"]), str(item["repo"]))[0])
+            )
+            if _paths_conflict(str(item["repo"]), paths, claimed_scopes) or live_overlap:
                 report["skipped"].append({"task_id": item["task_id"], "reason": "owned_path_overlap"})
                 continue
 
@@ -998,7 +1157,7 @@ def sweep(
                     "dry_run": True,
                 })
             else:
-                ticket = _release_to_waiter_locked(item, pool_id, brief, now=now)
+                ticket = _release_to_waiter_locked(item, pool_id, brief, now=now, est_use_pct=est_use)
                 report["released"].append({
                     "task_id": ticket["task_id"],
                     "run_nonce": ticket["run_nonce"],
@@ -1073,7 +1232,7 @@ def clear_active_waiter_locked(ticket: Mapping[str, Any]) -> None:
         return
     item = _load_prepared(_prepared_path(prepared_file))
     if item is not None and item.get("active_ticket_file") == ticket.get("file"):
-        item["active_ticket_file"] = None
+        item.update(active_ticket_file=None, released_pool=None, released_est_pct=None, released_at=None)
         _save_prepared(item)
 
 
@@ -1096,6 +1255,60 @@ def after_waiter_exit(
         return _reconcile_item_locked(item, now=clock, notify=notify)
 
 
+_ALLOWED_HAND_IN_ARGS = frozenset({
+    "command",
+    "agent",
+    "model",
+    "mode",
+    "repo",
+    "worktree",
+    "hard_timeout",
+    "task_id",
+    "prompt",
+    "prompt_file",
+    "job_kind",
+    "task_card",
+    "owned_path",
+    "initiator",
+    "effort",
+    "when",
+    "deadline",
+    "dry_run",
+    "refuse_on_overlap",
+})
+
+
+def _dispatch_parser_defaults() -> dict[str, Any]:
+    """Return ``{dest: default}`` for every option on the ``dispatch`` subcommand parser."""
+    from lu_machinery.dispatcher import cli
+
+    parser = cli.build_parser()
+    for action in parser._actions:
+        choices = getattr(action, "choices", None)
+        if isinstance(choices, Mapping) and "dispatch" in choices:
+            sub = choices["dispatch"]
+            return {act.dest: act.default for act in sub._actions if act.dest != "help"}
+    return {}
+
+
+def _unsupported_hand_in_options(args: argparse.Namespace) -> list[str]:
+    """Return every non-default CLI option outside the allowlist carried by ``_launch_argv``."""
+    defaults = _dispatch_parser_defaults()
+    unsupported: list[str] = []
+    for dest, value in sorted(vars(args).items()):
+        if dest == "worktree":
+            # Bare --worktree sets const=""; an explicit path cannot be carried by _launch_argv().
+            if isinstance(value, str) and value:
+                unsupported.append("--worktree=<path>")
+            continue
+        if dest in _ALLOWED_HAND_IN_ARGS:
+            continue
+        default = defaults.get(dest, argparse.SUPPRESS)
+        if default is argparse.SUPPRESS or value != default:
+            unsupported.append(f"--{dest.replace('_', '-')}")
+    return unsupported
+
+
 def handle_cli_hand_in(
     args: argparse.Namespace,
     *,
@@ -1115,19 +1328,11 @@ def handle_cli_hand_in(
     deadline = getattr(args, "deadline", None)
     if (when is None) != (deadline is None):
         raise ValueError("prepared_work_options: --when and --deadline must be provided together")
-    if getattr(args, "input_from_task", None) or args.input:
-        raise ValueError("prepared_work_refused: prepared work does not accept --input or --input-from-task")
-    if (args.cwd or args.branch or args.pr is not None or getattr(args, "expected_head", None)
-            or args.review_attempt or args.force_admission is not None or getattr(args, "pace_override", None)
-            or args.allow_open_dependency or args.print_advisory_binding
-            or getattr(args, "server", None) is not None or getattr(args, "no_queue", False)
-            or getattr(args, "worklist_intake", False) or getattr(args, "worklist_start", False)
-            or args.require_review_verdict or args.review_mode or args.review_profile or args.risk
-            or args.advisory_role or args.provider
-            or any(pin is not None for pin in (args.claude_account, args.codex_account, args.agy_account))):
+    unsupported = _unsupported_hand_in_options(args)
+    if unsupported:
         raise ValueError(
             "prepared_work_refused: prepared work accepts only the worklist form "
-            "(--job-kind, --task-card, --owned-path for writers, and no pins, overrides or PR/branch selectors)"
+            f"(--job-kind, --task-card, --owned-path for writers); unsupported option(s): {', '.join(unsupported)}"
         )
     if not args.task_card:
         raise ValueError("prepared_work_refused: --when requires an open --task-card")

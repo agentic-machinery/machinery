@@ -246,7 +246,8 @@ def taken(task_id: str) -> bool:
     ticket = _find(task_id, None)
     if ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket):
         return True
-    return prepared_work.find_prepared(task_id) is not None
+    prep = prepared_work.find_prepared(task_id)
+    return prep is not None and not prepared_work.has_answered_record(prep)
 
 
 def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
@@ -268,7 +269,7 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
     live = [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
     active_prepared = {ticket["prepared_file"] for ticket in tickets(tasks) if ticket.get("prepared_file")}
     prepared = [prepared_work.view(item) for item in prepared_work.list_prepared(tasks)
-                if item["file"] not in active_prepared]
+                if item["file"] not in active_prepared and not prepared_work.has_answered_record(item, tasks=tasks)]
     return [*live, *prepared]
 
 
@@ -800,7 +801,7 @@ class Submission:
         return ticket
 
 
-def _spawn(ticket: Ticket | None = None) -> subprocess.Popen[bytes]:
+def _spawn(ticket: Ticket | None = None, *, env: Mapping[str, str] | None = None) -> subprocess.Popen[bytes]:
     """Only a waiter changes directory and drops the caller's output streams."""
     from lu_machinery.dispatcher import admission
     from lu_machinery.orchestration import dispatch_isolation
@@ -811,7 +812,8 @@ def _spawn(ticket: Ticket | None = None) -> subprocess.Popen[bytes]:
         [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", *args],
         task_id="queue-first" if ticket is None else f"queue-{ticket['task_id']}",
         run_nonce=uuid.uuid4().hex if ticket is None else ticket["run_nonce"],
-        popen=functools.partial(subprocess.Popen, cwd=None if ticket is None else tasks_dir()), env=dict(os.environ),
+        popen=functools.partial(subprocess.Popen, cwd=None if ticket is None else tasks_dir()),
+        env=dict(os.environ if env is None else env),
         stdin=subprocess.PIPE, stdout=output, stderr=output, allow_fallback=not admission.is_managed_host(),
     )
     return process

@@ -352,8 +352,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Revalidate an open worklist card for immediate dispatch with --no-queue "
                                "and --brief-sha256 (default: off). See docs/runbooks/account-watch.md.")
     dispatch.add_argument("--when", choices=("expiring",), default=argparse.SUPPRESS,
-                          help="Store prepared work in admission-queue/ to start automatically when an account would "
-                               "expire; requires --deadline, --job-kind and --task-card (default: start now)")
+                          help="Store prepared work in admission-queue/ for sweep when an account would expire "
+                               "(10-minute timer connects in PR 2); requires --deadline, --job-kind and --task-card "
+                               "(default: start now)")
     dispatch.add_argument("--deadline", default=argparse.SUPPRESS, metavar="ISO8601",
                           help="Future UTC ISO-8601 deadline for --when prepared work, e.g. 2026-12-26T18:00:00Z "
                                "(default: unset)")
