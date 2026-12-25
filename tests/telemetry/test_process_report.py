@@ -1258,7 +1258,7 @@ def test_rework_tracks_named_repairs_and_reverts_only_within_fourteen_days(
     def git(*args: str, at: datetime = NOW) -> str:
         env = dict(os.environ, GIT_AUTHOR_DATE=at.isoformat(), GIT_COMMITTER_DATE=at.isoformat())
         return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                                        *args], cwd=repo, env=env, text=True).strip()
+                                        *args], cwd=repo, env=env, text=True, timeout=10).strip()
 
     git("init", "--quiet", "-b", "main")
     mature = THIS_WEEK - 2 * WEEK_AGO
