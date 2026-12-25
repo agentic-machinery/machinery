@@ -2435,16 +2435,16 @@ def bundle_placed_work(
                     ).stdout
 
                 idx_git("read-tree", head)
-                del_paths = [rel for rel, mode, _ in to_stage if mode is None]
+                del_paths = [stage_rel for stage_rel, stage_mode, _ in to_stage if stage_mode is None]
                 if del_paths:
                     idx_git("update-index", "--force-remove", "-z", "--stdin",
                             stdin_bytes=b"\0".join(os.fsencode(p) for p in del_paths) + b"\0")
-                for rel, mode, data in to_stage:
-                    if mode is None or data is None:
+                for stage_rel, stage_mode, stage_data in to_stage:
+                    if stage_mode is None or stage_data is None:
                         continue
                     blob_oid = idx_git("hash-object", "-w", "--no-filters", "--stdin",
-                                       stdin_bytes=data).decode("ascii").strip()
-                    idx_git("update-index", "--add", "--cacheinfo", f"{mode},{blob_oid},{rel}")
+                                       stdin_bytes=stage_data).decode("ascii").strip()
+                    idx_git("update-index", "--add", "--cacheinfo", f"{stage_mode},{blob_oid},{stage_rel}")
                 tree_oid = idx_git("write-tree").decode("ascii").strip()
                 head_tree = _verification_git(worktree, "rev-parse", "--verify", f"{head}^{{tree}}")
                 if tree_oid != head_tree:
