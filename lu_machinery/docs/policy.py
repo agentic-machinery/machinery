@@ -295,13 +295,12 @@ def check_table(text: str, doc: str, flow: dict) -> None:
 MONTHS = {"january", "february", "march", "april", "may", "june", "july", "august",
           "september", "october", "november", "december"}
 MONTHS.update({word[:3] for word in MONTHS} | {"sept"})
-LABELS = {"page", "document", "date", "next", "last", "verified", "updated", "modified", "reviewed",
-          "checked", "tested", "review", "by", "on", "at", "today", "utc"}
+LABELS = {"date", "verified", "updated", "modified", "reviewed", "checked", "tested", "review"}
 
 
 def content(text: str, *, numbers: bool = False) -> list[str]:
     """Ordered words, independent of wrapping, Markdown styling and numeric values."""
-    words = []
+    chunks = []
     for token in MarkdownIt().parse(text):
         if token.type not in ("inline", "code_block", "fence", "html_block"):
             continue
@@ -309,15 +308,32 @@ def content(text: str, *, numbers: bool = False) -> list[str]:
         if token.children:
             body = "".join("\n" if t.type in ("softbreak", "hardbreak") else t.content
                            for t in token.children if t.type != "html_inline")
-        for line in re.sub(r"<!--.*?-->|<[^<>]+>", " ", body, flags=re.S).splitlines():
-            row = [w for w in re.findall(r"[^\W\d_]+", line.casefold()) if w not in MONTHS]
-            # A bare field label or a timestamp's separators are not instructions.
-            if row and row[0] not in {"on", "at", "by", "of"} and set(row) <= LABELS | {"t", "z", "st", "nd", "rd", "th", "of"} and any(c.isdigit() for c in line):
+        chunks.append(re.sub(r"<!--.*?-->|<[^<>]+>", " ", body, flags=re.S))
+    # Strip numeric suffixes before separating words. A label must have the
+    # same effect anywhere in a paragraph, including across a soft break.
+    stream = re.sub(r"(?<=\d)(?:st|nd|rd|th|t|z)(?![^\W\d_])", " ", " ".join(chunks).casefold())
+    words: list[str] = []
+    field = False
+    for word in re.findall(r"[^\W\d_]+|\d+", stream):
+        value = word.isdecimal() or word in MONTHS or word == "today"
+        if field and (value or word == "utc"):
+            continue
+        field = False
+        if value:
+            end = len(words)
+            if words and words[-1] in {"on", "at", "by", "utc"}:
+                end -= 1
+            if end and words[end - 1] in LABELS:
+                del words[end - 1:]
+                if words and words[-1] in {"last", "next"}:
+                    words.pop()
+                if words and words[-1] in {"page", "document"}:
+                    words.pop()
+                field = True
                 continue
-            if row and row[0] in {"last", "next", "date"} and set(row) <= LABELS:
-                continue
-            words.extend(re.findall(r"\d+", line) if numbers else row)
-    return words
+        if word not in MONTHS:
+            words.append(word)
+    return [w for w in words if w.isdecimal() == numbers]
 
 
 def part(path: str, roots: set[str]) -> str:
