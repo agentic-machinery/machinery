@@ -392,11 +392,15 @@ unpinned task goes to an account that is not ahead of its line, if the seat has 
 | Not held | Why |
 | --- | --- |
 | A review | A landing needs it. |
-| A helper: a task that a running task dispatches | The running task needs it. New work that an orchestrator turn dispatches is held. |
+| A helper: a task that a running task dispatches | The running task needs it. |
 | An orchestrator turn | A turn cannot queue; it would be refused. |
 | `--pace-override "<reason>"` | The reason is in the task record as `pace_override`. Every other limit still applies. |
 | An account in its last 24 hours with more than 5 % left | What is left is lost at the reset. |
 | An account that spends down bought credits (`spend_down`) | It has no weekly pace. |
+
+New work that an orchestrator turn dispatches is held too. From a turn on another server, or behind the AGY broker, it
+cannot queue: the refusal (`ahead_of_line`) names the wait in `retry_after_s`, a day at most, and the turn asks again
+then. `turn-dispatch` also takes `--pace-override`.
 
 A valid drain plan's `deadline` ends the line instead of the reset. An account whose line cannot be computed holds nobody.
 The queue then shows the reason, for example `stale_reading`, or `no_window` for a pool without a reset model in

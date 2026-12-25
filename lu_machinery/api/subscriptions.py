@@ -1037,8 +1037,8 @@ _WATCHED_FROM_START_S = 3600.0
 # anchor alone because neither this Monitor process nor the quota history watched the window from
 # its start (an early reset before the first reading is not known).
 WINDOW_START_SOURCES = ("meter", "early_reset", "anchor_fallback")
-# What set a pool's target (``target_source``): a bound drain plan's deadline, the reset model, or
-# the meter reset.
+# What set a pool's target (``target_source``): a bound drain plan's deadline (also one equal to the
+# pool's own target), the reset model, or the meter reset.
 TARGET_SOURCES = ("plan", "model", "reset")
 _CREDIT_POOL_ID = re.compile(r"[a-z][a-z0-9_-]{0,15}(?::[a-z0-9_-]{1,24}){1,3}")
 
@@ -1685,8 +1685,8 @@ def pool_status(
     # schedule, burn and run-out are computed here from the level the meter showed at the reset.
     early = start_source == "early_reset" and window_start is not None and reset_used is not None
     targeted = early or target_reason == "plan" or (target is not None and target != reset)
-    own_target = model_target or reset
-    target_source = (None if target is None else "plan" if target_reason == "plan" and target != own_target
+    by_deadline = target_reason == "plan" and plan is not None and target == _moment(plan["deadline"])
+    target_source = (None if target is None else "plan" if by_deadline
                      else "model" if model_target is not None else "reset")
     result = _reset_pool_status(row, now)
     result.update(

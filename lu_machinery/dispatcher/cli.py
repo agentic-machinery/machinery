@@ -2538,6 +2538,9 @@ def _classify_host_refusal(exc: BaseException) -> DispatchRefusal | None:
                 if retry_match is not None:
                     retry_after_s = _bounded_wait_seconds(retry_match.group(1))
                     break
+        elif defer == dispatch_admission.MeterDefer.AHEAD_OF_LINE.value:
+            opens = datetime.fromisoformat(record["meter_line"]["starts_at"])
+            retry_after_s = max(1, min(_MAX_RETRY_AFTER_S, math.ceil((opens - datetime.now(UTC)).total_seconds())))
         return DispatchRefusal(RefusalReason.SUBSCRIPTION_CAPACITY.value, defer=defer, retry_after_s=retry_after_s)
     if reason in (None, RefusalReason.HOST_CAPACITY):
         raw_load = record.get("load_defer")

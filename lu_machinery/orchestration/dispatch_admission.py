@@ -5633,7 +5633,8 @@ def _worker_meter_check(
         defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
     interval = limits.min_meter_launch_interval_s
     retry_in = 0.0
-    if defer is None and line is not None and line["starts_at"] is not None:
+    # With a cap of zero no wait helps a writer: the cap refuses it, whatever the line says.
+    if defer is None and cap > 0 and line is not None and line["starts_at"] is not None:
         defer = MeterDefer.AHEAD_OF_LINE
     if defer is None and not orchestrator and scan.live_on_meter >= cap:
         defer = MeterDefer.CAP

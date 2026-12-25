@@ -104,7 +104,9 @@ Use account a up before its reset and close account b:
   (`dispatcher.pool_pace.choose` on the served pools), or null.
 - `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
   behind its target. An account in the last 24 hours before its reset with more than 5% left
-  goes before that, earliest reset first, under the same reason. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
+  goes before that, earliest reset first, under the same reason. `default_ahead_of_line` names an account whose
+  burn is not measured yet, for example just after its reset, because it is on its even line and the default
+  account is ahead of its own. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
   dispatcher keeps its default account, and no account is named. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.

@@ -60,7 +60,6 @@ _HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memo
 # another job's end or time alone (the even line catches up) clear these of its limits, and nothing here clears the
 # others, or a cap of zero.
 _PACE = "subscription_pace"
-_PACE_DEFERS = ("cap", "cadence", "ahead_of_line")
 # The line moves about half a point an hour, so a start that waits for it looks again only this often.
 _LINE_PAUSE_S = 300.0  # not-a-parameter: only spares the host repeated checks during a wait of hours
 # No other job's end clears these. ``host_reading``: the host's state cannot be read, so nobody knows that it is full.
@@ -110,7 +109,7 @@ class Queued(Exception):
             return os.EX_TEMPFAIL
         task_id = self.ticket["task_id"]
         print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {view(self.ticket)['position']} "
-              f"(limit hit: {', '.join(self.ticket['limits'])}{_line_text(self.ticket)}); {task_id} starts by itself when "
+              f"(limit hit: {', '.join(self.ticket['limits'])}){_line_text(self.ticket)}; {task_id} starts by itself when "
               f"capacity frees; "
               f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
@@ -374,7 +373,9 @@ def _limits(exc: BaseException) -> list[str]:
     if isinstance(exc, placement.PlacementError):  # only this one ends in a code; another's detail may be a path
         return [str(exc).rpartition(": ")[2] if exc.code == "placement_server_ineligible" else exc.code]
     record = getattr(exc, "admission_record", None) or {}
-    paced = record.get("meter_defer") in _PACE_DEFERS and record.get("meter_effective_cap") != 0
+    # The line opens by itself. The other two concern writers, for whom a cap of zero never opens.
+    paced = record.get("meter_defer") == "ahead_of_line" or (
+        record.get("meter_defer") in ("cap", "cadence") and record.get("meter_effective_cap") != 0)
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]
 
 

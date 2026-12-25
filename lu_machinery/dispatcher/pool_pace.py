@@ -223,17 +223,20 @@ def choose(
 
     ranked: dict[str, tuple[bool, float, datetime | None, float | None]] = {}
     unknown: list[str] = []
+    on_line: dict[str, tuple[bool, float, datetime | None, float | None]] = {}  # pace unknown, but not ahead of its line
     for label in sorted(routes):
         candidate: dict[str, Any] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": None, "starts_at": None}
         record["candidates"][label] = candidate
         usable: list[tuple[bool, float, datetime | None, float | None]] = []
-        pace_unknown = False
+        pace_unknown = follows_line = False
         for kind, pool, row in routes[label]:
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
             reset, room = _pool_reset(row, now), _pool_room(row)
             if kind == "subscription":
-                candidate["starts_at"] = line(row, now)["starts_at"]
+                even = line(row, now)
+                candidate["starts_at"] = even["starts_at"]
+                follows_line = row.get("status") == "cool" and "used_pct" in even and even["starts_at"] is None
             final_day = kind == "subscription" and in_final_day(reset, room, now)
             if row.get("status") == "near_cap":
                 continue
@@ -260,11 +263,18 @@ def choose(
         if pace_unknown:
             candidate["excluded"] = "pace_unknown"
             unknown.append(label)
+            if follows_line:
+                on_line[label] = (False, -math.inf, reset, room)
             continue
         best = min(usable, key=lambda item: rank_key(*item))
         ranked[label] = best
         candidate["final_day"] = best[0]
         candidate["deficit_pct_per_hour"] = best[1] if math.isfinite(best[1]) else None
+    default_waits = (record["candidates"].get(default) or {}).get("starts_at") is not None
+    if default_waits:  # new work would only wait there: an account on its line takes it, its burn measured or not
+        ranked.update(on_line)
+        if any(record["candidates"][label]["starts_at"] is None for label in ranked):
+            unknown = []
     if unknown and not any(rank[0] for rank in ranked.values()):  # a proven last-day account needs no sibling's pace
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
@@ -272,7 +282,8 @@ def choose(
     ahead = {label for label in ranked if record["candidates"][label]["starts_at"] is not None}
     chosen = min(ranked, key=lambda label: (
         label in ahead, *rank_key(*ranked[label]), 0 if label == default else 1, label))
-    record.update(chosen=chosen, source="pace", reason="largest_deficit")
+    record.update(chosen=chosen, source="pace",
+                  reason="default_ahead_of_line" if default_waits and chosen in on_line else "largest_deficit")
     return record
 
 

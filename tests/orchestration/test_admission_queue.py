@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -761,10 +762,10 @@ def test_a_try_that_stops_after_the_full_check_keeps_only_the_place_it_had(waiti
     assert (other.ticket["limits"] == ["queue_order"]) if load else isinstance(other, queue.Submission)
 
 
-def _ahead_of_line(tmp_path, *, used=40.0):
+def _ahead_of_line(tmp_path, *, used=40.0, mode="workspace-write", placed=True, thresholds=None):
     """Admission's real refusal of ordinary work on ``codex:b``, 42 hours into its week: the even line is at 25%."""
     start = datetime.now(UTC) - timedelta(hours=42)
-    decision = adm.evaluate("workspace-write", tmp_path / "admission", placed=True, meter="codex:b", keeps_line=True, meter_budget={
+    decision = adm.evaluate(mode, tmp_path / "admission", placed=placed, thresholds=thresholds, meter="codex:b", keeps_line=True, meter_budget={
         "generated_at": store.now(), "pools": {"codex:b": {
             "status": "cool", "used_pct": used, "window_started_at": start.isoformat(),
             "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset"}}})
@@ -792,6 +793,25 @@ def test_a_start_waits_for_the_even_line_and_the_queue_says_why_and_until_when(w
     assert _retry(monkeypatch, ticket, _ahead_of_line(tmp_path, used=39.0)).again
     assert queue._held(ticket)["line"]["used_pct"] == 39.0
     assert isinstance(_retry(monkeypatch, ticket, meter="codex:b"), queue.Submission)
+
+
+def test_a_writer_cap_of_zero_does_not_drop_a_reader_that_waits_for_the_line(waiting, tmp_path):
+    """Defect class: a reader ahead of the line is refused for a cap that never applies to it, or a writer waits in vain."""
+    limits = replace(adm.load_thresholds(), max_live_write_workers_per_meter=0)
+    reader = _ahead_of_line(tmp_path, mode="read-only", placed=False, thresholds=limits)
+    assert _submit("reader", brief=b"1", refusal=reader).ticket["limits"] == ["subscription_pace"]
+    writer = _ahead_of_line(tmp_path, thresholds=limits)
+    with pytest.raises(host_admission.Refused):
+        _submit("writer", brief=b"2", refusal=writer)
+
+
+def test_a_caller_that_never_queues_learns_when_to_ask_again(tmp_path):
+    """Defect class: a turn's child is refused for the line and its caller cannot tell a wait of hours from one of seconds."""
+    soon = cli._classify_dispatch_exception(_ahead_of_line(tmp_path, used=30.0))
+    assert (soon.code, soon.defer) == ("subscription_capacity", "ahead_of_line")
+    assert soon.retry_after_s == pytest.approx(4 * 1.68 * 3600, abs=60)
+    # The relay carries a day at most: a longer wait asks again then.
+    assert cli._classify_dispatch_exception(_ahead_of_line(tmp_path, used=60.0)).retry_after_s == 86_400
 
 
 def test_an_override_never_starts_a_job_twice(waiting, tmp_path):

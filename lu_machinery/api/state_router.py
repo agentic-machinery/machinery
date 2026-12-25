@@ -3030,7 +3030,7 @@ def _age_codexbar_sources(
 
 # Why ``preferred_claude_account`` names an account or none (#2216): the unpinned dispatch pick's reason.
 PREFERRED_CLAUDE_REASONS = frozenset({
-    "largest_deficit", "none_behind_pace", "pace_unknown", "no_paced_route",
+    "largest_deficit", "default_ahead_of_line", "none_behind_pace", "pace_unknown", "no_paced_route",
     "budget_stale", "budget_malformed", "budget_unreadable", "default_account_refused",
 })
 
