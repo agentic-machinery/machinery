@@ -206,8 +206,13 @@ def prepared_check(repo, capsys, status=1):
     return data
 
 
-@pytest.mark.parametrize("doc", ["Run the command.", "last_verified: 2026-01-02\nRun the command."])
+@pytest.mark.parametrize("doc", [
+    "Run the command.",
+    "last_verified: 2026-01-02\nRun the command.",
+    "---\nlast_verified: 2026-01-02\nowner: new-owner\n---\nRun the command.",
+])
 def test_changed_exact_match_needs_more_than_a_new_date(repo, capsys, doc):
+    """Defect class: unchanged body, inline date, or YAML header-only edit falsely passes exact-mapping gate."""
     write(repo, "manual.md", doc)
     write(repo, "app.py", "print('second')")
     commit(repo)
@@ -375,11 +380,65 @@ def test_deletion_or_directory_mapping_cannot_hide_a_touched_old_package(repo, c
     assert "src/old/" in str(prepared_check(repo, capsys)["errors"])
 
 
-def test_date_formatting_or_timestamps_never_substitute_for_content():
-    for line in ("**Last verified:** 1 January 2026", "Verified on January 1, 2026.",
-                 "- Last updated: 2026-02-02", "**Date (UTC):** `2026-12-11T23:52:06Z`"):
-        assert policy.content(f"Run it.\n{line}") == policy.content("Run it.")
-    assert policy.content("Run it on January 1, 2026.") == policy.content("Run it on 2 February 2026.")
+def test_every_date_edit_from_six_reviews_requires_doc_impact_line(repo, capsys):
+    """Defect class: date-only edit in any form or container passes without a reviewer-confirmed Doc-Impact line."""
+    cases = [
+        # Round 1: formatted dates and timestamps
+        ("Run it.", "Run it.\n\n**Last verified:** 1 January 2026"),
+        ("Run it.", "Run it.\n\nVerified on January 1, 2026."),
+        ("Run it.", "Run it.\n\n- Last updated: 2026-02-02"),
+        ("Run it.", "Run it.\n\n**Date (UTC):** `2026-12-11T23:52:06Z`"),
+        ("Run it on January 1, 2026.", "Run it on 2 February 2026."),
+        # Round 2: quoted front-matter-like text, UTC, italics, ordinals, offsets
+        ("Run it.", 'Run it.\n\nlast_verified: "2026-12-25"'),
+        ("Run it.", "Run it.\n\nDate: 2026-12-25 (UTC)"),
+        ("Run it.", "Run it.\n\n_Last verified: 25 December 2026_"),
+        ("Run it.", "Run it.\n\nLast updated: 2026-01-01 12:00 UTC"),
+        ("January 1st, 2026\n\nRun it.", "January 2nd, 2026\n\nRun it."),
+        ("Run it.", "Run it.\n\n2026-03-14T01:23:45+02:00"),
+        # Round 3: Markdown containers (code, table row, blockquote, HTML comment)
+        ("Run it.", "Run it.\n\nDate: `2026-12-21` (UTC)."),
+        ("Run it.", "Run it.\n\nLast updated: December 2026"),
+        ("Run it.", "Run it.\n\n| date | 2026-07-19 |"),
+        ("Run it.\n\n| field | value |\n|---|---|",
+         "Run it.\n\n| field | value |\n|---|---|\n| date | 2026-07-19 |"),
+        ("Run it.", "Run it.\n\n> Last verified: 2026-12-25"),
+        ("Run it.", "Run it.\n\n<!-- last verified: 2026-12-25 -->"),
+        ("Run it.", "Run it.\n\nLast checked: 2026-12-25"),
+        # Round 4: reflow with inline date, abbreviated month, month without digits
+        ("As of 1 May 2026 start with the run\ncommand and wait.",
+         "As of 25 December 2026 start with\nthe run command and wait."),
+        ("Run it.", "Run it.\n\nLast tested: 25 December"),
+        ("Run it.", "Run it.\n\nPage last verified: Dec 25"),
+        ("Run it.", "Run it.\n\nLast verified December"),
+        ("Run it.", "Run it.\n\n25-Dec-26"),
+        # Round 5: ordinals and wrapped verification lines
+        ("As of 1st May 2026 run hourly.", "As of 2nd May 2026 run hourly."),
+        ("This page was\nlast verified on 1 May.", "This page was last\nverified on 25 December."),
+        ("This page was\nlast verified on 1 May.", "This page was last\nverified on 1 May."),
+        # Round 6: multi-word labels, connectors, timestamps
+        ("Run it.", "Run it.\n\nReview date: 2026-12-25"),
+        ("Run it.", "Run it.\n\nNext review date: 2027-01-25"),
+        ("Run it.", "Run it.\n\nLast updated date: 2026-12-25"),
+        ("Last verified: 1 May 2026\n\nRun it.", "Last verified: 1st of June 2026\n\nRun it."),
+        ("Last verified: 2026-05-01\n\nRun it.", "Last verified: 2026-12-25 at 10:00 UTC\n\nRun it."),
+        # Adversarial date moves and appending date to a plain block
+        ("Run it.", "Run it.\nLast verified: 2026-12-25"),
+        ("Run it.\n\nLast verified: 2026-12-01", "Last verified: 2026-12-01\n\nRun it."),
+        ("First.\n\nSecond.\n\nLast verified: 2026-12-01", "First.\n\nLast verified: 2026-12-01\n\nSecond. 2026-12-25"),
+    ]
+    for before, after in cases:
+        git(repo, "reset", "--hard", "-q", "base")
+        write(repo, "manual.md", before)
+        start = commit(repo)
+        write(repo, "app.py", "print('second')")
+        write(repo, "manual.md", after)
+        commit(repo)
+        rc = policy.main(["--repo", str(repo), "--base", start, "--json"])
+        data = json.loads(capsys.readouterr().out)
+        assert rc == 1, (before, after, data)
+        errors = str(data["errors"])
+        assert "manual.md" in errors and "Doc-Impact:" in errors, (before, after, data)
 
 
 def test_directory_mapping_moves_with_renamed_code(repo, capsys):
@@ -424,10 +483,14 @@ def test_followup_commit_does_not_discard_a_valid_trailer(repo, capsys):
     assert "spacing only" in str(check(repo, capsys, 0)["warnings"])
 
 
-def test_quoted_dates_and_ordinal_days_do_not_count_as_edits():
-    for line in ('last_verified: "2026-12-25"', "Date: 2026-12-25 (UTC)", "_Last verified: 25 December 2026_",
-                 "Last updated: 2026-01-01 12:00 UTC", "January 1st, 2026", "2026-03-14T01:23:45+02:00"):
-        assert not policy.content(line)
+def test_header_block_only_edit_and_whitespace_reflow_never_count(repo, capsys):
+    """Defect class: YAML front-matter edit or paragraph whitespace reflow satisfies exact-mapping check."""
+    write(repo, "manual.md", "---\nlast_verified: 2026-12-01\nowner: alpha\n---\nStart then\nstop.")
+    baseline(repo)
+    write(repo, "app.py", "print('second')")
+    write(repo, "manual.md", "---\nlast_verified: 2026-12-25\nowner: beta\n---\nStart\nthen stop.")
+    commit(repo, "bump\n\nDoc-Impact: updated front matter owner")
+    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
 
 
 def test_move_cannot_weaken_exact_mapping_to_directory(repo, capsys):
@@ -459,13 +522,8 @@ def test_nested_prose_contradiction_is_scoped_to_its_own_sentence():
     policy.check_table(table + "\n\nThe screenshot is optional.\nWrite the page first.", "manual.md", flow)
 
 
-def test_date_lines_are_not_evidence_in_any_markdown_container():
-    for line in ("Date: `2026-12-21` (UTC).", "Last updated: December 2026", "| date | 2026-07-19 |",
-                 "> Last verified: 2026-12-25", "<!-- last verified: 2026-12-25 -->", "Last checked: 2026-12-25"):
-        assert policy.content("Run this.\n" + line) == policy.content("Run this.")
-
-
 def test_optional_instruction_cannot_waive_the_preceding_required_step():
+    """Defect class: optional sentence adjacent to required step escapes contradiction check."""
     flow = {"kind": "guide", "workflow_file": FLOW, "steps": [
         {"id": "build", "title": "Build the page", "required_for_publish": True,
          "needs": [], "proof": {"kind": "file", "path": "report.json"}}]}
@@ -477,6 +535,7 @@ def test_optional_instruction_cannot_waive_the_preceding_required_step():
 
 
 def test_unmapped_file_move_can_settle_the_old_deferral(repo, capsys):
+    """Defect class: moving a deferred unmapped file prevents clearing its deferral after documenting it."""
     write(repo, "src/p/a.py", "pass")
     configure(repo, code_roots=["src/"], deferrable=["src/p/a.py"],
               deferrals={"src/p/a.py": {"due": "2000-01-01", "owner": "ops", "reason": "urgent"}})
@@ -488,23 +547,32 @@ def test_unmapped_file_move_can_settle_the_old_deferral(repo, capsys):
     prepared_check(repo, capsys, 0)
 
 
-def test_paragraph_reflow_cannot_turn_inline_date_change_into_evidence():
-    assert policy.content("As of 1 May 2026 start with the run\ncommand and wait.") == policy.content(
-        "As of 25 December 2026 start with\nthe run command and wait.")
-    assert policy.content("Start then\nstop.") == policy.content("Start\nthen stop.")
-    for line in ("Last tested: 25 December", "Page last verified: Dec 25", "Last verified December",
-                 "Last verified: today", "25-Dec-26"):
-        assert not policy.content(line)
-
-
-def test_date_refresh_preserves_real_deletion_and_instruction_order(repo, capsys):
-    write(repo, "manual.md", "Last verified: 2026-12-01\nRun it.\nUse --fast for speed.")
+def test_real_body_deletion_and_order_change_count_alongside_date_refresh(repo, capsys):
+    """Defect class: genuine plain-block deletion or list reorder blocked by adjacent date refresh."""
+    write(repo, "manual.md", "---\nlast_verified: 2026-12-01\n---\nRun it.\n\nUse --fast for speed.")
     baseline(repo)
     write(repo, "app.py", "print('second')")
-    write(repo, "manual.md", "Last verified: 2026-12-25\nRun it.")
+    write(repo, "manual.md", "---\nlast_verified: 2026-12-25\n---\nRun it.")
     commit(repo)
     prepared_check(repo, capsys, 0)
-    assert policy.content("- Start\n- Stop") != policy.content("- Stop\n- Start")
+    assert policy.has_substantive_block_change(
+        policy.blocks("- Start\n- Stop"),
+        policy.blocks("- Stop\n- Start"),
+    )
+
+
+def test_code_block_and_table_row_without_digits_or_months_count(repo, capsys):
+    """Defect class: plain code-block or table-row edits are ignored by the block comparison."""
+    write(repo, "manual.md", "| cmd | effect |\n|---|---|\n| run | fast |\n\n```sh\nrun\n```")
+    baseline(repo)
+    write(repo, "app.py", "print('second')")
+    write(repo, "manual.md", "| cmd | effect |\n|---|---|\n| run | quiet |\n\n```sh\nrun\n```")
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+    write(repo, "app.py", "print('third')")
+    write(repo, "manual.md", "| cmd | effect |\n|---|---|\n| run | quiet |\n\n```sh\nrun --quiet\n```")
+    commit(repo)
+    prepared_check(repo, capsys, 0)
 
 
 def test_wrapped_html_instruction_keeps_its_container():
@@ -531,33 +599,28 @@ def test_exact_mapping_also_covers_tests_and_settings(repo, capsys, target):
     assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
 
 
-def test_changed_limit_needs_a_reviewable_numbers_only_trailer(repo, capsys):
-    write(repo, "manual.md", "Wait for 14 days.")
-    baseline(repo)
-    write(repo, "manual.md", "Wait for 30 days.")
-    write(repo, "app.py", "print(30)")
-    commit(repo)
-    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
-    write(repo, "reason.md", "Document the longer interval.")
-    commit(repo, "explain\n\nDoc-Impact: numbers only (longer waiting period)")
-    assert "longer waiting period" in str(prepared_check(repo, capsys, 0)["warnings"])
-
-
-def test_numbers_only_trailer_cannot_waive_unchanged_document(repo, capsys):
-    write(repo, "app.py", "print(30)")
-    commit(repo, "explain\n\nDoc-Impact: numbers only (longer waiting period)")
-    assert "manual.md" in str(check(repo, capsys)["errors"])
-
-
-@pytest.mark.parametrize(("before", "after"), [
-    ("As of 1st May 2026 run hourly.", "As of 2nd May 2026 run hourly."),
-    ("This page was\nlast verified on 1 May.", "This page was last\nverified on 25 December."),
-    ("This page was\nlast verified on 1 May.", "This page was last\nverified on 1 May."),
+@pytest.mark.parametrize(("before", "after", "explanation"), [
+    ("Wait for 14 days.", "Wait for 30 days.", "wait limit increased from 14 to 30 days"),
+    ("Changes are reviewed by 2 people.", "Changes are reviewed by 3 people.", "reviewer count raised from 2 to 3"),
+    ("Changes are reviewed by 2 people.", "Changes are tested by 2 people.", "clarified testing instead of review for 2 people"),
 ])
-def test_ordinal_and_wrapped_verification_cannot_substitute_for_a_document_edit(repo, capsys, before, after):
+def test_changed_block_with_digit_needs_doc_impact_line_and_passes_with_it(repo, capsys, before, after, explanation):
+    """Defect class: numeric or digit-bearing doc edit passes without Doc-Impact or fails with valid Doc-Impact."""
     write(repo, "manual.md", before)
     baseline(repo)
-    write(repo, "app.py", "print('second')")
     write(repo, "manual.md", after)
+    write(repo, "app.py", "print(30)")
     commit(repo)
-    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
+    errors = str(prepared_check(repo, capsys)["errors"])
+    assert "manual.md" in errors
+    assert "Doc-Impact: <what changed and why it is enough>" in errors
+    write(repo, "reason.md", "Record the explanation commit.")
+    commit(repo, f"explain\n\nDoc-Impact: {explanation}")
+    assert explanation in str(prepared_check(repo, capsys, 0)["warnings"])
+
+
+def test_doc_impact_explanation_cannot_waive_unchanged_document(repo, capsys):
+    """Defect class: non-none Doc-Impact line waives an untouched document."""
+    write(repo, "app.py", "print(30)")
+    commit(repo, "explain\n\nDoc-Impact: wait limit increased from 14 to 30 days")
+    assert "manual.md" in str(check(repo, capsys)["errors"])

@@ -45,13 +45,15 @@ from a checkout to see the file's documents and active decisions at HEAD.
 Use `kind: standing` for a review date or `kind: technical` for an expiry.
 Existing decisions without a kind keep their date convention.
 
-Change each exactly mapped document with its code. Editing a date alone does
-not count. The checker compares words in order, ignoring line breaks,
-markup, numbers, punctuation, English month names and verification labels.
-For a genuine numerical change, update the document and give a single commit
-trailer such as `Doc-Impact: numbers only (wait limit increased from 14 to 30 days)`.
-The reviewer checks the values. A date refresh is ineligible.
-If behaviour stayed the same, use a single commit trailer such as
+Change each exactly mapped document with its code. The YAML header block of
+a document never counts as a document change. The checker splits the body
+into blocks (paragraph, list item, table row, code block) with white space
+and line breaks normalised. A changed, added or removed block counts
+automatically only if it contains no digit and no English month name, before
+and after. When every changed block contains a digit or a month name, update
+the document and add a single commit trailer
+`Doc-Impact: <what changed and why it is enough>`, which the reviewer
+confirms. If behaviour stayed the same, use a single commit trailer such as
 `Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
 reason. A directory match warns. On a rename or split, move the mapping to
 the new files in the same change and update the document. Deleting a path

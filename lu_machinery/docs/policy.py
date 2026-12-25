@@ -8,8 +8,10 @@ import json
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -292,48 +294,98 @@ def check_table(text: str, doc: str, flow: dict) -> None:
                     raise ValueError(f"Remove the contradiction about required step {step['id']} in {doc}.")
 
 
-MONTHS = {"january", "february", "march", "april", "may", "june", "july", "august",
-          "september", "october", "november", "december"}
-MONTHS.update({word[:3] for word in MONTHS} | {"sept"})
-LABELS = {"date", "verified", "updated", "modified", "reviewed", "checked", "tested", "review"}
+MONTHS = frozenset({
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+})
 
 
-def content(text: str, *, numbers: bool = False) -> list[str]:
-    """Ordered words, independent of wrapping, Markdown styling and numeric values."""
-    chunks = []
-    for token in MarkdownIt().parse(text):
-        if token.type not in ("inline", "code_block", "fence", "html_block"):
-            continue
-        body = token.content
-        if token.children:
-            body = "".join("\n" if t.type in ("softbreak", "hardbreak") else t.content
-                           for t in token.children if t.type != "html_inline")
-        chunks.append(re.sub(r"<!--.*?-->|<[^<>]+>", " ", body, flags=re.S))
-    # Strip numeric suffixes before separating words. A label must have the
-    # same effect anywhere in a paragraph, including across a soft break.
-    stream = re.sub(r"(?<=\d)(?:st|nd|rd|th|t|z)(?![^\W\d_])", " ", " ".join(chunks).casefold())
-    words: list[str] = []
-    field = False
-    for word in re.findall(r"[^\W\d_]+|\d+", stream):
-        value = word.isdecimal() or word in MONTHS or word == "today"
-        if field and (value or word == "utc"):
-            continue
-        field = False
-        if value:
-            end = len(words)
-            if words and words[-1] in {"on", "at", "by", "utc"}:
-                end -= 1
-            if end and words[end - 1] in LABELS:
-                del words[end - 1:]
-                if words and words[-1] in {"last", "next"}:
-                    words.pop()
-                if words and words[-1] in {"page", "document"}:
-                    words.pop()
-                field = True
+def strip_header(text: str) -> str:
+    """Remove a leading YAML front-matter block if closed by --- or ...."""
+    lines = text.removeprefix("\ufeff").splitlines(keepends=True)
+    if lines and lines[0].rstrip("\r\n") == "---":
+        end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip("\r\n") in ("---", "...")), None)
+        if end is not None:
+            return "".join(lines[end + 1:])
+    return text
+
+
+def blocks(text: str) -> list[str]:
+    """Split Markdown body into whitespace-normalized blocks (paragraph, list item, table row, code block)."""
+    result: list[str] = []
+    row: list[str] | None = None
+    for token in MarkdownIt().enable("table").parse(strip_header(text)):
+        if token.type == "tr_open":
+            row = []
+        elif token.type == "tr_close":
+            if row:
+                result.append(" | ".join(row))
+            row = None
+        elif token.type in ("inline", "html_block"):
+            cleaned = " ".join(re.sub(r"<!--.*?-->", " ", token.content, flags=re.S).split())
+            if not cleaned:
                 continue
-        if word not in MONTHS:
-            words.append(word)
-    return [w for w in words if w.isdecimal() == numbers]
+            if row is not None:
+                row.append(cleaned)
+            else:
+                result.append(cleaned)
+        elif token.type in ("fence", "code_block"):
+            cleaned = " ".join(token.content.split())
+            if cleaned:
+                result.append(cleaned)
+    return result
+
+
+def is_plain(block: str) -> bool:
+    """True when a block contains neither any digit nor any English month name."""
+    return not any(ch.isdigit() for ch in block) and not any(
+        word in MONTHS for word in re.findall(r"[^\W\d_]+", block.casefold())
+    )
+
+
+def _drop_common_dated(before: list[str], after: list[str]) -> tuple[list[str], list[str]]:
+    common = Counter(b for b in before if not is_plain(b)) & Counter(a for a in after if not is_plain(a))
+    kept_before: list[str] = []
+    rem = Counter(common)
+    for block in before:
+        if rem[block] > 0:
+            rem[block] -= 1
+        else:
+            kept_before.append(block)
+    kept_after: list[str] = []
+    rem = Counter(common)
+    for block in after:
+        if rem[block] > 0:
+            rem[block] -= 1
+        else:
+            kept_after.append(block)
+    return kept_before, kept_after
+
+
+def has_substantive_block_change(before: list[str], after: list[str]) -> bool:
+    """True when at least one changed, added or removed block lacks digits and month names before and after."""
+    if not after or before == after:
+        return False
+    if [b for b in before if is_plain(b)] == [b for b in after if is_plain(b)]:
+        return False
+    left, right = _drop_common_dated(before, after)
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        bh, ah = left[i1:i2], right[j1:j2]
+        if tag == "insert":
+            if any(is_plain(b) for b in ah):
+                return True
+        elif tag == "delete":
+            if any(is_plain(b) for b in bh):
+                return True
+        elif len(bh) == len(ah):
+            if any(is_plain(b) and is_plain(a) for b, a in zip(bh, ah, strict=True)):
+                return True
+        elif all(is_plain(b) for b in bh) and all(is_plain(a) for a in ah):
+            return True
+    return False
 
 
 def part(path: str, roots: set[str]) -> str:
@@ -374,11 +426,15 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
     def document(tree: Tree, path: str) -> str:
         return tree.read(path).decode()
 
-    def updated(doc: str) -> bool:
-        prior_text = document(base, doc) if doc in base.files else ""
-        text = document(head, doc)
-        current = content(text)
-        return bool(current) and current != content(prior_text)
+    @lru_cache(maxsize=128)
+    def doc_status(doc: str) -> str:
+        prior_blocks = blocks(document(base, doc)) if doc in base.files else []
+        head_blocks = blocks(document(head, doc))
+        if not head_blocks or head_blocks == prior_blocks:
+            return "unchanged"
+        if has_substantive_block_change(prior_blocks, head_blocks):
+            return "updated"
+        return "dated_only"
 
     for kind, docs in after["tables"].items():
         require(kind in flows, f"Restore {WORKFLOWS}/{kind}.json for the step tables in {SETTINGS}.")
@@ -410,7 +466,15 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
     reason = git(head.repo, "log", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
                  f"{base.sha}..{head.sha}").decode().strip()
     waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
-    numeric = bool(re.fullmatch(r"numbers only \([^\r\n()]*\w[^\r\n()]*\)", reason))
+    explained = (
+        bool(re.fullmatch(r"[^\r\n]*\w[^\r\n]*", reason))
+        and not re.match(r"(?i)^none(?:\s*\(|\s*$)", reason)
+    )
+
+    def satisfied(doc: str) -> bool:
+        status = doc_status(doc)
+        return status == "updated" or (status == "dated_only" and explained)
+
     allowed = deferred(before, after, today, warnings)
     for path in before["deferrals"].keys() - after["deferrals"].keys():
         targets = [path]
@@ -420,9 +484,9 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
                 continue
         docs = [doc for k, paths in mappings.items() if any(matches(p, k) for p in targets) for doc in paths]
         owed = [d for d in before["mappings"].get(path, []) if d in head.files] or mappings.get(path) or docs
-        require(owed and all(updated(doc) for doc in owed),
+        require(owed and all(satisfied(doc) for doc in owed),
                 f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
-    if waived or numeric:
+    if waived or explained:
         warnings.append(f"Reviewer must confirm Doc-Impact: {reason}.")
     additions: dict[str, set[str]] = {}
     for path in sorted(changed):
@@ -438,19 +502,25 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             added.update(doc for doc in direct or nearby if doc not in base.files)
             require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
             moved = path not in head.files and any(p in mappings for p in successors(path))
-            if unit in old and not moved and not direct and not waived and path not in allowed and not any(updated(doc) for doc in nearby):
+            if unit in old and not moved and not direct and not waived and path not in allowed and not any(satisfied(doc) for doc in nearby):
                 errors.append(f"Update the document for {unit} and map it in {SETTINGS}.")
         if not direct and nearby:
             warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")
         for doc in direct:
-            if updated(doc):
+            status = doc_status(doc)
+            if status == "updated":
                 continue
-            if (numeric and doc in changed and doc in base.files and content(document(head, doc))
-                    and content(document(head, doc), numbers=True) != content(document(base, doc), numbers=True)):
+            if status == "dated_only" and explained:
                 continue
             if (waived or path in allowed) and path in base.files:
                 continue
-            errors.append(f"Update {doc} for {path} or supply a reviewed Doc-Impact reason.")
+            if status == "dated_only":
+                errors.append(
+                    f"Every changed block in {doc} for {path} contains a digit or month name; "
+                    "add 'Doc-Impact: <what changed and why it is enough>' for the reviewer to confirm."
+                )
+            else:
+                errors.append(f"Update {doc} for {path} or supply a reviewed 'Doc-Impact: none (<reason>)' line.")
     return {"base": len(old), "head": len(new)}
 
 
