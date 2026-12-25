@@ -70,8 +70,20 @@ def _pool_row(
         "agy:gemini": ("agy", "a"),
         "agy:gemini:b": ("agy", "b"),
     }[pool_id]
-    reset = (NOW + timedelta(hours=reset_hours)).isoformat().replace("+00:00", "Z")
-    return {
+    reset_dt = NOW + timedelta(hours=reset_hours)
+    reset = reset_dt.isoformat().replace("+00:00", "Z")
+    window_start = (reset_dt - timedelta(days=7)).isoformat().replace("+00:00", "Z")
+    now_iso = NOW.isoformat().replace("+00:00", "Z")
+    room = max(0.0, 100.0 - used)
+    if verdict == "unknown":
+        computed_burn: float | None = None
+    elif verdict == "too_fast":
+        computed_burn = (room / max(reset_hours, 0.1)) * 2.0
+    elif projected_expire_pct is not None and reset_hours > 0:
+        computed_burn = max(0.0, (room - projected_expire_pct) / reset_hours)
+    else:
+        computed_burn = burn_pct_per_hour
+    row: dict[str, Any] = {
         "route": {"agent": agent, "account": account},
         "status": status,
         "stale": stale,
@@ -79,8 +91,11 @@ def _pool_row(
         "spend_allowed": spend_allowed,
         "spend_down": spend_down,
         "reserved_for_reviews": reserved_for_reviews,
+        "has_fallback": full_speed,
+        "window_started_at": window_start,
         "weekly_resets_at": reset,
         "resets_at": reset,
+        "meter_read_at": now_iso,
         "used_pct": used,
         "used_pct_exact": used,
         "in_flight": in_flight,
@@ -95,16 +110,19 @@ def _pool_row(
             "runs_out_at": None,
             "runs_out_before_reset_s": None,
             "required_burn_pct_per_hour": 1.0,
-            "burn_pct_per_hour": burn_pct_per_hour,
+            "burn_pct_per_hour": computed_burn,
             "held_by_line": False,
             "line_starts_at": None,
             "full_speed": full_speed,
-            "has_fallback": True,
+            "has_fallback": full_speed,
             "reserved_for_reviews": reserved_for_reviews,
             "ends_with": "reset",
             "resets_in_s": reset_hours * 3600.0,
         },
     }
+    if computed_burn is not None:
+        row["burn_3h_pct_per_hour"] = computed_burn
+    return row
 
 
 def _budget(pools: dict[str, dict[str, Any]], *, generated_at: datetime = NOW) -> dict[str, Any]:
@@ -453,7 +471,7 @@ def test_sweep_releases_multiple_jobs_per_pool_and_stops_before_overshoot_with_f
             max_duration_s=7200,
         )
     snap_tight = _budget({
-        "codex:b": _pool_row("codex:b", verdict="too_slow", used=90.0, reset_hours=60.0, projected_expire_pct=5.0, full_speed=False),
+        "codex:b": _pool_row("codex:b", verdict="too_slow", used=90.0, reset_hours=60.0, projected_expire_pct=9.0, full_speed=False),
     })
     # Clear the 4 already-released jobs so only cap-5 and cap-6 are ready.
     for item in prepared_work.list_prepared():
@@ -593,7 +611,7 @@ def test_status_wait_and_rows_follow_launched_prepared_job_through_running_to_do
 def test_consecutive_sweeps_subtract_prior_unobserved_releases_and_claimed_scopes(prepared_env):
     """Defect class (F2): separate sweeps forget earlier releases, overshooting pool budget and overlapping owned paths."""
     snap = _budget({
-        "codex:b": _pool_row("codex:b", verdict="too_slow", used=40.0, reset_hours=60.0, projected_expire_pct=5.0, full_speed=False),
+        "codex:b": _pool_row("codex:b", verdict="too_slow", used=90.0, reset_hours=60.0, projected_expire_pct=9.0, full_speed=False),
     }, generated_at=NOW)
 
     # Hand in and sweep five 2-hour jobs (4% each) one at a time -> only 1 releases against the 5% budget.

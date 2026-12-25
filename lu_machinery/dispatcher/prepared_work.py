@@ -41,7 +41,6 @@ VALID_WHEN = frozenset({"expiring"})
 MAX_UNSPAWNED_RETRIES = 3  # not-a-parameter: bounded pre-launch crash retry cap (#3584 review)
 _CODEX_BURN_RATE = 2.0  # not-a-parameter: matches account_watch estimated pp/h per codex worker
 _DEFAULT_BURN_RATE = 1.5  # not-a-parameter: matches account_watch estimated pp/h per non-codex worker
-_VALID_VERDICTS = frozenset({"ok", "too_fast", "too_slow", "used_up", "unknown"})
 _UNUSABLE_PACE_REASONS = frozenset({"conserve", "cto_reserve", "session_used_up", "weekly_used_up"})
 _PERMANENT_START_REFUSALS = frozenset({
     str(StartRefusal.ELIGIBILITY),
@@ -495,35 +494,21 @@ def cancel_prepared(task_id: str, run_nonce: str | None = None) -> dict[str, Any
 
 
 def _resolve_verdicts(budget: Mapping[str, Any] | None, now: datetime) -> dict[str, dict[str, Any]]:
-    """Consume the single shared verdict from ``pool_pace`` (never define a second verdict)."""
+    """Consume the single shared verdict from ``pool_pace.pool_verdicts`` (never define a second verdict)."""
     if not isinstance(budget, Mapping) or not pool_pace.is_current(budget, now):
         return {}
     pools = budget.get("pools")
     if not isinstance(pools, Mapping):
         return {}
-    pool_verdicts_fn = getattr(pool_pace, "pool_verdicts", None)
-    if callable(pool_verdicts_fn):
-        return cast("dict[str, dict[str, Any]]", pool_verdicts_fn(pools, now))
-    # Compatibility before cto-central1 merges pool_pace.pool_verdicts: read precomputed row verdicts,
-    # failing closed to unknown when absent.
-    resolved: dict[str, dict[str, Any]] = {}
-    for pool_id, row in pools.items():
-        if not isinstance(pool_id, str) or not isinstance(row, Mapping):
-            continue
-        embedded = row.get("account_verdict")
-        verdict_val = embedded.get("verdict") if isinstance(embedded, Mapping) else None
-        if isinstance(embedded, Mapping) and isinstance(verdict_val, str) and verdict_val in _VALID_VERDICTS:
-            resolved[pool_id] = dict(embedded)
-        else:
-            resolved[pool_id] = {"verdict": "unknown", "reason": "verdict_unavailable"}
-    return resolved
+    return pool_pace.pool_verdicts(pools, now)
 
 
 def _is_review_reserved(pool_id: str, row: Mapping[str, Any], verdict: Mapping[str, Any]) -> bool:
-    if verdict.get("reserved_for_reviews") is True or row.get("reserved_for_reviews") is True:
-        return True
-    checker = getattr(pool_pace, "is_review_reserved", None)
-    return bool(callable(checker) and checker(pool_id, row))
+    return bool(
+        verdict.get("reserved_for_reviews") is True
+        or row.get("reserved_for_reviews") is True
+        or pool_pace.is_review_reserved(pool_id, row)
+    )
 
 
 def pool_expiring_budget(
