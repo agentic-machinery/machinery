@@ -876,6 +876,44 @@ def _brief_credit_rows(
     return credit_rows, credit_statuses, credit_models
 
 
+def _brief_pace_credit_rows(
+    ctx: Any,
+    readers: Any,
+    credit_rows: list[dict[str, Any]],
+    credit_models: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Ensure brief.pace shows 'not measured' for configured pools & Google AI plans when ai_accounts cache is cold."""
+    ai, subs = readers.ai_accounts, readers.subscriptions
+    stored = readers.state_helpers.cache_get_stored(readers.state_helpers.ctx_scoped_ttl_key(ctx, ai._SCHEMA))
+    if stored is not None and isinstance(stored[0], dict):
+        return credit_rows
+    out = list(credit_rows)
+    seen = {str(r.get("id") or "") for r in out}
+    for pool, model in credit_models.items():
+        if pool in seen or not isinstance(model, Mapping) or not model.get("enabled"):
+            continue
+        acct_name = model.get("account")
+        if not isinstance(acct_name, str) or not acct_name:
+            continue
+        unit = ai.panel_values.choice(model.get("unit"), subs.CREDIT_UNITS) or "USD"
+        out.append(ai._credit(
+            pool, acct_name, unit,
+            left=ai._figure(None, "unknown", None),
+            expiry=ai._figure(None, "unknown", None),
+        ))
+        seen.add(pool)
+    for account_key in ("a", "b"):  # not-a-parameter: Google AI plan slots shown as unmeasured while local cache warms
+        cid = f"gemini:{account_key}:api_credit"
+        if cid not in seen:
+            out.append(ai._credit(
+                cid, f"Google AI plan {account_key}", "USD",
+                spent=ai._figure(None, "unknown", None),
+                left=ai._figure(None, "unknown", None),
+                expiry=ai._figure(None, "unknown", None),
+            ))
+    return out
+
+
 def _brief_running_out(
     ctx: Any,
     readers: Any,
@@ -1143,7 +1181,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
 
     limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now, credit_bundle=_load_credits(), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                   {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
-    pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, ctx=ctx, in_flight_by_pool=_pool_worker_counts(ctx, readers), credit_pools=_load_credits()[0], **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
+    pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, ctx=ctx, in_flight_by_pool=_pool_worker_counts(ctx, readers), credit_pools=_brief_pace_credit_rows(ctx, readers, _load_credits()[0], _load_credits()[2]), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                 {"schema_version": readers.state.PACE_SCHEMA_VERSION, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                  "bound_s": 900, "active_count": 0, "accounts": []})
     delivered = safe("milestones_history", lambda: _brief_delivered(ctx, readers, monitor, confirmed, now),

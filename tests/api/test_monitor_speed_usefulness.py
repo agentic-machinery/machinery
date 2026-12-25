@@ -213,6 +213,31 @@ assert.equal(Machinery.summarizeSubscriptions({providers: []}, everywhere).signe
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.doesNotMatch(Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [{accounts: [configured]}]}, null, null)), /2099-02-03/);
+// Defect class (PR #3612 F2): repainting a kept brief reading after elapsedS > 0 must not double-count age on the 1s tick.
+const baseNow = Date.parse('2026-12-25T20:00:00Z');
+const repainted = Machinery.accountRowsFromBriefPace({
+  bound_s: 900, state: 'fresh', age_s: 60,
+  accounts: [{pool: 'codex:a', account: 'Codex a', verdict: 'ok', used_pct: 30, target_used_pct: 30,
+    reading: {status: 'fresh', read_at: '2026-12-25T19:54:00Z', age_s: 60}}],
+}, {receivedAt: baseNow - 300000}, baseNow, 300);
+const repaintedHtml = Machinery.renderAccountTable(repainted, baseNow);
+const spanMatch = repaintedHtml.match(/data-acct-age="([^"]+)" data-acct-received="([^"]+)" data-acct-bound="([^"]+)">([^<]+)</);
+assert.ok(spanMatch, repaintedHtml);
+const classes = new Set();
+const fakeEl = {
+  dataset: {acctAge: spanMatch[1], acctReceived: spanMatch[2], acctBound: spanMatch[3]},
+  textContent: spanMatch[4],
+  classList: {add: c => classes.add(c)},
+};
+const origQSA = document.querySelectorAll;
+document.querySelectorAll = () => [fakeEl];
+try {
+  Machinery.tickAccountReadingAges(baseNow + 1000);
+} finally {
+  document.querySelectorAll = origQSA;
+}
+assert.equal(fakeEl.textContent, '6 min old');
+assert.ok(!classes.has('warn'));
 const apiAccountRow = {freshness: 'fresh', age_s: 60, total_balance: 42, currency: 'USD', usage_weekly_usd: 9};
 const api = reading => apiRows({api_accounts: {Fixture: {...apiAccountRow, ...reading}},
   diagnostics: {stale_threshold_s: 900}}).flat().join('');

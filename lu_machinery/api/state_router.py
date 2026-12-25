@@ -1084,6 +1084,38 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             warnings.append(f"lane {lane}: pool {pool} is used up before its reset{when} — {new}, not {current}")
 
 
+def _weekly_should_be_used_pct(
+    verdict_row: Mapping[str, Any],
+    account_row: Mapping[str, Any],
+    now: datetime,
+) -> float | None:
+    """Weekly even-pace target used % shared by /machinery and /subscriptions.
+
+    When a pool has a routing-only model target earlier than its weekly reset
+    (e.g. ``deplete_within_hours: 84``) and not a plan/drain deadline, return the
+    weekly even-pace expectation rather than the shorter routing target.
+    """
+    weekly = panel_values.mapping(account_row.get("weekly"))
+    pace = panel_values.mapping(account_row.get("pace"))
+    reset_dt = subscriptions._moment(weekly.get("resets_at") or verdict_row.get("weekly_resets_at"))
+    reset_passed = bool(weekly.get("reset_passed")) or (
+        reset_dt is not None and (reset_dt - now).total_seconds() <= 0
+    )
+    target_dt = subscriptions._moment(verdict_row.get("target_at"))
+    target_earlier = (
+        reset_dt is not None and not reset_passed and target_dt is not None and target_dt < reset_dt
+    )
+    plan_deadline = target_earlier and (
+        verdict_row.get("target_source") == "plan"
+        or target_dt == subscriptions._moment(verdict_row.get("drain_deadline_at"))
+    )
+    if target_earlier and not plan_deadline:
+        if verdict_row.get("window_start_source") == "early_reset":
+            return panel_values.number(verdict_row.get("weekly_expected_used_pct"))
+        return panel_values.number(pace.get("expected_used_pct"))
+    return panel_values.number(verdict_row.get("target_used_pct"))
+
+
 def _pool_view(
     pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None,
     *, now: datetime | None = None, codex_accounts: Mapping[str, Any] | None = None,
@@ -1165,6 +1197,11 @@ def _pool_view(
             line_starts_at=v["line_starts_at"],
             full_speed=v["full_speed"],
             required_burn_weekly_pct_per_hour=v["required_burn_pct_per_hour"],
+            weekly_expected_used_pct=_weekly_should_be_used_pct(
+                pool_row,
+                panel_values.mapping(rows.get(next((a for a, p in subscriptions.active_pool_ids().items() if p == pool_id), ""))),
+                current_time,
+            ),
         )
     return pools
 
@@ -3424,6 +3461,7 @@ _ROUTING_NUMBERS = frozenset({
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
     "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
+    "required_burn_weekly_pct_per_hour", "burn_3h_pct_per_hour", "projected_expire_pct", "weekly_expected_used_pct",
     "burn_pct_per_hour", "cto_reserve_pct", "owner_reserve_pct", "pace_deficit_pct_per_hour", "extra_workers", "balance", "amount",
     "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
     "formal_review_consecutive_failures",
@@ -3435,7 +3473,7 @@ _ROUTING_FLAGS = frozenset({
     "uncovered", "available", "exhausted", "verified", "blocked", "observed", "forbidden",
     "allowlist_applies", "raw_deficit", "model_allowed", "snapshot_stale", "window_exhausted", "credit_relief",
     "model_permission", "pace_visible", "is_free_tier", "local_only", "is_available", "conserve", "spend_allowed",
-    "spend_down",
+    "spend_down", "full_speed",
 })
 _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
@@ -3503,6 +3541,7 @@ _ROUTING_ENUMS = {
     "window_start_source": set(subscriptions.WINDOW_START_SOURCES),
     "target_source": set(subscriptions.TARGET_SOURCES),
     "headroom_source": {"plan", "credits"},
+    "verdict": {"ok", "too_fast", "too_slow", "used_up", "unknown"},
 }
 # Account labels a pool's dispatch route may name: Claude subscriptions and the Codex routes.
 _ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api", "kk", "szb"})
@@ -4374,7 +4413,6 @@ def compute_account_pace(
     sign_in = _pace_sign_in(account, login_row, logins_state, now, server_rows=server_login_rows)
 
     weekly = panel_values.mapping(row.get("weekly"))
-    pace = panel_values.mapping(row.get("pace"))
     verdict = panel_values.mapping(pool_state)
     forecast = subscriptions.public_forecast(verdict.get("unspent_headroom"))
     spend_down = verdict.get("spend_down") is True
@@ -4462,14 +4500,7 @@ def compute_account_pace(
                 affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (deadline_dt - now).total_seconds()
             else:
                 affordable_pp_per_h = verdict_required
-            if target_earlier and not plan_deadline:
-                # A model target is for routing only. The meter misses an early reset under a fixed anchor.
-                if verdict.get("window_start_source") == "early_reset":
-                    target_used_pct = panel_values.number(verdict.get("weekly_expected_used_pct"))
-                else:
-                    target_used_pct = panel_values.number(pace.get("expected_used_pct"))
-            else:
-                target_used_pct = panel_values.number(verdict.get("target_used_pct"))
+            target_used_pct = _weekly_should_be_used_pct(verdict, row, now)
 
             if not reset_passed:
                 if (
@@ -4577,6 +4608,50 @@ def compute_account_pace(
             status = "unknown"
             status_reason = str(weekly.get("reason") or "no_weekly_window")
 
+    routing_held_reason: str | None = None
+    if (
+        effective_status == "fresh"
+        and verdict.get("status") == "near_cap"
+        and acct_verdict["verdict"] != "used_up"
+    ):
+        routing_held_reason = (
+            panel_values.choice(verdict.get("pace_reason"), subscriptions.POOL_PACE_REASONS) or "held"
+        )
+
+    reset_credits_out: dict[str, Any] | None = None
+    if effective_status == "fresh":
+        rc_obs = RESET_OBSERVATIONS.read(
+            pool,
+            fresh=True,
+            stale=False,
+            used=weekly.get("used_pct") if weekly_ok and not pool.startswith("codex:") else None,
+            at=reading_raw.get("read_at"),
+            scheduled=weekly.get("resets_at"),
+            now=now,
+        )
+        if rc_obs.get("status") == "ok" and isinstance(rc_obs.get("available_count"), int) and rc_obs["available_count"] > 0:
+            reset_credits_out = {
+                "status": "ok",
+                "available_count": rc_obs["available_count"],
+                "expires_at": [
+                    ts for ts in (rc_obs.get("expires_at") or [])
+                    if isinstance(ts, str) and ts
+                ][:16],
+            }
+        else:
+            banked = panel_values.mapping(row.get("banked_resets"))
+            if banked.get("status") == "ok" and isinstance(banked.get("count"), int) and banked["count"] > 0:
+                expiries = [
+                    str(item["expires_on"])
+                    for item in (banked.get("items") or [])
+                    if isinstance(item, Mapping) and isinstance(item.get("expires_on"), str) and item["expires_on"]
+                ]
+                reset_credits_out = {
+                    "status": "ok",
+                    "available_count": banked["count"],
+                    "expires_at": expiries[:16],
+                }
+
     return {
         "pool": pool,
         "account": account,
@@ -4589,6 +4664,8 @@ def compute_account_pace(
         "held_by_line": acct_verdict["held_by_line"],
         "line_starts_at": acct_verdict["line_starts_at"],
         "full_speed": acct_verdict["full_speed"],
+        "routing_held_reason": routing_held_reason,
+        "reset_credits": reset_credits_out,
         "has_fallback": acct_verdict["has_fallback"],
         "reserved_for_reviews": acct_verdict["reserved_for_reviews"],
         "status": status,

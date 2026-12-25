@@ -1885,6 +1885,8 @@ def _apply_dynamic_aging(
                     required_burn_pp_per_h=None,
                     held_by_line=False,
                     full_speed=False,
+                    routing_held_reason=None,
+                    reset_credits=None,
                     status="unknown",
                     status_reason="stale_reading",
                     exhausted=False,

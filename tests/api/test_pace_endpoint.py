@@ -2045,6 +2045,14 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
         account_logins._snapshot = snap
 
     ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx)
+    local = _local_client(app)
+    # Cold ai_accounts cache (F3): brief.pace still emits unmeasured Google AI plan a/b rows (never 'none' or omitted).
+    cold_pace = local.get("/api/monitor/brief/v1").json()["pace"]
+    cold_credits = {c["id"]: c for c in cold_pace.get("credit_pools") or []}
+    assert "gemini:a:api_credit" in cold_credits and cold_credits["gemini:a:api_credit"]["left"]["value"] is None
+    assert "gemini:b:api_credit" in cold_credits and cold_credits["gemini:b:api_credit"]["left"]["value"] is None
+
     # Seed cached ai_accounts local state (with Google AI plan a measured and b unmeasured) — zero live probes.
     valid_day = (now + timedelta(days=6)).strftime("%Y-%m-%d")
     expected_end = (now + timedelta(days=7)).strftime("%Y-%m-%d")
@@ -2072,8 +2080,6 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
         },
     )
 
-    app = api_main.create_app(ctx)
-    local = _local_client(app)
     brief = local.get("/api/monitor/brief/v1")
     assert brief.status_code == 200
     pace = brief.json()["pace"]
@@ -2120,13 +2126,15 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
         for item in aged.get("other_server_sign_ins") or []
     )
 
-    # Cross-page parity (AC-03): /machinery and /subscriptions render the exact same table rows and numbers.
+    # Cross-page parity (AC-03): /machinery and /subscriptions render the exact same table rows and numbers
+    # through the real served _public_routing_budget projection.
     monkeypatch.delenv(snapshot_store.SNAPSHOT_MODE_ENV, raising=False)
     monkeypatch.delenv(snapshot_store.SNAPSHOT_COLLECTOR_ENV, raising=False)
     subs_snap = subscriptions.subscriptions_snapshot(now=now)
     pace_cfg = subscriptions.pace_config_or_none()
     states = subscriptions.pool_statuses(subs_snap, config=pace_cfg, now=now, readings=subscriptions.READINGS)
-    rb_pools = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, {}, now=now)
+    rb_pools_raw = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, None, now=now)
+    rb_pools = state_router._public_routing_budget({"pools": rb_pools_raw})["pools"]
     public_logins = state_router._cached_public_logins(now)
     dashboards = machinery_path("api/dashboards")
     node_code = r"""
@@ -2157,8 +2165,8 @@ const briefRows = extractTableRows(briefOut);
 const subsRows = extractTableRows(subsOut);
 assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
 for (let i = 0; i < briefRows.length; i += 1) {
-  // Compare Account, Weekly left, Reset, Speed, 5-hour, Prepaid credit, Plan end, Sign-in (indices 0,2,3,4,6,7,8,9).
-  for (const col of [0, 2, 3, 4, 6, 7, 8, 9]) {
+  // Compare all 10 substantive columns: Account, Verdict, Weekly left, Reset, Speed, Agents, 5-hour, Credit, Plan, Sign-in.
+  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
     assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
   }
 }
@@ -2180,6 +2188,117 @@ assert.ok(gemB.cells[7].includes("not measured"), gemB.cells[7]);
             "rb_pools": rb_pools,
             "logins": public_logins,
         }),
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_cross_page_parity_under_84h_claude_target_held_5h_and_free_resets(monkeypatch):
+    """Defect class (PR #3612 F1/F4): _public_routing_budget strips central verdict/weekly target fields,
+    causing /machinery and /subscriptions to disagree during Claude's first 84h, drop the held line on /machinery,
+    or hide available free limit resets."""
+    now = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    claude_reset = now + timedelta(hours=126)  # 42h into a 168h week => weekly even-pace = 25% used (75% left)
+    codex_reset = now + timedelta(hours=96)
+    readings = subscriptions.PaceReadings(lambda pool: [
+        (16.0 if pool.startswith("claude:") else 30.0, claude_reset if pool.startswith("claude:") else codex_reset, now - timedelta(hours=2)),
+        (20.0 if pool.startswith("claude:") else 34.0, claude_reset if pool.startswith("claude:") else codex_reset, now),
+    ])
+    claude_a = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 20.0, "resets_at": _iso(claude_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 15.0, "resets_at": _iso(now + timedelta(hours=3)), "window_minutes": 300},
+        },
+    }, now, provider="claude")
+    claude_b = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 20.0, "resets_at": _iso(claude_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 100.0, "resets_at": _iso(now + timedelta(hours=2)), "window_minutes": 300},
+        },
+    }, now, provider="claude")
+    codex_a = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 34.0, "resets_at": _iso(codex_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 20.0, "resets_at": _iso(now + timedelta(hours=4)), "window_minutes": 300},
+        },
+    }, now, provider="codex")
+    codex_a["banked_resets"] = {
+        "status": "ok",
+        "source": "provider",
+        "count": 2,
+        "items": [{"kind": "reset", "count": 2, "expires_on": "2027-01-14"}],
+    }
+    subs_snap = {
+        "generated_at": _iso(now),
+        "stale_after_s": 900,
+        "providers": [
+            {"provider": "claude", "label": "Claude", "accounts": [
+                {"account": "Claude a", **claude_a},
+                {"account": "Claude b", **claude_b},
+            ]},
+            {"provider": "codex", "label": "Codex", "accounts": [
+                {"account": "Codex a", **codex_a},
+            ]},
+        ],
+    }
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: False)
+    config = subscriptions.read_pace_config()  # shipped pool_pace.yaml with deplete_within_hours: 84 for Claude
+    states = subscriptions.pool_statuses(subs_snap, plans={}, config=config, now=now, readings=readings)
+    in_flight = {"claude:a": 1, "claude:b": 0, "codex:a": 2}
+    pace = state_router.build_pace_snapshot(
+        now=now, snapshot=subs_snap, config=config, pool_states=states,
+        logins={"state": "ok", "accounts": [], "servers": []}, in_flight_by_pool=in_flight,
+    )
+    rb_pools_raw = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, in_flight, now=now)
+    rb_pools = {
+        k: v for k, v in state_router._public_routing_budget({"pools": rb_pools_raw})["pools"].items()
+        if k in in_flight
+    }
+
+    dashboards = machinery_path("api/dashboards")
+    node_code = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require(process.argv[1]);
+const idxHtml = fs.readFileSync(process.argv[2], "utf8");
+const subsHtml = fs.readFileSync(process.argv[3], "utf8");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const nowMs = Date.parse(input.now);
+Date.now = () => nowMs;
+const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+const extractTableRows = html => {
+  const m = html.match(/<table class="acct-table">[\s\S]*?<\/table>/);
+  assert.ok(m, "expected shared acct-table");
+  return [...m[0].matchAll(/<tr class="acct-row[^"]*" data-pool="([^"]*)">([\s\S]*?)<\/tr>/g)].map(r => ({
+    pool: r[1],
+    cells: [...r[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
+  }));
+};
+const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
+const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
+const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
+const {renderUsage} = new Function("Machinery", subsInline + "\nreturn {renderUsage};")(Machinery);
+
+const briefRows = extractTableRows(renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs));
+const subsRows = extractTableRows(renderUsage(input.subs, {diagnostics: {stale: false}, pools: input.rb_pools}, {state: "ok", accounts: [], servers: []}, null, nowMs));
+assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
+for (let i = 0; i < briefRows.length; i += 1) {
+  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
+  }
+}
+const claudeA = briefRows.find(r => r.pool === "claude:a");
+const claudeB = briefRows.find(r => r.pool === "claude:b");
+const codexA = briefRows.find(r => r.pool === "codex:a");
+assert.ok(claudeA.cells[2].includes("80% left should be 75%"), claudeA.cells[2]);
+assert.ok(claudeB.cells[1].includes("held: 5-hour window used up"), claudeB.cells[1]);
+assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.cells[3]);
+"""
+    res = subprocess.run(
+        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
+        input=json.dumps({"now": _iso(now), "pace": pace, "subs": subs_snap, "rb_pools": rb_pools}),
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert res.returncode == 0, res.stderr

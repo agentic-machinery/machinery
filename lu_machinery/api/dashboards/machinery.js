@@ -813,12 +813,6 @@
     return typeof value === "number" && Number.isFinite(value) ? `${Math.round(Math.abs(value))} pp` : null;
   }
 
-  function windowLeft(window) {
-    if (!window || window.status === "none") return text("none", "muted");
-    if (window.status !== "ok" || !validPct(window.left_pct)) return text("unknown", "muted");
-    return td(`${bar(window.left_pct)}${escapeHtml(pct(window.left_pct))}`, "num");
-  }
-
   function resetsInSeconds(weekly, now = Date.now()) {
     if (!weekly || weekly.status !== "ok") return null;
     if (weekly.reset_passed === true) return 0;
@@ -826,15 +820,6 @@
     const moment = toDate(weekly.resets_at);
     if (!moment || moment.getTime() <= 0) return null;
     return (moment.getTime() - now) / 1000;
-  }
-
-  // The server's one forecast for the pool: its own sentence, coloured by its status.
-  function formatHeadroomCell(info) {
-    const sentence = info?.text || "no forecast";
-    if (info?.status === "runs_out") return text(sentence, "warn");
-    const pill = {red: ["RED", "bad"], amber: ["AMBER", "warn"], green: ["GREEN", "ok"]}[info?.status];
-    if (!pill) return text(sentence, "muted");
-    return td(`<span class="headroom-pill">${pill[0]}</span>${escapeHtml(sentence)}`, pill[1]);
   }
 
   function taskAccountPool(task) {
@@ -862,14 +847,6 @@
     if (task.agent === "grok") return "Grok";
     if (task.agent === "opencode") return "OpenCode";
     return null;
-  }
-
-  function readingCell(reading, staleAfter) {
-    const state = readingState(reading?.status, reading?.age_s, staleAfter);
-    if (state === "missing" || state === "unknown" && !reading?.read_at) {
-      return text(`NO READING${reading?.reason_code ? ` (${String(reading.reason_code).replaceAll("_", " ")})` : ""}`, "bad");
-    }
-    return freshnessCell(state, reading?.age_s);
   }
 
   // Both Gemini quota rows share one sign-in.
@@ -1963,6 +1940,27 @@
     };
   }
 
+  function normalizeResetCredits(rawResetCredits, bankedResets, fresh) {
+    if (!fresh) return null;
+    if (rawResetCredits && typeof rawResetCredits === "object" && rawResetCredits.status === "ok"
+      && typeof rawResetCredits.available_count === "number" && rawResetCredits.available_count > 0) {
+      const dates = (Array.isArray(rawResetCredits.expires_at) ? rawResetCredits.expires_at : [])
+        .map(v => ({raw: v, dt: accountReportedDate(v)}))
+        .filter(x => x.dt)
+        .sort((a, b) => a.dt.getTime() - b.dt.getTime());
+      return {count: rawResetCredits.available_count, earliestExpiry: dates[0]?.raw || null};
+    }
+    if (bankedResets && typeof bankedResets === "object" && bankedResets.status === "ok"
+      && typeof bankedResets.count === "number" && bankedResets.count > 0) {
+      const dates = (Array.isArray(bankedResets.items) ? bankedResets.items : [])
+        .map(item => ({raw: item?.expires_on, dt: accountReportedDate(item?.expires_on)}))
+        .filter(x => x.dt)
+        .sort((a, b) => a.dt.getTime() - b.dt.getTime());
+      return {count: bankedResets.count, earliestExpiry: dates[0]?.raw || null};
+    }
+    return null;
+  }
+
   function signInOnlyAccountRow(account, signIn, boundS) {
     return {
       kind: "sign_in_only",
@@ -2220,13 +2218,14 @@
         verdict,
         unknownReason: rowStale ? "stale_reading" : (acct.status_reason || acct?.reading?.reason || null),
         forecast: fresh ? (acct.forecast || null) : null,
-        routingHeld: null,
+        routingHeld: fresh && acct.routing_held_reason ? (accountPlainReason(acct.routing_held_reason) || "held") : null,
         planProblem,
         fullSpeed: fresh && acct.full_speed === true,
         leftPct,
         shouldBeLeftPct,
         resetsAt: fresh ? (acct.resets_at || null) : null,
         resetPassed: Boolean(fresh && acct.resets_at && accountReportedDate(acct.resets_at)?.getTime() <= now),
+        resetCredits: normalizeResetCredits(acct.reset_credits, null, fresh),
         runsOutAt: fresh ? (acct.runs_out_at || null) : null,
         runsOutBeforeResetS: fresh && typeof acct.runs_out_before_reset_s === "number" ? acct.runs_out_before_reset_s : null,
         projectedExpirePct: fresh
@@ -2253,7 +2252,8 @@
       rows.push(signInOnlyAccountRow(item.account, si, boundS));
     }
     rows.sort((a, b) => compareAccountRows(a, b, now));
-    return {rows, hidden: [], boundS, snapshotStale: sectionStale, receivedAt: reading?.receivedAt ?? now};
+    // ageS already includes elapsedS up to now, so the one-second tick anchors at now (not reading.receivedAt).
+    return {rows, hidden: [], boundS, snapshotStale: sectionStale, receivedAt: now};
   }
 
   function accountRowsFromSubscriptions(subs, budget, logins, aiAccounts = null, now = Date.now(), receivedAt = now) {
@@ -2285,7 +2285,9 @@
       const leftPct = subFresh && weekly.status === "ok" && validPct(weekly.left_pct)
         ? weekly.left_pct
         : (subFresh && weekly.status === "ok" && validPct(weekly.used_pct) ? 100 - weekly.used_pct : null);
-      const targetUsed = fresh && validPct(pool?.target_used_pct) ? pool.target_used_pct : null;
+      const targetUsed = fresh && validPct(pool?.weekly_expected_used_pct)
+        ? pool.weekly_expected_used_pct
+        : (fresh && validPct(pool?.target_used_pct) ? pool.target_used_pct : null);
       const shouldBeLeftPct = targetUsed !== null ? Math.max(0, Math.min(100, 100 - targetUsed)) : null;
       const uh = fresh ? (pool?.unspent_headroom || row.unspent_headroom || {}) : {};
       const exhausted = fresh && (pool?.verdict === "used_up" || uh.reason === "weekly_used_up" || pool?.pace_reason === "weekly_used_up");
@@ -2351,6 +2353,7 @@
         shouldBeLeftPct,
         resetsAt,
         resetPassed: Boolean(subFresh && (weekly.reset_passed === true || (resetsAt && accountReportedDate(resetsAt)?.getTime() <= now))),
+        resetCredits: normalizeResetCredits(pool?.reset_credits, row.banked_resets, fresh),
         runsOutAt: fresh ? (uh.runs_out_at || pool?.runs_out_at || null) : null,
         runsOutBeforeResetS: fresh && typeof uh.short_s === "number" ? uh.short_s : null,
         projectedExpirePct: fresh
@@ -2407,9 +2410,12 @@
           planProblem: planProblemFromPool(pool),
           fullSpeed: fresh && pool?.full_speed === true,
           leftPct: !stale && validPct(pool?.used_pct) ? Math.max(0, Math.min(100, 100 - pool.used_pct)) : null,
-          shouldBeLeftPct: !stale && validPct(pool?.target_used_pct) ? Math.max(0, Math.min(100, 100 - pool.target_used_pct)) : null,
+          shouldBeLeftPct: !stale && validPct(pool?.weekly_expected_used_pct)
+            ? Math.max(0, Math.min(100, 100 - pool.weekly_expected_used_pct))
+            : (!stale && validPct(pool?.target_used_pct) ? Math.max(0, Math.min(100, 100 - pool.target_used_pct)) : null),
           resetsAt: !stale ? (pool?.weekly_resets_at || pool?.resets_at || null) : null,
           resetPassed: Boolean(!stale && (pool?.weekly_resets_at || pool?.resets_at) && accountReportedDate(pool.weekly_resets_at || pool.resets_at)?.getTime() <= now),
+          resetCredits: normalizeResetCredits(pool?.reset_credits, null, !stale),
           runsOutAt: fresh ? (uh.runs_out_at || pool?.runs_out_at || null) : null,
           runsOutBeforeResetS: fresh && typeof uh.short_s === "number" ? uh.short_s : null,
           projectedExpirePct: fresh ? (typeof pool?.projected_expire_pct === "number" ? pool.projected_expire_pct : uh.projected_left_pct) : null,
@@ -2481,12 +2487,17 @@
     if (row.reading.status === "missing") return text("no reading", "bad");
     const dt = accountReportedDate(row.resetsAt);
     if (!dt) return text("not reported", "muted");
+    const rc = row.resetCredits;
+    const rcHtml = rc && rc.count > 0
+      ? `<div class="acct-sub ok">+${rc.count} free reset${rc.count === 1 ? "" : "s"}${rc.earliestExpiry ? ` (ends ${escapeHtml(formatAccountShortDate(rc.earliestExpiry))})` : ""}</div>`
+      : "";
     if (row.resetPassed || dt.getTime() <= now) {
-      return td(`<div class="acct-main warn">passed · awaiting reading</div><div class="acct-sub muted">${escapeHtml(utc(row.resetsAt))}</div>`);
+      return td(`<div class="acct-main warn">passed · awaiting reading</div><div class="acct-sub muted">${escapeHtml(utc(row.resetsAt))}</div>${rcHtml}`);
     }
     const left = formatAccountTimeLeft((dt.getTime() - now) / 1000);
     return td(`<div class="acct-main reset-date">${escapeHtml(formatAccountResetDate(row.resetsAt))}</div>`
-      + (left ? `<div class="acct-sub muted reset-in">${escapeHtml(left)}</div>` : ""));
+      + (left ? `<div class="acct-sub muted reset-in">${escapeHtml(left)}</div>` : "")
+      + rcHtml);
   }
 
   function renderAccountSpeedCell(row) {
@@ -2550,7 +2561,8 @@
         : "no end date";
       if (c.balance === null || c.status !== "ok") {
         return `<div class="acct-credit-item"><span class="warn">not measured</span>`
-          + `<div class="acct-sub muted">${escapeHtml(endNote)}</div></div>`;
+          + (endDate ? `<div class="acct-sub muted">${escapeHtml(endNote)}</div>` : "")
+          + "</div>";
       }
       const amt = formatCreditBalance(c.balance, c.unit);
       const cls = c.balance === 0 ? "bad" : "ok";
@@ -2725,13 +2737,10 @@
     readingState,
     freshnessCell,
     pp,
-    windowLeft,
     resetsInSeconds,
-    formatHeadroomCell,
     displayAgent,
     poolDisplayLabel,
     taskAccountPool,
-    readingCell,
     signInAccount,
     signInCell,
     liveAccounts,

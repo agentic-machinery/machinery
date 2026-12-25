@@ -576,7 +576,6 @@ signals:
       - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:fn:route"}
       - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:held_turn_lease"}
       - {kind: ui_predicate, ref: "machinery.js:freshnessCell"}
-      - {kind: ui_predicate, ref: "machinery.js:readingCell"}
       - {kind: ui_predicate, ref: "machinery.js:ciLabel"}
       - {kind: ui_predicate, ref: "machinery.js:monitorCatalogNotice"}
       - {kind: ui_predicate, ref: "machinery.js:prChips"}
@@ -705,7 +704,6 @@ signals:
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:stale_reading"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:warn_48h"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:waste"}
-      - {kind: ui_predicate, ref: "machinery.js:formatHeadroomCell"}
       - {kind: ui_predicate, ref: "machinery.js:subscriptionChips"}
       - {kind: ui_predicate, ref: "machinery.js:accountVerdictMeta"}
       - {kind: ui_predicate, ref: "machinery.js:renderAccountVerdictCell"}
