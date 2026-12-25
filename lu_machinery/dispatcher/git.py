@@ -1825,39 +1825,21 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
     return None
 
 
-def _task_commit_paths(run: Callable[..., str], task_commits: list[str], upstream_sha: str) -> list[str]:
-    """Paths touched by an explicit set of task-authored commits, matching ``ownership.delivered_paths``."""
-    version = tuple(int(part) for part in run("version").split()[2].split(".")[:2])
-    min_parents = "--min-parents=3" if version >= (2, 36) else "--min-parents=2"
-    if run("rev-list", min_parents, "--no-walk", *task_commits):
-        raise ValueError("merge resolution paths cannot be verified")
-    paths = run(
-        "log", "--format=", "--name-only", "-z", "-r", "--no-renames", "--root", "--no-merges",
-        "--no-walk", *task_commits, strip=False,
-    ).split("\0")
-    for merge in run("rev-list", "--merges", "--no-walk", *task_commits).split():
-        edits = set(run(
-            "log", "-1", "--format=", "--name-only", "-z", "-r", "--no-renames", "--remerge-diff",
-            merge, strip=False,
-        ).split("\0")) - {""}
-        if edits:
-            upstream_differs = run(
-                "diff-tree", "-r", "-z", "--no-renames", "--name-only", merge, upstream_sha, strip=False,
-            ).split("\0")
-            paths += sorted(edits.intersection(upstream_differs))
-    return [path for path in paths if path]
-
-
 def open_scoped_pr_delivery(record: dict) -> dict | None:
     """Verify open ``--pr-scope`` PRs that carry this task's published ``X-Agent`` commits (#3167).
 
     Only considers explicit positive-integer PR numbers granted in ``record['pr_scope']`` (never
     ``'all'``), only when the task exited with a clean worktree at its start head and no unpushed
-    branch commits. Every matched PR must be OPEN on an accepted base, non-fork, currently
-    advertised at ``headRefOid`` on the canonical remote, and contain at least one commit beyond
-    ``upstream`` and ``start`` carrying ``X-Agent: <agent>/<task_id>``. Returns all paths touched
-    by those task-authored commits so settlement enforces ``owned_paths``. Fails closed on any error.
+    branch commits, and only when pre-start remote tips (``task_start_remote_refs`` or
+    ``ownership.given_prs``) establish a verified baseline. Fails closed for the whole delivery if
+    any scoped PR is not OPEN, is a fork, targets an unaccepted base, does not advertise its
+    ``headRefOid`` on the canonical remote, or has unattributed post-start commits. Walks every
+    commit above ``upstream``, ``start``, and the verified pre-start bases through
+    ``ownership.delivered_paths`` (whether or not a commit carries an ``X-Agent`` trailer) so
+    no post-start edit can escape ``owned_paths``.
     """
+    from lu_machinery.dispatcher import ownership
+
     if record.get("mode") != "workspace-write" or record.get("worktree_dirty_on_exit") is not False:
         return None
     raw_scope = record.get("pr_scope")
@@ -1880,6 +1862,17 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
     agent = record.get("agent")
     task_id = record.get("task_id")
     if not isinstance(agent, str) or not agent or not isinstance(task_id, str) or not task_id:
+        return None
+    raw_start_refs = record.get("task_start_remote_refs")
+    pre_start_tips: set[str] = {
+        sha for sha in (raw_start_refs if isinstance(raw_start_refs, list) else ())
+        if isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha)
+    }
+    pre_start_tips.update(
+        head for head in ownership.inherited_heads(record)
+        if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
+    )
+    if not pre_start_tips:
         return None
     trailer_re = rf"^X-Agent:[[:space:]]+{re.escape(agent)}/{re.escape(task_id)}[[:space:]]*$"
     try:
@@ -1910,7 +1903,7 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
                 or not isinstance(pr.get("baseRefName"), str)
                 or not accepted_base(pr["baseRefName"])
             ):
-                continue
+                return None
             pr_head = pr.get("headRefOid")
             head_ref = pr.get("headRefName")
             if (
@@ -1919,19 +1912,31 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
                 or not isinstance(head_ref, str)
                 or not head_ref
             ):
-                continue
+                return None
             advertised_tip, _ = _canonical_publication(record, f"refs/heads/{head_ref}", pr_head)
             if advertised_tip != pr_head:
-                continue
+                return None
             with ownership_git(record, head=pr_head) as run:
                 upstream = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
-                task_commits = run(
-                    "rev-list", "--extended-regexp", f"--grep={trailer_re}",
-                    pr_head, "--not", upstream, start,
-                ).split()
-                if not task_commits:
+                if pr_head in pre_start_tips:
                     continue
-                paths.update(_task_commit_paths(run, task_commits, upstream))
+                walked = set(run("rev-list", pr_head, "--not", upstream, start).split())
+                if not walked:
+                    continue
+                other_bases = sorted(pre_start_tips.intersection(walked))
+                new_commits = run("rev-list", pr_head, "--not", upstream, start, *other_bases).split()
+                if not new_commits:
+                    continue
+                attributed = run(
+                    "rev-list", "--extended-regexp", f"--grep={trailer_re}",
+                    pr_head, "--not", upstream, start, *other_bases,
+                ).split()
+                if not attributed:
+                    return None
+                paths.update(ownership.delivered_paths(
+                    run, pr_head, upstream, start,
+                    commits_expected=True, other_bases=other_bases, record=record,
+                ))
             deliveries.append({"repo": repo, "number": number, "head_sha": pr_head, "branch": head_ref})
         if deliveries:
             return {

@@ -4145,3 +4145,90 @@ def test_exported_recovery_before_audit_before_returns_clean_manifest(tmp_path):
     (launch2 / "out" / ".task" / "task.json").write_text("{}", encoding="utf-8")
     with pytest.raises(Refusal, match="placement_recovery_failed"):
         host._exported_recovery(h, launch2)
+
+
+def test_placed_takeover_squash_merged_then_moved_to_new_main_settles_done(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3505 R1-F1): a placed --branch takeover whose PR was squash-merged and which then reset to
+    the squash commit on main settles failed (not_descendant) because _tip_merged returned None when tip was on upstream."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    remote = local_origin
+    identity = ("-c", "user.name=Peer", "-c", "user.email=peer@example.invalid")
+    slug = "agentic-machinery/machinery"
+    # Create an existing PR branch ahead of main for --branch takeover.
+    run_git(world.repo, "checkout", "-q", "-b", "takeover-pr", "origin/main")
+    (world.repo / "placed.txt").write_text("initial pr\n")
+    run_git(world.repo, "add", "placed.txt")
+    run_git(world.repo, *identity, "commit", "-qm", "Initial takeover PR")
+    real_git = git._verification_git
+    real_git(world.repo, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/takeover-pr")
+    run_git(world.repo, "checkout", "-q", "main")
+    run_git(world.repo, "fetch", "-q", "origin")
+
+    monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, record["worktree_base_ref"].split("/", 1)[1]))
+    monkeypatch.setattr(git, "_accepted_prs", lambda *_: [12])
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir(exist_ok=True)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+    real_popen = subprocess.Popen
+    pr_info: dict[str, str] = {}
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        (cwd / "placed.txt").write_text("updated takeover\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, *identity, "commit", "-qm", f"Finish takeover\n\nX-Agent: codex/{TASK}")
+        tip = run_git(cwd, "rev-parse", "HEAD")
+        real_git(cwd, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/takeover-pr")
+        merge = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", "-m", "Squash #12")
+        run_git(remote, "update-ref", "refs/heads/main", merge)
+        run_git(remote, "update-ref", "refs/pull/12/head", tip)
+        run_git(remote, "update-ref", "-d", "refs/heads/takeover-pr")
+        # Worker moves its worktree onto the squash-merged main commit (not a descendant of start on PR branch).
+        run_git(cwd, "fetch", "-q", str(remote), "main")
+        run_git(cwd, "reset", "-q", "--hard", "FETCH_HEAD")
+        pr_info.update(tip=tip, merge=merge)
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    def github(*args, missing_commit=False):
+        started = store.read(TASK)["started_at"]
+        if missing_commit:
+            raise AssertionError(f"must not query commits/pulls for upstream commit: {args}")
+        if args[:3] == ("pr", "view", "12"):
+            return json.dumps({
+                "state": "MERGED", "baseRefName": "main", "mergedAt": started,
+                "headRefOid": pr_info["tip"], "headRefName": "takeover-pr",
+                "mergeCommit": {"oid": pr_info["merge"]}, "isCrossRepository": False,
+            })
+        if args[-1].startswith(f"repos/{slug}/pulls?"):
+            return json.dumps([[{
+                "number": 12, "state": "closed", "merged_at": started, "merge_commit_sha": pr_info["merge"],
+                "head": {"ref": "takeover-pr", "sha": pr_info["tip"], "repo": {"full_name": slug}},
+                "base": {"ref": "main", "repo": {"full_name": slug}},
+            }]])
+        if args[-1] == f"repos/{slug}/pulls/12/commits?per_page=100":
+            return json.dumps([[{"commit": {"message": f"Finish takeover\n\nX-Agent: codex/{TASK}"}}]])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(git, "_gh", github)
+    world.hands.write = provider
+    world.hands.commits = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--branch", "takeover-pr", "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["delivery_pr"] == f"{slug}#12"
+    assert record["delivery_merge_sha"] == pr_info["merge"]

@@ -3503,20 +3503,22 @@ def _merged_and_moved_on(record: dict, tree: Path, bundle: Path) -> bool:
     return _merged_without_commits(record)
 
 
-def _tip_merged(record: dict, tree: Path, bundle: Path) -> str | None:
-    """Return the bundle's ``HEAD`` tip when a merged pull request of the run covers it, else None.
+def _tip_merged(record: dict, tree: Path, bundle: Path) -> tuple[bool, str | None]:
+    """Return ``(merged, tip_for_settlement)`` when a merged pull request of the run covers the bundle's ``HEAD``.
 
-    Covers both older-base takeovers and squash-merged pull requests on renamed or follow-up branches
-    (passing ``commits_ahead=1`` when ``tip != start`` so commit-PR association finds them while
-    ``merged_delivery(..., covered=True)`` still enforces task attribution and exact coverage).
-    Never queries commit-PR association for a commit already on the remote default branch.
+    When the tip is already on the remote default branch (e.g. a ``--branch`` takeover that moved to its squash
+    commit), pass ``commits_ahead=0`` so commit-PR lookup is skipped for upstream commits and settlement resolves
+    the merged PR directly without setting ``placement_merged_tip``. Otherwise pass ``commits_ahead=1`` so
+    commit-PR association finds squash-merged PRs on renamed or follow-up branches while ``merged_delivery``
+    still enforces task attribution and exact coverage.
     """
     tip = _bundle_head(tree, bundle)
-    if not tip or tip == record.get("worktree_start_sha") or _tip_on_upstream(record, tree, tip):
-        return None
-    if git.merged_delivery(dict(record, head_sha=tip, commits_ahead=1), covered=True) is not None:
-        return tip
-    return None
+    if not tip or tip == record.get("worktree_start_sha"):
+        return False, None
+    on_upstream = _tip_on_upstream(record, tree, tip)
+    if git.merged_delivery(dict(record, head_sha=tip, commits_ahead=0 if on_upstream else 1), covered=True) is not None:
+        return True, None if on_upstream else tip
+    return False, None
 
 
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
@@ -3565,8 +3567,10 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
                     and _merged_and_moved_on(record, spec.worktree, Path(stream.name))
                 ):
                     return None
-                if (merged_tip := _tip_merged(record, spec.worktree, Path(stream.name))) is not None:
-                    record["placement_merged_tip"] = merged_tip
+                merged_ok, merged_tip = _tip_merged(record, spec.worktree, Path(stream.name))
+                if merged_ok:
+                    if merged_tip is not None:
+                        record["placement_merged_tip"] = merged_tip
                     return None  # settlement reads the merged delivery itself, owned paths included
             if exc.pushed is not None:
                 record["placement_landing_unconfirmed"] = exc.pushed  # the ref and tip a push may have published
