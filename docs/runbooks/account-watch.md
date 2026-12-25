@@ -130,7 +130,8 @@ So a stop must wait for it: set `KillSignal=SIGCONT`, which ends nothing, and a 
   every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
   reason: at once for an ended, rejected or missing login and for an unknown outcome, after 30 minutes when the check
   gets no answer, and when a renewal is a day late, which leaves six days. A login that breaks again is a new alert. A
-  server that gives no answer for 30 minutes is an alert of its own.
+  missing login has no file to tell one loss from the next, so a restart of the Monitor repeats its alert. A server that
+  gives no answer for 30 minutes is an alert of its own.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -138,7 +139,7 @@ So a stop must wait for it: set `KillSignal=SIGCONT`, which ends nothing, and a 
 | `codex_account_login_rejected` | The provider refuses the login | Sign in again on that server |
 | `codex_account_not_logged_in` | There is no login file | Sign in on that server |
 | `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing | Fix the cause. Work still goes there if the provider's last answer accepted the login |
-| `codex_account_renewal_failed` | A renewal is a day late, or could not start | Check the timer and the disk, and run the command once. The login still works until it ends |
+| `codex_account_renewal_failed` | A renewal is a day late, or could not start | Check the timer and the disk, and run the command once. The login still works until it ends. If a file in `.login-renewal` is damaged, sign in again and empty that folder |
 | `codex_account_renewal_unknown` | The key was sent and no new login came back | Sign in again before the login ends. Until then it still works |
 | `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
 | `codex_account_renewal_refused` | The new login does not have the shape of the old one | It stays in `.login-renewal/auth.json`. Compare the field names, then sign in again |

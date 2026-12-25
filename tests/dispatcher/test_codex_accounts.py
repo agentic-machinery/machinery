@@ -2,11 +2,13 @@
 
 import base64
 import dataclasses
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -229,7 +231,7 @@ DAY = 86400.0
 # A stand-in for ``codex app-server``: it renews the login of its CODEX_HOME with a single-use key, saves before it
 # answers, and answers a usage request with the status the provider has. ``provider`` holds that state.
 FAKE_CODEX = '''#!{python} -I
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 provider = Path({provider!r}); auth = Path(os.environ["CODEX_HOME"]) / "auth.json"
 for line in sys.stdin:
@@ -243,13 +245,13 @@ for line in sys.stdin:
         if "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in os.environ and login["tokens"]["refresh_token"] not in state["used"]:
             state["used"].append(login["tokens"]["refresh_token"])
             provider.write_text(json.dumps(state))
-            if "pause" in state:  # tell the test that the key is spent, then wait for it
-                open(state["pause"] + ".spent", "w").close()
-                open(state["pause"] + ".go").close()
+            if "pause" in state:  # tell the test that the key is spent, then wait for it, but not for ever
+                Path(state["pause"] + ".spent").touch()
+                limit = time.monotonic() + 60
+                while not Path(state["pause"] + ".go").exists() and time.monotonic() < limit:
+                    time.sleep(0.01)
             if state["next"] is not None:
                 auth.write_text(json.dumps(state["next"]))
-            if "pause" in state:
-                open(state["pause"] + ".done", "w").close()
     elif request["method"] == "account/rateLimits/read":
         state["asked"] += 1
         provider.write_text(json.dumps(state))
@@ -325,7 +327,7 @@ def alerts(codex_provider, monkeypatch):
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: config)
     monkeypatch.setattr(codex_accounts.subprocess, "run", publish)
     monkeypatch.setattr(codex_accounts, "_alerted", set())
-    monkeypatch.setattr(codex_accounts, "_silent_since", {})
+    monkeypatch.setattr(codex_accounts, "_broken_since", {})
     monkeypatch.setattr(codex_accounts, "_seen", set())
     monkeypatch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", 0.0)
     return SimpleNamespace(sent=sent, peers=peers, round=codex_accounts.alert_broken_logins)
@@ -361,6 +363,12 @@ def test_a_run_that_starts_as_another_ends_does_not_use_the_spent_key(codex_prov
     assert codex_provider.state()["used"] == ["key-1"] and codex_provider.saved()["tokens"]["refresh_token"] == "key-2"
 
 
+def _ended_group():
+    done = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+    done.wait(timeout=30)
+    return done.pid
+
+
 def _runs(group):
     try:
         os.killpg(group, 0)
@@ -372,20 +380,17 @@ def _runs(group):
 def test_a_run_killed_after_the_key_was_sent_does_not_let_the_next_send_it_again(codex_provider, tmp_path):
     """Defect class: the run dies while Codex renews; the next one takes the lock and sends the spent key again."""
     pause = str(tmp_path / "pause")
-    for name in ("spent", "go", "done"):
-        os.mkfifo(f"{pause}.{name}")
     codex_provider.write(_login("key-1", days=6))
     codex_provider.state(next=_login("key-2", days=10), pause=pause)
     code = "from lu_machinery.agent_runtime import codex_accounts as c; c.renew_codex_login('sub')"
     run = subprocess.Popen([sys.executable, "-c", code])
-    open(pause + ".spent").close()  # opens once the provider has taken the key
+    wait_until(Path(pause + ".spent").exists, message="the provider takes the key")
     run.kill()
-    run.wait()
+    run.wait(timeout=30)
     attempt = codex_provider.auth.parent / codex_accounts._RENEWAL_DIR / codex_accounts._ATTEMPT_FILE
     group = int(attempt.read_text().split()[1])
     assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_busy"
-    open(pause + ".go", "w").close()
-    open(pause + ".done").close()  # opens when Codex has saved
+    Path(pause + ".go").touch()
     wait_until(lambda: not _runs(group), message="Codex ends")
     assert codex_accounts.renew_codex_login("sub") is True
     assert codex_provider.saved()["tokens"]["refresh_token"] == "key-2" and codex_provider.state()["used"] == ["key-1"]
@@ -409,14 +414,32 @@ def test_a_key_with_an_unknown_outcome_waits_for_the_last_day(codex_provider, al
     assert codex_accounts.renew_codex_login("sub") is True
 
 
-def test_an_outage_does_not_put_the_key_at_risk(codex_provider):
+@pytest.mark.parametrize("days", [6, 0.5])
+def test_an_outage_does_not_put_the_key_at_risk(codex_provider, days):
     """Defect class: the key is sent while the provider cannot be reached, so its fate is unknown."""
-    codex_provider.write(_login("key-1", days=6))
+    codex_provider.write(_login("key-1", days=days))
     codex_provider.state(usage="503 Service Unavailable", next=_login("key-2", days=10))
     assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_login_unverified"
     assert codex_provider.state()["used"] == []
     codex_provider.state(usage="200")
     assert codex_accounts.renew_codex_login("sub") is True
+
+
+@pytest.mark.parametrize(("days", "name"), [(6, "attempt"), (0.5, "attempt"), (0.5, "auth.json")])
+def test_a_saved_renewal_survives_a_read_error(codex_provider, days, name):
+    """Defect class: a file that cannot be read counts as absent, so the only valid login is deleted."""
+    codex_provider.write(_login("key-1", days=days))
+    codex_provider.state(used=["key-1"])
+    left = codex_provider.auth.parent / codex_accounts._RENEWAL_DIR
+    left.mkdir(mode=0o700)
+    (left / "auth.json").write_text(json.dumps(_login("key-2", days=10)))
+    digest = hashlib.sha256(codex_provider.auth.read_bytes()).hexdigest()
+    (left / "attempt").write_text(f"{digest} {_ended_group()}")
+    (left / name).chmod(0)
+    assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_failed"
+    (left / name).chmod(0o600)
+    assert codex_accounts.renew_codex_login("sub") is True
+    assert codex_provider.saved()["tokens"]["refresh_token"] == "key-2" and codex_provider.state()["used"] == ["key-1"]
 
 
 def test_a_sign_in_during_a_renewal_wins(codex_provider, monkeypatch):
@@ -455,6 +478,8 @@ def test_a_renewal_of_another_shape_is_refused_and_kept(codex_provider, change):
         assert codex_provider.saved()["tokens"]["refresh_token"] == "key-1"
         kept = codex_provider.auth.parent / codex_accounts._RENEWAL_DIR / "auth.json"
         assert json.loads(kept.read_text()) == other
+        report = codex_accounts.login_reports()[0]
+        assert (report["code"], report["alert"]) == ("codex_account_renewal_refused", True)
 
 
 def test_only_a_login_the_provider_accepts_is_proven(codex_provider):
@@ -567,6 +592,63 @@ def test_an_unanswered_check_does_not_undo_a_rejection_made_meanwhile(codex_prov
     monkeypatch.setattr(codex_accounts, "_codex_answer", rejected_meanwhile)
     assert _refusal(lambda: codex_accounts.codex_login_end("sub", max_age_s=0)) == "codex_account_login_rejected"
     assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
+
+
+@pytest.mark.parametrize(("usage", "offered"), [("200", True), ("401 Unauthorized", False)])
+def test_an_answer_never_counts_for_a_login_that_came_later(codex_provider, monkeypatch, usage, offered):
+    """Defect class: a person signs in during a check, and the answer for the old login admits or refuses the new one."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_provider.state(usage="200" if not offered else "401 Unauthorized")
+    ask = codex_accounts._codex_answer
+
+    def replaced_meanwhile(*args, **options):
+        answer = ask(*args, **options)
+        monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+        codex_provider.write(_login("key-person", days=8))
+        codex_provider.state(usage=usage)
+        return answer
+
+    monkeypatch.setattr(codex_accounts, "_codex_answer", replaced_meanwhile)
+    if offered:
+        codex_accounts.require_usable_codex_login("sub")
+    else:
+        assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
+    assert codex_provider.state()["asked"] == 2
+
+
+@pytest.mark.parametrize("damage", ['{"checked_at": NaN}', '{"since": Infinity}', "[" * 5000])
+def test_a_damaged_kept_answer_means_a_new_check(codex_provider, damage):
+    """Defect class: a damaged proof file raises outside the typed refusals, or counts as a proof."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_accounts.codex_login_end("sub")
+    proof = codex_provider.auth.with_name(codex_accounts._PROOF_FILE)
+    kept = json.loads(proof.read_text())
+    proof.write_text(json.dumps({**kept, **json.loads(damage)}) if damage[0] == "{" else damage[:1000])
+    codex_accounts.codex_login_end("sub")
+    assert codex_provider.state()["asked"] == 2
+
+
+def test_two_problems_of_one_login_are_two_alerts(codex_provider, alerts):
+    """Defect class: a check without an answer hides that a renewal has an unknown outcome."""
+    codex_provider.write(_login("key-1", days=6.5))
+    assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_unknown"
+    codex_provider.state(usage="503 Service Unavailable")
+    alerts.round()
+    assert len(alerts.sent) == 1 and "codex_account_renewal_unknown" in alerts.sent[0][1]
+
+
+def test_a_login_that_goes_missing_twice_is_two_alerts(codex_provider, alerts, monkeypatch):
+    """Defect class: without a file there is nothing to tell two losses apart, so the second one is silent."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    for losses in (1, 2):
+        codex_provider.write(_login("key-1", days=9))
+        alerts.round()
+        codex_provider.auth.unlink()
+        for _ in range(2):
+            ahead[0] += 600.0
+            alerts.round()
+        assert len({key for key, _ in alerts.sent}) == len(alerts.sent) == losses
 
 
 def test_each_outage_raises_its_own_alert(codex_provider, alerts, monkeypatch):
