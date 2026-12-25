@@ -1822,7 +1822,8 @@ def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatc
 def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
     peer: PeerHost, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Defect class: a login's content or path leaves the peer, or a malformed reply reads as a good login."""
+    """Defect class: a login's content or path leaves the peer, or a malformed reply reads as a good login, stops the
+    Monitor's refresh or floods the inbox."""
     login = tmp_path / ".codex" / "auth.json"
     login.parent.mkdir()
     login.write_text(json.dumps({"tokens": {"access_token": "secret-value", "account_id": "secret-person"}}))
@@ -1837,9 +1838,10 @@ def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
     hands = SshHands.__new__(SshHands)
     monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
     assert hands.codex_logins(timeout=1) == [sub, other]
-    for bad in ({"since": "1"}, {"since": True}, {"since": 10**11}, {"account": "someone"}, {"ends_at": "soon"}, {"code": "a b"}, {"path": "/x"}):
-        monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, bad=bad: (
-            {"ok": True, "accounts": [{**sub, **bad}]}, b""))
+    for bad in ({"since": "1"}, {"since": True}, {"since": 10**11}, {"account": "someone"}, {"ends_at": "soon"},
+                {"ends_at": "2026-02-30T00:00:00Z"}, {"ends_at": "2026-02-03T00:00:00"}, {"code": "a b"}, {"path": "/x"}, None):
+        accounts = [{**sub, "code": f"code_{n}"} for n in range(9)] if bad is None else [{**sub, **bad}]
+        monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, accounts=accounts: ({"ok": True, "accounts": accounts}, b""))
         with pytest.raises(pl.HandsReplyLost):
             hands.codex_logins(timeout=1)
 

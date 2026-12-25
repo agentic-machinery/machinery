@@ -32,6 +32,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -49,7 +50,7 @@ from lu_machinery.dispatcher.placement import (
 )
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+_LOGIN_ROWS_MAX = 8  # not-a-parameter: a login has at most two problems at a time
 _REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
@@ -112,6 +113,22 @@ def _positive(value: object, name: str, *, whole: bool) -> Any:
     if isinstance(value, bool) or not isinstance(value, int if whole else int | float) or value <= 0:
         raise PlacementError("placement_settings_invalid", f"{name} must be a positive number")
     return value
+
+
+def _is_login_row(row: object) -> bool:
+    """Whether ``row`` has the form of ``codex_accounts.login_report``. Main shows and sends what is in it."""
+    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+    if not isinstance(row, dict) or set(row) != {"account", "ends_at", "code", "since"}:
+        return False
+    end, code, since = row["ends_at"], row["code"], row["since"]
+    try:
+        dated = end is None or (isinstance(end, str) and datetime.fromisoformat(end).strftime("%Y-%m-%dT%H:%M:%SZ") == end)
+    except ValueError:
+        return False
+    return (dated and row["account"] in CODEX_SUBSCRIPTION_ACCOUNTS
+            and (code is None or (isinstance(code, str) and _CODE.fullmatch(code) is not None))
+            and (since is None or (type(since) is int and 0 <= since < 10**11)))
 
 
 class SshHands:
@@ -270,16 +287,10 @@ class SshHands:
 
     def codex_logins(self, *, timeout: float) -> list[dict[str, Any]]:
         """The peer's ``codex_accounts.login_report`` rows: labels, dates and codes. An older peer refuses the request."""
-        from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
-
         reply, _ = self._call("codex_logins", timeout=timeout)
         rows = reply.get("accounts")
-        if set(reply) != {"ok", "accounts"} or not isinstance(rows, list) or not all(
-                isinstance(row, dict) and set(row) == {"account", "ends_at", "code", "since"}
-                and row["account"] in CODEX_SUBSCRIPTION_ACCOUNTS
-                and (row["ends_at"] is None or (isinstance(row["ends_at"], str) and _UTC.fullmatch(row["ends_at"])))
-                and (row["code"] is None or (isinstance(row["code"], str) and _CODE.fullmatch(row["code"])))
-                and (row["since"] is None or (type(row["since"]) is int and 0 <= row["since"] < 10**11)) for row in rows):
+        if (set(reply) != {"ok", "accounts"} or not isinstance(rows, list) or len(rows) > _LOGIN_ROWS_MAX
+                or not all(_is_login_row(row) for row in rows)):
             raise HandsReplyLost("codex_logins")
         return rows
 

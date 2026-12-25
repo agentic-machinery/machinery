@@ -264,6 +264,12 @@ def test_only_what_a_person_repairs_is_a_needed_sign_in(fleet):
         asked_at, rows = account_logins.needed_sign_ins()
         assert [(row["server"], row["account"]) for row in rows] == [("main", "Codex a"), ("peer-x", "Codex b")] * count
         assert abs((datetime.now(UTC) - asked_at).total_seconds()) < 60
+    fleet.logins["sub"] = [_login(account="sub")]
+    fleet.servers["peer-x"] = [_login(UNANSWERED, 8), _login("codex_account_renewal_unknown", 9)]  # one outage hides nothing
+    fleet.run()
+    [row] = account_logins.needed_sign_ins()[1]
+    assert (row["server"], row["error"], row["logged_in"]) == ("peer-x", "codex_account_renewal_unknown", True)
+    assert fleet.shown()[0][2:] == (None, END, UNANSWERED)
 
 
 def test_a_check_that_hangs_on_main_is_an_outage(fleet, monkeypatch):
