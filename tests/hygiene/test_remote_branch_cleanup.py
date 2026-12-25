@@ -641,7 +641,9 @@ def _wire_http(monkeypatch, api, mutate, remaining=1000):
     return client, calls
 
 
-@pytest.mark.parametrize("fault", ["errors", "alias", "repository", "head", "date", "cut", "duplicate", "missing-fork"])
+@pytest.mark.parametrize(
+    "fault", ["errors", "alias", "repository", "name", "prefix", "bad-sha", "date", "cut", "duplicate", "missing-fork"]
+)
 def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, fault):
     """Defect class: incomplete, contradictory, or truncated GraphQL batch proceeds to deletion instead of failing closed."""
     _wire_source_env(monkeypatch)
@@ -658,8 +660,12 @@ def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, f
             del repo["r1"]
         elif fault == "repository":
             repo["databaseId"] += 1
-        elif fault == "head":
-            repo["r1"]["target"]["oid"] = MOVED
+        elif fault == "name":
+            repo["r1"]["name"] = "wrong"
+        elif fault == "prefix":
+            repo["r1"]["prefix"] = "refs/tags/"
+        elif fault == "bad-sha":
+            repo["r1"]["target"]["oid"] = "not-a-sha"
         elif fault == "date":
             repo["r1"]["target"]["committedDate"] = None
         elif fault == "cut":
@@ -675,6 +681,37 @@ def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, f
     report = m.cleanup(client, NOW, require_closed_pr=True)
     assert report["failures"] and not report["deleted"]
     assert calls[-1] == f"{m.API}/graphql"
+
+
+@pytest.mark.parametrize("require_closed_pr", [False, True])
+def test_moved_head_between_listing_and_batch_retains_branch_and_continues(
+    monkeypatch: pytest.MonkeyPatch, require_closed_pr: bool
+) -> None:
+    """Defect class: concurrent push between REST listing and GraphQL batch aborts cleanup instead of retaining the moved branch."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"][0].append(_branch("active", OLD, False))
+    api.objects["branches/active"] = _branch("active", OLD, False)
+    if require_closed_pr:
+        api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [[_pr(state="closed")]]
+        api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Aactive"] = [
+            [_pr(name="active", number=2, state="closed", head_sha=MOVED)]
+        ]
+
+    def move_active(result):
+        repo = result["data"]["repository"]
+        repo["r1"]["target"]["oid"] = MOVED
+
+    client, _ = _wire_http(monkeypatch, api, move_active)
+    deleted: list[m.Candidate] = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+
+    report = m.cleanup(client, NOW, require_closed_pr=require_closed_pr)
+    assert report["failures"] == []
+    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    assert [item.name for item in deleted] == ["stale"]
+    retained = {item["name"]: item["reason"] for item in report["retained"]}
+    assert retained["active"] == "head changed before read"
 
 
 def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monkeypatch, capsys):

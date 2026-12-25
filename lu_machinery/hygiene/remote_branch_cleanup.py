@@ -475,7 +475,7 @@ def eligible(candidate: Candidate, evidence: Evidence, repo: str, now: datetime)
     )
 
 
-def _batch_candidate(ref: object, name: str, head: str) -> Candidate | None:
+def _batch_candidate(ref: object, name: str) -> Candidate | None:
     if ref is None:  # Explicit null from repository.ref, never an omitted alias or a GraphQL error.
         return None
     target = ref.get("target") if isinstance(ref, dict) else None
@@ -484,10 +484,9 @@ def _batch_candidate(ref: object, name: str, head: str) -> Candidate | None:
         or ref.get("prefix") != "refs/heads/"
         or ref.get("name") != name
         or not isinstance(target, dict)
-        or sha(target.get("oid")) != head
     ):
         raise Unknown("inconsistent branch batch")
-    return Candidate(name, head, utc_timestamp(target.get("committedDate")), False)
+    return Candidate(name, sha(target.get("oid")), utc_timestamp(target.get("committedDate")), False)
 
 
 def _closed_match(api: GitHub, page: dict, name: str, head: str, ref: object, numbers: set[int]) -> bool:
@@ -612,12 +611,14 @@ def cleanup(
             for i, name in enumerate(names):
                 try:
                     ref = data[f"r{i}"]
-                    candidate = _batch_candidate(ref, name, heads[name])
+                    candidate = _batch_candidate(ref, name)
                     matched = not require_closed_pr or _closed_match(
                         api, data[f"p{i}"], name, heads[name], ref, numbers
                     )
                     if candidate is None:
                         reason = "gone before read"
+                    elif candidate.sha != heads[name]:
+                        reason = "head changed before read"
                     elif not eligible(candidate, initial, api.repo, now):
                         reason = "ineligible"
                     elif not matched:

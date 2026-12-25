@@ -60,9 +60,11 @@ remaining names per GraphQL request, the helper reads each exact ref, its
 head SHA and committer date. With `--require-closed-pr` it also requests
 closed and merged PRs by head name, checks the head repository and SHA,
 and follows additional pages for reused names. A null ref means the branch
-is gone. Missing aliases, GraphQL errors, conflicting heads, duplicate PRs
-or a page count inconsistent with the reported total stop discovery before
-any deletion.
+is gone (`gone before read`), and a valid ref whose head SHA changed since
+the listing is retained (`head changed before read`) while the run continues.
+Missing aliases, GraphQL errors, invalid ref names or SHAs, duplicate PRs or
+a page count inconsistent with the reported total stop discovery before any
+deletion.
 
 With one open-PR page, stable listings, only the default branch excluded
 and at most 100 closed PRs per name, the first pass costs the following.
