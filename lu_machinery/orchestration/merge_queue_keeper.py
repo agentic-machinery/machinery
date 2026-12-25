@@ -21,7 +21,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -1542,6 +1542,7 @@ def _save_report_delta(
     state_path: Path,
     *,
     lock_path: Path | None,
+    held_lock: TextIO | None,
     hold_alerts: Mapping[str, str],
     cto_outbox: Sequence[Mapping[str, Any]],
     report_heads: Mapping[str, tuple[str | None, str]],
@@ -1551,10 +1552,13 @@ def _save_report_delta(
     Head observations advance only when the on-disk predecessor still matches what this report
     read before acquiring the lock; closed-PR pruning is left exclusively to serialized apply ticks.
     """
-    effective_lock = lock_path or state_path.with_suffix(".lock")
-    effective_lock.parent.mkdir(parents=True, exist_ok=True)
-    with effective_lock.open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with contextlib.ExitStack() as stack:
+        # Reopening the CLI's lock here would wait on our own report.
+        if held_lock is None:
+            effective_lock = lock_path or state_path.with_suffix(".lock")
+            effective_lock.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context(effective_lock.open("a+"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
         latest = _load(state_path)
         if hold_alerts:
             sent = latest.setdefault("hold_alerts", {})
@@ -3142,6 +3146,7 @@ def run(
     repair_prover: Callable[..., str | None] | None = None,
     repair_receipt_root: Path | None = None,
     lock_path: Path | None = None,
+    held_lock: TextIO | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[list[str], bool]:
     started = clock()
@@ -4508,6 +4513,7 @@ def run(
         _save_report_delta(
             state_path,
             lock_path=lock_path,
+            held_lock=held_lock,
             hold_alerts=report_alerts_delta,
             cto_outbox=report_outbox_delta,
             report_heads=report_heads_delta,
@@ -4655,41 +4661,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_kwargs["ownership_path"] = pr_ownership.state_path()
         run_kwargs["repair_receipt_root"] = tasks_dir().parent / RECEIPT_DIR
         run_kwargs["lock_path"] = lock_path
-    if not args.apply:
-        if direct_config is not None:  # the scheduled report run of a repository without a merge queue
-            _begin_run(state_path, args.repo)
-        try:
-            lines, failed = run(
-                GitHub(root, args.repo),
-                state_path,
-                apply=False,
-                **run_kwargs,
-            )
-        except GitHubRateLimited as exc:
-            print(f"merge queue keeper: skipped reset_at={exc.reset_at}")
-            return _end_run(state_path, 0) if direct_config is not None else 0
-        except KeeperError as exc:
-            print(f"merge queue keeper failed: {exc}")
-            return 1
-        if direct_config is not None and state_path.exists():
+    with contextlib.ExitStack() as stack:
+        # A successful run clears the whole streak. Serialize every counted run
+        # from before _begin_run through _end_run, including direct reports.
+        if args.apply or direct_config is not None:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            with lock_path.open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            lock = stack.enter_context(lock_path.open("a+"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("merge queue keeper: overlap, skipped")
+                return 0
+            if not args.apply:
+                run_kwargs["held_lock"] = lock
+        if not args.apply:
+            if direct_config is not None:  # the scheduled report run of a repository without a merge queue
+                _begin_run(state_path, args.repo)
+            try:
+                lines, failed = run(
+                    GitHub(root, args.repo),
+                    state_path,
+                    apply=False,
+                    **run_kwargs,
+                )
+            except GitHubRateLimited as exc:
+                print(f"merge queue keeper: skipped reset_at={exc.reset_at}")
+                return _end_run(state_path, 0) if direct_config is not None else 0
+            except KeeperError as exc:
+                print(f"merge queue keeper failed: {exc}")
+                return 1
+            if direct_config is not None and state_path.exists():
                 try:
                     alert_lines = _deliver_alerts(state_path)
                 except KeeperError as exc:
                     alert_lines = [f"CTO alert delivery FAILED: {exc}"]
-            lines, failed = [*lines, *alert_lines], failed or bool(alert_lines)
-        for line in lines:
-            print(line)
-        return _end_run(state_path, int(failed)) if direct_config is not None else int(failed)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lock, time_limit(RUN_SECONDS):
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("merge queue keeper: overlap, skipped")
-            return 0
+                lines, failed = [*lines, *alert_lines], failed or bool(alert_lines)
+            for line in lines:
+                print(line)
+            return _end_run(state_path, int(failed)) if direct_config is not None else int(failed)
+        stack.enter_context(time_limit(RUN_SECONDS))
         interval = _min_interval(os.environ)
         if _throttled(state_path, interval):
             shown = quiet_for_journal(

@@ -50,6 +50,8 @@ When a `finding_class` reaches **`>= 2` distinct PRs**, the CTO does one of:
 
 ## Canonical slug list and Wave 2 candidates
 
+New slugs must match `^[a-z0-9][a-z0-9_-]{1,63}$`.
+
 | Slug | Pattern / scope | Status |
 | --- | --- | --- |
 | `naive-datetime` | Naive `datetime.now()`/`fromtimestamp()`/`strptime()` or `date.today()` (Ruff `DTZ`) | Wave 1 (`ruff_ratchet.py`) |
@@ -75,7 +77,7 @@ Before building a rule, run it on the file versions the reviewers read and count
 | undecodable text not handled beside `OSError` | 1 | 11 | not built: too rare |
 | `astimezone` overflow not handled beside `ValueError` | 0 of 4 | 9 | not built: in the real cases the conversion was after the `try` or in a helper function |
 
-A rule that Ruff lacks goes into `lu_machinery/lint/local_rules.py`. It then shares the Ruff ratchet's baseline, CI step and commit hook.
+The Ruff ratchet runs `lu_machinery/lint/local_rules.py` checks only on production code (`lu_machinery/`). Register each new rule in `LOCAL_RULES` and call its checker explicitly from `_local_rows` in `ruff_ratchet.py`. It then shares the ratchet's baseline, CI step and commit hook.
 
 ## Non-lintable dispositions
 
