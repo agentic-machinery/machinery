@@ -523,7 +523,10 @@ does these steps in order:
    user. Binding the host `/` instead shows it as the overflow user inside the
    user namespace, and the product's pytest scratch then trusts no `TMPDIR`
    and falls back to `/dev/shm`, a path the Monitor's path redaction does not
-   cover.
+   cover. Its scratch environment (`scratch_env`) strips the agents' shim
+   directories (`agent_runtime/shims`, `dispatcher/npm_shims`) from `PATH`,
+   while publishing commands (tags, releases, pull requests and comments) keep
+   the caller's `PATH` and publication guards intact.
 7. **Acceptance before the tag.** The review-contract canary starts once step 6
    passes and runs alongside these checks; the cut joins it and reads its
    result before step 8:
