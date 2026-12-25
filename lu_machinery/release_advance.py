@@ -2252,6 +2252,32 @@ def advance_release(
             )
 
 
+def _extract_dispatch_review_receipt(stdout: str, *, head_sha: str) -> dict[str, Any] | None:
+    """Locate the single release-review JSON receipt in ``dispatch-review`` stdout.
+
+    ``dispatch-review`` may emit progress notes before the receipt and runtime or placement lines
+    after it. Fails closed when no receipt matches or multiple receipt-shaped JSON objects appear.
+    """
+    candidates: list[dict[str, Any]] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not (line.startswith("{") and line.endswith("}")):
+            continue
+        try:
+            parsed = json_depth.loads(line, max_depth=128)
+        except ValueError:
+            continue
+        if (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get("review_status"), str)
+            and isinstance(parsed.get("head"), str)
+        ):
+            candidates.append(parsed)
+    if len(candidates) != 1 or candidates[0].get("head") != head_sha:
+        return None
+    return candidates[0]
+
+
 class LiveAdvancePorts:
     """Production implementation backed by the existing release, review, publish, and Fleet CLIs."""
 
@@ -2597,12 +2623,8 @@ class LiveAdvancePorts:
                 proc,
             )
 
-        try:
-            # The receipt is the last line: dispatch-review may first say which reviewer it chose.
-            receipt = json_depth.loads(proc.stdout.strip().splitlines()[-1], max_depth=128)
-        except (IndexError, ValueError):
-            receipt = None
-        if not isinstance(receipt, dict) or receipt.get("head") != head_sha:
+        receipt = _extract_dispatch_review_receipt(proc.stdout, head_sha=head_sha)
+        if receipt is None:
             raise AdvanceStopError("dispatch_review", "missing or mismatched release review receipt")
         status = receipt.get("review_status")
         if status == "waiting_ci":
