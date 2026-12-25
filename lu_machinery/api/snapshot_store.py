@@ -952,6 +952,7 @@ _AUDIENCE_PATHS = frozenset({
     "/api/delegate/active", "/api/delegate/recent", "/api/delegate/tasks", "/api/fleet/model-stats",
 })
 _COORDINATOR_DETAIL_PREFIX = "/api/session-streams/v1/coordinators/"
+_PAGE_LIFE_DETAIL_PREFIX = "/api/state/page/v1/"
 # Served as the ``subscriptions`` section of the stored routing budget: only the collector's process holds the
 # readings that need a sign-in (Claude, AGY b), and the pages read that section.
 _SUBSCRIPTIONS_PATH = "/api/runtime/subscriptions"
@@ -1025,6 +1026,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
         ),
         _spec("state:pace:v1", "/api/state/pace/v1", scope="local_only", aging_kind="pace", wave=1),
+        _spec("state:pages:v1", "/api/state/pages/v1", query="view=snapshot", scope="local_only", wave=1),
         _spec("ai-accounts:v1", "/api/ai-accounts/v1", warming_detail="AI account figures warming", wave=1),
         _spec("delegate:recent", "/api/delegate/recent", wave=1),
         _spec("delegate:tasks:all:500", "/api/delegate/tasks", query="status=all&limit=500", wave=1),
@@ -1195,6 +1197,16 @@ def resolve_request_snapshot(
     if path.startswith(_COORDINATOR_DETAIL_PREFIX):
         coord_id = path.removeprefix(_COORDINATOR_DETAIL_PREFIX)
         return None if _normalized_query(request) or not _COORDINATOR_ID_RE.fullmatch(coord_id) else (SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"], {"coordinator_detail_id": coord_id})
+    if path.startswith(_PAGE_LIFE_DETAIL_PREFIX):
+        from lu_machinery.api import page_life  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+        rest = path.removeprefix(_PAGE_LIFE_DETAIL_PREFIX)
+        if _normalized_query(request) or rest.count("/") != 1:
+            return None
+        kind_raw, slug_raw = rest.split("/", 1)
+        if page_life.valid_kind(kind_raw) is None or page_life.valid_slug(slug_raw) is None:
+            return None
+        return SNAPSHOT_SPECS_BY_KEY["state:pages:v1"], {"page_life_detail": {"kind": kind_raw, "slug": slug_raw}}
     if path == _SUBSCRIPTIONS_PATH:
         return None if _normalized_query(request) else (SNAPSHOT_SPECS_BY_KEY["routing-budget:dispatch:subs"], {"section": "subscriptions"})
     if path not in SNAPSHOTTED_PATHS:
@@ -1335,6 +1347,21 @@ def resolve_request_snapshot(
         if state == "running" and since == "all" and lim == "1":
             return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries:running"], {}
         return None
+
+    if path == "/api/state/pages/v1":
+        from lu_machinery.api import page_life  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+        if set(params) - {"kind", "missing"}:
+            return None
+        ok_k, kind_val = _single_param(params, "kind")
+        ok_m, missing_val = _single_param(params, "missing")
+        if not (ok_k and ok_m):
+            return None
+        if kind_val is not None and page_life.valid_kind(kind_val) is None:
+            return None
+        if missing_val is not None and missing_val not in {"any", "true", "1"} and page_life.valid_step_id(missing_val) is None:
+            return None
+        return SNAPSHOT_SPECS_BY_KEY["state:pages:v1"], {"page_life_list": {"kind": kind_val, "missing": missing_val}}
 
     if path == "/api/state/owner-waits/v1":
         if set(params) - {"view"}:
@@ -2009,6 +2036,51 @@ def build_snapshot_response(
         if not isinstance(detail, dict):
             return JSONResponse(status_code=404, content={"detail": "coordinator not found"}, headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store"})
         body, etag, force_stale = (raw := json.dumps(detail, separators=(",", ":")).encode("utf-8")), compute_etag(raw), False
+    elif isinstance(pl_list := (options or {}).get("page_life_list"), Mapping):
+        from lu_machinery.api import page_life  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+        data = _load_json_dict(record.body) or {}
+        expired = not record.unavailable and age_s > record.stale_after_s
+        projected = page_life.project_list_response(
+            data,
+            kind=pl_list.get("kind"),
+            missing=pl_list.get("missing"),
+            age_s=None if record.unavailable else age_s,
+            stale=expired,
+            stale_after_s=record.stale_after_s,
+        )
+        body = json.dumps(projected, separators=(",", ":")).encode("utf-8")
+        etag, force_stale = compute_etag(body), expired
+    elif isinstance(pl_detail := (options or {}).get("page_life_detail"), Mapping):
+        from lu_machinery.api import page_life  # noqa: PLC0415  # lazy-ok: avoid import cycle
+
+        data = _load_json_dict(record.body) or {}
+        expired = not record.unavailable and age_s > record.stale_after_s
+        kind_str = str(pl_detail.get("kind") or "")
+        slug_str = str(pl_detail.get("slug") or "")
+        projected_detail = page_life.project_detail_response(
+            data,
+            kind=kind_str,
+            slug=slug_str,
+            age_s=None if record.unavailable else age_s,
+            stale=expired,
+            stale_after_s=record.stale_after_s,
+            include_prompts=True,
+        )
+        if projected_detail is None:
+            freshness = panel_values.snapshot_headers(
+                None if record.unavailable else age_s,
+                record.stale_after_s,
+                unavailable=record.unavailable,
+                stale=expired,
+            )
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"page not found: {kind_str}/{slug_str}"},
+                headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store", **freshness},
+            )
+        body = json.dumps(projected_detail, separators=(",", ":")).encode("utf-8")
+        etag, force_stale = compute_etag(body), expired
     else:
         body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {}, current)
         if isinstance(name := (options or {}).get("section"), str):
@@ -2118,7 +2190,11 @@ class SnapshotServeMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or ""
-        if path not in SNAPSHOTTED_PATHS and not path.startswith(_COORDINATOR_DETAIL_PREFIX):
+        if (
+            path not in SNAPSHOTTED_PATHS
+            and not path.startswith(_COORDINATOR_DETAIL_PREFIX)
+            and not path.startswith(_PAGE_LIFE_DETAIL_PREFIX)
+        ):
             await self.app(scope, receive, send)
             return
         request = Request(scope, receive=receive)
@@ -2150,7 +2226,12 @@ class SnapshotServeMiddleware:
             await self.app(scope, receive, send)
             return
         spec, options = matched
-        scope["route"] = _SnapshotRouteLabel("/api/session-streams/v1/coordinators/{coordinator_id}" if "coordinator_detail_id" in options else request.url.path if "section" in options else spec.path)
+        scope["route"] = _SnapshotRouteLabel(
+            "/api/session-streams/v1/coordinators/{coordinator_id}" if "coordinator_detail_id" in options
+            else "/api/state/page/v1/{kind}/{slug}" if "page_life_detail" in options
+            else request.url.path if "section" in options
+            else spec.path
+        )
         if spec.scope == "local_only" or options.get("local_refresh"):
             refusal = self._local_refusal_response(request)
             if refusal is not None:

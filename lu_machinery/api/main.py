@@ -108,6 +108,7 @@ from .occupancy_local import resolve_launcher_host_id
 from .ops_router import router as ops_router
 from .ops_router import warm_alerts
 from .opsec_sanitize import opsec_path_sanitizer_middleware
+from .page_life_router import router as page_life_router
 from .panel_values import isoformat_z as _isoformat_z
 from .panel_values import parse_iso_datetime as _parse_iso_datetime
 from .planning import warm_planning
@@ -2767,6 +2768,7 @@ def create_app(
     factory_app.include_router(news_router, prefix="/api/news", tags=["news"])
     factory_app.include_router(releases_router)
     factory_app.include_router(owner_waits_router, prefix="/api/state/owner-waits/v1", tags=["state"])
+    factory_app.include_router(page_life_router, prefix="/api/state", tags=["state"])
     factory_app.include_router(knowledge_router, prefix="/api/knowledge", tags=["knowledge"])
     factory_app.include_router(rules_router, prefix="/api/rules", tags=["rules"])
     factory_app.include_router(runtime_router, prefix="/api/runtime")

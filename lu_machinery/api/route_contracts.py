@@ -684,6 +684,41 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep as the research discovery surface",
     ),
     RouteContract(
+        "/api/state/pages/v1",
+        "exact",
+        "http",
+        "All content pages across workflow kinds declared in the content repository's plans/workflow/*.json files, "
+        "sorted with missing required steps first and filterable by ?kind= and ?missing=.",
+        "Stored page-life snapshot collected from content plans/workflow/*.json, content proof records, git commit "
+        "history, local task records, and public telemetry review verdicts; never runs git or GitHub in the request.",
+        "Local-only (shared body-read guard), Cache-Control: no-store. Served from the snapshot store in snapshot mode "
+        "(180 s refresh, 420 s stale bound) with live wall-clock age and explicit warming/unavailable states.",
+        ("pages.html", "operators", "agents"),
+        "Lists missing workflow steps across lives, history lessons, A1 lessons, and any future curriculum kind.",
+        "low; missing workflow files or stale snapshots stay explicitly marked",
+        "keep as the page-life list read API",
+        locality="mixed",
+        response_schema_version="page-life-list.v1",
+    ),
+    RouteContract(
+        "/api/state/page/v1/{kind}/{slug}",
+        "exact",
+        "http",
+        "Ordered workflow life of one content page: each step's status (done, missing, or unknown), proof (file, "
+        "commit, task, verdict), models, timestamps, points raised and dispositions, sources, recordings, tasks, and "
+        "Monitor-only non-private prompts (private tutor text shown by name and fingerprint only).",
+        "Stored page-life snapshot collected from content plans/workflow/*.json, content proof records, git commit "
+        "history, local task records, and public telemetry review verdicts; never runs git or GitHub in the request.",
+        "Local-only (shared body-read guard), Cache-Control: no-store. Served from the stored snapshot with live "
+        "wall-clock age; returns 404 when the page is absent and 503 while warming.",
+        ("pages.html", "operators", "agents"),
+        "Single-page workflow trace answering how a page was made and what it still waits for.",
+        "low; unproved steps stay missing or unknown and private tutor text is never exposed",
+        "keep as the single-page workflow detail API",
+        locality="mixed",
+        response_schema_version="page-life-detail.v1",
+    ),
+    RouteContract(
         "/api/state/manifest",
         "exact",
         "http",

@@ -86,6 +86,7 @@ snapshots:
   routing-budget:dispatch:subs: {interval_s: 60, stale_after_s: routing_budget, timeout_s: 45}
   routing-budget:acp: {interval_s: 120, stale_after_s: routing_budget, timeout_s: 45}
   state:pace:v1: {interval_s: 60, stale_after_s: routing_budget, timeout_s: 15}
+  state:pages:v1: {interval_s: 180, stale_after_s: 420, timeout_s: 30}
   ai-accounts:v1: {interval_s: 60, stale_after_s: 900, timeout_s: 30}
   delegate:recent: {interval_s: 60, stale_after_s: 180, timeout_s: 30}
   delegate:tasks:all:500: {interval_s: 60, stale_after_s: 180, timeout_s: 30}
