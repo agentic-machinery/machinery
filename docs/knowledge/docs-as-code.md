@@ -74,6 +74,19 @@ needs a linked decision naming `deferrable:<path>`. Under `deferrals`, map
 the eligible path to `owner`, `reason` and `due` (an ISO date within seven
 days). Remove the entry when the document lands.
 
+## Delivering onboarding and runbooks with an order
+
+List optional `dispatch_injection` rules in `docs/knowledge/docs-as-code.yaml`
+so workspace-write tasks receive their role onboarding page and runbooks at
+task start without searching the repository. Each entry names `role`,
+`path_globs` (using the catalogue glob dialect), and an `onboarding` path
+and/or `runbooks` list. When any owned path of a non-orchestrator write task
+matches a rule, `lu_machinery.docs.order_docs.deliver` reads those files from
+the primary repository checkout (refusing missing files, symlinks, and
+oversized documents) and appends them to the task prompt. If a delivered page's
+YAML front matter declares `last_verified` and `review_in_days` whose review
+date has passed, the task still starts with a visible review-date note.
+
 ## Generating a step table
 
 For a workflow named guide, map `guide` to a list of Markdown documents

@@ -1,0 +1,306 @@
+"""Deliver role onboarding pages and runbooks with matching write task orders.
+
+Reads optional ``dispatch_injection`` entries from a repository's
+``docs/knowledge/docs-as-code.yaml`` and appends the matched onboarding page and
+runbooks to the task prompt at dispatch time. Repositories without the settings
+file or without ``dispatch_injection`` receive the prompt unchanged.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path, PurePosixPath
+
+from lu_machinery.docs import catalogue
+
+SETTINGS = "docs/knowledge/docs-as-code.yaml"
+MAX_DOC_BYTES = 64 * 1024
+MAX_TOTAL_BYTES = 256 * 1024
+MAX_FRONTMATTER_BYTES = 16 * 1024
+MAX_RULES = 64
+_RULE_KEYS = frozenset({"role", "path_globs", "onboarding", "runbooks"})
+_WILDCARD_CHARS = frozenset("*?")
+
+
+def _require(condition: object, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _repo_rel_path(value: object, source: str) -> str:
+    _require(isinstance(value, str) and value.isprintable() and not catalogue.CONTROL_CHARS.search(value),
+             f"Use a printable path in {source}.")
+    assert isinstance(value, str)
+    _require(
+        value not in ("", ".")
+        and not value.startswith("/")
+        and not value.endswith("/")
+        and ".." not in value.split("/")
+        and str(PurePosixPath(value)) == value
+        and not set(value).intersection(":\\"),
+        f"Use a repository-relative file path for {value!r} in {source}.",
+    )
+    return value
+
+
+def validate_rules(raw: object, source: str = SETTINGS) -> list[dict[str, object]]:
+    """Validate optional ``dispatch_injection`` entries from ``docs-as-code.yaml``."""
+    if raw is None:
+        return []
+    _require(isinstance(raw, list) and len(raw) <= MAX_RULES,
+             f"Supply dispatch_injection as a list of at most {MAX_RULES} rules in {source}.")
+    assert isinstance(raw, list)
+    rules: list[dict[str, object]] = []
+    for index, entry in enumerate(raw):
+        _require(isinstance(entry, dict), f"Supply dispatch_injection[{index}] as a mapping in {source}.")
+        assert isinstance(entry, dict)
+        unknown = set(entry) - _RULE_KEYS
+        _require(not unknown, f"Remove unsupported dispatch_injection field(s) {sorted(unknown)} in {source}.")
+        role = entry.get("role")
+        _require(isinstance(role, str) and bool(role.strip()) and role.isprintable()
+                 and not catalogue.CONTROL_CHARS.search(role),
+                 f"Set a printable role name on dispatch_injection[{index}] in {source}.")
+        assert isinstance(role, str)
+        raw_globs = entry.get("path_globs")
+        _require(isinstance(raw_globs, list) and bool(raw_globs),
+                 f"Supply a non-empty path_globs list on dispatch_injection[{index}] in {source}.")
+        assert isinstance(raw_globs, list)
+        globs: list[str] = []
+        for pattern in raw_globs:
+            if (error := catalogue.glob_error(pattern)) is not None:
+                raise ValueError(f"Fix dispatch_injection[{index}] glob {pattern!r} in {source}: {error}.")
+            assert isinstance(pattern, str)
+            catalogue.glob_regex(pattern)
+            globs.append(pattern)
+        onboarding = entry.get("onboarding")
+        if onboarding is not None:
+            onboarding = _repo_rel_path(onboarding, source)
+        raw_runbooks = entry.get("runbooks", [])
+        _require(isinstance(raw_runbooks, list),
+                 f"Supply runbooks as a list on dispatch_injection[{index}] in {source}.")
+        assert isinstance(raw_runbooks, list)
+        runbooks = [_repo_rel_path(item, source) for item in raw_runbooks]
+        _require(onboarding is not None or bool(runbooks),
+                 f"Name an onboarding page or runbook on dispatch_injection[{index}] in {source}.")
+        rules.append({
+            "role": role.strip(),
+            "path_globs": globs,
+            "onboarding": onboarding,
+            "runbooks": runbooks,
+        })
+    return rules
+
+
+def _safe_file(repo_root: Path, rel: str, *, allow_missing: bool = False) -> Path | None:
+    """Resolve ``rel`` inside ``repo_root`` without traversing any symlink."""
+    _repo_rel_path(rel, SETTINGS)
+    current = repo_root
+    for part in PurePosixPath(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Refuse symlink in order document path {rel!r}.")
+        if not current.exists():
+            if allow_missing:
+                return None
+            raise ValueError(f"Restore missing order document {rel!r}.")
+    resolved = current.resolve()
+    _require(resolved.is_relative_to(repo_root), f"Refuse order document outside repository: {rel!r}.")
+    _require(current.is_file(), f"Restore {rel!r} as a regular file.")
+    return current
+
+
+def _read_bounded(path: Path, rel: str, *, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Read order document {rel!r} failed: {exc.strerror or type(exc).__name__}.") from None
+    try:
+        st = os.fstat(fd)
+        _require(stat.S_ISREG(st.st_mode), f"Restore {rel!r} as a regular file.")
+        _require(st.st_size <= max_bytes, f"Reduce the size of {rel!r} to at most {max_bytes} bytes.")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(fd, 65536):
+            total += len(chunk)
+            _require(total <= max_bytes, f"Reduce the size of {rel!r} to at most {max_bytes} bytes.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _safe_is_dir(repo_root: Path, rel: str) -> bool:
+    if not rel or rel.startswith("/") or ".." in rel.split("/") or set(rel).intersection(":\\"):
+        return False
+    current = repo_root
+    for part in PurePosixPath(rel).parts:
+        if part in ("", ".", ".."):
+            return False
+        current = current / part
+        if current.is_symlink() or not current.exists():
+            return False
+    return current.resolve().is_relative_to(repo_root) and current.is_dir()
+
+
+def _glob_literal_prefix(glob: str) -> str:
+    parts: list[str] = []
+    for part in glob.split("/"):
+        if part == "**" or _WILDCARD_CHARS.intersection(part):
+            break
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _owned_matches_glob(repo_root: Path, owned: str, glob: str, pattern: re.Pattern[str]) -> bool:
+    if not isinstance(owned, str):
+        return False
+    clean = owned.rstrip("/")
+    if not clean or clean.startswith("/") or ".." in clean.split("/") or set(clean).intersection(":\\"):
+        return False
+    if pattern.fullmatch(clean):
+        return True
+    if owned.endswith("/") or _safe_is_dir(repo_root, clean):
+        if pattern.fullmatch(clean + "/_"):
+            return True
+        prefix = _glob_literal_prefix(glob)
+        if prefix and (prefix == clean or prefix.startswith(clean + "/")):
+            return True
+    return False
+
+
+def _frontmatter_due(text: str) -> tuple[date, date, int] | None:
+    """Return ``(last_verified, due_date, review_in_days)`` from Living-doc YAML front matter, or None."""
+    lines = re.split(r"\r\n?|\n", text)
+    if not lines or lines[0] != "---":
+        return None
+    end = next((i for i, line in enumerate(lines[1:], 1) if line in ("---", "...")), None)
+    if end is None:
+        return None
+    raw = "\n".join(lines[1:end]).encode("utf-8")
+    if len(raw) > MAX_FRONTMATTER_BYTES:
+        return None
+    try:
+        meta = catalogue.parse(raw)
+    except catalogue.CatalogueLoadError:
+        return None
+    verified_raw = meta.get("last_verified")
+    days_raw = meta.get("review_in_days")
+    if type(days_raw) is not int or days_raw <= 0:
+        return None
+    if type(verified_raw) is date:
+        verified = verified_raw
+    elif isinstance(verified_raw, str):
+        try:
+            verified = date.fromisoformat(verified_raw.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return verified, verified + timedelta(days=days_raw), days_raw
+
+
+def deliver(
+    repo: Path,
+    mode: str,
+    owned_paths: Sequence[str],
+    prompt: bytes,
+    *,
+    orchestrator: bool = False,
+    today: date | None = None,
+) -> bytes:
+    """Append matched onboarding and runbook pages to ``prompt`` for workspace-write tasks.
+
+    Returns ``prompt`` unchanged for non-write or orchestrator tasks, repositories
+    without ``docs/knowledge/docs-as-code.yaml`` or ``dispatch_injection``, or
+    tasks whose ``owned_paths`` match no rule. Fails closed with ``ValueError``
+    when configured settings or matched documents are invalid, missing, symlinked,
+    or exceed size caps.
+    """
+    if mode != "workspace-write" or orchestrator or not owned_paths:
+        return prompt
+    repo_root = repo.resolve()
+    settings_path = _safe_file(repo_root, SETTINGS, allow_missing=True)
+    if settings_path is None:
+        return prompt
+    try:
+        config = catalogue.parse(_read_bounded(settings_path, SETTINGS, max_bytes=catalogue.MAX_CATALOGUE_BYTES))
+    except catalogue.CatalogueLoadError as exc:
+        raise ValueError(f"Fix {exc.code} in {SETTINGS}.") from None
+    raw_rules = config.get("dispatch_injection")
+    if raw_rules is None:
+        return prompt
+    rules = validate_rules(raw_rules, SETTINGS)
+
+    matched_roles: list[str] = []
+    docs_to_deliver: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    for rule in rules:
+        globs = rule["path_globs"]
+        assert isinstance(globs, list)
+        compiled = [(g, catalogue.glob_regex(g)) for g in globs]
+        if not any(
+            _owned_matches_glob(repo_root, owned, glob, regex)
+            for owned in owned_paths
+            for glob, regex in compiled
+        ):
+            continue
+        role = rule["role"]
+        assert isinstance(role, str)
+        if role not in matched_roles:
+            matched_roles.append(role)
+        onboarding = rule["onboarding"]
+        if isinstance(onboarding, str) and onboarding not in seen_paths:
+            seen_paths.add(onboarding)
+            docs_to_deliver.append(("Onboarding", onboarding))
+        runbooks = rule["runbooks"]
+        assert isinstance(runbooks, list)
+        for runbook in runbooks:
+            if runbook not in seen_paths:
+                seen_paths.add(runbook)
+                docs_to_deliver.append(("Runbook", runbook))
+
+    if not docs_to_deliver:
+        return prompt
+
+    today_date = today or datetime.now(UTC).date()
+    total_bytes = 0
+    staleness_notes: list[str] = []
+    sections: list[str] = []
+    for label, rel in docs_to_deliver:
+        doc_path = _safe_file(repo_root, rel)
+        assert doc_path is not None
+        raw = _read_bounded(doc_path, rel, max_bytes=MAX_DOC_BYTES)
+        total_bytes += len(raw)
+        _require(total_bytes <= MAX_TOTAL_BYTES,
+                 f"Reduce total delivered order documents to at most {MAX_TOTAL_BYTES} bytes.")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"Decode {rel!r} as UTF-8 failed.") from None
+        due_info = _frontmatter_due(text)
+        if due_info is not None:
+            verified, due, review_days = due_info
+            if due < today_date:
+                staleness_notes.append(
+                    f"- NOTE: `{rel}` review date passed on {due.isoformat()} "
+                    f"(last_verified {verified.isoformat()} + {review_days}d); "
+                    "the task still starts — verify steps against live code and notify the document owner."
+                )
+        sections.append(f"### {label}: `{rel}`\n\n{text.rstrip()}")
+
+    header = [
+        "---",
+        f"## Delivered Onboarding and Runbooks (from `{SETTINGS}`)",
+        "",
+        f"Matched role(s): {', '.join(matched_roles)}",
+    ]
+    if staleness_notes:
+        header.extend(["", "### Review-Date Notes", *staleness_notes])
+    block = "\n".join(header) + "\n\n" + "\n\n".join(sections) + "\n"
+    prefix = prompt.rstrip(b"\r\n") + b"\n\n" if prompt.strip() else b""
+    return prefix + block.encode("utf-8")
