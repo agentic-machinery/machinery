@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -86,26 +87,30 @@ def test_queued_delivery_omits_claim_and_terminal_times_and_matches_normalizers(
     plane: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: queued delivery fabricates lifecycle times, ignores --since, or diverges from normalizers."""
+    since_utc = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    since_z = since_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    since_plus_two = since_utc.astimezone(timezone(timedelta(hours=2))).isoformat()
+
     with AuthorityService(root=plane) as service:
         old_msg = service.publish_message(
             sender="operator",
             body=f"old {BODY_SENTINEL}",
             recipients=("codex",),
-            created_at="2026-11-27T23:59:59Z",
+            created_at=(since_utc - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             idempotency_key="queued-old",
         )
         msg = service.publish_message(
             sender="operator",
             body=f"queued {BODY_SENTINEL}",
             recipients=("codex",),
-            created_at="2026-11-28T01:00:00Z",
+            created_at=(since_utc + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             idempotency_key="queued-in-window",
         )
         service.publish_message(
             sender="operator",
             body=f"other {BODY_SENTINEL}",
             recipients=("claude",),
-            created_at="2026-11-28T01:05:00Z",
+            created_at=(since_utc + timedelta(hours=1, minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             idempotency_key="queued-other-recipient",
         )
 
@@ -114,10 +119,10 @@ def test_queued_delivery_omits_claim_and_terminal_times_and_matches_normalizers(
     expected_message = _expected_message_dict(plane, msg.message_id)
     db_bytes_before = (plane / "comms.sqlite3").read_bytes()
 
-    payload = _run_exchange(capsys, plane, recipient="codex", since="2026-11-28T02:00:00+02:00")
+    payload = _run_exchange(capsys, plane, recipient="codex", since=since_plus_two)
     assert (plane / "comms.sqlite3").read_bytes() == db_bytes_before
     assert payload["recipient"] == "codex"
-    assert payload["since"] == SINCE_TS
+    assert payload["since"] == since_z
     assert payload["delivery_count"] == 1
     assert payload["reply_count"] == 0
     assert payload["error_count"] == 0
