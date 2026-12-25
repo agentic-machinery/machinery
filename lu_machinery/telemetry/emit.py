@@ -789,12 +789,14 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
 
 def _settled_pr(record: Mapping[str, Any], repos: Mapping[str, Any] | None) -> tuple[object, str | None]:
     """A settlement's ``pr`` and its ``pr_source``: the PR the task was dispatched for, else the PR of its verified
-    merged delivery (``delivery_pr``), else the one PR it opened (``opened_prs``, whatever that PR's state). A
-    delivery or opened PR in another repository is returned raw, so it fails validation (named invalid)."""
+    delivery (``merged_delivery`` when ``delivery_merge_sha`` is recorded, else ``opened`` for an open scoped PR),
+    else the one PR it opened (``opened_prs``, whatever that PR's state). A delivery or opened PR in another
+    repository is returned raw, so it fails validation (named invalid)."""
     if record.get("pr") is not None:
         return record.get("pr"), "dispatched"
     if record.get("delivery_pr") is not None:
-        source, raw = "merged_delivery", [record.get("delivery_pr")]
+        source = "merged_delivery" if record.get("delivery_merge_sha") else "opened"
+        raw = [record.get("delivery_pr")]
     elif isinstance(opened := record.get("opened_prs"), list) and len(opened) == 1:
         source, raw = "opened", opened
     else:

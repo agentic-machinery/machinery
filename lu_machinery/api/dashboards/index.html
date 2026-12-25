@@ -37,6 +37,11 @@
     <p id="brief-running-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="brief-running-content">Loading…</div>
   </section>
+  <section class="brief-section wide" id="brief-ended" aria-labelledby="brief-ended-title">
+    <h2 id="brief-ended-title">Finished and failed <span class="age" id="brief-ended-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
+    <p id="brief-ended-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-ended-content">Loading…</div>
+  </section>
   <section class="brief-section" id="brief-blocked" aria-labelledby="brief-blocked-title">
     <h2 id="brief-blocked-title">Blocked <span class="age" id="brief-blocked-age"></span> <a class="more" href="/projects">Projects →</a></h2>
     <p id="brief-blocked-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -243,15 +248,21 @@ function waitReason(limits) {
 
 const queuedStart = item => item.state === "waiting" || item.state === "waiting_gone";
 
+function workName(item) {
+  const title = item.private ? "Private work" : item.title;
+  return title ? escapeHtml(title)
+    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "No title recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
+}
+
+const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
+const workAccount = item => item.agent === "opencode" ? ENDPOINT_ACCOUNTS[item.endpoint] : taskAccountPool(item);
+
 function runningRow(item, elapsedS) {
   const state = Object.hasOwn(WORK_STATES, item.state) ? WORK_STATES[item.state] : {cls: "warn", label: "State unknown"};
-  const title = item.private ? "Private work" : item.title;
-  const name = title ? escapeHtml(title)
-    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "No title recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
-  const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
+  const name = workName(item);
   const age = typeof item.age_s === "number" && elapsedS !== null ? span(item.age_s + elapsedS) : null;
   const waits = queuedStart(item);
-  const account = item.agent === "opencode" ? ENDPOINT_ACCOUNTS[item.endpoint] : taskAccountPool(item);
+  const account = workAccount(item);
   const facts = [
     known(item.project, "project"), known(item.observed_model || item.model, "model"),
     waits ? "account not recorded yet" : known(account, "account"),
@@ -269,7 +280,7 @@ function runningRow(item, elapsedS) {
 function renderBriefRunning(section, reading = null, now = Date.now()) {
   const st = briefSectionState(section, reading, now);
   const items = Array.isArray(section?.items) ? section.items : [];
-  if (st.state === "unknown" || typeof section?.total !== "number") {
+  if (st.state === "unknown") {
     return `<p class="warn">Unknown who is working: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
       + sectionMetaFooter(section, st);
   }
@@ -292,6 +303,36 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
     + (items.length ? `<ul class="run-list">${items.map(item => runningRow(item, elapsedS)).join("")}</ul>` : "")
     + (others.length ? `<p class="brief-meta">${escapeHtml(others.join(" and "))} reports no more than the name, state and age of a task it started itself, and none that still waits there.</p>` : "")
     + sectionMetaFooter(section, st);
+}
+
+function endedRow(item) {
+  const state = {failed: {cls: "bad", label: "Failed"}, stopped: {cls: "", label: "Stopped"}, finished: {cls: "ok", label: "Finished"}}[item.result];
+  const facts = [known(item.project, "project"), known(item.observed_model || item.model, "model"), known(workAccount(item), "account")];
+  return `<li class="run-row" data-depth="0"><span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
+    + `<span class="run-title">${item.code ? `<strong>${escapeHtml(item.code.replaceAll("_", " "))}</strong>: ` : ""}${workName(item)}</span>`
+    + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
+    + `<span class="run-age">${escapeHtml(relative(item.ended_at))}</span></li>`;
+}
+
+function renderBriefEnded(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  if (st.state === "unknown") {
+    return `<p class="warn">Unknown what finished or failed: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
+      + sectionMetaFooter(section, st);
+  }
+  const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
+  const short = section.state === "partial" || section.reason === "some_task_records_unreadable";  // an old reading stays incomplete
+  const partial = short ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
+  const list = (rows, key) => {
+    const [first, rest] = [rows.slice(0, MAX_BRIEF_ITEMS), rows.slice(MAX_BRIEF_ITEMS)];
+    return (first.length ? `<ul class="run-list">${first.map(endedRow).join("")}</ul>` : "")
+      + (rest.length ? `<details class="brief-subfold" data-subfold-key="${key}"${subfoldOpenAttr(key)}><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
+  };
+  const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${short ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
+    + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
+  const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
+  return stale + partial + count + list(section.items.filter(item => item.result === "failed"), "ended-failures") + list(section.items.filter(item => item.result !== "failed"), "ended-items")
+    + elsewhere + sectionMetaFooter(section, st);
 }
 
 function renderBriefBlocked(section, reading = null, now = Date.now()) {
@@ -1190,9 +1231,9 @@ function announceOnce(id, message) {
   el.textContent = message;
 }
 
-function canUpdateNode(el) {
+function canUpdateNode(el, focusKept = false) {
   if (!el || typeof document !== "object" || !document) return false;
-  if (el.contains && document.activeElement && el.contains(document.activeElement)) return false;
+  if (!focusKept && el.contains && document.activeElement && el.contains(document.activeElement)) return false;
   const sel = document.getSelection?.();
   if (sel?.rangeCount && !sel.isCollapsed && sel.getRangeAt(0)?.intersectsNode?.(el)) return false;
   return true;
@@ -1201,9 +1242,12 @@ function canUpdateNode(el) {
 function setHtmlStable(id, html) {
   if (lastRenderedHtml.get(id) === html) return;
   const el = document.getElementById(id);
-  if (!el || !canUpdateNode(el)) return;
+  // Focus on the line of a fold stays there for as long as nobody moves it: update around it and give it back.
+  const held = document.activeElement?.tagName === "SUMMARY" && el?.contains?.(document.activeElement) ? document.activeElement.parentElement?.dataset?.subfoldKey : null;
+  if (!el || !canUpdateNode(el, Boolean(held))) return;
   el.innerHTML = html;
   lastRenderedHtml.set(id, html);
+  if (held) el.querySelector(`details[data-subfold-key="${held}"] > summary`)?.focus({preventScroll: true});
 }
 
 function syncFoldDisclosure(key, hasProblem) {
@@ -1294,9 +1338,18 @@ function feedOwnerWaits(brief, reading) {
 }
 
 const BRIEF_CONTENT_IDS = [
-  "brief-running-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
+  "brief-running-content", "brief-ended-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
   "brief-machinery-content", "repo-status-content",
 ];
+
+// False when the page holds the write back, for example while its text is selected: the next paint then tries again.
+function paintSection(id, stateKey, html) {
+  setHtmlStable(`${id}-content`, html);
+  const painted = lastRenderedHtml.get(`${id}-content`) === html;
+  if (painted) lastSectionStates.set(id, stateKey);
+  else lastSectionStates.delete(id);
+  return painted;
+}
 
 function paintBrief(now = Date.now(), forceRender = false) {
   if (!briefReading?.data) {
@@ -1310,6 +1363,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
   const deliveredData = mergeDeliveredWithJournal(brief.delivered, briefReading, now, jState);
   const sections = [
     ["brief-running", brief.running, renderBriefRunning, null],
+    ["brief-ended", brief.ended, renderBriefEnded, null],
     ["brief-blocked", brief.blocked, renderBriefBlocked, null],
     ["brief-limits", brief.running_out, renderBriefLimits, null],
     ["brief-pace", brief.pace, renderBriefPace, null],
@@ -1337,8 +1391,11 @@ function paintBrief(now = Date.now(), forceRender = false) {
       ? `${st.state}|${paceRowMask}`
       : st.state;
     if (forceRender || prevState !== stateKey || !lastRenderedHtml.has(`${id}-content`)) {
-      lastSectionStates.set(id, stateKey);
-      setHtmlStable(`${id}-content`, extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now));
+      const html = extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now);
+      if (!paintSection(id, stateKey, html) && ageEl) {
+        ageEl.textContent = "older reading shown while you select here";
+        ageEl.className = "age warn";
+      }
     } else {
       const spanEl = document.querySelector?.(`#${id}-content [data-brief-age]`);
       if (spanEl) {
@@ -1360,8 +1417,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     briefRefreshError ? briefRefreshError.at : "",
   ].join("|");
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
-    lastSectionStates.set("brief-machinery", machSig);
-    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
+    paintSection("brief-machinery", machSig, renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
   }
   const chipsEl = document.getElementById("chips");
   if (chipsEl) {
@@ -1377,8 +1433,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     repoAgeEl.className = rb.cls;
   }
   if (forceRender || lastSectionStates.get("repo-status") !== repoState.state || !lastRenderedHtml.has("repo-status-content")) {
-    lastSectionStates.set("repo-status", repoState.state);
-    setHtmlStable("repo-status-content", renderRepoStatus(brief.repo_status, briefReading, now));
+    paintSection("repo-status", repoState.state, renderRepoStatus(brief.repo_status, briefReading, now));
   }
   const statusEl = document.getElementById("last-refresh");
   if (statusEl && briefRefreshError) {
@@ -1415,7 +1470,7 @@ async function refreshBrief() {
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
     if (retryBtn) retryBtn.hidden = true;
@@ -1444,7 +1499,7 @@ async function refreshBrief() {
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
     for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
-    for (const ageId of ["brief-running-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
+    for (const ageId of ["brief-running-age", "brief-ended-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
       const ageEl = document.getElementById(ageId);
       if (ageEl) {
         ageEl.textContent = refused ? "Unavailable" : "Unknown";
@@ -1453,7 +1508,7 @@ async function refreshBrief() {
     }
     const chipsEl = document.getElementById("chips");
     if (chipsEl) chipsEl.innerHTML = "";
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
     const statusEl = document.getElementById("last-refresh");

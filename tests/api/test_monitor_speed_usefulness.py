@@ -934,6 +934,43 @@ globalThis.fetch = async (url) => {
     const beforeFocus = target.innerHTML;
     setHtmlStable('brief-delivered-content', '<p>replaced</p>');
     assert.equal(target.innerHTML, beforeFocus);
+    // A paint that focus held back is made up for when the focus is gone.
+    const [heldNow, current] = [fixedNow + 3 * 5400000, briefReading];
+    briefReading = {...briefReading, receivedAt: fixedNow, receivedMono: undefined, _heldElapsedS: 0};
+    paintBrief(heldNow);
+    assert.equal(target.innerHTML, beforeFocus);
+    document.activeElement = null;
+    paintBrief(heldNow);
+    assert.notEqual(target.innerHTML, beforeFocus);
+    // Also when the next reading is as fresh as the one shown; until then the badge does not give the old lines a new age.
+    const endedNow = document.getElementById('brief-ended-content');
+    const endedAge = document.getElementById('brief-ended-age');
+    const reads = failed => ({...current, receivedAt: fixedNow, receivedMono: undefined, _heldElapsedS: 0, data: {...current.data,
+      ended: {source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, window_hours: 12, other_servers: [], total: 0, failed, items: []}}});
+    briefReading = reads(0);
+    paintBrief(fixedNow, true);
+    assert.match(endedNow.innerHTML, />0<\/strong> failed/);
+    endedNow.contains = node => node === focusedChild;
+    document.activeElement = focusedChild;
+    briefReading = reads(1);
+    paintBrief(fixedNow, true);
+    assert.match(endedNow.innerHTML, />0<\/strong> failed/);
+    assert.match(endedAge.textContent, /older reading/);
+    document.activeElement = null;
+    paintBrief(fixedNow);
+    assert.match(endedNow.innerHTML, />1<\/strong> failed/);
+    assert.doesNotMatch(endedAge.textContent, /older reading/);
+    briefReading = current;
+    // Focus on the line of a fold holds nothing back, and comes back to that line.
+    const fold = {tagName: 'SUMMARY', parentElement: {dataset: {subfoldKey: 'ended-items'}}};
+    const ended = document.getElementById('brief-ended-content');
+    const given = [];
+    ended.contains = node => node === fold;
+    ended.querySelector = selector => ({focus: () => given.push(selector)});
+    document.activeElement = fold;
+    setHtmlStable('brief-ended-content', '<p>newer</p>');
+    assert.equal(ended.innerHTML, '<p>newer</p>');
+    assert.deepEqual(given, ['details[data-subfold-key="ended-items"] > summary']);
     document.activeElement = null;
 
     // F4: async toggle after programmatic auto-open does not lock manualFoldState, so recovery re-folds,
@@ -2042,4 +2079,39 @@ for (const _read of [1, 2]) {
 assert.match(renderChips({running: section({})}), /4[\s\S]*working/);
 assert.doesNotMatch(renderChips({running: section({state: 'stale'})}), /working/);
 assert.match(renderBriefRunning(section({total: 0, waiting: 0, items: []})), /<strong>0<\/strong> agents running/);
+""")
+
+
+def test_home_lists_failures_with_their_code_and_never_shows_an_unread_store_as_quiet():
+    """Defect class: the first page hides a failure among finished tasks or leaves out its code, cuts the list without
+    saying so, or says that nothing failed when the task store could not be read, or only in part, or long ago."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
+const now = Date.now();
+const row = extra => ({task_id: 'job', agent: 'claude', model: 'claude-opus-5-6', project: 'Machinery', claude_account: 'b',
+  title: 'Repair the <queue>', private: false, result: 'finished', code: null, ended_at: new Date(now - 3600e3).toISOString(), ...extra});
+const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, window_hours: 12, other_servers: ['host-peer'],
+  total: 30, failed: 2,
+  items: [row({}), row({result: 'failed', code: 'outside_owned_paths'}), row({result: 'stopped', title: null, project: null, claude_account: null}),
+    row({result: 'failed', code: 'other', private: true, title: null}), ...Array.from({length: 28}, () => row({}))], ...extra});
+const html = renderBriefEnded(section({}));
+const rows = html.split('<li ').slice(1);
+assert.match(html, /Past 12 hours: <strong>30<\/strong> finished or stopped · <strong class="bad">2<\/strong> failed/);
+assert.match(rows[0], />Failed<[\s\S]*outside owned paths<\/strong>: Repair the &lt;queue&gt;[\s\S]*Claude b[\s\S]*1h/);
+assert.match(rows[1], />Failed<[\s\S]*other<\/strong>: Private work/);
+assert.match(rows[2], /Finished[\s\S]*Repair the/);
+assert.match(rows[3], /Stopped[\s\S]*No title recorded[\s\S]*job[\s\S]*project unknown[\s\S]*account unknown/);
+assert.match(html, /<details class="brief-subfold" data-subfold-key="ended-items" data-rendered-state="0"><summary>25 more<\/summary>/);
+assert.match(html, /Without the tasks that host-peer started itself/);
+
+const unread = renderBriefEnded({source: 'task_store', state: 'unknown', reason: 'task_store_unreadable', age_s: null, bound_s: 90, total: null, failed: null, items: []});
+assert.match(unread, /Unknown what finished or failed: task store unreadable/);
+assert.doesNotMatch(unread, /<\/strong> failed/);
+assert.match(renderBriefEnded(undefined), /Unknown what finished or failed/);  // a brief of an older release
+assert.match(renderBriefEnded(section({state: 'partial'})), /Not complete[\s\S]*at least <strong>30[\s\S]*at least <strong class="bad">2/);
+assert.match(renderBriefEnded(section({age_s: 200})), /Old reading/);
+assert.doesNotMatch(renderBriefEnded(section({age_s: 200})), /at least/);
+const short = {reason: 'some_task_records_unreadable', failed: 0, items: []};
+for (const old of [renderBriefEnded(section({...short, state: 'partial'}), {ageHeader: '240', receivedAt: Date.now()}), renderBriefEnded(section({...short, state: 'stale', age_s: 200}))]) {
+  assert.match(old, /Old reading[\s\S]*Not complete[\s\S]*at least <strong class="">0/);
+}
 """)

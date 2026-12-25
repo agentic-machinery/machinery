@@ -1828,12 +1828,13 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             checks.check_review_family(args.review_author_model, args.model)
     # Every read-only review of a change, dry runs included, whichever review flag types it (F10). A change is
     # named by --branch (stored as review_branch, the only identity the verdict recorder publishes for), a PR, or a
-    # bound review attempt. A typed dispatch with none of them (the uk-preamble eval's --language-lane run at a
-    # pinned head) reviews no branch: the recorder refuses it ("review was not branch-pinned"), so there is no
-    # authorship range to check.
+    # bound review attempt. Plain read-only branch readings without review settings (including --language-lane
+    # routing hints alone) cannot be published as a review of record (record_cf_verdict.is_pr_review_dispatch
+    # refuses them with NOT_A_PR_REVIEW_DISPATCH), so they skip branch-author independence (#3494).
     if args.mode == "read-only" and (args.branch or args.pr or binding) and (
         admission.review_typed(vars(args))
-        or any((args.risk, args.review_mode, args.language_lane, args.subject_seat, args.subject_family, args.branch))
+        or bool(binding)
+        or any((args.risk, args.review_mode, args.subject_seat, args.subject_family))
     ):
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                             refusal_reason=RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE):

@@ -472,9 +472,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "Every subscription account's weekly usage, unspent headroom verdict at reset, pace, 5-hour and scoped windows, credits, banked resets and plan renewal or end, one row per account grouped by provider. Also lists non-retired catalog model IDs.",
         "The Monitor's validated per-account Claude snapshots, the host usage cache (Codex, AGY, Grok+Cursor), the operator's plan-facts file and the fleet model catalog.",
-        "Generated per request from those caches and files only, never a provider call; each account carries its read time and is stale after 15 minutes; missing usage is typed unknown and an unreadable catalog is null.",
+        "The subscriptions section of the collector's stored routing budget, refreshed every minute, never a provider call; each account carries its read time and is stale after 15 minutes; missing usage is typed unknown and an unreadable catalog is null.",
         ("index.html", "agents", "operators"),
-        "The routing-budget route shares this subscription projection for the Subscriptions page. The console command python -m lu_machinery.api.subscriptions prints the underlying usage snapshot.",
+        "The routing-budget route with include_subscriptions=true serves the same stored section to the pages. The console command python -m lu_machinery.api.subscriptions prints the underlying usage snapshot.",
         "medium if a stale or unknown reading is read as current headroom",
         "keep as the subscriptions view",
     ),
@@ -1043,7 +1043,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Daily Monitor brief: needs your answer, the agents working now, blocked work, limits running out, 24h delivered work, and one-line "
+        "Daily Monitor brief: needs your answer, the agents working now, the tasks that finished and failed, blocked work, limits running out, 24h delivered work, and one-line "
         "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
         "tables.",
         "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "

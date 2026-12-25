@@ -4147,9 +4147,12 @@ def test_exported_recovery_before_audit_before_returns_clean_manifest(tmp_path):
         host._exported_recovery(h, launch2)
 
 
-def test_placed_takeover_squash_merged_then_moved_to_new_main_settles_done(world, local_origin, tmp_path, monkeypatch):
-    """Defect class (#3505 R1-F1): a placed --branch takeover whose PR was squash-merged and which then reset to
-    the squash commit on main settles failed (not_descendant) because _tip_merged returned None when tip was on upstream."""
+@pytest.mark.parametrize("later_main", [False, True], ids=["at_squash", "later_main"])
+def test_placed_takeover_squash_merged_then_moved_to_new_main_settles_done(
+    world, local_origin, tmp_path, monkeypatch, later_main,
+):
+    """Defect class (#3505 R1-F1, R2-F8): a placed --branch takeover whose PR was squash-merged and which then
+    reset to main (either at the squash commit or at a later main commit) settles failed (not_descendant)."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 
     remote = local_origin
@@ -4191,6 +4194,9 @@ def test_placed_takeover_squash_merged_then_moved_to_new_main_settles_done(world
         real_git(cwd, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/takeover-pr")
         merge = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", "-m", "Squash #12")
         run_git(remote, "update-ref", "refs/heads/main", merge)
+        if later_main:
+            later = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", merge, "-m", "Unrelated PR #13")
+            run_git(remote, "update-ref", "refs/heads/main", later)
         run_git(remote, "update-ref", "refs/pull/12/head", tip)
         run_git(remote, "update-ref", "-d", "refs/heads/takeover-pr")
         # Worker moves its worktree onto the squash-merged main commit (not a descendant of start on PR branch).

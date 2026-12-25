@@ -1864,15 +1864,16 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
     if not isinstance(agent, str) or not agent or not isinstance(task_id, str) or not task_id:
         return None
     raw_start_refs = record.get("task_start_remote_refs")
+    inherited = {
+        head for head in ownership.inherited_heads(record)
+        if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
+    }
     pre_start_tips: set[str] = {
         sha for sha in (raw_start_refs if isinstance(raw_start_refs, list) else ())
         if isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha)
     }
     if not pre_start_tips:
-        pre_start_tips.update(
-            head for head in ownership.inherited_heads(record)
-            if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
-        )
+        pre_start_tips.update(inherited)
     if not pre_start_tips:
         return None
     trailer_re = rf"^X-Agent:[[:space:]]+{re.escape(agent)}/{re.escape(task_id)}[[:space:]]*$"
@@ -1931,6 +1932,8 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
                     pr_head, "--not", upstream, start, *other_bases,
                 ).split()
                 if not attributed:
+                    if pr_head in inherited:
+                        continue
                     return None
                 paths.update(ownership.delivered_paths(
                     run, pr_head, upstream, start,

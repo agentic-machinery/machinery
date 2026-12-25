@@ -618,15 +618,22 @@ def test_only_a_started_undelivered_run_takes_its_error_code(extra: dict) -> Non
 
 
 def test_author_settle_records_its_pr(batch_state: Path) -> None:
-    """Defect class: an author task whose verified delivery merged as a PR settles with pr null, so its run cannot
-    be joined to its PR; or a delivery in another repository is credited as this task's PR."""
+    """Defect class: an author task whose verified delivery merged as a PR settles with pr null, an open
+    scoped delivery without delivery_merge_sha is mislabelled merged_delivery (#3505 F3), or a delivery in
+    another repository is credited as this task's PR."""
     path = store.record_path("author-1")
     store._write(path, {"schema_version": 2, **_record("author-1"), "pid": None,
-                        "delivery_pr": "Example-Org/pub#1780", "delivery_prs": ["Example-Org/pub#1780"]},
+                        "delivery_pr": "Example-Org/pub#1780", "delivery_prs": ["Example-Org/pub#1780"],
+                        "delivery_merge_sha": "a" * 40},
                  exclusive=True)
     (event,) = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
     assert (event["repo"], event["pr"], event["delivery_prs"], event["pr_source"]) == ("pub", 1780, [1780],
                                                                                          "merged_delivery")
+
+    open_scoped = emit_mod.settlement_event(
+        _record(delivery_pr="example-org/pub#1781", delivery_prs=["example-org/pub#1781"]), repos=REPOS,
+    )
+    assert (open_scoped["pr"], open_scoped["delivery_prs"], open_scoped["pr_source"]) == (1781, [1781], "opened")
 
     dispatched = emit_mod.settlement_event(_record(pr=12, delivery_pr="example-org/pub#13"), repos=REPOS)
     assert (dispatched["pr"], dispatched["pr_source"]) == (12, "dispatched")  # the dispatched-for PR wins
