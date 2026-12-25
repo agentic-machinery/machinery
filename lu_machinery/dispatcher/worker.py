@@ -1034,7 +1034,7 @@ def _scan_turn_children(record: dict) -> dict:
     adopted child can be older, so the scan then goes back to the start of the oldest one, and reads every
     file when the record of one of those runs cannot say when it started.
     """
-    from lu_machinery.dispatcher import queue
+    from lu_machinery.dispatcher import placement, queue
     from lu_machinery.orchestration.dispatch_admission import (
         _is_valid_run_identity,
         is_safe_identical_copy,
@@ -1162,7 +1162,7 @@ def _scan_turn_children(record: dict) -> dict:
                     ticket_path = queue_dir / name
                     try:
                         raw = read_regular_no_follow(ticket_path)
-                        parsed_ticket = json_depth.loads(raw, max_depth=32)
+                        parsed_ticket = json_depth.loads(raw, max_depth=placement._JSON_MAX_DEPTH)
                     except FileNotFoundError:
                         continue  # unlinked concurrently; the hot record scan below sees any created record
                     except (OSError, ValueError, RecursionError):
