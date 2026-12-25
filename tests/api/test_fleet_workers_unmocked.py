@@ -956,7 +956,7 @@ def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_stor
         ("begun", (now - timedelta(days=1)).isoformat()), ("pushed", pushed), ("review", pushed), ("late", (now - timedelta(hours=5)).isoformat()))]
     reports = {work_store.public: ({"repository": "Own/Name", "remote_branches": branches}, 60.0)}
     monkeypatch.setattr(git_hygiene_router, "stored_repo_leftovers", lambda _ctx, key: reports.get(key))
-    index = git_hygiene_router._PrIndex(ready=True, rows={
+    index = git_hygiene_router._PrIndex(ready=True, complete=True, rows={
         number: {"number": number, "state": state, "head_ref": f"claude/cloud-{name}", "updated_at": f"{now - timedelta(hours=ago):%Y-%m-%dT%H:%M:%SZ}"}
         for number, state, name, ago in ((1, "closed", "review", 1), (2, "open", "review", 9), (3, "merged", "merged", 1), (4, "merged", "pushed", 9))})
     monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {"own/name": index})
@@ -969,7 +969,10 @@ def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_stor
     assert (work["items"][1]["title"], work["items"][1]["claude_account"], work["items"][1]["model"]) == ("Work of quiet", "a", "claude-opus-5-6")
     assert (work["items"][-1]["title"], work["items"][-1]["title_withheld"]) == (None, True)
     assert work["branches_age_s"] == 60.0 + 15 * 60
-    index.ready, index.rows = False, {}  # the pull requests are not read yet, so nobody knows whether one was merged
+    index.rows = {}
+    for index.ready, index.complete in ((True, False), (False, True)):  # not all read, so nobody knows whether one was merged
+        assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"unread"}
+    reports.clear()  # nor were the branches, right after a start
     assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"unread"}
 
 

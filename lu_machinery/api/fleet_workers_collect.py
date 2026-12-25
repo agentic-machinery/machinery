@@ -1032,7 +1032,7 @@ def _pull_request_of(slug: object, branch: str, started: datetime) -> tuple[bool
     if index is None:
         return False, None
     with index.state:
-        ready, rows = index.ready, [
+        ready, rows = index.ready and index.complete, [
             row for row in index.rows.values() if row["head_ref"] == branch
             and (row["state"] == "open" or datetime.fromisoformat(row["updated_at"]) >= started)
         ]

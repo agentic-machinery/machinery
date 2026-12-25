@@ -2150,6 +2150,7 @@ assert.match(rows[5], /Not known[\s\S]*state unknown/);
 assert.equal(renderBriefCloud(section({items: [], branches_age_s: null})), '');
 assert.match(renderBriefCloud(section({state: 'unknown', reason: 'cloud_agents_unreadable', items: []})), /Unknown which agents work in the cloud: cloud agents unreadable/);
 assert.match(renderBriefCloud(undefined), /Unknown which agents work in the cloud/);
-assert.match(renderBriefCloud(section({state: 'partial', reason: 'some_cloud_agents_unreadable'})), /Not complete/);
+assert.match(renderBriefCloud(section({state: 'partial', reason: 'some_cloud_agents_unreadable'})), /Not complete[\s\S]*at least <strong>6/);
+assert.match(renderBriefCloud(section({state: 'partial', reason: 'some_cloud_agents_unreadable', age_s: 200})), /Old reading[\s\S]*Not complete/);
 assert.match(renderBriefCloud(section({age_s: 200})), /Old reading/);
 """)

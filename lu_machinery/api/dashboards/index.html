@@ -347,9 +347,10 @@ function renderBriefCloud(section, reading = null, now = Date.now()) {
   }
   if (!section.items.length && st.state === "fresh") return "";
   const elapsedS = briefElapsedSeconds(reading, now);
-  const note = st.state === "stale" ? '<p class="warn">Old reading: newer signs are not known.</p>'
-    : st.state === "partial" ? '<p class="warn">Not complete: some start records could not be read.</p>' : "";
-  return note + `<p class="run-count"><strong>${section.items.length}</strong> started on machines of the provider</p>`
+  const short = section.state === "partial" || section.reason === "some_cloud_agents_unreadable";  // an old reading stays incomplete
+  const note = (st.state === "stale" ? '<p class="warn">Old reading: newer signs are not known.</p>' : "")
+    + (short ? '<p class="warn">Not complete: some start records could not be read.</p>' : "");
+  return note + `<p class="run-count">${short ? "at least " : ""}<strong>${section.items.length}</strong> started on machines of the provider</p>`
     + `<ul class="run-list">${section.items.map(cloudRow).join("")}</ul>`
     + (section.branches_age_s !== null ? `<p class="brief-meta">Their signs are pushes and pull requests, read at most ${escapeHtml(span(section.branches_age_s + (elapsedS ?? 0)))} ago.</p>` : "")
     + sectionMetaFooter(section, st);
