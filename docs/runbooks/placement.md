@@ -204,6 +204,28 @@ A peer that does not answer keeps the run and its charge, and the next dispatch 
 settlement that reaches the peer copies the files. The task record was then written before the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 
+## Recovery bundle for unfinished work on a peer
+
+When a placed write run ends unsuccessfully (failed, timed out, cancelled, crashed, or
+`no_deliverable`), any non-ignored modified or untracked files left in the peer checkout travel
+back to main inside the recovery bundle at `<task-id>.artifacts/placed-<run nonce>.bundle`
+(recorded under `placement.recovery_bundle`) as one extra commit on `refs/placed/unfinished`
+marked with `X-Placed-Unfinished: true`. `git.land_placed_commits` never lands or pushes
+`refs/placed/unfinished` or any commit carrying that trailer.
+
+- **Exclusions and size limit:** Git-ignored files, private/credential file names (`.env*`,
+  `.ssh`, keys, certificates, `auth.json`, etc.) and files matching secret token/key patterns are
+  never copied. The recovery bundle shares the `import_budget_bytes` size limit (512 MiB);
+  exceeding it, or any copy/verification failure, marks `placement.recovery_bundle.state` as
+  `kept`, leaves the run directory on the peer as `trash/<run>`, and sends one notice to
+  `claude-cto`.
+- **Peer tree state:** For placed runs, `worktree_dirty_on_exit` and
+  `worktree_disposition_reason` report the peer checkout's state: never `"clean"` when files
+  were left (`placed_dirty_recovered`, `placed_dirty_kept`, or `placed_dirty`), and `"unknown"`
+  when the peer tree state could not be read.
+- **Inspecting or continuing from a recovery bundle:**
+  `git fetch <task-id>.artifacts/placed-<run nonce>.bundle refs/placed/unfinished && git show --stat FETCH_HEAD`.
+
 ## A finished result for a running placed task
 
 `dispatch stage-result <task-id> --run-nonce <nonce> --to <live-task-id>` works the same for a task on a peer. Main

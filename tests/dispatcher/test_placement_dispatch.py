@@ -201,11 +201,14 @@ class Hands(placement.InProcessHands):
         return result
 
     def get(self, h, n, name, offset, limit, *, timeout):
-        """Artifact files come from the peer's own code and run directory, as every real copy reads them."""
+        """Artifact and recovery files come from the peer's own code and run directory, as every real copy reads them."""
         try:
             return super().get(h, n, name, offset, limit, timeout=timeout)
         except placement.HandsRefused as exc:
-            if exc.code != "not_listed" or not name.startswith("artifact-") or self.peer is None:
+            delegated = name.startswith("artifact-") or name in {
+                placement.RECOVERY_META_BLOB, placement.RECOVERY_BUNDLE_BLOB,
+            }
+            if exc.code != "not_listed" or not delegated or self.peer is None:
                 raise
         try:
             return self.peer.get(h, n, name, offset, limit)[1]
@@ -3342,3 +3345,357 @@ def test_placed_no_deliverable_settlements_always_record_settle_cause(tmp_path, 
     stale = {"placement": {"server": PEER}, "no_deliverable_reason": "placement_commits_missing"}
     worker._project_placement(stale, {"status": "done", "error": None})
     assert "no_deliverable_reason" not in stale
+
+
+@pytest.mark.parametrize("case", ["untracked_file", "changed_file_with_exclusions"])
+def test_failed_placed_write_keeps_uncommitted_files_in_never_landing_recovery_bundle(
+    world, local_origin, tmp_path, monkeypatch, case,
+):
+    """Defect class (#3492 AC-01..AC-05): a failed placed write run drops uncommitted untracked or modified files
+    and reports the tree as clean, or leaks ignored/private/credential files, or allows landing unfinished commits."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    remote = local_origin
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+    (world.repo / "tracked.txt").write_text("original\n")
+    (world.repo / ".gitignore").write_text("*.ignored\n")
+    run_git(world.repo, "add", "tracked.txt", ".gitignore")
+    run_git(world.repo, *identity, "commit", "-qm", "Seed tracked file and gitignore")
+    run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/main")
+    run_git(world.repo, "fetch", "-q", "origin")
+    run_git(world.hands.scratch / "repo", "fetch", "-q", "origin")
+    run_git(world.hands.scratch / "repo", "reset", "--hard", "-q", "origin/main")
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stderr = kwargs["cwd"], kwargs["stderr"]
+        if case == "untracked_file":
+            (cwd / "draft.md").write_text("uncommitted draft work\n")
+        else:
+            (cwd / "tracked.txt").write_text("updated tracked work\n")
+            (cwd / "scratch.ignored").write_text("ignored build cache\n")
+            (cwd / ".env.local").write_text("PRIVATE_KEY=do-not-copy\n")
+            (cwd / "token.txt").write_text("prefix ghp_" + "A" * 36 + " suffix\n")
+        Path(argv[1]).write_text("")
+        stderr.write(b"provider stopped early\n")
+        return SimpleNamespace(returncode=1)
+
+    world.hands.write = provider
+    world.hands.exit_status = 1
+    world.hands.commits = True
+    world.hands.deletes = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "draft.md", "--owned-path", "tracked.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    assert record["worktree_dirty_on_exit"] is True
+    # world fixture stubs _reap_settled; exercise the real placed disposition adjustment directly.
+    record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
+    worker._apply_placed_worktree_disposition(record)
+    assert record["worktree_disposition_reason"] == "placed_dirty_recovered"
+
+    recovery = record["placement"]["recovery_bundle"]
+    assert recovery["state"] == "promoted"
+    bundle = world.tasks / recovery["path"]
+    assert bundle.parent == world.tasks / f"{TASK}.artifacts"
+    assert store.digest(bundle.read_bytes()) == recovery["sha256"]
+
+    # Peer run directory was removed only after main obtained the verified bundle (not left in trash/).
+    peer_state = world.hands.scratch / "peer-state"
+    assert not (peer_state / "trash").exists() or not list((peer_state / "trash").iterdir())
+    assert world.index.count(PEER) == 0
+
+    # Verify the recovery bundle carries the exact unfinished files on refs/placed/unfinished with marker trailer.
+    check_repo = tmp_path / "check-recovery"
+    run_git(tmp_path, "clone", "-q", str(remote), str(check_repo))
+    heads = run_git(check_repo, "bundle", "list-heads", str(bundle))
+    assert git.PLACED_UNFINISHED_REF in heads and "HEAD" not in heads.split()
+    run_git(check_repo, "fetch", "-q", str(bundle), git.PLACED_UNFINISHED_REF)
+    commit_msg = run_git(check_repo, "log", "-1", "--format=%B", "FETCH_HEAD")
+    assert git.PLACED_UNFINISHED_TRAILER in commit_msg
+    tree_files = set(run_git(check_repo, "ls-tree", "-r", "--name-only", "FETCH_HEAD").splitlines())
+    if case == "untracked_file":
+        assert "draft.md" in tree_files
+        assert run_git(check_repo, "show", "FETCH_HEAD:draft.md") == "uncommitted draft work"
+    else:
+        assert run_git(check_repo, "show", "FETCH_HEAD:tracked.txt") == "updated tracked work"
+        assert "scratch.ignored" not in tree_files
+        assert ".env.local" not in tree_files
+        assert "token.txt" not in tree_files
+
+    # Belt and suspenders: git.land_placed_commits must refuse to land an unfinished-only bundle.
+    with pytest.raises(git.PlacedLandingRefused, match="bundle_heads"):
+        git.land_placed_commits(record, check_repo, bundle, lambda _paths: None)
+
+
+def test_land_placed_commits_refuses_unfinished_trailer_even_on_head(tmp_path, monkeypatch):
+    """Defect class (#3492): an unfinished recovery commit re-tagged as HEAD could be landed or pushed."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    run_git(tmp_path, "init", "--bare", "-q", str(remote))
+    run_git(tmp_path, "init", "-q", str(repo))
+    (repo / "base.txt").write_text("base\n")
+    run_git(repo, "add", "base.txt")
+    run_git(repo, *identity, "commit", "-qm", "base")
+    start = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "remote", "add", "origin", str(remote))
+    run_git(remote, "fetch", "-q", str(repo), "HEAD:refs/heads/main")
+    (repo / "wip.txt").write_text("wip\n")
+    run_git(repo, "add", "wip.txt")
+    run_git(repo, *identity, "commit", "-qm", f"WIP\n\n{git.PLACED_UNFINISHED_TRAILER}")
+    bundle = tmp_path / "wip.bundle"
+    run_git(repo, "bundle", "create", "-q", str(bundle), "HEAD", f"^{start}")
+    run_git(repo, "reset", "--hard", "-q", start)
+
+    monkeypatch.setattr(git, "canonical_origins", lambda _info: {str(remote)})
+    monkeypatch.setattr(git, "resolve_repo", lambda _key: (repo, {"github": "sample/repo"}))
+    record = {
+        "repo": "pub",
+        "worktree_branch": "codex/test-wip",
+        "worktree_start_sha": start,
+        "worktree_remote_url": str(remote),
+    }
+    with pytest.raises(git.PlacedLandingRefused, match="unfinished_commit"):
+        git.land_placed_commits(record, repo, bundle, lambda _paths: None)
+
+
+@pytest.mark.parametrize("fault", ["size_limit_exceeded", "copy_refused"])
+def test_placed_recovery_failure_or_oversize_keeps_peer_folder_and_alerts(
+    world, local_origin, tmp_path, monkeypatch, fault,
+):
+    """Defect class (#3492 AC-03..AC-05): when copying unfinished files fails or exceeds the size limit,
+    the peer run folder is deleted instead of kept in trash/<run> with an alert and non-clean disposition."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+
+    if fault == "size_limit_exceeded":
+        monkeypatch.setattr(placement.PlacementSettings, "import_budget_bytes", 128)
+    else:
+        monkeypatch.setattr(git, "bundle_placed_work",
+                            lambda *_a, **_kw: (_ for _ in ()).throw(git.PlacedRecoveryError("placement_recovery_failed")))
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        (kwargs["cwd"] / "big.txt").write_text("x" * 1024)
+        Path(argv[1]).write_text("")
+        return SimpleNamespace(returncode=1)
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
+    world.hands.write = provider
+    world.hands.exit_status = 1
+    world.hands.commits = False
+    world.hands.deletes = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "big.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    assert record["worktree_dirty_on_exit"] is True
+    record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
+    worker._apply_placed_worktree_disposition(record)
+    assert record["worktree_disposition_reason"] == "placed_dirty_kept"
+
+    recovery = record["placement"]["recovery_bundle"]
+    assert recovery["state"] == "kept"
+    expected_err = "placement_recovery_too_large" if fault == "size_limit_exceeded" else "placement_recovery_failed"
+    assert expected_err in recovery["error"]
+    kept_dir = world.hands.scratch / "peer-state" / "trash" / recovery["run"]
+    assert (kept_dir / "checkout" / "big.txt").read_text() == "x" * 1024
+    assert any(f"trash/{recovery['run']}" in msg and expected_err in msg for _, msg in alerts)
+
+
+def test_cancelled_placed_write_recovers_uncommitted_files_on_demand(tmp_path):
+    """Defect class (#3492 AC-01..AC-03, AC-06): a cancelled placed write run killed before _finish_placed_write
+    loses its uncommitted files because recovery was only built inside run_placed_provider's finally block."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    primary = tmp_path / "primary"
+    run_git(tmp_path, "init", "-q", str(primary))
+    (primary / "base.txt").write_text("base\n")
+    run_git(primary, "add", "base.txt")
+    run_git(primary, *identity, "commit", "-qm", "base")
+    start = run_git(primary, "rev-parse", "HEAD")
+
+    peer_state = tmp_path / "peer-state"
+    peer = hands_serve.Host(
+        hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={ORIGIN: primary}),
+        tmp_path / "peer.json",
+    )
+    peer._launch_busy = lambda *_: False
+    task_id, nonce = "cancelled-write", "c" * 32
+    h = placement.run_hash(task_id, nonce)
+    run_dir = peer.run_dir(h)
+    launch = peer.launch_dir(h, 1)
+    checkout = run_dir / "checkout"
+    run_git(primary, "worktree", "add", "--detach", str(checkout), start)
+    (launch / "out").mkdir(parents=True)
+    placement._write_json(run_dir / "run.json", {"task_id": task_id, "nonce": nonce, "origin_url": ORIGIN}, root=peer_state)
+    placement._write_json(launch / "audit-before", {"head": start, "dirty": {}, "gaps": []}, root=peer_state)
+    # Simulate worker writing a file then getting SIGTERM/cancelled without creating out/commits.
+    (checkout / "unfinished.md").write_text("work before cancel\n")
+
+    class DirectPeerHands:
+        server = PEER
+
+        def get(self, rh, rn, name, offset, limit, *, timeout):
+            try:
+                return peer.get(rh, rn, name, offset, limit)[1]
+            except hands_serve.Refusal as exc:
+                raise placement.HandsRefused(exc.code) from None
+
+    state_root = tmp_path / "main-state"
+    state_root.mkdir()
+    tasks_root = tmp_path / "main-tasks"
+    tasks_root.mkdir()
+    run = placement.PlacementRun.create(
+        state_root,
+        task_record={"task_id": task_id, "run_nonce": nonce},
+        task_id=task_id, nonce=nonce, server=PEER, mode="workspace-write",
+        hard_deadline=None, hands=DirectPeerHands(), settings=placement.PlacementSettings(enabled=True),
+        result_root=tasks_root,
+    )
+    with run._locked() as rec:
+        rec["current_launch"] = 1
+        rec["status"] = "cancelled"
+
+    outcome = run.collect_recovery()
+    assert outcome["state"] == "promoted" and outcome["has_unfinished"] is True
+    bundle = tasks_root / outcome["path"]
+    assert bundle.is_file() and store.digest(bundle.read_bytes()) == outcome["sha256"]
+    check_repo = tmp_path / "check"
+    run_git(tmp_path, "clone", "-q", str(primary), str(check_repo))
+    run_git(check_repo, "fetch", "-q", str(bundle), git.PLACED_UNFINISHED_REF)
+    assert run_git(check_repo, "show", "FETCH_HEAD:unfinished.md") == "work before cancel"
+
+    # Peer tree state reflects dirty checkout, never clean.
+    task_rec = {"placement": {"server": PEER, "recovery_bundle": outcome}, "worktree_disposition_reason": "clean"}
+    worker._apply_placed_tree_state(task_rec, run.read())
+    worker._apply_placed_worktree_disposition(task_rec)
+    assert task_rec["worktree_dirty_on_exit"] is True
+    assert task_rec["worktree_disposition_reason"] == "placed_dirty_recovered"
+
+
+def test_placed_tree_state_reports_unknown_when_peer_checkout_unreadable():
+    """Defect class (#3492 AC-02): a placed run whose peer tree could not be read is falsely marked clean."""
+    # Case 1: audit_peer missing and no recovery_tree (e.g. peer unreachable before seal).
+    rec_missing = {"placement": {"server": PEER}, "worktree_disposition_reason": "clean"}
+    worker._apply_placed_tree_state(rec_missing, {})
+    worker._apply_placed_worktree_disposition(rec_missing)
+    assert rec_missing["worktree_dirty_on_exit"] is None
+    assert rec_missing["worktree_disposition_reason"] == "unknown"
+
+    # Case 2: audit_peer present with checkout_status gap.
+    rec_gap = {
+        "placement": {"server": PEER},
+        "audit_peer": {"dirty": [], "gaps": ["checkout_status"]},
+        "worktree_disposition_reason": "clean",
+    }
+    worker._apply_placed_tree_state(rec_gap, {})
+    worker._apply_placed_worktree_disposition(rec_gap)
+    assert rec_gap["worktree_dirty_on_exit"] is None
+    assert rec_gap["worktree_disposition_reason"] == "unknown"
+
+
+def test_run_placed_provider_passes_agy_activity_observer_to_communicate(tmp_path, monkeypatch):
+    """Defect class (#3492 / cto-neon-keepfiles 80-minute timeout): run_placed_provider omitted
+    activity=activity_observer(spec, invocation), so placed AGY runs hit silence_timeout (3600s)
+    while actively issuing model RPCs logged to --log-file."""
+    worktree = tmp_path / "checkout"
+    peer_state = tmp_path / "peer-state"
+    run_dir = peer_state / "out"
+    worktree.mkdir()
+    run_dir.mkdir(parents=True)
+    log_file = run_dir / ".task" / "final.log"
+
+    seen: dict[str, object] = {}
+
+    def fake_communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
+                         activity=None, **kwargs):
+        seen["activity"] = activity
+        seen["hard_timeout"] = hard_timeout
+        seen["silence_timeout"] = silence_timeout
+        if callable(activity):
+            seen["before"] = activity()
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text("streamGenerateContent\n", encoding="utf-8")
+            seen["after"] = activity()
+        child.returncode = 0
+        return False
+
+    monkeypatch.setattr(worker, "_placed_write_start", lambda *_a, **_kw: "a" * 40)
+    monkeypatch.setattr(worker, "_push_gate_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_admit_invocation", lambda _spec, inv, _rec: inv)
+    monkeypatch.setattr(worker, "_placed_write_invocation", lambda inv, _wt: inv)
+    monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks: Invocation(
+        ["agy", "--log-file", str(log_file)], b"prompt", {}, spec.final_file,
+    ))
+    from lu_machinery.dispatcher import checks as dispatcher_checks
+
+    monkeypatch.setattr(worker.providers, "load", lambda _agent: SimpleNamespace(terminal_result_observer=None))
+    monkeypatch.setattr(dispatcher_checks, "check_model_admission", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.scratch, "start", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_finish_placed_write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "communicate", fake_communicate)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=12345, returncode=0))
+    monkeypatch.setattr(worker, "_raise_child_oom_score_adj", lambda *_a, **_kw: None)
+
+    spec_doc = {
+        "task_id": "placed-agy-timeout",
+        "run_nonce": "d" * 32,
+        "agent": "agy",
+        "model": "gemini-4-neon-high",
+        "effort": "high",
+        "mode": "workspace-write",
+        "provider": None,
+        "claude_account": None,
+        "codex_account": None,
+        "agy_account": "a",
+        "agy_inputs": [],
+        "recipient": "claude-cto",
+        "hard_timeout": 21600.0,
+        "silence_timeout": 3600.0,
+        "initial_response_timeout": 600.0,
+        "options": {"placement_github_networks": ""},
+    }
+    from lu_machinery.agent_runtime import agy_accounts as runtime_agy_accounts
+
+    blobs = {"spec": json.dumps(spec_doc).encode(), "prompt": b"hello"}
+    monkeypatch.setattr(placement, "validate_request", lambda *_a, **_kw: spec_doc)
+    monkeypatch.setattr(runtime_agy_accounts, "default_state_projected", lambda: False)
+
+    rc = worker.run_placed_provider(
+        task_id="placed-agy-timeout", run_nonce="d" * 32, launch_number=1,
+        worktree=worktree, run_dir=run_dir, peer_state=peer_state, blobs=blobs, put_quota_bytes=1024 * 1024,
+    )
+    assert rc == 0
+    assert callable(seen.get("activity"))
+    assert seen["before"] is False and seen["after"] is True
+    assert seen["hard_timeout"] == 21600.0 and seen["silence_timeout"] == 3600.0
