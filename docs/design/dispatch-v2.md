@@ -1,5 +1,20 @@
 # Dispatch v2
 
+## When the caller exits during setup
+
+The `dispatch` command sends its first attempt to a detached process before
+admission. That process owns the admission hold, prepares the worktree and
+starts the supervisor. The command waits for its exit and shares its output
+streams, so the task id and run nonce still reach the caller as soon as the
+hold is published. A capacity refusal can put the start in the existing
+queue. Its detached waiter already owns retries.
+
+After a client timeout, use `dispatch status TASK_ID` or `dispatch wait TASK_ID`.
+A live hold keeps the id reserved. To stop the start, use
+`dispatch cancel TASK_ID --run-nonce NONCE`. Before a supervisor has a PID,
+the queue marks its ticket or the dispatcher marks the admitted run. The
+supervisor checks for cancellation before starting the provider.
+
 ## Reusing a task id whose run never started
 
 A task id is used up once a run of it could have spawned a worker. A second
@@ -12,8 +27,9 @@ Two kinds of run qualify:
   `dispatch_died_after_admission`. A hold that still says `spawning` is first
   marked crashed, as the next admission sweep would mark it. That happens only
   when its dispatcher is proven gone.
-- A setup refusal that was kept under its own id because its reserved tree
-  might still exist: `failed` with a `never_started_reason`.
+- A setup refusal kept under its own id because the detached command announced
+  that run or its reserved tree might still exist. The status is `failed` with
+  a `never_started_reason`.
 
 The run's record must also have no `prompt_file`, which only `store.create`
 writes, no launch fields (`pid`, `process_start`, `provider_pgid`, the launch

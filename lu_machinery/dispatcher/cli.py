@@ -944,7 +944,7 @@ def _announce(task_id: str, run_nonce: str) -> None:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
-def _dispatch(args, submission: Submission | None = None, *, worklist: dict | None = None) -> int:
+def _dispatch(args, submission: Submission | None = None, *, worklist: dict | None = None, detached: bool = False) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
     # through the TRACEPARENT it inherited; an invalid one refuses (TRACETEL-1128 Slice 3).
@@ -2077,6 +2077,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
+        if detached and orchestrator is None and hold is not None:
+            # The caller may have only the two announced lines. Keep a setup refusal findable
+            # under that identity even when no worktree was created. Never persist this hint.
+            refusal_context["announced_run_nonce"] = hold["run_nonce"]
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
@@ -2638,7 +2642,7 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
 
 def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
-    writer_run: str | None = None,
+    writer_run: str | None = None, detached: bool = False,
 ) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
 
@@ -2718,6 +2722,11 @@ def main(
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
+            # Only the executable owns the caller's streams. A queued retry already runs under
+            # its detached waiter. Relays call main(argv) in their own host process.
+            if (initialize_process and argv is None and not detached and queue.TICKET_ENV not in os.environ
+                    and not args.dry_run and not args.print_advisory_binding):
+                return queue.first_attempt(words, read_stdin=(args.prompt, args.prompt_file) in (("-", None), (None, "-")))
             if initialize_process:
                 _initialize_process_roots()
             from lu_machinery.agent_runtime.agy_accounts import pin_accounts_override
@@ -2727,20 +2736,21 @@ def main(
             # Any other in-process caller gets the refusal at once and retries by its own rules.
             submission = (queue.submission(words, writer_run)
                           if (refusal_out is None or writer_run is not None) and initialize_process else None)
+            dispatch = functools.partial(_dispatch, detached=True) if detached else _dispatch
             if vars(args).pop("worklist_start", False):
                 # Exit codes alone cannot distinguish a refusal from losing the worker's reply.
                 progress: dict = {}
                 try:
                     with submission.trying() if submission is not None else contextlib.nullcontext():
-                        return _dispatch(args, submission, worklist=progress)
+                        return dispatch(args, submission, worklist=progress)
                 except (OSError, ValueError, subprocess.SubprocessError, RateLimitedError):
                     if not progress and args.task_id:
                         print(f"worklist_refused {args.task_id}", flush=True)
                     raise
             if submission is None:
-                return _dispatch(args)
+                return dispatch(args)
             with submission.trying():
-                return _dispatch(args, submission)
+                return dispatch(args, submission)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
             return 0
