@@ -169,7 +169,18 @@ _RELEASE_INVENTORY = ("from importlib.resources import files; "
 _NODE_SEAL = f"from pathlib import Path; import sys; {_ACPX}seal_node_dependencies as s; print(s(cache=Path(sys.argv[1])))"
 _SITE_PATHS = "import sysconfig; print(sysconfig.get_path('purelib')); print(sysconfig.get_path('platlib'))"
 _ADOPTION_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
-_ADOPTION_OUTPUT = re.compile(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.json")
+_ADOPTION_PART = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _is_valid_adoption_output(value: object) -> bool:
+    """Linear-time check for a relative .json adoption snapshot path (avoids nested-quantifier regex)."""
+    if not isinstance(value, str) or not value.endswith(".json"):
+        return False
+    parts = value.split("/")
+    return bool(parts) and all(
+        _ADOPTION_PART.fullmatch(part) is not None and part not in {".", "..", ".git"}
+        for part in parts
+    ) and len(parts[-1]) > len(".json")
 _RUN_ADOPTION_SNAPSHOT = textwrap.dedent("""\
     import importlib.util
     import os
@@ -3272,8 +3283,7 @@ class Cut:
         module, output = config.get("module"), config.get("output")
         if (set(config) != {"module", "output"}
                 or not isinstance(module, str) or _ADOPTION_MODULE.fullmatch(module) is None
-                or not isinstance(output, str) or _ADOPTION_OUTPUT.fullmatch(output) is None
-                or {".", "..", ".git"}.intersection(output.split("/"))):
+                or not isinstance(output, str) or not _is_valid_adoption_output(output)):
             raise CutError("ADOPTION_SNAPSHOT_CONFIG: expected a dotted Python module and relative .json output")
         module_file = module.replace(".", "/") + ".py"
         for relative in (module_file, output):
@@ -3336,7 +3346,7 @@ class Cut:
         except (CutError, ValueError, RecursionError):
             return None
         out = cfg.get("output")
-        return out if isinstance(out, str) and _ADOPTION_OUTPUT.fullmatch(out) is not None else None
+        return out if isinstance(out, str) and _is_valid_adoption_output(out) else None
 
     def prepare_local_adoption(self, product: Path) -> tuple[str, str] | None:
         """Prepare the equivalent local adoption tree before publication: candidate snapshot and adopted manifest.
