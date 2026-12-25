@@ -1270,7 +1270,8 @@ def test_rework_tracks_named_repairs_and_reverts_only_within_fourteen_days(
     _write(batch_state, events)
     reverted = git("rev-parse", "HEAD")
     git("commit", "--allow-empty", "-m", "fix: repair PR #10 and foreign/repo#11 (#20)", at=THIS_WEEK)
-    git("commit", "--allow-empty", "-m", "fix finding review-twelve:F1 (#21)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "fix finding review-twelve:F1. (#21)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "fix: repair PR #200 (#26)", at=THIS_WEEK)
     git("commit", "--allow-empty", "-m", "Revert PR #13 (#22)", at=THIS_WEEK)
     git("commit", "--allow-empty", "-m", f'Revert "feature"\n\nThis reverts commit {reverted}.', at=THIS_WEEK)
     git("commit", "--allow-empty", "-m", "fix finding unpublished:F1 (#25)", at=THIS_WEEK)
@@ -1292,10 +1293,11 @@ def test_rework_tracks_named_repairs_and_reverts_only_within_fourteen_days(
         block = _metric(doc, name)["this_week"]
         assert (block["detail"]["numerator"], block["denominator"], block["unknown"], block["value"]) == (2, 6, 1, 0.4)
         assert block["detail"]["recent"]["unknown"] == 8
+        assert _metric(doc, name)["last_week"]["detail"]["recent"]["detail"]["numerator"] == 0
         assert f'lu_process_metric_value{{metric="{name}",week="this_week"}} 0.4' in process_report.render_prometheus(doc)
     assert "count=2" in process_report.render_text(doc)
     assert _metric(doc, "later_round_findings")["this_week"]["unknown"] == 8
-    git("update-ref", "refs/remotes/origin/main", "HEAD~7")
+    git("update-ref", "refs/remotes/origin/main", "HEAD~8")
     stale = _report(batch_state, first_pass=None, model_stats=lambda: inputs)
     assert _metric(stale, "rework_after_merge")["this_week"]["unknown"] == 6
 

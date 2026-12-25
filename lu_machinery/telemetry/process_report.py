@@ -401,13 +401,14 @@ _FINDING = re.compile(r"\bfinding\s+([A-Za-z0-9._-]+):([A-Za-z0-9][A-Za-z0-9._:-
 @dataclass
 class _FollowUp:
     observed: set[_Pr] = field(default_factory=set)
-    repairs: set[_Pr] = field(default_factory=set)
-    reverts: set[_Pr] = field(default_factory=set)
+    repairs: dict[_Pr, datetime] = field(default_factory=dict)
+    reverts: dict[_Pr, datetime] = field(default_factory=dict)
 
 
 def _merged(read: query._Read, window: _Window) -> dict[_Pr, datetime]:
-    return {(event["repo"], event["pr"]): datetime.fromisoformat(event["merged_at"])
-            for event in _landings(read.events, window)}
+    return {(event["repo"], event["pr"]): merged
+            for event in _landings(read.events, window)
+            if (merged := _ts(event.get("merged_at"))) is not None}
 
 
 def _history(repo: str, since: datetime) -> tuple[frozenset[str], list[tuple[str, datetime, str]]]:
@@ -423,14 +424,17 @@ def _history(repo: str, since: datetime) -> tuple[frozenset[str], list[tuple[str
              f"--since={since.isoformat()}", "refs/remotes/origin/main"],
             env={**sanitized_git_env(strip_config_injection=True), "GIT_OPTIONAL_LOCKS": "0",
                  "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
-            capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=True,
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=5,  # not-a-parameter: per-repo local git log safety bound inside the process-report refresh
+            check=True,
         )
         fields = result.stdout.split("\0")
         if fields.pop():
             return frozenset(), []
         parts = iter(fields)
         return (frozenset(s.lower() for s in record.slugs),
-                [(sha, datetime.fromisoformat(at), message) for sha, at, message in zip(parts, parts, parts, strict=True)])
+                [(sha, datetime.fromisoformat(at).astimezone(UTC), message)
+                 for sha, at, message in zip(parts, parts, parts, strict=True)])
     except (OSError, ValueError, subprocess.SubprocessError):
         return frozenset(), []
 
@@ -457,7 +461,7 @@ def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, i
             if reverting or subject or _REPAIR.search(prefix):
                 links.add((int(url_pr or named_pr), reverting))
         for finding in _FINDING.finditer(line):
-            target = findings.get((finding[1], finding[2]))
+            target = findings.get((finding[1], finding[2].rstrip(".:")))
             if target is not None and (subject or _REPAIR.search(line[:finding.start()])):
                 links.add((target, False))
     return links
@@ -471,8 +475,9 @@ def _follow_up(merged: Mapping[_Pr, datetime], inputs: FirstPassInputs, end: dat
     result = _FollowUp()
     deliveries = {(row.get("repo") or "public", landing["merge_sha"]): landing["pr"]
                   for row in inputs.rows[0] if (landing := row.get("landing"))}
+    margin = timedelta(days=1)  # not-a-parameter: clock-skew margin before earliest merge for git --since
     for repo in {key[0] for key in merged}:
-        slugs, commits = _history(repo, min(merged.values()) - timedelta(days=1))
+        slugs, commits = _history(repo, min(merged.values()) - margin)
         if not commits:
             continue
         identities = {msr.repository_identity(slug) for slug in slugs}
@@ -503,7 +508,7 @@ def _follow_up(merged: Mapping[_Pr, datetime], inputs: FirstPassInputs, end: dat
             for target, reverting in _links(title, body, slugs, earlier, findings):
                 pr = (repo, target)
                 if target != number and pr in merged and timedelta(0) <= at - merged[pr] <= _FOLLOW_UP:
-                    (result.reverts if reverting else result.repairs).add(pr)
+                    (result.reverts if reverting else result.repairs).setdefault(pr, at)
             if number is not None:
                 earlier[sha] = number
                 pr = (repo, number)
@@ -527,9 +532,9 @@ def _quality(read: query._Read, inputs: FirstPassInputs | None, end: datetime,
         mature_window = (stop - WEEK - _FOLLOW_UP, stop - _FOLLOW_UP)
         mature = _merged(read, mature_window)
         for name, found in (("rework_after_merge", follow.repairs), ("revert_after_merge", follow.reverts)):
-            n = len(found.intersection(mature))
-            known = len((follow.observed | found).intersection(mature))
-            hits = len(found.intersection(recent))
+            n = sum(1 for pr in mature if pr in found)
+            known = len((follow.observed | found.keys()).intersection(mature))
+            hits = sum(1 for pr in recent if (when := found.get(pr)) is not None and when < stop)
             results[name][week] = _block(
                 _rate(n, known), len(mature), known, retained_share=_retained_share(mature_window, kept_from),
                 detail={"numerator": n, "merged_since": _iso(mature_window[0]), "merged_until": _iso(mature_window[1]),
