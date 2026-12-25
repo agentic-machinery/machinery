@@ -43,7 +43,7 @@ def placed(tmp_path, monkeypatch):
         "worktree_path": str(root), "publish_branch": BRANCH, "worktree_branch": "codex/successor",
         "agent": "codex", "model": "gpt-6.3-astra", "owned_paths": ["original.py"],
     }))
-    pr = {"number": 17, "headRefOid": "b" * 40, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": "b" * 40, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **kw: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=REPO))
     monkeypatch.setattr(git, "resolve_repo", lambda key: (root, {}))

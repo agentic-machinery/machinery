@@ -37,7 +37,7 @@ def authority(tmp_path, monkeypatch):
         "placement": {"server": "test-peer"}, "repo": "machinery", "repository": REPO,
         "worktree_branch": BRANCH, "model": "gpt-6.2-sol",
     }), encoding="utf-8")
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda repo, number, **_: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=REPO))
     return pr
@@ -593,7 +593,7 @@ def round_two(tmp_path, monkeypatch, capsys):
         ),
     ])
 
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     active = fleet_repos.ActiveFleetRepo(
         repo=fleet_repos.load_fleet_repos()["machinery"],
         active_github=repository,
@@ -801,7 +801,7 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
         "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
     }), encoding="utf-8")
 
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: SimpleNamespace(active_github=repository))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
@@ -918,7 +918,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
         "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
     }), encoding="utf-8")
 
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: SimpleNamespace(active_github=repository))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)

@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
 import pytest
+
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.helpers import current_sol
@@ -129,7 +131,7 @@ def setup_record(monkeypatch, tmp_path, *, head=SHA, branch=BRANCH, families=Non
             else:
                 raise AssertionError(args.verb)
         if args[:3] == ["gh", "pr", "view"]:
-            return {"number": 42, "headRefOid": head, "headRefName": branch, "state": "OPEN"}
+            return {"number": 42, "headRefOid": head, "headRefName": branch, "state": "OPEN", "statusCheckRollup": []}
         if args[:3] == ["gh", "pr", "list"]:
             return [{"number": 42, "headRefOid": head, "headRefName": branch}]
         if args[:4] == ["gh", "api", "-X", "POST"]:
