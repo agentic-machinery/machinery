@@ -238,7 +238,7 @@ One bubblewrap invocation per launch, built in full by the launcher:
   directory under HOME), the launcher's own interpreter, virtual environment and package, and the
   public checkouts below. The selected Claude `.credentials.json`, Codex `auth.json`, or AGY token
   is a writable bind so a token refresh persists. The launcher binds the selected OpenCode
-  `auth.json` read-only when present. The selected Claude login, wherever it lives, is a private
+  `auth.json` read-only when present, except for a Gemini API run, which gets no credential at all. The selected Claude login, wherever it lives, is a private
   directory of the run's scratch bound at its
   resolved path. It holds copies of the state its launch guard binds (#10619), which the CLI may
   rewrite there: `settings.json`, the legacy `.config.json`, the policy caches, and `.claude.json`
@@ -287,6 +287,10 @@ One bubblewrap invocation per launch, built in full by the launcher:
   unavailable inside. Loopback, private and host addresses are refused, so no host service (Monitor
   API, Sources, SSH, databases) is reachable directly.
   `NODE_USE_ENV_PROXY=1` makes Node's own `fetch` use the proxy.
+- Gemini API (#3162): for a read-only `gemini-a` or `gemini-b` run (`--gemini-api-key-file`), the same proxy
+  answers streaming Neon requests for `http://gemini-api.invalid`. This host process reads the account's key,
+  adds it and sends the request to Google; the canary proves the key file absent inside. See
+  `docs/runbooks/gemini-api-credits.md`.
 - Monitor reads (#2468): for read-only Claude and Codex on their subscription logins (`--monitor-reads`;
   never their API-key accounts) and read-only AGY, the
   same proxy answers a plain-HTTP `GET` of the Monitor API's read routes (`agy_sandbox.MONITOR_READS`:
@@ -324,7 +328,8 @@ launcher compares every outcome before it lets the provider start.
 
 The receipt `<task>.write-boundary.json` beside the task record holds the bwrap path, the argv digest,
 every canary outcome, the egress destinations, the Monitor reads (`monitor_reads`: route, status and refusal
-of each), the provider's exit status and every broker request
+of each), a Gemini API run's request counts, statuses and served model versions (`gemini_api`), the
+provider's exit status and every broker request
 (`broker`: verb, SHA-256 of a validated request id, return code and refusal). `write_boundary.verify` fails the run unless the
 receipt shows `ran`, a passed canary and an import status of `unchanged`.
 
