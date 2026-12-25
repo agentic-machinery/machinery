@@ -2254,15 +2254,19 @@ def _ignored_subset(worktree: Path, paths: list[str]) -> set[str]:
     """Paths among ``paths`` matched by Git ignore rules, never copied into a recovery bundle."""
     if not paths:
         return set()
-    proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        [GIT_BINARY or "git", "-C", str(worktree), "check-ignore", "-z", "--stdin"],
-        input=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
-        capture_output=True,
-        check=False,
-        timeout=VERIFICATION_FETCH_TIMEOUT,
-        env={**sanitized_git_env(strip_config_injection=True), "GIT_CONFIG_GLOBAL": os.devnull,
-             "GIT_CONFIG_NOSYSTEM": "1"},
-    )
+    try:
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [GIT_BINARY or "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-C", str(worktree), "check-ignore", "-z", "--stdin"],
+            input=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
+            capture_output=True,
+            check=False,
+            timeout=VERIFICATION_FETCH_TIMEOUT,
+            env={**sanitized_git_env(strip_config_injection=True), "GIT_CONFIG_GLOBAL": os.devnull,
+                 "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
     if proc.returncode not in (0, 1):
         raise PlacedRecoveryError("placement_recovery_failed", "check-ignore failed")
     return {os.fsdecode(item) for item in proc.stdout.split(b"\0") if item}
@@ -2330,8 +2334,8 @@ def bundle_placed_work(
     dirty = bool(changed_lines or untracked_raw or hidden)
     untracked_only = bool(untracked_raw) and not changed_lines and not hidden
 
-    skipped_private = 0
-    to_stage: list[tuple[str, bool]] = []  # (rel_path, exists_on_disk)
+    unbundled_count = len(hidden)  # hidden (assume-unchanged / skip-worktree) edits are never staged
+    to_stage: list[tuple[str, str | None, bytes | None]] = []  # (rel_path, git_mode_or_None_for_delete, content_bytes)
     if include_unfinished and (tracked_paths or untracked_paths):
         ignored = _ignored_subset(worktree, untracked_paths)
         candidates = list(dict.fromkeys([*tracked_paths, *(p for p in untracked_paths if p not in ignored)]))
@@ -2339,36 +2343,38 @@ def bundle_placed_work(
         worktree_root = worktree.resolve()
         for rel in candidates:
             if _is_recovery_private_path(rel):
-                skipped_private += 1
+                unbundled_count += 1
                 continue
             target = worktree_root / rel
             try:
                 resolved_parent = target.parent.resolve()
                 if resolved_parent != worktree_root and worktree_root not in resolved_parent.parents:
-                    skipped_private += 1
+                    unbundled_count += 1
                     continue
                 info = os.lstat(target)
             except FileNotFoundError:
-                to_stage.append((rel, False))
+                to_stage.append((rel, None, None))
                 continue
             except OSError as exc:
                 raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
             if stat.S_ISDIR(info.st_mode):
-                continue  # skip submodules / nested repositories
+                unbundled_count += 1  # nested repository / submodule / dir replacing file stays unbundled
+                continue
             if stat.S_ISLNK(info.st_mode):
                 try:
                     link_bytes = os.fsencode(os.readlink(target))
                 except OSError as exc:
                     raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
                 if _RECOVERY_SECRET_CONTENT.search(link_bytes):
-                    skipped_private += 1
+                    unbundled_count += 1
                     continue
                 total_bytes += len(link_bytes)
                 if total_bytes > max_bytes:
                     raise PlacedRecoveryError("placement_recovery_too_large")
-                to_stage.append((rel, True))
+                to_stage.append((rel, "120000", link_bytes))
                 continue
             if not stat.S_ISREG(info.st_mode):
+                unbundled_count += 1
                 continue
             if total_bytes + info.st_size > max_bytes:
                 raise PlacedRecoveryError("placement_recovery_too_large")
@@ -2390,10 +2396,11 @@ def bundle_placed_work(
             if total_bytes + len(data) > max_bytes:
                 raise PlacedRecoveryError("placement_recovery_too_large")
             if _RECOVERY_SECRET_CONTENT.search(data):
-                skipped_private += 1
+                unbundled_count += 1
                 continue
             total_bytes += len(data)
-            to_stage.append((rel, True))
+            mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
+            to_stage.append((rel, mode, data))
 
     has_unfinished = False
     unfinished_oid: str | None = None
@@ -2404,6 +2411,8 @@ def bundle_placed_work(
             with tempfile.TemporaryDirectory(prefix="lu-placed-recovery-") as idx_dir:
                 idx_env = {
                     **sanitized_git_env(strip_config_injection=True),
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_INDEX_FILE": str(Path(idx_dir) / "index"),
                     "GIT_AUTHOR_NAME": "Placed Recovery",
                     "GIT_AUTHOR_EMAIL": "placed-recovery@local.invalid",  # not-a-parameter: synthetic commit author for unfinished recovery bundle
@@ -2416,7 +2425,8 @@ def bundle_placed_work(
 
                 def idx_git(*args: str, stdin_bytes: bytes | None = None) -> bytes:
                     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                        [git_bin, "-C", str(worktree), *args],
+                        [git_bin, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                         "-C", str(worktree), *args],
                         input=stdin_bytes,
                         capture_output=True,
                         check=True,
@@ -2425,14 +2435,16 @@ def bundle_placed_work(
                     ).stdout
 
                 idx_git("read-tree", head)
-                add_paths = [rel for rel, exists in to_stage if exists]
-                del_paths = [rel for rel, exists in to_stage if not exists]
-                if add_paths:
-                    idx_git("update-index", "--add", "-z", "--stdin",
-                            stdin_bytes=b"\0".join(os.fsencode(p) for p in add_paths) + b"\0")
+                del_paths = [rel for rel, mode, _ in to_stage if mode is None]
                 if del_paths:
                     idx_git("update-index", "--force-remove", "-z", "--stdin",
                             stdin_bytes=b"\0".join(os.fsencode(p) for p in del_paths) + b"\0")
+                for rel, mode, data in to_stage:
+                    if mode is None or data is None:
+                        continue
+                    blob_oid = idx_git("hash-object", "-w", "--no-filters", "--stdin",
+                                       stdin_bytes=data).decode("ascii").strip()
+                    idx_git("update-index", "--add", "--cacheinfo", f"{mode},{blob_oid},{rel}")
                 tree_oid = idx_git("write-tree").decode("ascii").strip()
                 head_tree = _verification_git(worktree, "rev-parse", "--verify", f"{head}^{{tree}}")
                 if tree_oid != head_tree:
@@ -2448,7 +2460,7 @@ def bundle_placed_work(
                 "has_unfinished": False,
                 "dirty": dirty,
                 "untracked_only": untracked_only,
-                "skipped_private_count": skipped_private,
+                "unbundled_count": unbundled_count,
                 "unfinished_count": 0,
             }
 
@@ -2480,7 +2492,7 @@ def bundle_placed_work(
         "has_unfinished": has_unfinished,
         "dirty": dirty,
         "untracked_only": untracked_only,
-        "skipped_private_count": skipped_private,
+        "unbundled_count": unbundled_count,
         "unfinished_count": len(to_stage) if has_unfinished else 0,
     }
 

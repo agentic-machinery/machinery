@@ -969,7 +969,7 @@ class Host:
                     "untracked_only": summary["untracked_only"],
                     "has_commits": summary["has_commits"],
                     "has_unfinished": summary["has_unfinished"],
-                    "skipped_private_count": summary["skipped_private_count"],
+                    "unbundled_count": summary["unbundled_count"],
                     "bundle": bundle_meta,
                 }
                 placement_base._write_json(staged / placement.RECOVERY_META_BLOB, manifest, root=self.root)

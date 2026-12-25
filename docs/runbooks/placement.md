@@ -215,10 +215,11 @@ marked with `X-Placed-Unfinished: true`. `git.land_placed_commits` never lands o
 
 - **Exclusions and size limit:** Git-ignored files, private/credential file names (`.env*`,
   `.ssh`, keys, certificates, `auth.json`, etc.) and files matching secret token/key patterns are
-  never copied. The recovery bundle shares the `import_budget_bytes` size limit (512 MiB);
-  exceeding it, or any copy/verification failure, marks `placement.recovery_bundle.state` as
-  `kept`, leaves the run directory on the peer as `trash/<run>`, and sends one notice to
-  `claude-cto`.
+  never copied. Whenever any changed non-ignored file cannot be bundled (excluded private/secret
+  content, nested repository, or hidden edit), or the bundle exceeds `import_budget_bytes` (512 MiB)
+  or fails copy/verification, main still links any safe recovery bundle it fetched, marks
+  `placement.recovery_bundle.state` as `kept`, leaves the run directory on the peer as `trash/<run>`,
+  and sends one notice to `claude-cto`.
 - **Peer tree state:** For placed runs, `worktree_dirty_on_exit` and
   `worktree_disposition_reason` report the peer checkout's state: never `"clean"` when files
   were left (`placed_dirty_recovered`, `placed_dirty_kept`, or `placed_dirty`), and `"unknown"`

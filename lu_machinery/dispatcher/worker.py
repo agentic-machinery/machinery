@@ -3407,23 +3407,21 @@ def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path
 
 
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
-    """Bundle a placed write run's commits on its start head, plus non-ignored uncommitted files (#3492).
+    """Bundle a placed write run's commits on its start head, the deliverable main lands. No commit, no bundle.
 
-    Uncommitted files travel on ``refs/placed/unfinished`` (marked ``X-Placed-Unfinished: true``), which
-    ``git.land_placed_commits`` never lands or pushes; failed runs retain the bundle in task artifacts.
+    Uncommitted files are never bundled into the landing ``commits`` blob (so leftover/oversized/unreadable files
+    can never jeopardize a successful run's deliverable); non-done runs recover uncommitted files on demand through
+    ``hands_serve._exported_recovery`` before peer release (#3492).
     """
     try:
-        summary = git.bundle_placed_work(
-            worktree, start, bundle,
-            max_bytes=placement.PlacementSettings.import_budget_bytes,
-            include_unfinished=True,
-        )
-        if summary["dirty"]:
-            print("placement: the write run left uncommitted changes; included on refs/placed/unfinished", file=sys.stderr)
-    except (git.PlacedRecoveryError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        if git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all"):
+            print("placement: the write run left uncommitted changes; only its commits are delivered", file=sys.stderr)
+        if git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}") != start:
+            git._verification_git(worktree, "bundle", "create", "--quiet", str(bundle), "HEAD", f"^{start}",
+                                  timeout=git.VERIFICATION_FETCH_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         bundle.unlink(missing_ok=True)
-        code = exc.code if isinstance(exc, git.PlacedRecoveryError) else type(exc).__name__
-        print(f"placement: commits_bundle_failed: {code}", file=sys.stderr)
+        print(f"placement: commits_bundle_failed: {type(exc).__name__}", file=sys.stderr)
 
 
 def _merged_without_commits(record: dict) -> bool:

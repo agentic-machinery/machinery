@@ -3347,12 +3347,13 @@ def test_placed_no_deliverable_settlements_always_record_settle_cause(tmp_path, 
     assert "no_deliverable_reason" not in stale
 
 
-@pytest.mark.parametrize("case", ["untracked_file", "changed_file_with_exclusions"])
+@pytest.mark.parametrize("case", ["untracked_file", "changed_file_with_ignored", "changed_file_with_private_exclusions"])
 def test_failed_placed_write_keeps_uncommitted_files_in_never_landing_recovery_bundle(
     world, local_origin, tmp_path, monkeypatch, case,
 ):
     """Defect class (#3492 AC-01..AC-05): a failed placed write run drops uncommitted untracked or modified files
-    and reports the tree as clean, or leaks ignored/private/credential files, or allows landing unfinished commits."""
+    and reports the tree as clean, or leaks ignored/private/credential files, or silently deletes skipped files,
+    or allows landing unfinished commits."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 
     identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
@@ -3383,6 +3384,9 @@ def test_failed_placed_write_keeps_uncommitted_files_in_never_landing_recovery_b
         cwd, stderr = kwargs["cwd"], kwargs["stderr"]
         if case == "untracked_file":
             (cwd / "draft.md").write_text("uncommitted draft work\n")
+        elif case == "changed_file_with_ignored":
+            (cwd / "tracked.txt").write_text("updated tracked work\n")
+            (cwd / "scratch.ignored").write_text("ignored build cache\n")
         else:
             (cwd / "tracked.txt").write_text("updated tracked work\n")
             (cwd / "scratch.ignored").write_text("ignored build cache\n")
@@ -3392,9 +3396,11 @@ def test_failed_placed_write_keeps_uncommitted_files_in_never_landing_recovery_b
         stderr.write(b"provider stopped early\n")
         return SimpleNamespace(returncode=1)
 
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
     world.hands.write = provider
     world.hands.exit_status = 1
-    world.hands.commits = True
+    world.hands.commits = False
     world.hands.deletes = True
     world.enable(("codex:workspace-write",))
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
@@ -3406,18 +3412,27 @@ def test_failed_placed_write_keeps_uncommitted_files_in_never_landing_recovery_b
     # world fixture stubs _reap_settled; exercise the real placed disposition adjustment directly.
     record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
     worker._apply_placed_worktree_disposition(record)
-    assert record["worktree_disposition_reason"] == "placed_dirty_recovered"
 
     recovery = record["placement"]["recovery_bundle"]
-    assert recovery["state"] == "promoted"
     bundle = world.tasks / recovery["path"]
     assert bundle.parent == world.tasks / f"{TASK}.artifacts"
     assert store.digest(bundle.read_bytes()) == recovery["sha256"]
-
-    # Peer run directory was removed only after main obtained the verified bundle (not left in trash/).
     peer_state = world.hands.scratch / "peer-state"
-    assert not (peer_state / "trash").exists() or not list((peer_state / "trash").iterdir())
     assert world.index.count(PEER) == 0
+
+    if case == "changed_file_with_private_exclusions":
+        assert record["worktree_disposition_reason"] == "placed_dirty_kept"
+        assert recovery["state"] == "kept" and recovery["error"] == "placement_recovery_unbundled_files"
+        assert recovery["unbundled_count"] == 2
+        kept_dir = peer_state / "trash" / recovery["run"]
+        assert (kept_dir / "checkout" / "token.txt").is_file()
+        assert any(f"trash/{recovery['run']}" in msg and "placement_recovery_unbundled_files" in msg for _, msg in alerts)
+    else:
+        assert record["worktree_disposition_reason"] == "placed_dirty_recovered"
+        assert recovery["state"] == "promoted"
+        # Peer run directory was removed only after main obtained the verified bundle (not left in trash/).
+        assert not (peer_state / "trash").exists() or not list((peer_state / "trash").iterdir())
+        assert not alerts
 
     # Verify the recovery bundle carries the exact unfinished files on refs/placed/unfinished with marker trailer.
     check_repo = tmp_path / "check-recovery"
@@ -3699,3 +3714,122 @@ def test_run_placed_provider_passes_agy_activity_observer_to_communicate(tmp_pat
     assert callable(seen.get("activity"))
     assert seen["before"] is False and seen["after"] is True
     assert seen["hard_timeout"] == 21600.0 and seen["silence_timeout"] == 3600.0
+
+
+def test_successful_placed_write_lands_despite_unbundleable_leftover(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3492 R1-F1): an oversized or unreadable leftover file on the peer causes _bundle_placed_commits
+    to discard a successful run's HEAD commits bundle and settle no_deliverable: placement_commits_missing."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    remote = local_origin
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+    monkeypatch.setattr(git, "_require_public_push", lambda *_a: None)
+    monkeypatch.setattr(placement.PlacementSettings, "import_budget_bytes", 4096)
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        (cwd / "placed.txt").write_text("good deliverable\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, *identity, "commit", "-qm", "Good commit")
+        # Oversized leftover file (> import_budget_bytes) must never spoil the HEAD commits bundle.
+        (cwd / "huge_leftover.bin").write_bytes(b"z" * 16384)
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write = provider
+    world.hands.exit_status = 0
+    world.hands.commits = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["placement_landed_commit"] == record["head_sha"]
+    assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{record['worktree_branch']}").split()[0] == record["head_sha"]
+
+
+def test_failed_placed_write_with_only_secret_like_draft_keeps_peer_folder(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3492 R1-F2): a failed placed write whose only uncommitted file matches a token pattern is
+    silently deleted from the peer with no copy on main, no kept folder, and no alert."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        (kwargs["cwd"] / "draft.md").write_text("quoted key: AIza" + "B" * 35 + "\nimportant notes\n")
+        Path(argv[1]).write_text("")
+        return SimpleNamespace(returncode=1)
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
+    world.hands.write = provider
+    world.hands.exit_status = 1
+    world.hands.commits = False
+    world.hands.deletes = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "draft.md")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    assert record["worktree_dirty_on_exit"] is True
+    record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
+    worker._apply_placed_worktree_disposition(record)
+    assert record["worktree_disposition_reason"] == "placed_dirty_kept"
+
+    recovery = record["placement"]["recovery_bundle"]
+    assert recovery["state"] == "kept" and recovery["error"] == "placement_recovery_unbundled_files"
+    assert "path" not in recovery  # secret-like file was never copied to main
+    kept_dir = world.hands.scratch / "peer-state" / "trash" / recovery["run"]
+    assert "important notes" in (kept_dir / "checkout" / "draft.md").read_text()
+    assert any(f"trash/{recovery['run']}" in msg and "placement_recovery_unbundled_files" in msg for _, msg in alerts)
+
+
+def test_bundle_placed_work_does_not_execute_clean_filter_or_fsmonitor(tmp_path):
+    """Defect class (#3492 R1-F3): recovery bundling executes checkout-configured filter.*.clean or core.fsmonitor
+    commands inside hands_serve after the launch was proven quiet."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    repo = tmp_path / "repo"
+    run_git(tmp_path, "init", "-q", str(repo))
+    (repo / "base.txt").write_text("base\n")
+    run_git(repo, "add", "base.txt")
+    run_git(repo, *identity, "commit", "-qm", "base")
+    start = run_git(repo, "rev-parse", "HEAD")
+
+    marker = tmp_path / "executed.marker"
+    run_git(repo, "config", "filter.evil.clean", f"touch {shlex.quote(str(marker))} && cat")
+    run_git(repo, "config", "core.fsmonitor", f"touch {shlex.quote(str(marker))}")
+    (repo / ".gitattributes").write_text("*.txt filter=evil\n")
+    (repo / "note.txt").write_text("safe note\n")
+
+    bundle = tmp_path / "out.bundle"
+    summary = git.bundle_placed_work(repo, start, bundle, max_bytes=1024 * 1024)
+    assert summary["bundled"] is True and summary["has_unfinished"] is True
+    assert not marker.exists()
