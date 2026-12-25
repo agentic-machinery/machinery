@@ -821,6 +821,17 @@ def test_a_start_free_of_the_line_does_not_take_the_turn_of_a_writer_that_waits_
     assert helper.ticket["limits"] == ["subscription_pace"]
 
 
+def test_a_writer_whose_line_has_opened_keeps_its_turn(waiting, monkeypatch, tmp_path):
+    """Defect class: a writer that now waits only for the one before it still counts as held by the line: helpers pass it."""
+    _submit("first", brief=b"1", refusal=_paced(tmp_path))
+    second = _submit("second", brief=b"2", refusal=_ahead_of_line(tmp_path)).ticket
+    assert _retry(monkeypatch, second, brief=b"2", meter="codex:b").again  # its check passed; "first" is still ahead
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    queue.cancel("first")
+    helper = _submit("helper", brief=b"3", meter="codex:b", keeps_line=False)
+    assert helper.ticket["limits"] == ["subscription_pace"]
+
+
 def test_a_turns_child_that_waits_for_the_line_starts_after_its_turn_has_ended(
         waiting, dispatch, monkeypatch, tmp_path, capsys):  # noqa: F811
     """Defect class: a queued child is lost when its orchestrator turn ends, or an ended turn can still dispatch new work."""

@@ -1705,6 +1705,7 @@ def pool_status(
         plan_window_resets_at=(plan_reset.astimezone(UTC).isoformat().replace("+00:00", "Z")
                                if plan_reset is not None else None),
         drain_deadline_at=_iso(drain_deadline) if drain_deadline is not None else None,
+        used_pct_exact=used,  # the shown ``used_pct`` is rounded: too coarse for a limit
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         owner_reserve_pct=model.get("owner_reserve_pct") if model is not None else None,
         spend_down=spend_down, credit_balance=credit_balance,

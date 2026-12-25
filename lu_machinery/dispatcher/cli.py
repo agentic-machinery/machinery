@@ -2029,7 +2029,9 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
                 else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
                                            None if decision is None or decision.meter is None
-                                           or (args.mode == "read-only" and not placed) else decision.meter.meter))
+                                           or (args.mode == "read-only" and not placed) else decision.meter.meter,
+                                           None if decision is None or decision.meter is None or decision.meter.line is None
+                                           else {"meter": decision.meter.meter, **decision.meter.line}))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:

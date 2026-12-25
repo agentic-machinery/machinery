@@ -3393,7 +3393,7 @@ _ROUTING_NUMBERS = frozenset({
     "limit", "limit_remaining", "limit_usd", "usage_usd", "granted_balance", "topped_up_balance", "credit_balance", "reset_credits", "monthly_used_usd",
     "primary_used_pct", "primary_remaining_pct", "secondary_used_pct", "secondary_remaining_pct",
     "tertiary_used_pct", "tertiary_remaining_pct", "weekly_used_pct", "weekly_remaining_pct",
-    "weekly_pace_delta_pct", "weekly_expected_pct", "headroom_pct", "used_pct", "left_pct",
+    "weekly_pace_delta_pct", "weekly_expected_pct", "headroom_pct", "used_pct", "used_pct_exact", "left_pct",
     "remaining_usd", "window_minutes", "window_s", "ok", "error", "rate_limited", "timeout", "other", "total",
     "count", "cooldown_s", "leftover_pct", "pace_delta_pct", "available_count", "remaining_resets",
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",

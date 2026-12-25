@@ -809,7 +809,8 @@ def _served_pools(monkeypatch, tmp_path, now: datetime, accounts: dict[str, dict
         path = tmp_path / "drain.json"
         path.write_text(json.dumps({"claude:a": {"window_resets_at": accounts["a"]["weekly"]["resets_at"], **plan}}))
         monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
-    return state_router._pool_view(state_router._pool_pace(now, tmp_path / "tasks"), None, now=now)
+    pools = state_router._pool_view(state_router._pool_pace(now, tmp_path / "tasks"), None, now=now)
+    return state_router._public_routing_budget({"pools": pools})["pools"]
 
 
 @pytest.mark.parametrize(("deadline_h", "plan", "line_pct"), [
@@ -826,6 +827,17 @@ def test_only_a_drain_deadline_ends_the_even_line_before_the_reset(monkeypatch, 
     pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, 40.0, reset_hours=126)}, plan)
     even = pool_pace.line(pools["claude:a"], now)
     assert (even["line_pct"], even["starts_at"] is None) == (line_pct, deadline_h is not None)
+
+
+@pytest.mark.parametrize(("used", "held"), [(94.96, False), (95.04, True)])
+def test_the_last_day_is_judged_by_the_unrounded_reading(monkeypatch, tmp_path, used, held) -> None:
+    """Defect class: 5.04% left is shown as 5%, and the account is held through its last day although that share is lost."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    row = _deficit_row(now, used, reset_hours=23)
+    row["weekly"].update(used_pct=95.0, left_pct=5.0)
+    pools = _served_pools(monkeypatch, tmp_path, now, {"a": row})
+    assert pools["claude:a"]["used_pct"] == 95.0
+    assert (pool_pace.line(pools["claude:a"], now)["starts_at"] is not None) == held
 
 
 @pytest.mark.parametrize("reset_known", [True, False])  # some meters name the next reset only after the first use

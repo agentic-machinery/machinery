@@ -139,8 +139,14 @@ def _pool_reset(row: Mapping[str, Any], now: datetime) -> datetime | None:
     return None
 
 
+def _used(row: Mapping[str, Any]) -> float | None:
+    """The weekly use, unrounded where Monitor sends it."""
+    exact = _number(row.get("used_pct_exact"))
+    return _number(row.get("used_pct")) if exact is None else exact
+
+
 def _pool_room(row: Mapping[str, Any]) -> float | None:
-    used = _number(row.get("used_pct"))
+    used = _used(row)
     return 100.0 - used if used is not None and 0.0 <= used <= 100.0 else None
 
 
@@ -161,7 +167,7 @@ def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     """
     if row.get("spend_down") is True:
         return {"starts_at": None}
-    used, start = _number(row.get("used_pct")), _moment(row.get("window_started_at"))
+    used, start = _used(row), _moment(row.get("window_started_at"))
     reset = _moment(row.get("weekly_resets_at"))
     deadline = _moment(row.get("drain_deadline_at"))
     if row.get("status") == "unknown" or used is None:
@@ -172,7 +178,7 @@ def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
         return {"unknown": "no_window", "starts_at": None}
     end = deadline if deadline is not None and deadline > start else reset
     line_pct = round(100.0 * min(1.0, (now - start) / (end - start)), 1)
-    result: dict[str, Any] = {"used_pct": used, "line_pct": line_pct, "starts_at": None}
+    result: dict[str, Any] = {"used_pct": round(used, 1), "line_pct": line_pct, "starts_at": None}
     opens = start + (end - start) * ((used - LINE_TOLERANCE_PCT) / 100.0)
     if 100.0 - used > TARGET_LEFT_PCT:
         opens = min(opens, reset - timedelta(hours=FINAL_DAY_HOURS))

@@ -610,12 +610,14 @@ class Submission:
                 refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
 
     @contextlib.contextmanager
-    def publishing(self, target: str, meter: str | None = None) -> Iterator[None]:
+    def publishing(self, target: str, meter: str | None = None, line: Mapping[str, Any] | None = None) -> Iterator[None]:
         """Around the publication of the start: no job may queue, join or be cancelled between check and start.
 
         ``meter``: the subscription whose pace the full check applied to it. None for a start that has no such limit.
+        ``line``: that check's reading of the even line, which let it through; what an earlier try read is over.
         """
         request = cast("Ticket", self.request)
+        request["line"] = line
         if request["waits_for"] != [_PACE]:  # which is a start's place on its subscription until it has started
             request["waits_for"] = sorted((_FREED_BY_JOBS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
         with _locked():
