@@ -318,7 +318,7 @@ def test_generated_table_separates_post_publication_and_rejects_drift(repo, caps
 
 
 def test_workflow_table_write_updates_multiple_blocks_and_refuses_prepublish_proof_reuse(repo, capsys):
-    """Defect class: --write corrupts sibling workflow tables in one doc or permits a post-publish step to reuse pre-publish proof."""
+    """Defect class: --write corrupts sibling tables, accepts an orphan END marker, or permits pre-publish proof reuse."""
     second_flow = "plans/workflow/bio.json"
     write(repo, second_flow, {
         "schema": "page-workflow.v1", "kind": "bio", "title": "Biographies", "url_template": "/bio/{slug}/",
@@ -556,9 +556,14 @@ def test_deletion_or_directory_mapping_cannot_hide_a_touched_old_package(repo, c
      "| item | state |\n|---|---|\n| a | Not verified 2026-12-25 |\n| b | Not verified |"),
     ("Run it.\n\nChecked 2026-01-01\n\nRun it.", "Run it. 2026-12-25\n\nChecked 2026-01-01\n\nRun it."),
     ("--- \nowner: a\n--- \nRun it.", "--- \nowner: b\n--- \nRun it."),
+    # Moved/rotated dates across blocks and two dates added with one removed (R2-F1)
+    ("Alpha.\n\nBeta 1 May.", "Alpha 2026-12-25.\n\nBeta."),
+    ("| item | state |\n|---|---|\n| a | Verified 2026-01-01 |\n| b | Not verified |",
+     "| item | state |\n|---|---|\n| a | Not verified |\n| b | Verified 2026-12-25 |"),
+    ("Alpha.\n\nBeta.\n\nGamma 1 May.", "Alpha 2026-12-25.\n\nBeta 2026-12-26.\n\nGamma."),
 ])
 def test_every_date_edit_from_six_reviews_requires_doc_impact_line(before, after):
-    """Defect class: date-only edit in any form, container, or repeated plain block counts without Doc-Impact."""
+    """Defect class: date-only edit in any form, container, repeated plain block, or date rotation counts without Doc-Impact."""
     assert not policy.has_substantive_block_change(policy.blocks(before), policy.blocks(after))
 
 
@@ -569,9 +574,11 @@ def test_every_date_edit_from_six_reviews_requires_doc_impact_line(before, after
      "Last verified: 2026-12-25\n\nRun it."),
     ("Listen on port 80.\n\nRun it.",
      "Listen on port 81.\n\nRun it.\n\nRestart workers after editing."),
+    ("Alpha.\n\nBeta.\n\nGamma.",
+     "Gamma.\n\nBeta.\n\nAlpha 2026-12-25."),
 ])
 def test_plain_addition_or_deletion_counts_alongside_dated_block_edit(before, after):
-    """Defect class (F1): refreshing a dated block falsely rejects an accompanying plain-block addition or deletion."""
+    """Defect class (F1/R2-F1): refreshing a dated block falsely rejects a plain-block addition, deletion, or reorder."""
     assert policy.has_substantive_block_change(policy.blocks(before), policy.blocks(after))
 
 

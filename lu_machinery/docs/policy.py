@@ -9,7 +9,6 @@ import json
 import re
 import subprocess
 import tempfile
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import cached_property, lru_cache
@@ -412,23 +411,27 @@ def is_plain(block: str) -> bool:
 
 
 def has_substantive_block_change(before: list[str], after: list[str]) -> bool:
-    """True when plain blocks change beyond any net shift into or out of dated blocks."""
+    """True when no order-preserving alignment explains before->after using only equal or dated-block steps."""
     if not after or before == after:
         return False
-    plain_before = [b for b in before if is_plain(b)]
-    plain_after = [b for b in after if is_plain(b)]
-    if plain_before == plain_after:
-        return False
-    before_counts, after_counts = Counter(plain_before), Counter(plain_after)
-    if before_counts == after_counts:
-        return True
-    plain_added = sum((after_counts - before_counts).values())
-    plain_removed = sum((before_counts - after_counts).values())
-    dated_before = len(before) - len(plain_before)
-    dated_after = len(after) - len(plain_after)
-    dated_gained = max(0, dated_after - dated_before)
-    dated_lost = max(0, dated_before - dated_after)
-    return plain_added > dated_lost or plain_removed > dated_gained
+    plain_b = [is_plain(b) for b in before]
+    plain_a = [is_plain(a) for a in after]
+    m = len(after)
+    # dp[j]: before[:i] can reach after[:j] with zero plain-only edits.
+    dp = [False] * (m + 1)
+    dp[0] = True
+    for j in range(1, m + 1):
+        dp[j] = dp[j - 1] and not plain_a[j - 1]
+    for i, b in enumerate(before):
+        pb = plain_b[i]
+        nxt = [False] * (m + 1)
+        nxt[0] = dp[0] and not pb
+        for j, a in enumerate(after, 1):
+            pa = plain_a[j - 1]
+            ok = (dp[j - 1] and (b == a or not pb or not pa)) or (dp[j] and not pb) or (nxt[j - 1] and not pa)
+            nxt[j] = ok
+        dp = nxt
+    return not dp[m]
 
 
 def doc_impact_trailer(base: Tree, head: Tree) -> tuple[str, bool, bool]:
@@ -698,13 +701,16 @@ Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
     mode.add_argument("--base", help="Trusted base commit, e.g. origin/main or its pinned SHA.")
     mode.add_argument("--table", help="Print or rewrite the generated Markdown for a workflow kind, e.g. guide.")
     parser.add_argument("--write", action="store_true",
-                        help="Rewrite mapped documents under tables.<kind> in place (only with --table).")
-    parser.add_argument("--head", default="HEAD", help="Candidate commit, e.g. a merge SHA (default HEAD).")
+                        help="Rewrite mapped documents under tables.<kind> in place from Git's index (only with --table).")
+    parser.add_argument("--head", default=None, help="Candidate commit, e.g. a merge SHA (default HEAD).")
     parser.add_argument("--repo", type=Path, default=Path("."), help="Git root, e.g. . (default current directory).")
     parser.add_argument("--json", action="store_true", help="Emit errors and warnings as JSON (default plain text).")
     args = parser.parse_args(argv)
     if args.write and args.table is None:
         parser.error("--write requires --table")
+    if args.write and args.head is not None:
+        parser.error("--head cannot be combined with --write")
+    head_ref = args.head or "HEAD"
     counts = None
     try:
         if args.table is not None:
@@ -718,13 +724,13 @@ Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
                     for doc in result["unchanged"]:
                         print("Current:", catalogue.shown(doc))
                 return 0
-            head = Tree.resolve(args.repo, args.head)
+            head = Tree.resolve(args.repo, head_ref)
             flows = head.workflows()
             require(args.table in flows, f"Supply a workflow in {WORKFLOWS} for the requested kind.")
             markdown = table(flows[args.table])
             print(json.dumps({"markdown": markdown}) if args.json else markdown)
             return 0
-        head = Tree.resolve(args.repo, args.head)
+        head = Tree.resolve(args.repo, head_ref)
         errors, warnings, counts = check(Tree.resolve(args.repo, args.base), head)
         status = int(bool(errors))
     except ValueError as exc:
