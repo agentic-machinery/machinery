@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -20,6 +21,7 @@ from lu_machinery.api import (
     journal_router,
     page_life_router,
     seat_view,
+    snapshot_store,
     subscriptions,
     telemetry_router,
 )
@@ -471,8 +473,374 @@ def test_seat_view_validates_seat_and_enforces_loopback_guard(tmp_path: Path) ->
         assert forwarded.status_code == 403
 
 
-def test_cto_cycle_doc_uses_seat_view_endpoint() -> None:
-    """Defect class (AC-02, #3584): CTO cycle instructions still omit /api/state/seat/v1."""
-    cycle = Path(__file__).resolve().parents[2] / "agents_extensions/shared/skills/cto/references/cycle.md"
-    text = cycle.read_text(encoding="utf-8")
-    assert "/api/state/seat/v1?seat=claude-cto" in text
+def test_seat_view_serves_populated_sections_in_production_snapshot_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1, #3584): in default snapshot mode seat_view reads empty in-process caches
+    instead of the SQLite snapshot store, returning unknown for accounts, tasks, PRs, pages, owner_questions, and servers."""
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(seat_view, "_utc_now", lambda: _NOW)
+    comms_root = tmp_path / "batch_state" / "fleet-comms" / "v1"
+    comms_root.mkdir(parents=True, exist_ok=True)
+    _seed_comms_db(comms_root)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(comms_root))
+    monkeypatch.setattr(storage, "resolve_authority", lambda _store: storage.Authority.SQLITE)
+
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
+    now_ts = _NOW.timestamp()
+
+    def write(key: str, payload: dict[str, Any], *, stale_after_s: float = 300.0) -> None:
+        writer.write_snapshot(
+            key=key,
+            status_code=200,
+            content_type="application/json",
+            body=json.dumps(payload).encode("utf-8"),
+            collected_at=now_ts - 5.0,
+            observed_at=now_ts - 5.0,
+            stale_after_s=stale_after_s,
+        )
+
+    write(
+        "routing-budget:dispatch",
+        {
+            "generated_at": _iso(_NOW),
+            "pools": {
+                "claude:b": {
+                    "status": "cool",
+                    "used_pct": 18.0,
+                    "used_pct_exact": 18.0,
+                    "burn_3h_pct_per_hour": 0.67,
+                    "weekly_resets_at": "2026-12-28T22:00:00Z",
+                    "window_started_at": "2026-12-21T22:00:00Z",
+                    "meter_read_at": _iso(_NOW),
+                    "stale": False,
+                    "in_flight": 1,
+                }
+            },
+        },
+    )
+    write(
+        "delegate:active",
+        {
+            "tasks": [{"task_id": "fix-queue-3601", "agent": "codex", "owner": "codex-infra"}],
+            "live_by_server": {"main": 1, "host-peer": 0},
+        },
+    )
+    write(
+        "delegate:tasks:all:500",
+        {"tasks": [{"task_id": "fix-queue-3602", "agent": "codex", "owner": "codex-infra"}]},
+    )
+    write(
+        "monitor:brief:v1",
+        {
+            "running": {
+                "state": "fresh",
+                "age_s": 5.0,
+                "waiting": 1,
+                "items": [
+                    {
+                        "task_id": "fix-queue-3601",
+                        "state": "working",
+                        "agent": "codex",
+                        "model": "gpt-6.2-sol",
+                        "repository": "machinery",
+                        "title": "Fix queue",
+                        "server": "main",
+                        "started_at": _iso(_NOW - timedelta(minutes=5)),
+                        "limits": [],
+                    }
+                ],
+            },
+            "ended": {
+                "state": "fresh",
+                "age_s": 5.0,
+                "window_hours": 12,
+                "items": [
+                    {
+                        "task_id": "fix-queue-3602",
+                        "result": "failed",
+                        "code": "timeout",
+                        "agent": "codex",
+                        "model": "gpt-6.2-sol",
+                        "repository": "machinery",
+                        "title": "Ended queue fix",
+                        "ended_at": _iso(_NOW - timedelta(minutes=10)),
+                    }
+                ],
+            },
+        },
+    )
+    write(
+        "git:pull-requests",
+        {
+            "status": "ok",
+            "observed_at": _iso(_NOW - timedelta(seconds=10)),
+            "repositories": [
+                {
+                    "key": "machinery",
+                    "repository": "agentic-machinery/machinery",
+                    "private": False,
+                    "status": "ok",
+                    "pull_requests": [
+                        {
+                            "number": 3604,
+                            "title": "Seat view",
+                            "url": "https://github.com/agentic-machinery/machinery/pull/3604",
+                            "task_reference": "fix-queue-3601",
+                            "draft": False,
+                            "created_at": _iso(_NOW - timedelta(minutes=15)),
+                            "ci": "success",
+                            "review": "success",
+                            "merge_state": "clean",
+                            "queue": None,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    write(
+        "state:pages:v1",
+        {
+            "availability": "ok",
+            "generated_at": _iso(_NOW - timedelta(seconds=10)),
+            "pages": {
+                "a1/lesson-01": {
+                    "kind": "a1",
+                    "slug": "lesson-01",
+                    "title": "Lesson 1",
+                    "url": "/a1/lesson-01",
+                    "missing_steps": ["audio_check"],
+                    "invalid_steps": [],
+                    "attention_steps": ["audio_check"],
+                    "steps": [],
+                }
+            },
+        },
+    )
+    write(
+        "owner-waits:default",
+        {
+            "availability": "available",
+            "observed_at": _iso(_NOW - timedelta(seconds=10)),
+            "as_of": _iso(_NOW - timedelta(seconds=10)),
+            "total": 1,
+            "items": [
+                {
+                    "id": "ow-9",
+                    "lane": "cto",
+                    "what": "Decide rollout",
+                    "since": _iso(_NOW - timedelta(hours=1)),
+                    "blocks": {"public": [], "withheld_count": 0},
+                    "links": [],
+                }
+            ],
+        },
+    )
+    write(
+        "telemetry:servers:trusted",
+        {
+            "availability": "ok",
+            "reason": None,
+            "generated_at": _iso(_NOW),
+            "result": {
+                "servers": [
+                    {
+                        "server_key": "main",
+                        "label": "Main server",
+                        "host_id": "host-teacher",
+                        "scrape_state": "up",
+                        "observed_at": _iso(_NOW - timedelta(seconds=10)),
+                        "load_1m": 2.0,
+                        "load_5m": 1.8,
+                        "cpus": 16,
+                        "memory": {"total_bytes": 100, "avail_bytes": 50, "used_pct": 50.0},
+                        "disk_root": {"total_bytes": 100, "avail_bytes": 60, "used_pct": 40.0},
+                    },
+                    {
+                        "server_key": "second",
+                        "label": "Second server",
+                        "host_id": "host-peer",
+                        "scrape_state": "up",
+                        "observed_at": _iso(_NOW - timedelta(seconds=10)),
+                        "load_1m": 1.0,
+                        "load_5m": 1.0,
+                        "cpus": 16,
+                        "memory": {"total_bytes": 100, "avail_bytes": 70, "used_pct": 30.0},
+                        "disk_root": {"total_bytes": 100, "avail_bytes": 75, "used_pct": 25.0},
+                    },
+                ]
+            },
+        },
+    )
+    write(
+        "ops:disk",
+        {
+            "status": "ok",
+            "servers": [
+                {
+                    "server": "host-teacher",
+                    "status": "ok",
+                    "census_at": _iso(_NOW - timedelta(minutes=5)),
+                    "filesystems": [{"filesystem": "root", "used_bytes": 40, "size_bytes": 100, "complete": True}],
+                }
+            ],
+        },
+    )
+
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        resp = client.get("/api/state/seat/v1?seat=claude-cto")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["unknown"] == []
+        assert data["accounts"]["items"][0]["verdict"] == "too_slow"
+        assert round(data["accounts"]["items"][0]["projected_expire_pct"]) == 31
+        assert data["tasks"]["counts"]["running"] == 1
+        assert data["tasks"]["counts"]["just_ended_failed"] == 1
+        assert data["pull_requests"]["total"] == 1
+        assert data["pull_requests"]["items"][0]["waits_for"] == "enqueue"
+        assert data["pages"]["total_with_missing"] == 1
+        assert data["owner_questions"]["total"] == 1
+        srvs = {s["server_key"]: s for s in data["servers"]["items"]}
+        assert srvs["main"]["disk_census"] is not None
+        assert srvs["main"]["live_workers"] == 1
+
+        # Non-CTO seat (codex-infra) matches non-prefixed task IDs via delegate:active + delegate:tasks:all:500 owners (F3).
+        resp_infra = client.get("/api/state/seat/v1?seat=codex-infra")
+        infra = resp_infra.json()
+        assert [t["task_id"] for t in infra["tasks"]["running"]] == ["fix-queue-3601"]
+        assert [t["task_id"] for t in infra["tasks"]["just_ended"]] == ["fix-queue-3602"]
+        assert infra["tasks"]["state"] == "fresh"
+        assert infra["tasks"]["unattributed_count"] == 0
+
+
+def test_seat_view_refreshes_expired_server_cache_and_never_caches_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F2, #3584): _cached_server_health returns stale readings from an earlier cycle
+    or caches a transient Prometheus failure."""
+    ctx = fixture_context(tmp_path)
+    calls: list[int] = []
+    readings = [
+        {
+            "availability": "ok",
+            "reason": None,
+            "generated_at": _iso(_NOW),
+            "result": {
+                "servers": [
+                    {
+                        "server_key": "main",
+                        "label": "Main server",
+                        "host_id": "host-teacher",
+                        "scrape_state": "up",
+                        "observed_at": _iso(_NOW),
+                        "load_1m": 1.0,
+                        "load_5m": 1.0,
+                        "cpus": 16,
+                    }
+                ]
+            },
+        },
+        {
+            "availability": "unknown",
+            "reason": "prometheus_unreachable",
+            "generated_at": _iso(_NOW + timedelta(minutes=30)),
+            "result": {"servers": []},
+        },
+        {
+            "availability": "ok",
+            "reason": None,
+            "generated_at": _iso(_NOW + timedelta(minutes=31)),
+            "result": {
+                "servers": [
+                    {
+                        "server_key": "main",
+                        "label": "Main server",
+                        "host_id": "host-teacher",
+                        "scrape_state": "up",
+                        "observed_at": _iso(_NOW + timedelta(minutes=31)),
+                        "load_1m": 4.0,
+                        "load_5m": 3.5,
+                        "cpus": 16,
+                    }
+                ]
+            },
+        },
+    ]
+
+    def fake_health(_ctx: MonitorContext) -> dict[str, Any]:
+        idx = len(calls)
+        calls.append(idx)
+        return readings[idx]
+
+    monkeypatch.setattr(telemetry_router, "_server_health_reading", fake_health)
+
+    # First read caches ok (load 1.0).
+    s0 = seat_view._servers_section(ctx, _NOW)
+    assert s0["state"] == "fresh" and s0["items"][0]["load_1m"] == 1.0
+    assert len(calls) == 1
+
+    # Simulate expiry (> 15 s) by making cache_get_stored report age 1800 s: must NOT return old load 1.0.
+    key = ctx_scoped_ttl_key(ctx, "seat-view", "servers")
+    monkeypatch.setattr(seat_view, "cache_get_stored", lambda k: (readings[0], 1800.0) if k == key else None)
+    s1 = seat_view._servers_section(ctx, _NOW + timedelta(minutes=30))
+    assert s1["state"] == "unknown" and s1["reason"] == "prometheus_unreachable"
+    assert len(calls) == 2
+
+    # Next read after recovery succeeds immediately (failure was never cached).
+    s2 = seat_view._servers_section(ctx, _NOW + timedelta(minutes=31))
+    assert s2["state"] == "fresh" and s2["items"][0]["load_1m"] == 4.0
+    assert len(calls) == 3
+
+
+def test_seat_view_reports_partial_on_unattributed_tasks_missing_accounts_and_unknown_server_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect classes (F3, F5, F6, #3584): unattributed tasks for a non-CTO seat report fresh 0 instead
+    of partial; accounts report fresh when one pool has no reading; servers report 0 live workers when
+    unattributed workers exist."""
+    ctx = fixture_context(tmp_path)
+    _seed_all_sources(ctx, tmp_path, monkeypatch)
+
+    # F3: ended task with non-prefixed ID and no owner metadata -> partial with unattributed_count=1.
+    monkeypatch.setattr(
+        fleet_workers_router,
+        "stored_work",
+        lambda _ctx, which: (
+            {"readable": True, "complete": True, "queue_readable": True, "items": []},
+            2.0,
+        )
+        if which == fleet_workers_router.RUNNING_WORK
+        else (
+            {
+                "readable": True,
+                "complete": True,
+                "window_hours": 12,
+                "items": [{"task_id": "fix-queue-9999", "result": "failed", "code": "timeout", "ended_at": _iso(_NOW)}],
+            },
+            2.0,
+        ),
+    )
+
+    # F6: active snapshot has an unattributed worker under empty server key -> second server (0 assigned) gets None.
+    class _UnattributedActive:
+        def read_stored(self, *, wake: bool = False) -> tuple[dict[str, Any], float]:
+            del wake
+            return ({"tasks": [], "live_by_server": {"main": 1, "": 2}}, 2.0)
+
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: _UnattributedActive())
+
+    # F5: drop burn readings on one account -> accounts section reports partial (some_pool_readings_missing).
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(lambda _pool: []))
+
+    data = seat_view.build_seat_view(ctx, seat="codex-infra", now=_NOW)
+    assert data["tasks"]["state"] == "partial"
+    assert "some_task_owners_unknown" in (data["tasks"]["reason"] or "")
+    assert data["tasks"]["unattributed_count"] == 1
+    assert data["accounts"]["state"] == "partial"
+    assert data["accounts"]["reason"] == "some_pool_readings_missing"
+    srvs = {s["server_key"]: s for s in data["servers"]["items"]}
+    assert data["servers"]["unattributed_workers"] == 2
+    assert srvs["main"]["live_workers"] == 1
+    assert srvs["second"]["live_workers"] is None

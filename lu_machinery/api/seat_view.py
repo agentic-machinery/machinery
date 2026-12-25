@@ -4,6 +4,12 @@ Serves ``GET /api/state/seat/v1?seat=<name>`` (schema ``state-seat.v1``) strictl
 Monitor snapshots and bounded local/loopback readers — no GitHub HTTP calls, no provider API
 calls, no subprocesses on the request path, and no second state store.
 
+Works in both Monitor serving modes:
+  * **Snapshot mode** (production default): reads the collector's pre-rendered records from the
+    read-only SQLite WAL snapshot store via :func:`snapshot_store.get_snapshot_reader` with true
+    wall-clock ages.
+  * **Legacy mode** (fixtures/tests/fallback): reads the in-process stored Monitor caches.
+
 Sections returned:
   * ``accounts``        Unified per-account verdict from :func:`pool_pace.account_verdict`.
   * ``inbox``           Unread Fleet Comms deliveries and who waits for an answer (body-free).
@@ -41,20 +47,17 @@ from lu_machinery.api import (
     page_life,
     page_life_router,
     panel_values,
+    snapshot_store,
     state_router,
     subscriptions,
     telemetry_router,
 )
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
-from lu_machinery.api.state_helpers import (
-    cache_get_stored,
-    cache_set,
-    ctx_scoped_ttl_key,
-    schedule_cache_refresh,
-)
+from lu_machinery.api.state_helpers import cache_get_stored, cache_set, ctx_scoped_ttl_key
+from lu_machinery.common import json_depth
 from lu_machinery.control_plane import storage
-from lu_machinery.dispatcher import placement, pool_pace
+from lu_machinery.dispatcher import placement, pool_pace, queue
 from lu_machinery.fleet_comms.efficiency_metrics import load_fleet_seat_roster
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError
 from lu_machinery.lib.readonly_sqlite import is_sqlite_connection
@@ -78,7 +81,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 _SERVERS_CACHE_TTL_S = 15.0  # not-a-parameter: short loopback Prometheus cache for sub-second seat view
 _SERVERS_STALE_AFTER_S = 120.0  # not-a-parameter: two 60 s scrape cycles
 _OWNER_QUESTIONS_FRESH_S = 90.0  # not-a-parameter: matches orient_steering.OWNER_WAITS_FRESH_S
-_INBOX_FRESH_S = 60.0  # not-a-parameter: matches fleet_router.PANEL_FRESHNESS_BOUND_S
+_SNAPSHOT_JSON_MAX_DEPTH = 32  # not-a-parameter: structural JSON decode guard
 
 _MAX_INBOX_ITEMS = 25  # not-a-parameter: bounded summary cap
 _MAX_TASK_ITEMS = 50  # not-a-parameter: bounded summary cap
@@ -121,6 +124,17 @@ _PR_WAIT_LABELS: dict[str, str] = {
     "draft": "draft",
     "unknown": "status unknown",
 }
+
+_OWNER_FIELDS: tuple[str, ...] = (
+    "parent",
+    "parent_task_id",
+    "recipient",
+    "submitter",
+    "coordinator",
+    "owner",
+    "deputy",
+    "initiator",
+)
 
 _DATABASE_ERRORS: tuple[type[Exception], ...] = (sqlite3.Error,)
 try:
@@ -177,6 +191,26 @@ def _is_cto_seat(seat: str) -> bool:
     return seat == "cto" or seat.endswith("-cto")
 
 
+def _read_snapshot_json(
+    ctx: MonitorContext, key: str, now: datetime,
+) -> tuple[dict[str, Any], float, snapshot_store.SnapshotRecord] | None:
+    """Read one pre-rendered JSON record from the read-only SQLite snapshot store with wall-clock age."""
+    if not snapshot_store.is_snapshot_serve_mode(ctx):
+        return None
+    record = snapshot_store.get_snapshot_reader(ctx).read_snapshot(key)
+    if record is None or record.status_code != 200 or not record.body:
+        return None
+    try:
+        decoded = json_depth.loads(record.body.decode("utf-8"), max_depth=_SNAPSHOT_JSON_MAX_DEPTH)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    anchor = record.observed_at if record.observed_at is not None else record.collected_at
+    age_s = max(0.0, now.timestamp() - anchor)
+    return decoded, age_s, record
+
+
 def _seat_recipients(seat: str) -> list[str]:
     """Return the Fleet Comms recipient identifiers belonging to ``seat``."""
     recipients: list[str] = [seat]
@@ -194,11 +228,17 @@ def _seat_recipients(seat: str) -> list[str]:
     return recipients
 
 
-def _pool_in_flight(ctx: MonitorContext) -> dict[str, int] | None:
-    reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
-    if reading is None:
-        return None
-    active, age = reading
+def _pool_in_flight(ctx: MonitorContext, now: datetime) -> dict[str, int] | None:
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "delegate:active", now)
+        if snap is None:
+            return None
+        active, age, _rec = snap
+    else:
+        reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
+        if reading is None:
+            return None
+        active, age = reading
     if age > git_hygiene_router.LIVE_WORKERS_MAX_AGE_S or not isinstance(active, Mapping):
         return None
     tasks = active.get("tasks")
@@ -214,40 +254,48 @@ def _pool_in_flight(ctx: MonitorContext) -> dict[str, int] | None:
     return counts
 
 
-def _accounts_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
-    """Unified verdict per subscription account from :func:`pool_pace.account_verdict`."""
-    snapshot = subscriptions.subscriptions_snapshot(now=now)
-    config = subscriptions.pace_config_or_none()
-    states = subscriptions.pool_statuses(
-        snapshot, config=config, now=now, readings=subscriptions.READINGS,
-    )
-    in_flight = _pool_in_flight(ctx)
-    fallbacks = pool_pace.fallback_siblings(states, now)
-
+def _accounts_from_pools(
+    pools_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    labels_by_pool: Mapping[str, str],
+    in_flight: Mapping[str, int] | None,
+    now: datetime,
+    snapshot_age_s: float | None = None,
+) -> dict[str, Any]:
+    """Project unified per-account verdicts from a pool map using :func:`pool_pace.account_verdict`."""
+    fallbacks = pool_pace.fallback_siblings(pools_by_id, now)
     rows: list[dict[str, Any]] = []
     fresh_count = 0
     stale_count = 0
+    missing_count = 0
     newest_read: datetime | None = None
 
-    for label, pool_id in subscriptions.shown_pool_ids().items():
-        state = states.get(pool_id) or {}
+    for pool_id, label in labels_by_pool.items():
+        state = pools_by_id.get(pool_id) or {}
         uh_raw = state.get("unspent_headroom")
         uh: Mapping[str, Any] = uh_raw if isinstance(uh_raw, Mapping) else {}
         read_at = state.get("meter_read_at")
         read_dt = _parse_iso(read_at)
         if read_dt is not None and (newest_read is None or read_dt > newest_read):
             newest_read = read_dt
-        is_stale = bool(state.get("stale"))
+        is_stale = bool(state.get("stale")) or (
+            read_dt is not None and (now - read_dt).total_seconds() > pool_pace.MAX_BUDGET_AGE_S
+        )
         reading_status = "stale" if is_stale else ("fresh" if read_at else "unknown")
-        has_fb = fallbacks.get(pool_id, False)
+        has_fb = (
+            bool(state["has_fallback"])
+            if isinstance(state.get("has_fallback"), bool)
+            else fallbacks.get(pool_id, False)
+        )
         reserved = pool_pace.is_review_reserved(pool_id, state)
+        burn_3h = state.get("burn_3h_pct_per_hour") if "burn_3h_pct_per_hour" in state else uh.get("burn_pct_per_hour")
         verdict = pool_pace.account_verdict(
             state,
             now,
             pool=pool_id,
             has_fallback=has_fb,
             reserved_for_reviews=reserved,
-            burn_pct_per_hour=uh.get("burn_pct_per_hour"),
+            burn_pct_per_hour=burn_3h,
             use_row_burn=False,
             read_at=read_at,
             reading_status=reading_status,
@@ -255,9 +303,17 @@ def _accounts_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
         )
         if is_stale:
             stale_count += 1
-        elif verdict["verdict"] != "unknown" or read_dt is not None:
+        elif verdict["verdict"] == "unknown":
+            missing_count += 1
+        else:
             fresh_count += 1
 
+        row_in_flight = state.get("in_flight")
+        resolved_in_flight = (
+            row_in_flight
+            if isinstance(row_in_flight, int) and not isinstance(row_in_flight, bool)
+            else (None if in_flight is None else in_flight.get(pool_id, 0))
+        )
         rows.append({
             "pool": pool_id,
             "label": label,
@@ -279,7 +335,7 @@ def _accounts_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
             "resets_in_s": round(verdict["resets_in_s"]) if verdict["resets_in_s"] is not None else None,
             "status": state.get("status"),
             "pace_reason": state.get("pace_reason"),
-            "in_flight": None if in_flight is None else in_flight.get(pool_id, 0),
+            "in_flight": resolved_in_flight,
         })
 
     rows.sort(
@@ -290,12 +346,17 @@ def _accounts_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
         )
     )
     observed_at = _iso(newest_read) if newest_read is not None else None
+    age = _age_s(observed_at, now)
+    if age is None and snapshot_age_s is not None:
+        age = round(snapshot_age_s, 1)
     if fresh_count == 0 and stale_count == 0:
         sec_state, reason = "unknown", "no_pool_reading"
     elif fresh_count == 0:
         sec_state, reason = "stale", "all_pool_readings_stale"
     elif stale_count > 0:
         sec_state, reason = "partial", "some_pool_readings_stale"
+    elif missing_count > 0:
+        sec_state, reason = "partial", "some_pool_readings_missing"
     else:
         sec_state, reason = "fresh", None
 
@@ -303,10 +364,60 @@ def _accounts_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
         "state": sec_state,
         "reason": reason,
         "observed_at": observed_at,
-        "age_s": _age_s(observed_at, now),
+        "age_s": age,
         "total": len(rows),
         "items": rows,
     }
+
+
+def _accounts_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
+    """Unified verdict per subscription account from :func:`pool_pace.account_verdict`."""
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "routing-budget:dispatch", now)
+        if snap is None:
+            return {
+                "state": "unknown",
+                "reason": "routing_budget_warming",
+                "observed_at": None,
+                "age_s": None,
+                "total": 0,
+                "items": [],
+            }
+        payload, snap_age, _rec = snap
+        raw_pools = payload.get("pools")
+        if not isinstance(raw_pools, Mapping):
+            return {
+                "state": "unknown",
+                "reason": "routing_budget_invalid",
+                "observed_at": panel_values.timestamp(payload.get("generated_at")),
+                "age_s": round(snap_age, 1),
+                "total": 0,
+                "items": [],
+            }
+        pools_map = {str(k): v for k, v in raw_pools.items() if isinstance(k, str) and isinstance(v, Mapping)}
+        shown = {pool_id: label for label, pool_id in subscriptions.POOL_IDS.items() if pool_id in pools_map}
+        for pool_id in pools_map:
+            shown.setdefault(pool_id, pool_id)
+        return _accounts_from_pools(
+            pools_map,
+            labels_by_pool=shown,
+            in_flight=_pool_in_flight(ctx, now),
+            now=now,
+            snapshot_age_s=snap_age,
+        )
+
+    snapshot = subscriptions.subscriptions_snapshot(now=now)
+    config = subscriptions.pace_config_or_none()
+    states = subscriptions.pool_statuses(
+        snapshot, config=config, now=now, readings=subscriptions.READINGS,
+    )
+    labels_by_pool = {pool_id: label for label, pool_id in subscriptions.shown_pool_ids().items()}
+    return _accounts_from_pools(
+        states,
+        labels_by_pool=labels_by_pool,
+        in_flight=_pool_in_flight(ctx, now),
+        now=now,
+    )
 
 
 def _inbox_section(ctx: MonitorContext, seat: str, now: datetime) -> dict[str, Any]:
@@ -400,7 +511,11 @@ def _inbox_section(ctx: MonitorContext, seat: str, now: datetime) -> dict[str, A
                 sender_raw = row[4] if not isinstance(row, Mapping) else row["sender"]
                 kind_raw = row[5] if not isinstance(row, Mapping) else row["kind"]
 
-                msg_sender = str(sender_raw).strip() if isinstance(sender_raw, str) and sender_raw.strip() else "unknown"  # not-a-parameter: missing sender placeholder
+                msg_sender = (
+                    str(sender_raw).strip()
+                    if isinstance(sender_raw, str) and sender_raw.strip()
+                    else "unknown"  # not-a-parameter: missing sender placeholder
+                )
                 if msg_sender != "unknown" and msg_sender not in waiting_senders:  # not-a-parameter: missing sender sentinel
                     waiting_senders.append(msg_sender)
                 created_ts = panel_values.timestamp(created_raw)
@@ -431,54 +546,141 @@ def _inbox_section(ctx: MonitorContext, seat: str, now: datetime) -> dict[str, A
         return {"state": "unknown", "reason": f"inbox_unreadable:{type(exc).__name__}", **empty}
 
 
-def _task_belongs_to_seat(item: Mapping[str, Any], seat: str, seat_ids: set[str], active_parents: Mapping[str, set[str]]) -> bool:
-    if _is_cto_seat(seat):
-        return True
+def _row_owners(item: Mapping[str, Any], owners_map: Mapping[str, set[str]]) -> set[str]:
+    found: set[str] = set()
     task_id = item.get("task_id")
-    if isinstance(task_id, str):
-        if task_id in seat_ids:
-            return True
-        if any(task_id.startswith(f"{prefix}-") for prefix in seat_ids):
-            return True
-        if active_parents.get(task_id, set()) & seat_ids:
-            return True
-    for key in ("parent", "parent_task_id", "recipient", "submitter", "coordinator"):
+    if isinstance(task_id, str) and task_id in owners_map:
+        found.update(owners_map[task_id])
+    for key in _OWNER_FIELDS:
         val = item.get(key)
-        if isinstance(val, str) and val in seat_ids:
-            return True
-    return False
+        if isinstance(val, str) and val:
+            found.add(val)
+    return found
 
 
-def _active_task_owners(ctx: MonitorContext) -> dict[str, set[str]]:
-    """Map task_id -> {parent_task_id, recipient, initiator} from the stored active snapshot."""
-    owners: dict[str, set[str]] = {}
-    reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
-    if reading is None or not isinstance(reading[0], Mapping):
-        return owners
-    for task in reading[0].get("tasks") or ():
+def _classify_task_seat_match(
+    item: Mapping[str, Any],
+    seat: str,
+    seat_ids: set[str],
+    owners_map: Mapping[str, set[str]],
+) -> str:
+    """Return ``'match'``, ``'other'``, or ``'unattributed'`` for one task row."""
+    if _is_cto_seat(seat):
+        return "match"
+    task_id = item.get("task_id")
+    if isinstance(task_id, str) and (
+        task_id in seat_ids or any(task_id.startswith(f"{prefix}-") for prefix in seat_ids)
+    ):
+        return "match"
+    found_owners = _row_owners(item, owners_map)
+    if found_owners & seat_ids:
+        return "match"
+    if found_owners:
+        return "other"
+    return "unattributed"
+
+
+def _record_owners_into(owners: dict[str, set[str]], rows: object) -> None:
+    if not isinstance(rows, list):
+        return
+    for task in rows:
         if not isinstance(task, Mapping):
             continue
         task_id = task.get("task_id")
-        if not isinstance(task_id, str):
+        if not isinstance(task_id, str) or not task_id:
             continue
         found = {
             str(task[k])
-            for k in ("parent_task_id", "recipient", "initiator", "coordinator")
+            for k in _OWNER_FIELDS
             if isinstance(task.get(k), str) and task.get(k)
         }
         if found:
-            owners[task_id] = found
+            owners.setdefault(task_id, set()).update(found)
+
+
+def _task_owners_map(ctx: MonitorContext, now: datetime) -> dict[str, set[str]]:
+    """Collect known task -> owner/parent/submitter attribution without scanning the whole archive."""
+    owners: dict[str, set[str]] = {}
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        for key in ("delegate:active", "delegate:tasks:all:500"):
+            snap = _read_snapshot_json(ctx, key, now)
+            if snap is not None:
+                _record_owners_into(owners, snap[0].get("tasks"))
+    else:
+        reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
+        if reading is not None and isinstance(reading[0], Mapping):
+            _record_owners_into(owners, reading[0].get("tasks"))
+    # Queued starts hold explicit submitter/recipient on each small admission-queue ticket.
+    try:
+        tasks_dir = delegate_router._tasks_dir(ctx)
+        for ticket in queue.tickets(tasks_dir):
+            if isinstance(ticket, Mapping):
+                _record_owners_into(owners, [ticket])
+    except OSError:
+        pass
     return owners
+
+
+def _stored_work_sources(
+    ctx: MonitorContext, now: datetime,
+) -> tuple[tuple[dict[str, Any], float] | None, tuple[dict[str, Any], float] | None]:
+    """Return ``(running_work, ended_work)`` from the snapshot store (snapshot mode) or cache (legacy)."""
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        brief = _read_snapshot_json(ctx, "monitor:brief:v1", now)
+        if brief is None:
+            return None, None
+        payload, brief_age, _rec = brief
+        running_raw = payload.get("running")
+        ended_raw = payload.get("ended")
+        running_tuple: tuple[dict[str, Any], float] | None = None
+        if isinstance(running_raw, Mapping):
+            r_state = running_raw.get("state")
+            r_age = (
+                float(running_raw["age_s"]) + brief_age
+                if isinstance(running_raw.get("age_s"), (int, float))
+                else brief_age
+            )
+            running_tuple = (
+                {
+                    "readable": r_state != "unknown",
+                    "complete": r_state == "fresh",
+                    "queue_readable": running_raw.get("waiting") is not None,
+                    "items": running_raw.get("items") if isinstance(running_raw.get("items"), list) else [],
+                },
+                r_age,
+            )
+        ended_tuple: tuple[dict[str, Any], float] | None = None
+        if isinstance(ended_raw, Mapping):
+            e_state = ended_raw.get("state")
+            e_age = (
+                float(ended_raw["age_s"]) + brief_age
+                if isinstance(ended_raw.get("age_s"), (int, float))
+                else brief_age
+            )
+            ended_tuple = (
+                {
+                    "readable": e_state != "unknown",
+                    "complete": e_state == "fresh",
+                    "window_hours": ended_raw.get("window_hours"),
+                    "items": ended_raw.get("items") if isinstance(ended_raw.get("items"), list) else [],
+                },
+                e_age,
+            )
+        return running_tuple, ended_tuple
+
+    return (
+        fleet_workers_router.stored_work(ctx, fleet_workers_router.RUNNING_WORK),
+        fleet_workers_router.stored_work(ctx, fleet_workers_router.ENDED_WORK),
+    )
 
 
 def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[str, Any], set[str]]:
     """Running, queued, and recently ended tasks of ``seat`` from stored worker snapshots."""
     bound = float(fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
     seat_ids = set(_seat_recipients(seat))
-    owners = _active_task_owners(ctx)
+    owners = _task_owners_map(ctx, now)
 
-    running_stored = fleet_workers_router.stored_work(ctx, fleet_workers_router.RUNNING_WORK)
-    ended_stored = fleet_workers_router.stored_work(ctx, fleet_workers_router.ENDED_WORK)
+    running_stored, ended_stored = _stored_work_sources(ctx, now)
 
     running_items: list[dict[str, Any]] = []
     queued_items: list[dict[str, Any]] = []
@@ -486,6 +688,7 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
     seat_task_ids: set[str] = set()
     reasons: list[str] = []
     ages: list[float] = []
+    unattributed_count = 0
 
     if running_stored is None:
         reasons.append("running_work_not_read_yet")
@@ -502,7 +705,11 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
             for raw in work.get("items") or ():
                 if not isinstance(raw, Mapping):
                     continue
-                if not _task_belongs_to_seat(raw, seat, seat_ids, owners):
+                match = _classify_task_seat_match(raw, seat, seat_ids, owners)
+                if match == "unattributed":
+                    unattributed_count += 1
+                    continue
+                if match != "match":
                     continue
                 task_id = raw.get("task_id")
                 if isinstance(task_id, str):
@@ -539,7 +746,11 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
             for raw in ework.get("items") or ():
                 if not isinstance(raw, Mapping):
                     continue
-                if not _task_belongs_to_seat(raw, seat, seat_ids, owners):
+                match = _classify_task_seat_match(raw, seat, seat_ids, owners)
+                if match == "unattributed":
+                    unattributed_count += 1
+                    continue
+                if match != "match":
                     continue
                 task_id = raw.get("task_id")
                 if isinstance(task_id, str):
@@ -554,6 +765,9 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
                     "title": raw.get("title"),
                     "ended_at": raw.get("ended_at"),
                 })
+
+    if unattributed_count > 0:
+        reasons.append("some_task_owners_unknown")
 
     max_age = round(max(ages), 1) if ages else None
     observed_at = _iso(now - timedelta(seconds=max_age)) if max_age is not None else None
@@ -577,6 +791,7 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
             "age_s": max_age,
             "scope": "fleet" if _is_cto_seat(seat) else "seat",
             "ended_window_hours": ended_window_hours,
+            "unattributed_count": unattributed_count,
             "counts": {
                 "running": None if running_stored is None or not running_stored[0].get("readable") else len(running_items),
                 "queued": None if running_stored is None or not running_stored[0].get("readable") else len(queued_items),
@@ -639,11 +854,36 @@ def _pr_belongs_to_seat(
     return False
 
 
+def _stored_pull_requests_source(
+    ctx: MonitorContext, now: datetime,
+) -> tuple[dict[str, Any], float] | None:
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "git:pull-requests", now)
+        if snap is None:
+            return None
+        payload, age_s, record = snap
+        if not snapshot_store.visibility_is_current(record, age_s, now=now.timestamp()):
+            # Fail closed: redact unconfirmed public PR details when visibility proof has expired.
+            rows = payload.get("repositories")
+            if isinstance(rows, list):
+                payload = {
+                    **payload,
+                    "repositories": [
+                        git_hygiene_router._withhold_repository_row(r)
+                        if isinstance(r, dict) and r.get("private") is False
+                        else r
+                        for r in rows
+                    ],
+                }
+        return payload, age_s
+    return git_hygiene_router.stored_pull_requests(ctx, schedule_refresh=False)
+
+
 def _pull_requests_section(
     ctx: MonitorContext, seat: str, seat_task_ids: set[str], now: datetime,
 ) -> dict[str, Any]:
     """Open pull requests belonging to ``seat`` with what each waits for (cache-only)."""
-    stored = git_hygiene_router.stored_pull_requests(ctx, schedule_refresh=False)
+    stored = _stored_pull_requests_source(ctx, now)
     bound = float(git_hygiene_router.PULL_REQUESTS_FRESHNESS_BOUND_S)
     if stored is None:
         return {
@@ -739,7 +979,11 @@ def _pull_requests_section(
 
 def _pages_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     """Content pages with a missing or invalid workflow step from the stored page-life snapshot."""
-    stored = page_life_router.stored_snapshot(ctx, schedule_refresh=False)
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "state:pages:v1", now)
+        stored = (snap[0], snap[1]) if snap is not None else None
+    else:
+        stored = page_life_router.stored_snapshot(ctx, schedule_refresh=False)
     bound = float(page_life_router.STALE_AFTER_SECONDS)
     if stored is None:
         return {
@@ -806,7 +1050,11 @@ def _pages_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
 
 def _owner_questions_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     """Open questions to the owner from the stored owner-waits reading."""
-    payload = journal_router.stored_owner_waits(ctx)
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "owner-waits:default", now)
+        payload = snap[0] if snap is not None else None
+    else:
+        payload = journal_router.stored_owner_waits(ctx)
     if payload is None:
         return {
             "state": "unknown",
@@ -860,18 +1108,27 @@ def _owner_questions_section(ctx: MonitorContext, now: datetime) -> dict[str, An
     }
 
 
-def _cached_server_health(ctx: MonitorContext) -> dict[str, Any]:
+def _cached_server_health(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
+    """Read server health from the snapshot store in snapshot mode, or a short-TTL cache in legacy mode.
+
+    In legacy mode, cached readings are served only while younger than ``_SERVERS_CACHE_TTL_S`` (15 s).
+    Once expired, Prometheus is queried fresh and only ``availability == 'ok'`` responses are cached.
+    """
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "telemetry:servers:trusted", now)
+        if snap is not None:
+            return snap[0]
+        return {
+            "availability": "unknown",
+            "reason": "servers_snapshot_warming",
+            "generated_at": _iso(now),
+            "result": {"servers": []},
+        }
     key = ctx_scoped_ttl_key(ctx, "seat-view", "servers")
     stored = cache_get_stored(key)
     if stored is not None:
         payload, age = stored
-        if isinstance(payload, dict):
-            if age >= _SERVERS_CACHE_TTL_S:
-                schedule_cache_refresh(
-                    key,
-                    _SERVERS_CACHE_TTL_S,
-                    lambda: telemetry_router._server_health_reading(ctx),
-                )
+        if isinstance(payload, dict) and payload.get("availability") == "ok" and age < _SERVERS_CACHE_TTL_S:
             return payload
     reading = telemetry_router._server_health_reading(ctx)
     if reading.get("availability") == "ok":
@@ -879,11 +1136,17 @@ def _cached_server_health(ctx: MonitorContext) -> dict[str, Any]:
     return reading
 
 
-def _live_workers_by_server(ctx: MonitorContext) -> dict[str, int] | None:
-    reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
-    if reading is None:
-        return None
-    payload, age = reading
+def _live_workers_by_server(ctx: MonitorContext, now: datetime) -> dict[str, int] | None:
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "delegate:active", now)
+        if snap is None:
+            return None
+        payload, age, _rec = snap
+    else:
+        reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
+        if reading is None:
+            return None
+        payload, age = reading
     if age > git_hygiene_router.LIVE_WORKERS_MAX_AGE_S or not isinstance(payload, Mapping):
         return None
     counts = payload.get("live_by_server")
@@ -892,12 +1155,17 @@ def _live_workers_by_server(ctx: MonitorContext) -> dict[str, int] | None:
     return {str(k): int(v) for k, v in counts.items() if isinstance(k, str) and type(v) is int}
 
 
-def _disk_census_by_server(ctx: MonitorContext) -> dict[str, Mapping[str, Any]]:
-    stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "ops", "disk"))
-    if stored is None or not isinstance(stored[0], Mapping) or stored[0].get("status") != "ok":
+def _disk_census_by_server(ctx: MonitorContext, now: datetime) -> dict[str, Mapping[str, Any]]:
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        snap = _read_snapshot_json(ctx, "ops:disk", now)
+        source: Mapping[str, Any] | None = snap[0] if snap is not None else None
+    else:
+        stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "ops", "disk"))
+        source = stored[0] if stored is not None and isinstance(stored[0], Mapping) else None
+    if source is None or source.get("status") != "ok":
         return {}
     by_server: dict[str, Mapping[str, Any]] = {}
-    for row in stored[0].get("servers") or ():
+    for row in source.get("servers") or ():
         if isinstance(row, Mapping) and isinstance(row.get("server"), str):
             by_server[row["server"]] = row
     return by_server
@@ -905,22 +1173,32 @@ def _disk_census_by_server(ctx: MonitorContext) -> dict[str, Mapping[str, Any]]:
 
 def _servers_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     """Load, memory, disk, and live worker counts for both servers (main and second)."""
-    health = _cached_server_health(ctx)
-    live_by_server = _live_workers_by_server(ctx)
-    disk_census = _disk_census_by_server(ctx)
+    health = _cached_server_health(ctx, now)
+    live_by_server = _live_workers_by_server(ctx, now)
+    disk_census = _disk_census_by_server(ctx, now)
     raw_servers = (
         health.get("result", {}).get("servers")
         if isinstance(health.get("result"), Mapping)
         else None
     )
+    slots = [slot for slot in (raw_servers if isinstance(raw_servers, list) else ()) if isinstance(slot, Mapping)]
+    known_worker_keys: set[str] = {placement.MAIN}
+    for slot in slots:
+        hid = slot.get("host_id")
+        if isinstance(hid, str) and hid:
+            known_worker_keys.add(hid)
+    unattributed_workers: int | None = (
+        sum(count for key, count in live_by_server.items() if key not in known_worker_keys)
+        if live_by_server is not None
+        else None
+    )
+
     items: list[dict[str, Any]] = []
     oldest_sample: datetime | None = None
     any_up = False
     any_down_or_unknown = False
 
-    for slot in raw_servers if isinstance(raw_servers, list) else ():
-        if not isinstance(slot, Mapping):
-            continue
+    for slot in slots:
         server_key = str(slot.get("server_key") or "")
         host_id = slot.get("host_id") if isinstance(slot.get("host_id"), str) else None
         load_1m = slot.get("load_1m")
@@ -940,13 +1218,14 @@ def _servers_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
         else:
             any_down_or_unknown = True
 
-        # Map worker count: main server uses placement.MAIN ("main"), remote uses opaque host_id.
         worker_key = placement.MAIN if server_key == "main" else host_id
-        live_workers = (
-            live_by_server.get(worker_key, 0)
-            if live_by_server is not None and worker_key is not None
-            else None
-        )
+        if live_by_server is None or worker_key is None:
+            live_workers: int | None = None
+        else:
+            assigned = live_by_server.get(worker_key, 0)
+            # If any worker has no recorded server, a zero on one server cannot prove none run there.
+            live_workers = None if assigned == 0 and (unattributed_workers or 0) > 0 else assigned
+
         census_row = disk_census.get(host_id) if host_id is not None else None
         census_summary = (
             {
@@ -1000,6 +1279,7 @@ def _servers_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
         "reason": reason,
         "observed_at": observed_at,
         "age_s": age,
+        "unattributed_workers": unattributed_workers,
         "items": items,
     }
 
