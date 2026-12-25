@@ -304,6 +304,7 @@ tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
 tests/api/test_pace_endpoint.py
 tests/api/test_page_life.py
+tests/api/test_pages_view.py
 tests/api/test_orientation_packet.py
 tests/api/test_pace_reserve_routing.py
 tests/api/test_project_state.py

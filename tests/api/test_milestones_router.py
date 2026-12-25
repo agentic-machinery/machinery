@@ -1235,6 +1235,16 @@ const samples = {
     renderCoordinators({coordinators: rows.map(r => ({name: r.task_id, milestone: r.issues[0]}))})],
   fleet: () => [renderChips({workers: {}, comms: {}, seats: {}})],
   "pull-requests": () => [prChips({status: "ok"}).join("")],
+  pages: () => {
+    useRepository("ex/kd");
+    // One page is public at the address that its steps give as proof, and one change is named by both steps.
+    const steps = rows.map(r => ({id: r.task_id, status: "done", who: ["m"],
+      proof: {url: "https://ex.org/p", path: "p.md", commit: "abcdef1", pr_number: 5}}));
+    const pages = rows.map(r => ({kind: "a1", slug: r.task_id, title: "Page", steps, pull_requests: [{number: 5}],
+      places: {public_site: {state: "public", public: true, url: "https://ex.org/p"}}}));
+    const kinds = [{kind: "a1", title: "A1", plan_comparison: {merged_not_public_count: 1}}];
+    return [renderList({pages}, {kind: "", state: "", text: ""}), renderPage({page: pages[0]}), renderPlan({kinds})];
+  },
 };
 // The same links after their reading changed: planning gets partial, then unavailable; a run attempt is reported
 // again, the last one with its outcome known.
