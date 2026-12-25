@@ -26,7 +26,8 @@ The run starts no new batch after 15 minutes. Read these fields of its report:
 | `removed`, `removed_bytes` | What this run removed |
 | `skipped_recent_use`, `skipped_changed` | Bodies used in the last hour, or needed again since the run listed them |
 | `stopped_at_limit` | `true`: the time limit ended the run. The next run continues; nothing needs repair |
-| `longest_lock_seconds` | Longest time under the write lock. Report a value above 0.2 to the machinery coordinator |
+| `longest_lock_seconds` | Longest time one batch held the write lock. Report a value above 0.2 to the machinery coordinator |
+| `index_build_seconds` | Time for the two indexes, waiting for the lock included. Close to 0 after the first run |
 
 A run that was killed needs no repair either: start it again. Exit code 0 means
 the run ended normally, at the limit too. `retention refused: database is

@@ -104,10 +104,10 @@ RETENTION_GRACE_SECONDS = 3600
 # than SQLite's longest wait between two lock attempts (100 ms), so a waiting
 # writer always gets a turn. A batch halves when its lock was held longer than
 # the target. A run stops after the time limit; the next one continues.
-RETENTION_BATCH_SIZE = 50
-RETENTION_PAUSE_SECONDS = 0.12
-RETENTION_LOCK_TARGET_SECONDS = 0.1
-RETENTION_MAX_SECONDS = 900
+RETENTION_BATCH_SIZE = 50  # not-a-parameter: only the start size, the measured lock time adapts it
+RETENTION_PAUSE_SECONDS = 0.12  # not-a-parameter: follows from SQLite's 100 ms wait
+RETENTION_LOCK_TARGET_SECONDS = 0.1  # not-a-parameter: half of the 0.2 s promised in #2897
+RETENTION_MAX_SECONDS = 900  # not-a-parameter: a fixed end, the next run continues
 # Without these two, each re-check scans every message ever stored. They are made
 # by the first cleaning that applies, not by a numbered migration: the rule is
 # right without them, and a new schema version would shut out every process that
@@ -343,7 +343,10 @@ class RetentionReport:
     held_acknowledged: int = 0
     # True when the time limit ended the run; the next run continues.
     stopped_at_limit: bool = False
+    # The longest hold by a batch. The index builds of a store's first applying
+    # run are timed apart, their wait for the lock included.
     longest_lock_seconds: float = 0.0
+    index_build_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -373,7 +376,10 @@ class UnreferencedReport:
     acknowledged_truncated: list[dict[str, Any]]
     backup_dir: str | None = None
     stopped_at_limit: bool = False
+    # The longest hold by a batch. The index builds of a store's first applying
+    # run are timed apart, their wait for the lock included.
     longest_lock_seconds: float = 0.0
+    index_build_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1653,6 +1659,9 @@ class ArtifactStore:
         No batch starts after ``max_seconds``, but every run does at least one,
         so repeated runs always finish the backlog.
         """
+        if apply and self._conn.in_transaction:
+            # The caller could roll the markers back after the blobs are gone.
+            raise ArtifactStoreError("retention refuses to run inside an open transaction")
         started = time.monotonic()
         pending: list[sqlite3.Row] = []
         by_class: dict[str, dict[str, int]] = {}
@@ -1696,17 +1705,20 @@ class ArtifactStore:
             pending.append(row)
         n["stopped_at_limit"] = False
         n["longest_lock_seconds"] = 0.0
+        n["index_build_seconds"] = 0.0
         if pending:
+            build_started = time.monotonic()
             for statement in _RETENTION_INDEXES:
                 self._conn.execute(statement)
+            n["index_build_seconds"] = round(time.monotonic() - build_started, 3)
         size = RETENTION_BATCH_SIZE
         done = 0
         while done < len(pending):
             if done:
+                time.sleep(RETENTION_PAUSE_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
                 if time.monotonic() - started >= max_seconds:
                     n["stopped_at_limit"] = True
                     break
-                time.sleep(RETENTION_PAUSE_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
             batch = pending[done : done + size]
             done += len(batch)
             outcomes, held = self._expire_batch(
@@ -1813,6 +1825,7 @@ class ArtifactStore:
             held_acknowledged=n["held_acknowledged"],
             stopped_at_limit=n["stopped_at_limit"],
             longest_lock_seconds=n["longest_lock_seconds"],
+            index_build_seconds=n["index_build_seconds"],
         )
 
     def expire_unreferenced_blobs(
@@ -1889,6 +1902,7 @@ class ArtifactStore:
             backup_dir=str(backup_dir) if backup_dir is not None else None,
             stopped_at_limit=n["stopped_at_limit"],
             longest_lock_seconds=n["longest_lock_seconds"],
+            index_build_seconds=n["index_build_seconds"],
         )
 
     def _expire_batch(

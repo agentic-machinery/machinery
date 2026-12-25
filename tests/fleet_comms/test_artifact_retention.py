@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.fleet_comms import artifacts as artifacts_module
-from lu_machinery.fleet_comms.artifacts import ArtifactRecord, ArtifactStore
+from lu_machinery.fleet_comms.artifacts import ArtifactRecord, ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.authority import AuthorityService
 
 _LONG_AGO = "2000-01-01T00:00:00Z"
@@ -53,21 +53,30 @@ class _Locks:
 def test_messages_are_sent_and_read_while_the_cleaning_runs(tmp_path: Path, monkeypatch) -> None:
     """Defect class: the cleaning keeps the writer lock so busy that another
     seat waits out its whole 5 second busy timeout (25 December 2026)."""
+    monkeypatch.setattr(artifacts_module, "RETENTION_BATCH_SIZE", 20, raising=False)
     root = tmp_path / "plane"
     with ArtifactStore(root=root) as store:
+        # The first run of a store also builds the indexes; this test is about the batches.
+        _old_body(store, "first")
+        assert store.expire_message_blobs(apply=True).removed == 1
         for index in range(120):
             _old_body(store, f"old-{index}")
-        # One check of a store of the real size takes this long under the lock.
-        work = threading.Event()
-        monkeypatch.setattr(store, "_conn", _Locks(store._conn, after=lambda _count: work.wait(0.05)))
-        ready, finished = threading.Event(), threading.Event()
+        locked, finished, work = threading.Event(), threading.Event(), threading.Event()
 
-        def seat() -> int:
-            exchanged = 0
+        def hold(_count: int) -> None:
+            locked.set()
+            # One check of a store of the real size takes this long under the lock.
+            work.wait(0.05)
+
+        monkeypatch.setattr(store, "_conn", _Locks(store._conn, after=hold))
+
+        def seat() -> list[bool]:
+            """Exchange two messages, each begun while the cleaning holds the lock."""
+            in_time = []
             with AuthorityService(root=root) as service:
-                ready.set()
-                while not finished.is_set():
-                    text = f"news {exchanged}"
+                for text in ("one", "two"):
+                    locked.clear()
+                    assert locked.wait(30)
                     sent = service.publish_message(sender="codex", body=text, recipients=("claude-cto",))
                     lease = service.claim_next_delivery("claude-cto", "worker")
                     assert lease is not None and lease.delivery.message_id == sent.message_id
@@ -75,18 +84,15 @@ def test_messages_are_sent_and_read_while_the_cleaning_runs(tmp_path: Path, monk
                     service.acknowledge_delivery(
                         lease.delivery.delivery_id, worker_id="worker", fence_token=lease.fence_token
                     )
-                    exchanged += 1
-            return exchanged
+                    in_time.append(not finished.is_set())
+            return in_time
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             other_seat = pool.submit(seat)
-            try:
-                assert ready.wait(30)
-                report = store.expire_message_blobs(apply=True)
-            finally:
-                finished.set()
+            report = store.expire_message_blobs(apply=True)
+            finished.set()
             # Raises what the seat met, for example "database is locked".
-            assert other_seat.result(timeout=30) > 0
+            assert other_seat.result(timeout=60) == [True, True]
 
     assert report.removed == 120
 
@@ -188,18 +194,46 @@ def test_a_body_that_something_needs_stays(tmp_path: Path, monkeypatch, moment: 
         assert marked == []
 
 
+class _Clock:
+    """The time module of the store, where only a pause takes time."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
 def test_a_run_ends_at_its_limit_and_the_next_one_continues(tmp_path: Path, monkeypatch) -> None:
-    """Defect class: a run without an end, or one whose rest is never cleaned."""
+    """Defect class: a run that starts a batch after its limit (here the limit
+    passes during the pause between two batches), or whose rest is never cleaned."""
     monkeypatch.setattr(artifacts_module, "RETENTION_BATCH_SIZE", 2)
     with ArtifactStore(root=tmp_path / "plane") as store:
         records = [_old_body(store, f"old-{index}") for index in range(5)]
-        first = store.expire_message_blobs(apply=True, max_seconds=0)
+        monkeypatch.setattr(artifacts_module, "time", _Clock())
+        limit = 1.5 * artifacts_module.RETENTION_PAUSE_SECONDS
+        first = store.expire_message_blobs(apply=True, max_seconds=limit)
         assert (first.candidates, first.removed, first.stopped_at_limit) == (5, 2, True)
         assert sum(record.blob_path.is_file() for record in records) == 3
         assert sum(store.get(r.artifact_id).retention_class == "message-body" for r in records) == 3
         second = store.expire_message_blobs(apply=True)
         assert (second.already_expired, second.removed, second.stopped_at_limit) == (2, 3, False)
         assert not any(record.blob_path.is_file() for record in records)
+
+
+def test_the_cleaning_refuses_an_open_transaction(tmp_path: Path) -> None:
+    """Defect class: a caller's rollback takes the markers back after the
+    bodies are gone, so live rows point at missing bytes."""
+    with ArtifactStore(root=tmp_path / "plane") as store:
+        record = _old_body(store, "old")
+        store.connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ArtifactStoreError, match="open transaction"):
+            store.expire_message_blobs(apply=True)
+        store.connection.rollback()
+        assert store.read_bytes(record.artifact_id) == b"body of old"
 
 
 def test_an_interrupted_batch_is_finished_by_the_next_run(tmp_path: Path, monkeypatch) -> None:
