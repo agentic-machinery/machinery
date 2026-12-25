@@ -28,8 +28,9 @@ Two kinds of run qualify:
   marked crashed, as the next admission sweep would mark it. That happens only
   when its dispatcher is proven gone.
 - A setup refusal kept under its own id because the detached command announced
-  that run or its reserved tree might still exist. The status is `failed` with
-  a `never_started_reason`.
+  a run with its own worktree or its reserved tree might still exist. The status
+  is `failed` with a `never_started_reason`. A refused `--cwd` attachment keeps
+  its separate refusal record.
 
 The run's record must also have no `prompt_file`, which only `store.create`
 writes, no launch fields (`pid`, `process_start`, `provider_pgid`, the launch

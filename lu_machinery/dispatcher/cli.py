@@ -2077,9 +2077,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
-        if detached and orchestrator is None and hold is not None:
+        if detached and orchestrator is None and not args.cwd and hold is not None:
             # The caller may have only the two announced lines. Keep a setup refusal findable
-            # under that identity even when no worktree was created. Never persist this hint.
+            # if creation failed before the tree existed. A refused attachment to somebody
+            # else's tree keeps its separate refusal record. Never persist this hint.
             refusal_context["announced_run_nonce"] = hold["run_nonce"]
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
