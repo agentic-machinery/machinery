@@ -297,6 +297,7 @@ def test_only_touched_legacy_package_needs_a_document(repo, capsys):
 
 
 def test_generated_table_separates_post_publication_and_rejects_drift(repo, capsys):
+    """Defect class: generated workflow-steps table misses canonical markers, drops post-publication phase, or misses drift."""
     flow = json.loads((repo / FLOW).read_text())
     flow["steps"].append({"id": "live", "title": "Check the live page", "required_for_publish": False,
                           "needs": ["review"], "proof": {"kind": "file", "path": "evidence/{slug}.json"}})
@@ -305,6 +306,8 @@ def test_generated_table_separates_post_publication_and_rejects_drift(repo, caps
     baseline(repo)
     assert policy.main(["--repo", str(repo), "--table", "guide"]) == 0
     table = capsys.readouterr().out
+    assert f'<!-- BEGIN GENERATED: workflow-steps src="{FLOW}" -->' in table
+    assert "<!-- END GENERATED: workflow-steps -->" in table
     assert "After publication" in next(line for line in table.splitlines() if "Check the live page" in line)
     write(repo, "manual.md", table)
     commit(repo)
@@ -312,6 +315,85 @@ def test_generated_table_separates_post_publication_and_rejects_drift(repo, caps
     write(repo, "manual.md", table.replace("json_field", "file"))
     commit(repo)
     assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
+
+
+def test_workflow_table_write_updates_multiple_blocks_and_refuses_prepublish_proof_reuse(repo, capsys):
+    """Defect class: --write corrupts sibling workflow tables in one doc or permits a post-publish step to reuse pre-publish proof."""
+    second_flow = "plans/workflow/bio.json"
+    write(repo, second_flow, {
+        "schema": "page-workflow.v1", "kind": "bio", "title": "Biographies", "url_template": "/bio/{slug}/",
+        "pages": {"discovery": ["bio/{slug}.md"]},
+        "steps": [
+            {"id": "draft", "title": "Draft", "proof": {"kind": "file", "path": "bio/{slug}.md"}},
+            {"id": "live", "title": "Check live bio", "required_for_publish": False,
+             "needs": ["draft"], "proof": {"kind": "file", "path": "evidence/bio-{slug}.json"}},
+        ],
+    })
+    configure(repo, tables={"guide": ["manual.md"], "bio": ["manual.md"]})
+    write(
+        repo,
+        "manual.md",
+        "# Runbook\n\n"
+        f'<!-- BEGIN GENERATED: workflow-steps src="{FLOW}" -->\nstale\n<!-- END GENERATED: workflow-steps -->\n\n'
+        f'<!-- BEGIN GENERATED: workflow-steps src="{second_flow}" -->\nstale\n<!-- END GENERATED: workflow-steps -->\n',
+    )
+    baseline(repo)
+    assert policy.main(["--repo", str(repo), "--table", "guide", "--write", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"kind": "guide", "updated": ["manual.md"], "unchanged": []}
+    assert policy.main(["--repo", str(repo), "--table", "bio", "--write", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"kind": "bio", "updated": ["manual.md"], "unchanged": []}
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+    # Post-publication step reusing a pre-publication file proof is refused.
+    bad_flow = json.loads((repo / second_flow).read_text())
+    bad_flow["workflow_file"] = second_flow
+    bad_flow["steps"][1]["proof"]["path"] = "bio/{slug}.md"
+    with pytest.raises(ValueError, match="post-publication"):
+        policy.check_table(policy.table(bad_flow), "manual.md", bad_flow)
+
+
+def test_catalogue_workflow_table_errors_and_cli_write_detect_index_drift(repo, capsys):
+    """Defect class: catalogue check misses stale workflow-steps tables in the Git index or workflow-tables --write fails."""
+    from lu_machinery.docs import catalogue
+
+    configure(repo, tables={"guide": ["manual.md"]})
+    write(
+        repo,
+        "manual.md",
+        f'<!-- BEGIN GENERATED: workflow-steps src="{FLOW}" -->\nstale\n<!-- END GENERATED: workflow-steps -->\n',
+    )
+    commit(repo)
+    files = catalogue.index_entries(repo)
+    assert any("manual.md" in err for err in catalogue.workflow_table_errors(repo, files))
+    assert catalogue.main(["workflow-tables", "--repo", str(repo), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["updated"] == ["manual.md"]
+    assert catalogue.main(["workflow-tables", "--repo", str(repo), "--write", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["updated"] == ["manual.md"]
+    commit(repo)
+    assert catalogue.workflow_table_errors(repo, catalogue.index_entries(repo)) == []
+    assert catalogue.main(["workflow-tables", "--repo", str(repo), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["unchanged"] == ["manual.md"]
+
+
+def test_outright_retirement_of_mapped_file_requires_decision_or_confirmed_doc_impact(repo, capsys):
+    """Defect class (V4-F1): retiring a mapped file with no successor is blocked even with Doc-Impact: none, or allowed without one."""
+    (repo / "app.py").unlink()
+    configure(repo, mappings={})
+    commit(repo)
+    assert "mappings:app.py:manual.md" in str(check(repo, capsys)["errors"])
+    git(repo, "reset", "--hard", "-q", "base")
+    (repo / "app.py").unlink()
+    configure(repo, mappings={})
+    commit(repo, "retire app\n\nDoc-Impact: none (retired app.py with no successor)")
+    result = check(repo, capsys, 0)
+    assert "retired app.py with no successor" in str(result["warnings"])
+    # Removing the mapping while app.py still exists remains refused even with Doc-Impact: none.
+    git(repo, "reset", "--hard", "-q", "base")
+    configure(repo, mappings={})
+    commit(repo, "drop mapping\n\nDoc-Impact: none (do not want mapping)")
+    assert "mappings:app.py:manual.md" in str(check(repo, capsys)["errors"])
 
 
 @pytest.mark.parametrize(("allow", "days", "status"), [(True, 7, 0), (True, 8, 1), (False, 1, 1)])
@@ -380,65 +462,71 @@ def test_deletion_or_directory_mapping_cannot_hide_a_touched_old_package(repo, c
     assert "src/old/" in str(prepared_check(repo, capsys)["errors"])
 
 
-def test_every_date_edit_from_six_reviews_requires_doc_impact_line(repo, capsys):
-    """Defect class: date-only edit in any form or container passes without a reviewer-confirmed Doc-Impact line."""
-    cases = [
-        # Round 1: formatted dates and timestamps
-        ("Run it.", "Run it.\n\n**Last verified:** 1 January 2026"),
-        ("Run it.", "Run it.\n\nVerified on January 1, 2026."),
-        ("Run it.", "Run it.\n\n- Last updated: 2026-02-02"),
-        ("Run it.", "Run it.\n\n**Date (UTC):** `2026-12-11T23:52:06Z`"),
-        ("Run it on January 1, 2026.", "Run it on 2 February 2026."),
-        # Round 2: quoted front-matter-like text, UTC, italics, ordinals, offsets
-        ("Run it.", 'Run it.\n\nlast_verified: "2026-12-25"'),
-        ("Run it.", "Run it.\n\nDate: 2026-12-25 (UTC)"),
-        ("Run it.", "Run it.\n\n_Last verified: 25 December 2026_"),
-        ("Run it.", "Run it.\n\nLast updated: 2026-01-01 12:00 UTC"),
-        ("January 1st, 2026\n\nRun it.", "January 2nd, 2026\n\nRun it."),
-        ("Run it.", "Run it.\n\n2026-03-14T01:23:45+02:00"),
-        # Round 3: Markdown containers (code, table row, blockquote, HTML comment)
-        ("Run it.", "Run it.\n\nDate: `2026-12-21` (UTC)."),
-        ("Run it.", "Run it.\n\nLast updated: December 2026"),
-        ("Run it.", "Run it.\n\n| date | 2026-07-19 |"),
-        ("Run it.\n\n| field | value |\n|---|---|",
-         "Run it.\n\n| field | value |\n|---|---|\n| date | 2026-07-19 |"),
-        ("Run it.", "Run it.\n\n> Last verified: 2026-12-25"),
-        ("Run it.", "Run it.\n\n<!-- last verified: 2026-12-25 -->"),
-        ("Run it.", "Run it.\n\nLast checked: 2026-12-25"),
-        # Round 4: reflow with inline date, abbreviated month, month without digits
-        ("As of 1 May 2026 start with the run\ncommand and wait.",
-         "As of 25 December 2026 start with\nthe run command and wait."),
-        ("Run it.", "Run it.\n\nLast tested: 25 December"),
-        ("Run it.", "Run it.\n\nPage last verified: Dec 25"),
-        ("Run it.", "Run it.\n\nLast verified December"),
-        ("Run it.", "Run it.\n\n25-Dec-26"),
-        # Round 5: ordinals and wrapped verification lines
-        ("As of 1st May 2026 run hourly.", "As of 2nd May 2026 run hourly."),
-        ("This page was\nlast verified on 1 May.", "This page was last\nverified on 25 December."),
-        ("This page was\nlast verified on 1 May.", "This page was last\nverified on 1 May."),
-        # Round 6: multi-word labels, connectors, timestamps
-        ("Run it.", "Run it.\n\nReview date: 2026-12-25"),
-        ("Run it.", "Run it.\n\nNext review date: 2027-01-25"),
-        ("Run it.", "Run it.\n\nLast updated date: 2026-12-25"),
-        ("Last verified: 1 May 2026\n\nRun it.", "Last verified: 1st of June 2026\n\nRun it."),
-        ("Last verified: 2026-05-01\n\nRun it.", "Last verified: 2026-12-25 at 10:00 UTC\n\nRun it."),
-        # Adversarial date moves and appending date to a plain block
-        ("Run it.", "Run it.\nLast verified: 2026-12-25"),
-        ("Run it.\n\nLast verified: 2026-12-01", "Last verified: 2026-12-01\n\nRun it."),
-        ("First.\n\nSecond.\n\nLast verified: 2026-12-01", "First.\n\nLast verified: 2026-12-01\n\nSecond. 2026-12-25"),
-    ]
-    for before, after in cases:
-        git(repo, "reset", "--hard", "-q", "base")
-        write(repo, "manual.md", before)
-        start = commit(repo)
-        write(repo, "app.py", "print('second')")
-        write(repo, "manual.md", after)
-        commit(repo)
-        rc = policy.main(["--repo", str(repo), "--base", start, "--json"])
-        data = json.loads(capsys.readouterr().out)
-        assert rc == 1, (before, after, data)
-        errors = str(data["errors"])
-        assert "manual.md" in errors and "Doc-Impact:" in errors, (before, after, data)
+@pytest.mark.parametrize(("before", "after"), [
+    # Round 1: formatted dates and timestamps
+    ("Run it.", "Run it.\n\n**Last verified:** 1 January 2026"),
+    ("Run it.", "Run it.\n\nVerified on January 1, 2026."),
+    ("Run it.", "Run it.\n\n- Last updated: 2026-02-02"),
+    ("Run it.", "Run it.\n\n**Date (UTC):** `2026-12-11T23:52:06Z`"),
+    ("Run it on January 1, 2026.", "Run it on 2 February 2026."),
+    # Round 2: quoted front-matter-like text, UTC, italics, ordinals, offsets
+    ("Run it.", 'Run it.\n\nlast_verified: "2026-12-25"'),
+    ("Run it.", "Run it.\n\nDate: 2026-12-25 (UTC)"),
+    ("Run it.", "Run it.\n\n_Last verified: 25 December 2026_"),
+    ("Run it.", "Run it.\n\nLast updated: 2026-01-01 12:00 UTC"),
+    ("January 1st, 2026\n\nRun it.", "January 2nd, 2026\n\nRun it."),
+    ("Run it.", "Run it.\n\n2026-03-14T01:23:45+02:00"),
+    # Round 3: Markdown containers (code, table row, blockquote, HTML comment)
+    ("Run it.", "Run it.\n\nDate: `2026-12-21` (UTC)."),
+    ("Run it.", "Run it.\n\nLast updated: December 2026"),
+    ("Run it.", "Run it.\n\n| date | 2026-07-19 |"),
+    ("Run it.\n\n| field | value |\n|---|---|",
+     "Run it.\n\n| field | value |\n|---|---|\n| date | 2026-07-19 |"),
+    ("Run it.", "Run it.\n\n> Last verified: 2026-12-25"),
+    ("Run it.", "Run it.\n\n<!-- last verified: 2026-12-25 -->"),
+    ("Run it.", "Run it.\n\nLast checked: 2026-12-25"),
+    # Round 4: reflow with inline date, abbreviated month, month without digits
+    ("As of 1 May 2026 start with the run\ncommand and wait.",
+     "As of 25 December 2026 start with\nthe run command and wait."),
+    ("Run it.", "Run it.\n\nLast tested: 25 December"),
+    ("Run it.", "Run it.\n\nPage last verified: Dec 25"),
+    ("Run it.", "Run it.\n\nLast verified December"),
+    ("Run it.", "Run it.\n\n25-Dec-26"),
+    # Round 5: ordinals and wrapped verification lines
+    ("As of 1st May 2026 run hourly.", "As of 2nd May 2026 run hourly."),
+    ("This page was\nlast verified on 1 May.", "This page was last\nverified on 25 December."),
+    ("This page was\nlast verified on 1 May.", "This page was last\nverified on 1 May."),
+    # Round 6: multi-word labels, connectors, timestamps
+    ("Run it.", "Run it.\n\nReview date: 2026-12-25"),
+    ("Run it.", "Run it.\n\nNext review date: 2027-01-25"),
+    ("Run it.", "Run it.\n\nLast updated date: 2026-12-25"),
+    ("Last verified: 1 May 2026\n\nRun it.", "Last verified: 1st of June 2026\n\nRun it."),
+    ("Last verified: 2026-05-01\n\nRun it.", "Last verified: 2026-12-25 at 10:00 UTC\n\nRun it."),
+    # Adversarial moves, inline append, repeated plain blocks (F8), trailing-space header fence (F9)
+    ("Run it.", "Run it.\nLast verified: 2026-12-25"),
+    ("Run it.\n\nLast verified: 2026-12-01", "Last verified: 2026-12-01\n\nRun it."),
+    ("First.\n\nSecond.\n\nLast verified: 2026-12-01", "First.\n\nLast verified: 2026-12-01\n\nSecond. 2026-12-25"),
+    ("- Pending\n- Pending", "- Pending 2026-12-25\n- Pending"),
+    ("| item | state |\n|---|---|\n| a | Not verified |\n| b | Not verified |",
+     "| item | state |\n|---|---|\n| a | Not verified 2026-12-25 |\n| b | Not verified |"),
+    ("Run it.\n\nChecked 2026-01-01\n\nRun it.", "Run it. 2026-12-25\n\nChecked 2026-01-01\n\nRun it."),
+    ("--- \nowner: a\n--- \nRun it.", "--- \nowner: b\n--- \nRun it."),
+])
+def test_every_date_edit_from_six_reviews_requires_doc_impact_line(before, after):
+    """Defect class: date-only edit in any form, container, or repeated plain block counts without Doc-Impact."""
+    assert not policy.has_substantive_block_change(policy.blocks(before), policy.blocks(after))
+
+
+def test_date_only_edit_cli_refusal_names_doc_impact_line(repo, capsys):
+    """Defect class: CLI exits 0 or omits the Doc-Impact instruction when a mapped doc gets only a date edit."""
+    write(repo, "manual.md", "- Pending\n- Pending")
+    baseline(repo)
+    write(repo, "app.py", "print('second')")
+    write(repo, "manual.md", "- Pending 2026-12-25\n- Pending")
+    commit(repo)
+    errors = str(prepared_check(repo, capsys)["errors"])
+    assert "manual.md" in errors
+    assert "Doc-Impact: <what changed and why it is enough>" in errors
 
 
 def test_directory_mapping_moves_with_renamed_code(repo, capsys):

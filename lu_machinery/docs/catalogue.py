@@ -1357,7 +1357,85 @@ def repository_check(repo: Path, catalogue_path: Path | None = None) -> tuple[Re
     errors, report.markers_unverifiable = marker_errors(repo, report, catalogue)
     report.errors.extend(errors)
     report.errors.extend(readme_errors(repo, report, catalogue, files))
+    report.errors.extend(workflow_table_errors(repo, files))
     return report, catalogue
+
+
+def workflow_table_errors(repo: Path, files: dict[str, IndexEntry]) -> list[str]:
+    """Re-render declared workflow-step tables from the local index and stop on SHA-256 mismatch."""
+    import tempfile
+
+    from lu_machinery.api import page_life
+    from lu_machinery.docs import policy
+
+    if policy.SETTINGS not in files:
+        return []
+    settings_entry = files[policy.SETTINGS]
+    if settings_entry.mode not in REGULAR_MODES or CONTROL_CHARS.search(policy.SETTINGS):
+        return [f'{policy.SETTINGS}: not a regular readable file, so workflow step tables are unchecked']
+    raw_settings = _index_blobs(repo, {policy.SETTINGS: settings_entry.oid}).get(policy.SETTINGS)
+    if raw_settings is None:
+        return [f'{policy.SETTINGS}: unreadable from the index, so workflow step tables are unchecked']
+    try:
+        config = parse(raw_settings)
+    except CatalogueLoadError as exc:
+        return [f'{policy.SETTINGS}: {exc.code}: workflow step tables unchecked']
+    tables = config.get('tables')
+    if not tables:
+        return []
+    if not isinstance(tables, dict):
+        return [f'{policy.SETTINGS}: tables must be a mapping']
+
+    workflow_prefix = page_life.WORKFLOW_DIR_REL + '/'
+    wanted_flows = {f'{workflow_prefix}{kind}.json': kind for kind in tables if isinstance(kind, str) and page_life.valid_kind(kind)}
+    wanted_docs: dict[str, str] = {}
+    errors: list[str] = []
+    for kind, docs in tables.items():
+        if not isinstance(kind, str) or not page_life.valid_kind(kind):
+            errors.append(f'{policy.SETTINGS}: invalid workflow kind {shown(str(kind))}')
+            continue
+        if not isinstance(docs, list) or not all(isinstance(d, str) and d.strip() for d in docs):
+            errors.append(f'{policy.SETTINGS}: tables.{kind} must list document paths')
+            continue
+        for doc in docs:
+            if doc not in files or files[doc].mode not in REGULAR_MODES or CONTROL_CHARS.search(doc) or is_excluded(doc):
+                errors.append(f'{shown(doc)}: not readable from the index for workflow table {kind}')
+            else:
+                wanted_docs[doc] = files[doc].oid
+
+    flow_oids = {
+        path: files[path].oid for path in wanted_flows
+        if path in files and files[path].mode in REGULAR_MODES and not CONTROL_CHARS.search(path)
+    }
+    blobs = _index_blobs(repo, {**flow_oids, **wanted_docs})
+    loaded_flows: dict[str, dict] = {}
+    if flow_oids:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in flow_oids:
+                if path in blobs:
+                    (root / Path(path).name).write_bytes(blobs[path])
+            flows, flow_errors, _reason = page_life.load_workflows(root, workflow_dir=root)
+            for err in flow_errors:
+                errors.append(f"{workflow_prefix}{err['file']}: {err['error']}")
+            loaded_flows = {flow['kind']: flow for flow in flows}
+
+    for kind, docs in tables.items():
+        if not isinstance(kind, str) or not page_life.valid_kind(kind) or not isinstance(docs, list):
+            continue
+        flow = loaded_flows.get(kind)
+        if flow is None:
+            errors.append(f'{workflow_prefix}{kind}.json: missing or invalid local workflow for generated table')
+            continue
+        for doc in docs:
+            if not isinstance(doc, str) or doc not in blobs:
+                continue
+            try:
+                text = blobs[doc].decode('utf-8')
+                policy.check_table(text, doc, flow)
+            except (UnicodeDecodeError, ValueError) as exc:
+                errors.append(str(exc))
+    return errors
 
 
 def store_registry_errors(repo: Path, catalogue: dict, files: dict[str, IndexEntry],
@@ -1464,6 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
                f'  .venv/bin/python -m {_self()} census --root ../primary-checkout --expect-present\n'
                f'  .venv/bin/python -m {_self()} draft-scan --json\n'
                f'  .venv/bin/python -m {_self()} readme --check\n'
+               f'  .venv/bin/python -m {_self()} workflow-tables --write\n'
                f'  .venv/bin/python -m {_self()} mark --apply\n'
                'Outputs: check, census and draft-scan print a report on stdout and never write files (data/ is '
                'read by name only; census reads at most 100 header bytes per file); readme rewrites the generated block of docs/README.md; mark --apply writes '
@@ -1537,6 +1616,14 @@ def main(argv: list[str] | None = None) -> int:
     readme.add_argument('--check', action='store_true',
                         help='Write nothing; exit 1 when the block differs from the catalogue (default: off).')
     readme.add_argument('--json', action='store_true', help='Print the result as JSON (default: text).')
+    wtables = sub.add_parser('workflow-tables', help='Check or rewrite generated workflow-step tables from '
+                             'local plans/workflow/<kind>.json files declared in docs/knowledge/docs-as-code.yaml.',
+                             description='Without --write, exit 1 if any declared workflow-step table is stale.')
+    wtables.add_argument('--repo', type=Path, default=Path('.'),
+                         help='Repository or worktree root (default: current directory); e.g. ../my-worktree.')
+    wtables.add_argument('--write', action='store_true',
+                         help='Rewrite stale workflow-step table blocks in place (default: check only).')
+    wtables.add_argument('--json', action='store_true', help='Print the result as JSON (default: text).')
     mark = sub.add_parser('mark', help='Add front-matter lifecycle/superseded_by and the visible banner to every '
                           'Markdown file a catalogue override marks superseded.',
                           description='Without --apply, list the files that need markers and exit 1 if any do.')
@@ -1549,6 +1636,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run('Draft scan', _draft_scan_command, args)
     if args.command == 'readme':
         return _run('README block', _readme_command, args)
+    if args.command == 'workflow-tables':
+        return _run('Workflow tables', _workflow_tables_command, args)
     if args.command == 'mark':
         return _run('Status markers', _mark_command, args)
     if args.command == 'census':
@@ -1694,6 +1783,30 @@ def _readme_command(args: argparse.Namespace) -> int:
     else:
         print(f'{README_PATH}: generated block {state}')
     return 1 if stale and args.check else 0
+
+
+def _workflow_tables_command(args: argparse.Namespace) -> int:
+    from lu_machinery.docs import policy
+
+    repo = toplevel(args.repo)
+    head = policy.Tree.resolve(repo, 'HEAD')
+    try:
+        result = policy.write_tables(repo, head, check_only=not args.write)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({'error': str(exc)}, sort_keys=True))
+        else:
+            print(f'ERROR {shown(str(exc))}')
+        return 1
+    if args.json:
+        print(json.dumps({'wrote': args.write, **result}, sort_keys=True))
+    else:
+        label = 'rewritten' if args.write else 'stale'
+        for doc in result['updated']:
+            print(f'{shown(doc)}: workflow-steps table {label}')
+        for doc in result['unchanged']:
+            print(f'{shown(doc)}: workflow-steps table current')
+    return 1 if result['updated'] and not args.write else 0
 
 
 def _mark_command(args: argparse.Namespace) -> int:

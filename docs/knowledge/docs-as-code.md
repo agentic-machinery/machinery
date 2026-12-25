@@ -55,9 +55,11 @@ the document and add a single commit trailer
 `Doc-Impact: <what changed and why it is enough>`, which the reviewer
 confirms. If behaviour stayed the same, use a single commit trailer such as
 `Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
-reason. A directory match warns. On a rename or split, move the mapping to
-the new files in the same change and update the document. Deleting a path
-while leaving its mapping behind fails.
+reason. A directory match warns. On a rename or split, move the mapping to the new files in the same change
+and update the document. When a mapped file is retired outright with no new
+place, remove its mapping and link a replacement decision or give a
+reviewer-confirmed `Doc-Impact: none (<reason>)` line. Deleting a path while
+leaving its mapping behind fails.
 
 List source directories with trailing slashes under `code_roots`. Each
 unmapped file directly under a root counts as one part. Deeper files count
@@ -77,13 +79,20 @@ days). Remove the entry when the document lands.
 ## Generating a step table
 
 For a workflow named guide, map `guide` to a list of Markdown documents
-under `tables`. Run the following command and paste its complete output,
-including the markers, into each listed document.
+under `tables`. Place the markers
+`<!-- BEGIN GENERATED: workflow-steps src="plans/workflow/guide.json" -->`
+and `<!-- END GENERATED: workflow-steps -->` in each listed document (a
+document may hold separate marked blocks for multiple workflows), then run:
 
 ```sh
-.venv/bin/python -m lu_machinery.docs.policy --table guide
+.venv/bin/python -m lu_machinery.docs.policy --table guide --write
+.venv/bin/python -m lu_machinery.docs.catalogue workflow-tables --write
 ```
 
-The phase column separates proof before publication from the later check
-of the live page. A changed or missing table fails. Keep required steps out
-of sections that describe optional or skipped work.
+Omit `--write` on `policy --table guide` to print the generated block to
+stdout, or run `catalogue check` to verify every declared table in Git's
+index against its local workflow JSON. The phase column separates proof
+before publication from the later check of the live page; a post-publication
+step cannot reuse a pre-publication proof file. A changed or missing table
+fails. Keep required steps out of sections that describe optional or skipped
+work.

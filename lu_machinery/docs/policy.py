@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -244,23 +245,60 @@ def lookup(tree: Tree, path: str) -> dict:
     return {"file": path, "documents": documents, "decisions": rules}
 
 
+TABLE_BEGIN_PREFIX = "<!-- BEGIN GENERATED: workflow-steps "
+TABLE_END = "<!-- END GENERATED: workflow-steps -->"
+
+
+def table_begin(flow: dict) -> str:
+    src = flow.get("workflow_file") or f"{WORKFLOWS}/{flow['kind']}.json"
+    return f'<!-- BEGIN GENERATED: workflow-steps src="{src}" -->'
+
+
 def table(flow: dict) -> str:
-    kind = flow["kind"]
-    lines = [f"<!-- steps:{kind} -->", "| Step | Title | Phase | Needs | Proof |", "|---|---|---|---|---|"]
+    lines = [table_begin(flow), "| Step | Title | Phase | Needs | Proof |", "|---|---|---|---|---|"]
     for step in flow["steps"]:
         proof = step["proof"]
-        phase = "Before publication" if step["required_for_publish"] else "After publication"
+        phase = "Before publication" if step.get("required_for_publish", True) else "After publication"
         detail = json.dumps(proof, sort_keys=True, ensure_ascii=False)
-        fields = [step["id"], step["title"], phase, ", ".join(step["needs"]) or "—", detail]
+        fields = [step["id"], step["title"], phase, ", ".join(step.get("needs", ())) or "—", detail]
         lines.append("| " + " | ".join(catalogue._cell(html.escape(s)) for s in fields) + " |")
-    return "\n".join([*lines, f"<!-- /steps:{kind} -->"])
+    return "\n".join([*lines, TABLE_END])
+
+
+def render_table(text: str, doc: str, flow: dict) -> str:
+    """Replace the marked workflow-steps block for ``flow`` in ``text``."""
+    begin = table_begin(flow)
+    src = flow.get("workflow_file") or f"{WORKFLOWS}/{flow['kind']}.json"
+    error = f"Regenerate the step table in {doc} from {src}."
+    require(text.count(begin) == 1, error)
+    start = text.index(begin)
+    after_begin = start + len(begin)
+    require((start == 0 or text[start - 1] == "\n")
+            and (after_begin == len(text) or text[after_begin] in "\r\n"), error)
+    end_start = text.find(TABLE_END, after_begin)
+    require(end_start != -1 and TABLE_BEGIN_PREFIX not in text[after_begin:end_start], error)
+    after_end = end_start + len(TABLE_END)
+    require(after_end == len(text) or text[after_end] in "\r\n", error)
+    return text[:start] + table(flow) + text[after_end:]
+
+
+def _table_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def check_table(text: str, doc: str, flow: dict) -> None:
-    expected = table(flow)
-    first, last = expected.splitlines()[0], expected.splitlines()[-1]
-    require(text.count(first) == text.count(last) == 1 and f"\n{expected}\n" in f"\n{text}\n",
-            f"Regenerate the step table in {doc} from {flow['workflow_file']}.")
+    src = flow.get("workflow_file") or f"{WORKFLOWS}/{flow['kind']}.json"
+    pre_paths = {
+        step["proof"].get("path") for step in flow["steps"]
+        if step.get("required_for_publish", True) and step["proof"]["kind"] == "file" and step["proof"].get("path")
+    }
+    for step in flow["steps"]:
+        if not step.get("required_for_publish", True) and step["proof"]["kind"] == "file":
+            require(step["proof"].get("path") not in pre_paths,
+                    f"Use a post-publication proof for {step['id']} in {src}.")
+    rendered = render_table(text, doc, flow)
+    require(_table_digest(rendered) == _table_digest(text),
+            f"Regenerate the step table in {doc} from {src}.")
     section = 0
     negative_list = False
     tokens = MarkdownIt().parse(text)
@@ -304,8 +342,8 @@ MONTHS = frozenset({
 def strip_header(text: str) -> str:
     """Remove a leading YAML front-matter block if closed by --- or ...."""
     lines = text.removeprefix("\ufeff").splitlines(keepends=True)
-    if lines and lines[0].rstrip("\r\n") == "---":
-        end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip("\r\n") in ("---", "...")), None)
+    if lines and lines[0].rstrip() == "---":
+        end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip() in ("---", "...")), None)
         if end is not None:
             return "".join(lines[end + 1:])
     return text
@@ -370,15 +408,17 @@ def has_substantive_block_change(before: list[str], after: list[str]) -> bool:
     if [b for b in before if is_plain(b)] == [b for b in after if is_plain(b)]:
         return False
     left, right = _drop_common_dated(before, after)
+    left_has_dated = any(not is_plain(b) for b in left)
+    right_has_dated = any(not is_plain(b) for b in right)
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
         if tag == "equal":
             continue
         bh, ah = left[i1:i2], right[j1:j2]
         if tag == "insert":
-            if any(is_plain(b) for b in ah):
+            if not left_has_dated and any(is_plain(b) for b in ah):
                 return True
         elif tag == "delete":
-            if any(is_plain(b) for b in bh):
+            if not right_has_dated and any(is_plain(b) for b in bh):
                 return True
         elif len(bh) == len(ah):
             if any(is_plain(b) and is_plain(a) for b, a in zip(bh, ah, strict=True)):
@@ -386,6 +426,58 @@ def has_substantive_block_change(before: list[str], after: list[str]) -> bool:
         elif all(is_plain(b) for b in bh) and all(is_plain(a) for a in ah):
             return True
     return False
+
+
+def doc_impact_trailer(base: Tree, head: Tree) -> tuple[str, bool, bool]:
+    """Read the single Doc-Impact trailer in base..head and classify waiver vs explanation."""
+    reason = git(head.repo, "log", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
+                 f"{base.sha}..{head.sha}").decode().strip()
+    waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
+    explained = (
+        bool(re.fullmatch(r"[^\r\n]*\w[^\r\n]*", reason))
+        and not re.match(r"(?i)^none(?:\s*\(|\s*$)", reason)
+    )
+    return reason, waived, explained
+
+
+def _safe_checkout_file(repo_root: Path, rel: str) -> Path:
+    path_name(rel)
+    root = repo_root.resolve()
+    target = repo_root / rel
+    current = repo_root
+    for segment in PurePosixPath(rel).parts:
+        current = current / segment
+        require(not current.is_symlink(), f"Refuse symlink target {rel} when writing generated tables.")
+    require(target.is_file() and target.resolve().is_relative_to(root),
+            f"Restore {rel} as a regular file before writing generated tables.")
+    return target
+
+
+def write_tables(repo: Path, head: Tree, *, kind: str | None = None, check_only: bool = False) -> dict[str, list[str]]:
+    """Verify or rewrite generated workflow-step tables declared in docs-as-code.yaml."""
+    config = settings(head)
+    flows = head.workflows()
+    selected = {kind: config["tables"].get(kind, [])} if kind is not None else config["tables"]
+    if kind is not None:
+        require(kind in flows, f"Supply a workflow in {WORKFLOWS} for the requested kind.")
+        require(selected[kind], f"Map {kind} under tables in {SETTINGS} before using --write.")
+    repo_root = catalogue.toplevel(repo)
+    updated: list[str] = []
+    unchanged: list[str] = []
+    for flow_kind, docs in selected.items():
+        require(flow_kind in flows, f"Restore {WORKFLOWS}/{flow_kind}.json for the step tables in {SETTINGS}.")
+        flow = flows[flow_kind]
+        for doc in docs:
+            path = _safe_checkout_file(repo_root, doc)
+            text = path.read_text(encoding="utf-8")
+            rendered = render_table(text, doc, flow)
+            if _table_digest(rendered) != _table_digest(text):
+                if not check_only:
+                    path.write_text(rendered, encoding="utf-8")
+                updated.append(doc)
+            else:
+                unchanged.append(doc)
+    return {"updated": updated, "unchanged": unchanged}
 
 
 def part(path: str, roots: set[str]) -> str:
@@ -421,7 +513,8 @@ def deferred(before: dict, after: dict, today: date, warnings: list[str]) -> set
 
 
 def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
-           errors: list[str], warnings: list[str], today: date) -> dict:
+           errors: list[str], warnings: list[str], today: date,
+           trailer: tuple[str, bool, bool] | None = None) -> dict:
     @lru_cache(maxsize=128)
     def document(tree: Tree, path: str) -> str:
         return tree.read(path).decode()
@@ -463,13 +556,7 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
         return [p for p in new_paths if head.files[p] == base.files.get(path)
                 or (p in mappings and path in prior and part(p, roots) == prior[path])]
 
-    reason = git(head.repo, "log", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
-                 f"{base.sha}..{head.sha}").decode().strip()
-    waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
-    explained = (
-        bool(re.fullmatch(r"[^\r\n]*\w[^\r\n]*", reason))
-        and not re.match(r"(?i)^none(?:\s*\(|\s*$)", reason)
-    )
+    reason, waived, explained = trailer if trailer is not None else doc_impact_trailer(base, head)
 
     def satisfied(doc: str) -> bool:
         status = doc_status(doc)
@@ -564,19 +651,23 @@ def check(base: Tree, head: Tree) -> tuple[list[str], list[str], dict]:
     for path in sorted(set(after["deferrable"]) - set(before["deferrable"])):
         if f"deferrable:{path}" not in replacements:
             errors.append(f"Link a decision for deferrable:{path} in {REGISTER}.")
+    trailer = doc_impact_trailer(base, head)
+    waived = trailer[1]
     for key, value in prior.items():
         if key.startswith("mappings:") and key not in candidate:
             _, previous, doc = key.split(":")
-            if present(base, previous) and not present(head, previous) and any(
-                (previous.endswith("/") or not path.endswith("/"))
-                and present(head, path) and not present(base, path) and doc in docs
-                for path, docs in after["mappings"].items()
-            ):
-                continue
+            if present(base, previous) and not present(head, previous):
+                moved = any(
+                    (previous.endswith("/") or not path.endswith("/"))
+                    and present(head, path) and not present(base, path) and doc in docs
+                    for path, docs in after["mappings"].items()
+                )
+                if moved or waived:
+                    continue
         if key not in replacements and not preserved(key, value, candidate.get(key)):
             source = f"{WORKFLOWS}/{key.split(':')[1]}.json" if key.startswith(("step:", "workflow:")) else SETTINGS
             errors.append(f"Restore {key} in {source} or link its replacement in {REGISTER}.")
-    counts = impact(base, head, before, after, flows, errors, warnings, today)
+    counts = impact(base, head, before, after, flows, errors, warnings, today, trailer=trailer)
     return errors, warnings, counts
 
 
@@ -588,21 +679,36 @@ def main(argv: list[str] | None = None) -> int:
         epilog="""Example:
   .venv/bin/python -m lu_machinery.docs.policy --base origin/main --json
   .venv/bin/python -m lu_machinery.docs.policy --table guide
-Outputs: errors and warnings on stdout, no repository writes.
+  .venv/bin/python -m lu_machinery.docs.policy --table guide --write
+Outputs: errors and warnings on stdout, no repository writes unless --write is set.
 Exit codes: 0 pass, 1 policy violation, 2 invalid arguments, 3 unreadable Git input.
 Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--base", help="Trusted base commit, e.g. origin/main or its pinned SHA.")
-    mode.add_argument("--table", help="Print the generated Markdown for a workflow kind, e.g. guide.")
+    mode.add_argument("--table", help="Print or rewrite the generated Markdown for a workflow kind, e.g. guide.")
+    parser.add_argument("--write", action="store_true",
+                        help="Rewrite mapped documents under tables.<kind> in place (only with --table).")
     parser.add_argument("--head", default="HEAD", help="Candidate commit, e.g. a merge SHA (default HEAD).")
     parser.add_argument("--repo", type=Path, default=Path("."), help="Git root, e.g. . (default current directory).")
     parser.add_argument("--json", action="store_true", help="Emit errors and warnings as JSON (default plain text).")
     args = parser.parse_args(argv)
+    if args.write and args.table is None:
+        parser.error("--write requires --table")
     counts = None
     try:
         head = Tree.resolve(args.repo, args.head)
         if args.table is not None:
+            if args.write:
+                result = write_tables(args.repo, head, kind=args.table)
+                if args.json:
+                    print(json.dumps({"kind": args.table, **result}))
+                else:
+                    for doc in result["updated"]:
+                        print("Updated:", catalogue.shown(doc))
+                    for doc in result["unchanged"]:
+                        print("Current:", catalogue.shown(doc))
+                return 0
             flows = head.workflows()
             require(args.table in flows, f"Supply a workflow in {WORKFLOWS} for the requested kind.")
             markdown = table(flows[args.table])
