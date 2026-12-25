@@ -1196,7 +1196,7 @@ function renderWorkTitle(row, variant) {
   const grouped = variant !== "unknown";
   const work = grouped && (row.stage === "run" || row.stage === "admission") && task ? task
     : grouped && row.stage === "ci" && d.pr && d.head_sha ? d.head_sha
-    : d.run_id && d.run_attempt ? [d.run_id, d.run_attempt] : row.ts;
+    : row.stage === "ci" || (d.run_id && d.run_attempt) ? [d.head_sha, d.run_id, d.run_attempt] : row.ts;
   const key = JSON.stringify([variant, row.stage, work]);
   const a = `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" data-detail-key="${escapeHtml(key)}">${lbl}</a>`;
   return row.work_summary && row.work_summary !== link.label && row.work_summary !== `issue ${link.label}`
