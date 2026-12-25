@@ -585,18 +585,25 @@ console.log(new Function("Machinery", `${body};return renderUsage;`)(Machinery)(
         {"server": "peer-x", "account": name, "logged_in": name == "AGY"} for name in ("AGY", "AGY b")]}
     account = {"account": "AGY Gemini", "reading": {}, "plan": {}}
 
-    def rows(budget):
+    def render(budget):
         page = subprocess.run(
             ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")),
              str(machinery_path("api/dashboards/subscriptions.html"))],
             input=json.dumps({"subs": {"providers": [{"provider": "agy", "label": "AGY", "accounts": [account]}]},
                               "budget": budget, "logins": logins}),
             capture_output=True, text=True, check=True, timeout=15).stdout
-        return [row for row in page.split("<tr")[1:] if 'data-label="Sign-in"' in row and ("AGY b" in row or "account b" in row)]
+        head_cells = page.split("<thead>", 1)[1].split("</thead>", 1)[0].count("<th")
+        matched = [
+            row.split("</tr>", 1)[0]
+            for row in page.split("<tr")[1:]
+            if 'data-label="Sign-in"' in row.split("</tr>", 1)[0]
+            and ("AGY b" in row.split("</tr>", 1)[0] or "account b" in row.split("</tr>", 1)[0])
+        ]
+        return head_cells, matched
 
-    [row] = rows(None)
-    assert "peer-x · SIGNED OUT" in row and row.count("<td") == 12
-    [row] = rows({"pools": {"agy:gemini:b": {}}})  # then it has a row of its own already
+    head_cells, [row] = render(None)
+    assert "peer-x · SIGNED OUT" in row and row.count("<td") == head_cells
+    _, [row] = render({"pools": {"agy:gemini:b": {}}})  # then it has a row of its own already
     assert "Gemini account b (Gemini)" in row and "peer-x · SIGNED OUT" in row
 
 

@@ -187,9 +187,9 @@ const now = Date.parse("2026-12-18T20:00:00Z");
 const page = (status, resets_at) => renderBriefPace({state: "fresh", age_s: 60, bound_s: 900, accounts: [
   {account: "Grok bot", pool: "grok", status: "on_pace", used_pct: 40, target_used_pct: 50, resets_at,
    forecast: "used 40 %", reading: {status, age_s: 60}}]}, {receivedAt: now}, now);
-assert.match(page("fresh", "2026-12-22T08:00:00Z"), /Grok bot<\/span><span class="pace-reset"><span class="pace-reset-date">resets Tue 22 Dec, 08:00 UTC<\/span> · <span class="pace-reset-in">in 3 days 12 h<\/span><\/span>.*40% used · even 50%/);
-assert.doesNotMatch(page("fresh", "2026-12-18T19:00:00Z"), /resets Fri/);
-assert.doesNotMatch(page("stale", "2026-12-22T08:00:00Z"), /resets Tue/);
+assert.match(page("fresh", "2026-12-22T08:00:00Z"), /Grok bot<\/strong>[\s\S]*60% left[\s\S]*should be 50%[\s\S]*Tue 22 Dec, 08:00 UTC[\s\S]*in 3 d 12 h/);
+assert.match(page("fresh", "2026-12-18T19:00:00Z"), /passed · awaiting reading/);
+assert.doesNotMatch(page("stale", "2026-12-22T08:00:00Z"), /Tue 22 Dec|60% left/);
 const count = (watch_only, status) => Machinery.summarizeSubscriptions(
   {providers: [{accounts: [{account: "Grok bot", watch_only, unspent_headroom: {status}}]}]}, null);
 for (const [status, key] of [["red", "redCount"], ["amber", "amberCount"], ["unknown", "unknownCount"]]) {

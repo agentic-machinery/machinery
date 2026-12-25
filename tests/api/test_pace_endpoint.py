@@ -1122,7 +1122,7 @@ const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.
 const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
 const api = new Function(
   "Machinery",
-  body + "\nreturn {renderBriefPace, formatPaceProjection, formatPaceRates, formatPaceHeadroom};"
+  body + "\nreturn {renderBriefPace};"
 )(Machinery);
 
 const nowMs = Date.parse("2026-12-18T20:00:00Z");
@@ -1135,25 +1135,39 @@ const section = {
   state: "partial",
   reason: "some_accounts_unknown",
   active_count: 6,
+  credit_pools: [
+    {
+      id: "gemini:a:api_credit", account: "Google AI plan a", unit: "USD",
+      left: {value: 63.72, source: "estimate", age_s: 30},
+      expires_at: {value: "2027-01-01T00:00:00Z", source: "estimate", age_s: 30},
+    },
+    {
+      id: "gemini:b:api_credit", account: "Google AI plan b", unit: "USD",
+      left: {value: null, source: "unknown", age_s: null},
+      expires_at: {value: "2027-01-01T00:00:00Z", source: "estimate", age_s: 30},
+    },
+  ],
   accounts: [
     {
-      pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", exhausted: false,
+      pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", verdict: "too_fast", exhausted: false,
       used_pct: 68.0, target_used_pct: 42.5, burn_pp_per_h: 0.95, affordable_pp_per_h: 0.43,
-      headroom_pp_per_h: -0.52, headroom_workers: -2, in_flight: 3,
+      required_burn_pp_per_h: 0.43, in_flight: 3,
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
       runs_out_at: "2026-12-19T13:33:00Z", runs_out_before_reset_s: 41 * 3600,
       forecast: "used 68 %, at this speed used up on 19 Dec 13:33 UTC, 2 days too early",
       resets_at: "2026-12-21T06:33:00Z", resets_in_s: 210000,
       five_hour: {status: "ok", used_pct: 34.0, resets_at: "2026-12-18T22:30:00Z", reset_passed: false},
-      sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
+      plan: {status: "ok", cancelled: false, ended: false, next_renewal_on: "2027-01-03", days_to_renewal: 16},
+      sign_in: {status: "signed_in", logged_in: true, expires_at: "2027-01-02T12:00:00Z", problem: false, reason: null,
+        servers: [{server: "host-peer", logged_in: true, expires_at: "2027-01-04T12:00:00Z", reason_code: null}]},
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
     },
     {
-      pool: "agy:gemini", account: "AGY Gemini", provider: "agy", status: "leaves_unused", exhausted: false,
+      pool: "agy:gemini", account: "AGY Gemini", provider: "agy", status: "leaves_unused", verdict: "too_slow", exhausted: false,
       used_pct: 36.0, target_used_pct: 50.0, burn_pp_per_h: 0.43, affordable_pp_per_h: 0.76,
-      headroom_pp_per_h: 0.33, headroom_workers: 2, in_flight: 3,
+      required_burn_pp_per_h: 0.76, in_flight: 3,
       forecast: "used 36 %, at this speed 28 % is left over at the reset",
-      projected_at_reset_pct: 72.0, projected_unused_pct: 28.0,
+      projected_at_reset_pct: 72.0, projected_unused_pct: 28.0, projected_expire_pct: 28,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
       five_hour: {status: "ok", used_pct: 15.0, resets_at: "2026-12-18T23:00:00Z", reset_passed: false},
@@ -1161,9 +1175,9 @@ const section = {
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
     },
     {
-      pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", exhausted: false,
+      pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", verdict: "ok", exhausted: false,
       used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.70,
-      headroom_pp_per_h: 0.10, headroom_workers: 0, in_flight: 1,
+      required_burn_pp_per_h: 0.70, in_flight: 1,
       forecast: "used 50 %, at this speed 0 % is left over at the reset",
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
       runs_out_at: null, runs_out_before_reset_s: null,
@@ -1173,10 +1187,10 @@ const section = {
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
     },
     {
-      pool: "claude:b", account: "Claude b", provider: "claude", status: "leaves_unused", exhausted: false,
+      pool: "claude:b", account: "Claude b", provider: "claude", status: "leaves_unused", verdict: "too_slow", exhausted: false,
       used_pct: 30.0, target_used_pct: 50.0, burn_pp_per_h: 0.35, affordable_pp_per_h: 0.65,
-      headroom_pp_per_h: 0.30, headroom_workers: null, in_flight: 0,
-      projected_at_reset_pct: 60.0, projected_unused_pct: 40.0,
+      required_burn_pp_per_h: 0.65, in_flight: 0,
+      projected_at_reset_pct: 60.0, projected_unused_pct: 40.0, projected_expire_pct: 40,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
       five_hour: {status: "ok", used_pct: 100.0, resets_at: "2026-12-18T20:40:00Z", reset_passed: false},
@@ -1185,10 +1199,10 @@ const section = {
       plan_problem: "deadline_passed",
     },
     {
-      pool: "agy:claude_gpt", account: "AGY Claude/GPT", provider: "agy", status: "unknown",
+      pool: "agy:claude_gpt", account: "AGY Claude/GPT", provider: "agy", status: "unknown", verdict: "unknown",
       status_reason: "too_early_in_window", exhausted: false,
       used_pct: 2.0, target_used_pct: null, burn_pp_per_h: null, affordable_pp_per_h: 0.59,
-      headroom_pp_per_h: null, headroom_workers: null, in_flight: 1,
+      required_burn_pp_per_h: 0.59, in_flight: 1,
       projected_at_reset_pct: null, projected_unused_pct: null,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-25T19:00:00Z", resets_in_s: 601200,
@@ -1197,10 +1211,10 @@ const section = {
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
     },
     {
-      pool: "claude:a", account: "Claude a", provider: "claude", status: "unknown",
+      pool: "claude:a", account: "Claude a", provider: "claude", status: "unknown", verdict: "unknown",
       status_reason: "no_reading", exhausted: false,
       used_pct: null, target_used_pct: null, burn_pp_per_h: null, affordable_pp_per_h: null,
-      headroom_pp_per_h: null, headroom_workers: null, in_flight: null,
+      required_burn_pp_per_h: null, in_flight: null,
       projected_at_reset_pct: null, projected_unused_pct: null,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: null, resets_in_s: null,
@@ -1212,72 +1226,49 @@ const section = {
 };
 
 const out = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs);
-// Plain-English projections & pp/h rates
-assert.match(out, /used up on 19 Dec 13:33 UTC, 2 days too early/);
-assert.match(out, /at this speed 28 % is left over/);
-assert.match(out, /at this speed 0 % is left over/);
-assert.match(out, /unknown \(too early in window\)/);
-assert.match(out, /burn 0\.95 pp\/h · affordable 0\.43 pp\/h/);
-assert.match(out, /burn unknown · affordable 0\.59 pp\/h/);
-assert.match(out, /burn unknown · affordable unknown/);
-// The one row whose drain plan cannot be used says so, and why.
+// AC-01: all 11 columns present on /machinery, including share left + should be left, reset, verdict, speed, agents, 5h, prepaid credits (Google AI a & b), plan end, per-server sign-in, reading age.
+assert.match(out, /32% left[\s\S]*should be 58%/);
+assert.match(out, /empty 1 d 17 h too early/);
+assert.match(out, /28% lost at reset/);
+assert.match(out, /too early in window/);
+assert.match(out, /0\.95 pp\/h[\s\S]*need 0\.43 pp\/h/);
+assert.match(out, /now unknown[\s\S]*need 0\.59 pp\/h/);
+assert.match(out, /main · signed in[\s\S]*host-peer · signed in/);
+assert.match(out, /renews 2027-01-03/);
+assert.match(out, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*ends 2027-01-01/);
+assert.match(out, /Google AI plan b[\s\S]*not measured[\s\S]*ends 2027-01-01/);
 assert.equal(out.match(/plan not used: the plan&#39;s deadline has passed/g)?.length, 1);
-// A used-up account and a passed run-out time are facts; everything else is the server's sentence.
-assert.equal(api.formatPaceProjection({exhausted: true, resets_in_s: 7200, forecast: "used up"}, nowMs), "used up now, 2 h until reset");
-assert.match(api.formatPaceProjection({runs_out_at: "2026-12-18T00:00:00Z", forecast: "at this speed"}, nowMs), /awaiting reading/);
-// Per-pool headroom next to projection
-assert.match(out, /pace-headroom is-neg">headroom -0\.52 pp\/h \(drop 2 workers\)<\/span>/);
-assert.match(out, /pace-headroom is-pos">headroom \+0\.33 pp\/h \(\+2 workers\)<\/span>/);
-assert.match(out, /pace-headroom is-pos">headroom \+0\.10 pp\/h \(\+0 extra, 1 running\)<\/span>/);
-assert.match(out, /pace-headroom is-pos">headroom \+0\.30 pp\/h \(0 running\)<\/span>/);
-assert.match(out, /pace-headroom is-unknown">headroom unknown<\/span>/);
-// Non-colour badges + display labels
-assert.match(out, /Runs dry/);
-assert.match(out, /Leaves unused/);
-assert.match(out, /On pace/);
-assert.match(out, /Unknown/);
+// Non-colour central #3590 verdict badges + display labels + 5-hour column
+assert.match(out, /▲<\/span> Too fast/);
+assert.match(out, /▽<\/span> Too slow/);
+assert.match(out, /●<\/span> Ok/);
+assert.match(out, /\?<\/span> Unknown/);
 assert.match(out, /Gemini account a \(Gemini\)/);
 assert.match(out, /Gemini account a \(Claude\/GPT\)/);
-// Weekly bar segments, even-pace marker, run-dry cap, weekly reset next to name, and blocking-only 5-hour line
-assert.match(out, /pace-bar-used is-runs-dry" style="width:68%"/);
-assert.match(out, /pace-bar-projected is-runs-dry" style="left:68%;width:32%"/);
-assert.match(out, /pace-bar-rundry-cap/);
-assert.match(out, /pace-bar-target" style="left:42\.5%"/);
-assert.match(out, /pace-bar-projected is-leaves-unused" style="left:36%;width:36%"/);
-assert.match(out, /Codex a<\/span><span class="pace-reset"><span class="pace-reset-date">resets Mon 21 Dec, 06:33 UTC<\/span> · <span class="pace-reset-in">in 2 days 11 h<\/span><\/span>/);
-// Legend and non-blocking rows omit the 5-hour window completely (including from screen readers)
-assert.doesNotMatch(out, /5-hour window/);
-assert.doesNotMatch(out, /pace-five-hour|pace-5h-fill/);
-assert.doesNotMatch(out, /aria-label="[^"]*5-hour|aria-label="[^"]*5h/i);
-// Only the row blocked by its 5-hour window now shows one short blocking line
-assert.equal(out.match(/5-hour limit reached, free again in 40 min/g)?.length, 1);
-// Sign-in problem flags
-assert.match(out, /Signed out/);
-assert.match(out, /Sign-in ends/);
-// Unknown usage never renders "0% used"
-assert.match(out, /used unknown/);
-assert.doesNotMatch(out, /\b0% used/);
+assert.match(out, /Mon 21 Dec, 06:33 UTC[\s\S]*in 2 d 11 h/);
+assert.match(out, /66% left[\s\S]*resets in 2 h 30 m/);
+assert.match(out, /⚠ 0% left[\s\S]*free in 40 m/);
+// Sign-in problem flags (with non-colour ⚠ marker)
+assert.match(out, /⚠ SIGNED OUT/);
+assert.match(out, /⚠ signed in/);
+// AC-04: worst account first (signed-out Codex b & 5h-blocked Claude b before too_fast Codex a before too_slow Gemini before unknown)
+assert.ok(out.indexOf("Codex b") < out.indexOf("Codex a"));
+assert.ok(out.indexOf("Claude b") < out.indexOf("Codex a"));
+assert.ok(out.indexOf("Codex a") < out.indexOf("Gemini account a (Gemini)"));
+assert.ok(out.indexOf("Gemini account a (Gemini)") < out.indexOf("Claude a"));
+// AC-05: missing reading renders NO READING and never looks like 0% or Ok
+assert.match(out, /⚠ NO READING/);
+assert.doesNotMatch(out, /Claude a[\s\S]*?<\/tr>.*0% left/);
 
-// UI hard invariant (F2): a runs_dry row must NEVER render positive/green headroom or +N workers.
-const badRunsDry = api.formatPaceHeadroom({
-  status: "runs_dry", headroom_pp_per_h: 1.54, headroom_workers: 6, in_flight: 3,
-});
-assert.deepEqual(badRunsDry, {text: "headroom unknown", cls: "is-unknown"});
-const badRunsDryWorkers = api.formatPaceHeadroom({
-  status: "runs_dry", headroom_pp_per_h: 0.0, headroom_workers: 2, in_flight: 3,
-});
-assert.deepEqual(badRunsDryWorkers, {text: "headroom unknown", cls: "is-unknown"});
-
-// Stale aging hides all live usage/burn/headroom/worker numbers, weekly resets, and 5-hour blocking notice
+// Stale aging hides all live usage/burn/in-flight numbers, weekly resets, and 5-hour figures
 const staleOut = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs + 1000 * 1000);
 assert.match(staleOut, /Stale reading/);
-assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|28 % is left over|used up on 19 Dec|-0\.52 pp\/h|\+0\.33 pp\/h|drop 2 workers|\+2 workers|0 running/);
-assert.match(staleOut, /pace-headroom is-unknown">headroom unknown<\/span>/);
-assert.doesNotMatch(staleOut, /5-hour limit reached|resets Mon 21 Dec/);
+assert.match(staleOut, /⚠ STALE/);
+assert.doesNotMatch(staleOut, /0\.95 pp\/h|32% left|28% lost at reset|empty 1 d 17 h|Mon 21 Dec|66% left|free in 40 m|\$63\.72 USD/);
 // A plan that cannot be used is no meter figure: it stays named while the reading is old.
 assert.match(staleOut, /plan not used: the plan&#39;s deadline has passed/);
 
-// Unified #3584 verdicts render identically on the start page when verdict is present.
+// Unified #3584/#3590 verdicts render identically on the start page
 const verdictOut = api.renderBriefPace({
   ...section,
   accounts: [
@@ -1402,7 +1393,7 @@ const inline = after.slice(after.indexOf("<script>") + "<script>".length, after.
 const body = inline.slice(0, inline.indexOf("\nconst FOLD_PANELS = {"));
 const api = new Function(
   "Machinery",
-  body + "\nreturn {renderBriefPace, formatPaceCreditsLeft, renderPaceCreditsLeft};"
+  body + "\nreturn {renderBriefPace};"
 )(Machinery);
 
 const nowMs = Date.parse("2026-12-19T07:20:00Z");
@@ -1418,10 +1409,10 @@ function mkSection(creditsLeft) {
     active_count: 2,
     accounts: [
       {
-        pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", exhausted: false,
+        pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", verdict: "too_fast", exhausted: false,
         spend_down: true,
         used_pct: 70.0, target_used_pct: 50.0, burn_pp_per_h: 0.83, affordable_pp_per_h: 0.36,
-        headroom_pp_per_h: -0.47, headroom_workers: -2, in_flight: 3,
+        required_burn_pp_per_h: 0.36, in_flight: 3,
         projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
         runs_out_at: "2026-12-20T19:20:00Z", runs_out_before_reset_s: 48 * 3600,
         resets_at: "2026-12-22T19:20:00Z", resets_in_s: 302400,
@@ -1431,10 +1422,10 @@ function mkSection(creditsLeft) {
         reading: {status: "fresh", read_at: "2026-12-19T07:19:00Z", age_s: 60, reason: null},
       },
       {
-        pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", exhausted: false,
+        pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", verdict: "ok", exhausted: false,
         spend_down: false,
         used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.60,
-        headroom_pp_per_h: 0.0, headroom_workers: 0, in_flight: 1,
+        required_burn_pp_per_h: 0.60, in_flight: 1,
         projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
         runs_out_at: null, runs_out_before_reset_s: null,
         resets_at: "2026-12-22T19:20:00Z", resets_in_s: 302400,
@@ -1447,26 +1438,23 @@ function mkSection(creditsLeft) {
   };
 }
 
-// Readable balance renders formatted "<balance> credits left" and appears in aria-label.
+// Readable balance renders formatted "<balance> credits" in the Prepaid credit cell.
 const okHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs);
-assert.match(okHtml, /pace-credits is-ok">1,250\.5 credits left<\/span>/);
-assert.match(okHtml, /aria-label="[^"]*1,250\.5 credits left/);
-// Only Codex a (not Codex b with status=none) renders a pace-credits pill.
-assert.equal((okHtml.match(/class="pace-credits /g) || []).length, 1);
+assert.match(okHtml, /1,250\.5 credits/);
 
-// Zero balance renders "0 credits left" with is-empty class.
+// Zero balance renders "0 credits" with bad class and non-colour ⚠ mark.
 const zeroHtml = api.renderBriefPace(mkSection({status: "ok", balance: 0, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs);
-assert.match(zeroHtml, /pace-credits is-empty">0 credits left<\/span>/);
+assert.match(zeroHtml, /⚠ 0 credits/);
 
-// Unreadable / missing balance renders "credits left: unknown", never a guessed number.
+// Unreadable / missing balance renders "not measured", never a guessed number or 0.
 const unkHtml = api.renderBriefPace(mkSection({status: "unknown", balance: null, unit: "credits", reason: "balance_not_read"}), {receivedAt: nowMs}, nowMs);
-assert.match(unkHtml, /pace-credits is-unknown">credits left: unknown<\/span>/);
-assert.doesNotMatch(unkHtml, /\b0 credits left/);
+assert.match(unkHtml, /not measured/);
+assert.doesNotMatch(unkHtml, /\b0 credits/);
 
-// Client-side stale aging withholds the numeric credit balance and renders "credits left: unknown".
+// Client-side stale aging withholds the numeric credit balance and marks it stale.
 const staleHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs + 1000 * 1000);
-assert.match(staleHtml, /pace-credits is-unknown">credits left: unknown<\/span>/);
-assert.doesNotMatch(staleHtml, /1,250\.5 credits left/);
+assert.match(staleHtml, /⚠ stale/);
+assert.doesNotMatch(staleHtml, /1,250\.5 credits/);
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(js_path), str(index_path)],
@@ -1955,7 +1943,7 @@ const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").t
 
 const idxAfter = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>'));
 const idxInline = idxAfter.slice(idxAfter.indexOf("<script>") + 8);
-const {renderBriefPace, renderPaceFiveHour, formatPaceTimeLeft} = new Function("Machinery", idxInline.slice(0, idxInline.indexOf("\nconst FOLD_PANELS = {")) + "\nreturn {renderBriefPace, renderPaceFiveHour, formatPaceTimeLeft};")(Machinery);
+const {renderBriefPace} = new Function("Machinery", idxInline.slice(0, idxInline.indexOf("\nconst FOLD_PANELS = {")) + "\nreturn {renderBriefPace};")(Machinery);
 
 const subsAfter = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>'));
 const subsInline = subsAfter.slice(subsAfter.indexOf("<script>") + 8);
@@ -1966,30 +1954,24 @@ const overviewText = stripTags(overviewOut);
 const subsOut = renderUsage(input.subs, input.budget, null);
 const subsText = stripTags(subsOut);
 
-const expectedResetA = "resets Sat 26 Dec, 21:51 UTC · in 1 day 5 h";
-const expectedResetB = "resets Thu 31 Dec, 13:44 UTC · in 5 days 21 h";
+const expectedResetA = "Sat 26 Dec, 21:51 UTC in 1 d 5 h";
+const expectedResetB = "Thu 31 Dec, 13:44 UTC in 5 d 21 h";
 assert.ok(overviewText.includes(expectedResetA), overviewText);
 assert.ok(subsText.includes(expectedResetA), subsText);
 assert.ok(overviewText.includes(expectedResetB), overviewText);
 assert.ok(subsText.includes(expectedResetB), subsText);
-assert.ok(overviewText.includes("37% used · even 37%"), overviewText);
-assert.ok(subsText.includes("target 37% used"), subsText);
-assert.ok(overviewText.includes("9% used · even 11%"), overviewText);
-assert.ok(subsText.includes("target 11% used"), subsText);
-assert.doesNotMatch(overviewOut, /5-hour|5h/i);
-// Blocking-only 5-hour edge cases and duration rounding boundaries
-assert.equal(renderPaceFiveHour({status: "ok", used_pct: 98.9, resets_at: "2026-12-25T17:31:00Z", reset_passed: false}, false, nowMs), "");
-assert.equal(renderPaceFiveHour({status: "ok", used_pct: 100.0, resets_at: "2026-12-25T17:31:00Z", reset_passed: true}, false, nowMs), "");
-assert.equal(renderPaceFiveHour({status: "ok", used_pct: 100.0, resets_at: "2026-12-25T16:50:00Z", reset_passed: false}, false, nowMs), "");
-assert.match(renderPaceFiveHour({status: "ok", used_pct: 99.0, resets_at: "2026-12-25T17:31:00Z", reset_passed: false}, false, nowMs), /5-hour limit reached, free again in 40 min/);
-assert.match(renderPaceFiveHour({status: "ok", used_pct: 100.0, resets_at: null, reset_passed: false}, false, nowMs), />5-hour limit reached</);
-assert.equal(formatPaceTimeLeft(30), "in 1 min");
-assert.equal(formatPaceTimeLeft(2400), "in 40 min");
-assert.equal(formatPaceTimeLeft(3600), "in 1 h");
-assert.equal(formatPaceTimeLeft(6060), "in 1 h 41 min");
-assert.equal(formatPaceTimeLeft(86400), "in 1 day");
-assert.equal(formatPaceTimeLeft(104400), "in 1 day 5 h");
-assert.equal(formatPaceTimeLeft(172800), "in 2 days");
+// Both pages render the exact same share-left and should-be-left numbers from the same shared table code.
+assert.ok(overviewText.includes("63% left should be 63%"), overviewText);
+assert.ok(subsText.includes("63% left should be 63%"), subsText);
+assert.ok(overviewText.includes("91% left should be 89%"), overviewText);
+assert.ok(subsText.includes("91% left should be 89%"), subsText);
+assert.equal(Machinery.formatAccountTimeLeft(30), "in 1 m");
+assert.equal(Machinery.formatAccountTimeLeft(2400), "in 40 m");
+assert.equal(Machinery.formatAccountTimeLeft(3600), "in 1 h");
+assert.equal(Machinery.formatAccountTimeLeft(6060), "in 1 h 41 m");
+assert.equal(Machinery.formatAccountTimeLeft(86400), "in 1 d");
+assert.equal(Machinery.formatAccountTimeLeft(104400), "in 1 d 5 h");
+assert.equal(Machinery.formatAccountTimeLeft(172800), "in 2 d");
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
@@ -2029,3 +2011,294 @@ def test_early_reset_with_moved_reset_date_or_five_hour_block_keeps_even_pace(mo
     assert states["agy:gemini"]["status"] == "near_cap" and states["agy:gemini"]["pace_reason"] == "session_used_up"
     assert states["agy:gemini"]["window_start_source"] == "early_reset"
     assert states["agy:gemini"]["target_used_pct"] == pace_row["target_used_pct"] == expected
+
+
+def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches_subscriptions_table(
+    tmp_path, monkeypatch,
+):
+    """Defect class (#3608): /api/monitor/brief/v1 omits plan end, peer-server sign-ins, or Google AI plan a/b
+    prepaid credits, leaks stale credit balances across snapshot aging, or renders different numbers between
+    /machinery and /subscriptions."""
+    from lu_machinery.api import ai_accounts, state_helpers
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    _write_multi_account_fixture(tmp_path, monkeypatch, now=now)
+    # Attach a peer server sign-in on Codex a alongside main.
+    with account_logins._lock:
+        snap = dict(account_logins._snapshot or {})
+        snap["servers"] = [
+            {
+                "server": "host-peer",
+                "account": "Codex a",
+                "logged_in": True,
+                "expires_at": _iso(now + timedelta(days=9)),
+                "reason_code": None,
+            },
+            {
+                "server": "host-peer",
+                "account": "AGY b",
+                "logged_in": False,
+                "expires_at": None,
+                "reason_code": None,
+            },
+        ]
+        account_logins._snapshot = snap
+
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx)
+    local = _local_client(app)
+    # Cold ai_accounts cache (F3): brief.pace still emits unmeasured Google AI plan a/b rows (never 'none' or omitted).
+    cold_pace = local.get("/api/monitor/brief/v1").json()["pace"]
+    cold_credits = {c["id"]: c for c in cold_pace.get("credit_pools") or []}
+    assert "gemini:a:api_credit" in cold_credits and cold_credits["gemini:a:api_credit"]["left"]["value"] is None
+    assert "gemini:b:api_credit" in cold_credits and cold_credits["gemini:b:api_credit"]["left"]["value"] is None
+
+    # Seed cached ai_accounts local state (with Google AI plan a measured and b unmeasured) — zero live probes.
+    valid_day = (now + timedelta(days=6)).strftime("%Y-%m-%d")
+    expected_end = (now + timedelta(days=7)).strftime("%Y-%m-%d")
+    state_helpers.cache_set(
+        state_helpers.ctx_scoped_ttl_key(ctx, ai_accounts._SCHEMA),
+        {
+            "observed_at": _iso(now - timedelta(seconds=30)),
+            "credit_models": {},
+            "credits": {},
+            "gemini": {
+                "a": {
+                    "usage_usd": 36.28,
+                    "estimated_remaining_usd": 63.72,
+                    "valid_until": valid_day,
+                    "fetched_at": _iso(now - timedelta(seconds=30)),
+                    "starts_on": "2026-12-11",
+                },
+                "b": {
+                    "usage_usd": None,
+                    "estimated_remaining_usd": None,
+                    "valid_until": valid_day,
+                    "fetched_at": _iso(now - timedelta(seconds=30)),
+                },
+            },
+        },
+    )
+
+    brief = local.get("/api/monitor/brief/v1")
+    assert brief.status_code == 200
+    pace = brief.json()["pace"]
+
+    by_pool = {a["pool"]: a for a in pace["accounts"]}
+    assert "plan" in by_pool["codex:a"]
+    assert by_pool["codex:a"]["sign_in"]["servers"] == [
+        {
+            "server": "host-peer",
+            "logged_in": True,
+            "expires_at": _iso(now + timedelta(days=9)),
+            "reason_code": None,
+        },
+    ]
+    credits_by_id = {c["id"]: c for c in pace.get("credit_pools") or []}
+    assert credits_by_id["gemini:a:api_credit"]["left"]["value"] == 63.72
+    assert credits_by_id["gemini:a:api_credit"]["expires_at"]["value"].startswith(expected_end)
+    assert credits_by_id["gemini:b:api_credit"]["left"]["value"] is None
+    assert credits_by_id["gemini:b:api_credit"]["expires_at"]["value"].startswith(expected_end)
+
+    # Stale snapshot aging withdraws verdict and credit_pools balances (AC-05).
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
+    now_ts = time.time()
+    writer.write_snapshot(
+        key="state:pace:v1",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(pace, separators=(",", ":")).encode("utf-8"),
+        collected_at=now_ts - 1200.0,
+        observed_at=now_ts - 1260.0,
+        stale_after_s=900.0,
+        unavailable=False,
+        headers={},
+    )
+    writer.close()
+    monkeypatch.setenv(snapshot_store.SNAPSHOT_MODE_ENV, "snapshot")
+    monkeypatch.setenv(snapshot_store.SNAPSHOT_COLLECTOR_ENV, "external")
+    aged = _local_client(api_main.create_app(ctx)).get("/api/state/pace/v1").json()
+    assert all(a["verdict"] == "unknown" for a in aged["accounts"])
+    aged_credits = {c["id"]: c for c in aged.get("credit_pools") or []}
+    assert aged_credits["gemini:a:api_credit"]["left"]["value"] is None
+    assert all(
+        item["sign_in"]["status"] == "unknown" and item["sign_in"]["logged_in"] is None
+        for item in aged.get("other_server_sign_ins") or []
+    )
+
+    # Cross-page parity (AC-03): /machinery and /subscriptions render the exact same table rows and numbers
+    # through the real served _public_routing_budget projection.
+    monkeypatch.delenv(snapshot_store.SNAPSHOT_MODE_ENV, raising=False)
+    monkeypatch.delenv(snapshot_store.SNAPSHOT_COLLECTOR_ENV, raising=False)
+    subs_snap = subscriptions.subscriptions_snapshot(now=now)
+    pace_cfg = subscriptions.pace_config_or_none()
+    states = subscriptions.pool_statuses(subs_snap, config=pace_cfg, now=now, readings=subscriptions.READINGS)
+    rb_pools_raw = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, None, now=now)
+    rb_pools = state_router._public_routing_budget({"pools": rb_pools_raw})["pools"]
+    public_logins = state_router._cached_public_logins(now)
+    dashboards = machinery_path("api/dashboards")
+    node_code = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require(process.argv[1]);
+const idxHtml = fs.readFileSync(process.argv[2], "utf8");
+const subsHtml = fs.readFileSync(process.argv[3], "utf8");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const nowMs = Date.parse(input.now);
+Date.now = () => nowMs;
+const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+const extractTableRows = html => {
+  const tableMatch = html.match(/<table class="acct-table">[\s\S]*?<\/table>/);
+  assert.ok(tableMatch, "expected shared acct-table");
+  return [...tableMatch[0].matchAll(/<tr class="acct-row[^"]*" data-pool="([^"]*)">([\s\S]*?)<\/tr>/g)].map(m => ({
+    pool: m[1],
+    cells: [...m[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
+  }));
+};
+const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
+const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
+const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
+const {renderUsage} = new Function("Machinery", subsInline + "\nreturn {renderUsage};")(Machinery);
+
+const briefOut = renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs);
+const subsOut = renderUsage(input.subs, {diagnostics: {stale: false}, pools: input.rb_pools}, input.logins, {credit_pools: input.pace.credit_pools}, nowMs);
+const briefRows = extractTableRows(briefOut);
+const subsRows = extractTableRows(subsOut);
+assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
+for (let i = 0; i < briefRows.length; i += 1) {
+  // Compare all 10 substantive columns: Account, Verdict, Weekly left, Reset, Speed, Agents, 5-hour, Credit, Plan, Sign-in.
+  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
+  }
+}
+const codexA = briefRows.find(r => r.pool === "codex:a");
+assert.ok(codexA.cells[9].includes("main · ") && codexA.cells[9].includes("host-peer · "), codexA.cells[9]);
+const peerOnly = briefRows.find(r => r.cells[0] === "AGY b");
+assert.ok(peerOnly && peerOnly.cells[9].includes("host-peer · SIGNED OUT"), JSON.stringify(peerOnly));
+const gemA = briefRows.find(r => r.pool === "gemini:a:api_credit");
+const gemB = briefRows.find(r => r.pool === "gemini:b:api_credit");
+assert.ok(gemA.cells[7].includes("$63.72 USD"), gemA.cells[7]);
+assert.ok(gemB.cells[7].includes("not measured"), gemB.cells[7]);
+"""
+    res = subprocess.run(
+        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
+        input=json.dumps({
+            "now": _iso(now),
+            "pace": pace,
+            "subs": subs_snap,
+            "rb_pools": rb_pools,
+            "logins": public_logins,
+        }),
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_cross_page_parity_under_84h_claude_target_held_5h_and_free_resets(monkeypatch):
+    """Defect class (PR #3612 F1/F4): _public_routing_budget strips central verdict/weekly target fields,
+    causing /machinery and /subscriptions to disagree during Claude's first 84h, drop the held line on /machinery,
+    or hide available free limit resets."""
+    now = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    claude_reset = now + timedelta(hours=126)  # 42h into a 168h week => weekly even-pace = 25% used (75% left)
+    codex_reset = now + timedelta(hours=96)
+    readings = subscriptions.PaceReadings(lambda pool: [
+        (16.0 if pool.startswith("claude:") else 30.0, claude_reset if pool.startswith("claude:") else codex_reset, now - timedelta(hours=2)),
+        (20.0 if pool.startswith("claude:") else 34.0, claude_reset if pool.startswith("claude:") else codex_reset, now),
+    ])
+    claude_a = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 20.0, "resets_at": _iso(claude_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 15.0, "resets_at": _iso(now + timedelta(hours=3)), "window_minutes": 300},
+        },
+    }, now, provider="claude")
+    claude_b = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 20.0, "resets_at": _iso(claude_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 100.0, "resets_at": _iso(now + timedelta(hours=2)), "window_minutes": 300},
+        },
+    }, now, provider="claude")
+    codex_a = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 34.0, "resets_at": _iso(codex_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 20.0, "resets_at": _iso(now + timedelta(hours=4)), "window_minutes": 300},
+        },
+    }, now, provider="codex")
+    codex_a["banked_resets"] = {
+        "status": "ok",
+        "source": "provider",
+        "count": 2,
+        "items": [{"kind": "reset", "count": 2, "expires_on": "2027-01-14"}],
+    }
+    subs_snap = {
+        "generated_at": _iso(now),
+        "stale_after_s": 900,
+        "providers": [
+            {"provider": "claude", "label": "Claude", "accounts": [
+                {"account": "Claude a", **claude_a},
+                {"account": "Claude b", **claude_b},
+            ]},
+            {"provider": "codex", "label": "Codex", "accounts": [
+                {"account": "Codex a", **codex_a},
+            ]},
+        ],
+    }
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: False)
+    config = subscriptions.read_pace_config()  # shipped pool_pace.yaml with deplete_within_hours: 84 for Claude
+    states = subscriptions.pool_statuses(subs_snap, plans={}, config=config, now=now, readings=readings)
+    in_flight = {"claude:a": 1, "claude:b": 0, "codex:a": 2}
+    pace = state_router.build_pace_snapshot(
+        now=now, snapshot=subs_snap, config=config, pool_states=states,
+        logins={"state": "ok", "accounts": [], "servers": []}, in_flight_by_pool=in_flight,
+    )
+    rb_pools_raw = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, in_flight, now=now)
+    rb_pools = {
+        k: v for k, v in state_router._public_routing_budget({"pools": rb_pools_raw})["pools"].items()
+        if k in in_flight
+    }
+
+    dashboards = machinery_path("api/dashboards")
+    node_code = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require(process.argv[1]);
+const idxHtml = fs.readFileSync(process.argv[2], "utf8");
+const subsHtml = fs.readFileSync(process.argv[3], "utf8");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const nowMs = Date.parse(input.now);
+Date.now = () => nowMs;
+const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+const extractTableRows = html => {
+  const m = html.match(/<table class="acct-table">[\s\S]*?<\/table>/);
+  assert.ok(m, "expected shared acct-table");
+  return [...m[0].matchAll(/<tr class="acct-row[^"]*" data-pool="([^"]*)">([\s\S]*?)<\/tr>/g)].map(r => ({
+    pool: r[1],
+    cells: [...r[2].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(c => stripTags(c[1])),
+  }));
+};
+const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
+const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
+const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
+const {renderUsage} = new Function("Machinery", subsInline + "\nreturn {renderUsage};")(Machinery);
+
+const briefRows = extractTableRows(renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs));
+const subsRows = extractTableRows(renderUsage(input.subs, {diagnostics: {stale: false}, pools: input.rb_pools}, {state: "ok", accounts: [], servers: []}, null, nowMs));
+assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
+for (let i = 0; i < briefRows.length; i += 1) {
+  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
+  }
+}
+const claudeA = briefRows.find(r => r.pool === "claude:a");
+const claudeB = briefRows.find(r => r.pool === "claude:b");
+const codexA = briefRows.find(r => r.pool === "codex:a");
+assert.ok(claudeA.cells[2].includes("80% left should be 75%"), claudeA.cells[2]);
+assert.ok(claudeB.cells[1].includes("held: 5-hour window used up"), claudeB.cells[1]);
+assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.cells[3]);
+"""
+    res = subprocess.run(
+        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
+        input=json.dumps({"now": _iso(now), "pace": pace, "subs": subs_snap, "rb_pools": rb_pools}),
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert res.returncode == 0, res.stderr

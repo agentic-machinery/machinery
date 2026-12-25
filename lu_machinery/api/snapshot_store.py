@@ -1736,7 +1736,9 @@ def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
                   or (None if "forecast" in row else "recent_use_unknown"))
         if reason is not None:
             changed = True
-            row.update(status="unknown", status_reason="stale_reading" if reason == "stale" else reason, exhausted=False,
+            row.update(verdict="unknown", verdict_label="unknown", projected_expire_pct=None,
+                       required_burn_pp_per_h=None, held_by_line=False, full_speed=False,
+                       status="unknown", status_reason="stale_reading" if reason == "stale" else reason, exhausted=False,
                        burn_pp_per_h=None, affordable_pp_per_h=None, headroom_pp_per_h=None, headroom_workers=None,
                        projected_at_reset_pct=None, projected_unused_pct=None, runs_out_at=None, runs_out_before_reset_s=None,
                        forecast=subscriptions._headroom("unknown", reason)["text"])
@@ -1877,6 +1879,14 @@ def _apply_dynamic_aging(
                     continue
                 row = dict(item)
                 row.update(
+                    verdict="unknown",
+                    verdict_label="unknown",
+                    projected_expire_pct=None,
+                    required_burn_pp_per_h=None,
+                    held_by_line=False,
+                    full_speed=False,
+                    routing_held_reason=None,
+                    reset_credits=None,
                     status="unknown",
                     status_reason="stale_reading",
                     exhausted=False,
@@ -1927,6 +1937,38 @@ def _apply_dynamic_aging(
                 row["reading"] = rd
                 withdrawn_accounts.append(row)
             data["accounts"] = withdrawn_accounts
+        if isinstance(data.get("credit_pools"), list):
+            withdrawn_credits: list[dict[str, Any]] = []
+            for entry in data["credit_pools"]:
+                if not isinstance(entry, dict):
+                    continue
+                cp = dict(entry)
+                for fig_key in ("left", "spent"):
+                    fig = cp.get(fig_key)
+                    if isinstance(fig, dict):
+                        aged_fig = dict(fig)
+                        aged_fig["value"] = None
+                        aged_fig["source"] = "unknown"
+                        if isinstance(aged_fig.get("age_s"), (int, float)):
+                            aged_fig["age_s"] = round(float(aged_fig["age_s"]) + max(0.0, now - record.collected_at), 1)
+                        cp[fig_key] = aged_fig
+                withdrawn_credits.append(cp)
+            data["credit_pools"] = withdrawn_credits
+        if isinstance(data.get("other_server_sign_ins"), list):
+            data["other_server_sign_ins"] = [
+                {
+                    **item,
+                    "sign_in": {
+                        "status": "unknown",
+                        "logged_in": None,
+                        "expires_at": None,
+                        "problem": False,
+                        "reason": "stale_reading",
+                    },
+                }
+                for item in data["other_server_sign_ins"]
+                if isinstance(item, dict)
+            ]
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), True
 
