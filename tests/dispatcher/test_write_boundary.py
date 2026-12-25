@@ -2984,29 +2984,41 @@ from lu_machinery.ops.verify_pages import _LoopbackWebSocket
 
 deadline = time.monotonic() + 60
 socket = _LoopbackWebSocket(os.environ["LU_PAGE_BROWSER_CDP"], deadline=deadline)
+loaded = set()
+
+def receive():
+    reply = json.loads(socket.recv_text(deadline=deadline))
+    # A load can arrive before the navigate reply. Keep it by loader so about:blank
+    # or the previous width cannot satisfy the wait for the next document.
+    if reply.get("method") == "Page.lifecycleEvent" and reply["params"]["name"] == "load":
+        loaded.add(reply["params"]["loaderId"])
+    return reply
 
 def call(method, params, session=None):
     socket.send_text(json.dumps({"id": 1, "method": method, "params": params, **({"sessionId": session} if session else {})}),
                      deadline=deadline)
-    while (reply := json.loads(socket.recv_text(deadline=deadline))).get("id") != 1:
+    while (reply := receive()).get("id") != 1:
         pass
+    assert "error" not in reply, (method, reply["error"])
     return reply["result"]
 
-def read(url, width, expression, ready):
-    target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
-    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
-    call("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
-    call("Page.navigate", {"url": url}, session)
-    value = None
-    while not ready(value):
-        assert time.monotonic() < deadline, value
-        value = call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session)["result"].get("value")
-    return value
+target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
+session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+call("Page.enable", {}, session)
+call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
 
-site = os.environ["LU_PAGE_BROWSER_URL"]
+def title(width):
+    call("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+    nav = call("Page.navigate", {"url": os.environ["LU_PAGE_BROWSER_URL"]}, session)
+    assert "errorText" not in nav, nav
+    while nav["loaderId"] not in loaded:
+        receive()
+    return call("Runtime.evaluate", {"expression": "document.title"}, session)["result"]["value"]
+
 print("PAGES", json.dumps({
-    "titles": [read(site, width, "document.title", lambda value: str(value).startswith("built-")) for width in (390, 1440)],
-    "private": [read("file://" + path, 800, "document.body && document.body.innerText", bool) for path in sys.argv[2:]],
+    "titles": [title(width) for width in (390, 1440)],
+    # Check Chrome's navigation failure directly. A readable file could itself contain the error text.
+    "private": [call("Page.navigate", {"url": "file://" + path}, session).get("errorText", "") for path in sys.argv[2:]],
 }))
 """
 # System paths that every review sandbox hides: local installations and the host's own configuration.
@@ -3031,7 +3043,7 @@ def test_read_only_worker_checks_a_built_page_at_both_widths_in_the_sandboxed_br
     assert code == 0, output.err[-2000:]
     pages = json.loads(next(line for line in output.out.splitlines() if line.startswith("PAGES")).removeprefix("PAGES "))
     assert pages["titles"] == ["built-390", "built-1440"]
-    assert ["ERR_FILE_NOT_FOUND" in text for text in pages["private"]] == [True] * (1 + len(_HIDDEN_SYSTEM)), pages["private"]
+    assert pages["private"] == ["net::ERR_FILE_NOT_FOUND"] * (1 + len(_HIDDEN_SYSTEM))
     assert [(entry["verb"], entry["returncode"]) for entry in receipt["broker"]] == [("page-browser", 0)] * 2
 
 

@@ -330,6 +330,8 @@ def _field_ok(name: str, value: object) -> bool:
         return False  # a null optional member is the event schema's decision (validate_event), never a valid value
     if name == "ticket":
         return ticket_reference(value) is not None
+    if name == "page":
+        return page_reference(value) is not None
     if name == "never_started_reason":
         return isinstance(value, str) and value in _start_refusals()
     if name in {"agent", "model", "effort", "mode", "repo"}:
@@ -553,7 +555,7 @@ def _claude_request_fields(record: Mapping[str, Any]) -> dict[str, Any]:
 # live children an orchestrator turn handed on, and ``settle_cause`` the typed cause of the settlement (#1780).
 # ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
-                        "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
+                        "page", "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "delivery_merges", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
                         "settle_cause", "timeout_code", "codex_exec_rejection_reasons", "review_author_span_id",
                         *CLAUDE_REQUEST_FIELDS, *REFUSAL_FIELDS, "invalid_fields")
@@ -562,7 +564,7 @@ _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mod
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     SETTLEMENT_EVENT: (("task_id", "run_nonce", "status"), _SETTLEMENT_OPTIONAL),
     REVIEW_EVENT: (("task_id", "run_nonce", "repo", "pr", "reviewed_sha", "review_round", "verdict"),
-                   ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id", "ticket",
+                   ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id", "ticket", "page",
                     "review_author_span_id")),
     CI_EVENT: (("repo", "pr", "pr_head_sha", "ci_binding", "conclusion", "ownership"),
                ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links",
@@ -647,6 +649,17 @@ def validate_event(event: object) -> str | None:
 
 # A member whose shape depends on the event type: a merge-group candidate names a list of PRs, every other event one.
 _EVENT_FIELD_CHECKS: dict[tuple[str, str], Callable[[object], bool]] = {(MERGE_GROUP_EVENT, "pr"): _pr_list_ok}
+
+
+_PAGE_REF = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}/[a-z0-9][a-z0-9_-]{0,127}$")
+
+
+def page_reference(value: object) -> str | None:
+    """A bounded content page label ``<kind>/<slug>`` (e.g. ``bio/oleksa-dovbush``)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if _PAGE_REF.fullmatch(cleaned) else None
 
 
 def ticket_reference(value: object, *, repository: str | None = None) -> str | None:
@@ -1408,6 +1421,7 @@ def review_round_event(record: Mapping[str, Any], *, pr: int, reviewed_sha: str,
         "task_id": record.get("task_id"), "run_nonce": record.get("run_nonce"), "repo": record.get("repo"), "pr": pr,
         "reviewed_sha": reviewed_sha, "review_round": review_round, "verdict": verdict,
         "ticket": ticket_reference(record.get("ticket")),
+        "page": page_reference(record.get("page")),
     }
     private = visibility != PUBLIC
     for name in _PARENT_FIELDS:

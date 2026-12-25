@@ -371,3 +371,32 @@ console.log('OK');
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "OK"
+
+
+def test_legacy_cli_private_github_url_with_no_issue_link_is_withheld() -> None:
+    url = "https://github.com/org/private-ops/pull/42"
+    row = _item("C-0001", summary=f"Investigate {url}")
+    row.update(alias=url, missing=f"Check {url}")
+    payload = _sample_cli_payload([row])
+    for repos in (_repos(), None):
+        result = owner_orders_router._parse_cli_payload(payload, repos, None)
+        assert result is not None
+        assert result[3][0]["summary_withheld"]
+        assert "private-ops" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("covered", [True, False])
+def test_partial_multi_repo_snapshot_cannot_prove_all_linked_issues_closed(covered: bool) -> None:
+    repos = _repos()
+    repos["other"] = FleetRepo(key="other", github="org/other", local_name="other", role="public-code")
+    first = repos["machinery"].github
+    snap = planning.IssueSnapshot(
+        public=frozenset({first, "org/other"} if covered else {first}), aliases={}, issues={},
+        dependencies={}, unresolved=frozenset(), repositories_read=1, complete_repos=frozenset({first}),
+    )
+    payload = _sample_cli_payload([_item("C-0001", issues=["machinery#1", "other#2"])])
+    result = owner_orders_router._parse_cli_payload(payload, repos, snap)
+    assert result is not None
+    item = result[3][0]
+    assert item["issue_state"] == "unverified"
+    assert "closed_without_evidence" not in item["red_flags"]
