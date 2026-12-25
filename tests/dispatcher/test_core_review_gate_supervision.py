@@ -228,6 +228,17 @@ def _cursor_correction_replay(first, corrected, stderr):
     return worker._receipt_failure(record, reply(json.dumps(corrected)), lock=lock)
 
 
+@pytest.mark.parametrize(("provider", "corrected"), [
+    ("gemini-a", False), ("gemini-b", False), ("deepseek", True), (None, True)])
+def test_a_gemini_api_review_gets_no_second_launch_for_its_format(rejected_findings, provider, corrected):
+    """Defect class (#3162): a second launch corrects the reply's format, and its receipt and token count replace
+    the model proof and the cost of the review itself."""
+    record = {"schema_version": 2, "require_review_verdict": True, "review_profile": "code", "agent": "opencode",
+              "provider": provider}
+    reply = "The review is finished.\n" + json.dumps({**rejected_findings, "extra": 1}) + "\nVERDICT: CHANGES_REQUESTED"
+    assert (worker._format_correction(record, reply, 0) is not None) is corrected
+
+
 @pytest.fixture
 def rejected_findings():
     return {

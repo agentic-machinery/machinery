@@ -198,6 +198,20 @@ review_scheduler:
       quota_limit: 1
       credential_limit: 1
       capacity_weight: 1.0
+    opencode:
+      # #3162: Neon on the Gemini API credit, in the read-only write boundary; its host relay attests the served model.
+      formal_review_eligible: true
+      models:
+      - {role: legacy_reviewers, seat: google_api_credit}
+      participant: opencode
+      adapter_transport: native_opencode
+      catalog_transport: opencode
+      sealed_executable: lu_machinery/dispatch.py
+      quota_bucket: gemini-api
+      credential_bucket: gemini-api
+      quota_limit: 2
+      credential_limit: 2
+      capacity_weight: 1.0
     agy:
       # #10073: direct exact-head worktree review; no parent ACP MCP dependency.
       formal_review_eligible: true
@@ -944,12 +958,13 @@ models:
   gemini-4-neon:
     routing_wire_ids:
       agy: gemini-4-neon-high
+      opencode: gemini-4-neon-high
     family: google
     tier: frontier_authority
     lifecycle: active
     runtime_model_ids: [gemini-4-neon-low, gemini-4-neon-medium, gemini-4-neon-xhigh]
     roles: [orchestration, architecture, implementation, agentic_coding, advisory, standard_review, long_context_review, critical_review, ukrainian_review]
-    transports: [agy]
+    transports: [agy, opencode]
     strengths: [listed_agy_selector, one_million_token_context, four_thinking_levels]
     weaknesses: [provider_listing_is_not_qualification]
     notes: >-
@@ -1555,6 +1570,9 @@ review_candidates:
   claude-opus-5-6: {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: candidate}
   gemini-4-neon-high: {role: legacy_reviewers, seat: google_bounded, route_name: native, field: candidate}
   gemini-4-neon-high-b: {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: candidate}
+  # On no ladder: the resolver offers these only when both AGY pools are spent (#3162).
+  gemini-4-neon-high-api-a: {role: legacy_reviewers, seat: google_api_credit, route_name: api_a, field: candidate}
+  gemini-4-neon-high-api-b: {role: legacy_reviewers, seat: google_api_credit, route_name: api_b, field: candidate}
 
 # Fleet-comms stream orchestrator seats (#5512 / #4707 / #5703). These lanes may own a
 # cold-start loop (prioritize → delegate → CF → merge-in-lane).
@@ -1851,6 +1869,32 @@ seats:
         transport: agy
         effort: high
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high
+  # Neon on the Gemini API credit of each Google account (#3162): a review seat only, never the council's.
+  google_api_credit:
+    model_id: gemini-4-neon
+    bindings:
+    - legacy_review_candidate
+    priority: 100
+    decision_reference: issue:#3162
+    routes:
+      api_a:
+        legacy_name: gemini-4-neon-high-api-a
+        transport_fallback_for: gemini-4-neon-high
+        review_profiles: [code, infra, ukrainian]
+        capabilities: [code_review]
+        route: opencode
+        transport: opencode
+        effort: high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent opencode --provider gemini-a --model {wire_id} --effort high
+      api_b:
+        legacy_name: gemini-4-neon-high-api-b
+        transport_fallback_for: gemini-4-neon-high
+        review_profiles: [code, infra, ukrainian]
+        capabilities: [code_review]
+        route: opencode
+        transport: opencode
+        effort: high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent opencode --provider gemini-b --model {wire_id} --effort high
 roles:
   routine_mechanical:
     seat: mechanical_worker

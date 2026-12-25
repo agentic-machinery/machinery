@@ -93,7 +93,7 @@ _REVIEW_FIELDS = {
     },
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
         "agent", "model", "effort", "job_kind", "review_task", "dry_run", "no_queue", "hard_timeout",
-        "silence_timeout", *_ACCOUNT_FLAGS,
+        "silence_timeout", *_ACCOUNT_FLAGS, "provider",
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
     "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
@@ -533,7 +533,7 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
     if verb == "review-finding":
         _token(request.get("label"))
     for key in ("agent", "model", "effort", "job_kind", "review_task", "finding", "label", "author_model",
-                "first_seat_model", *_ACCOUNT_FLAGS):
+                "first_seat_model", *_ACCOUNT_FLAGS, "provider"):
         if key in request:
             _token(request[key])
     for key in ("repo", "branch"):
@@ -1051,7 +1051,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
                     body = data.decode("utf-8")
                 except UnicodeDecodeError:
                     raise Refused("relay_review_brief_invalid") from None
-                _resolve_local_dispatch(request, record, repo, repository, number, head, digest)
+                _require_resolved_route(request, record, repo, repository, number, head, digest)
+            elif "provider" in request:  # it names the account that pays: only the resolver chooses one (#3162)
+                _require_resolved_route(
+                    request, record, repo, repository, number, head, hashlib.sha256(body.encode()).hexdigest())
             return _dispatch_review(request, record, body, repo, number, head, branch)
         if verb == "review-budget":
             args = ["--repository", repository, "--pr", str(number)]
@@ -1114,7 +1117,7 @@ def review_brief_bytes(task: str, name: str) -> bytes:
     return data
 
 
-def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any], repo: str, repository: str,
+def _require_resolved_route(request: Mapping[str, Any], record: Mapping[str, Any], repo: str, repository: str,
                             pr: int, head: str, brief_sha256: str) -> None:
     """Use the same resolver as direct review-loop and fence dispatch to its exact route."""
     from lu_machinery.dispatcher import cli
@@ -1136,7 +1139,8 @@ def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any
             raise Refused("relay_review_resolution_unavailable")
         picked = vars(cli.build_parser().parse_args(words[words.index("dispatch"):]))
         # Claude's resolver judges the account in the request, even when the catalog invocation omits that flag.
-        return (all(picked[key] == request.get(key) for key in ("agent", "model", "effort", "codex_account", "agy_account"))
+        return (all(picked[key] == request.get(key) for key in (
+                    "agent", "model", "effort", "codex_account", "agy_account", "provider"))
                 and picked["claude_account"] in (None, request.get("claude_account")))
 
     if not any(picks(seat) for seat in seats):
@@ -1291,7 +1295,8 @@ def _dispatch_review(
     argv = ["dispatch", "--mode=read-only", "--worktree", "--require-review-verdict", "--review-mode=cross_family",
             f"--repo={repo}", f"--pr={pr}", f"--pinned-head={head}", f"--branch={branch}", f"--review-author-model={model}",
             f"--review-profile={request['profile']}", f"--prompt={body}"]
-    for key in ("agent", "model", "effort", "job_kind", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
+    for key in ("agent", "model", "effort", "job_kind", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
+                "provider"):
         if key in request:
             argv.append(f"--{key.replace('_', '-')}={request[key]}")
     for key in ("owned_path", "subject_seat", "subject_family"):

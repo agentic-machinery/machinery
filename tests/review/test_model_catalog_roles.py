@@ -532,7 +532,8 @@ def test_profile_exclusion_on_one_route_cannot_borrow_the_other_routes_eligibili
 
     default = REVIEW_CANDIDATES["gemini-4-neon-high"]
     _replace_review_candidate(monkeypatch, replace(default, review_profiles=frozenset({"ukrainian"})))
-    neon = {name: seat for name, seat in REVIEW_CANDIDATES.items() if seat.concrete_model == "gemini-4-neon"}
+    neon = {name: seat for name, seat in REVIEW_CANDIDATES.items()
+            if (seat.concrete_model, seat.route) == ("gemini-4-neon", "agy")}
     assert {name: invocation_agy_account(seat.invocation) for name, seat in neon.items()} == {
         "gemini-4-neon-high": "a", "gemini-4-neon-high-b": "b",
     }

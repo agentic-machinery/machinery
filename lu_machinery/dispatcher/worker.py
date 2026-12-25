@@ -2770,9 +2770,13 @@ def _format_correction(record: dict, text: str | None, launches: int) -> tuple[b
     """A second launch after the receipt gate refuses a schemaless code review.
 
     Schema-capable providers fail closed on their own schema check. An ambiguous
-    reply is not rewritten into one verdict. One launch is the limit.
+    reply is not rewritten into one verdict. One launch is the limit. A Gemini API review gets none: the second
+    launch's receipt and usage would replace the review's own model proof and cost (#3162).
     """
-    if launches >= 1 or record.get("require_review_verdict") is not True:
+    from lu_machinery.dispatcher.providers.opencode import is_gemini_endpoint
+
+    if (launches >= 1 or record.get("require_review_verdict") is not True
+            or is_gemini_endpoint(record.get("provider"))):
         return None
     if not text or not text.strip():
         return None

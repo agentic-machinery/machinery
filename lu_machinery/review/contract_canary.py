@@ -86,14 +86,19 @@ def touches_contract(paths: Iterable[str]) -> bool:
 
 
 def _formal_candidates() -> dict[str, list[Any]]:
-    """Formal-review candidates by route, from the authoritative catalog."""
+    """Formal-review candidates by route, from the authoritative catalog.
+
+    A declared transport fallback is no route of its own here: its model is proven on the route it stands in for,
+    and a canary on it would draw the paid credit it exists to spare (#3162). Its reply handling stays unproven.
+    """
     from lu_machinery.review.model_catalog import load_model_catalog
     from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES
 
     models = load_model_catalog()["models"]
     routes: dict[str, list[Any]] = {}
     for candidate in REVIEW_CANDIDATES.values():
-        if candidate.formal_review_eligible and models[candidate.concrete_model].get("lifecycle") == "active":
+        if (candidate.formal_review_eligible and candidate.transport_fallback_for is None
+                and models[candidate.concrete_model].get("lifecycle") == "active"):
             routes.setdefault(candidate.route, []).append(candidate)
     return routes
 

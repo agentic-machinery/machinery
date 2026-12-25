@@ -51,6 +51,7 @@ _BOUNDARY_SEATS: dict[str, str] = {
     f"{_MACHINERY}/dispatcher/claude_review_shell": "claude",
     f"{_MACHINERY}/agent_runtime/claude_acp_exec.sh": "claude",
     f"{_MACHINERY}/agent_runtime/deepseek_admission.py": "deepseek",
+    f"{_MACHINERY}/dispatcher/gemini_api_relay.py": "deepseek",
     f"{_MACHINERY}/agent_runtime/grok_hook_bridge.py": "grok",
     f"{_MACHINERY}/agent_runtime/grok_reviewer_permissions.py": "grok",
     f"{_MACHINERY}/hooks/apply_grok_hook_profile.py": "grok",
@@ -113,7 +114,8 @@ def _matches_cursor(candidate: _SeatCandidate) -> bool:
 def _matches_deepseek(candidate: _SeatCandidate) -> bool:
     name = candidate.name.casefold()
     model = candidate.concrete_model.casefold()
-    return candidate.route.casefold() == "deepseek" or name.startswith("deepseek") or model.startswith("deepseek")
+    # The seat of the OpenCode harness: its provider also runs Neon on the Gemini API (#3162).
+    return candidate.route.casefold() in {"deepseek", "opencode"} or name.startswith("deepseek") or model.startswith("deepseek")
 
 
 def _matches_glm(candidate: _SeatCandidate) -> bool:

@@ -16,6 +16,7 @@ from shlex import join as shell_join
 from shlex import split as shell_split
 from typing import Any
 
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 from lu_machinery.review.model_catalog import (
     CATALOG_SCHEMA_VERSIONS,
     VALID_CODEX_EFFORTS,
@@ -109,6 +110,20 @@ def invocation_agy_account(invocation: str, *, resolve_default: bool = False) ->
     if resolve_default:
         return resolve_dispatch_agy_account(None)[0]
     return DEFAULT_AGY_ACCOUNT
+
+
+def invocation_provider(invocation: str) -> str | None:
+    """The one ``--provider`` an OpenCode dispatch invocation names, or None; it selects the billed account."""
+    tokens = shell_split(invocation)
+    names = [
+        value if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
+        for index, token in enumerate(tokens)
+        for flag, separator, value in (token.partition("="),)
+        if flag == "--provider"
+    ]
+    if len(names) > 1:
+        raise ModelCatalogError("OpenCode route requires one provider")
+    return names[0] if names else None
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -288,6 +303,8 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
             elif route["route"] == "agy":
                 # Each AGY account is its own route identity (#2356: a Neon route pinned to account b).
                 account = invocation_agy_account(expanded["invocation"])
+            elif route["route"] == GEMINI_API_ROUTE:
+                account = invocation_provider(expanded["invocation"])  # each provider name bills its own account
             identity = (model_id, route["route"], transport, account)
             if identity in identities:
                 raise ModelCatalogError("seats contain duplicate expanded routes")
@@ -580,6 +597,9 @@ def _resolve_role(
             if account != DEFAULT_AGY_ACCOUNT:
                 # A bound AGY account reads only its own pool row, never account a's agy/gemini aliases.
                 keys = [route.get("legacy_name"), agy_pool(account, model_id)]
+        elif route["route"] == GEMINI_API_ROUTE:
+            # The lane named after the harness is DeepSeek's and the family's is AGY's: neither is this seat's health.
+            keys = [route.get("legacy_name")]
         health_key = next((key for key in keys if key in normalized), None)
         observed = normalized.get(health_key)
         if health is not None and model_id in normalized:

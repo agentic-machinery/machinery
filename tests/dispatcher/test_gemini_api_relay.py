@@ -2,10 +2,12 @@
 
 import asyncio
 import datetime
+import hashlib
 import http.server
 import ipaddress
 import json
 import os
+import shlex
 import socket
 import ssl
 import threading
@@ -16,8 +18,10 @@ import pytest
 
 from lu_machinery.dispatcher import gemini_api_relay as relay
 from lu_machinery.dispatcher import write_boundary
+from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
 from tests.dispatcher.test_write_boundary import _run
 from tests.dispatcher.test_write_boundary import primary as primary
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 KEY = "fixture-relay-credential-0123456789"
 BODY = json.dumps({"contents": [{"role": "user", "parts": [{"text": "PROMPT-CONTENT"}]}]}).encode()
@@ -485,6 +489,40 @@ def test_the_run_settles_on_the_relays_evidence(primary, google, tmp_path, capfd
     summary, refusal = write_boundary.verify(task_file, "wb-test")
     assert summary["gemini_api"]["model_versions"] == [version]
     assert (refusal and refusal.partition(":")[0]) == code
+
+
+@pytest.mark.parametrize(("profile", "kept"), [("ukrainian", True), ("code", False)])
+def test_a_ukrainian_reviews_sources_calls_are_captured_on_the_host(
+    primary, google, tmp_path, monkeypatch, configured_roots, protocol_server, profile, kept,
+):
+    """Defect class: a Ukrainian review on this route leaves only a count of its Sources calls, so no claim in its
+    verdict can be checked against what Sources answered."""
+    from lu_machinery.dispatcher import agy_sandbox, store
+
+    nonce, sources_relay = "a" * 32, agy_sandbox.SourcesRelay
+    record = {"task_id": "wb-test", "agent": "opencode", "run_nonce": nonce, "review_profile": profile}
+    monkeypatch.setattr(store, "read", lambda task_id, **_: record)
+    # The stand-in Sources server answers over HTTP, as the peer tunnel does.
+    monkeypatch.setattr(agy_sandbox, "SourcesRelay", lambda *args, **kw: sources_relay(*args, **{**kw, "placed": True}))
+    capture = write_boundary.sources_capture_path(primary[2].parent, "wb-test", nonce)
+    capture.parent.mkdir(exist_ok=True)
+    calls = [
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "opencode", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "verify_word", "arguments": {"word": "щодня"}}},
+    ]
+    script = f"printf '%s\\n' {shlex.join(map(json.dumps, calls))} | {shlex.join(write_boundary.sources_command())}"
+    code, receipt = _run(primary, script, *_relay_flags(_key_file(Path(os.environ["HOME"]) / ".gemini-fixture")))
+    assert code == 0 and receipt["sources"]["tools"] == {"verify_word": 1}, receipt
+    if not kept:
+        assert "capture_sha256" not in receipt["sources"] and not capture.exists()
+        return
+    kept_calls = capture.read_bytes()
+    assert hashlib.sha256(kept_calls).hexdigest() == receipt["sources"]["capture_sha256"]
+    [call] = map(json.loads, kept_calls.splitlines())
+    assert (call["tool"], call["arguments"]) == ("verify_word", {"word": "щодня"})
 
 
 @pytest.mark.parametrize("place", ["worktree", "primary", "loose", "missing", "visible", "visible-binding"])

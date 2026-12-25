@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -940,9 +941,10 @@ def test_gemini_endpoint_refuses_after_the_credit_validity_ends(gemini_bound):
 
 @pytest.mark.parametrize("options", [
     {"research_role": "advisory"}, {"advisory_role": "bounded_advisory_envelope"}, {"research_role": "exploration"},
+    {"research_role": "review", "review_profile": "infra", "risk": "critical", "require_review_verdict": "True"},
 ])
-def test_gemini_read_only_run_reads_and_advises_without_its_key(spec, gemini_bound, options, monkeypatch, tmp_path):
-    """Defect classes (#3162): advice or reading by Neon is refused on the credit route, the read-only run is
+def test_gemini_read_only_run_reads_advises_and_reviews_without_its_key(spec, gemini_bound, options, monkeypatch, tmp_path):
+    """Defect classes (#3162): advice, reading or review by Neon is refused on the credit route, the read-only run is
     handed the key, the key file's path or a saved OpenCode login instead of the host relay's address, or its
     OpenCode, which finds no model list in the view, does not know the model."""
     login = tmp_path / "home" / ".local" / "share" / "opencode" / "auth.json"
@@ -974,14 +976,33 @@ def test_gemini_read_only_run_reads_and_advises_without_its_key(spec, gemini_bou
         write_boundary.launcher(run, invocation, tmp_path / "oc.json", placement_launch=1, placement_state=tmp_path)
 
 
-@pytest.mark.parametrize("options", [
-    {"review_profile": "infra"}, {"risk": "critical"}, {"require_review_verdict": "True"},
-    {"research_role": "review"}, {"research_role": "orchestration"},
-])
-def test_gemini_read_only_run_refuses_review_of_record_and_driving(spec, gemini_bound, options):
-    """Defect class: admitting read-only advice also admits a review of record or a driver on the credit route."""
+def test_the_review_seats_order_runs_with_their_own_account_and_effort(spec, gemini_bound):
+    """Defect class (#3162): a reviewer seat's invocation drops its declared effort or names an account this
+    provider does not serve, so the review the resolver offers cannot start or thinks less than declared."""
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    catalog = load_model_catalog()
+    seat = catalog["seats"]["google_api_credit"]
+    wire_id = catalog["models"][seat["model_id"]]["routing_wire_ids"]["opencode"]
+    providers = []
+    for route in seat["routes"].values():
+        order = shlex.split(route["invocation"].format(wire_id=wire_id))
+        flags = dict(zip(order[order.index("--agent")::2], order[order.index("--agent") + 1::2], strict=True))
+        run = replace(_gemini_spec(spec, mode="read-only"), provider=flags["--provider"], model=flags["--model"],
+                      effort=flags["--effort"], options={"review_profile": "code", "risk": "critical"})
+        argv = opencode.build(run, {}).argv
+        assert argv[argv.index("--variant") + 1] == route["effort"]
+        providers.append(flags["--provider"])
+    assert providers == ["gemini-a", "gemini-b"]
+
+
+def test_gemini_read_only_run_refuses_driving(spec, gemini_bound):
+    """Defect class: admitting read-only advice and review also admits a driver on the credit route, or refuses it
+    only after its worktree and record exist."""
+    driver = replace(_gemini_spec(spec, mode="read-only"), options={"research_role": "orchestration"})
     with pytest.raises(ValueError, match="gemini_api_role_refused"):
-        opencode.build(replace(_gemini_spec(spec, mode="read-only"), options=options), {})
+        opencode.build(driver, {})
+    assert opencode.endpoint_refusal(driver.provider, spec=driver).startswith("gemini_api_role_refused")
 
 
 def test_gemini_read_only_admission_refuses_a_key_the_view_would_show(spec, gemini_bound):
@@ -1158,6 +1179,19 @@ def test_gemini_credit_reads_live_runs_written_before_the_reading(gemini_bound):
     os.utime(gemini_bound.tasks / "live.json", (old, old))
     row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
     assert (row["balance_probe_state"], row["estimated_remaining_usd"]) == ("ok", 100.0)
+
+
+def test_the_meter_counts_a_review_as_it_counts_an_author_run(gemini_bound):
+    """Defect class (#3162): a read-only review spends the credit and the estimate does not fall."""
+    from lu_machinery.fleet import prepaid_status
+
+    left = []
+    for name, options in {"author": {"mode": "workspace-write"},
+                          "review": {"mode": "read-only", "review_profile": "code", "risk": "critical"}}.items():
+        _gemini_run(gemini_bound.tasks, name, datetime.now(UTC), **options)
+        left.append(prepaid_status.gemini_api_credit_estimate(
+            gemini_bound.tasks, now=datetime.now(UTC), account="a")["estimated_remaining_usd"])
+    assert left == [pytest.approx(93.85), pytest.approx(87.70)]
 
 
 @pytest.mark.parametrize("status", ["failed", "crashed", "timeout", "cancelled", "rate_limited"])

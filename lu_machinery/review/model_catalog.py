@@ -990,14 +990,14 @@ def validate_catalog(data: Any) -> dict[str, Any]:
                 raise ModelCatalogError(
                     f"review_candidates.{name}.transport_fallback_for must reference a primary transport of the same model"
                 )
-        if (models[model_id]["family"] == "google" or candidate.get("route") == "agy") and (
-            candidate.get("route") != "agy"
-            or transport_raw != "agy"
-            or models[model_id]["family"] not in {"google", "anthropic"}
+        from lu_machinery.review.family_exclusions import GEMINI_REVIEW_TRANSPORTS, GEMINI_ROUTE_REFUSAL
+
+        family = models[model_id]["family"]
+        pair = (candidate.get("route"), transport_raw)
+        if (family == "google" and pair not in GEMINI_REVIEW_TRANSPORTS) or (
+            pair[0] == "agy" and (transport_raw != "agy" or family not in {"google", "anthropic"})
         ):
-            raise ModelCatalogError(
-                f"review_candidates.{name}: Gemini code review requires the native AGY route (#10073)"
-            )
+            raise ModelCatalogError(f"review_candidates.{name}: {GEMINI_ROUTE_REFUSAL}")
         if models[model_id]["lifecycle"] not in {"active", "fallback"}:
             raise ModelCatalogError(f"review candidate {name!r} must reference an active or fallback model")
         _require_string(candidate.get("route"), f"review_candidates.{name}.route")
@@ -1694,9 +1694,9 @@ def retired_model_refusal(
 
 
 def agy_review_selector_refusal(model: str, model_id: str, spec: Mapping[str, Any]) -> str | None:
-    """An AGY-only review seat pins one wire selector, independent of runtime variant recognition."""
+    """A Gemini review seat pins one wire selector on AGY and the Gemini API, whatever variants the runtime knows."""
     wire_id = spec.get("routing_wire_ids", {}).get("agy")
-    if spec["transports"] == ["agy"] and wire_id and model not in (model_id, wire_id, *spec.get("aliases", ())):
+    if spec["transports"] and set(spec["transports"]) <= {"agy", "opencode"} and wire_id and model not in (model_id, wire_id, *spec.get("aliases", ())):
         return f"REVIEW_SELECTOR_REFUSED: {model!r} is not the pinned AGY review selector {wire_id!r}"
     return None
 

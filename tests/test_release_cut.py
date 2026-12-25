@@ -5008,6 +5008,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
     from lu_machinery.review import record_cf_verdict, reviewer_resolver
 
     neon_b = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    neon_api = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high-api-a"]
 
     state = tmp_path / "state"
     default_tasks = state / "batch_state" / "tasks"
@@ -5193,10 +5194,16 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
         "url": f"https://github.com/{slug}/pull/{pr_num}",
         "isCrossRepository": False,
     }
+    # Another account's OpenCode run is no review seat; the fresh dispatch keeps the resolver's own account (#3162).
+    unrecordable_cases.append((
+        "opencode-other-account-done", _base_record(stale_tid, agent="opencode", provider="deepseek"), approved_reply,
+    ))
+
     work = tmp_path / f"work-{fleet_key}"
     work.mkdir()
 
     for label, record, reply_text in unrecordable_cases:
+        seat = neon_api if label == "opencode-other-account-done" else neon_b
         case_tasks = tmp_path / f"tasks-{fleet_key}-{label}"
         case_tasks.mkdir()
         (case_tasks / f"{stale_tid}.json").write_text(json.dumps(record), encoding="utf-8")
@@ -5220,7 +5227,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             primary=checkout, alert=False, x_agent="claude/claude-opus-5-5",
         )
 
-        def fake_run(argv, *, _dispatches=dispatched, **kwargs):
+        def fake_run(argv, *, _dispatches=dispatched, _seat=seat, **kwargs):
             cmd = [str(part) for part in argv]
             if cmd[:3] == ["gh", "release", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(_wheel_release("0.1.100")), "")
@@ -5243,12 +5250,12 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                         requested_risk = cmd[cmd.index("--risk") + 1]
                         return subprocess.CompletedProcess(cmd, 0, json.dumps({
                             "selected": {
-                                "name": neon_b.name,
-                                "concrete_model": neon_b.concrete_model,
+                                "name": _seat.name,
+                                "concrete_model": _seat.concrete_model,
                                 "family": "google",
-                                "route": "agy",
-                                "transport": "agy",
-                                "invocation": neon_b.invocation,
+                                "route": _seat.route,
+                                "transport": _seat.transport,
+                                "invocation": _seat.invocation,
                                 "requires_silence_timeout": True,
                             },
                             "resolved_risk": requested_risk,
@@ -5275,11 +5282,12 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             )
         assert outcome.review_status == "dispatched", f"{kind}/{label}: expected fresh dispatch, got {outcome}"
         assert outcome.task_id == f"{stale_tid}-r2"
-        assert outcome.reviewer_agent == "agy"
+        assert outcome.reviewer_agent == seat.route
         assert outcome.reviewer_model == "gemini-4-neon"
         assert len(dispatched) == 1
         dispatch = dispatched[0]
-        assert dispatch[dispatch.index("--agy-account") + 1] == "b"
+        flag, account = ("--provider", "gemini-a") if seat is neon_api else ("--agy-account", "b")
+        assert dispatch[dispatch.index(flag) + 1] == account
 
     # Positive control: a genuinely recordable completed review IS returned as already_completed with 0 dispatches.
     good_tasks = tmp_path / f"tasks-{fleet_key}-recordable-done"
@@ -5320,6 +5328,25 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
     assert good_outcome.reviewer_agent == "agy"
     assert good_outcome.reviewer_model == "gemini-4-neon-high"
     assert good_outcome.reviewer_family == "google"
+    assert good_dispatches == []
+
+    # Defect class (#3162): the release forgets which account a Gemini API review ran on, takes its seat for
+    # unrecordable and orders the paid review again.
+    for status, reused in (("done", "already_completed"), ("running", "already_in_flight")):
+        api_tasks = tmp_path / f"tasks-{fleet_key}-gemini-api-{status}"
+        api_tasks.mkdir()
+        api_record = _base_record(stale_tid, status=status, agent="opencode", provider="gemini-a", write_boundary={
+            "status": "ran", "canary_passed": True, "gemini_api": {
+                "model": "gemini-4-neon", "answered": 1, "attested": 1, "model_versions": ["gemini-4-neon"]}})
+        del api_record["agy_account"]
+        (api_tasks / f"{stale_tid}.json").write_text(json.dumps(api_record), encoding="utf-8")
+        if status == "done":
+            (api_tasks / f"{stale_tid}.result").write_text(approved_reply, encoding="utf-8")
+        api_outcome = cut.start_release_pr_review(
+            repo_spec=fleet_key, pr_number=pr_num, kind=kind,
+            ownership_path=ownership_path, task_root=api_tasks,
+        )
+        assert (api_outcome.review_status, api_outcome.reviewer_agent) == (reused, "opencode")
     assert good_dispatches == []
 
     # Positive control (#2540 F4): Defect class: _existing_head_review calls _completion_refusal without carry_p2 and

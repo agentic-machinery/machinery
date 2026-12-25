@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -388,6 +389,33 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     assert {key: receipt[key] for key in ("task", "nonce", "verb", "pr", "head")} == {
         "task": TASK, "nonce": NONCE, "verb": "review-dispatch", "pr": 17, "head": HEAD,
     }
+
+
+@pytest.mark.parametrize(("chosen", "asked", "starts"), [
+    ("--agent opencode --provider gemini-a", "gemini-a", True), ("--agent opencode --provider gemini-b", "gemini-b", True),
+    ("--agent opencode --provider gemini-a", "gemini-b", False), ("--agent agy", "gemini-a", False),
+])
+def test_a_placed_worker_starts_a_paid_review_only_on_the_account_main_chose(
+    authority, tmp_path, monkeypatch, capsys, chosen, asked, starts,
+):
+    """Defect class (#3162): a worker on another server names a Gemini account itself, and main bills it although its
+    own resolver chose the other account or a subscription."""
+    seat = "--model gemini-4-neon-high --effort high"
+    resolved = Mock(return_value=(0, {"selected": {"invocation": f"dispatch {chosen} {seat}"}}))
+    monkeypatch.setattr(closeout_cli, "resolve_placed_pr", resolved)
+    monkeypatch.setattr(peer_relay, "_configure_authority_host_context", lambda _code: None)
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+    started = []
+    monkeypatch.setattr(cli, "_dispatch", lambda args, _submission=None: started.append((args.agent, args.provider)) or 0)
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD, "repo": "machinery",
+        "branch": BRANCH, "agent": "opencode", "provider": asked, "model": "gemini-4-neon-high", "effort": "high",
+        "profile": "infra", "risk": "critical",
+    }
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief"))
+    output = capsys.readouterr().out
+    assert (code, started) == ((0, [("opencode", asked)]) if starts else (3, [])), output
+    assert starts or json.loads(output)["error"] == "relay_review_route_changed"
 
 
 @pytest.mark.parametrize("knows_nonce", [True, False])
