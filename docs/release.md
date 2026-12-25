@@ -615,15 +615,21 @@ does these steps in order:
      `DISPATCH_RELEASE_HOLD_S` before it stops it. The canary removes its
      own hold when it returns. Every dispatcher honours the hold until
      its recorded `expires_at`, at most 3600 s after `created_at`. The
-     record decides, not each dispatcher's own setting, so a dead cut's hold
-     ends on its own and all launches agree on when. An unreadable hold file
-     has no expiry to trust: it refuses launches (`release_hold_unreadable`)
-     only until it is `DISPATCH_RELEASE_HOLD_S` old. A second canary cannot
+     record decides, not each dispatcher's own setting. The hold ends
+     earlier, at the next start, when the process that wrote it is proven
+     dead: the record names that process with its start time and process
+     namespace, and the process is gone or its number now belongs to
+     another one. When that cannot be known, the hold lasts until its
+     expiry: a record from an older release without `owner_identity`, a
+     dispatcher in another process namespace, or unreadable process data.
+     An unreadable hold file has no expiry to trust: it refuses launches
+     (`release_hold_unreadable`) only until it is `DISPATCH_RELEASE_HOLD_S` old. A second canary cannot
      replace another run's hold while that run's process is alive and the
-     hold has not expired; it stops with `release_hold_active`. A dead
-     owner's hold can be replaced once it is `DISPATCH_RELEASE_HOLD_S` old
-     by the new canary's setting. The hold only works when the host's installed
-     dispatcher includes this admission check: fleet launches go through
+     hold has not expired; it stops with `release_hold_active`. It replaces
+     the hold of an owner proven dead at once. If only the process number is
+     missing, without that proof, it can replace the hold once it is
+     `DISPATCH_RELEASE_HOLD_S` old by the new canary's setting. The hold
+     only works when the host's installed dispatcher includes this admission check: fleet launches go through
      the installed release, not the candidate.
 
    Every outcome of this step except a pass stops the cut before the tag, so
