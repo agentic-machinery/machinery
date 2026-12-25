@@ -1,0 +1,478 @@
+"""Tests for GET /api/state/seat/v1?seat=<name> (Part A PR 2, AC-02, #3584)."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from lu_machinery.api import (
+    delegate_router,
+    fleet_router,
+    fleet_workers_router,
+    git_hygiene_router,
+    journal_router,
+    page_life_router,
+    seat_view,
+    subscriptions,
+    telemetry_router,
+)
+from lu_machinery.api.main import create_app
+from lu_machinery.api.monitor_context import MonitorContext, fixture_context
+from lu_machinery.api.state_helpers import cache_set, ctx_scoped_ttl_key
+from lu_machinery.control_plane import storage
+
+_NOW = datetime(2026, 12, 25, 17, 39, tzinfo=UTC)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _seed_comms_db(root: Path) -> Path:
+    db = root / "comms.sqlite3"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "CREATE TABLE authority_deliveries "
+            "(delivery_id TEXT, message_id TEXT, recipient TEXT, state TEXT, created_at TEXT)"
+        )
+        conn.execute("CREATE TABLE comms_messages (message_id TEXT, sender TEXT, kind TEXT)")
+        conn.executemany(
+            "INSERT INTO authority_deliveries VALUES (?, ?, ?, ?, ?)",
+            [
+                ("d1", "message_" + "a" * 32, "claude-cto", "queued", _iso(_NOW - timedelta(minutes=8))),
+                ("d2", "message_" + "b" * 32, "claude-cto", "running", _iso(_NOW - timedelta(minutes=3))),
+                ("d3", "message_" + "c" * 32, "claude-cto", "acknowledged", _iso(_NOW - timedelta(minutes=20))),
+                ("d4", "message_" + "d" * 32, "codex-infra", "queued", _iso(_NOW - timedelta(minutes=5))),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO comms_messages VALUES (?, ?, ?)",
+            [
+                ("message_" + "a" * 32, "cto-central1", "question"),
+                ("message_" + "b" * 32, "codex-infra", "message"),
+                ("message_" + "c" * 32, "old-sender", "question"),
+                ("message_" + "d" * 32, "claude-cto", "message"),
+            ],
+        )
+        conn.commit()
+    return db
+
+
+def _seed_all_sources(ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Populate every stored Monitor reader for deterministic, sub-second seat-view tests."""
+    # 1. Accounts (unified verdicts at 25 Dec 2026 17:39 UTC)
+    from tests.dispatcher.test_pool_pace import _dec25_snapshot_and_readings
+
+    monkeypatch.setattr(seat_view, "_utc_now", lambda: _NOW)
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: True)
+    snap, readings = _dec25_snapshot_and_readings()
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: snap)
+    monkeypatch.setattr(subscriptions, "READINGS", readings)
+
+    # 2. Inbox (read-only SQLite)
+    comms_root = tmp_path / "batch_state" / "fleet-comms" / "v1"
+    comms_root.mkdir(parents=True, exist_ok=True)
+    _seed_comms_db(comms_root)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(comms_root))
+    monkeypatch.setattr(storage, "resolve_authority", lambda _store: storage.Authority.SQLITE)
+
+    # 3. Tasks (running, queued, just_ended)
+    running_payload = {
+        "readable": True,
+        "complete": True,
+        "queue_readable": True,
+        "unseen_servers": [],
+        "server_reports": [],
+        "total": 2,
+        "waiting": 1,
+        "items": [
+            {
+                "task_id": "cto-central1",
+                "state": "working",
+                "agent": "agy",
+                "model": "gemini-4-neon-high",
+                "repository": "machinery",
+                "title": "Seat view",
+                "server": "host-peer",
+                "started_at": _iso(_NOW - timedelta(minutes=20)),
+                "limits": [],
+                "depth": 0,
+            },
+            {
+                "task_id": "codex-infra-1",
+                "state": "working",
+                "agent": "codex",
+                "model": "gpt-6.2-sol",
+                "repository": "machinery",
+                "title": "Infra job",
+                "server": "main",
+                "started_at": _iso(_NOW - timedelta(minutes=10)),
+                "limits": [],
+                "depth": 0,
+            },
+            {
+                "task_id": "cto-queued-1",
+                "state": "waiting",
+                "agent": "claude",
+                "model": "claude-opus-5-6",
+                "repository": "machinery",
+                "title": "Queued job",
+                "server": None,
+                "started_at": _iso(_NOW - timedelta(minutes=2)),
+                "limits": ["load"],
+                "depth": 0,
+            },
+        ],
+    }
+    ended_payload = {
+        "readable": True,
+        "complete": True,
+        "read_at": _iso(_NOW),
+        "window_hours": 12,
+        "other_servers": [],
+        "total": 1,
+        "failed": 1,
+        "items": [
+            {
+                "task_id": "cto-ended-1",
+                "result": "failed",
+                "code": "timeout",
+                "agent": "codex",
+                "model": "gpt-6.2-sol",
+                "repository": "machinery",
+                "title": "Ended failure",
+                "ended_at": _iso(_NOW - timedelta(minutes=15)),
+            },
+            {
+                "task_id": "codex-infra-0",
+                "result": "finished",
+                "code": None,
+                "agent": "codex",
+                "model": "gpt-6.2-sol",
+                "repository": "machinery",
+                "title": "Infra done",
+                "ended_at": _iso(_NOW - timedelta(minutes=30)),
+            },
+        ],
+    }
+
+    def fake_stored_work(_ctx: MonitorContext, which: tuple[str]) -> tuple[dict[str, Any], float] | None:
+        if which == fleet_workers_router.RUNNING_WORK:
+            return running_payload, 5.0
+        if which == fleet_workers_router.ENDED_WORK:
+            return ended_payload, 5.0
+        return None
+
+    monkeypatch.setattr(fleet_workers_router, "stored_work", fake_stored_work)
+
+    class _FakeActive:
+        def read_stored(self, *, wake: bool = False) -> tuple[dict[str, Any], float]:
+            del wake
+            return (
+                {
+                    "tasks": [
+                        {"task_id": "cto-central1", "agent": "agy", "parent_task_id": "claude-cto"},
+                        {"task_id": "codex-infra-1", "agent": "codex", "parent_task_id": "codex-infra"},
+                    ],
+                    "live_by_server": {"main": 1, "host-peer": 1},
+                },
+                3.0,
+            )
+
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: _FakeActive())
+
+    # 4. Pull requests
+    pr_payload = {
+        "status": "ok",
+        "observed_at": _iso(_NOW - timedelta(seconds=20)),
+        "repositories": [
+            {
+                "key": "machinery",
+                "repository": "agentic-machinery/machinery",
+                "private": False,
+                "status": "ok",
+                "pull_requests": [
+                    {
+                        "number": 3590,
+                        "title": "Unify account verdicts",
+                        "url": "https://github.com/agentic-machinery/machinery/pull/3590",
+                        "task_reference": "cto-central1",
+                        "draft": False,
+                        "created_at": _iso(_NOW - timedelta(minutes=40)),
+                        "ci": "success",
+                        "review": "success",
+                        "merge_state": "clean",
+                        "queue": {"position": 2, "state": "queued"},
+                    },
+                    {
+                        "number": 3599,
+                        "title": "Infra fix",
+                        "url": "https://github.com/agentic-machinery/machinery/pull/3599",
+                        "task_reference": "codex-infra-1",
+                        "draft": False,
+                        "created_at": _iso(_NOW - timedelta(minutes=25)),
+                        "ci": "failure",
+                        "review": "pending",
+                        "merge_state": "blocked",
+                        "queue": None,
+                    },
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        git_hygiene_router,
+        "stored_pull_requests",
+        lambda _ctx, schedule_refresh=False: (pr_payload, 20.0),
+    )
+
+    # 5. Pages with missing steps
+    pages_snapshot = {
+        "availability": "ok",
+        "generated_at": _iso(_NOW - timedelta(seconds=30)),
+        "pages": {
+            "a1/lesson-01": {
+                "kind": "a1",
+                "kind_title": "A1 Course",
+                "slug": "lesson-01",
+                "title": "Lesson 1",
+                "url": "/a1/lesson-01",
+                "published": True,
+                "missing_steps": ["audio_check"],
+                "invalid_steps": [],
+                "attention_steps": ["audio_check"],
+                "missing_count": 1,
+                "invalid_count": 0,
+                "done_count": 3,
+                "total_steps": 4,
+                "next_action": "Record audio check",
+                "waiting_for": "owner",
+                "steps": [],
+            },
+            "a1/lesson-02": {
+                "kind": "a1",
+                "kind_title": "A1 Course",
+                "slug": "lesson-02",
+                "title": "Lesson 2",
+                "url": "/a1/lesson-02",
+                "published": True,
+                "missing_steps": [],
+                "invalid_steps": [],
+                "attention_steps": [],
+                "missing_count": 0,
+                "invalid_count": 0,
+                "done_count": 4,
+                "total_steps": 4,
+                "next_action": None,
+                "waiting_for": None,
+                "steps": [],
+            },
+        },
+    }
+    monkeypatch.setattr(
+        page_life_router,
+        "stored_snapshot",
+        lambda _ctx, schedule_refresh=False: (pages_snapshot, 30.0),
+    )
+
+    # 6. Owner questions
+    owner_payload = {
+        "availability": "available",
+        "observed_at": _iso(_NOW - timedelta(seconds=10)),
+        "as_of": _iso(_NOW - timedelta(seconds=10)),
+        "total": 1,
+        "items": [
+            {
+                "id": "ow-1",
+                "lane": "cto",
+                "what": "Approve rollout",
+                "since": _iso(_NOW - timedelta(hours=2)),
+                "blocks": {"public": [], "withheld_count": 0},
+                "links": [],
+            }
+        ],
+    }
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: owner_payload)
+
+    # 7. Servers (load and disk of both servers)
+    servers_payload = {
+        "availability": "ok",
+        "reason": None,
+        "generated_at": _iso(_NOW),
+        "result": {
+            "servers": [
+                {
+                    "server_key": "main",
+                    "label": "Main server",
+                    "source_job": "node",
+                    "host_id": "host-teacher",
+                    "scrape_state": "up",
+                    "observed_at": _iso(_NOW - timedelta(seconds=10)),
+                    "load_1m": 3.2,
+                    "load_5m": 2.8,
+                    "cpus": 16,
+                    "memory": {"total_bytes": 64_000_000_000, "avail_bytes": 32_000_000_000, "used_pct": 50.0},
+                    "disk_root": {"total_bytes": 500_000_000_000, "avail_bytes": 250_000_000_000, "used_pct": 50.0},
+                },
+                {
+                    "server_key": "second",
+                    "label": "Second server",
+                    "source_job": "node_remote",
+                    "host_id": "host-peer",
+                    "scrape_state": "up",
+                    "observed_at": _iso(_NOW - timedelta(seconds=12)),
+                    "load_1m": 1.6,
+                    "load_5m": 1.4,
+                    "cpus": 16,
+                    "memory": {"total_bytes": 64_000_000_000, "avail_bytes": 48_000_000_000, "used_pct": 25.0},
+                    "disk_root": {"total_bytes": 500_000_000_000, "avail_bytes": 350_000_000_000, "used_pct": 30.0},
+                },
+            ]
+        },
+    }
+    cache_set(ctx_scoped_ttl_key(ctx, "seat-view", "servers"), servers_payload)
+
+
+def test_seat_view_returns_all_seven_sections_under_one_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (AC-02, #3584): /api/state/seat/v1 omits a required section, disagrees with
+    pool_pace.account_verdict, or exceeds the 1-second latency budget."""
+    ctx = fixture_context(tmp_path)
+    _seed_all_sources(ctx, tmp_path, monkeypatch)
+    app = create_app(ctx, disable_background_loops=True)
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        t0 = time.monotonic()
+        resp = client.get("/api/state/seat/v1?seat=claude-cto")
+        elapsed = time.monotonic() - t0
+
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
+    assert elapsed < 1.0, f"seat view took {elapsed:.3f}s (>= 1s)"
+
+    data = resp.json()
+    assert data["schema"] == "state-seat.v1"
+    assert data["seat"] == "claude-cto"
+    assert data["elapsed_ms"] < 1000.0
+    assert data["unknown"] == []
+
+    # 1. Accounts: unified verdicts match 25 Dec 17:39 UTC replay.
+    accts = {row["pool"]: row for row in data["accounts"]["items"]}
+    assert accts["claude:b"]["verdict"] == "too_slow"
+    assert round(accts["claude:b"]["projected_expire_pct"]) == 31
+    assert accts["codex:b"]["verdict"] == "too_slow"
+    assert round(accts["codex:b"]["projected_expire_pct"]) == 13
+    assert accts["agy:gemini"]["verdict"] == "ok"
+    assert accts["agy:gemini"]["full_speed"] is True
+    assert accts["agy:gemini"]["held_by_line"] is False
+
+    # 2. Inbox: 2 unread (1 question from cto-central1, 1 message from codex-infra); acknowledged excluded.
+    assert data["inbox"]["state"] == "fresh"
+    assert data["inbox"]["unread_count"] == 2
+    assert data["inbox"]["questions_waiting"] == 1
+    assert data["inbox"]["waiting_senders"] == ["cto-central1", "codex-infra"]
+
+    # 3. Tasks: CTO sees fleet scope (2 running, 1 queued, 2 ended with 1 failed).
+    assert data["tasks"]["scope"] == "fleet"
+    assert data["tasks"]["counts"] == {"running": 2, "queued": 1, "just_ended": 2, "just_ended_failed": 1}
+
+    # 4. Pull requests: classified by waits_for, failing CI sorted before merge_queue.
+    prs = data["pull_requests"]["items"]
+    assert len(prs) == 2
+    assert prs[0]["number"] == 3599 and prs[0]["waits_for"] == "ci_fix"
+    assert prs[1]["number"] == 3590 and prs[1]["waits_for"] == "merge_queue"
+
+    # 5. Pages: only the page with missing steps is included.
+    assert data["pages"]["total_with_missing"] == 1
+    assert data["pages"]["items"][0]["slug"] == "lesson-01"
+    assert data["pages"]["items"][0]["missing_steps"] == ["audio_check"]
+
+    # 6. Owner questions
+    assert data["owner_questions"]["total"] == 1
+    assert data["owner_questions"]["items"][0]["id"] == "ow-1"
+
+    # 7. Servers: both main and second with load, disk, and live workers.
+    srvs = {s["server_key"]: s for s in data["servers"]["items"]}
+    assert set(srvs) == {"main", "second"}
+    assert srvs["main"]["load_1m"] == 3.2 and srvs["main"]["load_per_cpu"] == 0.2
+    assert srvs["main"]["disk_root"]["used_pct"] == 50.0 and srvs["main"]["live_workers"] == 1
+    assert srvs["second"]["load_1m"] == 1.6 and srvs["second"]["disk_root"]["used_pct"] == 30.0
+    assert srvs["second"]["live_workers"] == 1
+
+
+def test_seat_view_scopes_inbox_tasks_and_prs_to_non_cto_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3584): a non-CTO seat leaks other seats' tasks, PRs, or unread mail."""
+    ctx = fixture_context(tmp_path)
+    _seed_all_sources(ctx, tmp_path, monkeypatch)
+
+    data = seat_view.build_seat_view(ctx, seat="codex-infra", now=_NOW)
+    assert data["inbox"]["unread_count"] == 1
+    assert data["inbox"]["waiting_senders"] == ["claude-cto"]
+    assert data["tasks"]["scope"] == "seat"
+    assert [t["task_id"] for t in data["tasks"]["running"]] == ["codex-infra-1"]
+    assert data["tasks"]["queued"] == []
+    assert [t["task_id"] for t in data["tasks"]["just_ended"]] == ["codex-infra-0"]
+    assert data["pull_requests"]["scope"] == "seat"
+    assert [pr["number"] for pr in data["pull_requests"]["items"]] == [3599]
+
+
+def test_seat_view_marks_missing_and_failing_sources_unknown_without_breaking_other_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3584): a missing, unreadable, or crashing reader fabricates empty/zero
+    counts or crashes the whole seat-view response instead of marking only that section unknown."""
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: None)
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, schedule_refresh=False: None)
+    monkeypatch.setattr(page_life_router, "stored_snapshot", lambda _ctx, schedule_refresh=False: None)
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: None)
+    monkeypatch.setattr(telemetry_router, "_server_health_reading", lambda _ctx: {
+        "availability": "unknown", "reason": "prometheus_unreachable", "generated_at": _iso(_NOW), "result": {"servers": []},
+    })
+
+    def boom(_ctx: MonitorContext, **_kwargs: Any) -> Any:
+        raise RuntimeError("simulated db outage")
+
+    monkeypatch.setattr(fleet_router, "_read_connection", boom)
+
+    data = seat_view.build_seat_view(ctx, seat="claude-cto", now=_NOW)
+    assert data["inbox"]["state"] == "unknown"
+    assert "inbox_reader_failed:RuntimeError" in data["inbox"]["reason"]
+    assert data["tasks"]["state"] == "unknown" and data["tasks"]["counts"]["running"] is None
+    assert data["pull_requests"]["state"] == "unknown" and data["pull_requests"]["total"] is None
+    assert data["pages"]["state"] == "unknown" and data["pages"]["total_with_missing"] is None
+    assert data["owner_questions"]["state"] == "unknown" and data["owner_questions"]["total"] is None
+    assert data["servers"]["state"] == "unknown" and data["servers"]["reason"] == "prometheus_unreachable"
+    assert set(data["unknown"]) >= {"inbox", "tasks", "pull_requests", "pages", "owner_questions", "servers"}
+
+
+def test_seat_view_validates_seat_and_enforces_loopback_guard(tmp_path: Path) -> None:
+    """Defect class (#3584): missing/invalid seat returns 500 or forwarded remote request bypasses loopback guard."""
+    ctx = fixture_context(tmp_path)
+    app = create_app(ctx, disable_background_loops=True)
+
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/state/seat/v1").status_code == 400
+        assert client.get("/api/state/seat/v1?seat=../bad").status_code == 400
+        forwarded = client.get(
+            "/api/state/seat/v1?seat=claude-cto",
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert forwarded.status_code == 403
+
+
+def test_cto_cycle_doc_uses_seat_view_endpoint() -> None:
+    """Defect class (AC-02, #3584): CTO cycle instructions still omit /api/state/seat/v1."""
+    cycle = Path(__file__).resolve().parents[2] / "agents_extensions/shared/skills/cto/references/cycle.md"
+    text = cycle.read_text(encoding="utf-8")
+    assert "/api/state/seat/v1?seat=claude-cto" in text

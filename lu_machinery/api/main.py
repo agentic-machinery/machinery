@@ -134,6 +134,7 @@ from .rollover_router import collect_rollover_orient_data
 from .route_contracts import NAV_GROUPS, PAGE_CONTRACTS
 from .rules_router import router as rules_router
 from .runtime_router import router as runtime_router
+from .seat_view import router as seat_view_router
 from .session_router import router as session_router
 from .session_streams_router import router as session_streams_router
 from .snapshot_collector import CollectorSubprocess
@@ -2773,6 +2774,7 @@ def create_app(
     factory_app.include_router(owner_waits_router, prefix="/api/state/owner-waits/v1", tags=["state"])
     factory_app.include_router(owner_orders_router, prefix="/api/state/owner-orders/v1", tags=["state"])
     factory_app.include_router(page_life_router, prefix="/api/state", tags=["state"])
+    factory_app.include_router(seat_view_router, prefix="/api/state", tags=["state"])
     factory_app.include_router(knowledge_router, prefix="/api/knowledge", tags=["knowledge"])
     factory_app.include_router(rules_router, prefix="/api/rules", tags=["rules"])
     factory_app.include_router(runtime_router, prefix="/api/runtime")
