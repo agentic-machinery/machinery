@@ -66,11 +66,11 @@ class PriorNewsState:
     disposition: str | None = None
 
     @property
-    def is_dropped(self) -> bool:
+    def dropped(self) -> bool:
         return self.disposition == "dropped" or self.urgency == "dropped"
 
     @property
-    def is_judged(self) -> bool:
+    def judged(self) -> bool:
         return bool(self.judged_by) or self.disposition not in (None, "pending")
 
 
@@ -793,9 +793,9 @@ def _build_pending_entry(
     prior: PriorNewsState | None = None,
 ) -> dict[str, str]:
     summary = verdict.one_line_summary if verdict else item.title
-    if item.in_kev and prior is not None and (prior.is_dropped or prior.is_judged):
+    if item.in_kev and prior is not None and (prior.dropped or prior.judged):
         who = f" by {prior.judged_by}" if prior.judged_by else ""
-        if prior.is_dropped:
+        if prior.dropped:
             summary = f"New CISA KEV listing (previously judged dropped{who}; entry stays dropped): {summary}"
         else:
             prior_label = prior.urgency or prior.disposition or "reviewed"
@@ -849,7 +849,7 @@ def alert_cto_if_high(
 
     for item, verdict in high_items:
         prior = prior_states.get(item.event_key) if prior_states else None
-        is_kev_reraise = item.in_kev and prior is not None and (prior.is_dropped or prior.is_judged)
+        is_kev_reraise = item.in_kev and prior is not None and (prior.dropped or prior.judged)
         state_key = f"kev:{item.event_key}" if is_kev_reraise else item.event_key
         if state_key in alerted_keys:
             continue

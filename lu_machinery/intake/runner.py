@@ -254,14 +254,14 @@ def run_intake(
             # A key-only legacy listing allows an idempotent upsert without proving a new alert is due.
             exposures.append(item)
             continue
-        if prior.is_dropped:
+        if prior.dropped:
             # Dropped entries stay dropped in storage. Only a new KEV listing alerts once.
             if item.in_kev:
                 promotions.append(item)
             continue
         if prior.urgency == "urgent":
             continue
-        if prior.is_judged and not item.in_kev:
+        if prior.judged and not item.in_kev:
             # An entry a person set to daily is not raised by exposure alone.
             continue
         exposures.append(item)
