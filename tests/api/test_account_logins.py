@@ -323,7 +323,8 @@ def test_a_gemini_account_without_an_answer_is_unknown_and_only_a_long_silence_i
 
 
 def test_the_page_shows_account_b_of_gemini_its_own_sign_in(fleet):
-    """Defect class: account b's quota rows say that nobody reads their sign-in, or show the one of account a."""
+    """Defect class: account b's quota rows say that nobody reads their sign-in, show the one of account a, or hide the
+    second server's when main has no such account."""
     fleet.native["AGY b"] = {"logged_in": False}
     fleet.servers["peer-x"] = [_login(account="agy:a", ends_at=None), _login(account="agy:b", ends_at=None)]
     fleet.run()
@@ -334,6 +335,8 @@ for (const quota of ["Gemini", "Claude/GPT"]) {
   assert.match(shown(`AGY ${quota}`), /main · signed in.*peer-x · signed in/);
   assert.match(shown(`AGY b ${quota}`), /main · SIGNED OUT.*peer-x · signed in/);
 }
+logins.accounts = [];
+assert.match(shown("AGY b Gemini"), /^((?!main).)*peer-x · signed in/);
 """
     logins = runtime_router._public_logins({"state": "ok", **account_logins._snapshot}, {})
     result = subprocess.run(["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")), json.dumps(logins)],
