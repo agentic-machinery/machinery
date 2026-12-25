@@ -24,10 +24,11 @@ from lu_machinery.api.state_helpers import PeriodicSnapshot
 # so 90 s prevents false STALE between refreshes while flagging a stopped source in 1.5 min.
 WORKERS_SNAPSHOT_REFRESH_S = 5.0
 WORKERS_SNAPSHOT_STALE_AFTER_S = 90.0
-# Where the snapshot keeps ``running_work`` and ``ended_work``, whose titles are for the local-only brief. Not strings,
+# Where the snapshot keeps ``running_work``, ``ended_work`` and ``cloud_work``, whose titles are for the local-only brief. Not strings,
 # so no ``host_id`` query of the public route can name them.
 RUNNING_WORK = ("running_work",)
 ENDED_WORK = ("ended_work",)
+CLOUD_WORK = ("cloud_work",)
 
 
 def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
@@ -51,6 +52,7 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
                 host["age_s"] = snapshot.age_s
         workers_collect.reconcile_worker_counts(payload)
     payloads[RUNNING_WORK] = workers_collect.running_work(ctx)
+    payloads[CLOUD_WORK] = workers_collect.cloud_work(ctx)
     try:
         payloads[ENDED_WORK] = workers_collect.ended_work(ctx)
     except BlockingIOError:  # keep the last one, which has its own time
@@ -68,7 +70,7 @@ def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[Any, dict[str
 
 
 def stored_work(ctx: MonitorContext, which: tuple[str]) -> tuple[dict[str, Any], float] | None:
-    """The last reading under ``RUNNING_WORK`` or ``ENDED_WORK`` and its age, for the local-only brief; starts nothing."""
+    """The last reading under one of these three keys and its age, for the local-only brief; starts nothing."""
     stored = workers_snapshot(ctx).read_stored(wake=False)
     return None if stored is None or which not in stored[0] else (stored[0][which], stored[1])
 

@@ -599,6 +599,8 @@ signals:
       - {kind: ui_predicate, ref: "index.html:workName"}
       - {kind: ui_predicate, ref: "index.html:runningRow"}
       - {kind: ui_predicate, ref: "index.html:renderBriefRunning"}
+      - {kind: ui_predicate, ref: "index.html:cloudRow"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefCloud"}
       - {kind: ui_predicate, ref: "index.html:endedRow"}
       - {kind: ui_predicate, ref: "index.html:renderBriefEnded"}
       - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}

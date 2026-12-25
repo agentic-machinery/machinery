@@ -1679,3 +1679,25 @@ def test_monitor_brief_leads_with_a_codex_login_that_needs_a_person(tmp_path, mo
         other = brief(stored)
         assert (other["lead"]["kind"], other["blocked"]["sources"]["sign_ins"]["state"]) == ("owner_wait", state)
         assert ("Sign-ins" in [r["label"] for r in other["machinery"]["untrusted_readings"]]) is (state != "fresh")
+
+
+def test_monitor_brief_cloud_agents_say_unknown_and_withhold_an_unconfirmed_title(tmp_path, monkeypatch, clean_caches):
+    """Defect class: start records that nobody could read pass for no cloud agent at all, a branch reading looks younger
+    than it is, or a title of a repository that GitHub does not confirm as public is shown."""
+    from lu_machinery.api import fleet_workers_router
+
+    ctx = fixture_context(tmp_path)
+    assert orient_steering.build_brief(ctx, now=_NOW)["cloud"]["reason"] == "cloud_agents_not_read_yet"
+    row = {"task_id": "cloud-queue", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False,
+           "title_withheld": False, "state": "pushed", "seen_at": _NOW.isoformat(), "pr": None}
+    work = {"readable": True, "unreadable": 0, "branches_age_s": 960.0, "items": [row]}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.CLOUD_WORK else None)
+    held = orient_steering.build_brief(ctx, now=_NOW)["cloud"]
+    assert (held["state"], held["branches_age_s"], held["items"][0]["title"], held["items"][0]["title_withheld"]) == ("fresh", 964, None, True)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    assert orient_steering.build_brief(ctx, now=_NOW)["cloud"]["items"][0]["title"] == "Repair the queue"
+    work["unreadable"] = 1
+    assert orient_steering.build_brief(ctx, now=_NOW)["cloud"]["reason"] == "some_cloud_agents_unreadable"
+    work["readable"] = False
+    unread = orient_steering.build_brief(ctx, now=_NOW)["cloud"]
+    assert (unread["state"], unread["reason"], unread["items"]) == ("unknown", "cloud_agents_unreadable", [])

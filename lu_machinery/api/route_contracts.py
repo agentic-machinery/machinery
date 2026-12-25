@@ -649,7 +649,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "exact",
         "http",
         "Daily Monitor brief for the home page and agents: needs your answer, every running, starting and queued task "
-        "below the task that started it, what finished and failed in the past hours with the recorded code of a failure, blocked work, server-ranked limits running "
+        "below the task that started it, what finished and failed in the past hours with the recorded code of a failure, the last sign on GitHub of each recorded cloud agent, blocked work, server-ranked limits running "
         "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
         "failures, disk and untrusted readings), and zero-decision lead selection.",
         "Stored Monitor readings only: owner waits, the workers snapshot of the dispatch task store with the stored title "

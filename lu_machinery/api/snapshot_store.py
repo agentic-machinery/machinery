@@ -1749,7 +1749,7 @@ def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) 
 
     True when one was dropped.
     """
-    sections = [section for name in ("running", "ended") if isinstance(section := brief.get(name), dict)]
+    sections = [section for name in ("running", "ended", "cloud") if isinstance(section := brief.get(name), dict)]
     public = {key for key, _slug in confirmed}
     dropped = False
     for item in (row for section in sections for row in section.get("items") or ()):

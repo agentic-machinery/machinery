@@ -51,6 +51,7 @@ from lu_machinery.api.occupancy_local import (
 from lu_machinery.api.occupancy_sanitize import opaque_host_id, safe_field
 from lu_machinery.api.product_contribution import atlas_provider
 from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
+from lu_machinery.ci import cloud_agents
 from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES, collector_task_batch
 from lu_machinery.control_plane import storage
 from lu_machinery.dispatcher import placement, queue
@@ -1019,6 +1020,64 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         "total": sum(state != "gone" and state not in _QUEUED for state in states), "waiting": states.count("waiting"),
         "items": _below_their_starter({task_id: titled(item) for task_id, item in items.items()}),
     }
+
+
+def _pull_request_of(slug: object, branch: str, started: datetime) -> tuple[bool, dict[str, Any] | None]:
+    """Whether the pull requests of a repository were read in full, and the newest of one branch, open ones first.
+
+    One that was closed before the agent started belongs to earlier work on a branch of that name. They come from the index that the branch report keeps, which also knows a branch that a merge deleted.
+    """
+    with git_hygiene_router._pr_indexes_lock:
+        index = git_hygiene_router._pr_indexes.get(str(slug).lower())
+    if index is None:
+        return False, None
+    with index.state:
+        if not (index.ready and index.complete) or index.failure is not None:
+            return False, None  # a part of the list, or an old one, tells neither that a branch has one nor that it has none
+        rows = [
+            row for row in index.rows.values() if row["head_ref"] == branch
+            and (row["state"] == "open" or datetime.fromisoformat(row["updated_at"]) >= started)
+        ]
+    return True, max(rows, key=lambda row: (row["state"] == "open", row["number"]), default=None)
+
+
+def cloud_work(ctx: MonitorContext) -> dict[str, Any]:
+    """The cloud agents that were recorded at their start and have no merged or closed pull request yet.
+
+    No server of ours sees such an agent run, so ``state`` tells only its last sign: ``started`` (its branch has no
+    commit since), ``pushed`` (``seen_at`` is its last commit), ``in_review``, ``unread`` (its branch was not read) or
+    ``overdue`` (past its time limit). ``branches_age_s`` is the greatest age of a branch reading. Titles are for the
+    local-only brief, like those of :func:`running_work`.
+    """
+    now = datetime.now(UTC)
+    try:
+        records, unreadable = cloud_agents.recorded(now)
+    except OSError:
+        return {"readable": False, "unreadable": 0, "branches_age_s": None, "items": []}
+    shown, titled = _work_rows(), _titled(ctx)
+    items: list[dict[str, Any]] = []
+    oldest: float | None = None
+    for record in records:
+        stored = git_hygiene_router.stored_repo_leftovers(ctx, record["repository"])
+        report: dict[str, Any] = stored[0] if stored is not None and isinstance(stored[0], dict) else {}
+        pulls_read, pull = _pull_request_of(report.get("repository"), record["branch"], record["started_at"])
+        branches = report.get("remote_branches") if pulls_read else None
+        if pull is not None and pull["state"] != "open":
+            continue
+        started, seen = record["started_at"], None
+        if isinstance(branches, list):
+            oldest = max(oldest or 0.0, (stored[1] if stored is not None else 0.0) + git_hygiene_router.LEFTOVERS_GITHUB_REFRESH_S)
+            pushed = next((row["last_commit_at"] for row in branches if row["name"] == record["branch"]), None)
+            commit = panel_values.parse_iso_datetime(pushed)
+            seen = commit if commit is not None and commit > started else None  # an older one is where the branch began
+        state = "in_review" if pull is not None else "unread" if not isinstance(branches, list) else (
+            "overdue" if now > record["until"] else "pushed" if seen is not None else "started")
+        row = shown({"task_id": record["task_id"], "agent": "claude", "model": record["model"], "claude_account": record["account"],
+                     "repo": record["repository"], "started_at": started.isoformat()}, review=False)
+        # Its record alone says in plain words what it works on; it goes only to public repositories.
+        items.append({**titled({**row, "title": record["title"]}), "state": state, "seen_at": seen.isoformat() if seen is not None else None,
+                      "pr": pull["number"] if pull is not None else None})
+    return {"readable": True, "unreadable": unreadable, "branches_age_s": oldest, "items": items}
 
 
 _ENDED_WINDOW = timedelta(hours=12)  # not-a-parameter: what the page calls the past hours
