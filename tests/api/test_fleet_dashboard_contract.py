@@ -560,7 +560,7 @@ def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_
     html_files = sorted(p.name for p in dashboards_dir.glob("*.html"))
     expected_files = sorted(page.file for page in PAGE_CONTRACTS)
     assert html_files == expected_files, "Every dashboard HTML file must be registered in PAGE_CONTRACTS"
-    assert len(html_files) == 14
+    assert len(html_files) == 15
 
     for filename in html_files:
         text = (dashboards_dir / filename).read_text(encoding="utf-8")
@@ -584,7 +584,7 @@ def test_all_dashboard_pages_share_single_topbar_contract_and_highlight_current_
             f"{filename}: inline <style> must not override shared header styling"
         )
 
-    # Verify Machinery.mountTopBar renders the exact same 14 navigation links across every page URL and highlights only the active page.
+    # Verify Machinery.mountTopBar renders the exact same navigation links across every page URL and highlights only the active page.
     page_urls = [page.url for page in PAGE_CONTRACTS]
     node_out = subprocess.run(
         [
@@ -643,7 +643,7 @@ process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRend
         timeout=10,
     ).stdout
     summary = json.loads(node_out)
-    assert summary["count"] == 14
+    assert summary["count"] == 15
     assert set(summary["urls"]) == set(page_urls)
 
     # Defect class (mobile cascade): desktop header selector must not out-specify @media (max-width: 640px) header { position: static; }.

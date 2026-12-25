@@ -1,0 +1,159 @@
+"""The Monitor page "How each page was made": what a reader sees for each answer of the two page-life calls (#2805)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from lu_machinery.api.main import app
+from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
+
+_DASHBOARDS = machinery_path("api/dashboards")
+
+_PAGES = r"""
+const assert = require('node:assert/strict');
+const step = (id, status, extra = {}) => ({id, title: `Plan text of ${id}`, status, needs: [], who: [], ...extra});
+const act = (extra = {}) => ({id: 'run:x', step_id: 'sound', in_progress: false, needs_decision: false, starts_by_itself: true, ...extra});
+const site = (state, isPublic, merged = false) => ({plan: {state: 'planned'}, repository: {state: 'merged_published'},
+  public_site: {state, public: isPublic}, merged_not_public: merged});
+const page = (slug, extra = {}) => ({kind: 'a1', kind_title: 'A1 lessons', slug, title: slug, plan_status: 'planned',
+  places: site('public', true), steps: [step('write', 'done'), step('sound', 'missing', {reason: 'proof_file_missing'})],
+  attention_steps: ['sound'], next_action: act(), url: `/a1/${slug}/`, ...extra});
+const visible = html => html.replace(/<details[\s\S]*?<\/details>/g, '').replace(/<[^>]+>/g, ' ');
+const none = {kind: '', state: '', text: ''};
+"""
+
+
+def _run(tmp_path: Path, script: str) -> None:
+    html = (_DASHBOARDS / "pages.html").read_text(encoding="utf-8")
+    inline = html.split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
+    program = tmp_path / "page.cjs"
+    program.write_text(
+        f"const Machinery = require({json.dumps(str(_DASHBOARDS / 'machinery.js'))});\n{inline}\n{_PAGES}\n"
+        f"(async () => {{{script}}})().catch(error => {{ console.error(error); process.exit(1); }});\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(["node", str(program)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_list_puts_waiting_pages_first_and_names_the_three_kinds_of_gap(tmp_path: Path) -> None:
+    """Defect class: a page that waits sinks below complete ones, or a gap between plan, files and site is not visible."""
+    _run(tmp_path, r"""
+const pages = [
+  page('complete', {steps: [step('write', 'done')], attention_steps: [], next_action: null}),
+  page('no-files', {plan_status: 'planned_without_files', places: site('not_public', false), steps: [step('plan', 'next')],
+    attention_steps: [], next_action: act({step_id: 'plan'})}),
+  page('merged', {places: site('not_confirmed', false, true)}),
+  page('open'),
+  page('unplanned', {plan_status: 'unplanned_public', next_action: act({step_id: null, needs_decision: true, starts_by_itself: false,
+    decision_reason: 'unplanned_public_page'})}),
+];
+const html = renderList({pages}, none);
+const row = slug => visible(html.split(`page:a1/${slug}"`)[1].split('</li>')[0]);
+const order = [...html.matchAll(/page:a1\/([a-z-]+)"/g)].map(match => match[1]);
+assert.deepEqual(order, ['unplanned', 'open', 'merged', 'no-files', 'complete']);
+assert.match(row('unplanned'), /Not in the plan[\s\S]*add the page to the plan, or take it offline/);
+assert.match(row('open'), /Sound\. There is no record that this was done\. It starts by itself/);
+assert.match(row('merged'), /Merged, but not public/);
+assert.match(row('no-files'), /No files yet[\s\S]*First: Plan/);
+for (const [state, slug] of [['unplanned', 'unplanned'], ['hidden', 'merged'], ['planned', 'no-files'], ['decision', 'unplanned']]) {
+  assert.deepEqual(pages.filter(item => matches(item, {...none, state})).map(item => item.slug), [slug], state);
+}
+assert.equal(pages.filter(item => matches(item, {...none, kind: 'bio'})).length, 0);
+""")
+
+
+def test_a_step_shows_exceptions_older_plans_and_the_reason_of_an_unknown_value(tmp_path: Path) -> None:
+    """Defect class: an exception, an outdated plan or an unknown value reads like a normal finished step."""
+    _run(tmp_path, r"""
+useRepository('org/org.github.io');
+const commit = 'a'.repeat(40);
+const steps = [
+  step('write', 'done', {when: '2026-12-25T02:15:51Z', who: ['claude-opus-5-6'], plan_version: {status: 'older_plan_valid'},
+    proof: {path: 'site/a b.ts', commit, pr_number: 14527}}),
+  step('edit', 'done under an older plan', {reason: 'older_plan', when: '2026-12-24', proof: {url: 'javascript:alert(1)'}}),
+  step('sound', 'accepted_without_step', {planned: {exception: {name: 'Olha', reason: 'No <b>recording</b> exists', date: '2026-12-20'}}}),
+  step('sources', 'unknown', {reason: 'a1_unit_unknown',
+    next_action: act({step_id: 'sources', needs_decision: true, starts_by_itself: false, decision_reason: 'unknown_step'})}),
+  step('brand_new', 'unknown', {reason: 'never_seen', explanation: 'A new kind of reason.'}),
+  step('publish', 'not yet', {needs: ['write', 'sound', 'sources']}),
+];
+const html = renderPage({page: page('lesson-01', {steps, next_action: null})});
+const part = id => html.split(`step:${id}"`)[1].split('data-detail-key="step:')[0];
+const says = id => visible(part(id));
+assert.match(says('write'), /25 Dec 2026, 02:15 UTC\. By Claude Opus 5\.6/);
+assert.match(says('write'), /Done under an older plan[\s\S]*still counts/);
+assert.ok(part('write').includes(`"https://github.com/org/org.github.io/blob/${commit}/site/a%20b.ts"`));
+assert.ok(part('write').includes('"https://github.com/org/org.github.io/pull/14527"'));
+assert.match(html, /href="https:\/\/org\.github\.io\/a1\/lesson-01\/"/);
+assert.match(says('edit'), /has to be done again/);
+assert.doesNotMatch(html, /javascript:/);
+assert.match(says('sound'), /by Olha on 20 Dec 2026\. Reason: No &lt;b&gt;recording/);
+assert.match(says('sources'), /not known[\s\S]*does not say which unit/);
+assert.match(says('sources'), /Next\s+It needs a decision\. This step cannot be checked/);
+assert.match(says('brand_new'), /A new kind of reason/);
+assert.match(says('publish'), /It waits for: sources\./);
+assert.match(visible(html), /What happens next\s+Not known/);
+assert.doesNotMatch(visible(html), /a1_unit_unknown|never_seen|claude-opus/);
+""")
+
+
+def test_a_failed_refresh_keeps_the_last_answer_and_a_first_failure_says_why(tmp_path: Path) -> None:
+    """Defect class: a failed, collecting or missing answer empties the page, or shows an old answer as a new one."""
+    _run(tmp_path, r"""
+const elements = new Map(), timers = [];
+const element = id => {
+  if (!elements.has(id)) elements.set(id, {id, innerHTML: '', textContent: '', className: '', value: '', dataset: {}, addEventListener() {}});
+  return elements.get(id);
+};
+globalThis.document = {getElementById: element, addEventListener() {}, activeElement: null, title: ''};
+globalThis.setInterval = (run, every) => { timers.push([run, every]); };
+globalThis.setTimeout = () => {};
+const good = {availability: 'ok', stale: false, git_available: true, page: page('lesson-01', {title: 'Hello!'})};
+let answer;
+Machinery.fetchJson = async url => {
+  assert.equal(url, '/api/state/page/v1/a1/lesson-01');
+  if (answer instanceof Error) throw answer;
+  return {data: answer, ageHeader: '300', boundHeader: '420', state: 'fresh', receivedAt: Date.now(), url};
+};
+const show = async next => {
+  answer = next;
+  timers.length ? timers.find(([, every]) => every === Machinery.REFRESH_MS)[0]() : boot();
+  await new Promise(resolve => setImmediate(resolve));
+  return element('pages-content').innerHTML;
+};
+globalThis.location = {search: '?page=a1/lesson-01', pathname: '/pages'};
+assert.match(await show(new Error('x: HTTP 404')), /no record of this page[\s\S]*href="\/pages"/);
+assert.match(await show(new Error('x: HTTP 503')), /being collected/);
+assert.match(await show(good), /Hello!/);
+assert.match(document.title, /^Hello!/);
+for (const failure of [new Error('x: HTTP 500'), new Error('x: HTTP 404'), {availability: 'warming', reason: 'snapshot_not_ready', stale: true}]) {
+  const html = await show(failure);
+  assert.match(html, /class="warn"[\s\S]*You see the last answer/);
+  assert.match(html, /Hello!/);
+}
+assert.match(await show({...good, stale: true}), /These records are old/);
+assert.doesNotMatch(await show(good), /class="warn"/);
+""")
+
+
+def test_an_address_opens_the_same_view_again(tmp_path: Path) -> None:
+    """Defect class: an address sent to somebody opens another page or loses the chosen filters."""
+    _run(tmp_path, r"""
+const filter = {kind: 'bio', state: 'hidden', text: 'Довбуш & син'};
+const again = parseAddress(new URL(filterAddress(filter), 'http://monitor').search);
+assert.deepEqual([again.view, again.filter], ['all', filter]);
+const link = pageAddress({kind: 'bio', slug: 'oleksa-dovbush'});
+assert.equal(sourceUrl(parseAddress(new URL(link, 'http://monitor').search)), '/api/state/page/v1/bio/oleksa-dovbush');
+""")
+
+
+def test_the_served_page_names_the_content_repository_of_the_registry() -> None:
+    """Defect class: the placeholder reaches the reader, so every proof loses its link."""
+    served = TestClient(app).get("/pages").text
+    assert f'data-repository="{resolve_active_fleet_repo("public").active_github}"' in served
