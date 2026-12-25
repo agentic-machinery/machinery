@@ -7714,18 +7714,18 @@ def test_scratch_env_strips_agent_shims_so_product_git_push_succeeds_from_agent_
     # succeeds under scratch_env (real git), while the same push under cut.env() hits the agent shim guard.
     pushed_scratch = subprocess.run(
         ["git", "-C", str(clone), "push", "origin", "HEAD:refs/heads/probe-scratch"],
-        env=scratch, capture_output=True, text=True, check=False,
+        env=scratch, capture_output=True, text=True, check=False, timeout=30,
     )
     assert pushed_scratch.returncode == 0, pushed_scratch.stderr
     pushed_ref = subprocess.run(
         [git_module.GIT_BINARY, "-C", str(bare), "rev-parse", "refs/heads/probe-scratch"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=30,
     ).stdout.strip()
     assert pushed_ref == expected_head
 
     pushed_caller = subprocess.run(
         ["git", "-C", str(clone), "push", "origin", "HEAD:refs/heads/probe-caller"],
-        env=cut.env(), capture_output=True, text=True, check=False,
+        env=cut.env(), capture_output=True, text=True, check=False, timeout=30,
     )
     assert pushed_caller.returncode == 1
     assert "private matcher or rules unavailable/incompatible; write refused" in pushed_caller.stderr
