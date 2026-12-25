@@ -1942,6 +1942,10 @@ def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
     login.chmod(0o600)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", "")
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    asked, _ = peer.call("logins")
+    assert [row["account"] for row in asked["accounts"]] == ["a", "b", "sub", "b-sub", "agy:a", "agy:b"]
+    assert "secret" not in json.dumps(asked) and str(tmp_path) not in json.dumps(asked)
     reply, _ = peer.call("codex_logins")
     sub, other, *claude = reply["accounts"]
     assert [row["account"] for row in claude] == ["a", "b"]
@@ -1950,13 +1954,36 @@ def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
 
     hands = SshHands.__new__(SshHands)
     monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
-    assert hands.codex_logins(timeout=1) == [sub, other, *claude]
+    assert hands.logins(timeout=1) == [sub, other, *claude]
     for bad in ({"since": "1"}, {"since": True}, {"since": 10**11}, {"account": "someone"}, {"ends_at": "soon"},
-                {"ends_at": "2026-02-30T00:00:00Z"}, {"ends_at": "2026-02-03T00:00:00"}, {"code": "a b"}, {"path": "/x"}, None):
+                {"ends_at": "2026-02-30T00:00:00Z"}, {"ends_at": "2026-02-03T00:00:00"}, {"code": "a b"}, {"path": "/x"},
+                {"account": "agy:b", "code": "agy_account_secret"}, {"account": "agy:c"}, None):
         accounts = [{**sub, "code": f"code_{n}"} for n in range(9)] if bad is None else [{**sub, **bad}]
         monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, accounts=accounts: ({"ok": True, "accounts": accounts}, b""))
         with pytest.raises(pl.HandsReplyLost):
-            hands.codex_logins(timeout=1)
+            hands.logins(timeout=1)
+
+
+@pytest.mark.parametrize("refusal", ["verb_unknown", "server_busy"])
+def test_an_older_peer_is_asked_what_it_knows(monkeypatch: pytest.MonkeyPatch, refusal: str) -> None:
+    """Defect class: an older second server reads as silent although it answers about Codex and Claude, any other refusal
+    is taken for an older server, or the end of Claude's eight-hour access is taken for that of the sign-in."""
+    row = {"account": "b-sub", "ends_at": "2030-01-02T03:04:05Z", "code": None, "since": None}
+    late = {**row, "account": "b", "code": "claude_account_renewal_late"}
+
+    def call(verb: str, *, timeout: float) -> tuple[dict[str, Any], bytes]:
+        if verb == "logins":
+            raise pl.HandsRefused(refusal)
+        assert verb == "codex_logins"
+        return {"ok": True, "accounts": [row, {**row, "account": "a"}, late]}, b""
+
+    hands = SshHands.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", call)
+    if refusal != "verb_unknown":
+        with pytest.raises(pl.HandsRefused):
+            hands.logins(timeout=1)
+        return
+    assert hands.logins(timeout=1) == [row, {**row, "account": "a", "ends_at": None}, late]
 
 
 def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1972,7 +1999,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
         ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
         ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}), ("test_slots", (), {"timeout": 1}),
-        ("codex_logins", (), {"timeout": 1}),
+        ("logins", (), {"timeout": 1}),
     ]
     for settings, interval, count in (({}, 15, 3), ({"ssh_alive_interval_s": 7, "ssh_alive_count_max": 2}, 7, 2)):
         started.clear()
@@ -2421,9 +2448,9 @@ def test_peer_reports_both_claude_accounts_without_exposing_login_data(
     reply, _ = peer.call("codex_logins")
     hands = SshHands.__new__(SshHands)
     monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
-    rows = hands.codex_logins(timeout=1)
+    rows = hands.logins(timeout=1)
     assert [r["account"] for r in rows] == ["a", "b"]
     assert all(row["code"] and set(row) == {"account", "code", "since", "ends_at"} for row in rows)
     rows[0]["accessToken"] = "fixture"
     with pytest.raises(pl.HandsReplyLost):
-        hands.codex_logins(timeout=1)
+        hands.logins(timeout=1)

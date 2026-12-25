@@ -133,13 +133,35 @@ renewal or test against an owner's login. Use the synthetic timer and worker fix
   [noninteractive login exchange](https://code.claude.com/docs/en/env-vars) in a private recovery
   directory. It saves only a newer login with the same owner, plan and scopes. A later tick can finish
   saving an interrupted exchange. An uncertain key is never sent twice.
-- The Monitor lists the peer's Claude accounts alongside Codex. Both use the same incident tracker
+- The Monitor lists the peer's Claude accounts alongside Codex. The end it shows is that of the sign-in, which the Claude
+  CLI names, and not that of the eight-hour access. Both use the same incident tracker
   and notification delivery. An expired, missing or rejected login needs a new sign-in. For
   `claude_account_renewal_unknown`, let the next tick recover the result. If it persists, arrange a
   new sign-in before the displayed end. Leave the journal and recovery directory intact.
   For `claude_account_renewal_late` or `claude_account_renewal_failed`, check the timer, CLI availability
   and account directory permissions. For `claude_account_renewal_refused`, check the account binding
   and plan. Never copy a replacement over the login by hand.
+
+## AGY and Grok sign-ins
+
+AGY is Google's app. Each server has its own sign-in for account a (`AGY` on the page) and, where the
+[binding](agy-accounts.md) names one, for account b (`AGY b`). Grok is asked on main only, because no work runs on it.
+
+- **Check.** About every ten minutes each account is asked for its usage on its own home (`agy usage --json`), and Grok for
+  its models. That uses no model. Neither tells when a sign-in ends, so the page shows no end.
+- **Never there.** A server without the account has no row and raises no alarm. For account a that means that AGY never
+  kept anything in the home of the user, for account b that there is no binding. An account that the Monitor has seen on a
+  server and that is gone is a fault.
+- **Alarm and page.** As for Codex, below. A lost Grok sign-in is told too, but is not on the Monitor's first line.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `agy_account_not_logged_in` | There is no login file | Sign in: start `agy` on that server, for account b with `HOME` set to its home |
+| `agy_account_login_rejected` | AGY itself says that it needs a new sign-in | The same |
+| `agy_account_unbound`, `agy_account_binding_missing` | The server had this account, and its home or binding is gone | Restore the binding file, or sign in |
+| other `agy_account_*` codes | The binding, the home or the login file is not as [the rules for account b](agy-accounts.md) want it | Correct what the code names |
+| `grok_not_logged_in` | Grok says that nobody is signed in | Sign in: `grok login` |
+| `probe_failed`, `probe_timeout`, `unreadable_status`, `*_cli_not_found` | No answer, so nothing is known about the sign-in | Run the check above by hand and fix the cause |
 
 ## Codex sign-ins
 
@@ -167,7 +189,9 @@ nothing, and a stop timeout of at least eight minutes.
   renewal that could not start. The output names each account with its end, the state of the login (`code`) and of the
   renewal (`renewal`).
 - **One round.** About every ten minutes main's Monitor checks its own logins and then asks each placement server for the
-  state of its logins (`codex_logins`: labels, dates and codes). These answers feed the alarm, the page and the first line.
+  state of its logins (`logins`: labels, dates and codes of Codex, Claude and AGY). These answers feed the alarm, the page
+  and the first line. A server of an older release is asked `codex_logins`, which knows Codex and Claude only. A reading
+  that is older than 20 minutes is shown as unknown (`reading_too_old`).
 - **Alarm.** `claude-cto` gets one message per account, server and problem, with the time it began: at once, or after 30
   minutes when a check or a whole server gives no answer. A login that breaks again is a new message, and a message that
   could not be sent is sent later. When nothing tells since when (a missing login, a silent server, a full disk), a

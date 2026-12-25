@@ -144,9 +144,17 @@ def fleet(monkeypatch):
     state.logins.update({label: [_login(account=label)] for label in ("a", "b")})
     monkeypatch.setattr(account_logins, "claude_login_report", lambda label: state.logins[label])
     monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": f"Claude {label}"})
-    monkeypatch.setattr(account_logins, "_native_row", lambda name, *_: {"account": name})
+    state.native, state.asked = {}, []
+
+    def native(name, command, settings, read_login):
+        state.asked.append(name)
+        return {"account": name, "logged_in": True, **state.native.get(name, {})}
+
+    monkeypatch.setattr(account_logins, "_native_row", native)
+    monkeypatch.setattr(account_logins, "agy_login_home", lambda label: Path("/home-of", label))
+    monkeypatch.setattr(account_logins.user_config, "absent", lambda path: False)
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(
-        servers=state.servers, hands=lambda server: SimpleNamespace(codex_logins=lambda *, timeout: answers(server, timeout))))
+        servers=state.servers, hands=lambda server: SimpleNamespace(logins=lambda *, timeout: answers(server, timeout))))
     monkeypatch.setattr(account_logins, "subprocess", SimpleNamespace(run=publish, SubprocessError=OSError))
     monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
     for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", [])):
@@ -275,6 +283,115 @@ def test_only_what_a_person_repairs_is_a_needed_sign_in(fleet):
     [row] = account_logins.needed_sign_ins()[1]
     assert (row["server"], row["error"], row["logged_in"]) == ("peer-x", "codex_account_renewal_unknown", True)
     assert fleet.shown()[0][2:] == (None, END, UNANSWERED)
+
+
+GEMINI_OUT = "agy_account_login_rejected"
+
+
+@pytest.mark.parametrize("label", ["a", "b"])
+def test_a_lost_gemini_login_is_one_message_per_account_and_server(fleet, label):
+    """Defect class (#2942): only the default Gemini account of main is asked and nobody hears that it is signed out,
+    account b or the second server has no row, or one loss is told at every refresh."""
+    account = {"a": "AGY", "b": "AGY b"}[label]
+    good = [_login(account=f"agy:{name}", ends_at=None) for name in ("a", "b")]
+    fleet.servers["peer-x"] = good
+    assert fleet.run() == 0 and fleet.asked.count(account) == 1
+    assert [row[1:3] for row in fleet.shown()] == [("AGY", True), ("AGY b", True)]
+    fleet.servers["peer-x"] = [_login(GEMINI_OUT if row["account"] == f"agy:{label}" else None, None, row["account"], None)
+                               for row in good]
+    fleet.native[account] = {"logged_in": False}
+    assert [fleet.run() for _ in range(3)] == [2, 2, 2]
+    assert sorted(message.split(":")[0] for _, message in fleet.sent) == [f"{account} on server {name}" for name in ("main", "peer-x")]
+    assert ("peer-x", account, False, None, GEMINI_OUT) in fleet.shown()
+    [row] = [row for row in account_logins._snapshot["accounts"] if row["account"] == account]
+    assert row["logged_in"] is False and {row["account"] for row in account_logins.needed_sign_ins()[1]} == {account}
+    fleet.native.clear()  # signed in again, and lost again: that is another incident
+    assert fleet.run() == 2
+    fleet.native[account] = {"logged_in": False}
+    assert fleet.run() == 3
+
+
+def test_a_gemini_account_without_an_answer_is_unknown_and_only_a_long_silence_is_told(fleet):
+    """Defect class: an unanswered question reads as signed in or signed out, or one short outage is an alarm."""
+    fleet.native["AGY b"] = {"logged_in": None, "error": "probe_failed"}
+    assert [fleet.run(minutes) for minutes in (1, 28)] == [0, 0]
+    [row] = [row for row in account_logins._snapshot["accounts"] if row["account"] == "AGY b"]
+    assert row["logged_in"] is None and account_logins.needed_sign_ins()[1] == []
+    assert fleet.run(3) == 1 and "AGY b on server main" in fleet.sent[0][1] and "probe_failed" in fleet.sent[0][1]
+
+
+def test_an_account_that_main_never_had_has_no_row_and_a_lost_one_is_told(fleet, monkeypatch):
+    """Defect class: a fleet with one Gemini account reports the other one as broken, or nobody hears that an account's
+    binding is gone."""
+    def home(label):
+        if label == "b":
+            raise account_logins.AgyAccountRefused("agy_account_binding_missing")
+        return Path("/home-of", label)
+
+    bound = account_logins.agy_login_home
+    monkeypatch.setattr(account_logins, "agy_login_home", home)
+    assert fleet.run() == 0 and "AGY b" not in {row["account"] for row in account_logins._snapshot["accounts"]}
+    monkeypatch.setattr(account_logins, "agy_login_home", bound)
+    assert fleet.run() == 0 and "AGY b" in {row["account"] for row in account_logins._snapshot["accounts"]}
+    monkeypatch.setattr(account_logins, "agy_login_home", home)
+    assert fleet.run() == 1 and "AGY b on server main" in fleet.sent[0][1]
+
+
+def test_each_gemini_account_is_asked_on_its_own_home(monkeypatch, tmp_path):
+    """Defect class: account b's row shows the login of account a, or the reverse."""
+    monkeypatch.setattr(account_logins, "_cli", lambda name: f"/opt/{name}")
+    monkeypatch.setattr(account_logins, "ensure_scratch_root", lambda: tmp_path)
+    monkeypatch.setattr(account_logins, "agy_login_home", lambda label: tmp_path / label)
+    signed_out = {str(tmp_path / "b")}
+    monkeypatch.setattr(account_logins, "_run", lambda argv, env, cwd, *, with_stderr: (
+        (1, b"Error: Please sign in to view account usage.") if env["HOME"] in signed_out else
+        (0, b'{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[]}]}}}')))
+    assert [row["code"] for label in ("agy:a", "agy:b") for row in account_logins._agy_logins(label)] == [None, GEMINI_OUT]
+
+
+def test_a_server_answers_for_everything_a_placed_run_signs_in_with(fleet, monkeypatch):
+    """Defect class: a kind of sign-in that placed runs use is missing in the server's answer, one that never answers
+    holds up or removes the others, or main's end for a Claude sign-in (weeks) differs from the server's (hours)."""
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
+    from lu_machinery.dispatcher import hands_ssh
+
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"logged_in": True, "expires_at": "2031-01-02T03:04:05Z"})
+    monkeypatch.setattr(account_logins, "login_report", lambda label: (_ for _ in ()).throw(RuntimeError) if label == "sub" else [_login()])
+    rows = {row["account"]: row for row in account_logins.placed_logins()}
+    assert set(rows) == {"a", "b", "sub", "b-sub", *(f"agy:{label}" for label in AGY_ACCOUNT_LABELS)}
+    assert rows["a"]["ends_at"] == "2031-01-02T03:04:05Z" and rows["sub"]["code"] == UNANSWERED
+    assert all(hands_ssh._is_login_row(row) for row in rows.values())
+
+
+def test_an_old_reading_is_unknown(fleet, monkeypatch):
+    """Defect class: the refreshes stopped, and the page goes on to say "signed in"."""
+    fleet.servers["peer-w"] = [_login()]
+    fleet.run()
+    shown = account_logins.cached_snapshot()
+    assert {row["logged_in"] for row in shown["accounts"] + shown["servers"]} == {True}
+    old = datetime.fromtimestamp(time.time() - account_logins._OLD_S - 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    monkeypatch.setattr(account_logins, "_snapshot", {**account_logins._snapshot, "read_at": old, "servers_read_at": old})
+    shown = account_logins.logins_snapshot()
+    assert {(row["logged_in"], row["error"], row["expires_at"]) for row in shown["accounts"] + shown["servers"]} == {
+        (None, "reading_too_old", None)}
+
+
+def test_main_loses_only_the_answers_that_take_too_long(fleet, monkeypatch):
+    """Defect class: one login that never answers holds up the others for a time limit each, or an answer that comes
+    after the limit changes what the page or the alarm already used."""
+    release = threading.Event()
+    monkeypatch.setattr(account_logins, "_PROBE_TIMEOUT_S", -4.8)
+
+    def late(label):
+        release.wait(30)
+        return [_login(account=label)]
+
+    monkeypatch.setattr(account_logins, "claude_login_report", late)
+    rows = account_logins._probe_all(account_logins._LOGIN_NAMES)
+    before = [dict(row) for row in rows]
+    release.set()
+    assert {row["account"]: row["code"] for row in rows}.items() >= {"a": "probe_timeout", "b": "probe_timeout", "b-sub": None}.items()
+    assert rows == before
 
 
 def test_a_check_that_hangs_on_main_is_an_outage(fleet, monkeypatch):

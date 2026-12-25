@@ -6,13 +6,14 @@ labelled launch). A Codex subscription label is signed in only when the
 provider accepted its login (``codex_accounts.login_report``): ``codex login
 status`` says "Logged in" for any login file, an ended one too. An ended, rejected
 or missing login is signed out; one that could not be checked is unknown.
-After the probes, each refresh asks every placement server for its Claude and Codex logins
-(``codex_logins``). These answers and main's own feed the page (``servers``), the
-Monitor's first line (``needed_sign_ins``) and the alarms (``_raise_alarms``).
-AGY reads the account quota response from ``agy usage --json``. Grok reads the
-login message from ``grok models``. Both use the CLI's explicit signed-out
+After the probes, each refresh asks every placement server for its own logins. The server runs
+the same probes (``placed_logins``) and answers with labels, dates and codes. These answers and
+main's own feed the page (``servers``), the Monitor's first line (``needed_sign_ins``) and the
+alarms (``_raise_alarms``), so nobody asks a provider a second time.
+Each AGY account reads the account quota response from ``agy usage --json`` on its own home.
+Grok, on main only, reads the login message from ``grok models``. Both use the CLI's explicit signed-out
 response. A row carries the account label, provider and sign-in state, with
-login method, plan and sign-in end date where available. The response omits
+the sign-in end date where available. An account that a server never had has no row. The response omits
 email, organization, account id, directory and credentials. A probe that
 fails, misses its deadline, exits without a recognized answer, or prints more than ``_MAX_OUTPUT_BYTES`` is
 unknown (``None``), never signed in or out; output beyond the cap is never
@@ -21,7 +22,8 @@ buffered, and the probe's process group is killed on every path (``_run``).
 The probes run in one background thread, never on the request path. The
 serving function returns the last snapshot and starts a refresh when the
 snapshot is missing or older than ``TTL_S``. Until the first snapshot exists,
-``state`` is ``pending``.
+``state`` is ``pending``. In a snapshot that no refresh replaced for ``_OLD_S``
+every login is unknown (``cached_snapshot``).
 
 ``plan_facts`` reads the plan facts no tool can read (plan name, monthly
 renewal, banked resets, the end date of a cancelled plan) from
@@ -61,12 +63,18 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from lu_machinery.agent_runtime.agy_accounts import (
+    AGY_NOT_HERE_CODES,
+    AGY_SIGNED_OUT_CODES,
+    AgyAccountRefused,
+    agy_login_home,
+)
 from lu_machinery.agent_runtime.attempt_boundary import (
     CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
     DEFAULT_CLAUDE_ACCOUNT,
@@ -104,16 +112,27 @@ _MAX_BANKED_COUNT = 999
 # Display names: account a/b, the names the usage rows use.
 _CLAUDE_NAMES = {DEFAULT_CLAUDE_ACCOUNT: "Claude a", "b": "Claude b"}
 _CODEX_NAMES = {DEFAULT_CODEX_ACCOUNT: "Codex a", "b-sub": "Codex b"}
-_LOGIN_NAMES = {**_CODEX_NAMES, **_CLAUDE_NAMES}
+_AGY_NAMES = {"agy:a": "AGY", "agy:b": "AGY b"}
+# What a placed run can sign in with. No work runs on Grok, so only main asks for it.
+_PLACED_NAMES = {**_CODEX_NAMES, **_CLAUDE_NAMES, **_AGY_NAMES}
+_LOGIN_NAMES = {**_PLACED_NAMES, "grok": "Grok"}
 _CLAUDE_SIGNED_OUT = {"claude_account_credentials_expired", "claude_account_credentials_missing",
                       "claude_account_login_rejected", "claude_account_config_dir_missing"}
 _CLAUDE_SIGN_IN = _CLAUDE_SIGNED_OUT | {"claude_account_renewal_unknown", "claude_account_renewal_refused"}
-_ABSENT = NOT_HERE_CODES | {"claude_account_binding_missing"}
+# What only a person repairs. No work waits for Grok, so its sign-in is told but not put on the first line.
+_SIGN_IN = SIGN_IN_CODES | _CLAUDE_SIGN_IN | AGY_SIGNED_OUT_CODES
+_NATIVE_SIGNED_OUT = AGY_SIGNED_OUT_CODES | {"grok_not_logged_in"}
+_ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing", "grok_unbound"}
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
-_SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server checks four logins, about a second each
+_SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server's probes run side by side and end within 35 seconds
 _PUBLISH_TIMEOUT_S = 60.0  # not-a-parameter: one local command
 _SERVER_SILENT = "codex_account_server_silent"
 _NOT_CHECKED = "codex_account_login_unverified"
+_OLD_READING = "reading_too_old"
+_OLD_S = 2 * TTL_S  # one refresh was missed; the Monitor's first line uses the same bound
+# Nobody answered: that says nothing about the login.
+_SILENT = {_NOT_CHECKED, _SERVER_SILENT, "claude_account_identity_unavailable", "probe_failed", "probe_timeout",
+           "unreadable_status", "claude_cli_not_found", "agy_cli_not_found", "grok_cli_not_found"}
 # One unanswered question can be a short outage: this is how long it must last before it is an alarm.
 _SILENCE_S = 1800.0  # not-a-parameter: three refreshes in a row
 
@@ -285,11 +304,15 @@ def _claude_row(label: str) -> dict[str, Any]:
 
 
 def _login_row(login: Mapping[str, Any]) -> dict[str, Any]:
-    if login["account"] not in _CLAUDE_NAMES:
+    """A login's answer, of main or of another server, as the page shows it."""
+    label, code = login["account"], login["code"]
+    if label in _CODEX_NAMES:
         return _codex_row(login)
-    code = login["code"]
+    if label not in _CLAUDE_NAMES:  # neither AGY nor Grok tells an end
+        return {"account": _LOGIN_NAMES[label], "provider": "grok" if label == "grok" else "agy",
+                "logged_in": True if code is None else False if code in _NATIVE_SIGNED_OUT else None, "error": code}
     works = code is None or (code.startswith("claude_account_renewal_") and login["ends_at"] is not None)
-    return {**_claude_fields(login["account"]),
+    return {**_claude_fields(label),
             "logged_in": True if works else False if code in _CLAUDE_SIGNED_OUT else None,
             "error": code, "expires_at": login["ends_at"], "expiry_reported": login["ends_at"] is not None}
 
@@ -342,7 +365,7 @@ def _grok_login(returncode: int, output: bytes) -> bool | None:
 
 
 def _native_row(
-    name: str, command: tuple[str, ...], home_variable: str, read_login: Callable[[int, bytes], bool | None],
+    name: str, command: tuple[str, ...], settings: Mapping[str, str], read_login: Callable[[int, bytes], bool | None],
 ) -> dict[str, Any]:
     provider = command[0]
     row: dict[str, Any] = {"account": name, "provider": provider, "logged_in": None}
@@ -350,8 +373,6 @@ def _native_row(
     if cli is None:
         return {**row, "error": f"{provider}_cli_not_found"}
     try:
-        account_home = os.environ.get(home_variable)
-        settings = {home_variable: os.path.abspath(account_home)} if account_home else {}
         env = _child_env({**settings, "LC_ALL": "C"})
         with tempfile.TemporaryDirectory(prefix="lu-login-", dir=ensure_scratch_root()) as cwd:
             result = _run([cli, *command[1:]], env, Path(cwd), with_stderr=True)
@@ -365,56 +386,71 @@ def _native_row(
     return {**row, "logged_in": logged_in}
 
 
-def _probe_all(logins: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """A row per account; ``logins`` gets what each ``login_report`` said, so that nobody asks the provider again."""
-    def claude(label: str) -> dict[str, Any]:
-        # A working CLI can mask a lost exchange until expiry. Inspect the same evidence as a peer first.
-        report = claude_login_report(label)[0]
-        if report["code"]:
-            logins[label] = [report]
-            return _login_row(report)
-        row = _claude_row(label)
-        if not row.get("expires_at"):
-            row["expires_at"] = report["ends_at"]
-        code = row.get("error")
-        if row.get("logged_in") is False and not code:
-            code = "claude_account_credentials_missing"
-        report = {"account": label, "code": code, "ends_at": row.get("expires_at"), "since": None}
-        logins[label] = [report]
-        return {**row, **_login_row(report)} if code else row
+def _claude_logins(label: str) -> list[dict[str, Any]]:
+    # A working CLI can mask a lost exchange until expiry, so the renewal's own evidence comes first.
+    report = claude_login_report(label)
+    if label == DEFAULT_CLAUDE_ACCOUNT and report[0]["code"] == "claude_account_config_dir_missing":
+        return [_login_problem(label, "claude_account_binding_missing")]  # Claude was never used here
+    if report[0]["code"]:
+        return report
+    row = _claude_row(label)
+    code = row.get("error") or ("claude_account_credentials_missing" if row.get("logged_in") is False else None)
+    # The end of the sign-in. The report names that of the access, which a timer renews every few hours.
+    return [{**_login_problem(label, code), "ends_at": row.get("expires_at")}]
 
-    def codex(label: str) -> dict[str, Any]:
-        logins[label] = login_report(label)
-        return _codex_row(logins[label][0])  # the gravest thing about it
 
-    probes: list[Callable[[], dict[str, Any]]] = [
-        *(lambda label=label: claude(label) for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
-        *(lambda label=label: codex(label) for label in CODEX_SUBSCRIPTION_ACCOUNTS),
-        lambda: _native_row("AGY", ("agy", "usage", "--json"), "AGY_APP_DATA_DIR", _agy_login),
-        lambda: _native_row("Grok", ("grok", "models"), "GROK_HOME", _grok_login),
-    ]
-    rows: list[dict[str, Any] | None] = [None] * len(probes)
+def _agy_logins(label: str) -> list[dict[str, Any]]:
+    try:
+        home = agy_login_home(label.removeprefix("agy:"))
+    except AgyAccountRefused as exc:
+        return [_login_problem(label, exc.code)]
+    row = _native_row(_LOGIN_NAMES[label], ("agy", "usage", "--json"), {"HOME": str(home)}, _agy_login)
+    return [_login_problem(label, row.get("error") or ("agy_account_login_rejected" if row.get("logged_in") is False else None))]
 
-    def run(index: int, probe: Callable[[], dict[str, Any]]) -> None:
+
+def _grok_logins(label: str) -> list[dict[str, Any]]:
+    home = os.path.abspath(os.environ.get("GROK_HOME") or Path.home() / ".grok")
+    if user_config.absent(Path(home)):
+        return [_login_problem(label, "grok_unbound")]
+    row = _native_row(_LOGIN_NAMES[label], ("grok", "models"), {"GROK_HOME": home}, _grok_login)
+    return [_login_problem(label, row.get("error") or ("grok_not_logged_in" if row.get("logged_in") is False else None))]
+
+
+def _probe_all(labels: Collection[str]) -> list[dict[str, Any]]:
+    """What ``login_report`` says about each of ``labels`` on this server: every provider is asked once, all side by side."""
+    ask: dict[str, Callable[[str], list[dict[str, Any]]]] = {
+        **dict.fromkeys(CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS, _claude_logins),
+        **dict.fromkeys(CODEX_SUBSCRIPTION_ACCOUNTS, login_report),
+        **dict.fromkeys(_AGY_NAMES, _agy_logins), "grok": _grok_logins}
+    answers: dict[str, list[dict[str, Any]]] = {}
+
+    def run(label: str) -> None:
         try:
-            rows[index] = probe()
+            answers[label] = ask[label](label)
         except Exception:  # one broken probe must not blank the others
-            rows[index] = {"account": None, "logged_in": None, "error": "probe_failed"}
+            answers[label] = []  # its login has no answer
 
-    threads = [threading.Thread(target=run, args=(i, p), daemon=True) for i, p in enumerate(probes)]
+    threads = [threading.Thread(target=run, args=(label,), daemon=True) for label in ask if label in labels]
     for thread in threads:
         thread.start()
+    deadline = time.monotonic() + _PROBE_TIMEOUT_S + 5
     for thread in threads:
-        thread.join(_PROBE_TIMEOUT_S + 5)
-    return [row or {"account": None, "logged_in": None, "error": "probe_timeout"} for row in rows]
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return [row for label in ask if label in labels for row in answers.get(label) or [
+        _login_problem(label, _NOT_CHECKED if label in _CODEX_NAMES else "probe_timeout")]]
 
 
-def _login_problem(account: str | None, code: str) -> dict[str, Any]:
+def placed_logins() -> list[dict[str, Any]]:
+    """This server's answer to main's question about every sign-in that a placed run can use."""
+    return _probe_all(_PLACED_NAMES)
+
+
+def _login_problem(account: str | None, code: str | None) -> dict[str, Any]:
     return {"account": account, "ends_at": None, "code": code, "since": None}
 
 
 def _server_answers() -> dict[str, list[dict[str, Any]]]:
-    """Each placement server's ``login_report`` rows, or one row that it gave no answer. Main asks, because a server has
+    """Each placement server's ``placed_logins`` rows, or one row that it gave no answer. Main asks, because a server has
     no way to send a message outside a running task."""
     try:
         config = placement.PlacementConfiguration.load()
@@ -423,7 +459,7 @@ def _server_answers() -> dict[str, list[dict[str, Any]]]:
     answers = {}
     for server in config.servers:
         try:
-            answers[server] = cast("SshHands", config.hands(server)).codex_logins(timeout=_SERVER_TIMEOUT_S)
+            answers[server] = cast("SshHands", config.hands(server)).logins(timeout=_SERVER_TIMEOUT_S)
         except (placement.PlacementError, placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused,
                 OSError, ValueError):  # one broken server must not silence the others
             answers[server] = [_login_problem(None, _SERVER_SILENT)]
@@ -441,8 +477,15 @@ def _server_rows(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]
     if rows and rows[0]["account"] is None:  # the server is silent
         rows = [{**rows[0], "account": label} for label in _LOGIN_NAMES
                 if label in _CODEX_NAMES or (server, label) in _had]
-    gravest = {row["account"]: row for row in reversed(rows)}
-    return [{"server": server, **_login_row(gravest[label])} for label in _LOGIN_NAMES if label in gravest]
+    return [{"server": server, **row} for row in _account_rows(rows)]
+
+
+def _account_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each account of ``rows``, with the first and so the gravest thing about it."""
+    gravest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        gravest.setdefault(row["account"], row)
+    return [_login_row(row) for row in gravest.values()]
 
 
 def _publish(message: str) -> bool:
@@ -474,13 +517,14 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
             if problem is None or (None not in (since, problem.since) and since != problem.since):
                 problem = _problems[key] = _Problem(since, since or now)  # another time is another incident
             problem.since = since or problem.since
-            if problem.told or (row["code"] in (_NOT_CHECKED, _SERVER_SILENT, "claude_account_identity_unavailable", "probe_failed", "probe_timeout") and now - problem.started < _SILENCE_S):
+            if problem.told or (row["code"] in _SILENT and now - problem.started < _SILENCE_S):
                 continue
             problem.told = True
             name = _LOGIN_NAMES.get(row["account"], "Every subscription login")
             began = datetime.fromtimestamp(problem.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             ends = f" The login ends at {row['ends_at']}." if row["ends_at"] else ""
-            section = "Claude" if row["account"] in _CLAUDE_NAMES else "Codex"
+            section = ("Claude" if row["account"] in _CLAUDE_NAMES else "Codex" if row["account"] in {None, *_CODEX_NAMES}
+                       else "AGY and Grok")
             _unsent.append(f"{name} on server {server}: the sign-in needs attention ({row['code']}, since {began}).{ends} "
                            f"See docs/runbooks/account-watch.md, section {section} sign-ins.\n")
     _unsent[:] = [message for message in _unsent if not _publish(message)]
@@ -500,11 +544,8 @@ def _refresh() -> None:
     try:
         read_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         started = time.monotonic()
-        logins: dict[str, list[dict[str, Any]]] = {}
-        rows = _probe_all(logins)
-        own = {placement.MAIN: _expected(placement.MAIN, [
-            row for label in _LOGIN_NAMES for row in logins.get(label) or [
-                _login_problem(label, _NOT_CHECKED if label in _CODEX_NAMES else "probe_timeout")]])}
+        own = {placement.MAIN: _expected(placement.MAIN, _probe_all(_LOGIN_NAMES))}
+        rows = _account_rows(own[placement.MAIN])
         with _lock:  # a server that is slow to answer does not hold up main's own rows
             before = _snapshot or {"servers": [], "servers_read_at": None}
             _snapshot = {**before, "accounts": rows, "read_at": read_at}
@@ -513,13 +554,30 @@ def _refresh() -> None:
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
         sign_ins = [{"server": server, **_login_row(row)}
-                    for server, found in {**own, **others}.items() for row in found if row["code"] in SIGN_IN_CODES | _CLAUDE_SIGN_IN]
+                    for server, found in {**own, **others}.items() for row in found if row["code"] in _SIGN_IN]
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
         _raise_alarms({**own, **others})
     finally:
         with _lock:
             _refreshing = False
+
+
+def _aged(rows: list[dict[str, Any]], read_at: str | None) -> list[dict[str, Any]]:
+    """``rows``, or that nothing is known any more when they were read too long ago."""
+    if read_at is None or (datetime.now(UTC) - datetime.fromisoformat(read_at)).total_seconds() <= _OLD_S:
+        return rows
+    return [{**row, "logged_in": None, "error": _OLD_READING, "expires_at": None} for row in rows]
+
+
+def cached_snapshot() -> dict[str, Any] | None:
+    """The last sign-in snapshot as it may be shown now; asks nobody and starts nothing."""
+    with _lock:
+        snapshot = _snapshot
+    if snapshot is None:
+        return None
+    return {**snapshot, "accounts": _aged(snapshot["accounts"], snapshot.get("read_at")),
+            "servers": _aged(snapshot.get("servers", []), snapshot.get("servers_read_at"))}
 
 
 def logins_snapshot() -> dict[str, Any]:
@@ -533,9 +591,8 @@ def logins_snapshot() -> dict[str, Any]:
             _refreshing = True
     if start:
         threading.Thread(target=_refresh, name="account-logins-refresh", daemon=True).start()
-    if snapshot is None:
-        return {"state": "pending", "accounts": [], "servers": [], "read_at": None}
-    return {"state": "ok", **snapshot}
+    shown = cached_snapshot()
+    return {"state": "pending", "accounts": [], "servers": [], "read_at": None} if shown is None else {"state": "ok", **shown}
 
 
 class _InvalidFacts(ValueError):
