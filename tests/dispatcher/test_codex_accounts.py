@@ -5,6 +5,7 @@ import dataclasses
 import errno
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -243,6 +244,9 @@ for line in sys.stdin:
     state["could_renew"] += "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in os.environ
     if request["method"] == "account/rateLimits/read":
         state["asked"] += 1
+        own = Path(os.environ["CODEX_SQLITE_HOME"])
+        state["noted"] = [oct(own.stat().st_mode & 0o777), os.listdir(own)]
+        (own / "logs.sqlite").write_text("acct-fixture")
         provider.write_text(json.dumps(state))
         text = "failed to fetch codex rate limits: GET usage failed: %s ; body=" % state["usage"]
         answer = {{"result": {{"rateLimits": {{}}}}}} if state["usage"] == "200" else {{"error": {{"message": text}}}}
@@ -322,6 +326,7 @@ def alerts(codex_provider, monkeypatch):
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: config)
     monkeypatch.setattr(codex_accounts.subprocess, "run", publish)
     monkeypatch.setattr(codex_accounts, "_incidents", {})
+    monkeypatch.setattr(codex_accounts, "_unsent", [])
     monkeypatch.setattr(codex_accounts, "_seen", set())
     monkeypatch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", 0.0)
     return SimpleNamespace(sent=sent, peers=peers, round=codex_accounts.alert_broken_logins)
@@ -571,6 +576,36 @@ def test_a_full_disk_keeps_the_provider_s_last_word(codex_provider, alerts, monk
     assert _refusal(_placed) == "codex_account_login_unverified"
 
 
+def test_a_new_login_whose_acceptance_cannot_be_kept_is_an_alert(codex_provider, alerts, monkeypatch):
+    """Defect class: the disk is full, the server stops offering a good account, and its report says all is well."""
+    replace = write_boundary._replace_below
+    monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    codex_provider.write(_login("key-1", days=9))
+    alerts.round()
+    alerts.round()
+    assert len(alerts.sent) == 1 and "codex_account_login_unverified" in alerts.sent[0][1]
+    assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_unverified"
+    monkeypatch.setattr(write_boundary, "_replace_below", replace)
+    _placed()
+    monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    alerts.round()  # the acceptance on disk still counts, so nothing is wrong
+    assert len(alerts.sent) == 1 and codex_accounts.login_reports()[0]["code"] is None
+
+
+def test_what_codex_notes_during_a_check_does_not_stay(codex_provider):
+    """Defect class: Codex's own log keeps the account id after every check, or after one that was killed."""
+    codex_provider.write(_login("key-1", days=9))
+    noted = codex_provider.auth.with_name(codex_accounts._CHECK_DIR)
+    noted.mkdir(mode=0o755)
+    (noted / "left-by-a-killed-check").touch()
+    usual = os.umask(0o022)
+    try:
+        _placed()
+    finally:
+        os.umask(usual)
+    assert codex_provider.state()["noted"] == ["0o700", []] and not noted.exists()
+
+
 def test_an_outage_that_quotes_a_refusal_is_no_refusal(codex_provider):
     """Defect class: the text of a server error mentions 401, and a good account is taken out."""
     codex_provider.write(_login("key-1", days=9))
@@ -626,8 +661,8 @@ def test_one_rejection_is_one_alert_whatever_the_disk_does(codex_provider, alert
     monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
     codex_provider.write(_login("key-1", days=9))
     for usage, disk, sent in (("401 x", full, 1), ("401 x", full, 1), ("503 x", full, 2), ("503 x", full, 2),
-                              ("401 x", replace, 2), ("401 x", full, 2), ("401 x", replace, 2), ("200", full, 2),
-                              ("401 x", replace, 3)):
+                              ("401 x", replace, 2), ("401 x", full, 2), ("401 x", replace, 2), ("200", full, 3),  # nobody can use that acceptance
+                              ("401 x", replace, 4)):
         ahead[0] += 600.0
         if disk is full:  # what was kept is lost too
             codex_provider.auth.with_name(codex_accounts._PROOF_FILE).unlink(missing_ok=True)
@@ -637,7 +672,7 @@ def test_one_rejection_is_one_alert_whatever_the_disk_does(codex_provider, alert
         assert len(alerts.sent) == sent
     codex_provider.write(_login("key-2", days=8))
     alerts.round()
-    assert len(alerts.sent) == 4
+    assert len(alerts.sent) == 5
 
 
 def test_one_broken_login_is_one_alert_across_a_restart_and_a_silence(codex_provider, alerts, monkeypatch):
@@ -672,15 +707,17 @@ def test_a_recovery_between_two_rounds_makes_the_next_rejection_a_new_one(codex_
 
 
 def test_an_alert_that_could_not_be_sent_is_sent_later(codex_provider, alerts, monkeypatch):
-    """Defect class: one failed message, and nobody ever hears of the broken login."""
+    """Defect class: one failed message, and nobody ever hears of the broken login, above all if it works again soon."""
     publish = codex_accounts.subprocess.run
     codex_provider.write(_login("key-1", days=-1))
     monkeypatch.setattr(codex_accounts.subprocess, "run", lambda *_, **__: SimpleNamespace(returncode=1))
     alerts.round()
+    alerts.round()
+    codex_provider.write(_login("key-2", days=9))  # a person repaired it
     monkeypatch.setattr(codex_accounts.subprocess, "run", publish)
     alerts.round()
     alerts.round()
-    assert len(alerts.sent) == 1
+    assert len(alerts.sent) == 1 and "codex_account_login_expired" in alerts.sent[0][1]
 
 
 def test_a_login_that_goes_missing_twice_is_two_alerts(codex_provider, alerts, monkeypatch):

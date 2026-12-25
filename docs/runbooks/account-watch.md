@@ -108,13 +108,15 @@ The provider accepts a Codex renewal key once. If a run uses it and the renewed 
 signed out. So dispatched runs cannot renew (`codex_accounts.NO_RENEWAL_ENV`). No machinery process renews a login: a
 person signs in again on that server before the end that the sign-in page shows.
 
-- **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew.
-  Main's Monitor does it about every ten minutes for its own logins and those of each placement server, one check at a
-  time for each login. The answer is kept in `.login-proof.json` beside the login and counts only for exactly that file.
+- **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew. Main's
+  Monitor does it about every ten minutes for its own logins and those of each placement server, one check at a time for
+  each login. The answer is kept in `.login-proof.json` beside the login and counts only for exactly that file. What
+  Codex itself notes during a check goes to `.login-check`, also there, and is removed right after it.
 - **Placement.** A peer reads the kept answer and never waits for the provider. It stops reporting an account when its
-  login has ended, is missing, or was rejected (401 or 403). A check without an answer (network, time limit) keeps the provider's last answer for that login, and the page shows
-  "unknown". A new sign-in, or the first one after an update, is reported after the next check, so within ten minutes.
-  Update main first: until its Monitor asks, an updated peer has no answer and reports no Codex subscription.
+  login has ended, is missing, or was rejected (401 or 403). A check without an answer (network, time limit) keeps the
+  provider's last answer for that login, and the page shows "unknown". A new sign-in, or the first one after an update,
+  is reported after the next check, so within ten minutes. Update main first: until its Monitor asks, an updated peer
+  has no answer and reports no Codex subscription.
 - **Alert.** Main's Monitor checks its own logins and asks each placement server for its logins (`codex_logins`) about
   every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
   reason: at once for an ended, rejected or missing login, and after 30 minutes when the check gets no answer. A login

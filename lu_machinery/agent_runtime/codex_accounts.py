@@ -65,6 +65,7 @@ _PROOF_TIMEOUT_S = 15.0  # not-a-parameter: the check takes about one second
 _ALERT_TIMEOUT_S = 60.0  # not-a-parameter: one local command
 _LOGIN_DEPTH = 64  # not-a-parameter: far above the three levels of a login or of an answer
 _PROOF_FILE = ".login-proof.json"
+_CHECK_DIR = ".login-check"  # what Codex itself writes down during a check, which can name the account
 _SERVER_SILENT = "codex_account_server_silent"
 # The provider or the login itself says that nobody can work with it; any other code means "not proven".
 SIGNED_OUT_CODES = frozenset({
@@ -88,10 +89,11 @@ class _Incident:
     ends_at: str | None  # tells a login that replaced the first one
     since: int  # as its server reports it; 0 while that cannot say
     version: int  # what the message is sent under
-    told: bool = False
+    told: bool = False  # its message is sent, or waits in ``_unsent``
 
 
 _incidents: dict[tuple[str, str | None, str], _Incident] = {}  # by server, account and code
+_unsent: list[tuple[str, dict[str, Any]]] = []  # messages that Fleet Comms did not take yet, also when all is well again
 
 
 @dataclass(frozen=True)
@@ -301,9 +303,13 @@ def _codex_answer(home: Path, method: str, params: dict[str, Any]) -> dict[str, 
         return None
     env = {name: os.environ[name] for name in ("LANG", "LC_ALL") if os.environ.get(name)}
     env.update(PATH=path, HOME=str(Path.home()), CODEX_HOME=str(home), **NO_RENEWAL_ENV)
+    own_files = home / _CHECK_DIR
+    env["CODEX_SQLITE_HOME"] = str(own_files)
+    shutil.rmtree(own_files, ignore_errors=True)  # a killed check left it
     requests = ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "machinery", "version": "1"}}},
                 {"method": "initialized"}, {"id": 2, "method": method, "params": params})
     try:
+        own_files.mkdir(mode=0o700)
         # Fixed argv from a resolved CLI path, no shell, minimal environment.
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [codex, "app-server"], env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -338,6 +344,7 @@ def _codex_answer(home: Path, method: str, params: dict[str, Any]) -> dict[str, 
         for pipe in (proc.stdin, proc.stdout):
             with contextlib.suppress(OSError):
                 pipe.close()  # type: ignore[union-attr]
+        shutil.rmtree(own_files, ignore_errors=True)
     return None
 
 
@@ -396,8 +403,10 @@ def _login_state(home: Path, max_age_s: float | None) -> _LoginState:
         else:
             if checked is not None:
                 answer, kept = checked
-                state = _LoginState(version, end, {
-                    code: since if kept else None for code, since in _answer_problems(answer).items()}, answer["accepted"])
+                problems = {code: since if kept else None for code, since in _answer_problems(answer).items()}
+                if not kept and answer["accepted"] and not (_kept_proof(home, version) or {}).get("accepted"):
+                    problems["codex_account_login_unverified"] = None  # placement reads the disk, and finds no proof there
+                state = _LoginState(version, end, problems, answer["accepted"])
         found = _login_version(home)
         if found == version:
             return state
@@ -635,4 +644,6 @@ def alert_broken_logins() -> None:
             due = row["alert"] or code == "codex_account_unbound" or (
                 code == _SERVER_SILENT and time.time() - incident.version >= _UNVERIFIED_ALERT_AFTER_S)
             if due and not incident.told:
-                incident.told = _alert(server, {**row, "version": incident.version})
+                incident.told = True
+                _unsent.append((server, {**row, "version": incident.version}))
+    _unsent[:] = [(server, row) for server, row in _unsent if not _alert(server, row)]
