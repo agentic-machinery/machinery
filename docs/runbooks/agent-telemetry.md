@@ -260,10 +260,10 @@ The daily improvement loop's data pack (#1880, #1938):
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
   model-stats ledgers, which mix private repositories, so only the trusted caller (`--scope all` or the local
   Monitor caller) gets them. Everyone else gets `null` with `trusted_scope_only`.
-- **Partial weeks.** The log keeps 14 whole UTC days, so last week's start has aged out whenever the report runs
-  after midnight. Each telemetry week states `retained_share` (the part of its window the log still holds). The
-  change of a telemetry metric is then measured on `matched_window`: the part of last week the log holds and the
-  same span of this week (`change.basis` is `matched_retained_window`, with the compared `values` and `known`).
+- **Partial weeks.** Both weeks fit within the 30 UTC dates the log retains. Each week's `retained_share`
+  measures how much of its window falls within the age limit. If the cutoff falls inside last week, the report
+  compares the retained part with the same span of this week using `matched_window`
+  (`change.basis` is `matched_retained_window`, with the compared `values` and `known`).
 - **Bottleneck.** The top bottleneck is the flow metric with the largest adverse change (`adverse_score`: the
   change in the bad direction over last week's value, or over a per-unit floor when last week is near zero), among
   metrics with at least `min_samples` known items in both compared windows. Data-quality and gap metrics are never
@@ -288,8 +288,9 @@ The end status alone does not say that. Each failed run falls in one group:
 | Undecided | A pull request that has not merged, a reply without a commit of its own, a coordinator turn whose children are unknown, or no retained public settlement event. | `by_work.undecided`, `work_type="undecided"`; never waste, never zero |
 | Lost | Everything else, by `waste_class`: `not_pushed`, `commits_missing` (on the second server), `landing_refused`, `stopped` (timeout, cancel, crash, rate limit), `other`. | `lost_by_cause`, `lu_tokens_waste` |
 
-The settlement events are kept for 14 days, so the 30-day and longer windows have more undecided runs. An undecided
-run moves to used when its pull request merges. `supplemental_review` stays a waste class of its own.
+The log keeps settlement events for up to 30 UTC dates including today. Runs whose settlement events have
+aged out stay undecided. An undecided run moves to used when its pull request merges.
+`supplemental_review` stays a waste class of its own.
 
 ### Improving from the report
 
@@ -335,10 +336,18 @@ ch. 15, *Postmortem Culture*):
 
 ## Bounds
 
-Reads go through `telemetry/reader.py`: retained window only (14 days, 64 MiB per scope, 4 KiB per record), no
-symlink followed. Window queries accept 1 to 336 hours; `deploy-check` accepts a deploy time within the last 168
-hours. Lists return up to 200 entries per response. `timeline_truncated` reports a shortened timeline, and the
-task listing supports additional pages. Defaults live in `QuerySettings`.
+The CLI and HTTP window queries accept **1 to 720 hours**. For example, use `errors --hours 720` or
+`GET /api/telemetry/v1/errors?hours=720`. The Monitor page still offers up to 14 days (336 hours).
+The 336-hour errors response is prepared in advance. A 720-hour request runs on demand.
+
+`deploy-check` accepts a deploy time within the last **360 hours**. It compares the time since deployment
+with an equally long interval immediately before deployment. Both intervals together fit within 720 hours.
+
+`telemetry/reader.py` reads only retained events and follows no symlinks. The log keeps up to 30 UTC dates
+including today, with limits of 192 MiB per scope and 4 KiB per record. The start of a rolling 720-hour
+window can precede the oldest retained date. The size limit can also shorten coverage.
+Lists return up to 200 entries per response. `timeline_truncated` reports a shortened timeline, and the
+task listing supports additional pages. Query defaults live in `QuerySettings` and log limits in `EventLogLimits`.
 
 ## Monitor UI (`/telemetry`)
 
