@@ -1236,11 +1236,13 @@ const samples = {
   fleet: () => [renderChips({workers: {}, comms: {}, seats: {}})],
   "pull-requests": () => [prChips({status: "ok"}).join("")],
 };
-// The same links while their reading goes from complete to partial to unavailable.
+// The same links after their reading changed: planning gets partial, then unavailable; a run attempt is reported again.
 const plan = {usable: true, complete: true, status: "ok", coverage: {}, blockedList: rows, readyList: rows};
 const states = {
   projects: () => [plan, {...plan, status: "partial"}, {usable: false, coverage: {}}]
     .map(plan => renderProjectChips(null, 0, null, null, {plan})),
+  telemetry: () => [1, 2].map(ts => ["failed", "cancelled", "unknown"].map(variant => renderWorkRow(
+    {...rows[0], ts, stage: "merge_group", drill: {pr: 5, run_id: 7, run_attempt: 1}}, {variant})).join("")),
 };
 const lost = [];
 for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
@@ -1257,11 +1259,12 @@ for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
   const [first, ...later] = states[file.slice(0, -5)] ? run(states[file.slice(0, -5)]) : [];
   for (const html of later) {
     paint(html);
-    for (const href of box.querySelectorAll("a").map(a => a.getAttribute("href"))) {
+    for (const i of box.querySelectorAll("a").keys()) {
       paint(first);
-      box.querySelectorAll("a").find(a => a.getAttribute("href") === href).focus();
+      box.querySelectorAll("a")[i].focus();
       paint(html);
-      if (doc.activeElement.getAttribute?.("href") !== href) lost.push(file + " " + href + " when its reading changed");
+      const link = box.querySelectorAll("a")[i];
+      if (doc.activeElement !== link) lost.push(file + " " + link.textContent + " when its reading changed");
     }
   }
   for (const html of run(sample)) {

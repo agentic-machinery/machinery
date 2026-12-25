@@ -1192,10 +1192,12 @@ function renderWorkTitle(row, variant) {
   const lbl = escapeHtml(link.label || sum);
   const d = row.drill || {};
   const task = d.requested_task_id || d.task_id;
-  // The server groups tasks and CI heads; every other row is one event.
-  const work = (row.stage === "run" || row.stage === "admission") && task ? task
-    : row.stage === "ci" && d.pr && d.head_sha ? d.head_sha : [d.run_id, d.run_attempt, row.ts];
-  const key = JSON.stringify([variant, row.stage, work, variant === "unknown" ? row.ts : null]);
+  // As the server groups them: a task, a CI head, else one run attempt. A repeated report of it has a new time.
+  const grouped = variant !== "unknown";
+  const work = grouped && (row.stage === "run" || row.stage === "admission") && task ? task
+    : grouped && row.stage === "ci" && d.pr && d.head_sha ? d.head_sha
+    : d.run_id && d.run_attempt ? [d.run_id, d.run_attempt] : row.ts;
+  const key = JSON.stringify([variant, row.stage, work]);
   const a = `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" data-detail-key="${escapeHtml(key)}">${lbl}</a>`;
   return row.work_summary && row.work_summary !== link.label && row.work_summary !== `issue ${link.label}`
     ? `<span class="work-summary">${sum}</span> ${a}`
