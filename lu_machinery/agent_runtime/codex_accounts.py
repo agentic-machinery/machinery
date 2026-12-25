@@ -34,7 +34,7 @@ _LOGIN_STATUS_TIMEOUT_S = 30
 _AUTH_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 # Codex sends its renewal here instead of to the provider. Nothing listens on the discard port, so a run that holds
 # this setting keeps using the access token it has and can never spend the login's single-use renewal key.
-NO_RENEWAL_ENV = {"CODEX_REFRESH_TOKEN_URL_OVERRIDE": "http://127.0.0.1:9/"}
+NO_RENEWAL_ENV = {"CODEX_REFRESH_TOKEN_URL_OVERRIDE": "http://127.0.0.1:9/"}  # not-a-parameter: a dead end on purpose
 
 
 class CodexAccountRefused(ValueError):
