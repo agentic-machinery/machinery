@@ -322,6 +322,7 @@ def validate_owned_path(path: Any, repo_root: Path) -> str:
 
 def validate_driver_brief(
     args: Mapping[str, Any], *, repo_root: Path, brief_sha256: str | None, model_id: str | None,
+    brief_text: str | None = None,
 ) -> list[str]:
     """Validate the narrow driver-supplied recon, classification or implementation contract, without authenticating its caller."""
     from lu_machinery.agent_runtime.mechanical_admission import MechanicalAdmissionRefused, refuse_mechanical_task
@@ -350,10 +351,13 @@ def validate_driver_brief(
         refuse(f"a driver {family} brief requires {required_mode} mode")
     if not brief_sha256 or not _SHA256_RE.fullmatch(brief_sha256):
         refuse("a nonempty brief with an exact SHA-256 is required")
-    try:
-        brief = Path(args["prompt_file"]).read_text(encoding="utf-8") if args.get("prompt_file") else args.get("prompt")
-    except (OSError, UnicodeError):
-        refuse("the bound driver brief is unavailable")
+    if brief_text is not None:
+        brief: Any = brief_text
+    else:
+        try:
+            brief = Path(args["prompt_file"]).read_text(encoding="utf-8") if args.get("prompt_file") else args.get("prompt")
+        except (OSError, UnicodeError):
+            refuse("the bound driver brief is unavailable")
     if not isinstance(brief, str) or not brief.strip() or hashlib.sha256(brief.encode()).hexdigest() != brief_sha256:
         refuse("the bound driver brief is missing, empty or changed")
     command = args.get("verify_command")
@@ -389,7 +393,8 @@ def validate_driver_brief(
             review=bool(args.get("review") or args.get("review_profile") or args.get("require_review_verdict")
                         or args.get("review_attempt") or args.get("type") == "review"),
             language_lane=bool(args.get("language_lane")), research_track=args.get("research_track"),
-            task_prompt=args.get("prompt"), prompt_file=args.get("prompt_file"),
+            task_prompt=brief if brief_text is not None else args.get("prompt"),
+            prompt_file=None if brief_text is not None else args.get("prompt_file"),
             trees=lambda: worktree_trees(repo_root),
         )
     except MechanicalAdmissionRefused as exc:
@@ -743,8 +748,8 @@ def _require_execution(
         raise AdvisoryRefused(EXECUTION_MISMATCH, "; ".join(mismatches))
 
 
-def _require_bound_prompt(prompt: str, *, prompt_sha256: str, compose: Callable[[str], str]) -> str:
-    """Refuse unless ``prompt`` is the bound brief inside the dispatcher blocks; returns the checked bytes' SHA-256.
+def _extract_bound_prompt(prompt: str, *, prompt_sha256: str, compose: Callable[[str], str]) -> tuple[str, str]:
+    """Refuse unless ``prompt`` is the bound brief inside the dispatcher blocks; returns ``(checked_sha256, brief)``.
 
     The dispatcher blocks are rebuilt around a placeholder brief; the text
     between them in ``prompt`` must hash to the bound ``prompt_sha256``, and
@@ -764,7 +769,12 @@ def _require_bound_prompt(prompt: str, *, prompt_sha256: str, compose: Callable[
         raise AdvisoryRefused(
             BINDING_MISMATCH, "the worker's prompt is not the bound brief within the permitted dispatcher blocks"
         )
-    return hashlib.sha256(prompt_bytes).hexdigest()
+    return hashlib.sha256(prompt_bytes).hexdigest(), brief
+
+
+def _require_bound_prompt(prompt: str, *, prompt_sha256: str, compose: Callable[[str], str]) -> str:
+    """Refuse unless ``prompt`` is the bound brief inside the dispatcher blocks; returns the checked bytes' SHA-256."""
+    return _extract_bound_prompt(prompt, prompt_sha256=prompt_sha256, compose=compose)[0]
 
 
 def verify_worker_admission(
@@ -835,13 +845,16 @@ def verify_worker_admission(
         caller = {"identity": record.get("initiator"), "source": record.get("attribution_source")}
         if driver_brief.get("driver") != caller:
             raise AdvisoryRefused(BINDING_MISMATCH, "the recorded caller attribution changed")
-        owned = validate_driver_brief(args, repo_root=cwd, brief_sha256=prompt_sha256, model_id=model_id)
+        checked_sha, bound_brief = _extract_bound_prompt(
+            prompt, prompt_sha256=prompt_sha256, compose=lambda brief: compose_prompt(brief, None, args)
+        )
+        owned = validate_driver_brief(
+            args, repo_root=cwd, brief_sha256=prompt_sha256, model_id=model_id, brief_text=bound_brief
+        )
         require_owned_paths_match(owned, driver_brief.get("owned_paths"))
         require_owned_paths_match(owned, record.get("owned_paths"))
         _require_execution(driver_brief, args, record, execution=actual, envelope_paths=owned)
-        return _require_bound_prompt(
-            prompt, prompt_sha256=prompt_sha256, compose=lambda brief: compose_prompt(brief, None, args)
-        )
+        return checked_sha
     admitted = record.get("advisory_envelope")
     if not isinstance(admitted, dict):
         raise AdvisoryRefused(
