@@ -1124,6 +1124,7 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
     brief = {
         "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
         "ended": {"items": [item, {**item, "title": None}]},
+        "cloud": {"items": [item]},
     }
     writer.write_snapshot(
         key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
@@ -1135,9 +1136,10 @@ def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_i
     assert response.status_code == 200 and response.json()["running"]["total"] == 1
     first, second = response.json()["running"]["items"]
     ended = response.json()["ended"]
-    for row in (first, ended["items"][0]):
+    [cloud] = response.json()["cloud"]["items"]
+    for row in (first, ended["items"][0], cloud):
         assert (row["title"], row["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
-    for row in (first, *ended["items"]):
+    for row in (first, *ended["items"], cloud):
         assert (row["repository"], row["project"]) == (("machinery", "Machinery") if shown else (None, None))
     assert ended["items"][1]["title_withheld"] is False
     assert second["title_withheld"] is False

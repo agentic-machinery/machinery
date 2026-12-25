@@ -931,6 +931,48 @@ def test_a_damaged_list_of_another_server_is_told_and_costs_only_its_own_rows(wo
     assert workers_collect.running_work(work_store.ctx)["unseen_servers"] == ["host-peer"]
 
 
+def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_store, monkeypatch) -> None:
+    """Defect class: a cloud agent is called running, or idle although it pushed; the commit that its branch began with
+    counts as its work; a merged one whose branch is gone stays on the page as if it had pushed nothing, or an old pull
+    request of a branch with the same name takes a working one off the page; an unread
+    branch passes for an empty one; an unconfirmed title is shown."""
+    from lu_machinery.api import git_hygiene_router
+    from lu_machinery.ci import cloud_agents
+
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(work_store.tasks.parent / "scratch"))
+    assert workers_collect.cloud_work(work_store.ctx) == {"readable": True, "unreadable": 0, "branches_age_s": None, "items": []}
+    now = datetime.now(UTC)
+
+    def begin(name: str, hours: float = 1, repository: str = work_store.public) -> None:
+        cloud_agents.start({"task_id": name, "branch": f"claude/cloud-{name}", "session": "session_1", "model": "claude-opus-5-6",
+                            "account": "a", "title": f"Work of {name}", "repository": repository}, now=now - timedelta(hours=hours), hours=6)
+
+    for number, name in enumerate(("quiet", "begun", "pushed", "review", "merged")):
+        begin(name, 2 - number / 10)
+    begin("silent", 7)
+    begin("unread", 0.5, work_store.unconfirmed)
+    pushed = (now - timedelta(minutes=8)).isoformat()
+    branches = [{"name": f"claude/cloud-{name}", "last_commit_at": at} for name, at in (
+        ("begun", (now - timedelta(days=1)).isoformat()), ("pushed", pushed), ("review", pushed), ("silent", (now - timedelta(hours=5)).isoformat()))]
+    reports = {work_store.public: ({"repository": "Own/Name", "remote_branches": branches}, 60.0)}
+    monkeypatch.setattr(git_hygiene_router, "stored_repo_leftovers", lambda _ctx, key: reports.get(key))
+    index = git_hygiene_router._PrIndex(ready=True, rows={
+        number: {"number": number, "state": state, "head_ref": f"claude/cloud-{name}", "updated_at": f"{now - timedelta(hours=ago):%Y-%m-%dT%H:%M:%SZ}"}
+        for number, state, name, ago in ((1, "closed", "review", 1), (2, "open", "review", 9), (3, "merged", "merged", 1), (4, "merged", "pushed", 9))})
+    monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {"own/name": index})
+
+    work = workers_collect.cloud_work(work_store.ctx)
+    assert [(row["task_id"], row["state"], row["pr"], row["seen_at"] is not None) for row in work["items"]] == [
+        ("silent", "silent", None, True), ("quiet", "started", None, False), ("begun", "started", None, False),
+        ("pushed", "pushed", None, True), ("review", "in_review", 2, True), ("unread", "unread", None, False),
+    ]
+    assert (work["items"][1]["title"], work["items"][1]["claude_account"], work["items"][1]["model"]) == ("Work of quiet", "a", "claude-opus-5-6")
+    assert (work["items"][-1]["title"], work["items"][-1]["title_withheld"]) == (None, True)
+    assert work["branches_age_s"] == 60.0 + 15 * 60
+    index.ready, index.rows = False, {}  # the pull requests are not read yet, so nobody knows whether one was merged
+    assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"silent", "unread"}
+
+
 @pytest.mark.parametrize("ticket_gone", [True, False])
 def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(work_store, ticket_gone: bool) -> None:
     """Defect class: a start that gets its place after the collector pinned its inventory is in neither list, also while

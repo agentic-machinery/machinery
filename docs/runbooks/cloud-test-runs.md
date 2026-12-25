@@ -87,6 +87,11 @@ uses, `--hours` (default 6) its time limit.
 Run the command on the Monitor's own server. It writes one small file below `cloud-agents/` in the scratch root and
 refuses a private repository and a task name that is recorded already. It asks no cloud session and sends nothing.
 
+The Monitor asks no cloud session either. It reads the branches and pull requests of GitHub at most every 15 minutes,
+and the first page tells the last sign of each agent in a group of its own: started and nothing pushed yet, last
+pushed, in review, or no sign since its time limit. It never says that such an agent is running. An agent leaves the
+page when its pull request is merged or closed, or a day after its time limit.
+
 ## When it does not start
 
 | Message | What to do |
