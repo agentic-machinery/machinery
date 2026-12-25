@@ -1695,19 +1695,26 @@ def test_an_account_at_its_cap_is_used_up_without_a_reset_time():
     assert (shown["resets_at"], shown["runs_out_before_reset_s"]) == (None, None)
 
 
-@pytest.mark.parametrize(("read_ago", "reset_in", "deadline_in", "reason"), [
-    (60, 600, 600, None), (60, -15, -15, "reset_passed"), (60, 9000, -15, "stale_reading"), (960, 9000, 9000, "stale_reading"),
+@pytest.mark.parametrize(("read_ago", "reset_in", "deadline_in", "older", "reason"), [
+    (60, 600, 600, False, None), (60, -15, -15, False, "reset_passed"), (60, 9000, -15, False, "stale_reading"),
+    (960, 9000, 9000, False, "stale_reading"), (60, 9000, 9000, True, "recent_use_unknown"),
 ])
-def test_a_stored_pace_row_loses_its_forecast_when_the_forecast_is_over(read_ago, reset_in, deadline_in, reason):
-    """Defect class: a copy stored just before the reset promises "85 % is left over at the reset" after it."""
+def test_a_stored_pace_row_loses_its_forecast_when_the_forecast_is_over(read_ago, reset_in, deadline_in, older, reason):
+    """Defect class: a copy stored just before the reset promises "85 % is left over at the reset" after it.
+
+    A copy that an ``older`` Monitor stored before the upgrade shows the average of the week as a forecast.
+    """
     now = _NOW.timestamp()
 
     def at(seconds):
         return _iso(_NOW + timedelta(seconds=seconds))
 
     row = {"pool": "claude:a", "status": "leaves_unused", "status_reason": "unspent_headroom", "projected_unused_pct": 85,
+           "burn_pp_per_h": 0.1, "affordable_pp_per_h": 0.9,
            "forecast": "used 14 %, at this speed 85 % is left over at the reset", "used_pct": 14.0,
            "reading": {"status": "fresh", "read_at": at(-read_ago)}, "resets_at": at(reset_in), "deadline_at": at(deadline_in)}
+    if older:
+        del row["forecast"]
     spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["state:pace:v1"]
     record = SimpleNamespace(body=json.dumps({"accounts": [row]}).encode(), etag="stored", collected_at=now - 30)
     body, _etag, stale = snapshot_store._apply_dynamic_aging(spec, record, 30.0, {}, now)
@@ -1717,6 +1724,7 @@ def test_a_stored_pace_row_loses_its_forecast_when_the_forecast_is_over(read_ago
         assert served == row
     else:
         assert (served["status"], served["status_reason"], served["projected_unused_pct"]) == ("unknown", reason, None)
+        assert (served["burn_pp_per_h"], served["affordable_pp_per_h"]) == (None, None)
         assert served["forecast"].startswith("no forecast: ")
 
 

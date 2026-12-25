@@ -1685,12 +1685,14 @@ def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
     changed = False
     for row in panel_values.rows(data.get("accounts"), 32):
         read_at = panel_values.mapping(row.get("reading")).get("read_at")
-        reason = _forecast_over(now, read_at, row.get("resets_at"), row.get("deadline_at"))
+        # An older Monitor's row has no sentence: its projection comes from the whole week, not from a measured speed.
+        reason = (_forecast_over(now, read_at, row.get("resets_at"), row.get("deadline_at"))
+                  or (None if "forecast" in row else "recent_use_unknown"))
         if reason is not None:
             changed = True
             row.update(status="unknown", status_reason="stale_reading" if reason == "stale" else reason, exhausted=False,
-                       headroom_pp_per_h=None, headroom_workers=None, projected_at_reset_pct=None, projected_unused_pct=None,
-                       runs_out_at=None, runs_out_before_reset_s=None,
+                       burn_pp_per_h=None, affordable_pp_per_h=None, headroom_pp_per_h=None, headroom_workers=None,
+                       projected_at_reset_pct=None, projected_unused_pct=None, runs_out_at=None, runs_out_before_reset_s=None,
                        forecast=subscriptions._headroom("unknown", reason)["text"])
     return changed
 
@@ -1715,6 +1717,18 @@ def _age_stored_forecasts(budget: dict[str, Any], now: float) -> None:
             row.update(runs_out_at=None, runs_out_in_s=None)
             if str(row.get("pace_reason")).startswith("runs_out_before"):
                 row["pace_reason"] = "too_early_in_window" if why == "recent_use_unknown" else "stale_reading"
+
+
+def _copy_forecasts_to_accounts(budget: dict[str, Any]) -> None:
+    """Give the account rows beside the pools the pools' forecasts, so one answer never holds two."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    pools = panel_values.mapping(budget.get("pools"))
+    for provider in panel_values.rows(panel_values.mapping(budget.get("subscriptions")).get("providers"), 16):
+        for account in panel_values.rows(provider.get("accounts"), 16):
+            if "unspent_headroom" in account:
+                pool = panel_values.mapping(pools.get(subscriptions.POOL_IDS.get(str(account.get("account")), "")))
+                account["unspent_headroom"] = subscriptions.public_forecast(pool.get("unspent_headroom"))
 
 
 def _load_json_dict(body: bytes) -> dict[str, Any] | None:
@@ -1772,6 +1786,7 @@ def _apply_dynamic_aging(
             data = _withdraw_stale_routing_budget(data)
         else:
             _age_stored_forecasts(data, now)
+        _copy_forecasts_to_accounts(data)
         # Lazy: readers that never serve a budget stay light.
         from lu_machinery.api import pool_burn_attribution  # noqa: PLC0415
 

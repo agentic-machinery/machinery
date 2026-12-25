@@ -336,13 +336,21 @@ def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_pat
         "agy:gemini": pool(10, -15, **measured), "agy:gemini:b": pool(10, **{**measured, "ends_with": "plan"}),
         "codex:b": pool(10, status="red", reason="unspent_urgent", projected_left_pct=81, resets_in_s=9e4),
     }}
+    # The chips above the table count this second copy of the same forecasts.
+    budget["subscriptions"] = {"providers": [{"provider": "any", "accounts": [
+        {"account": name, "unspent_headroom": budget["pools"][pool_id]["unspent_headroom"]}
+        for name, pool_id in subscriptions.POOL_IDS.items() if pool_id in budget["pools"]]}]}
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
-    writer.write_snapshot(key="routing-budget:dispatch", status_code=200, content_type="application/json",
+    writer.write_snapshot(key="routing-budget:dispatch:subs", status_code=200, content_type="application/json",
                           body=json.dumps(budget).encode("utf-8"), collected_at=now, stale_after_s=ROUTING_BUDGET_MAX_AGE_S)
     writer.close()
     with _snapshot_client(ctx) as client:
-        pools = client.get("/api/state/routing-budget").json()["pools"]
+        served = client.get("/api/state/routing-budget?include_subscriptions=true").json()
+    pools = served["pools"]
+    accounts = {row["account"]: row["unspent_headroom"] for row in served["subscriptions"]["providers"][0]["accounts"]}
+    assert accounts == {name: pools[pool_id]["unspent_headroom"] for name, pool_id in subscriptions.POOL_IDS.items()
+                        if pool_id in pools}
     assert pools["claude:a"]["unspent_headroom"] == measured
     assert (pools["claude:a"]["runs_out_at"], pools["claude:a"]["pace_reason"]) == (
         "2030-01-02T00:00:00Z", "runs_out_before_reset")
