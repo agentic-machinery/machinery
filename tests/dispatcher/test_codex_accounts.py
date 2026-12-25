@@ -748,7 +748,9 @@ def test_one_refresh_asks_the_provider_once_and_everyone_hears_the_same(codex_pr
     codex_provider.write(_login("key-1", days=9))
     codex_provider.state(usage="401 x")
     sent = []
-    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": label})
+    monkeypatch.setattr(account_logins, "claude_login_report", lambda label: [
+        {"account": label, "code": None, "ends_at": None, "since": None}])
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": label, "logged_in": True})
     monkeypatch.setattr(account_logins, "_native_row", lambda name, *_: {"account": name})
     monkeypatch.setattr(account_logins, "_publish", lambda message: sent.append(message) or True)
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(servers={}))

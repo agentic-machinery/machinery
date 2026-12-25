@@ -1773,15 +1773,18 @@ def test_real_cli_stored_key_in_global_config_is_refused(real_cli):
 def timed_logins(accounts, monkeypatch, tmp_path):
     """Two private logins and a stand-in CLI. No provider or host account is reachable."""
     import time
+    from string import Template
 
     from lu_machinery.agent_runtime import codex_accounts
 
     homes = {"a": accounts.home / ".claude", "b": accounts.config_dir}
+    # Entirely synthetic, like the static credentials-with-plan fixture. Never rewrite a read login.
+    template = Template('{"other":"keep","claudeAiOauth":{"accessToken":"fixture-timer-access-$label",'
+                        '"refreshToken":"fixture-$label","expiresAt":$end,"subscriptionType":"max",'
+                        '"scopes":["user:inference","user:profile"]}}')
     for label, directory in homes.items():
         path = directory / ".credentials.json"
-        oauth = json.loads(path.read_text())["claudeAiOauth"]
-        oauth.update(expiresAt=int((time.time() + 3600) * 1000), refreshToken=f"fixture-{label}")
-        _private_json(path, {"claudeAiOauth": oauth, "other": "keep"})
+        path.write_text(template.substitute(label=label, end=int((time.time() + 3600) * 1000)))
     _private_json(accounts.home / ".claude.json", {"oauthAccount": _login_identity(DEFAULT_ACCOUNT_UUID)})
     calls = tmp_path / "exchanges"
     accounts.binary.write_text(f"""#!{sys.executable} -I
