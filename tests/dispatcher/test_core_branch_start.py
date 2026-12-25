@@ -1358,11 +1358,13 @@ def test_scheduled_settlement_does_not_retain_regenerable_dependencies_as_unique
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("primary", ["same-bytes", "same-size-other-bytes", "file-links-to-task", "folder-links-to-task"])
+@pytest.mark.parametrize("primary", ["same-bytes", "same-size-other-bytes", "file-links-to-task", "folder-links-to-task",
+                                     "copy-of-a-name-with-another-line-break"])
 def test_scheduled_settlement_compares_ignored_output_with_the_primary_copy(sandbox, monkeypatch, primary):
     """Defect class: a copy of data the primary checkout holds keeps a finished tree for ever.
 
-    A primary path that only links into the task's tree is no second copy: removal would destroy the only one.
+    A primary path that only links into the task's tree is no second copy: removal would destroy the only one. Nor
+    is the copy of another file whose name differs in CR and LF only, which a text read of the names makes equal.
     """
     from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
 
@@ -1373,19 +1375,24 @@ def test_scheduled_settlement_compares_ignored_output_with_the_primary_copy(sand
     record = sandbox.settle(sandbox.dispatch("unpushed", "--mode", "workspace-write"), expected=1)
     tree = Path(record["worktree_path"])
 
-    def store(root: Path, head: bytes) -> Path:
-        (root / "store").mkdir()
-        with (root / "store/words.db").open("wb") as stream:
+    def store(root: Path, head: bytes, name: str = "words.db") -> Path:
+        (root / "store").mkdir(exist_ok=True)
+        with (root / "store" / name).open("wb") as stream:
             stream.write(head)
             stream.truncate(git.SALVAGE_IGNORED_LIMIT + 1)
-        return root / "store/words.db"
+        return root / "store" / name
 
-    output, copy = store(tree, b"dictionary"), sandbox.repo / "store/words.db"
+    line_break = primary == "copy-of-a-name-with-another-line-break"
+    output = store(tree, b"dictionary", "words\r.db" if line_break else "words.db")
+    copy = sandbox.repo / "store/words.db"
     if primary == "folder-links-to-task":
         copy.parent.symlink_to(output.parent, target_is_directory=True)
     elif primary == "file-links-to-task":
         copy.parent.mkdir()
         copy.symlink_to(output)
+    elif line_break:
+        store(tree, b"dictionary", "words\n.db")
+        copy = store(sandbox.repo, b"dictionary", "words\n.db")
     else:
         store(sandbox.repo, b"dictionary" if primary == "same-bytes" else b"dictionarY")
 

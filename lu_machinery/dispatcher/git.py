@@ -2116,13 +2116,12 @@ def _salvage_hold(tree: Path, primary: Path, untracked: list[str]) -> tuple[str,
         copy_proof_run,
         is_regenerable_ignored_path,
     )
-    from lu_machinery.orchestration.worktree_artifacts import is_disposable_path
+    from lu_machinery.orchestration.worktree_artifacts import _git_paths, is_disposable_path
 
-    ignored = [name for name in _git(tree, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
-                                     isolate=True, strip=False).split("\0") if name]
+    # Names are read as bytes: text output folds CR into LF, and one file's proof would then cover another file.
+    ignored = _git_paths(tree, "--others", "--ignored", "--exclude-standard")
     # Tracked submodules (mode 160000) are staged as a bare commit pointer too, so they are held the same way.
-    gitlinks = [entry.partition("\t")[2] for entry in _git(tree, "ls-files", "--stage", "-z", isolate=True,
-                                                          strip=False).split("\0") if entry.startswith("160000 ")]
+    gitlinks = [entry.partition("\t")[2] for entry in _git_paths(tree, "--stage") if entry.startswith("160000 ")]
     for name in (*(n for n in (*untracked, *ignored) if n.endswith("/")), *gitlinks):
         nested = tree / name
         if os.path.lexists(nested / ".git"):
@@ -2131,7 +2130,7 @@ def _salvage_hold(tree: Path, primary: Path, untracked: list[str]) -> tuple[str,
             if probe(["status", "--porcelain"]).stdout or probe(
                     ["rev-list", "-n1", "--all", "--not", "--remotes"]).stdout:
                 return "nested_repository_unpushed", name
-    tracked = set(_git(tree, "ls-files", "-z", "--cached", isolate=True, strip=False).split("\0"))
+    tracked = set(_git_paths(tree, "--cached"))
     ignored_names = set(ignored)
     release_pins = committed_release_pins(tree, tracked)
     dependency_locks: dict[str, bool] = {}  # one lock verdict per dependency directory, not per file
