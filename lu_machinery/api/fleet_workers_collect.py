@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import errno
 import hashlib
+import itertools
 import os
 import re
 import sqlite3
@@ -62,6 +63,7 @@ from lu_machinery.orchestration.dispatch_admission import (
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
+from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry.emit import (
     PUBLIC,
     UNKNOWN_HOST_ID,
@@ -993,10 +995,35 @@ _NOT_STARTED = {
     StartRefusal.PLACEMENT: "it could not be started on a server", StartRefusal.SETUP: "its setup failed",
     StartRefusal.REVIEW_SETUP: "the review could not be set up", StartRefusal.MODEL_UNAVAILABLE: "the model was not available",
 }
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# The dispatcher's own codes. Behind one can stand a narrower one; the narrowest that has words here gives the reason.
+_CAUSES = {
+    "outside_owned_paths": "It changed files that were not part of its task",
+    "owned_paths_verification_failed": "Its changes could not be checked",
+    "worktree_dirty_or_unknown": "It left work that was not committed, or its files could not be read",
+    "no_commits_or_unknown": "It committed nothing, or its commits could not be read",
+    "work_not_pushed_or_unknown": "It did not push its work, or the push could not be confirmed",
+    "missing_final_message": "It ended without a final answer",
+    "orchestrator_blocked": "It reported that it was blocked",
+    "orphaned_child_tasks": "It ended while its helpers were still at work",
+    "worker_memory_cap_oom": "It needed more memory than it was allowed",
+    "worker_memory_cap_unverified": "Its memory limit could not be set",
+    "worker_spawn_failed": "Its process could not be started",
+    "provider_policy_refusal": "The provider refused the request under its policy",
+    "review_structured_reply_invalid": "The reviewer's answer was not in the required form",
+    "opencode_endpoint_balance_unknown": "The balance of the paid account could not be read",
+    "opencode_endpoint_below_floor": "The paid account has too little money left",
+    "opencode_endpoint_no_access": "The paid account gave no access",
+    "placement_agy_login_unavailable": "The account is not signed in",
+    "placement_landing_refused": "Its result could not be brought back from its server",
+    "placement_import_refused": "Its result could not be brought back from its server",
+    "initial_response_timeout": "It gave no first answer in time", "stdout_silence_timeout": "It was silent for too long",
+    "startup_gate_timeout": "Its start took too long", "process_deadline_timeout": "It hit its time limit",
+    "scope_runtime_max_timeout": "It hit its time limit", "placed_provider_deadline_timeout": "It hit its time limit",
+}
+# What the dispatcher and the providers write in words, only where it stands at the start of an error. Behind it can
+# come the output of a program, whose words name no cause. The first match counts.
 _CODEX_CAUSE = r"^codex: exited with status -?\d+: (?:\[stderr excerpt withheld[^\]]*\] )?\[stderr_cause="
-_CODE = r"^(?:[a-z_]+: )?"  # a refusal puts its class before the code
-# The dispatcher's and its providers' own codes, only where they stand in an error. Behind them can come the output of
-# a program, whose words name no cause. The first match counts.
 _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
     (_CODEX_CAUSE + r"auth\]", "The account is not signed in"),
     (_CODEX_CAUSE + r"rate_limit\]", "The account reached its limit"),
@@ -1005,40 +1032,16 @@ _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
     (_CODEX_CAUSE + r"process_terminated\]", "Its process was killed"),
     (r'^codex: (?:\{"type":"error","error":\{"message":")?This organization cannot be used for Codex usage\b', "This account may not be used for Codex"),
     (r"^codex: To use Codex with your ChatGPT plan, upgrade\b", "This account may not be used for Codex"),
+    (r"^codex: You['’]ve hit your usage limit\b", "The account reached its usage limit"),
+    (r"^codex: (?:rate limit exceeded: |(?:exceeded retry limit, last status:|unexpected status) 429\b)", "The provider took no more requests for now"),
+    (r"^codex: (?:exceeded retry limit, last status:|unexpected status) 5\d\d\b", "The provider had an error on its side"),
     (r"^claude: .*(?:\b529\b|[Oo]verloaded)", "The provider was overloaded"),
     (r"^agy: NOT_FOUND \(HTTP 404\)", "The provider did not find what was asked for"),
-    (_CODE + r"placement_agy_login_unavailable\b", "The account is not signed in"),
-    (_CODE + r"opencode_endpoint_balance_unknown\b", "The balance of the paid account could not be read"),
-    (_CODE + r"opencode_endpoint_below_floor\b", "The paid account has too little money left"),
-    (_CODE + r"opencode_endpoint_no_access\b", "The paid account gave no access"),
     (r"^opencode tool permission rejected", "It was not allowed to do something it needed"),
-    (_CODE + r"provider_policy_refusal\b", "The provider refused the request under its policy"),
-    (_CODE + r"review_structured_reply_invalid\b", "The reviewer's answer was not in the required form"),
-    (_CODE + r"placement_(?:landing|import)_refused\b", "Its result could not be brought back from its server"),
-    (_CODE + r"placement_\w+", "Running it on its server failed"),
     (r"^spawn never produced a supervisor|^supervisor launch failed", "Its process could not be started"),
-    (_CODE + r"worker_(?:spawn_failed|memory_cap_unverified)\b", "Its process could not be started"),
 ))
-_FAILED_WITH_STATUS = {
-    "timeout": "It hit a time limit", "crashed": "It crashed",
-    "blocked": "It reported that it was blocked",
-}
-_FAILED_UNEXPLAINED = {
-    "no_deliverable": "It ended without delivering its work", "needs_finalize": "It ended, but its result was never settled",
-    # The dispatcher settles a spent account and a full provider with this one status.
-    "rate_limited": "The provider turned it away: the account's limit or its own load, the record does not say which",
-}
-_NOT_DELIVERED = {
-    "outside_owned_paths": "It changed files that were not part of its task",
-    "owned_paths_verification_failed": "Its changes could not be checked",
-    "worktree_dirty_or_unknown": "It left work that was not committed, or its files could not be read",
-    "no_commits_or_unknown": "It committed nothing, or its commits could not be read",
-    "work_not_pushed_or_unknown": "It did not push its work, or the push could not be confirmed",
-    "missing_final_message": "It ended without a final answer",
-    "orchestrator_blocked": "It reported that it was blocked",
-}
 _CODEX_MESSAGES = {
-    "rate_limited": "The account reached its limit or has no credit", "provider_overloaded": "The provider was overloaded",
+    "rate_limited": "The account reached its spending limit or has no credit", "provider_overloaded": "The provider was overloaded",
     "provider_auth": "The account is not signed in",
 }
 _PROVIDER_CODES: dict[str, str] = {
@@ -1046,33 +1049,51 @@ _PROVIDER_CODES: dict[str, str] = {
     ClaudeProviderRefusal.RATE_LIMIT: "The account reached its limit",
     ClaudeProviderRefusal.OVERLOADED: "The provider was overloaded",
 }
+_FAILED_WITH_STATUS = {"timeout": "It hit a time limit", "blocked": "It reported that it was blocked"}
+_FAILED_UNEXPLAINED = {
+    "crashed": "It crashed", "no_deliverable": "It ended without delivering its work",
+    "needs_finalize": "It ended, but its result was never settled",
+    # The dispatcher settles a spent account and a full provider with this one status.
+    "rate_limited": "The provider turned it away: the account's limit or its own load, the record does not say which",
+}
+
+
+def _cause_codes(record: Mapping[str, Any]) -> list[str]:
+    """The dispatcher's codes for how a task ended, the narrowest last: a limit in time, else what stands before the
+    words of its reason or its error."""
+    if (limit := telemetry_emit._settlement_timeout_code(record)) is not None:
+        return [limit]
+    text = record.get("no_deliverable_reason") if record["status"] == "no_deliverable" else None
+    parts = re.split(r":\s*", str(text or record.get("error") or ""))
+    return list(itertools.takewhile(_CODE.fullmatch, parts))
 
 
 def _failure_reason(record: Mapping[str, Any]) -> tuple[str, bool]:
     """Why a task failed, in words, and whether they name a cause. One that its record does not name is never guessed."""
-    error, undelivered = str(record.get("error") or ""), _delivery_code(record)
+    error, codes = str(record.get("error") or ""), _cause_codes(record)
+    known = max((at for at, code in enumerate(codes) if code in _CAUSES or code.startswith("placement_")), default=None)
     named = (
         _PROVIDER_CODES.get(record.get("provider_terminal_error_code") or "")
-        or _NOT_DELIVERED.get(undelivered or "")
+        or (_CAUSES.get(codes[known], "Running it on its server failed") if known is not None else None)
         or next((words for pattern, words in _FAILED_BECAUSE if pattern.search(error)), None)
         or (_CODEX_MESSAGES.get(classify_provider_message(error.removeprefix("codex: "))) if error.startswith("codex: ") else None)
     )
+    detail = ""  # a code without words here is shown as it is, so that two causes never read as one
+    if known is not None and codes[known].startswith("placement_") and (known < len(codes) - 1 or codes[known] not in _CAUSES):
+        detail = codes[-1]
+    elif named is None and codes and (record["status"] == "no_deliverable" or codes[0] in telemetry_emit._ERROR_CODES):
+        detail = codes[0]
     refused = record.get("never_started_reason")
     if refused is not None:
         code = refusal_diagnostic(record)
-        detail = f" ({code.value.replace('_', ' ')})" if code is not None else ""
-        words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "the cause is not known")
-        return f"Did not start: {words}{detail}", bool(named or detail)
-    if named := named or _FAILED_WITH_STATUS.get(record["status"]):
-        return named, True
-    words = _FAILED_UNEXPLAINED.get(record["status"], "It stopped with an error; the cause is not known")
-    return (f"{words} ({undelivered.replace('_', ' ')})", True) if undelivered else (words, False)
-
-
-def _delivery_code(record: Mapping[str, Any]) -> str | None:
-    """The dispatcher's code for work that was not delivered: what its reason has before the first colon."""
-    code = str(record.get("no_deliverable_reason") or "").partition(":")[0]
-    return code if record["status"] == "no_deliverable" and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else None
+        detail = code.value if code is not None else detail
+        words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "it was refused" if detail else "the cause is not known")
+        words = f"Did not start: {words}"
+    else:
+        words = named or _FAILED_WITH_STATUS.get(record["status"]) or _FAILED_UNEXPLAINED.get(
+            record["status"], "It stopped with an error" if detail else "It stopped with an error; the cause is not known")
+    explained = bool(named or detail or (refused is None and record["status"] in _FAILED_WITH_STATUS))
+    return words + (f" ({detail.replace('_', ' ')})" if detail else ""), explained
 
 
 def ended_work(ctx: MonitorContext) -> dict[str, Any]:
@@ -1105,7 +1126,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 continue
             row = {**shown(record, _work_title(path, record)), "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()}
             # A coordinator's turn that handed over is settled without a deliverable, and is no failure.
-            if status in {"done", "cancelled"} or _delivery_code(record) == "orchestrator_handoff":
+            if status in {"done", "cancelled"} or (status == "no_deliverable" and _cause_codes(record)[:1] == ["orchestrator_handoff"]):
                 finished.append({**row, "stopped": status == "cancelled"})
             elif status in {"failed", *_FAILED_WITH_STATUS, *_FAILED_UNEXPLAINED}:
                 accounts = [str(record.get(name) or "") for name in ("claude_account", "codex_account", "agy_account", "provider")]

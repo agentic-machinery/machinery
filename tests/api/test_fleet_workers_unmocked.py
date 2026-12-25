@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -625,6 +626,15 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
     end("no-plan", 8.6, "rate_limited", error=f"codex: {refused_plan}", **full)
     end("no-plan-raw", 8.7, "rate_limited", error='codex: {"type":"error","error":{"message":"' + refused_plan, **full)
     end("no-plus", 8.8, "rate_limited", error="codex: To use Codex with your ChatGPT plan, upgrade to Plus: (a page).", **full)
+    end("codex-500", 8.81, "rate_limited", error="codex: unexpected status 500 Internal Server Error", **full)
+    end("codex-429", 8.82, "rate_limited", error="codex: exceeded retry limit, last status: 429 Too Many Requests", **full)
+    end("no-credit", 8.83, "rate_limited", error="codex: Your workspace is out of credits. Add credits to continue.", **full)
+    end("moved", 8.84, "failed", error="placement_landing_refused:remote_moved")
+    end("outside-3", 8.85, "failed", error="placement_landing_refused:outside_owned_paths")
+    end("unknown-start", 8.86, "failed", error="placement_start_unknown: no reply")
+    end("memory", 8.87, "failed", error="worker_memory_cap_oom: cgroup oom_kill=1 cap_bytes=1 peak_bytes=1")
+    end("silent", 8.88, "timeout", error="stdout_silence_timeout fired after 900 s")
+    end("child", 8.89, "failed", error="commit_missing: the words of a program")
     end("handed-over", 8.9, "no_deliverable", "# Lead the work\n", no_deliverable_reason="orchestrator_handoff: turn handed off (handoff_ref=1)")
     end("money", 9, "failed", error="claude: terminal error", provider_terminal_error_code="billing_error")
     end("good", 1, "done", "# Repair the queue\n")
@@ -640,7 +650,7 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
             work = workers_collect.ended_work(work_store.ctx)
     else:
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 24, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 33, ["host-peer"])
     assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
         ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False), ("Lead the work", False, False),
     ]
@@ -651,8 +661,8 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         ("no-balance", 1, "Did not start: the balance of the paid account could not be read"),
         ("odd", 1, "It stopped with an error; the cause is not known"),
         ("noisy", 1, "It stopped with an error; the cause is not known"),
-        ("late", 1, "It hit a time limit"),
-        ("spent", 1, "The account reached its limit or has no credit"),
+        ("late", 1, "It hit its time limit"),
+        ("spent", 1, "The account reached its usage limit"),
         ("busy-codex", 1, "The provider was overloaded"),
         ("busy-claude", 1, "The provider was overloaded"),
         ("either", 1, "The provider turned it away: the account's limit or its own load, the record does not say which"),
@@ -661,9 +671,17 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         ("empty", 1, "It ended without delivering its work"),
         ("empty-too", 1, "It ended without delivering its work"),
         ("dirty", 1, "It left work that was not committed, or its files could not be read"),
-        ("outside-1", 2, "It changed files that were not part of its task"),
+        ("outside-1", 3, "It changed files that were not part of its task"),
         ("newer", 1, "It ended without delivering its work (a newer cause)"),
         ("no-plan", 3, "This account may not be used for Codex"),
+        ("codex-500", 1, "The provider had an error on its side"),
+        ("codex-429", 1, "The provider took no more requests for now"),
+        ("no-credit", 1, "The account reached its spending limit or has no credit"),
+        ("moved", 1, "Its result could not be brought back from its server (remote moved)"),
+        ("unknown-start", 1, "Running it on its server failed (placement start unknown)"),
+        ("memory", 1, "It needed more memory than it was allowed"),
+        ("silent", 1, "It was silent for too long"),
+        ("child", 1, "It stopped with an error (commit missing)"),
         ("money", 1, "The account cannot pay for the work"),
     ]
     assert work["failures"][0]["title"] == "Second try"
@@ -734,17 +752,18 @@ def test_ended_work_keeps_a_result_that_was_archived_a_moment_ago_and_counts_it_
 @pytest.mark.parametrize("collector", [False, True])
 def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_store, monkeypatch, collector: bool) -> None:
     """Defect class: a reading in the middle of the move, when the record has only the archiver's private name, or one
-    whose listing it left before it was read, tells hours without a failure and calls itself new; the reading waits
-    for the archiver, or keeps it waiting while it reads the records."""
+    whose listing it left before it was read (its name gone, or taken by a retry), tells hours without a failure and
+    calls itself new; the reading waits for the archiver, or keeps it waiting while it reads the records."""
     from lu_machinery.api import delegate_router, snapshot_collector
-    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.dispatcher import store
     from lu_machinery.orchestration import stale_task_records
 
-    index = CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
+    index = task_store_paths.CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
     snapshot = fleet_workers_router.workers_snapshot(work_store.ctx)
 
     def reading() -> dict | None:
-        with CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
+        with task_store_paths.CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
             snapshot.refresh()
         stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.ENDED_WORK)
         return None if stored is None else stored[0]
@@ -773,35 +792,46 @@ def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_sto
     assert before is not None and after is not None
     assert (during, before["failed"], after["failed"]) == ([None, before], 1, 2)
 
-    # The archiver takes a record that was listed and not yet read. It gets its lock at once.
+    # What another process does between the listing and the first read. It gets the archive lock at once.
+    owner = task_store_paths if collector else delegate_router
+    listed_task_store = task_store_paths.listed_task_store
+
+    def reading_while(change: Callable[[], object]) -> dict | None:
+        @contextmanager
+        def listed(root: Path):
+            with listed_task_store(root) as listing:
+                anchor = os.open(root, os.O_RDONLY)
+                try:
+                    fcntl.flock(anchor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise AssertionError("the reading holds the archive lock while it reads records") from None
+                finally:
+                    os.close(anchor)
+                contextvars.Context().run(change)  # without this reading's inventory
+                yield listing
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "listed_task_store", listed)
+            return reading()
+
+    def retry() -> None:
+        store.archive_superseded(work_store.tasks / "third.json")
+        work_store.add("third", 1, run_nonce="third-again")
+
+    def rewrite() -> None:
+        (work_store.tasks / "third.new").write_bytes((work_store.tasks / "third.json").read_bytes())
+        (work_store.tasks / "third.new").replace(work_store.tasks / "third.json")
+
+    fail("second-b")
+    assert reading_while(archive) == after
     fail("third")
-    owner, name = (CollectorTaskIndex, "_read_version") if collector else (delegate_router, "_read_task_state")
-    read, since = getattr(owner, name), delegate_router.records_since
-    listing_for_ended = collector
-
-    def records_since(*args: object, **kwargs: object) -> object:
-        nonlocal listing_for_ended
-        listing_for_ended = True
-        return since(*args, **kwargs)
-
-    def read_after_move(*args: object, **kwargs: object) -> object:
-        if listing_for_ended and (work_store.tasks / "third.json").exists():
-            anchor = os.open(work_store.tasks, os.O_RDONLY)
-            try:
-                fcntl.flock(anchor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise AssertionError("the reading holds the archive lock while it reads records") from None
-            finally:
-                os.close(anchor)
-            contextvars.Context().run(archive)  # another process: it does not see this reading's inventory
-        return read(*args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(delegate_router, "records_since", records_since)
-        patch.setattr(owner, name, read_after_move)
-        assert reading() == after
+    before = reading()
+    assert before is not None and (before["complete"], before["failed"]) == (True, 4)
+    assert reading_while(retry) == before
     latest = reading()
-    assert latest is not None and (latest["complete"], latest["failed"]) == (True, 3)
+    assert latest is not None and (latest["complete"], latest["failed"]) == (True, 4)
+    if collector:  # a running task writes its record again and again; that holds nothing back
+        assert reading_while(rewrite) != latest
 
 
 def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None:

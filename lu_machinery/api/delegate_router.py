@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
-import fcntl
 import hashlib
 import heapq
 import json
@@ -30,7 +29,12 @@ from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fiel
 from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.agent_runtime.codex_accounts import CODEX_ACCOUNT_ALIASES, CODEX_ACCOUNT_LABELS, DEFAULT_CODEX_ACCOUNT
 from lu_machinery.common import json_depth
-from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record, read_monitor_task
+from lu_machinery.common.task_store_paths import (
+    collector_task_batch,
+    listed_task_store,
+    read_cached_task_record,
+    read_monitor_task,
+)
 from lu_machinery.dispatcher import queue
 from lu_machinery.dispatcher.admission import REVIEW_TASK_FLAG_FIELDS
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
@@ -803,24 +807,24 @@ def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tu
             found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
     else:
         try:
-            anchor = os.open(tasks_dir, os.O_RDONLY | os.O_DIRECTORY)
+            with listed_task_store(tasks_dir) as (listed, unlisted, move_seen):
+                moving = move_seen
+                failures.extend(unlisted if archive else ())
+                for directory, (fd, names) in listed.items():
+                    if directory != tasks_dir and not archive:
+                        continue
+                    for name, inode in names:
+                        path = directory / name
+                        try:
+                            if (changed := os.stat(name, dir_fd=fd).st_mtime) >= since:
+                                found.append((path, _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), changed))
+                            moving |= os.stat(name, dir_fd=fd, follow_symlinks=False).st_ino != inode  # its name may be a newer run's
+                        except FileNotFoundError:
+                            moving = True
+                        except (OSError, ValueError):
+                            failures.append(path)
         except OSError:
             return None, False
-        try:
-            if archive:  # ``task_archive_lock``, only never waited for, and held for the listing alone
-                fcntl.flock(anchor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            entries = list(iter_task_record_stats(tasks_dir, include_archive=archive, on_error=lambda path, _e: failures.append(path)))
-        finally:
-            os.close(anchor)
-        for path, listed in entries:
-            try:
-                changed = (listed or path.stat()).st_mtime
-                if changed >= since:
-                    found.append((path, _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), changed))
-            except FileNotFoundError:
-                moving = True
-            except (OSError, ValueError):
-                failures.append(path)
     if archive and moving:
         raise BlockingIOError(errno.EAGAIN, "a task record is being moved")
     if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
