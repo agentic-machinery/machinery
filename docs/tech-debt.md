@@ -5,7 +5,7 @@
 | Day, 20:00 UTC | Tickets | Findings | Number | Finished with proof | Moved into another ticket | New since the start |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Start | 229 | 187 | **416** | 0 | 0 | 0 |
-| 25 December, so far | 190 | 63 | **256** | 28 | 11 | 3 |
+| 25 December, so far | 188 | 55 | **250** | 30 | 11 | 7 |
 
 - **What counts:** something we have that is wrong, half finished, doubled or unused. New lessons, pages and functions are planned work and do not count. On the start day 379 tickets were open in four repositories; 150 of them are planned work, stream roots or this card.
 - **The number can only go down.** The tickets and findings of the start day are fixed. Debt found later gets a line and is counted under "New since the start".
@@ -46,14 +46,14 @@
 | No. | Debt | Tickets | Cost today | Size, risk | Place | Who |
 | ---: | --- | --- | --- | --- | --- | --- |
 | 17 | Account pace: some accounts have no reading, use is steered by hand | [M3192](https://github.com/agentic-machinery/machinery/issues/3192) [M3103](https://github.com/agentic-machinery/machinery/issues/3103) [M3408](https://github.com/agentic-machinery/machinery/issues/3408) [M3160](https://github.com/agentic-machinery/machinery/issues/3160) [M2982](https://github.com/agentic-machinery/machinery/issues/2982) [M2942](https://github.com/agentic-machinery/machinery/issues/2942) [M2914](https://github.com/agentic-machinery/machinery/issues/2914) | the pace page has gaps | M, mid | `lu_machinery/credits`, `lu_machinery/fleet` | sign-in warnings ([M2942](https://github.com/agentic-machinery/machinery/issues/2942)) next; rest free |
-| 18 | Disks fill up and the count of files is incomplete | [M3169](https://github.com/agentic-machinery/machinery/issues/3169) [M3198](https://github.com/agentic-machinery/machinery/issues/3198) [M3095](https://github.com/agentic-machinery/machinery/issues/3095) | above the target; the count of files is incomplete | M, high | `lu_machinery/hygiene` | free |
-| 19 | Second server: parts still run only on the first | [M3193](https://github.com/agentic-machinery/machinery/issues/3193) [M3162](https://github.com/agentic-machinery/machinery/issues/3162) [M2950](https://github.com/agentic-machinery/machinery/issues/2950) | 17 runs lost the second server on 24 Dec | M, high | placement, account routes | free |
+| 18 | Disks fill up and the count of files is incomplete | [M3169](https://github.com/agentic-machinery/machinery/issues/3169) [M3198](https://github.com/agentic-machinery/machinery/issues/3198) [M3095](https://github.com/agentic-machinery/machinery/issues/3095) | disk 83%; the task list takes 25 seconds and 2.9 GB, because every question reads 30,882 records | M, high | `lu_machinery/hygiene` | `cto-debtlist`, `cto-debtbatch` |
+| 19 | Second server: parts still run only on the first | [M3193](https://github.com/agentic-machinery/machinery/issues/3193) [M3162](https://github.com/agentic-machinery/machinery/issues/3162) [M2950](https://github.com/agentic-machinery/machinery/issues/2950) | 17 runs lost the second server on 24 Dec; its workers cannot name the kind of a finding or write to each other | M, high | placement, account routes | ordered: `cto-debtrelay` |
 | 20 | Settings are written into the code; a change needs a release | [M3196](https://github.com/agentic-machinery/machinery/issues/3196) [M2798](https://github.com/agentic-machinery/machinery/issues/2798) | 5,294 fixed values in the baseline, 19 of 22 slices open | L, mid | `docs/refactor/slices.md` | free, one slice each |
 | 21 | Progress of all projects on one simple page | [M3197](https://github.com/agentic-machinery/machinery/issues/3197) [M2949](https://github.com/agentic-machinery/machinery/issues/2949) [K4958](https://github.com/kube-dojo/kube-dojo.github.io/issues/4958) [M3388](https://github.com/agentic-machinery/machinery/issues/3388) | two KubeDojo pages with different numbers | M, low | Monitor pages | free, after the page workflow ([M2805](https://github.com/agentic-machinery/machinery/issues/2805)) |
 | 22 | Coordinator idles, reads its mail late or hands over late | [M3195](https://github.com/agentic-machinery/machinery/issues/3195) [M3179](https://github.com/agentic-machinery/machinery/issues/3179) [M3194](https://github.com/agentic-machinery/machinery/issues/3194) [M3166](https://github.com/agentic-machinery/machinery/issues/3166) | wake-up and hand-off drills not recorded | M, mid | CTO keeper, inbox | [M3166](https://github.com/agentic-machinery/machinery/issues/3166) waits in pull request 3543; rest free |
 | 23 | Retired models still stand in the catalog | [M2888](https://github.com/agentic-machinery/machinery/issues/2888) [M3082](https://github.com/agentic-machinery/machinery/issues/3082) | one retired route is still offered | S, mid | model catalog | Grok: pull request [M3534](https://github.com/agentic-machinery/machinery/issues/3534); Fable: owner |
 | 24 | Helper programs, recipes and old orders only in private notes | [M3539](https://github.com/agentic-machinery/machinery/issues/3539) | 14 programs, 599 orders | M, low | private repository | claude-cto |
-| 25 | Open pull requests and old branches without an owner | [M3409](https://github.com/agentic-machinery/machinery/issues/3409) [M3164](https://github.com/agentic-machinery/machinery/issues/3164) | 28 open pull requests, 25 in Learn Ukrainian; KubeDojo and the private repository had no daily removal of old branches | S, mid | branch sweep | `cto-debtbranches` |
+| 25 | Open pull requests and old branches without an owner | [M3409](https://github.com/agentic-machinery/machinery/issues/3409) [M3164](https://github.com/agentic-machinery/machinery/issues/3164) | 28 open pull requests, 25 in Learn Ukrainian; KubeDojo and the private repository had no daily removal of old branches | S, mid | branch sweep | `cto-debtbatch` |
 
 ## Slows every task
 
@@ -61,7 +61,7 @@
 | ---: | --- | --- | --- | --- | --- | --- |
 | 26 | Checks and watchers use the processor that workers need | [M3475](https://github.com/agentic-machinery/machinery/issues/3475) [M3219](https://github.com/agentic-machinery/machinery/issues/3219) [M2866](https://github.com/agentic-machinery/machinery/issues/2866) | one dictionary server per worker; 31 of 5,677 endings took over 30 minutes in 7 days | M, mid | Sources server, hooks, collector | free |
 | 27 | Dictionary lookups open the store again for each question | [L14126](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14126) [L14127](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14127) [L13021](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13021) [L8809](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/8809) | 383 recorded exceptions; time per lookup not measured | M, mid | Sources server | free |
-| 28 | A release still needs hands | [M3191](https://github.com/agentic-machinery/machinery/issues/3191) [M3066](https://github.com/agentic-machinery/machinery/issues/3066) [M3400](https://github.com/agentic-machinery/machinery/issues/3400) | five notes from 0.1.146 open; 8 releases in 4 days | M, high | `lu_machinery/release_*.py` | `cto-debtwait` ([M3400](https://github.com/agentic-machinery/machinery/issues/3400)); rest free |
+| 28 | A release still needs hands | [M3191](https://github.com/agentic-machinery/machinery/issues/3191) [M3066](https://github.com/agentic-machinery/machinery/issues/3066) | five notes from 0.1.146 open; 8 releases in 4 days | M, high | `lu_machinery/release_*.py` | rest free |
 | 29 | Frozen lint and type findings | M3170 | ruff 2,199, mypy 1,324, fixed waits 75, dates 24 | L, low | `lu_machinery/lint/*_baseline.json` | free, one kind each |
 | 30 | Rules live in prose instead of checks | [M3173](https://github.com/agentic-machinery/machinery/issues/3173) [M3220](https://github.com/agentic-machinery/machinery/issues/3220) [M3221](https://github.com/agentic-machinery/machinery/issues/3221) [M3335](https://github.com/agentic-machinery/machinery/issues/3335) [M2764](https://github.com/agentic-machinery/machinery/issues/2764) [M2935](https://github.com/agentic-machinery/machinery/issues/2935) | 22 decisions past their date (23 Dec) | M, mid | rules, skills | free, after the documents plan ([L14138](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14138)) |
 | 31 | Checks that run by hand: Ukrainian text, stress, second reviewer | [L14219](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14219) [L13883](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13883) [L13466](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13466) [L13881](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13881) [K4882](https://github.com/kube-dojo/kube-dojo.github.io/issues/4882) | stress check 1 of 7 steps done | M, mid | CI, Sources | free |
@@ -87,7 +87,7 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 
 | Repository | Findings | Where most of them are |
 | --- | ---: | --- |
-| M | 22 | Monitor pages, failure counts, review and release tools, runbooks |
+| M | 14 | Monitor pages, failure counts, review and release tools, runbooks |
 | I | 9 | described there |
 | L | 21 | page checks, source filters, reading state |
 | K | 11 | lab texts, page checks |
@@ -98,7 +98,7 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 | --- | --- |
 | machinery | [M3357](https://github.com/agentic-machinery/machinery/issues/3357) [M3098](https://github.com/agentic-machinery/machinery/issues/3098) [M3319](https://github.com/agentic-machinery/machinery/issues/3319) [M3321](https://github.com/agentic-machinery/machinery/issues/3321) [M3323](https://github.com/agentic-machinery/machinery/issues/3323) |
 | Learn Ukrainian | [L14387](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14387) [L14144](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14144) [L14210](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14210) [L13923](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13923) |
-| KubeDojo | [K4770](https://github.com/kube-dojo/kube-dojo.github.io/issues/4770) [K4826](https://github.com/kube-dojo/kube-dojo.github.io/issues/4826) [K4859](https://github.com/kube-dojo/kube-dojo.github.io/issues/4859) |
+| KubeDojo | [K4770](https://github.com/kube-dojo/kube-dojo.github.io/issues/4770) [K4826](https://github.com/kube-dojo/kube-dojo.github.io/issues/4826) |
 
 ## Private repository
 
