@@ -56,7 +56,8 @@ process outside the sandbox that serves this one run, answers that name
 The boundary receipt and the record's `write_boundary.gemini_api` hold request counts, HTTP statuses and
 the `modelVersion` Google named in its answers, never a request, an answer or the key. The run fails when an
 answer names no model (`gemini_api_unattested`) or one that is not Neon or a numbered revision of it
-(`gemini_api_model_mismatch`), and when Google gave no answer at all.
+(`gemini_api_model_mismatch`), and when Google gave no complete answer. An answer that broke off reaches the
+run without an end and is counted apart (`interrupted`).
 
 ## Private binding
 

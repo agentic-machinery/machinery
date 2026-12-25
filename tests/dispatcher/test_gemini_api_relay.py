@@ -147,7 +147,7 @@ def test_the_relay_adds_the_key_on_the_host_and_proves_the_served_model(egress, 
                                "accept-encoding": "identity", "connection": "close",
                                "content-length": str(len(BODY)), "x-goog-api-key": KEY}
     evidence = egress.gemini_evidence()
-    assert evidence == {"model": NEON, "requests": 1, "refused": 0, "answered": 1, "attested": 1,
+    assert evidence == {"model": NEON, "requests": 1, "refused": 0, "answered": 1, "attested": 1, "interrupted": 0,
                         "statuses": {"200": 1}, "model_versions": [NEON]}
     assert relay.refusal(evidence) is None
 
@@ -252,12 +252,16 @@ def test_googles_refusal_reaches_the_run_without_the_key(egress, google):
     assert head.startswith(b"HTTP/1.1 429 ") and b"Retry-After: 7" in head and b"application/json" in head
     assert body == error.replace(KEY.encode(), b"[redacted]")
     assert relay.refusal(egress.gemini_evidence()) == (
-        "gemini_api_unattested: the Gemini API gave no answer (HTTP 429: 1)")
+        "gemini_api_unattested: the Gemini API gave no complete answer (HTTP 429: 1)")
 
 
-@pytest.mark.parametrize("cut", [b"", b"ffff\r\ndata: {"])  # between two chunks, inside one
+@pytest.mark.parametrize("cut", [
+    b"", b"ffff\r\ndata: {",  # between two chunks, inside one
+    b"0\r\n", b"0\r\nX-Trailer: 1\r\n",  # before the empty line that ends the body
+])
 def test_an_answer_google_cut_off_is_not_handed_on_as_complete(egress, google, cut):
-    """Defect class: a stream that breaks mid-answer ends cleanly for OpenCode, which takes the part as the whole."""
+    """Defect class: a stream that breaks off ends cleanly for OpenCode, which takes the part as the whole, or the
+    receipt counts it as an answer whose model is proved."""
     def play(handler):
         handler.begin()
         handler.chunk(_event())
@@ -268,6 +272,49 @@ def test_an_answer_google_cut_off_is_not_handed_on_as_complete(egress, google, c
     google.play = play
     _head, _, body = _ask(egress, _request()).partition(b"\r\n\r\n")
     assert _dechunk(body) == (_event(), False)
+    assert relay.refusal(egress.gemini_evidence()) == (
+        "gemini_api_unattested: the Gemini API gave no complete answer (HTTP 200: 1)")
+    google.play = None  # the run asks again
+    _ask(egress, _request())
+    evidence = egress.gemini_evidence()
+    assert (evidence["interrupted"], evidence["answered"], relay.refusal(evidence)) == (1, 1, None)
+
+
+@pytest.mark.parametrize(("framing", "tail", "complete"), [
+    ("chunked", b"\r\n0\r\nX-Trailer: 1\r\n\r\n", True), ("chunked", b"??0\r\n\r\n", False), (None, b"", False),
+])
+def test_only_an_answer_proved_whole_ends_cleanly(egress, google, framing, tail, complete):
+    """Defect classes: an answer with trailers is refused, or one with a broken chunk, or with no length at all,
+    is taken as whole."""
+    def play(handler):
+        handler.send_response(200)
+        if framing:
+            handler.send_header("Transfer-Encoding", framing)
+        handler.end_headers()
+        size = f"{len(_event()):x}\r\n".encode() if framing else b""
+        handler.wfile.write(size + _event() + tail)
+        handler.wfile.flush()
+        handler.connection.shutdown(socket.SHUT_RDWR)
+
+    google.play = play
+    _head, _, body = _ask(egress, _request()).partition(b"\r\n\r\n")
+    assert _dechunk(body) == (_event(), complete)
+    assert (relay.refusal(egress.gemini_evidence()) is None) is complete
+
+
+def test_googles_status_reaches_the_run_when_its_text_is_cut_off(egress, google):
+    """Defect class: a quota refusal whose text breaks off loses its status, so OpenCode retries at once."""
+    def play(handler):
+        handler.send_response(429)
+        handler.send_header("Content-Length", "100")
+        handler.end_headers()
+        handler.wfile.write(b"quota")
+        handler.wfile.flush()
+        handler.connection.shutdown(socket.SHUT_RDWR)
+
+    google.play = play
+    head, _, body = _ask(egress, _request()).partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 429 ") and body == b"quota"
 
 
 def test_the_key_goes_only_to_a_server_that_proves_it_is_google(egress, google, tmp_path, monkeypatch):

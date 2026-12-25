@@ -39,6 +39,7 @@ _MAX_VERSIONS = 8  # not-a-parameter: a receipt bound; a second version already 
 # The in-namespace forwarder drops a connection that is silent for 60 seconds.
 _KEEPALIVE_SECONDS = 20.0  # not-a-parameter: a third of the forwarder's own limit
 _UPSTREAM_SILENCE_SECONDS = 600.0  # not-a-parameter: ends a dead connection, far above a model's think
+_MAX_TRAILERS = 64  # not-a-parameter: Google sends none; ends a trailer section that never closes
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 
 
@@ -62,7 +63,7 @@ def _content_length(header: bytes) -> int:
 
 
 async def _body(reader: asyncio.StreamReader, headers: http.client.HTTPMessage) -> AsyncIterator[bytes]:
-    """The decoded body of an HTTP/1.1 answer; a truncated one raises ``IncompleteReadError``."""
+    """The decoded body of an HTTP/1.1 answer; one that is not proved complete raises after its last data."""
     if (headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
         while size := int((await reader.readuntil(b"\r\n")).split(b";")[0].strip(), 16):  # not-a-parameter: chunk sizes are hexadecimal
             while size:
@@ -71,15 +72,17 @@ async def _body(reader: asyncio.StreamReader, headers: http.client.HTTPMessage) 
                     raise asyncio.IncompleteReadError(b"", size)
                 size -= len(data)
                 yield data
-            await reader.readexactly(2)
-        return
+            if await reader.readexactly(2) != b"\r\n":
+                raise ValueError("malformed chunk")
+        for _ in range(_MAX_TRAILERS):  # the body ends at the empty line, not at the zero-size chunk
+            if await reader.readuntil(b"\r\n") == b"\r\n":
+                return
+        raise ValueError("too many trailers")
     left = int(headers["Content-Length"]) if headers.get("Content-Length") else None
     while left is None or left > 0:
         data = await reader.read(65536 if left is None else min(left, 65536))
         if not data:
-            if left:
-                raise asyncio.IncompleteReadError(b"", left)
-            return
+            raise asyncio.IncompleteReadError(b"", left)  # without a length, a cut and an end look the same
         left = None if left is None else left - len(data)
         yield data
 
@@ -89,13 +92,16 @@ class GeminiApiEgress(MonitorReadEgress):
 
     def __init__(self, endpoint: Path, *, api_key: str, **kwargs):
         self._api_key = api_key.encode("ascii")
-        self._counts = {"requests": 0, "refused": 0, "answered": 0, "attested": 0}
+        self._counts = {"requests": 0, "refused": 0, "answered": 0, "attested": 0, "interrupted": 0}
         self._statuses: dict[str, int] = {}
         self._versions: set[str] = set()
         super().__init__(endpoint, **kwargs)
 
     def gemini_evidence(self) -> dict:
-        """The receipt's ``gemini_api``: ``answered`` streams held model output, ``attested`` ones named its model."""
+        """The receipt's ``gemini_api``: ``answered`` streams held model output, ``attested`` ones named its model.
+
+        ``interrupted`` ones named it and broke off: the run saw no end, so they prove no answer.
+        """
         return {"model": MODEL_ID, **self._counts, "statuses": dict(self._statuses),
                 "model_versions": sorted(self._versions)}
 
@@ -151,11 +157,12 @@ class GeminiApiEgress(MonitorReadEgress):
                 await self._stream(_body(remote, headers), writer)
                 return
             error = b""
-            async with asyncio.timeout(self.limits.idle_seconds):
-                async for data in _body(remote, headers):
-                    error += data
-                    if len(error) >= _MAX_ERROR_BYTES:
-                        break
+            with contextlib.suppress(asyncio.IncompleteReadError):  # the status counts, however much text came with it
+                async with asyncio.timeout(self.limits.idle_seconds):
+                    async for data in _body(remote, headers):
+                        error += data
+                        if len(error) >= _MAX_ERROR_BYTES:
+                            break
             await self._answer(writer, status, error[:_MAX_ERROR_BYTES], headers)
         finally:
             if upstream is not None:
@@ -204,7 +211,7 @@ class GeminiApiEgress(MonitorReadEgress):
         comment = b": waiting\r\n\r\n"
         keepalive = f"{len(comment):x}\r\n".encode() + comment + b"\r\n"
         buffer, searched = bytearray(), 0
-        answered = named = False
+        answered = named = complete = False
         try:
             while data := await self._waiting(anext(body, b""), writer, keepalive):
                 buffer += data
@@ -222,11 +229,15 @@ class GeminiApiEgress(MonitorReadEgress):
                 output, version = self._inspect(bytes(buffer))
                 answered, named = answered or output, named or version
                 await send(bytes(buffer))
+            complete = True
             writer.write(b"0\r\n\r\n")
             await asyncio.wait_for(writer.drain(), self.limits.idle_seconds)
         finally:
-            self._counts["answered"] += answered
-            self._counts["attested"] += answered and named
+            if answered and named and not complete:
+                self._counts["interrupted"] += 1
+            else:
+                self._counts["answered"] += answered
+                self._counts["attested"] += answered and named
 
     def _inspect(self, event: bytes) -> tuple[bool, bool]:
         """Whether one event holds model output and whether it names the served model, which is recorded."""
@@ -272,7 +283,7 @@ def refusal(evidence: object) -> str | None:
     if answered < 1:
         statuses = evidence.get("statuses")
         seen = ", ".join(f"{name}: {count}" for name, count in statuses.items()) if isinstance(statuses, dict) else ""
-        return f"gemini_api_unattested: the Gemini API gave no answer (HTTP {seen or 'no request'})"
+        return f"gemini_api_unattested: the Gemini API gave no complete answer (HTTP {seen or 'no request'})"
     if attested != answered or not versions:
         return f"gemini_api_unattested: {answered - attested} of {answered} answers named no model version"
     wrong = [str(version)[:80] for version in versions
