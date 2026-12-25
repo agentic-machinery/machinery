@@ -482,6 +482,10 @@ def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check()
             uses = step.get("uses")
             if isinstance(uses, str) and not uses.startswith("./"):
                 assert "@" in uses and len(uses.split("@", 1)[1]) == 40, f"unpinned action in {job_name}: {uses}"
+                assert not uses.startswith("actions/cache/save@"), f"default-branch cache save forbidden in {job_name}"
+                if uses.startswith("actions/checkout@"):
+                    ref = (step.get("with") or {}).get("ref", "")
+                    assert "inputs." not in str(ref), f"untrusted input checkout ref in {job_name}: {ref}"
 
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "SOURCE_DATE_EPOCH" in text
@@ -489,6 +493,7 @@ def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check()
     assert "retention-days: 1" in text
     assert "persist-credentials: false" in text
     assert "refs/heads/main" in text
+    assert "rev-list --first-parent HEAD" in text
 
 
 def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path) -> None:

@@ -103,7 +103,6 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit_sha }}
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
@@ -134,9 +133,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
-          head_sha="$(git rev-parse HEAD)"
-          if [ "$head_sha" != "$COMMIT_SHA" ]; then
-            echo "::error::Checked out ${head_sha}, expected ${COMMIT_SHA}"
+          if ! git rev-list --first-parent HEAD | grep -qx "$COMMIT_SHA"; then
+            echo "::error::commit_sha ${COMMIT_SHA} is not a first-parent commit on refs/heads/main"
             exit 1
           fi
           work="$RUNNER_TEMP/release-proof"
@@ -187,10 +185,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: learn-ukrainian/learn-ukrainian.github.io
-          ref: ${{ inputs.product_commit }}
           path: product
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 50
 
       - name: Select affected product tests and build shard plan
         id: plan
@@ -206,6 +203,14 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/release-proof"
           product="$GITHUB_WORKSPACE/product"
+          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
+            git -C "$product" fetch --quiet --unshallow --no-tags origin main
+          fi
+          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
+            echo "::error::product_commit ${PRODUCT_COMMIT} is not a first-parent commit on product main"
+            exit 1
+          fi
+          git -C "$product" checkout --quiet --detach "$PRODUCT_COMMIT"
           actual_product="$(git -C "$product" rev-parse HEAD)"
           if [ "$actual_product" != "$PRODUCT_COMMIT" ]; then
             echo "::error::Checked out product ${actual_product}, expected ${PRODUCT_COMMIT}"
@@ -265,7 +270,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit_sha }}
           persist-credentials: false
           fetch-depth: 1
 
@@ -304,19 +308,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: learn-ukrainian/learn-ukrainian.github.io
-          ref: ${{ inputs.product_commit }}
           path: product
           persist-credentials: false
-          fetch-depth: ${{ matrix.shard == 1 && needs.prepare.outputs.needs-history == 'true' && '0' || '1' }}
-
-      - name: Restore uv wheel download cache
-        id: uv-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/uv-cache
-          key: release-proof-uv-v1-${{ runner.os }}-${{ hashFiles('product/uv.lock') }}
-          restore-keys: |
-            release-proof-uv-v1-${{ runner.os }}-
+          fetch-depth: ${{ matrix.shard == 1 && needs.prepare.outputs.needs-history == 'true' && '0' || '50' }}
 
       - name: Build product environment and candidate overlay
         env:
@@ -324,13 +318,20 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           SHARD: ${{ matrix.shard }}
           NEEDS_HISTORY: ${{ needs.prepare.outputs.needs-history }}
-          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/release-proof/product-venv
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/release-proof"
           bundle="$work/bundle"
           product="$GITHUB_WORKSPACE/product"
+          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
+            git -C "$product" fetch --quiet --unshallow --no-tags origin main
+          fi
+          if ! git -C "$product" rev-list --first-parent HEAD | grep -qx "$PRODUCT_COMMIT"; then
+            echo "::error::product_commit ${PRODUCT_COMMIT} is not a first-parent commit on product main"
+            exit 1
+          fi
+          git -C "$product" checkout --quiet --detach "$PRODUCT_COMMIT"
           if [ "$(git -C "$product" rev-parse HEAD)" != "$PRODUCT_COMMIT" ]; then
             echo "::error::Product checkout SHA mismatch"
             exit 1
@@ -385,13 +386,6 @@ jobs:
             --wheelhouse "$bundle/wheelhouse" \
             --consumer-lock "$bundle/consumer.lock" \
             --work "$work/adopt-snapshot"
-
-      - name: Save uv wheel download cache on shard 1 miss
-        if: matrix.shard == 1 && steps.uv-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/uv-cache
-          key: release-proof-uv-v1-${{ runner.os }}-${{ hashFiles('product/uv.lock') }}
 
       - name: Run shard product tests and record receipt
         env:
@@ -463,7 +457,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit_sha }}
           persist-credentials: false
           fetch-depth: 1
 
