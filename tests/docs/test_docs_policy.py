@@ -16,7 +16,8 @@ FLOW = "plans/workflow/guide.json"
 
 def git(root: Path, *args: str) -> str:
     return subprocess.check_output(
-        ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.org", *args], text=True,
+        ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+        text=True, timeout=30,
     ).strip()
 
 
@@ -161,3 +162,28 @@ def test_invalid_workflow_is_not_an_empty_workflow_set(repo, capsys):
     write(repo, FLOW, {"schema": "unknown"})
     commit(repo)
     assert FLOW in str(check(repo, capsys)["errors"])
+
+
+def test_new_exclusion_cannot_hide_exact_mapping(repo, capsys):
+    data = json.loads((repo / CONFIG).read_text())
+    data["exclusions"].append("app.py")
+    write(repo, CONFIG, data)
+    commit(repo)
+    assert "exclusion:app.py" in str(check(repo, capsys)["errors"])
+
+
+def test_required_step_cannot_move_behind_its_consumer(repo, capsys):
+    data = json.loads((repo / FLOW).read_text())
+    data["steps"].reverse()
+    write(repo, FLOW, data)
+    commit(repo)
+    assert FLOW in str(check(repo, capsys)["errors"])
+
+
+def test_invalid_prerequisite_cannot_emit_a_second_diagnostic_line(repo, capsys):
+    data = json.loads((repo / FLOW).read_text())
+    data["steps"][1]["needs"] = ["missing\n::warning::second"]
+    write(repo, FLOW, data)
+    commit(repo)
+    assert policy.main(["--repo", str(repo), "--base", "base"]) == 1
+    assert len(capsys.readouterr().out.splitlines()) == 1

@@ -35,10 +35,8 @@ def path_name(value: str, *, directory: bool = False) -> str:
 
 
 def git(repo: Path, *args: str) -> bytes:
-    return subprocess.check_output(
-        ["git", "--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), *args],
-        env=sanitized_git_env(), stderr=subprocess.DEVNULL, timeout=60,
-    )
+    return catalogue.git(repo, "--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs",
+                         *args, env=sanitized_git_env())
 
 
 @dataclass(frozen=True)
@@ -164,7 +162,7 @@ def obligations(config: dict, flows: dict) -> dict[str, object]:
     for path in config["exclusions"]:
         items[f"exclusion:{path}"] = True
     for kind, flow in flows.items():
-        items[f"workflow:{kind}"] = (flow["pages"], flow["url_template"])
+        items[f"workflow:{kind}"] = (flow["pages"], flow["url_template"], [s["id"] for s in flow["steps"]])
         for step in flow["steps"]:
             proof = step["proof"]
             require(proof["kind"] != "file" or proof.get("path") or proof.get("paths"),
@@ -181,6 +179,10 @@ def same(a: object, b: object) -> bool:
 def preserved(key: str, before, after) -> bool:
     if after is None:
         return False
+    if key.startswith("workflow:"):
+        common = set(before[2]) & set(after[2])
+        return (same(before[:2], after[:2])
+                and [s for s in before[2] if s in common] == [s for s in after[2] if s in common])
     if not key.startswith("step:"):
         return same(before, after)
     # Extra prerequisites strengthen a rule. Proof settings are specific to each
@@ -223,6 +225,9 @@ def check(base: Tree, head: Tree) -> tuple[list[str], list[str]]:
 
     prior = obligations(before, base.workflows())
     candidate = obligations(after, head.workflows())
+    for path in sorted(set(after["exclusions"]) - set(before["exclusions"])):
+        if f"exclusion:{path}" not in replacements:
+            errors.append(f"Remove exclusion:{path} from {SETTINGS} or link its decision in {REGISTER}.")
     for key, value in prior.items():
         if key not in replacements and not preserved(key, value, candidate.get(key)):
             source = f"{WORKFLOWS}/{key.split(':')[1]}.json" if key.startswith(("step:", "workflow:")) else SETTINGS
@@ -257,9 +262,9 @@ Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
         print(json.dumps({"errors": errors, "warnings": warnings}))
     else:
         for message in warnings:
-            print("Warning:", message)
+            print("Warning:", catalogue.shown(message))
         for message in errors:
-            print("Error:", message)
+            print("Error:", catalogue.shown(message))
     return status
 
 

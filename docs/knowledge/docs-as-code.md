@@ -32,6 +32,8 @@ review date. List exactly the affected keys in its `replaces` field, for example
 `["decision:dec-003", "step:guide:proof"]`. Keep the former decision with
 `status: superseded` and `superseded_by` pointing to the new id. The checker
 also reports keys for changed workflows, mappings, tables and exclusions.
+Use `exclusion:<path>` for either adding or removing a coverage exception.
+Reordering existing steps requires a `workflow:<kind>` decision.
 A link covers only the named obligations in the change that introduces it.
 Reviewers verify the source and rationale. Changing a proof requires that
 review even when the new proof appears stronger.

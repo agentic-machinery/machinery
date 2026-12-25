@@ -101,8 +101,8 @@ class GitProtocolError(subprocess.SubprocessError):
         self.code = code
 
 
-def git(repo: Path, *args: str) -> bytes:
-    return subprocess.check_output(['git', '-C', str(repo), *args], stderr=subprocess.DEVNULL, timeout=60)
+def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+    return subprocess.check_output(['git', '-C', str(repo), *args], env=env, stderr=subprocess.DEVNULL, timeout=60)
 
 
 def toplevel(repo: Path) -> Path:
