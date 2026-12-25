@@ -263,9 +263,10 @@ def check_table(text: str, doc: str, flow: dict) -> None:
     negative_list = False
     tokens = MarkdownIt().parse(text)
     for index, token in enumerate(tokens):
-        if token.type != "inline":
+        if token.type not in ("inline", "fence", "code_block", "html_block"):
             continue
-        line = " ".join(token.content.replace("*", "").replace("_", " ").replace("`", "").split()).lower()
+        raw = re.sub(r"<[^<>\n]+>", " ", token.content).replace("*", "").replace("_", " ").replace("`", "")
+        line = " ".join(raw.split()).lower()
         negative = re.search(r"\b(?:not part of (?:the )?work|optional|skipped|out of scope)\b", line)
         previous = tokens[index - 1]
         if previous.type == "heading_open":
@@ -274,24 +275,28 @@ def check_table(text: str, doc: str, flow: dict) -> None:
                 section = level if negative else 0
         if token.level <= 2:
             negative_list = bool(negative and line.endswith(":"))
-        conflict = re.search(r"\b(?:(?:is|are) (?:optional|not required)|not part of (?:the )?work|can be skipped|"
-                             r"(?:^|may |can )skip)\b", line)
-        if not (section or negative_list or conflict):
-            continue
-        for step in flow["steps"]:
-            terms = (step["id"].replace("_", " "), step["title"].replace("_", " "))
-            if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", line, re.I) for term in terms):
-                raise ValueError(f"Remove the contradiction about required step {step['id']} in {doc}.")
+        for sentence in re.split(r"(?<=[.!?])\s+|\n(?=\s*\|)", raw.lower()):
+            phrase = " ".join(sentence.split())
+            conflict = re.search(r"\b(?:(?:is|are) (?:optional|not required)|not part of (?:the )?work|can be skipped|"
+                                 r"(?:^|may |can )skip)\b", phrase)
+            if not (section or negative_list or conflict):
+                continue
+            for step in flow["steps"]:
+                terms = (step["id"].replace("_", " "), step["title"].replace("_", " "))
+                if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", phrase, re.I) for term in terms):
+                    raise ValueError(f"Remove the contradiction about required step {step['id']} in {doc}.")
 
 
 def content(text: str) -> str:
     # Ignore calendar dates, date metadata and whitespace, including a newly added verification line.
-    month = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"
-    text = re.sub(rf"(?i)\b(?:\d{{1,2}} {month}|{month} \d{{1,2}}),? \d{{4}}\b", "", text)
-    text = re.sub(r"\b(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
-                  r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[-+]\d{2}:?\d{2})?)?\b", "", text)
-    lines = (line.strip(" -:.*_`") for line in text.splitlines())
-    metadata = r"(?:date|(?:last[_ -])?(?:verified|updated|reviewed)|review_by)(?: on| \(UTC\))?"
+    month = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]{0,6}\.?"
+    number = r"\d{1,2}(?:st|nd|rd|th)?"
+    words = rf"(?:{number} (?:of )?{month}|{month} {number}),? \d{{4}}"
+    numeric = r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
+    stamp = r"(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[-+]\d{2}:?\d{2})?)?"
+    text = re.sub(rf"(?i)(?<!\d)(?:{words}|{numeric}){stamp}(?!\d)(?: \(?UTC\)?)?", "", text)
+    lines = (line.strip(" -:.*_`'\"") for line in text.splitlines())
+    metadata = r"(?:date|(?:last[_ -])?(?:verified|updated|modified|reviewed)|review_by)(?: on| at| \(UTC\))?"
     return " ".join(" ".join(line for line in lines if not re.fullmatch(metadata, line, re.I)).split())
 
 
@@ -365,7 +370,8 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
     allowed = deferred(before, after, today, warnings)
     for path in before["deferrals"].keys() - after["deferrals"].keys():
         docs = [doc for k, paths in mappings.items() if matches(path, k) for doc in paths]
-        require(docs and all(updated(doc) for doc in mappings.get(path, docs)),
+        owed = before["mappings"].get(path) or mappings.get(path) or docs
+        require(owed and all(updated(doc) for doc in owed),
                 f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
     if waived:
         warnings.append(f"Reviewer must confirm Doc-Impact: {reason}.")
@@ -439,7 +445,8 @@ def check(base: Tree, head: Tree) -> tuple[list[str], list[str], dict]:
         if key.startswith("mappings:") and key not in candidate:
             _, previous, doc = key.split(":")
             if present(base, previous) and not present(head, previous) and any(
-                present(head, path) and not present(base, path) and doc in docs
+                (previous.endswith("/") or not path.endswith("/"))
+                and present(head, path) and not present(base, path) and doc in docs
                 for path, docs in after["mappings"].items()
             ):
                 continue
