@@ -168,6 +168,12 @@ const uncheckedCell = login => subscriptionRows({providers: [{label: 'Grok', acc
   null, {state: 'ok', accounts: [login]}).groups;
 assert.match(uncheckedCell(unchecked), /Grok · UNKNOWN \(login unverified\) · ends /);
 assert.doesNotMatch(uncheckedCell({...unchecked, expires_at: null}), / · ends /);
+// A login that ended after the snapshot was taken is not shown as signed in.
+const endedLogin = {account: 'Grok', logged_in: true, expires_at: new Date(Date.now() - 60000).toISOString()};
+assert.match(uncheckedCell(endedLogin), /Grok · SIGNED OUT · ended /);
+assert.match(uncheckedCell({...endedLogin, expires_at: '2099-02-03T00:00:00Z'}), /Grok · signed in · ends /);
+assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [{...endedLogin, account: 'Codex a'},
+  {account: 'Codex b', logged_in: true, expires_at: null}]}).signedOut, 1);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.doesNotMatch(subscriptionRows({providers: [{accounts: [configured]}]}, null, null).groups, /2099-02-03/);

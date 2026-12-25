@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from lu_machinery.agent_runtime.attempt_boundary import (
     ClaudeAccountRefused,
+    _read_private_bytes,
     _read_private_json,
 )
 from lu_machinery.common import json_depth, user_config
@@ -352,14 +353,15 @@ def _login_end(login: bytes) -> float:
 
 
 def _login(home: Path) -> bytes:
-    from lu_machinery.dispatcher.write_boundary import _read_login
+    from lu_machinery.dispatcher.write_boundary import _MAX_LOGIN_BYTES
 
-    if not os.path.lexists(home / "auth.json"):
-        raise CodexAccountRefused("codex_account_not_logged_in")
     try:
-        return _read_login(home)
-    except ValueError:
+        login = _read_private_bytes(home / "auth.json", limit=_MAX_LOGIN_BYTES, code="claude_account_binding")
+    except ClaudeAccountRefused:  # also when anybody else may read or change it
         raise CodexAccountRefused("codex_account_login_unreadable") from None
+    if login is None:
+        raise CodexAccountRefused("codex_account_not_logged_in")
+    return login
 
 
 @dataclass(frozen=True)

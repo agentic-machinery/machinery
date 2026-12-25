@@ -114,6 +114,7 @@ person signs in again on that server before the end that the sign-in page shows.
 - **Placement.** A peer reads the kept answer and never waits for the provider. It stops reporting an account when its
   login has ended, is missing, or was rejected (401 or 403). A check without an answer (network, time limit) keeps the provider's last answer for that login, and the page shows
   "unknown". A new sign-in, or the first one after an update, is reported after the next check, so within ten minutes.
+  Update main first: until its Monitor asks, an updated peer has no answer and reports no Codex subscription.
 - **Alert.** Main's Monitor checks its own logins and asks each placement server for its logins (`codex_logins`) about
   every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
   reason: at once for an ended, rejected or missing login, and after 30 minutes when the check gets no answer. A login

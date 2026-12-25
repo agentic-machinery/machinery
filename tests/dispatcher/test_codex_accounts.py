@@ -360,6 +360,20 @@ def test_server_offers_a_codex_account_only_with_a_proven_login(codex_provider, 
     assert "codex:sub" not in offered and {"agy:a", "claude:a"} <= set(offered)
 
 
+@pytest.mark.parametrize("change", [
+    lambda auth: auth.chmod(0o640), lambda auth: auth.chmod(0o602), lambda auth: auth.write_text("[]"),
+    lambda auth: auth.write_text("x" * 70000), lambda auth: (auth.rename(auth.with_name("o")), auth.symlink_to("o"))])
+def test_a_login_that_is_not_private_or_not_a_login_is_refused_unasked(codex_provider, alerts, change):
+    """Defect class: a login that others can read or change, or a broken file, is used and offered as a good one."""
+    codex_provider.write(_login("key-1", days=9))
+    _placed()
+    change(codex_provider.auth)
+    asked = codex_provider.state()["asked"]
+    alerts.round()
+    assert _refusal(_placed) == "codex_account_login_unreadable" and codex_provider.state()["asked"] == asked
+    assert len(alerts.sent) == 1 and "codex_account_login_unreadable" in alerts.sent[0][1]
+
+
 def test_an_unanswered_check_keeps_the_last_answer(codex_provider, monkeypatch):
     """Defect class: an outage of the check takes a good account out, or puts a rejected or unknown one back."""
     monkeypatch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", 0.0)
