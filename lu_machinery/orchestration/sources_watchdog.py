@@ -616,13 +616,12 @@ def run_once(config: Config, host: Host) -> str:
         state["failures"] = 0
         state.pop("failing", None)
         state["last_ok"] = now
-        if (
-            isinstance(incident, dict)
-            and incident.get("notified")
-            and now - float(incident.get("last_restart", incident.get("opened", now))) >= config.incident_quiet
-        ):
-            state.pop("incident", None)
-            notes.append(f"incident {incident['id']} closed")
+        if isinstance(incident, dict) and incident.get("notified"):
+            last_restart = incident.get("last_restart")
+            quiet_since = incident.get("opened", now) if last_restart is None else last_restart
+            if isinstance(quiet_since, (int, float)) and now - quiet_since >= config.incident_quiet:
+                state.pop("incident", None)
+                notes.append(f"incident {incident['id']} closed")
         if config.apply:
             write_state(state_path, state)
         return "; ".join([f"healthy ({detail})", *notes])

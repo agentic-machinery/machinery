@@ -570,6 +570,7 @@ tests/orchestration/test_codex_driver_rollover_recovery.py
 tests/orchestration/test_codex_transport_health.py
 tests/orchestration/test_continuation_worktree_reap.py
 tests/orchestration/test_cto_start_probe.py
+tests/orchestration/test_damaged_values.py
 tests/orchestration/test_dead_worker_state.py
 tests/orchestration/test_delegate_readonly_branch_snapshot.py
 tests/orchestration/test_delegate_worktree_add_undo.py

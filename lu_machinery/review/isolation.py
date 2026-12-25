@@ -579,12 +579,14 @@ def sweep_review_temp_orphans(
                 continue
 
             manifest = _read_review_temp_root_manifest(root)
-            creation_time = (
-                manifest.get("created_at_epoch")
-                if manifest and isinstance(manifest.get("created_at_epoch"), (int, float))
-                else root_stat.st_mtime
-            )
-            age = current_time - float(creation_time)
+            created = manifest.get("created_at_epoch") if manifest else None
+            creation_time = created if isinstance(created, (int, float)) else root_stat.st_mtime
+            try:
+                age = current_time - float(creation_time)
+            except OverflowError:
+                result["errors"] += 1
+                result.setdefault("skipped_roots", []).append(root.name)
+                continue
 
             should_reap = False
             if manifest is not None:

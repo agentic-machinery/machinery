@@ -66,6 +66,25 @@ def _repo(tmp_path: Path, module: str, importer: str, source: str) -> tuple[str,
     return base, _git(root, "rev-parse", "HEAD")
 
 
+@pytest.mark.parametrize("path", ["tests/test_guard.py", "tests/pkg/test_mod.py"])
+def test_overflowing_recorded_duration_rejects_guard_or_importer_as_invalid(tmp_path, monkeypatch, path):
+    from lu_machinery.ci.pr_affected_tests import plan
+
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    base, head = _repo(tmp_path, *_FORMS[0][1:])
+    root = tmp_path / "repo"
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    table = root / "lu_machinery/ci/pytest-file-durations.json"
+    durations = json.loads(table.read_text(encoding="utf-8"))
+    durations[path] = 10**400
+    table.write_text(json.dumps(durations), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid recorded duration"):
+        plan(base, head, required_tests=())
+
+
 @pytest.mark.parametrize(("form", "module", "importer", "source"), _FORMS, ids=[item[0] for item in _FORMS])
 def test_plan_selects_importers_for_every_import_form_missed_submodule_from_import(
     form: str,
