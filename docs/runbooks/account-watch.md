@@ -118,6 +118,29 @@ that its allowance ends more than a day before the reset. An unreadable reading 
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
 
+## Claude sign-ins
+
+The same ten-minute timer and command cover both Claude subscription accounts, even while idle. Each
+server needs the Claude CLI in the timer's search path, write access to its own account directories
+and enough time to finish the exchanges. Allow at least eight minutes for a stop. Never run a manual
+renewal or test against an owner's login. Use the synthetic timer and worker fixtures.
+
+- A new login lasts eight hours. Renewal starts with six and a half hours left so that even a six-hour
+  run starting just before the next tick has time to finish. A missed window or a longer task can still
+  exhaust its access. A failed start with an unambiguous expired session gets one fresh admission on
+  the same account and server. An attempt that has done work is never replayed automatically.
+- The timer locks the account directory, checks the account and plan, and uses Claude Code's
+  [noninteractive login exchange](https://code.claude.com/docs/en/env-vars) in a private recovery
+  directory. It saves only a newer login with the same owner, plan and scopes. A later tick can finish
+  saving an interrupted exchange. An uncertain key is never sent twice.
+- The Monitor lists the peer's Claude accounts alongside Codex. Both use the same incident tracker
+  and notification delivery. An expired, missing or rejected login needs a new sign-in. For
+  `claude_account_renewal_unknown`, let the next tick recover the result. If it persists, arrange a
+  new sign-in before the displayed end. Leave the journal and recovery directory intact.
+  For `claude_account_renewal_late` or `claude_account_renewal_failed`, check the timer, CLI availability
+  and account directory permissions. For `claude_account_renewal_refused`, check the account binding
+  and plan. Never copy a replacement over the login by hand.
+
 ## Codex sign-ins
 
 The provider accepts a Codex renewal key once. If a run uses it and the renewed login is not saved, the account is
@@ -131,7 +154,7 @@ A timer runs it every ten minutes as the user who owns the logins, on every serv
 It must be a system unit with `User=`: the alerts for failed units (`SystemdUnitFailed`, on other servers
 `RemoteHostSystemdUnitFailed`) watch system units only. The unit needs access to the provider and to the account's Codex
 home. A renewal that is cut off can lose the login. So a stop must wait for it: set `KillSignal=SIGCONT`, which ends
-nothing, and a stop timeout of at least six minutes.
+nothing, and a stop timeout of at least eight minutes.
 
 - **Renewal.** A login lasts ten days and is renewed when seven are left. Codex renews a copy in a new private folder
   `.login-renewal-*` in the account's Codex home, and the result replaces `auth.json` only when it is the same login with

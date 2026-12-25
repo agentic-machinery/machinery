@@ -2320,16 +2320,6 @@
     {
       "path": "lu_machinery/dispatcher/cli.py",
       "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"list[Any]\", variable has type \"dict[Any, Any]\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/cli.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"list[dict[Any, Any]]\", variable has type \"dict[Any, Any]\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/cli.py",
-      "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"list[dict[Any, Any]]\", variable has type \"dict[Any, Any]\")"
     },
     {

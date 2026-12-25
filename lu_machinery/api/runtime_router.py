@@ -857,7 +857,7 @@ def _routing_meter(
     return meter if meter in _ROUTING_POOL_LABELS else None
 
 
-def _routing_failed_checks(record: Mapping[str, Any]) -> str:
+def _routing_failed_checks(record: Mapping[str, Any], *, write: bool = False) -> str:
     """The checks admission recorded as failed (``limits_hit``), in fixed words.
 
     The numbers in the record are rounded, so comparing them here could contradict the decision. Admission's
@@ -879,18 +879,24 @@ def _routing_failed_checks(record: Mapping[str, Any]) -> str:
     failing.extend(words.get(str(name), "another admission check") for name in (hit if isinstance(hit, list) else []))
     if record.get("admitted") is False and not failing:
         failing.append("another admission check")
-    load = _routing_load_passed(record)
+    load = _routing_load_passed(record, write=write)
     return "; ".join(dict.fromkeys(failing)) + (f" ({load})" if failing and load else "")
 
 
-def _routing_load_passed(record: Mapping[str, Any]) -> str | None:
+def _routing_load_passed(record: Mapping[str, Any], *, write: bool = False) -> str | None:
     """What admission made of a CPU load that stopped nothing; None when it did, or this host's was not judged."""
-    hit = record.get("limits_hit")
-    if not isinstance(hit, list) or "load" in hit or record.get("load_defer") or record.get("proc_available") is None:
+    if record.get("load_defer") or not isinstance(record.get("proc_available"), bool):
         return None
-    if _routing_number(record.get("load_per_cpu")) is None:
+    hit = record.get("limits_hit")
+    if isinstance(hit, list):
+        if "load" in hit:
+            return None
+        if _routing_number(record.get("load_per_cpu")) is None:
+            return "host CPU load could not be read, which does not stop a writer" if write else None
+        return "host CPU load was within the limit"
+    if write and "load_per_cpu" in record and record["load_per_cpu"] is None:
         return "host CPU load could not be read, which does not stop a writer"
-    return "host CPU load was within the limit"
+    return None
 
 
 def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | None:
@@ -970,7 +976,7 @@ def _routing_refusal(record: Mapping[str, Any]) -> tuple[str | None, bool]:
 def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str | None) -> dict[str, Any]:
     """The admission outcome a record proves, in fixed words; missing or contradictory evidence is unknown."""
     snapshot = record.get("admission")
-    failing = _routing_failed_checks(snapshot) if isinstance(snapshot, Mapping) else ""
+    failing = _routing_failed_checks(snapshot, write=write) if isinstance(snapshot, Mapping) else ""
     if refusal == _ROUTING_REFUSAL_UNKNOWN:
         return {"state": "unknown", "reason": "its refusal marker contradicts the record"}
     if refusal is not None:
@@ -984,7 +990,7 @@ def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str |
     if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("admitted"), bool):
         return {"state": "unknown", "reason": "no admission record"}
     if snapshot["admitted"]:
-        return {"state": "admitted", "reason": _routing_load_passed(snapshot)}
+        return {"state": "admitted", "reason": _routing_load_passed(snapshot, write=write)}
     if snapshot.get("forced") is True:
         return {"state": "forced", "reason": f"started by an admission override{': ' + failing if failing else ''}"}
     return {"state": "unknown", "reason": "started although its admission record did not admit it"}

@@ -5963,20 +5963,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/intake/cli_watch.py",
-      "code": "BLE001",
-      "scope": "_default_installed_versions",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/intake/cli_watch.py",
-      "code": "S112",
-      "scope": "_default_installed_versions",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/intake/drift.py",
       "code": "BLE001",
       "scope": "collect_drift",
