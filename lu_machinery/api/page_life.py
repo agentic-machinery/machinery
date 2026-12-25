@@ -2478,7 +2478,8 @@ def collect_page_life_snapshot(
                 published_day = _parse_iso_day(page_commit.get("date"))
 
             steps = []
-            for step in wf["steps"]:
+            for template in wf["steps"]:
+                step = template
                 if step["uses_unit"]:
                     unit = units.get(slug)
                     if unit is None:
