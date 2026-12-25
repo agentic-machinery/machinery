@@ -1619,9 +1619,11 @@ def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> Non
     _init_git_repo(repo)
     wf = _a1_workflow()
     live = wf["steps"][-1]
+    live["id"] = "post_publication"  # Step IDs belong to the content workflow.
     live["proof"] = {"kind": "file", "path": "plans/teacher-reads/a1/{slug}.json"}
-    wf["steps"] = [wf["steps"][-2], live]
-    wf["steps"][0]["needs"] = []
+    wf["steps"] = [wf["steps"][4], wf["steps"][-2], live]
+    for step in wf["steps"][:2]:
+        step["needs"] = []
     _write_json(repo / "plans/workflow/a1.json", wf)
     _write_json(repo / "plans/teacher-reads/a1/lesson-01.json", {"page": "a1/lesson-01"})
     page = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
@@ -1629,4 +1631,4 @@ def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> Non
     page.write_text("export const lesson = { title: 'Hello!' };")
     _git_commit_all(repo, "Lesson with an ordinary teacher record")
     snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
-    assert [s["status"] for s in snap["pages"]["a1/lesson-01"]["steps"]] == ["done", "missing"]
+    assert [s["status"] for s in snap["pages"]["a1/lesson-01"]["steps"]] == ["missing", "done", "missing"]

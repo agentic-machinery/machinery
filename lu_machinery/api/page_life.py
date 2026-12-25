@@ -2,7 +2,7 @@
 
 Workflow definitions live in the content repository under ``plans/workflow/*.json``
 (schema ``page-workflow.v1``). This module hardcodes no page kinds and no workflow
-steps except for rejecting the legacy file-only live check. Each workflow in ``plans/workflow/`` appears
+steps. Each workflow appears
 automatically once the collector refreshes the stored snapshot.
 
 Every ``done`` step names explicit proof (file + git commit, structured check
@@ -2406,6 +2406,10 @@ def collect_page_life_snapshot(
     for wf in workflows:
         kind = wf["kind"]
         slugs = discover_pages(root, wf)
+        teacher_paths = {
+            s["proof"]["path"] for s in wf["steps"]
+            if s["proof"]["kind"] == "teacher_read" and "path" in s["proof"]
+        }
         missing_by_step: dict[str, int] = {s["id"]: 0 for s in wf["steps"]}
         published_count = 0
         missing_pages_count = 0
@@ -2493,7 +2497,7 @@ def collect_page_life_snapshot(
                 proof_cfg = step["proof"]
                 pkind = proof_cfg["kind"]
                 ev: dict[str, Any]
-                if pkind == "file" and step["id"] == "live_check":
+                if pkind == "file" and not step["required_for_publish"] and proof_cfg.get("path") in teacher_paths:
                     # The older workflow pointed at a teacher reading, which proves nothing about the live page.
                     ev = {"proved": False, "reason": "missing_live_receipt", "explanation": "No post-publication receipt."}
                 elif pkind == "file":
