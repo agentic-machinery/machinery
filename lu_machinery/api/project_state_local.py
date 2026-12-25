@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # Collection needs the product API dependencies; imports and --help do not.
+    from lu_machinery.api.fleet_workers_collect import own_work  # noqa: PLC0415
     from lu_machinery.api.occupancy_local import resolve_launcher_host_id  # noqa: PLC0415
     from lu_machinery.api.project_state_collect import collect_local_document  # noqa: PLC0415
     from lu_machinery.api.project_state_sanitize import (  # noqa: PLC0415
@@ -67,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     if document is None:
         print("project-state: collection failed", file=sys.stderr)
         return 2
+    if (work := own_work()) is not None:
+        document["running_work"] = work
     try:
         validate_report_document(document)
     except ProjectStateValidationError as exc:
@@ -78,6 +81,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     status, body = _post_json(args.post_url, document, timeout_s=args.timeout)
+    if status in {413, 422} and document.pop("running_work", None) is not None:
+        # The list made the report too large, or a Monitor of an older release does not know the key; the rest still counts.
+        status, body = _post_json(args.post_url, document, timeout_s=args.timeout)
     if status == 200:
         print(body)
         return 0

@@ -945,7 +945,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/fleet/projects/v1/report",
         "exact",
         "http",
-        "Loopback-only ingest for sanitized per-host project-state documents from remote reporters; schema v2 adds required workers block semantics (missing workers => unreported, [] => verified zero) and optional allowlisted lane_usage weekly rows {lane, window, used_pct, resets_at}.",
+        "Loopback-only ingest for sanitized per-host project-state documents from remote reporters; schema v2 adds required workers block semantics (missing workers => unreported, [] => verified zero) and optional allowlisted lane_usage weekly rows {lane, window, used_pct, resets_at}, and an optional running_work block with the running and waiting tasks of the reporter's own store, which only the local-only brief shows.",
         "In-process TTL store keyed by opaque host_id; reporter must be allowlisted via MONITOR_OCCUPANCY_HOST_IDS or mac-operator.",
         "Upsert immediately when collected_at is newer than the stored report; 409 stale_report when older or equal; collected_at bounds return 400; row expires after 15 minutes without a report.",
         ("operators", "dispatch", "tests"),

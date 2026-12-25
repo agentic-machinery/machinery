@@ -2069,7 +2069,9 @@ assert.match(renderBriefRunning(undefined), /Unknown who is working/);
 assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable[\s\S]*At least <strong>4/);
 assert.match(renderBriefRunning(section({state: 'partial', reason: 'other_servers_own_tasks_unknown', unseen_servers: ['host-peer']})),
   /Not complete: tasks that host-peer started itself are not known/);
-assert.match(renderBriefRunning(section({other_servers: ['host-peer']})), /host-peer reports no more than the name[\s\S]*none that still waits there/);
+assert.match(renderBriefRunning(section({server_reports: [{server: 'host-<peer>', age_s: 100, complete: true}]})), /What host-&lt;peer&gt; started itself is as it reported 1m/);
+const both = renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable', unseen_servers: ['host-c'], server_reports: [{server: 'host-b', age_s: 100, complete: false}]}));
+assert.match(both, /Not complete: some task records unreadable[\s\S]*Not complete: tasks that host-c started itself are not known[\s\S]*At least[\s\S]*class="warn">What host-b started itself is only partly known, as it reported 1m/);
 assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
 assert.match(renderBriefRunning(section({age_s: 200})), /Unknown who is working now. Last seen:<\/span> <strong>4/);
 const servedAgain = () => ({ageHeader: '240', receivedAt: Date.now()});
