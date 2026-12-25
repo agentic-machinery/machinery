@@ -679,6 +679,7 @@ tests/test_agent_github_identity.py
 tests/test_sibling_git_https.py
 tests/test_worktree_claims_lock_identity.py
 tests/tools/test_detach_session_task.py
+tests/tools/test_failure_causes.py
 tests/utils/test_claude_version.py
 tests/work/test_github_rest_cache.py
 tests/work/test_work_contract.py
