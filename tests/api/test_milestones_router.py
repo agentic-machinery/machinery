@@ -1236,13 +1236,14 @@ const samples = {
   fleet: () => [renderChips({workers: {}, comms: {}, seats: {}})],
   "pull-requests": () => [prChips({status: "ok"}).join("")],
 };
-// The same links after their reading changed: planning gets partial, then unavailable; a run attempt is reported again.
+// The same links after their reading changed: planning gets partial, then unavailable; a run attempt is reported
+// again, the last one with its outcome known.
 const plan = {usable: true, complete: true, status: "ok", coverage: {}, blockedList: rows, readyList: rows};
 const states = {
   projects: () => [plan, {...plan, status: "partial"}, {usable: false, coverage: {}}]
     .map(plan => renderProjectChips(null, 0, null, null, {plan})),
-  telemetry: () => [1, 2].map(ts => ["failed", "cancelled", "unknown"].map(variant => renderWorkRow(
-    {...rows[0], ts, stage: "merge_group", drill: {pr: 5, run_id: 7, run_attempt: 1}}, {variant})).join("")
+  telemetry: () => ["unknown", "failed"].map((last, ts) => ["failed", "cancelled", "unknown", last].map((variant, i) =>
+    renderWorkRow({...rows[0], ts, stage: "merge_group", drill: {pr: 5, run_id: i + 1, run_attempt: 1}}, {variant})).join("")
     + renderWorkRow({...rows[0], ts, stage: "ci", drill: {pr: 5, head_sha: "head"}}, {variant: "unknown"})),
 };
 const lost = [];
