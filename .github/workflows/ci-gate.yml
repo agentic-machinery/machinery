@@ -32,6 +32,7 @@
 #   commit in product-consumer.pin. It runs release_cut consumer-collection and
 #   the pin's key consumer tests. PRs also run product tests selected by
 #   the release cut's affected-test rule.
+#   Its three parts run side by side: the wheel's own checks, the collection, the product tests.
 #   pytest calls tests.yml for the full suite on merge_group (sixteen shards),
 #   unmatched push and workflow_dispatch (six shards). pull_request calls that workflow
 #   as pr-affected and does not run the full suite.
@@ -1000,19 +1001,26 @@ jobs:
   # offline with hashes required, then import every module from the installed
   # wheel only. The product consumer check uses the pinned product revision's
   # interpreter and lock alongside those machinery checks.
+  # The parts share nothing but the wheel, so each has its own runner. CI Gate
+  # reads one result for the job: success only when every part succeeded.
   installed-wheel:
     needs: [main-proof]
     if: always() && !cancelled() && needs.main-proof.outputs.reuse != 'true'
-    name: Installed wheel (pinned Python)
+    name: ${{ matrix.part == 'wheel' && 'Installed wheel (pinned Python)' || format('Installed wheel ({0})', matrix.part) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [wheel, product collection, product tests]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          # Only the selection of affected consumer tests reads history.
+          fetch-depth: ${{ matrix.part == 'product tests' && github.event_name == 'pull_request' && '0' || '1' }}
 
       - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
         with:
@@ -1042,7 +1050,10 @@ jobs:
             exit 1
           fi
 
+      # The product parts need the wheelhouse and the locks, not these environments.
       - name: Install offline from a hash-locked wheelhouse
+        env:
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -1081,6 +1092,7 @@ jobs:
               selection=lu-machinery
             fi
             printf '%s==%s --hash=sha256:%s\n' "$selection" "$version" "$digest" >> "$profile.lock"
+            if [[ "$PART" != wheel ]]; then continue; fi
             python -I -m venv "$profile"
             "$profile/bin/python" -I -m pip install --no-cache-dir --disable-pip-version-check --no-input \
               --no-index --find-links wheelhouse --require-hashes --requirement "$profile.lock"
@@ -1088,6 +1100,7 @@ jobs:
           done
 
       - name: Import every module from the installed wheel
+        if: matrix.part == 'wheel'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -1276,6 +1289,7 @@ jobs:
       # exact Python so the overlay matches the release cut's ABI and runtime.
       - name: Read the product consumer pin
         id: pin
+        if: matrix.part != 'wheel'
         run: |
           set -euo pipefail
           pin=.github/workflows/product-consumer.pin
@@ -1312,44 +1326,15 @@ jobs:
           echo "Product pin learn-ukrainian/learn-ukrainian.github.io@${commit}; ${#tests[@]} key test file(s)"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.part != 'wheel'
         with:
           repository: learn-ukrainian/learn-ukrainian.github.io
           ref: ${{ steps.pin.outputs.commit }}
           path: product
           persist-credentials: false
 
-      - name: Select affected consumer tests
-        if: github.event_name == 'pull_request'
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PRODUCT_COMMIT: ${{ steps.pin.outputs.commit }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/installed-wheel"
-          product="$GITHUB_WORKSPACE/product"
-          head="$(git rev-parse HEAD)"
-          read -r tested_base tested_pr extra <<< "$(git show -s --format=%P "$head")"
-          if [[ "$head" != "$GITHUB_SHA" || -z "$tested_base" || "$tested_pr" != "$PR_HEAD" || -n "$extra" ||
-                "$(git -C "$product" rev-parse HEAD)" != "$PRODUCT_COMMIT" ]]; then
-            echo "::error::Affected consumer selection requires the exact PR merge candidate and product pin"
-            exit 1
-          fi
-          base="$(git merge-base --all "$tested_base" "$tested_pr")"
-          wheel="$(find "$work/dist" -maxdepth 1 -name 'lu_machinery-*-py3-none-any.whl')"
-          "$work/consumer/bin/python" -I -m lu_machinery.release_cut consumer-selection \
-            --machinery "$GITHUB_WORKSPACE" --base "$base" --head "$head" --wheel "$wheel" --product "$product" \
-            > "$work/affected-product.json"
-          printf 'Affected consumer selection from %s to %s against product %s\n' "$base" "$head" "$PRODUCT_COMMIT"
-          jq . "$work/affected-product.json"
-          jq -r '"Affected consumer tests: \(.tests | length) files for \(.targets) changed wheel paths."' \
-            "$work/affected-product.json" >> "$GITHUB_STEP_SUMMARY"
-          if jq -e '.needs_history == true' "$work/affected-product.json" > /dev/null; then
-            git -C "$product" fetch --quiet --unshallow --no-tags --no-recurse-submodules origin "$PRODUCT_COMMIT"
-            test "$(git -C "$product" rev-parse --is-shallow-repository)" = false
-            git -C "$product" update-ref refs/remotes/origin/main "$PRODUCT_COMMIT"
-          fi
-
       - name: Build the product environment at the pin
+        if: matrix.part != 'wheel'
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/installed-wheel/product-venv
         working-directory: product
@@ -1380,6 +1365,7 @@ jobs:
           "$UV_PROJECT_ENVIRONMENT/bin/python" packages/v4-runtime/build_assets.py
 
       - name: Install the candidate wheel on the product's Python
+        if: matrix.part != 'wheel'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/installed-wheel"
@@ -1390,11 +1376,43 @@ jobs:
             --no-index --find-links wheelhouse --require-hashes --requirement consumer.lock
           product-consumer/.venv/bin/python -I -m pip check --disable-pip-version-check
 
+      - name: Select affected consumer tests
+        if: matrix.part == 'product tests' && github.event_name == 'pull_request'
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PRODUCT_COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/installed-wheel"
+          product="$GITHUB_WORKSPACE/product"
+          head="$(git rev-parse HEAD)"
+          read -r tested_base tested_pr extra <<< "$(git show -s --format=%P "$head")"
+          if [[ "$head" != "$GITHUB_SHA" || -z "$tested_base" || "$tested_pr" != "$PR_HEAD" || -n "$extra" ||
+                "$(git -C "$product" rev-parse HEAD)" != "$PRODUCT_COMMIT" ]]; then
+            echo "::error::Affected consumer selection requires the exact PR merge candidate and product pin"
+            exit 1
+          fi
+          base="$(git merge-base --all "$tested_base" "$tested_pr")"
+          wheel="$(find "$work/dist" -maxdepth 1 -name 'lu_machinery-*-py3-none-any.whl')"
+          "$work/product-consumer/.venv/bin/python" -I -m lu_machinery.release_cut consumer-selection \
+            --machinery "$GITHUB_WORKSPACE" --base "$base" --head "$head" --wheel "$wheel" --product "$product" \
+            > "$work/affected-product.json"
+          printf 'Affected consumer selection from %s to %s against product %s\n' "$base" "$head" "$PRODUCT_COMMIT"
+          jq . "$work/affected-product.json"
+          jq -r '"Affected consumer tests: \(.tests | length) files for \(.targets) changed wheel paths."' \
+            "$work/affected-product.json" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '.needs_history == true' "$work/affected-product.json" > /dev/null; then
+            git -C "$product" fetch --quiet --unshallow --no-tags --no-recurse-submodules origin "$PRODUCT_COMMIT"
+            test "$(git -C "$product" rev-parse --is-shallow-repository)" = false
+            git -C "$product" update-ref refs/remotes/origin/main "$PRODUCT_COMMIT"
+          fi
+
       # The cut measures the product's configured adoption snapshot from the
       # candidate before consumer acceptance (docs/release.md step 8). Do the
       # same here, so the product tests read the snapshot this wheel's adoption
       # would commit, not the one frozen at the pinned product commit.
       - name: Refresh the product adoption snapshot with the candidate
+        if: matrix.part != 'wheel'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -1414,6 +1432,7 @@ jobs:
           git -C "$product" diff --stat
 
       - name: Collect the product's tests with the candidate first
+        if: matrix.part == 'product collection'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -1435,7 +1454,31 @@ jobs:
             exit 1
           fi
 
+      # The collection does this before it collects; the tests run in another part.
+      - name: Put the product's packages behind the candidate
+        if: matrix.part == 'product tests'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/installed-wheel"
+          version="$(python -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$work/src/pyproject.toml")"
+          "$work/product-consumer/.venv/bin/python" -I - "$work" "$GITHUB_WORKSPACE/product" "$version" <<'PY'
+          import sys
+          from pathlib import Path
+
+          from lu_machinery.release_cut import Cut
+
+          work, product = Path(sys.argv[1]), Path(sys.argv[2])
+          scratch = work / "overlay"
+          for name in ("home", "tmp"):
+              (scratch / name).mkdir(parents=True)
+          cut = Cut(work=scratch, dry_run=True, machinery_remote="", product_remote="", machinery_repo="",
+                    product_repo="", host_python=work / "product-venv/bin/python", primary=product, alert=False,
+                    x_agent="", built=sys.argv[3])
+          cut._consumer_interpreter(Path(sys.executable), product)
+          PY
+
       - name: Run the key consumer tests with the candidate first
+        if: matrix.part == 'product tests'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -1444,7 +1487,7 @@ jobs:
           state="$(mktemp -d "$work/key-state.XXXXXX")"
           mapfile -t tests < "$work/key-tests.txt"
           cd "$product"
-          # The collection environment: the candidate's venv now ends with the
+          # The collection's environment: the candidate's venv ends with the
           # product environment's site-packages.
           env -u PYTHONPATH LEARN_UKRAINIAN_PYTHON="$candidate" LU_PRODUCT_ROOT="$product" \
             LU_STATE_ROOT="$state" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$product" \
@@ -1452,7 +1495,7 @@ jobs:
           echo "Key consumer tests passed: ${tests[*]}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run affected consumer tests with the candidate first
-        if: github.event_name == 'pull_request'
+        if: matrix.part == 'product tests' && github.event_name == 'pull_request'
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -1483,10 +1526,6 @@ jobs:
             "$candidate" -m pytest -q -p no:cacheprovider -p no:rerunfailures -n 2 --dist=loadfile --max-worker-restart=0 \
             --timeout=120 --timeout-method=thread --strict-markers -m "$marker" -- "${tests[@]}"
           printf 'Affected consumer tests passed (%s selected files).\n' "${#tests[@]}" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Remove build files
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/installed-wheel"
 
   # X-Verified in observe mode. The CI Gate job has no checkout, so this check
   # is its own required job. Observe logs a missing line and does not fail.
