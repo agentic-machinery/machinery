@@ -19,10 +19,10 @@ from pathlib import Path, PurePosixPath
 from lu_machinery.docs import catalogue
 
 SETTINGS = "docs/knowledge/docs-as-code.yaml"
-MAX_DOC_BYTES = 64 * 1024
-MAX_TOTAL_BYTES = 256 * 1024
-MAX_FRONTMATTER_BYTES = 16 * 1024
-MAX_RULES = 64
+MAX_DOC_BYTES = 64 * 1024  # not-a-parameter: DoS safety ceiling for one injected markdown file
+MAX_TOTAL_BYTES = 256 * 1024  # not-a-parameter: DoS safety ceiling for total injected prompt bytes
+MAX_FRONTMATTER_BYTES = 16 * 1024  # not-a-parameter: parser safety ceiling matching docs_inventory metadata cap
+MAX_RULES = 64  # not-a-parameter: parser safety ceiling on dispatch_injection list length
 _RULE_KEYS = frozenset({"role", "path_globs", "onboarding", "runbooks"})
 _WILDCARD_CHARS = frozenset("*?")
 
