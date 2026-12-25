@@ -621,6 +621,8 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
     end("dirty", 8.2, "no_deliverable", error="worktree_dirty_or_unknown", no_deliverable_reason="worktree_dirty_or_unknown")
     end("outside-1", 8.3, "no_deliverable", no_deliverable_reason="outside_owned_paths: docs/a.md")
     end("outside-2", 8.4, "no_deliverable", no_deliverable_reason="outside_owned_paths: docs/b.md")
+    end("outside-4", 8.41, "no_deliverable", no_deliverable_reason="outside_owned_paths: missing_final_message")  # a file
+    end("outside-5", 8.42, "no_deliverable", no_deliverable_reason="outside_owned_paths: placement_vault_key")
     end("newer", 8.5, "no_deliverable", no_deliverable_reason="a_newer_cause: words of a program")
     refused_plan = "This organization cannot be used for Codex usage because it is enrolled in the monthly API Credits benefit"
     end("no-plan", 8.6, "rate_limited", error=f"codex: {refused_plan}", **full)
@@ -631,6 +633,8 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
     end("no-credit", 8.83, "rate_limited", error="codex: Your workspace is out of credits. Add credits to continue.", **full)
     end("moved", 8.84, "failed", error="placement_landing_refused:remote_moved")
     end("outside-3", 8.85, "failed", error="placement_landing_refused:outside_owned_paths")
+    end("odd-refusal-1", 8.851, "failed", error="placement_landing_refused:vault_key")
+    end("odd-refusal-2", 8.852, "failed", error="placement_landing_refused:other_key")
     end("unknown-start", 8.86, "failed", error="placement_start_unknown: no reply")
     end("memory", 8.87, "failed", error="worker_memory_cap_oom: cgroup oom_kill=1 cap_bytes=1 peak_bytes=1")
     end("silent", 8.88, "timeout", error="stdout_silence_timeout fired after 900 s")
@@ -650,7 +654,7 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
             work = workers_collect.ended_work(work_store.ctx)
     else:
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 33, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 37, ["host-peer"])
     assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
         ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False), ("Lead the work", False, False),
     ]
@@ -671,13 +675,15 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         ("empty", 1, "It ended without delivering its work"),
         ("empty-too", 1, "It ended without delivering its work"),
         ("dirty", 1, "It left work that was not committed, or its files could not be read"),
-        ("outside-1", 3, "It changed files that were not part of its task"),
+        ("outside-1", 5, "It changed files that were not part of its task"),
         ("newer", 1, "It ended without delivering its work (a newer cause)"),
         ("no-plan", 3, "This account may not be used for Codex"),
         ("codex-500", 1, "The provider had an error on its side"),
         ("codex-429", 1, "The provider took no more requests for now"),
         ("no-credit", 1, "The account reached its spending limit or has no credit"),
         ("moved", 1, "Its result could not be brought back from its server (remote moved)"),
+        ("odd-refusal-1", 1, "Its result could not be brought back from its server"),
+        ("odd-refusal-2", 1, "Its result could not be brought back from its server"),
         ("unknown-start", 1, "Running it on its server failed (placement start unknown)"),
         ("memory", 1, "It needed more memory than it was allowed"),
         ("silent", 1, "It was silent for too long"),
@@ -832,6 +838,41 @@ def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_sto
     assert latest is not None and (latest["complete"], latest["failed"]) == (True, 4)
     if collector:  # a running task writes its record again and again; that holds nothing back
         assert reading_while(rewrite) != latest
+
+
+@pytest.mark.parametrize("collector", [False, True])
+@pytest.mark.parametrize("step", ["_place", "_move_no_replace"])
+def test_a_failure_that_a_killed_archive_run_left_is_not_told_as_hours_without_one(work_store, monkeypatch, collector: bool, step: str) -> None:
+    """Defect class: an archive run is killed in the middle of a move, or can put the record nowhere, its only copy
+    keeps a private name, and every later reading calls itself complete without that failure."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.orchestration import stale_task_records
+
+    def killed(*_args: object) -> Path:
+        raise SystemExit
+
+    def taken(staged: Path, dest: Path) -> None:
+        if ".unplaced-" not in dest.name:
+            raise FileExistsError(dest)
+        staged.rename(dest)
+
+    index = CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
+
+    def reading() -> dict:
+        with CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
+            return workers_collect.ended_work(work_store.ctx)
+
+    for name, hours in (("old", 30), ("failed", 1)):
+        ended = datetime.now(UTC) - timedelta(hours=hours)
+        work_store.add(name, 1, status="failed", finished_at=ended.isoformat())
+        os.utime(work_store.tasks / f"{name}.json", (ended.timestamp(),) * 2)
+        with monkeypatch.context() as patch, contextlib.suppress(SystemExit):
+            patch.setattr(stale_task_records, step, killed if step == "_place" else taken)
+            if step == "_place":  # a killed process puts nothing back
+                patch.setattr(stale_task_records, "_unstage", killed)
+            stale_task_records.archive_terminal(work_store.tasks, min_age_days=0, apply=True)
+        assert not list(work_store.tasks.rglob("*.json")) and reading()["complete"] is (name == "old")
 
 
 def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None:

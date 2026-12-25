@@ -798,19 +798,20 @@ def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tu
     """
     found: list[tuple[Path, Any, float]] = []
     failures: list[Path] = []
-    moving = False
+    moving, stranded = False, {}
     if (batch := collector_task_batch(tasks_dir)) is not None:
         for directory in (tasks_dir, tasks_dir / TASK_ARCHIVE_DIR_NAME) if archive else (tasks_dir,):
             listing = batch.directories()[directory]
             moving |= listing.moving
+            stranded = listing.stranded
             failures.extend(listing.failures)
             found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
     else:
         try:
-            with listed_task_store(tasks_dir) as (listed, unlisted, move_seen):
-                moving = move_seen
-                failures.extend(unlisted if archive else ())
-                for directory, (fd, names) in listed.items():
+            with listed_task_store(tasks_dir) as store:
+                moving, stranded = store.moving, store.stranded
+                failures.extend(store.failures if archive else ())
+                for directory, (fd, names) in store.directories.items():
                     if directory != tasks_dir and not archive:
                         continue
                     for name, inode in names:
@@ -827,6 +828,8 @@ def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tu
             return None, False
     if archive and moving:
         raise BlockingIOError(errno.EAGAIN, "a task record is being moved")
+    if archive:  # what a killed archive run left under a private name is not read, and not passed over
+        failures.extend(path for path, changed in stranded.items() if changed >= since)
     if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
         return None, False
     recent = [(path, data, changed) for path, data, changed in found if changed >= since and data is not None]

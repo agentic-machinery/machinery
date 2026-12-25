@@ -6,6 +6,7 @@ import argparse
 import errno
 import fcntl
 import os
+import re
 import stat
 import threading
 import time
@@ -70,15 +71,25 @@ class _Directory:
     failures: dict[Path, OSError] = field(default_factory=dict)
     paths: dict[str, Path] = field(default_factory=dict)  # file name to its key in ``files``
     moving: bool = False  # a record may be missing here: one was on its way into or out of the archive
+    stranded: dict[Path, float] = field(default_factory=dict)  # see ``TaskStoreListing``
 
 
-type _Listed = dict[Path, tuple[int, list[tuple[str, int]]]]
+@dataclass(slots=True)
+class TaskStoreListing:
+    directories: dict[Path, tuple[int, list[tuple[str, int]]]]  # its open descriptor, and name and inode of each record
+    failures: dict[Path, OSError] = field(default_factory=dict)
+    moving: bool = False  # a move was going on
+    stranded: dict[Path, float] = field(default_factory=dict)  # records under a private name, with their last change
+
+
+# The names that ``stale_task_records._stage`` and ``_unstage`` give a record. Without a move going on, such a file is
+# what a killed archive run left, and can be the only copy.
+_STRANDED = re.compile(r"(?:\.(.+\.json)\.\d+\.[0-9a-f]{32}\.moving|(.+\.json)\.unplaced-[0-9a-f]{12})")
 
 
 @contextmanager
-def listed_task_store(root: Path) -> Iterator[tuple[_Listed, dict[Path, OSError], bool]]:
-    """The open hot directory and archive with the name and inode of each record, what could not be listed, and whether
-    a move was going on.
+def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
+    """The open hot directory and archive with the names of their records.
 
     In the middle of a move a record has neither name. This takes ``task_archive_lock``, but never waits for it, and
     gives it back before the caller reads a record. After that a name can go away, or go to a newer record.
@@ -88,32 +99,45 @@ def listed_task_store(root: Path) -> Iterator[tuple[_Listed, dict[Path, OSError]
     """
     from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES, ARCHIVE_DIR_NAME
 
+    private: list[str] = []
+
     def names(fd: int) -> list[tuple[str, int]]:
+        found = []
         with os.scandir(fd) as entries:
-            return sorted((e.name, e.inode()) for e in entries if e.name.endswith(".json")
-                          and not e.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES))
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    if not entry.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES):
+                        found.append((entry.name, entry.inode()))
+                elif (match := _STRANDED.fullmatch(entry.name)) and not (match[1] or match[2]).endswith(_DISPATCHER_SIDECAR_SUFFIXES):
+                    private.append(entry.name)
+        return sorted(found)
 
     flags, archive = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, root / ARCHIVE_DIR_NAME
-    failures: dict[Path, OSError] = {}
     with ExitStack() as opened:
         root_fd = os.open(root, flags)
         opened.callback(os.close, root_fd)
+        listing = TaskStoreListing({})
         try:
             fcntl.flock(root_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            moving = False
         except OSError:
-            moving = True
-        listed = {root: (root_fd, names(root_fd))}
+            listing.moving = True
+        listing.directories[root] = root_fd, names(root_fd)
+        private.clear()  # they are made in the archive alone
         try:
             archive_fd = os.open(ARCHIVE_DIR_NAME, flags, dir_fd=root_fd)
             opened.callback(os.close, archive_fd)
-            listed[archive] = archive_fd, names(archive_fd)
+            listing.directories[archive] = archive_fd, names(archive_fd)
         except FileNotFoundError:
             pass
         except OSError as exc:
-            failures[archive] = exc.with_traceback(None)
+            listing.failures[archive] = exc.with_traceback(None)
         fcntl.flock(root_fd, fcntl.LOCK_UN)
-        yield listed, failures, moving
+        for name in private:
+            try:
+                listing.stranded[archive / name] = os.stat(name, dir_fd=archive_fd, follow_symlinks=False).st_mtime
+            except FileNotFoundError:
+                listing.moving = True
+        yield listing
 
 
 class CollectorTaskIndex:
@@ -181,11 +205,12 @@ class CollectorTaskIndex:
             archive = self.root / ARCHIVE_DIR_NAME
             result = {self.root: _Directory(), archive: _Directory()}
             try:
-                with listed_task_store(self.root) as (listed, failures, moving):
-                    result[archive].failures.update(failures)
-                    for directory, (fd, names) in listed.items():
+                with listed_task_store(self.root) as listing:
+                    result[archive].failures.update(listing.failures)
+                    for directory, (fd, names) in listing.directories.items():
                         result[directory] = self._scan(directory, fd, names)
-                    result[archive].moving |= moving
+                    result[archive].moving |= listing.moving
+                    result[archive].stranded = listing.stranded
             except OSError as exc:
                 result[self.root].failures[self.root] = exc.with_traceback(None)
             self._previous = result
