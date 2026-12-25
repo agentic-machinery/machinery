@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +34,7 @@ HOURS = 6  # not-a-parameter: how long a cloud agent is given unless its start s
 _KEPT = timedelta(days=1)  # not-a-parameter: past its time limit a silent agent stays on the page this long
 _JSON_DEPTH = 5  # not-a-parameter: a record is flat
 _FIELDS = {
-    "task_id": r"[a-z0-9][a-z0-9-]{0,63}", "branch": r"claude/cloud-[A-Za-z0-9][A-Za-z0-9._-]{0,99}",
+    "task_id": r"[a-z0-9][a-z0-9-]{0,63}", "branch": r"claude/[A-Za-z0-9][A-Za-z0-9._-]{0,99}",
     "session": r"session_\w{1,99}", "model": r"claude-[a-z0-9.-]{1,60}", "account": r"[a-z][a-z0-9-]{0,31}",
     "title": r"\S(?:.{0,198}\S)?", "repository": r"[a-z0-9][a-z0-9-]{0,63}",
 }
@@ -56,8 +58,10 @@ def start(record: dict[str, Any], *, now: datetime, hours: float) -> Path:
     folder.mkdir(mode=0o700, exist_ok=True)
     target = folder / f"{record['task_id']}.json"
     text = json.dumps({**record, "started_at": now.isoformat(), "until": (now + timedelta(hours=hours)).isoformat()})
-    with target.open("x", encoding="utf-8") as file:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, suffix=".tmp") as file:
         file.write(text)
+        file.flush()
+        os.link(file.name, target)  # the record is there whole or not at all, and never replaces another
     return target
 
 

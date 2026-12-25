@@ -57,6 +57,19 @@ def test_a_start_that_the_page_could_not_show_truthfully_is_refused(change: dict
     assert cloud_agents.recorded(datetime.now(UTC)) == ([], 0)
 
 
+def test_a_start_that_could_not_be_written_leaves_nothing_and_can_be_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a full disk leaves half a record, which counts as damaged and refuses the second try."""
+    def full(*_args: object, **_kwargs: object) -> str:
+        return "\udcff"  # not writable as UTF-8, so the write itself fails
+
+    with monkeypatch.context() as broken:
+        broken.setattr(cloud_agents.json, "dumps", full)
+        assert _start() == 2
+    assert cloud_agents.recorded(datetime.now(UTC)) == ([], 0)
+    assert _start(branch="claude/kd-4906-33") == 0
+    assert [record["branch"] for record in cloud_agents.recorded(datetime.now(UTC))[0]] == ["claude/kd-4906-33"]
+
+
 def test_a_second_start_with_the_same_name_does_not_replace_the_first() -> None:
     """Defect class: another agent with a used task name takes over the record, and with it the author of the first one's commits."""
     assert _start() == 0
