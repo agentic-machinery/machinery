@@ -269,7 +269,7 @@ def _child_inventory(
     and reason so child-dispatch refusal, handoff publication, and grace/ceiling enforcement
     always proceed without terminating or dropping any child.
     """
-    from lu_machinery.dispatcher import lineage, worker
+    from lu_machinery.dispatcher import lineage, queue, worker
 
     scan = worker._scan_turn_children(record)
     adopted = {(row["task_id"], row["run_nonce"]) for row in record.get(lineage.ADOPTED_CHILDREN_KEY) or ()}
@@ -303,6 +303,14 @@ def _child_inventory(
         except ValueError:  # replaced or damaged since the scan
             proof = None
         if proof is None:
+            if child_status == "queued":
+                ticket = queue._find(child_id, child_nonce)
+                if (ticket is not None and not ticket.get("cancelling")
+                        and "pid" in ticket and "process_start" in ticket and queue._alive(ticket)
+                        and queue._own_record(ticket) is None
+                        and (ticket.get("turn") == own_nonce or (child_id, child_nonce) in adopted)):
+                    active.append({"task_id": child_id, "run_nonce": child_nonce, "status": "queued"})
+                    continue
             unproven.append({
                 "task_id": child_id,
                 "run_nonce": child_nonce,

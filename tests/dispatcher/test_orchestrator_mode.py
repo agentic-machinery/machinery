@@ -1547,6 +1547,102 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
         report("r3")
 
 
+def test_spawning_and_queued_children_count_as_live_for_handoff_receipt_and_adoption(
+    task_store, monitor, tmp_path, monkeypatch,
+):
+    """Defect class (#3494): a spawning or admission-queued child masks a turn's valid handoff receipt with
+    orchestrator_orphaned_children (breaking lineage.handed_off_by with predecessor_handoff_not_verified_at_settlement)
+    or is missed during successor adoption."""
+    from lu_machinery.dispatcher import lineage, queue
+    from lu_machinery.orchestration import coordinator_handoff
+
+    monkeypatch.setenv(
+        store.DRIVER_STATE_CLI_ENV,
+        str(_fake_driver_state_cli(tmp_path, {"note-h1": _fresh_note("note-h1")})),
+    )
+    monkeypatch.setattr(worker, "_provider_alive", lambda _rec: False)
+    monkeypatch.setattr(worker.git, "snapshot_delivery", lambda _spec, _rec: {})
+    monkeypatch.setattr(worker.git, "merged_delivery", lambda _rec: None)
+    monkeypatch.setattr(worker, "_record_opened_prs", lambda _rec: None)
+    monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
+
+    releases: list[dict] = []
+    monkeypatch.setattr(host_admission, "release_turn", lambda env, **_kw: (releases.append(env), None)[1])
+    expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    envelope = {"monitor": monitor.base, "lease": {"stream_id": STREAM, "session_id": "s1", "lease_id": "l1",
+                                                   "generation": 1, "fencing_token": 1,
+                                                   "holder": {"agent": "claude", "harness": "orchestrator-turn",
+                                                              "instance_id": "turn-run", "task_id": "turn-first",
+                                                              "process_id": 12345, "holder_kind": "process",
+                                                              "host_id": None},
+                                                   "expires_at": expires, "ttl_seconds": 3600}}
+
+    turn_nonce = "1" * 32
+    turn = _orchestrator_record(
+        "turn-first", run_nonce=turn_nonce, status="running",
+        started_at="2026-01-01T00:00:00+00:00",
+        worktree_base_sha="a" * 40, worktree_start_sha="a" * 40, head_sha="a" * 40,
+        commits_ahead=0, worktree_dirty_on_exit=False,
+        launch_mode="scope", launch_unit="lu-worker-turn-first", turn_lease=envelope,
+    )
+    _write(turn)
+    monkeypatch.setenv(TASK_ENV, "turn-first")
+    receipt = store.record_handoff_receipt("turn-first", turn_nonce, STREAM, "note-h1", outcome="handoff")
+
+    spawn_nonce = "2" * 32
+    queue_nonce = "3" * 32
+    _write(dict(
+        schema_version=2, task_id="child-spawning", agent="codex", mode="workspace-write",
+        status="spawning", run_nonce=spawn_nonce, parent_task_id="turn-first",
+        parent_run_nonce=turn_nonce, parent_stream=STREAM,
+    ))
+    qdir = task_store / queue.DIRECTORY
+    qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / "queued-child.json").write_text(json.dumps({
+        "file": "queued-child.json", "task_id": "child-queued", "run_nonce": queue_nonce,
+        "turn": turn_nonce, "review": False, "queued_at": "2026-01-01T00:05:00+00:00",
+        "pid": os.getpid(), "process_start": "boot:1", "cancelling": False,
+    }), encoding="utf-8")
+
+    # Settlement must preserve the verified orchestrator_handoff disposition and hold the lease for both children.
+    settled = store.read("turn-first")
+    settled.update(status="done", finished_at=store.now())
+    worker._enforce_delivery(settled)
+    store.replace(settled)
+    assert worker._release_stream(settled, evidence_lost=False) is False
+
+    assert settled["status"] == "no_deliverable"
+    assert settled["no_deliverable_reason"] == "orchestrator_handoff: turn handed off (handoff_ref=note-h1)"
+    assert settled["orphaned_child_tasks"] == ["child-queued", "child-spawning"]
+    assert [(row["task_id"], row["status"]) for row in settled["child_tasks"]] == [
+        ("child-queued", "queued"),
+        ("child-spawning", "spawning"),
+    ]
+    assert settled["turn_lease_disposition"] == "held"
+    assert settled["turn_lease_disposition_reason"] == "children_unsettled: live=child-queued, child-spawning"
+    assert releases == []
+
+    # A verified successor adopts both children and frees the predecessor's lease.
+    prompt = f"Successor-of: turn-first {turn_nonce} {receipt['receipt_id']}\nCarry on.\n".encode()
+    assert lineage.handed_off_by(prompt, STREAM)["task_id"] == "turn-first"
+    successor = _orchestrator_record("turn-second", run_nonce="4" * 32, status="running")
+    adopted_from = lineage.adopt(successor, prompt)
+    assert adopted_from is not None and adopted_from["task_id"] == "turn-first"
+    expected_adopted = [
+        {"task_id": "child-queued", "run_nonce": queue_nonce},
+        {"task_id": "child-spawning", "run_nonce": spawn_nonce},
+    ]
+    assert sorted(successor[lineage.ADOPTED_CHILDREN_KEY], key=lambda r: r["task_id"]) == expected_adopted
+    assert worker._release_stream(store.read("turn-first"), evidence_lost=False, adopted=True) is True
+    assert len(releases) == 1
+
+    # The successor sees both adopted children in its live scan and child inventory.
+    assert worker._scan_turn_children(successor)["live"] == ["child-queued", "child-spawning"]
+    active, _settled_c, unproven = coordinator_handoff._child_inventory(successor)
+    assert active == [{"task_id": "child-queued", "run_nonce": queue_nonce, "status": "queued"}]
+    assert unproven == [{"task_id": "child-spawning", "run_nonce": spawn_nonce, "status": "spawning", "reason": "not_started"}]
+
+
 # --- the turn's bounds --------------------------------------------------------------------------------------------
 
 
@@ -2078,16 +2174,37 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     assert turn["turn_lease_disposition"] == "held"
     assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-live"
     assert rel == []
-    # A child still spawning never proved it started: done is refused, and the lease stays held.
+    # A child still spawning or queued counts like a running child: done is allowed and the lease stays held (#3494).
     turn, rel = _run_case(
         lambda t: _write(dict(schema_version=2, task_id="child-spawning", agent="claude", mode="workspace-write",
                               status="spawning", run_nonce=full_nonce, parent_task_id=t["task_id"],
                               parent_run_nonce=t["run_nonce"], parent_stream=STREAM))
     )
-    assert turn["status"] == "no_deliverable"
-    assert turn["no_deliverable_reason"] == (
-        "orchestrator_orphaned_children: child state blocks completion (not_started=child-spawning)")
+    assert (turn["status"], turn["error"]) == ("done", None)
+    assert "no_deliverable_reason" not in turn
+    assert turn["orphaned_child_tasks"] == ["child-spawning"]
+    assert turn["turn_lease_disposition"] == "held"
     assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-spawning"
+    assert rel == []
+
+    from lu_machinery.dispatcher import queue
+
+    monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
+    turn, rel = _run_case(
+        lambda t: (
+            (task_store / queue.DIRECTORY).mkdir(parents=True, exist_ok=True),
+            (task_store / queue.DIRECTORY / "queued.json").write_text(json.dumps({
+                "file": "queued.json", "task_id": "child-queued", "run_nonce": full_nonce,
+                "turn": t["run_nonce"], "review": False, "queued_at": "2026-01-01T00:05:00+00:00",
+                "pid": os.getpid(), "process_start": "boot:1", "cancelling": False,
+            }), encoding="utf-8"),
+        )
+    )
+    assert (turn["status"], turn["error"]) == ("done", None)
+    assert "no_deliverable_reason" not in turn
+    assert turn["orphaned_child_tasks"] == ["child-queued"]
+    assert turn["turn_lease_disposition"] == "held"
+    assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-queued"
     assert rel == []
 
     # 2. Unknown-status child: blocks done and keeps stream held.
