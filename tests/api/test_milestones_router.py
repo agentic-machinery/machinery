@@ -843,8 +843,8 @@ def test_planning_monitor_view_adds_public_titles_and_repo_coverage_without_leak
 
 def test_projects_page_acceptance_a_to_f_and_2526_replay() -> None:
     """Defect class: Projects page orders blockers ahead of named projects, repeats dependency gaps
-    per goal, withholds ready issues when workers are unknown, collapses the five gap states into one
-    text, misattributes counts after repository reorder/omission, or ignores UTC day rollover."""
+    per goal, loses the keys on blocked and ready links, withholds ready issues when workers are unknown,
+    collapses the five gap states into one text, misattributes counts after repository reorder/omission, or ignores UTC day rollover."""
     node_code = r"""
 const now = Date.parse("2030-01-15T23:59:30Z");
 const makeDays = (closed, merged, covered = true) => Array.from({length: 14}, (_, i) => ({
@@ -950,8 +950,8 @@ const overview = renderProjectsOverview(msData, plan, now).html;
 assert(overview.indexOf("KubeDojo") < overview.indexOf("Learn Ukrainian"));
 assert(overview.indexOf("Learn Ukrainian") < overview.indexOf("Other repositories"));
 assert.match(overview, /<dt>Delivered<\/dt><dd><strong>2 PRs merged in 24h<\/strong>.*KD shipped feature/);
-assert.match(overview, /<dt>Blocked<\/dt><dd><span class="bad">At least 1 issue blocked<\/span> by KD blocker from milestones/);
-assert.match(overview, /<dt>Can start<\/dt><dd><strong>At least 1 issue ready<\/strong>/);
+assert.match(overview, /<dt>Blocked<\/dt><dd data-detail-key="[^"]+"><span class="bad">At least 1 issue blocked<\/span> by KD blocker from milestones/);
+assert.match(overview, /<dt>Can start<\/dt><dd data-detail-key="[^"]+"><strong>At least 1 issue ready<\/strong>/);
 assert.match(overview, /More goals \(1\)/);
 
 // B: Blockers in words, titles from milestones + planning, missing title falls back to number, >5 behind "and 1 more".
@@ -1190,6 +1190,89 @@ function makeDom() {
 """
 
 
+def test_repeated_dashboard_links_need_distinct_focus_keys_on_refresh():
+    """Unkeyed links lose focus on redraw, or hand it to a new row with the same destination."""
+    from lu_machinery.common.repo_root import machinery_path
+
+    harness = _MONITOR_DOM + r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require("./machinery.js");
+const doc = global.document = makeDom(), box = doc.getElementById("projects-live");
+const url = "https://github.com/ex/kd/issues/5";
+const rows = [1, 2].map(id => ({id, link: url,
+  links: [{url, label: "Issue"}, {url, label: "Context"}],
+  issues: [{url, ref: "#5", repo: "ex/kd", number: 5, name: "Goal"}], evidence: [{url, text: "Proof"}],
+  ref: "ex/kd#" + id, blocked_by: ["ex/kd#5"],
+  task_id: "job-" + id, ticket: "ex/kd#5", drill: {task_id: "job-" + id}, work_link: {url, label: "#5"}}));
+const samples = {
+  journal: () => [renderChips({journal: {availability: "available", total: 2, entries: rows}}, 1),
+    rows.map(r => renderEntry(r, new Map(), false)).join("")],
+  news: () => [renderChips({news: {availability: "available", total: 2, entries: [{urgency: "urgent"}]}}),
+    rows.map(r => renderEntry(r, new Map())).join("")],
+  routing: () => {
+    state.data = {recent: {status: "ok", as_of: new Date().toISOString(), counts: {brief: {substitutions: 1}}}};
+    return [chips(), rows.map(workCell).join(""), rows.map(r => laneRow(r.task_id, "", {substitutions: 1})).join("")];
+  },
+  comms: () => [renderChips({broken: {}})],
+  telemetry: () => {
+    state.errorsDoc = {result: {monitor: {}}, denominators: {log_complete: false}};
+    const health = renderChips();
+    state.errorsDoc = {result: {failures: []}};
+    state.capacityDoc = {result: {state: "unknown"}};
+    return [health, renderChips(), rows.map(r => renderWorkRow(r) + renderRefusedRow(r)
+      + renderWorkRow({...r, stage: "ci", drill: {head_sha: r.task_id}})).join("")];
+  },
+  subscriptions: () => [subscriptionChips({providers: [{accounts: [{unspent_headroom: {status: "runs_out"}}]}]},
+    {accounts: [{logged_in: false}]}).join("")],
+  projects: () => [renderProjectChips({projects: {repositories: [{status: "ok", key: "kd"}]}}),
+    renderBlockedRefTable(rows, {})],
+  retros: () => [renderDecisionRows(rows), renderDocuments({documents: rows.map(r => ({url: r.link, name: r.task_id}))})],
+  index: () => [renderChips({running: {total: 1, state: "fresh"}, blocked: {total: 1}}),
+    rows.map(r => Machinery.renderOwnerWait({...r, blocks: {public: r.issues}})).join(""),
+    renderBriefMachinery({failures: {reporting_faults: 1, log_complete: false}}),
+    renderBriefOwnerOrders({age_s: 0, total_unproven: 2, items: rows.map(r => ({...r, issues: {public: r.issues}}))}),
+    renderCoordinators({coordinators: rows.map(r => ({name: r.task_id, milestone: r.issues[0]}))})],
+  fleet: () => [renderChips({workers: {}, comms: {}, seats: {}})],
+  "pull-requests": () => [prChips({status: "ok"}).join("")],
+};
+const lost = [];
+for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
+  const script = fs.readFileSync(file, "utf8").split("<script>")[1].split("</script>")[0];
+  const sample = samples[file.slice(0, -5)];
+  // New auto-refreshing pages must exercise their link renderers too.
+  if (!sample) {
+    assert.doesNotMatch(script, /createPanelRunner|replaceHtmlPreservingFocus/, file);
+    continue;
+  }
+  const definitions = script.split(/\n(?:const runner =|const PANELS =|bindTelemetryPage\(|startBrief\()/)[0];
+  const panels = new Function("Machinery", "rows", definitions + "\nreturn (" + sample + ")()")(Machinery, rows);
+  for (const html of panels) {
+    const paint = value => Machinery.replaceHtmlPreservingFocus(box, value);
+    paint(html);
+    const hrefs = box.querySelectorAll("a").map(a => a.getAttribute("href"));
+    assert.ok(hrefs.length, file + " fixture rendered no links");
+    for (const [i, href] of hrefs.entries()) {
+      if (hrefs.indexOf(href) === hrefs.lastIndexOf(href)) continue;
+      paint(html);
+      const link = box.querySelectorAll("a")[i];
+      link.focus();
+      paint(html);
+      assert.ok(doc.activeElement === link, file + " rewrote unchanged content");
+      // Even one missing key is a bug. Prepend an unkeyed twin and let the real matcher decide.
+      paint('<a href="' + href + '">New</a>' + html);
+      if (doc.activeElement !== box.querySelectorAll("a")[i + 1]) lost.push(file + " " + link.textContent);
+    }
+  }
+}
+assert.deepEqual(lost, []);
+"""
+    result = subprocess.run(
+        ["node", "-e", harness], cwd=machinery_path("api/dashboards"), text=True,
+        capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("page", ["journal", "routing"])
 def test_refresh_does_not_move_focus_to_another_row_with_the_same_link(page):
     from lu_machinery.common.repo_root import machinery_path
@@ -1202,7 +1285,9 @@ const assert = require("node:assert/strict");
 const [machineryPath, page] = process.argv.slice(1);
 const Machinery = require(machineryPath);
 const doc = global.document = makeDom();
-const box = doc.getElementById("projects-live");
+const section = doc.getElementById("projects-live").parentElement;
+section.innerHTML = '<h2>Rows</h2><div id="rows"></div>';
+const box = doc.getElementById("rows");
 const render = new Function("Machinery", require("node:fs").readFileSync(0, "utf8")
   + (page === "journal" ? "\nreturn renderEntry;" : "\nreturn decisionRow;"))(Machinery);
 function row(id) {
@@ -1217,7 +1302,7 @@ box.querySelectorAll("a")[1].focus();
 refresh([3, 2, 1]);
 assert.ok(doc.activeElement === box.querySelectorAll("a")[2], "focus moved on prepend");
 refresh([4, 3, 2]);
-assert.ok(doc.activeElement === doc.body, "a different row took focus on removal");
+assert.ok(doc.activeElement === section.querySelector("h2"), "removing a row lost the section");
 """
     result = subprocess.run(
         ["node", "-e", harness, str(dashboards / "machinery.js"), page],

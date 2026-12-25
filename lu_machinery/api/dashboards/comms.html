@@ -767,10 +767,10 @@ function renderChips(latest) {
   if (latest.broken) {
     const win = unresolvedState.since;
     const dTotal = latestUnresolvedDeliveries && Number.isInteger(latestUnresolvedDeliveries.total) ? latestUnresolvedDeliveries.total : null;
-    out.push(chip("#broken", dTotal ?? "?", `unresolved deliveries / ${win}`, dTotal === null || dTotal > 0 ? "warn" : ""));
+    out.push(chip("#broken", dTotal ?? "?", `unresolved deliveries / ${win}`, dTotal === null || dTotal > 0 ? "warn" : "", "deliveries"));
     const jTotal = latestUnresolvedJobs && Number.isInteger(latestUnresolvedJobs.total) ? latestUnresolvedJobs.total : null;
     if (jTotal === null || jTotal > 0) {
-      out.push(chip("#broken", jTotal ?? "?", `unresolved jobs / ${win}`, "warn"));
+      out.push(chip("#broken", jTotal ?? "?", `unresolved jobs / ${win}`, "warn", "jobs"));
     }
   }
   const queued = latest.waiting && deliveryCount(latest.waiting, COUNT_SECTIONS[0].specs[0]);
