@@ -674,6 +674,7 @@ Every task follows this workflow. No exceptions for non-trivial changes.
    Workers run only the test files they changed on our machines. Everything larger runs on
    GitHub after a push or, when no PR is wanted yet, in the Claude cloud with
    `lu_machinery.ci.cloud_test_run` (`docs/runbooks/cloud-test-runs.md`; public repositories only).
+   Record a cloud agent that writes code with `lu_machinery.ci.cloud_agents start` (same runbook).
    A failing test node is never a service failure: fix the test or the code, or delete the
    test with the reason in the commit and a note on its issue (rules core P4). For a failure
    with no failing test node, queue failure recovery must diagnose the whole group's original

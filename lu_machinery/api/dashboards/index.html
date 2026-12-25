@@ -37,6 +37,11 @@
     <p id="brief-running-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="brief-running-content">Loading…</div>
   </section>
+  <section class="brief-section wide" id="brief-cloud" aria-labelledby="brief-cloud-title" hidden>
+    <h2 id="brief-cloud-title">In the cloud <span class="age" id="brief-cloud-age"></span></h2>
+    <p id="brief-cloud-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-cloud-content"></div>
+  </section>
   <section class="brief-section wide" id="brief-ended" aria-labelledby="brief-ended-title">
     <h2 id="brief-ended-title">Finished and failed <span class="age" id="brief-ended-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
     <p id="brief-ended-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -314,6 +319,38 @@ function endedRow(item) {
     + `<span class="run-title">${item.reason ? `<strong>${escapeHtml(item.reason)}</strong>: ${many ? "last " : ""}` : ""}${workName(item)}</span>`
     + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
     + `<span class="run-age">${escapeHtml(relative(item.ended_at))}</span></li>`;
+}
+
+// No server of ours sees a cloud agent run, so a row tells its last sign and never says "running".
+const CLOUD_SIGNS = {
+  started: item => ["", "Started", `started ${relative(item.started_at)}, nothing pushed yet`],
+  pushed: item => ["ok", "Pushed", `last push ${relative(item.seen_at)}`],
+  in_review: item => ["ok", "In review", `pull request #${item.pr}`],
+  unread: item => ["warn", "Not known", `started ${relative(item.started_at)}, its branch was not read`],
+  silent: item => ["bad", "Silent", `no sign of life since ${relative(item.seen_at || item.started_at)}`],
+};
+
+function cloudRow(item) {
+  const [cls, label, sign] = Object.hasOwn(CLOUD_SIGNS, item.state) ? CLOUD_SIGNS[item.state](item) : ["warn", "Not known", "state unknown"];
+  const facts = [known(item.project, "project"), known(item.model, "model"), known(workAccount(item), "account")];
+  return `<li class="run-row" data-depth="0"><span class="run-state ${cls}">${escapeHtml(label)}</span>`
+    + `<span class="run-title">${workName(item)} <span class="brief-who">(${escapeHtml(sign)})</span></span>`
+    + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span></li>`;
+}
+
+function renderBriefCloud(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  if (st.state === "unknown" || !Array.isArray(section?.items)) {
+    return `<p class="warn">Unknown which agents work in the cloud: ${escapeHtml(plainReason(st.reason) || "their records were not read")}.</p>` + sectionMetaFooter(section, st);
+  }
+  if (!section.items.length && st.state === "fresh") return "";
+  const elapsedS = briefElapsedSeconds(reading, now);
+  const note = st.state === "stale" ? '<p class="warn">Old reading: newer signs are not known.</p>'
+    : st.state === "partial" ? '<p class="warn">Not complete: some start records could not be read.</p>' : "";
+  return note + `<p class="run-count"><strong>${section.items.length}</strong> started on machines of the provider</p>`
+    + `<ul class="run-list">${section.items.map(cloudRow).join("")}</ul>`
+    + (section.branches_age_s !== null ? `<p class="brief-meta">Their signs are pushes and pull requests, read at most ${escapeHtml(span(section.branches_age_s + (elapsedS ?? 0)))} ago.</p>` : "")
+    + sectionMetaFooter(section, st);
 }
 
 function renderBriefEnded(section, reading = null, now = Date.now()) {
@@ -1336,7 +1373,7 @@ function feedOwnerWaits(brief, reading) {
 }
 
 const BRIEF_CONTENT_IDS = [
-  "brief-running-content", "brief-ended-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
+  "brief-running-content", "brief-cloud-content", "brief-ended-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
   "brief-machinery-content", "repo-status-content",
 ];
 
@@ -1352,6 +1389,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
   const deliveredData = mergeDeliveredWithJournal(brief.delivered, briefReading, now, jState);
   const sections = [
     ["brief-running", brief.running, renderBriefRunning, null],
+    ["brief-cloud", brief.cloud, renderBriefCloud, null],
     ["brief-ended", brief.ended, renderBriefEnded, null],
     ["brief-blocked", brief.blocked, renderBriefBlocked, null],
     ["brief-limits", brief.running_out, renderBriefLimits, null],
@@ -1390,6 +1428,8 @@ function paintBrief(now = Date.now(), forceRender = false) {
       }
     }
   }
+  const cloud = document.getElementById("brief-cloud");
+  if (cloud) cloud.hidden = renderBriefCloud(brief.cloud, briefReading, now) === "";
   const elapsed = briefElapsedSeconds(briefReading, now);
   const machSig = [
     sourceFreshness(brief.machinery?.alerts, elapsed).state,
@@ -1458,7 +1498,7 @@ async function refreshBrief() {
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
     if (retryBtn) retryBtn.hidden = true;
@@ -1487,7 +1527,7 @@ async function refreshBrief() {
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
     for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
-    for (const ageId of ["brief-running-age", "brief-ended-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
+    for (const ageId of ["brief-running-age", "brief-cloud-age", "brief-ended-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
       const ageEl = document.getElementById(ageId);
       if (ageEl) {
         ageEl.textContent = refused ? "Unavailable" : "Unknown";
@@ -1496,7 +1536,7 @@ async function refreshBrief() {
     }
     const chipsEl = document.getElementById("chips");
     if (chipsEl) chipsEl.innerHTML = "";
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
     const statusEl = document.getElementById("last-refresh");

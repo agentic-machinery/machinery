@@ -570,6 +570,21 @@ def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], 
 _NOTHING_ENDED: dict[str, Any] = {"window_hours": None, "other_servers": [], "total": None, "failed": None, "failures": [], "items": []}
 
 
+def _brief_cloud(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
+    """The agents that work on machines of the provider, by the last sign of each."""
+    bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
+    stored = readers.workers.stored_work(ctx, readers.workers.CLOUD_WORK)
+    if stored is None or not stored[0]["readable"]:
+        reason = "cloud_agents_not_read_yet" if stored is None else "cloud_agents_unreadable"
+        return {**_brief_src("cloud_agents", None, bound, now, reason=reason), "branches_age_s": None, "items": []}
+    work, age = stored
+    gap = {"state": "partial", "reason": "some_cloud_agents_unreadable"} if work["unreadable"] else {}
+    oldest = work["branches_age_s"]
+    return {**_brief_src("cloud_agents", None, bound, now, age_s=age, **gap),
+            "branches_age_s": round(oldest + age) if oldest is not None else None,
+            "items": [_confirmed_title(item, confirmed, readers) for item in work["items"]]}
+
+
 def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     payload, bound = readers.journal.stored_owner_waits(ctx), int(OWNER_WAITS_FRESH_S)
     if payload is None or payload.get("availability") != "available":
@@ -985,6 +1000,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
     running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "server_reports": [], "items": []})
     ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
+    cloud = safe("cloud_agents", lambda: _brief_cloud(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "branches_age_s": None, "items": []})
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
     pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
@@ -1041,7 +1057,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     machinery = {**_combine_brief(mach_sources), "ok": mach_ok, "alerts": alerts, "failures": failures, "disk": disk, "untrusted_readings": untrusted}
     return {"schema_version": BRIEF_SCHEMA, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "lead": _brief_lead(needs, blocked, limits, delivered, machinery), "projects": monitor.catalog(),
-            "running": running, "ended": ended, "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
+            "running": running, "cloud": cloud, "ended": ended, "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
             "machinery": machinery, "repo_status": {**pr_meta, **repo_status}}
 
 
