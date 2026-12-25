@@ -28,6 +28,7 @@ from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_product_root
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
 
@@ -38,7 +39,12 @@ DETAIL_SCHEMA = "page-life-detail.v1"
 
 WORKFLOW_DIR_REL = "plans/workflow"
 FRESHNESS_NOTE = "Refreshes every 3 minutes; healthy data is at most 7 minutes old. Older data and missing sources are marked."
-DEFAULT_STALE_AFTER_S = 420.0
+_SCHEDULE: Mapping[str, Any] = load_config_data("monitor_schedule.yaml")
+_PAGES_SCHEDULE: Mapping[str, Any] = _SCHEDULE["snapshots"]["state:pages:v1"]
+DEFAULT_STALE_AFTER_S = float(_PAGES_SCHEDULE["stale_after_s"])
+REFRESH_SECONDS = float(_PAGES_SCHEDULE["interval_s"])
+_GIT_TIMEOUT_S = float(_PAGES_SCHEDULE["timeout_s"])
+_RETRY_AFTER_S = int(_SCHEDULE["store"]["empty_retry_after_s"])
 
 _SAFE_KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
@@ -47,18 +53,20 @@ _PAGE_REF_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,63})/([a-z0-9][a-z0-9_-]{0,12
 _PR_IN_SUBJECT_RE = re.compile(r"\(#([1-9][0-9]{0,7})\)")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
-_MAX_WORKFLOW_FILES = 64
-_MAX_STEPS_PER_WORKFLOW = 64
-_MAX_PAGES_PER_KIND = 2000
-_MAX_JSON_DEPTH = 32
-_MAX_JSON_BYTES = 8 * 1024 * 1024
-_MAX_PROMPT_CHARS = 32_768
-_MAX_TOTAL_PROMPT_CHARS = 4 * 1024 * 1024
-_MAX_POINTS_PER_STEP = 200
-_MAX_RECORDINGS_PER_PAGE = 500
-_MAX_TASK_FILES = 5000
-_GIT_TIMEOUT_S = 15.0
-_TELEMETRY_LOOKBACK_DAYS = 45
+_MAX_WORKFLOW_FILES = 64  # not-a-parameter: structural safety cap on workflow file count
+_MAX_STEPS_PER_WORKFLOW = 64  # not-a-parameter: structural safety cap on steps per workflow
+_MAX_PAGES_PER_KIND = 2000  # not-a-parameter: structural safety cap on pages per kind
+_MAX_JSON_DEPTH = 32  # not-a-parameter: JSON parser stack-depth safety guard
+_MAX_JSON_BYTES = 8 * 1024 * 1024  # not-a-parameter: structural JSON read byte guard
+_MAX_WORKFLOW_BYTES = 512 * 1024  # not-a-parameter: structural workflow/task JSON read byte guard
+_MAX_PAGE_SOURCE_BYTES = 256 * 1024  # not-a-parameter: structural page metadata read byte guard
+_MAX_PROMPT_CHARS = 32_768  # not-a-parameter: UI prompt preview truncation bound
+_MAX_TOTAL_PROMPT_CHARS = 4 * 1024 * 1024  # not-a-parameter: snapshot prompt cache memory bound
+_MAX_POINTS_PER_STEP = 200  # not-a-parameter: UI points list truncation bound
+_MAX_RECORDINGS_PER_PAGE = 500  # not-a-parameter: UI recordings list truncation bound
+_MAX_TASK_FILES = 5000  # not-a-parameter: structural scan cap on task directory
+_MAX_MD_POINTS = 80  # not-a-parameter: UI markdown notes truncation bound
+_DEFAULT_MIN_CHECKERS = 2  # not-a-parameter: workflow schema default when min_checkers is omitted
 
 _PROOF_KINDS = frozenset({
     "file",
@@ -200,12 +208,22 @@ def _expand_template(template: str, *, kind: str, slug: str) -> str | None:
     return _safe_rel_path(expanded)
 
 
-def _safe_text(value: object, *, limit: int = 500) -> str:
+_TEXT_SHORT = 80  # not-a-parameter: display truncation width for short labels
+_TEXT_TAG = 40  # not-a-parameter: display truncation width for short tags
+_TEXT_TITLE = 120  # not-a-parameter: display truncation width for titles
+_TEXT_MEDIUM = 180  # not-a-parameter: display truncation width for medium text
+_TEXT_PATH = 200  # not-a-parameter: display truncation width for paths and subjects
+_TEXT_SNIPPET = 240  # not-a-parameter: display truncation width for snippets
+_TEXT_LONG = 300  # not-a-parameter: display truncation width for explanations
+_TEXT_DEFAULT = 500  # not-a-parameter: default display truncation width
+
+
+def _safe_text(value: object, *, max_chars: int = _TEXT_DEFAULT) -> str:
     if not isinstance(value, str):
         return ""
     cleaned = _strip_control_or_bidi(value).strip()
-    if len(cleaned) > limit:
-        return cleaned[: limit - 1].rstrip() + "…"
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1].rstrip() + "…"
     return cleaned
 
 
@@ -216,6 +234,69 @@ def _parse_iso_day(value: object) -> str | None:
     if not _ISO_DATE_RE.match(text):
         return None
     return text[:10]
+
+
+def _parse_utc_ts(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _page_changed_after_proof(
+    page_commit: Mapping[str, Any] | None,
+    proof_commit: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when ``page_commit`` is strictly newer than ``proof_commit`` at a different SHA."""
+    if not page_commit or not proof_commit:
+        return False
+    if page_commit.get("sha") == proof_commit.get("sha"):
+        return False
+    page_ts = _parse_utc_ts(page_commit.get("date"))
+    proof_ts = _parse_utc_ts(proof_commit.get("date"))
+    if page_ts is None or proof_ts is None:
+        return False
+    return page_ts > proof_ts
+
+
+def _check_version_too_old(data: Mapping[str, Any], proof_cfg: Mapping[str, Any]) -> str | None:
+    """Return an explanation if ``proof_cfg`` requires a check_version/min_version that ``data`` lacks."""
+    required = proof_cfg.get("check_version")
+    if required is None:
+        required = proof_cfg.get("min_version")
+    if required is None:
+        return None
+    actual = data.get("check_version")
+    if actual is None:
+        actual = data.get("version")
+    if actual is None:
+        return f"Checked with an older check: the record has no check version (requires {required})."
+    if isinstance(required, (int, float)) and isinstance(actual, (int, float)):
+        if actual < required:
+            return f"Checked with an older check: record version {actual} is below required {required}."
+        return None
+    if str(actual) != str(required):
+        return f"Checked with an older check: record version {actual!r} does not match required {required!r}."
+    return None
+
+
+def _check_required_section(data: Mapping[str, Any], proof_cfg: Mapping[str, Any]) -> str | None:
+    """Return an explanation if ``proof_cfg`` names a section that is missing or empty in ``data``."""
+    section = proof_cfg.get("section")
+    if not isinstance(section, str) or not section.strip():
+        return None
+    val = data.get(section)
+    if val is None or (isinstance(val, (dict, list, str)) and len(val) == 0):
+        return f"Checked with an older check: the record lacks the required '{section}' section."
+    return None
 
 
 def _resolve_content_root(ctx: MonitorContext, repo_root: Path | None = None) -> Path:
@@ -233,7 +314,7 @@ def _resolve_content_root(ctx: MonitorContext, repo_root: Path | None = None) ->
 
 
 def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
-    raw_bytes = _read_regular_bytes(path, max_bytes=512 * 1024)
+    raw_bytes = _read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES)
     if raw_bytes is None:
         return None, "unreadable_or_too_large"
     suffix = path.suffix.lower()
@@ -245,10 +326,13 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         elif suffix in {".yaml", ".yml"}:
             import yaml  # noqa: PLC0415  # lazy-ok: JSON is primary; YAML supported only if present
 
-            data = yaml.safe_load(text)
+            try:
+                data = yaml.safe_load(text)
+            except yaml.YAMLError:
+                return None, "invalid_syntax"
         else:
             return None, "unsupported_extension"
-    except Exception:
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None, "invalid_syntax"
 
     if not isinstance(data, dict):
@@ -260,7 +344,7 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         return None, "invalid_kind"
     if path.stem != kind:
         return None, f"filename_kind_mismatch:{path.stem}!={kind}"
-    title = _safe_text(data.get("title"), limit=120)
+    title = _safe_text(data.get("title"), max_chars=_TEXT_TITLE)
     if not title:
         return None, "missing_title"
     url_template = data.get("url_template")
@@ -285,11 +369,12 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         if sid is None or sid in seen_step_ids:
             return None, f"step_{idx}_invalid_or_duplicate_id"
         seen_step_ids.add(sid)
-        stitle = _safe_text(raw_step.get("title"), limit=120)
+        stitle = _safe_text(raw_step.get("title"), max_chars=_TEXT_TITLE)
         if not stitle:
             return None, f"step_{sid}_missing_title"
         proof = raw_step.get("proof")
-        if not isinstance(proof, dict) or proof.get("kind") not in _PROOF_KINDS:
+        proof_kind = proof.get("kind") if isinstance(proof, dict) else None
+        if not isinstance(proof, dict) or not isinstance(proof_kind, str) or proof_kind not in _PROOF_KINDS:
             return None, f"step_{sid}_invalid_proof"
         needs_raw = raw_step.get("needs", [])
         if not isinstance(needs_raw, list) or not all(isinstance(n, str) for n in needs_raw):
@@ -530,7 +615,7 @@ def collect_git_file_index(
                     "sha": sha,
                     "short_sha": sha[:12],
                     "date": date_str,
-                    "subject": _safe_text(subject, limit=200),
+                    "subject": _safe_text(subject, max_chars=_TEXT_PATH),
                     "pr_number": pr_num,
                 }
             else:
@@ -570,10 +655,7 @@ def _read_bounded_prompt(path: Path) -> str | None:
     raw = _read_regular_bytes(path, max_bytes=_MAX_PROMPT_CHARS * 4)
     if raw is None:
         return None
-    try:
-        text = raw.decode("utf-8", errors="replace")
-    except Exception:
-        return None
+    text = raw.decode("utf-8", errors="replace")
     if _prompt_looks_private(text, path.name):
         return None
     if len(text) > _MAX_PROMPT_CHARS:
@@ -724,7 +806,7 @@ def collect_task_and_verdict_index(
         for path in task_files:
             if path.is_symlink():
                 continue
-            rec = _read_json_file(path, max_bytes=512 * 1024)
+            rec = _read_json_file(path, max_bytes=_MAX_WORKFLOW_BYTES)
             if not isinstance(rec, dict) or _is_private_task(rec):
                 continue
             tid = rec.get("task_id")
@@ -807,30 +889,30 @@ def _is_md_table_sep(line: str) -> bool:
     return len(cells) >= 2 and all(len(c.strip(":")) >= 2 and set(c.strip(":")) == {"-"} for c in cells)
 
 
-def _extract_markdown_table_points(text: str, *, limit: int = 80) -> list[dict[str, Any]]:
+def _extract_markdown_table_points(text: str, *, max_rows: int = _MAX_MD_POINTS) -> list[dict[str, Any]]:
     """Extract factual rows from a markdown table (e.g. edit-notes.md, changes.md, fact-check.md)."""
     lines = text.splitlines()
     points: list[dict[str, Any]] = []
     i = 0
-    while i < len(lines) - 1 and len(points) < limit:
+    while i < len(lines) - 1 and len(points) < max_rows:
         line = lines[i].strip()
         nxt = lines[i + 1].strip()
         if "|" in line and _is_md_table_sep(nxt):
             headers = [h.strip() for h in line.strip("|").split("|")]
             i += 2
-            while i < len(lines) and len(points) < limit:
+            while i < len(lines) and len(points) < max_rows:
                 row_line = lines[i].strip()
                 if not row_line or "|" not in row_line:
                     break
                 cells = [c.strip() for c in row_line.strip("|").split("|")]
                 if len(cells) >= 2:
-                    summary = " — ".join(_safe_text(c, limit=180) for c in cells[:3] if c.strip())
+                    summary = " — ".join(_safe_text(c, max_chars=_TEXT_MEDIUM) for c in cells[:3] if c.strip())
                     if summary:
                         points.append({
                             "kind": "note",
                             "summary": summary,
                             "disposition": "recorded",
-                            "columns": dict(zip(headers[:4], [_safe_text(c, limit=180) for c in cells[:4]], strict=False)),
+                            "columns": dict(zip(headers[:4], [_safe_text(c, max_chars=_TEXT_MEDIUM) for c in cells[:4]], strict=False)),
                         })
                 i += 1
             continue
@@ -870,7 +952,7 @@ def _evaluate_source_check(
     open_faults = 0
 
     for check in checks:
-        checker = _safe_text(check.get("checker"), limit=80)
+        checker = _safe_text(check.get("checker"), max_chars=_TEXT_SHORT)
         wrote = {str(w) for w in (check.get("wrote") or []) if isinstance(w, str)}
         date_val = _parse_iso_day(check.get("date"))
         if date_val:
@@ -899,17 +981,17 @@ def _evaluate_source_check(
                 corrected += 1
             elif isinstance(settled, str) and settled.startswith("kept:"):
                 disposition = "kept"
-                detail_reason = _safe_text(settled[5:], limit=240)
+                detail_reason = _safe_text(settled[5:], max_chars=_TEXT_SNIPPET)
                 kept += 1
             else:
                 disposition = "open"
                 detail_reason = None
                 open_faults += 1
             points.append({
-                "kind": _safe_text(fault.get("kind"), limit=40) or "fault",
+                "kind": _safe_text(fault.get("kind"), max_chars=_TEXT_TAG) or "fault",
                 "checker": checker or None,
-                "said": _safe_text(fault.get("said"), limit=240),
-                "why": _safe_text(fault.get("why"), limit=300),
+                "said": _safe_text(fault.get("said"), max_chars=_TEXT_SNIPPET),
+                "why": _safe_text(fault.get("why"), max_chars=_TEXT_LONG),
                 "disposition": disposition,
                 "reason": detail_reason,
             })
@@ -919,23 +1001,36 @@ def _evaluate_source_check(
     bounded_points = points[:_MAX_POINTS_PER_STEP]
 
     one_until = _parse_iso_day(proof_cfg.get("one_checker_until"))
-    min_checkers = int(proof_cfg.get("min_checkers", 2))
+    min_checkers = int(proof_cfg.get("min_checkers", _DEFAULT_MIN_CHECKERS))
     required_checkers = 1 if (one_until and published_day and published_day <= one_until) else min_checkers
     commit = file_commits.get(rel)
 
-    proved = len(completed_checkers) >= required_checkers and open_faults == 0
+    sec_err = _check_required_section(data, proof_cfg)
+    ver_err = _check_version_too_old(data, proof_cfg)
+    older_err = sec_err or ver_err
+
+    proved = older_err is None and len(completed_checkers) >= required_checkers and open_faults == 0
     reason: str | None = None
-    if not proved:
+    explanation: str | None = None
+    if older_err is not None:
+        reason = "checked_with_older_check"
+        explanation = older_err
+    elif not proved:
         if open_faults > 0:
             reason = f"open_faults:{open_faults}"
+            explanation = f"Has {open_faults} open source-check fault(s) that are not yet settled."
         elif len(completed_checkers) == 0:
             reason = "no_completed_check"
+            explanation = "Source-check record exists, but no complete independent check is recorded."
         else:
             reason = f"needs_{required_checkers}_checkers_have_{len(completed_checkers)}"
+            explanation = f"Checked by {len(completed_checkers)} model(s), but {required_checkers} independent models are required."
 
     return {
         "proved": proved,
+        "has_record": True,
         "reason": reason,
+        "explanation": explanation,
         "who": completed_checkers,
         "when": max(dates) if dates else (commit["date"] if commit else None),
         "proof": {
@@ -1008,7 +1103,7 @@ def _evaluate_language_check(
                 open_faults += 1
             points.append({
                 "kind": "word",
-                "word": _safe_text(word, limit=80),
+                "word": _safe_text(word, max_chars=_TEXT_SHORT),
                 "in_ulif": in_ulif,
                 "marked_wrong": marked_wrong,
                 "disposition": disposition,
@@ -1017,10 +1112,17 @@ def _evaluate_language_check(
     stress_map = data.get("stress")
     stress_count = len(stress_map) if isinstance(stress_map, dict) else 0
     commit = file_commits.get(rel)
-    proved = open_faults == 0
+    older_err = _check_required_section(data, proof_cfg) or _check_version_too_old(data, proof_cfg)
+    proved = older_err is None and open_faults == 0
+    reason = "checked_with_older_check" if older_err else (f"open_language_faults:{open_faults}" if not proved else None)
+    explanation = older_err or (
+        f"Has {open_faults} open dictionary fault(s) not in ULIF or accepted.json." if not proved else None
+    )
     return {
         "proved": proved,
-        "reason": f"open_language_faults:{open_faults}" if not proved else None,
+        "has_record": True,
+        "reason": reason,
+        "explanation": explanation,
         "who": [],
         "when": commit["date"] if commit else None,
         "proof": {
@@ -1071,7 +1173,7 @@ def _evaluate_teacher_read(
     if not isinstance(data, dict):
         return {"proved": False, "reason": "invalid_teacher_read_json", "expected_path": rel}
 
-    model = _safe_text(data.get("model"), limit=80)
+    model = _safe_text(data.get("model"), max_chars=_TEXT_SHORT)
     date_val = _parse_iso_day(data.get("date"))
     tutor_sha = data.get("tutor_sha256") if isinstance(data.get("tutor_sha256"), str) else None
     fp = data.get("fingerprint") if isinstance(data.get("fingerprint"), str) else None
@@ -1089,7 +1191,7 @@ def _evaluate_teacher_read(
             open_must += 1
             continue
         status = item.get("status")
-        proof_text = _safe_text(item.get("proof"), limit=300)
+        proof_text = _safe_text(item.get("proof"), max_chars=_TEXT_LONG)
         if status == "repaired":
             disposition = "repaired"
             repaired += 1
@@ -1101,17 +1203,24 @@ def _evaluate_teacher_read(
             open_must += 1
         points.append({
             "kind": "must",
-            "place": _safe_text(item.get("place"), limit=120),
-            "issue": _safe_text(item.get("issue"), limit=300),
+            "place": _safe_text(item.get("place"), max_chars=_TEXT_TITLE),
+            "issue": _safe_text(item.get("issue"), max_chars=_TEXT_LONG),
             "disposition": disposition,
             "proof": proof_text or None,
         })
 
     commit = file_commits.get(rel)
-    proved = open_must == 0
+    older_err = _check_required_section(data, proof_cfg) or _check_version_too_old(data, proof_cfg)
+    proved = older_err is None and open_must == 0
+    reason = "checked_with_older_check" if older_err else (f"open_must_items:{open_must}" if not proved else None)
+    explanation = older_err or (
+        f"Has {open_must} open teacher-read point(s) not repaired or declined with proof." if not proved else None
+    )
     return {
         "proved": proved,
-        "reason": f"open_must_items:{open_must}" if not proved else None,
+        "has_record": True,
+        "reason": reason,
+        "explanation": explanation,
         "who": [model],
         "when": date_val,
         "tutor_sha256": tutor_sha,
@@ -1172,25 +1281,41 @@ def _evaluate_a1_receipt(
             if not isinstance(audio_path, str) or not isinstance(meta, dict):
                 continue
             recordings.append({
-                "path": _safe_text(audio_path, limit=200),
-                "text": _safe_text(meta.get("text"), limit=120),
+                "path": _safe_text(audio_path, max_chars=_TEXT_PATH),
+                "text": _safe_text(meta.get("text"), max_chars=_TEXT_TITLE),
                 "seconds": meta.get("seconds") if isinstance(meta.get("seconds"), (int, float)) else None,
-                "heard": _safe_text(meta.get("heard"), limit=120) or None,
+                "heard": _safe_text(meta.get("heard"), max_chars=_TEXT_TITLE) or None,
                 "listened": bool(meta.get("listened", False)),
                 "sha256": meta.get("sha256") if isinstance(meta.get("sha256"), str) else None,
             })
 
     points = [
-        {"kind": "russianism", "summary": _safe_text(item, limit=200), "disposition": "open"}
+        {"kind": "russianism", "summary": _safe_text(item, max_chars=_TEXT_PATH), "disposition": "open"}
         for item in russianisms
     ]
     commit = file_commits.get(rel)
-    proved = bool(uk_sha) and len(russianisms) == 0
+    older_err = _check_required_section(data, proof_cfg) or _check_version_too_old(data, proof_cfg)
+    if older_err is not None:
+        proved = False
+        reason = "checked_with_older_check"
+        explanation: str | None = older_err
+    elif russianisms:
+        proved = False
+        reason = f"russianisms:{len(russianisms)}"
+        explanation = f"Dictionary receipt reports {len(russianisms)} unresolved Russianism(s)."
+    elif not uk_sha and proof_cfg.get("section") != "sound":
+        proved = False
+        reason = "missing_ukrainian_sha256"
+        explanation = "Receipt is missing the Ukrainian text digest."
+    else:
+        proved = True
+        reason = None
+        explanation = None
     return {
         "proved": proved,
-        "reason": (
-            f"russianisms:{len(russianisms)}" if russianisms else ("missing_ukrainian_sha256" if not uk_sha else None)
-        ),
+        "has_record": True,
+        "reason": reason,
+        "explanation": explanation,
         "who": [],
         "when": commit["date"] if commit else None,
         "proof": {
@@ -1315,11 +1440,56 @@ def _evaluate_json_field_proof(
 
 
 def _evaluate_github_verdict(
+    proof_cfg: Mapping[str, Any],
+    *,
+    repo_root: Path,
     page_prs: Sequence[int],
+    page_file_prs: set[int],
+    page_rel: str | None,
+    page_file_exists: bool,
+    page_commit: Mapping[str, Any] | None,
     page_key: str,
     verdicts_by_pr: Mapping[int, list[dict[str, Any]]],
     verdicts_by_page: Mapping[str, list[dict[str, Any]]],
+    file_commits: Mapping[str, dict[str, Any]],
 ) -> dict[str, Any]:
+    # Finding 1: an owner step is done ONLY by a record of the owner's yes, never by an agent review verdict.
+    if proof_cfg.get("actor") == "owner":
+        rel = _expand_template(str(proof_cfg.get("path") or ""), kind=page_key.split("/", 1)[0], slug=page_key.split("/", 1)[1]) if proof_cfg.get("path") else None
+        if rel is not None:
+            owner_path = _resolve_under(repo_root, rel)
+            if owner_path is not None and owner_path.is_file():
+                raw_bytes = _read_regular_bytes(owner_path)
+                data = _read_json_file(owner_path)
+                if raw_bytes is not None and isinstance(data, dict) and data.get("owner_approved") is True:
+                    commit = file_commits.get(rel)
+                    return {
+                        "proved": True,
+                        "has_record": True,
+                        "reason": None,
+                        "explanation": None,
+                        "who": ["owner"],
+                        "when": _parse_iso_day(data.get("date")) or (commit["date"] if commit else None),
+                        "proof": {
+                            "kind": "owner_approval",
+                            "path": rel,
+                            "sha256": _sha256_bytes(raw_bytes),
+                            "commit": commit["sha"] if commit else None,
+                            "commit_date": commit["date"] if commit else None,
+                            "pr_number": commit["pr_number"] if commit else None,
+                        },
+                        "verdicts": [],
+                    }
+        return {
+            "proved": False,
+            "has_record": False,
+            "reason": "needs_owner_approval",
+            "explanation": "Needs a record of the owner's yes; an agent review verdict does not count.",
+            "who": [],
+            "when": None,
+            "verdicts": [],
+        }
+
     matched: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
     for row in verdicts_by_page.get(page_key, []):
@@ -1336,34 +1506,110 @@ def _evaluate_github_verdict(
 
     approved = [row for row in matched if row.get("verdict") == "APPROVED"]
     approved.sort(key=lambda r: str(r.get("ts") or ""), reverse=True)
-    if approved:
-        best = approved[0]
-        who = [best["model"]] if isinstance(best.get("model"), str) and best["model"] else []
+    if not approved:
         return {
-            "proved": True,
-            "reason": None,
-            "who": who,
-            "when": best.get("ts"),
-            "proof": {
-                "kind": "github_verdict",
-                "pr": best.get("pr"),
-                "reviewed_sha": best.get("reviewed_sha"),
-                "review_round": best.get("review_round"),
-                "verdict": best.get("verdict"),
-                "task_id": best.get("task_id"),
-            },
+            "proved": False,
+            "has_record": False,
+            "reason": "no_recorded_approval",
+            "explanation": "No approved independent review verdict is recorded.",
+            "who": [],
+            "when": None,
             "verdicts": matched,
         }
+
+    # Finding 3: a verdict counts ONLY if the reviewed PR/head actually contained the page file.
+    if page_rel is not None:
+        if not page_file_exists:
+            return {
+                "proved": False,
+                "has_record": True,
+                "reason": "verdict_without_page_file",
+                "explanation": "The recorded review verdict was for an earlier pull request before the page file existed.",
+                "who": [],
+                "when": approved[0].get("ts"),
+                "verdicts": matched,
+            }
+        page_approved = [row for row in approved if row.get("pr") in page_file_prs]
+        if not page_approved:
+            return {
+                "proved": False,
+                "has_record": True,
+                "reason": "verdict_without_page_file",
+                "explanation": "The recorded review verdict was for a pull request that did not contain the page file.",
+                "who": [],
+                "when": approved[0].get("ts"),
+                "verdicts": matched,
+            }
+        approved = page_approved
+
+    best = approved[0]
+    who = [best["model"]] if isinstance(best.get("model"), str) and best["model"] else []
+
+    # Finding 7: if the page file changed in a later PR/commit after this verdict, the verdict is outdated.
+    if page_commit is not None:
+        page_ts = _parse_utc_ts(page_commit.get("date"))
+        verdict_ts = _parse_utc_ts(best.get("ts"))
+        same_pr = best.get("pr") is not None and page_commit.get("pr_number") == best.get("pr")
+        same_sha = best.get("reviewed_sha") is not None and page_commit.get("sha") == best.get("reviewed_sha")
+        if page_ts is not None and verdict_ts is not None and page_ts > verdict_ts and not same_pr and not same_sha:
+            return {
+                "proved": False,
+                "has_record": True,
+                "reason": "outdated",
+                "explanation": "Outdated: the page file changed after this review verdict.",
+                "who": who,
+                "when": best.get("ts"),
+                "proof": {
+                    "kind": "github_verdict",
+                    "pr": best.get("pr"),
+                    "reviewed_sha": best.get("reviewed_sha"),
+                    "review_round": best.get("review_round"),
+                    "verdict": best.get("verdict"),
+                    "task_id": best.get("task_id"),
+                },
+                "verdicts": matched,
+            }
+
     return {
-        "proved": False,
-        "reason": "no_recorded_approval",
-        "who": [],
-        "when": None,
+        "proved": True,
+        "has_record": True,
+        "reason": None,
+        "explanation": None,
+        "who": who,
+        "when": best.get("ts"),
+        "proof": {
+            "kind": "github_verdict",
+            "pr": best.get("pr"),
+            "reviewed_sha": best.get("reviewed_sha"),
+            "review_round": best.get("review_round"),
+            "verdict": best.get("verdict"),
+            "task_id": best.get("task_id"),
+        },
         "verdicts": matched,
     }
 
 
 # --- Page assembly & snapshot collection -------------------------------------------------------
+
+
+def _extract_ts_string_field(text: str, field_name: str) -> str | None:
+    """Extract a shallowest-indented ``field: 'value'`` or ``field: \"value\"`` property from a TS/JS module."""
+    best: tuple[int, str] | None = None
+    needle = field_name + ":"
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith(needle):
+            continue
+        indent = len(line) - len(stripped)
+        rest = stripped[len(needle) :].lstrip()
+        if len(rest) >= 2 and rest[0] in {"'", '"'}:
+            quote = rest[0]
+            end_idx = rest.find(quote, 1)
+            if end_idx > 1:
+                value = rest[1:end_idx].strip()
+                if value and (best is None or indent < best[0]):
+                    best = (indent, value)
+    return best[1] if best is not None else None
 
 
 def _read_page_meta(
@@ -1372,17 +1618,17 @@ def _read_page_meta(
     *,
     kind: str,
     slug: str,
-) -> tuple[str, bool | None, str | None, str | None]:
-    """Return ``(title, published, published_day, page_rel_path)`` from the page's data file."""
+) -> tuple[str, bool | None, str | None, str | None, bool]:
+    """Return ``(title, published, published_day, page_rel_path, page_file_exists)`` from the page's data file."""
     tmpl = pages_cfg.get("page_file")
     if not isinstance(tmpl, str):
-        return slug, None, None, None
+        return slug, None, None, None, False
     rel = _expand_template(tmpl, kind=kind, slug=slug)
     if rel is None:
-        return slug, None, None, None
+        return slug, None, None, None, False
     path = _resolve_under(repo_root, rel)
     if path is None or not path.is_file():
-        return slug, False, None, rel
+        return slug, False, None, rel, False
 
     title = slug
     published: bool | None = None
@@ -1397,33 +1643,36 @@ def _read_page_meta(
             if isinstance(title_field, str):
                 ok, val = _get_nested_field(data, title_field)
                 if ok and isinstance(val, str) and val.strip():
-                    title = _safe_text(val, limit=180)
-            if isinstance(pub_field, str):
-                if pub_field == "file_exists":
-                    published = True
-                else:
-                    ok, val = _get_nested_field(data, pub_field)
-                    published = bool(val) if ok else False
+                    title = _safe_text(val, max_chars=_TEXT_MEDIUM)
+            if pub_field is None or pub_field == "file_exists":
+                published = True
+            elif isinstance(pub_field, str):
+                ok, val = _get_nested_field(data, pub_field)
+                published = bool(val) if ok else False
             wn = data.get("whats_new")
             if isinstance(wn, dict):
                 published_day = _parse_iso_day(wn.get("date"))
     else:
-        raw = _read_regular_bytes(path, max_bytes=256 * 1024)
+        raw = _read_regular_bytes(path, max_bytes=_MAX_PAGE_SOURCE_BYTES)
         if raw is not None:
             text = raw.decode("utf-8", errors="replace")
             if isinstance(title_regex, str):
                 try:
                     m = re.search(title_regex, text)
                     if m and m.group(1).strip():
-                        title = _safe_text(m.group(1), limit=180)
+                        title = _safe_text(m.group(1), max_chars=_TEXT_MEDIUM)
                 except re.error:
                     pass
-            if pub_field == "file_exists":
+            elif isinstance(title_field, str) and title_field.strip():
+                extracted = _extract_ts_string_field(text, title_field.strip())
+                if extracted:
+                    title = _safe_text(extracted, max_chars=_TEXT_MEDIUM)
+            if pub_field is None or pub_field == "file_exists":
                 published = True
             elif isinstance(pub_field, str):
                 pub_pattern = r"\b" + re.escape(pub_field) + r"\s*:\s*true\b"
                 published = bool(re.search(pub_pattern, text))
-    return title, published, published_day, rel
+    return title, published, published_day, rel, True
 
 
 def _collect_page_paths_and_dirs(
@@ -1528,7 +1777,7 @@ def _resolve_step_prompt(
     if prompt_cfg is None and tutor_sha256 is None:
         return None
     cfg = prompt_cfg or {}
-    name = _safe_text(cfg.get("name"), limit=120) or None
+    name = _safe_text(cfg.get("name"), max_chars=_TEXT_TITLE) or None
     is_private = bool(cfg.get("private", False))
     explicit_sha = cfg.get("sha256") if isinstance(cfg.get("sha256"), str) else None
 
@@ -1664,11 +1913,17 @@ def collect_page_life_snapshot(
 
         for slug in slugs:
             page_key = f"{kind}/{slug}"
-            title, published, published_day, page_rel = _read_page_meta(root, wf["pages"], kind=kind, slug=slug)
+            title, published, published_day, page_rel, page_file_exists = _read_page_meta(
+                root, wf["pages"], kind=kind, slug=slug,
+            )
+            page_commit = file_commits.get(page_rel) if page_rel else None
+            page_file_prs = set(file_prs.get(page_rel, [])) if page_rel else set()
+            if page_commit and isinstance(page_commit.get("pr_number"), int):
+                page_file_prs.add(page_commit["pr_number"])
             if published:
                 published_count += 1
-            if published_day is None and page_rel and page_rel in file_commits:
-                published_day = _parse_iso_day(file_commits[page_rel].get("date"))
+            if published_day is None and page_commit is not None:
+                published_day = _parse_iso_day(page_commit.get("date"))
 
             page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(wf, kind=kind, slug=slug)
             page_pr_set: set[int] = set()
@@ -1759,86 +2014,143 @@ def collect_page_life_snapshot(
                     if ev.get("recordings"):
                         recordings = ev["recordings"]
                 elif pkind == "github_verdict":
-                    ev = _evaluate_github_verdict(page_prs, page_key, verdicts_by_pr, verdicts_by_page)
+                    ev = _evaluate_github_verdict(
+                        proof_cfg,
+                        repo_root=root,
+                        page_prs=page_prs,
+                        page_file_prs=page_file_prs,
+                        page_rel=page_rel,
+                        page_file_exists=page_file_exists,
+                        page_commit=page_commit,
+                        page_key=page_key,
+                        verdicts_by_pr=verdicts_by_pr,
+                        verdicts_by_page=verdicts_by_page,
+                        file_commits=file_commits,
+                    )
                 else:
                     ev = {"proved": False, "reason": f"unsupported_proof_kind:{pkind}"}
+
+                # Finding 7: check steps count only for the page text they checked; a newer page commit marks them outdated.
+                if (
+                    ev.get("proved")
+                    and pkind in {"source_check", "language_check", "teacher_read", "a1_receipt"}
+                    and page_commit is not None
+                ):
+                    proof_obj_tmp = ev.get("proof")
+                    proof_rel_tmp = proof_obj_tmp.get("path") if isinstance(proof_obj_tmp, Mapping) else None
+                    proof_commit = file_commits.get(proof_rel_tmp) if isinstance(proof_rel_tmp, str) else None
+                    if _page_changed_after_proof(page_commit, proof_commit):
+                        ev = {
+                            **ev,
+                            "proved": False,
+                            "has_record": True,
+                            "reason": "outdated",
+                            "explanation": "Outdated: the page file changed after this check was recorded.",
+                        }
                 raw_evals.append(ev)
 
-            proved_by_id = {step["id"]: bool(ev.get("proved")) for step, ev in zip(wf["steps"], raw_evals, strict=True)}
-            # Highest index of any proved step (a published page means everything required before publish was due).
-            last_proved_idx = max((i for i, ev in enumerate(raw_evals) if ev.get("proved")), default=-1)
+            title_by_id = {step["id"]: step["title"] for step in wf["steps"]}
+            # Highest index of any step with an actual valid proof (used to detect skipped earlier steps;
+            # rejected verdicts from an earlier PR do not make downstream steps "missing").
+            last_activity_idx = max(
+                (i for i, ev in enumerate(raw_evals) if ev.get("proved")),
+                default=-1,
+            )
 
             evaluated_steps: list[dict[str, Any]] = []
             sources_collected: list[dict[str, Any]] = []
             seen_sources: set[str] = set()
             missing_steps: list[str] = []
+            invalid_steps: list[str] = []
             done_count = 0
-            unknown_count = 0
+            not_yet_count = 0
+            next_count = 0
             step_dates: list[str] = []
+            status_by_id: dict[str, str] = {}
 
             for idx, (step, ev) in enumerate(zip(wf["steps"], raw_evals, strict=True)):
                 sid = step["id"]
                 proved = bool(ev.get("proved"))
+                has_record = bool(ev.get("has_record", False))
                 needs = step["needs"]
-                needs_done = all(proved_by_id.get(n, False) for n in needs)
-                later_done = last_proved_idx > idx
+                unmet_needs = [title_by_id[n] for n in needs if status_by_id.get(n) != "done"]
+                needs_done = len(unmet_needs) == 0
+                later_active = last_activity_idx > idx
                 in_waiting = bool(ev.get("in_waiting_list", False))
-                req_since = step.get("required_since")
-                predates = bool(
-                    req_since
-                    and published_day
-                    and published_day < req_since
-                    and not step["required_for_publish"]
-                    and not in_waiting
-                )
 
+                explanation: str | None = ev.get("explanation") if isinstance(ev.get("explanation"), str) else None
                 if proved:
-                    status = "done"
-                    reason = None
-                    done_count += 1
+                    if needs_done:
+                        status = "done"
+                        reason = None
+                        explanation = None
+                        done_count += 1
+                    else:
+                        # Finding 4: later step done while earlier needed step is missing -> "does not count" ("too early").
+                        status = "does not count"
+                        reason = "too_early"
+                        explanation = f"Too early: completed before required earlier step(s) ({', '.join(unmet_needs)}) were done."
+                        invalid_steps.append(sid)
+                        missing_by_step[sid] += 1
+                elif has_record:
+                    # A record/verdict exists but failed validity (outdated, older check, open faults, wrong PR).
+                    status = "does not count"
+                    reason = ev.get("reason") or "invalid_record"
+                    if not explanation:
+                        explanation = f"Recorded proof does not count ({reason})."
+                    invalid_steps.append(sid)
+                    missing_by_step[sid] += 1
                 else:
-                    is_due = (
-                        in_waiting
-                        or (published is True and step["required_for_publish"] and not predates)
-                        or (needs_done and not predates)
-                        or (later_done and step["required_for_publish"] and not predates)
+                    bypassed = in_waiting or (published is True and step["required_for_publish"]) or (
+                        later_active and step["required_for_publish"]
                     )
-                    if is_due:
+                    if bypassed:
                         status = "missing"
                         reason = ev.get("reason") or "proof_file_missing"
+                        if not explanation:
+                            explanation = (
+                                "Waiting on the pre-check list before teacher reading is recorded."
+                                if in_waiting
+                                else "Required step has no recorded proof yet."
+                            )
                         missing_steps.append(sid)
                         missing_by_step[sid] += 1
+                    elif needs_done:
+                        status = "next"
+                        reason = None
+                        explanation = "Ready to run now; all earlier steps are done."
+                        next_count += 1
                     else:
-                        status = "unknown"
-                        reason = (
-                            "predates_requirement"
-                            if predates
-                            else ("waiting_for_prerequisites" if not needs_done else (ev.get("reason") or "not_proved"))
-                        )
-                        unknown_count += 1
+                        status = "not yet"
+                        reason = "waiting_for_prerequisites"
+                        explanation = f"Waiting for earlier step(s): {', '.join(unmet_needs)}."
+                        not_yet_count += 1
+
+                status_by_id[sid] = status
 
                 # Match tasks specifically tied to this step's proof path or PR.
                 proof_obj = ev.get("proof") if isinstance(ev.get("proof"), dict) else None
                 step_path = proof_obj.get("path") if proof_obj else ev.get("expected_path")
                 step_pr = proof_obj.get("pr_number") if proof_obj else (proof_obj.get("pr") if proof_obj else None)
+                pkind = step["proof"]["kind"]
+                is_writer_step = pkind in {"file", "json_field", "language_check", "a1_receipt"}
                 step_tasks = [
                     t for t in public_tasks
-                    if (step_path and step_path in (t.get("owned_paths") or []))
-                    or (isinstance(step_pr, int) and step_pr in (t.get("prs") or []))
+                    if (
+                        (step_path and step_path in (t.get("owned_paths") or []))
+                        or (isinstance(step_pr, int) and step_pr in (t.get("prs") or []))
+                    )
+                    and (not is_writer_step or t.get("mode") != "read-only")
                 ]
 
+                # Finding 5: read-only tasks NEVER made a file; if writer is unknown, leave who=[] and say so.
                 who = list(ev.get("who") or [])
-                if not who:
-                    pkind = step["proof"]["kind"]
-                    preferred_tasks = (
-                        [t for t in step_tasks if t.get("mode") != "read-only"]
-                        if pkind in {"file", "json_field", "language_check", "a1_receipt"}
-                        else step_tasks
-                    ) or step_tasks
-                    for t in preferred_tasks:
+                if not who and pkind != "github_verdict":
+                    for t in step_tasks:
                         m = t.get("model")
                         if isinstance(m, str) and m and m not in who:
                             who.append(m)
+                who_unknown = (status in {"done", "does not count"}) and len(who) == 0
 
                 when = ev.get("when")
                 if not when and step_tasks:
@@ -1881,7 +2193,10 @@ def collect_page_life_snapshot(
                     "needs": needs,
                     "status": status,
                     "reason": reason,
+                    "explanation": explanation,
                     "who": who,
+                    "who_unknown": who_unknown,
+                    "who_note": "Writer not recorded in available task history" if who_unknown else None,
                     "when": when,
                     "proof": proof_obj,
                     "prompt": prompt_info,
@@ -1891,18 +2206,14 @@ def collect_page_life_snapshot(
                     "tasks": step_tasks,
                 })
 
-            if missing_steps:
+            attention_steps = [*missing_steps, *invalid_steps]
+            if attention_steps:
                 missing_pages_count += 1
 
-            first_missing_title = next(
-                (s["title"] for s in evaluated_steps if s["status"] == "missing"),
+            waiting_for = next(
+                (s["title"] for s in evaluated_steps if s["status"] in {"missing", "does not count", "next"}),
                 None,
             )
-            first_unknown_title = next(
-                (s["title"] for s in evaluated_steps if s["status"] == "unknown"),
-                None,
-            )
-            waiting_for = first_missing_title or first_unknown_title
 
             pull_requests = [
                 {
@@ -1925,9 +2236,13 @@ def collect_page_life_snapshot(
                 "workflow_sha256": wf["workflow_sha256"],
                 "done_count": done_count,
                 "missing_count": len(missing_steps),
-                "unknown_count": unknown_count,
+                "invalid_count": len(invalid_steps),
+                "next_count": next_count,
+                "not_yet_count": not_yet_count,
                 "total_steps": len(evaluated_steps),
                 "missing_steps": missing_steps,
+                "invalid_steps": invalid_steps,
+                "attention_steps": attention_steps,
                 "waiting_for": waiting_for,
                 "last_updated": max(step_dates) if step_dates else None,
                 "steps": evaluated_steps,
@@ -1974,12 +2289,12 @@ def collect_page_life_snapshot(
 
 
 def _page_sort_key(page: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Missing steps first, then published pages missing steps, then kind and slug."""
-    missing_count = int(page.get("missing_count") or 0)
+    """Pages with missing or invalid steps first, then published pages, then kind and slug."""
+    attention_count = int(page.get("missing_count") or 0) + int(page.get("invalid_count") or 0)
     published = 0 if page.get("published") else 1
     return (
-        0 if missing_count > 0 else 1,
-        -missing_count,
+        0 if attention_count > 0 else 1,
+        -attention_count,
         published,
         str(page.get("kind") or ""),
         str(page.get("slug") or ""),
@@ -2007,11 +2322,13 @@ def project_list_response(
         if kind is not None and page.get("kind") != kind:
             continue
         missing_steps = list(page.get("missing_steps") or [])
+        invalid_steps = list(page.get("invalid_steps") or [])
+        attention_steps = list(page.get("attention_steps") or [*missing_steps, *invalid_steps])
         if missing is not None:
             if missing in {"any", "true", "1"}:
-                if not missing_steps:
+                if not attention_steps:
                     continue
-            elif missing not in missing_steps:
+            elif missing not in attention_steps:
                 continue
         filtered.append({
             "kind": page.get("kind"),
@@ -2022,9 +2339,13 @@ def project_list_response(
             "published": page.get("published"),
             "done_count": page.get("done_count"),
             "missing_count": page.get("missing_count"),
-            "unknown_count": page.get("unknown_count"),
+            "invalid_count": page.get("invalid_count"),
+            "next_count": page.get("next_count"),
+            "not_yet_count": page.get("not_yet_count"),
             "total_steps": page.get("total_steps"),
             "missing_steps": missing_steps,
+            "invalid_steps": invalid_steps,
+            "attention_steps": attention_steps,
             "waiting_for": page.get("waiting_for"),
             "last_updated": page.get("last_updated"),
             "steps": [
@@ -2034,7 +2355,10 @@ def project_list_response(
                     "required_for_publish": s.get("required_for_publish"),
                     "status": s.get("status"),
                     "reason": s.get("reason"),
+                    "explanation": s.get("explanation"),
                     "who": s.get("who") or [],
+                    "who_unknown": bool(s.get("who_unknown", False)),
+                    "who_note": s.get("who_note"),
                     "when": s.get("when"),
                 }
                 for s in (page.get("steps") or [])
@@ -2056,7 +2380,9 @@ def project_list_response(
         "filters": {"kind": kind, "missing": missing},
         "kinds": list(snapshot.get("kinds") or []),
         "total_pages": len(filtered),
-        "pages_with_missing": sum(1 for p in filtered if (p.get("missing_count") or 0) > 0),
+        "pages_with_missing": sum(
+            1 for p in filtered if (p.get("missing_count") or 0) + (p.get("invalid_count") or 0) > 0
+        ),
         "pages": filtered,
         "workflow_errors": list(snapshot.get("workflow_errors") or []),
     }

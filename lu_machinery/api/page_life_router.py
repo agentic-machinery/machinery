@@ -27,8 +27,9 @@ from lu_machinery.api.state_helpers import (
 
 router = APIRouter(tags=["state"])
 
-REFRESH_SECONDS = 180.0
+REFRESH_SECONDS = page_life.REFRESH_SECONDS
 STALE_AFTER_SECONDS = page_life.DEFAULT_STALE_AFTER_S
+_RETRY_AFTER_HEADER = str(page_life._RETRY_AFTER_S)
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -62,7 +63,8 @@ def warm_page_life(ctx: MonitorContext, *, force: bool = False) -> dict[str, Any
         cache_set(key, fresh)
         return fresh
     result = cache_get_or_compute(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
-    assert isinstance(result, dict)
+    if not isinstance(result, dict):
+        raise TypeError("page_life snapshot must be a dict")
     return result
 
 
@@ -142,7 +144,7 @@ async def get_page_v1(
     if stored is None:
         headers = {
             **_NO_STORE,
-            "Retry-After": "3",
+            "Retry-After": _RETRY_AFTER_HEADER,
             **panel_values.snapshot_headers(None, STALE_AFTER_SECONDS, unavailable=True),
         }
         return JSONResponse(
