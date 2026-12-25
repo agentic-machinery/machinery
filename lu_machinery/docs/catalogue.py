@@ -1789,9 +1789,9 @@ def _workflow_tables_command(args: argparse.Namespace) -> int:
     from lu_machinery.docs import policy
 
     repo = toplevel(args.repo)
-    head = policy.Tree.resolve(repo, 'HEAD')
+    index = policy.Tree.index(repo)
     try:
-        result = policy.write_tables(repo, head, check_only=not args.write)
+        result = policy.write_tables(repo, index, check_only=not args.write)
     except ValueError as exc:
         if args.json:
             print(json.dumps({'error': str(exc)}, sort_keys=True))

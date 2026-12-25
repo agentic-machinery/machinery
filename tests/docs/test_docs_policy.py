@@ -346,12 +346,48 @@ def test_workflow_table_write_updates_multiple_blocks_and_refuses_prepublish_pro
     assert out == {"kind": "bio", "updated": ["manual.md"], "unchanged": []}
     commit(repo)
     prepared_check(repo, capsys, 0)
-    # Post-publication step reusing a pre-publication file proof is refused.
+    # Post-publication step reusing a pre-publication file proof (via path or paths) is refused.
     bad_flow = json.loads((repo / second_flow).read_text())
     bad_flow["workflow_file"] = second_flow
     bad_flow["steps"][1]["proof"]["path"] = "bio/{slug}.md"
     with pytest.raises(ValueError, match="post-publication"):
         policy.check_table(policy.table(bad_flow), "manual.md", bad_flow)
+    bad_flow["steps"][0]["proof"] = {"kind": "file", "paths": ["bio/{slug}.md"]}
+    bad_flow["steps"][1]["proof"] = {"kind": "file", "paths": ["bio/{slug}.md"]}
+    with pytest.raises(ValueError, match="post-publication"):
+        policy.check_table(policy.table(bad_flow), "manual.md", bad_flow)
+    # Extra orphan END marker after a valid table is refused (F6).
+    valid_text = (repo / "manual.md").read_text() + "\n| stale | row |\n<!-- END GENERATED: workflow-steps -->\n"
+    with pytest.raises(ValueError, match="Regenerate"):
+        policy.check_table(valid_text, "manual.md", json.loads((repo / second_flow).read_text()) | {"workflow_file": second_flow})
+
+
+def test_workflow_table_write_reads_staged_workflow_and_preserves_crlf(repo, capsys):
+    """Defect class (F4/F5): --write ignores staged workflow edits or disagrees with catalogue check on CRLF files."""
+    from lu_machinery.docs import catalogue
+
+    configure(repo, tables={"guide": ["manual.md"]})
+    (repo / "manual.md").write_bytes(
+        f'<!-- BEGIN GENERATED: workflow-steps src="{FLOW}" -->\r\nstale\r\n<!-- END GENERATED: workflow-steps -->\r\n'.encode()
+    )
+    commit(repo)
+    assert policy.main(["--repo", str(repo), "--table", "guide", "--write", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["updated"] == ["manual.md"]
+    assert b"\r\n" in (repo / "manual.md").read_bytes()
+    git(repo, "add", "manual.md")
+    assert catalogue.workflow_table_errors(repo, catalogue.index_entries(repo)) == []
+    # Stage a workflow title change without committing: --write must read from Git's index.
+    flow = json.loads((repo / FLOW).read_text())
+    flow["steps"][0]["title"] = "Write draft"
+    write(repo, FLOW, flow)
+    git(repo, "add", FLOW)
+    assert catalogue.main(["workflow-tables", "--repo", str(repo), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["updated"] == ["manual.md"]
+    assert policy.main(["--repo", str(repo), "--table", "guide", "--write", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["updated"] == ["manual.md"]
+    assert "Write draft" in (repo / "manual.md").read_text()
+    git(repo, "add", "manual.md")
+    assert catalogue.workflow_table_errors(repo, catalogue.index_entries(repo)) == []
 
 
 def test_catalogue_workflow_table_errors_and_cli_write_detect_index_drift(repo, capsys):
@@ -393,6 +429,12 @@ def test_outright_retirement_of_mapped_file_requires_decision_or_confirmed_doc_i
     git(repo, "reset", "--hard", "-q", "base")
     configure(repo, mappings={})
     commit(repo, "drop mapping\n\nDoc-Impact: none (do not want mapping)")
+    assert "mappings:app.py:manual.md" in str(check(repo, capsys)["errors"])
+    # Renaming app.py and dropping its mapping is refused even with Doc-Impact: none (F2).
+    git(repo, "reset", "--hard", "-q", "base")
+    (repo / "app.py").rename(repo / "app2.py")
+    configure(repo, mappings={})
+    commit(repo, "rename app\n\nDoc-Impact: none (renamed the module)")
     assert "mappings:app.py:manual.md" in str(check(repo, capsys)["errors"])
 
 
@@ -507,6 +549,9 @@ def test_deletion_or_directory_mapping_cannot_hide_a_touched_old_package(repo, c
     ("Run it.\n\nLast verified: 2026-12-01", "Last verified: 2026-12-01\n\nRun it."),
     ("First.\n\nSecond.\n\nLast verified: 2026-12-01", "First.\n\nLast verified: 2026-12-01\n\nSecond. 2026-12-25"),
     ("- Pending\n- Pending", "- Pending 2026-12-25\n- Pending"),
+    ("- A\n- A\n- A\n- A", "- A\n- A 2026-12-25\n- A\n- A"),
+    ("Build\n\nChecked 1 May\n\nPending\n\nBuild\n\nPending",
+     "Build\n\nChecked 1 May\n\nPending 2026-12-25\n\nBuild\n\nPending"),
     ("| item | state |\n|---|---|\n| a | Not verified |\n| b | Not verified |",
      "| item | state |\n|---|---|\n| a | Not verified 2026-12-25 |\n| b | Not verified |"),
     ("Run it.\n\nChecked 2026-01-01\n\nRun it.", "Run it. 2026-12-25\n\nChecked 2026-01-01\n\nRun it."),
@@ -515,6 +560,19 @@ def test_deletion_or_directory_mapping_cannot_hide_a_touched_old_package(repo, c
 def test_every_date_edit_from_six_reviews_requires_doc_impact_line(before, after):
     """Defect class: date-only edit in any form, container, or repeated plain block counts without Doc-Impact."""
     assert not policy.has_substantive_block_change(policy.blocks(before), policy.blocks(after))
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("Last verified: 2026-01-01\n\nRun it.",
+     "Last verified: 2026-12-25\n\nRun it.\n\nStop the server before you upgrade."),
+    ("Last verified: 2026-01-01\n\nRun it.\n\nUse --fast.",
+     "Last verified: 2026-12-25\n\nRun it."),
+    ("Listen on port 80.\n\nRun it.",
+     "Listen on port 81.\n\nRun it.\n\nRestart workers after editing."),
+])
+def test_plain_addition_or_deletion_counts_alongside_dated_block_edit(before, after):
+    """Defect class (F1): refreshing a dated block falsely rejects an accompanying plain-block addition or deletion."""
+    assert policy.has_substantive_block_change(policy.blocks(before), policy.blocks(after))
 
 
 def test_date_only_edit_cli_refusal_names_doc_impact_line(repo, capsys):

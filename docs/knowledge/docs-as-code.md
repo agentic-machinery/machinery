@@ -91,8 +91,10 @@ document may hold separate marked blocks for multiple workflows), then run:
 
 Omit `--write` on `policy --table guide` to print the generated block to
 stdout, or run `catalogue check` to verify every declared table in Git's
-index against its local workflow JSON. The phase column separates proof
-before publication from the later check of the live page; a post-publication
-step cannot reuse a pre-publication proof file. A changed or missing table
-fails. Keep required steps out of sections that describe optional or skipped
-work.
+index against its local workflow JSON. Both `--write` and `catalogue
+workflow-tables` read `docs/knowledge/docs-as-code.yaml` and
+`plans/workflow/<kind>.json` from Git's index (stage workflow edits first).
+The phase column separates proof before publication from the later check of
+the live page; a post-publication step cannot reuse a pre-publication proof
+file. A changed or missing table fails. Keep required steps out of sections
+that describe optional or skipped work.
