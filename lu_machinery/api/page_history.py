@@ -402,8 +402,8 @@ def _links(provenance: str | None, text: str, parties: Sequence[str], pages: Col
     links = {match[0]: "named_in_text" for match in _PAGE_IN_TEXT.finditer(text) if match[0] in pages}
     links |= {page: "task" for party in parties for page in pages_of_task.get(party, ())}
     try:
-        label = json.loads(provenance or "{}").get("Page")
-    except (ValueError, AttributeError):
+        label = json_depth.loads(provenance or "{}", max_depth=_MAX_JSON_DEPTH).get("Page")
+    except (ValueError, AttributeError, RecursionError):
         label = None
     if isinstance(label, str) and _PAGE.fullmatch(label):
         links[label] = "page_label"
