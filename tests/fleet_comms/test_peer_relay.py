@@ -1914,3 +1914,90 @@ def test_a_page_a_worker_names_itself_is_refused_where_it_cannot_be_sent(plane, 
                  "--idempotency-key", "k", "--page", "bio/oleksa-dovbush"]) == EXIT_ERROR
     refused = capsys.readouterr()
     assert ssh == [] and refused.out == "" and f"a {'read-only worker may send' if broker else 'placed worker'}" in refused.err
+
+
+def test_placed_class_reaches_the_same_ledger_and_keeps_local_label_refusals(tasks, tmp_path, monkeypatch, capsys):
+    """A placed author loses the defect class or can relabel a finding disallowed by the recorder."""
+    from lu_machinery.api import model_stats_rows as rows
+    from lu_machinery.dispatcher import git, ownership
+    from lu_machinery.orchestration import fleet_repos, pr_ownership
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.review.test_review_to_lint_class import _write_review_task
+
+    repository, head, nonce = "example/machinery", "b" * 40, "a" * 32
+    tasks(TASK, run_nonce=nonce, repo="machinery", repository=repository, worktree_branch="feature/test")
+    root = tmp_path / "tasks"
+    _write_review_task(root, "review", head=head, repository=repository)
+    child = root / "review.json"
+    child.write_text(json.dumps({
+        **json.loads(child.read_text()), "run_nonce": "e" * 32, "pr": 17, "require_review_verdict": True,
+        "parent_task_id": TASK, "parent_run_nonce": nonce,
+    }))
+    rows.record_publications(tmp_path, [rows.publication(
+        task_id="review", repository=repository, pr=17, head=head, verdict="CHANGES_REQUESTED",
+        published_at=datetime.now(UTC).isoformat(),
+    )])
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, repository))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=repository))
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **kw: {
+        "number": 17, "headRefOid": head, "headRefName": "feature/test", "state": "OPEN", "isCrossRepository": False,
+    })
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(root))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)
+    monkeypatch.setattr(peer_relay, "task_scope", lambda *args: {"run_nonce": nonce})
+
+    def remote(alias, fields, body):
+        with monkeypatch.context() as server:
+            server.delenv(ownership.PLACED_WORKTREE_ENV)
+            server.delenv(peer_relay.RELAY_ENV)
+            code, out, err = serve(json.dumps(fields), body.encode())
+        return subprocess.CompletedProcess([], code, out.encode(), err.encode())
+
+    monkeypatch.setattr(peer_relay, "_ssh", remote)
+    base = ["--task-id", "review", "--pr", "17", "--finding-class", "stale_state-2"]
+
+    def invoke(args):
+        code = recorder.finding_outcome_main([*base, *args])
+        return code, capsys.readouterr().out
+
+    for args in (["--label", "fixed"], ["--finding", "F1", "--label", "wrong"]):
+        placed = invoke(args)
+        with monkeypatch.context() as local:
+            local.delenv(ownership.PLACED_WORKTREE_ENV)
+            assert placed == invoke(args) and placed[0] == 1
+    code, out = invoke(["--finding", "F1", "--label", "fixed"])
+    assert code == 0, out
+    assert json.loads(out)["finding_class"] == "stale_state-2"
+    [label] = (tmp_path / rows.ROWS_DIR / rows.OUTCOMES_FILE).read_text().splitlines()
+    assert (json.loads(label)["finding_class"], json.loads(label)["recorded_by"]) == ("stale_state-2", TASK)
+    base[-1] = "another-kind"
+    assert invoke(["--finding", "F1", "--label", "fixed"])[0] == 1
+
+
+def test_old_authority_refuses_class_without_retrying_an_untyped_label(monkeypatch, capsys, tmp_path):
+    """Retrying without the class would permanently bind the finding to an untyped first label."""
+    from lu_machinery.dispatcher import ownership
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    calls = []
+
+    def old_server(alias, request, body):
+        calls.append(request)
+        # A closed request schema refuses any unfamiliar field.
+        if "finding_class" in request:
+            return subprocess.CompletedProcess([], 3, b'{"error":"relay_request_invalid","content_included":false}', b"")
+        pytest.fail("the old authority received a write without its class")
+
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)
+    monkeypatch.setattr(peer_relay, "task_scope", lambda *args: {"run_nonce": "a" * 32})
+    monkeypatch.setattr(peer_relay, "_ssh", old_server)
+    assert recorder.finding_outcome_main([
+        "--task-id", "review", "--pr", "17", "--finding", "F1", "--label", "fixed", "--finding-class", "stale_state",
+    ]) == 3
+    assert len(calls) == 1 and calls[0]["finding_class"] == "stale_state"
+    refused = capsys.readouterr()
+    assert json.loads(refused.out)["error"] == "relay_request_invalid"
+    assert "--finding-class" in refused.err
