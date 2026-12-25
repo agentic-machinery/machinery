@@ -81,7 +81,10 @@ def listed_task_store(root: Path) -> Iterator[tuple[_Listed, dict[Path, OSError]
     a move was going on.
 
     In the middle of a move a record has neither name. This takes ``task_archive_lock``, but never waits for it, and
-    gives it back before the caller reads a record. Until then a name can go away, or go to a newer record.
+    gives it back before the caller reads a record. After that a name can go away, or go to a newer record.
+
+    Known limit, accepted in #3500: a record that is moved or replaced in just that instant can be missing from one
+    reading, or make it keep its last rows. The page is read again every few seconds, and the next reading is right.
     """
     from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES, ARCHIVE_DIR_NAME
 
