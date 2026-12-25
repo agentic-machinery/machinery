@@ -320,9 +320,12 @@ def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_pat
 
     now = time.time()
 
-    def pool(read_ago: float, **forecast: Any) -> dict[str, Any]:
-        stamp = datetime.fromtimestamp(now - read_ago, tz=UTC).isoformat().replace("+00:00", "Z")
-        return {"status": "cool", "pace_reason": "runs_out_before_reset", "meter_read_at": stamp, "spend_allowed": True,
+    def at(seconds: float) -> str:
+        return datetime.fromtimestamp(now + seconds, tz=UTC).isoformat().replace("+00:00", "Z")
+
+    def pool(read_ago: float, resets_in: float = 9e4, **forecast: Any) -> dict[str, Any]:
+        return {"status": "cool", "pace_reason": "runs_out_before_reset", "meter_read_at": at(-read_ago), "spend_allowed": True,
+                "weekly_resets_at": at(resets_in), "drain_deadline_at": at(-15),
                 "burn_pct_per_hour": 4.5, "projected_left_at_target_pct": 0.0, "runs_out_at": "2030-01-02T00:00:00Z",
                 "runs_out_in_s": 3600, "unspent_headroom": forecast}
 
@@ -330,6 +333,7 @@ def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_pat
                                        runs_out_at="2030-01-02T00:00:00Z", short_s=7200.0, ends_with="reset")
     budget = {"pools": {
         "claude:a": pool(10, **measured), "claude:b": pool(subscriptions.STALE_AFTER_S + 60, **measured),
+        "agy:gemini": pool(10, -15, **measured), "agy:gemini:b": pool(10, **{**measured, "ends_with": "plan"}),
         "codex:b": pool(10, status="red", reason="unspent_urgent", projected_left_pct=81, resets_in_s=9e4),
     }}
     ctx = fixture_context(tmp_path)
@@ -340,11 +344,14 @@ def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_pat
     with _snapshot_client(ctx) as client:
         pools = client.get("/api/state/routing-budget").json()["pools"]
     assert pools["claude:a"]["unspent_headroom"] == measured
-    assert pools["claude:a"]["runs_out_at"] == "2030-01-02T00:00:00Z"
-    for name, reason in (("claude:b", "stale"), ("codex:b", "recent_use_unknown")):
+    assert (pools["claude:a"]["runs_out_at"], pools["claude:a"]["pace_reason"]) == (
+        "2030-01-02T00:00:00Z", "runs_out_before_reset")
+    for name, reason in (("claude:b", "stale"), ("codex:b", "recent_use_unknown"), ("agy:gemini", "reset_passed"),
+                         ("agy:gemini:b", "stale")):
         forecast = pools[name]["unspent_headroom"]
         assert (forecast["status"], forecast["reason"], forecast["projected_left_pct"]) == ("unknown", reason, None)
-        assert pools[name]["runs_out_at"] is None
+        assert pools[name]["runs_out_at"] is None and pools[name]["pace_reason"] == (
+            "too_early_in_window" if reason == "recent_use_unknown" else "stale_reading")
 
 
 def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:

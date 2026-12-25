@@ -29,6 +29,7 @@ from lu_machinery.api import (
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.route_contracts import contract_for_route
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.dispatcher import pool_pace
 
 _NOW = datetime(2026, 12, 18, 20, 0, tzinfo=UTC)
 _PROCESS_READINGS = subscriptions.READINGS
@@ -1265,6 +1266,8 @@ assert.match(staleOut, /Stale reading/);
 assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|28 % is left over|used up on 19 Dec|-0\.52 pp\/h|\+0\.33 pp\/h|drop 2 workers|\+2 workers|0 running/);
 assert.match(staleOut, /pace-headroom is-unknown">headroom unknown<\/span>/);
 assert.doesNotMatch(staleOut, /pace-5h-fill/);
+// A plan that cannot be used is no meter figure: it stays named while the reading is old.
+assert.match(staleOut, /plan not used: the plan&#39;s deadline has passed/);
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(js_path), str(index_path)],
@@ -1659,6 +1662,62 @@ def test_a_kept_reading_is_judged_by_its_own_hours():
     after, _row = _reset_by_hand(_NOW, 95.0, anchor, readings, age_s=300)
     assert before["burn_pct_per_hour"] == pytest.approx(3.0)
     assert after == before
+
+
+def test_a_kept_reading_keeps_the_reset_before_it_when_a_second_one_follows():
+    """Defect class: a second reset hides the first, and a drain deadline that the first one ended holds again.
+
+    The even line then runs to that deadline, and the dispatcher starts work that should wait.
+    """
+    anchor, first = _NOW + timedelta(days=3), _NOW - timedelta(hours=2)
+    plan = subscriptions._parse_drain_plan({"window_resets_at": _iso(anchor), "deadline": _iso(_NOW + timedelta(hours=6)),
+                                            "after": _iso(_NOW - timedelta(days=3))}, "claude:a")
+    readings = subscriptions.PaceReadings(lambda _pool: [(90.0, anchor, first - timedelta(hours=1)), (1.0, anchor, first)])
+
+    def judged():
+        verdict, _row = _reset_by_hand(_NOW, 15.0, anchor, readings, age_s=300, plans={"claude:a": plan})
+        return verdict, pool_pace.line(verdict, _NOW)
+
+    before = judged()
+    readings.observe("claude:a", 0.0, anchor, _NOW)
+    assert before[0]["window_started_at"] == _iso(first) and before[0]["drain_deadline_at"] is None
+    assert judged() == before
+
+
+def test_an_account_at_its_cap_is_used_up_without_a_reset_time():
+    """Defect class: the first page pairs "used up" with an unknown status when the provider omits the reset."""
+    row = {"account": "Claude a", "reading": {"status": "fresh", "read_at": _iso(_NOW), "age_s": 0},
+           "weekly": {"status": "ok", "used_pct": 100.0, "resets_at": None, "reset_passed": False}}
+    snapshot = {"generated_at": _iso(_NOW), "providers": [{"provider": "claude", "accounts": [row]}]}
+    pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snapshot, config=subscriptions.read_pace_config(), logins={})
+    shown = next(item for item in pace["accounts"] if item["pool"] == "claude:a")
+    assert (shown["exhausted"], shown["status"], shown["forecast"]) == (True, "runs_dry", "used up")
+    assert (shown["resets_at"], shown["runs_out_before_reset_s"]) == (None, None)
+
+
+@pytest.mark.parametrize(("read_ago", "reset_in", "deadline_in", "reason"), [
+    (60, 600, 600, None), (60, -15, -15, "reset_passed"), (60, 9000, -15, "stale_reading"), (960, 9000, 9000, "stale_reading"),
+])
+def test_a_stored_pace_row_loses_its_forecast_when_the_forecast_is_over(read_ago, reset_in, deadline_in, reason):
+    """Defect class: a copy stored just before the reset promises "85 % is left over at the reset" after it."""
+    now = _NOW.timestamp()
+
+    def at(seconds):
+        return _iso(_NOW + timedelta(seconds=seconds))
+
+    row = {"pool": "claude:a", "status": "leaves_unused", "status_reason": "unspent_headroom", "projected_unused_pct": 85,
+           "forecast": "used 14 %, at this speed 85 % is left over at the reset", "used_pct": 14.0,
+           "reading": {"status": "fresh", "read_at": at(-read_ago)}, "resets_at": at(reset_in), "deadline_at": at(deadline_in)}
+    spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["state:pace:v1"]
+    record = SimpleNamespace(body=json.dumps({"accounts": [row]}).encode(), etag="stored", collected_at=now - 30)
+    body, _etag, stale = snapshot_store._apply_dynamic_aging(spec, record, 30.0, {}, now)
+    served = json.loads(body)["accounts"][0]
+    assert stale is False
+    if reason is None:
+        assert served == row
+    else:
+        assert (served["status"], served["status_reason"], served["projected_unused_pct"]) == ("unknown", reason, None)
+        assert served["forecast"].startswith("no forecast: ")
 
 
 def test_the_speed_is_that_of_the_last_hours_not_of_the_week():

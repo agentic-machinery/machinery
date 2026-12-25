@@ -4390,15 +4390,12 @@ def compute_account_pace(
                 ):
                     reported_recent_avg_workers = recent_avg_workers
 
-            if reset_dt is None or deadline_dt is None or reset_passed:
-                status = "unknown"
-                status_reason = "reset_passed" if reset_passed else "reset_unknown"
-            elif forecast["reason"] == "weekly_used_up":
+            if forecast["reason"] == "weekly_used_up" and not reset_passed:
                 exhausted = True
                 projected_at_reset_pct = 100.0
                 projected_unused_pct = 0.0
                 runs_out_at = read_at_iso
-                runs_out_before_reset_s = max(0, deadline_in_s or 0)
+                runs_out_before_reset_s = None if deadline_in_s is None else max(0, deadline_in_s)
                 status = "runs_dry"
                 status_reason = "weekly_used_up"
                 headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
@@ -4411,6 +4408,9 @@ def compute_account_pace(
                     runs_dry=True,
                     fresh=True,
                 )
+            elif reset_dt is None or deadline_dt is None or reset_passed:
+                status = "unknown"
+                status_reason = "reset_passed" if reset_passed else "reset_unknown"
             elif burn_pp_per_h is None or forecast.get("status") == "unknown":
                 status = "unknown"
                 status_reason = str(forecast.get("reason") or "recent_use_unknown")

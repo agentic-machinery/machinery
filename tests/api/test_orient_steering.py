@@ -210,6 +210,12 @@ def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_
         runs_out_at="2026-12-25T18:00:00Z", short_s=7200.0, ends_with="reset")
     text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
     assert f"{rows[0]['pool']}=runs_out(used up 2026-12-25T18:00Z, " in text
+    # Defect class: an account at its cap reads as a projection, and the short text gives no reason for "unknown".
+    rows[0]["unspent_headroom"] = subscriptions._headroom("runs_out", "weekly_used_up", 0, 3600.0, used_pct=100.0)
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert f"{rows[0]['pool']}=runs_out(used up, " in text
+    short = "\n".join(orient_steering._lines(packet, detail=0, profile="cto"))
+    assert f"{rows[0]['pool']}=runs_out(used up/" in short and "codex:b=unknown(? " in short
 
     active["live_by_server"] = None
     packet = orient_steering.build_packet(ctx, now=_NOW)

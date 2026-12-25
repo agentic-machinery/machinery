@@ -1373,9 +1373,9 @@ class PaceReadings:
     def __init__(self, history: Callable[[str], Iterable[tuple[float, datetime, datetime]]] | None = None) -> None:
         self._history = history
         self._lock = threading.Lock()
-        # pool -> (used percent, reset, read time, early reset (its read time and used percent) or None,
+        # pool -> (used percent, reset, read time, this window's early resets (read time and used percent of each),
         #          first read of this window)
-        self._windows: dict[str, tuple[float, datetime, datetime, tuple[datetime, float] | None, datetime]] = {}
+        self._windows: dict[str, tuple[float, datetime, datetime, tuple[tuple[datetime, float], ...], datetime]] = {}
         # pool -> (read time, used percent, reset) of the last hours, oldest first
         self._recent: dict[str, list[tuple[datetime, float, datetime]]] = {}
         # pool -> its cycle end and (balance, read time) of the last hours, oldest first, since a renewal or top-up
@@ -1444,7 +1444,8 @@ class PaceReadings:
     ) -> tuple[tuple[datetime, float] | None, datetime]:
         """Take one reading of the pool's window: its early reset, if one was seen, and its first read."""
         last = self._windows.get(pool)
-        started, first_seen = None, read_at
+        resets: tuple[tuple[datetime, float], ...] = ()
+        first_seen = read_at
         same = last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S
         if last is None or read_at > last[2]:
             # Twice the span: a reading that is judged again later still finds its own last hours.
@@ -1452,12 +1453,13 @@ class PaceReadings:
                                   (read_at, used, reset)]
         if last is not None and same:
             first_seen = min(last[4], read_at)
-            started = last[3] if last[3] is not None and last[3][0] <= read_at else None  # not one seen only later
+            resets = last[3]
             if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
-                started = (read_at, used)
+                resets = (*resets, (read_at, used))
         if last is None or read_at >= last[2]:
-            self._windows[pool] = (used, reset, read_at, started, first_seen)
-        return started, first_seen
+            self._windows[pool] = (used, reset, read_at, resets, first_seen)
+        # The last one up to this reading: a kept reading may be judged after a later reset was seen.
+        return next((seen for seen in reversed(resets) if seen[0] <= read_at), None), first_seen
 
     def credit_burn(self, pool: str, balance: float, read_at: datetime, cycle: datetime | None = None) -> float | None:
         """Units per hour spent over the last hours (``_RECENT_USE``); ``None`` until an hour is measured.

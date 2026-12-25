@@ -1667,21 +1667,54 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _forecast_over(now: float, read_at: object, reset: object, deadline: object) -> str | None:
+    """Why a stored forecast no longer holds: its reading is too old, or the time it runs to has passed."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    if _sample_age(reset, now) is not None:  # only a time in the past has an age
+        return "reset_passed"
+    age = _sample_age(read_at, now)
+    too_old = age is not None and age > subscriptions.STALE_AFTER_S
+    return "stale" if too_old or _sample_age(deadline, now) is not None else None
+
+
+def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
+    """Withdraw the forecasts of a current pace copy that no longer hold; whether there was one."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    changed = False
+    for row in panel_values.rows(data.get("accounts"), 32):
+        read_at = panel_values.mapping(row.get("reading")).get("read_at")
+        reason = _forecast_over(now, read_at, row.get("resets_at"), row.get("deadline_at"))
+        if reason is not None:
+            changed = True
+            row.update(status="unknown", status_reason="stale_reading" if reason == "stale" else reason, exhausted=False,
+                       headroom_pp_per_h=None, headroom_workers=None, projected_at_reset_pct=None, projected_unused_pct=None,
+                       runs_out_at=None, runs_out_before_reset_s=None,
+                       forecast=subscriptions._headroom("unknown", reason)["text"])
+    return changed
+
+
 def _age_stored_forecasts(budget: dict[str, Any], now: float) -> None:
-    """Withdraw a pool's forecast once its own reading is too old, or when an older Monitor stored it."""
+    """Withdraw a pool's forecast that no longer holds, or that an older Monitor stored."""
     from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
 
     for row in panel_values.mapping(budget.get("pools")).values():
         if not isinstance(row, dict) or "unspent_headroom" not in row:
             continue
-        age = _sample_age(row.get("meter_read_at"), now)
-        if age is not None and age > subscriptions.STALE_AFTER_S:
-            row["unspent_headroom"] = subscriptions._headroom("unknown", "stale")
+        by_plan = panel_values.mapping(row["unspent_headroom"]).get("ends_with") == "plan"
+        reason = _forecast_over(now, row.get("meter_read_at"), row.get("weekly_resets_at"),
+                                row.get("drain_deadline_at") if by_plan else None)
+        if reason is not None:
+            row["unspent_headroom"] = subscriptions._headroom("unknown", reason)
             row.update(burn_pct_per_hour=None, projected_left_at_target_pct=None)
         else:
             row["unspent_headroom"] = subscriptions.public_forecast(row["unspent_headroom"])
-        if row["unspent_headroom"]["status"] == "unknown":
+        why = row["unspent_headroom"]["reason"]
+        if why in ("stale", "reset_passed", "recent_use_unknown"):
             row.update(runs_out_at=None, runs_out_in_s=None)
+            if str(row.get("pace_reason")).startswith("runs_out_before"):
+                row["pace_reason"] = "too_early_in_window" if why == "recent_use_unknown" else "stale_reading"
 
 
 def _load_json_dict(body: bytes) -> dict[str, Any] | None:
@@ -1733,11 +1766,14 @@ def _apply_dynamic_aging(
         return body, compute_etag(body), expired
 
     if spec.aging_kind == "pace":
-        if age_s <= spec.stale_after_s:
-            return record.body, record.etag, False
         data = _load_json_dict(record.body)
         if data is None:
-            return record.body, record.etag, True
+            return record.body, record.etag, age_s > spec.stale_after_s
+        if age_s <= spec.stale_after_s:
+            if not _age_stored_pace(data, now):
+                return record.body, record.etag, False
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), False
         data["age_s"] = round(age_s, 1)
         data["state"] = "stale"
         data["reason"] = "stale_reading"
@@ -1765,7 +1801,6 @@ def _apply_dynamic_aging(
                     runs_out_at=None,
                     runs_out_before_reset_s=None,
                     forecast="no forecast: the reading is too old",
-                    plan_problem=None,
                     resets_at=None,
                     resets_in_s=None,
                     target_at=None,

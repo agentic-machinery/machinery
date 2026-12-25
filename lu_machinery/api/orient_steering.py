@@ -1052,12 +1052,15 @@ def _pool_text(row: Mapping[str, Any], *, detail: int, include_free_resets: bool
     left = _pct(row.get("left_pct"))
     if status in _HEADROOM_PRIORITY:
         projected, runs_out = _count(warning.get("projected_left_pct")), _stamp(warning.get("runs_out_at"))
-        if runs_out:
+        reason = _token(warning.get("reason")) or "no_reading"
+        if reason == "weekly_used_up":
+            outlook = "used up"
+        elif runs_out:
             outlook = f"used up {runs_out[:16]}Z"
         elif projected is not None and projected <= 100:
             outlook = f"{projected}% projected" if detail else f"{projected}%"
         else:
-            outlook = f"no forecast: {_token(warning.get('reason')) or 'no_reading'}" if detail else "?%"
+            outlook = f"no forecast: {reason}" if detail else f"? {reason}"
         hours, workers = _n(row.get("reset_hours")), _n(row.get("live_workers"))
         if detail:
             text = f"{row['pool']}={status}({outlook}, {hours}h to reset, workers={workers})"
