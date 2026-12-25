@@ -9,6 +9,57 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.152"></a>
+## [0.1.152] - 2026-12-25
+
+### Added
+
+- Show the Grok bot account and report when it ends early (#2886) ([#3532](https://github.com/agentic-machinery/machinery/pull/3532))
+- Add directive follow-through guards, owner-orders API, and Monitor view ([#3536](https://github.com/agentic-machinery/machinery/pull/3536))
+- Add content-driven page-life API, stored snapshot, and dispatch/telemetry page label (#2805) ([#3537](https://github.com/agentic-machinery/machinery/pull/3537))
+- Protect workflow and decision obligations against a trusted base ([#3545](https://github.com/agentic-machinery/machinery/pull/3545))
+- Enforce exact-mapped doc updates with block digit/month rule ([#3567](https://github.com/agentic-machinery/machinery/pull/3567))
+- Show review quality and 14-day repairs beside first-pass approval ([#3562](https://github.com/agentic-machinery/machinery/pull/3562))
+- Watch configured CLI releases, fleet versions, and grounded release evidence ([#3576](https://github.com/agentic-machinery/machinery/pull/3576))
+
+### Changed
+
+- Wait for browser navigation and verify hidden files directly ([#3542](https://github.com/agentic-machinery/machinery/pull/3542))
+- One list of the technical debt in all four repositories (#3170) ([#3540](https://github.com/agentic-machinery/machinery/pull/3540))
+- Correct catch-up, start notice and review recovery instructions ([#3547](https://github.com/agentic-machinery/machinery/pull/3547))
+- State the Grok 4.8+ floor and no-Ukrainian rule (#2888) ([#3534](https://github.com/agentic-machinery/machinery/pull/3534))
+- Add stat-validated index and streaming dispatch list ([#3572](https://github.com/agentic-machinery/machinery/pull/3572))
+
+### Fixed
+
+- Skip merge-queue branches and ignore 404 vanished branches in remote cleanup ([#3531](https://github.com/agentic-machinery/machinery/pull/3531))
+- Withhold private GitHub links and count orders across lanes ([#3541](https://github.com/agentic-machinery/machinery/pull/3541))
+- Keep 30 UTC days of events per scope ([#3544](https://github.com/agentic-machinery/machinery/pull/3544))
+- Deliver safe artifacts and report retained entries ([#3546](https://github.com/agentic-machinery/machinery/pull/3546))
+- Query up to 30 days of retained events ([#3548](https://github.com/agentic-machinery/machinery/pull/3548))
+- Preserve late worker claims and report incomplete cleanup evidence ([#3551](https://github.com/agentic-machinery/machinery/pull/3551))
+- Let read-only AGY workers receive and ack their own replies ([#3553](https://github.com/agentic-machinery/machinery/pull/3553))
+- Fail on missing inputs and incomplete checks ([#3549](https://github.com/agentic-machinery/machinery/pull/3549))
+- Protect the failure count across overlapping reports ([#3555](https://github.com/agentic-machinery/machinery/pull/3555))
+- Keep interrupted starts from blocking unrelated work ([#3554](https://github.com/agentic-machinery/machinery/pull/3554))
+- Report uncertain worker outcomes and preserve reserve evidence ([#3552](https://github.com/agentic-machinery/machinery/pull/3552))
+- Preserve focus on refresh and align page names and weekly pace ([#3557](https://github.com/agentic-machinery/machinery/pull/3557))
+- Stop at the first deferred review when the wait is zero ([#3559](https://github.com/agentic-machinery/machinery/pull/3559))
+- Validate A1 receipts without dropping page history ([#3556](https://github.com/agentic-machinery/machinery/pull/3556))
+- Keep admitted starts alive after caller exit ([#3558](https://github.com/agentic-machinery/machinery/pull/3558))
+- Keep reviewed urgency on repeat runs ([#3560](https://github.com/agentic-machinery/machinery/pull/3560))
+- Honor PR holds before squash and enqueue ([#3543](https://github.com/agentic-machinery/machinery/pull/3543))
+- Keep A1 pages visible when workflow steps use unit sources ([#3564](https://github.com/agentic-machinery/machinery/pull/3564))
+- Strip agent shim dirs from scratch_env PATH ([#3570](https://github.com/agentic-machinery/machinery/pull/3570))
+- Keep unreadable CPU load verdict on pre-limits_hit writer records ([#3580](https://github.com/agentic-machinery/machinery/pull/3580))
+- Keep Claude work running through subscription renewal ([#3563](https://github.com/agentic-machinery/machinery/pull/3563))
+- Respect human drop and daily judgments on exposure ([#3568](https://github.com/agentic-machinery/machinery/pull/3568))
+- Show weekly reset next to name, drop 5h noise, and fix early-reset even pace ([#3579](https://github.com/agentic-machinery/machinery/pull/3579))
+
+### Removed
+
+- Remove 43 unused machinery definitions ([#3561](https://github.com/agentic-machinery/machinery/pull/3561))
+
 <a id="v0.1.151"></a>
 ## [0.1.151] - 2026-12-25
 
@@ -3722,7 +3773,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.151...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.152...HEAD
+[0.1.152]: https://github.com/agentic-machinery/machinery/compare/v0.1.151...v0.1.152
 [0.1.151]: https://github.com/agentic-machinery/machinery/compare/v0.1.150...v0.1.151
 [0.1.150]: https://github.com/agentic-machinery/machinery/compare/v0.1.149...v0.1.150
 [0.1.149]: https://github.com/agentic-machinery/machinery/compare/v0.1.148...v0.1.149
