@@ -297,6 +297,16 @@ class CutDeferredError(CutError):
         self.deferred = deferred
 
 
+class CutNotAdmittedError(CutError):
+    """Preflight refused for a reason that passes by itself: nothing was built and the same cut may work later."""
+
+
+# The exit code of a CutNotAdmittedError. Not 75: that cut waited for test slots after its build.
+EXIT_NOT_ADMITTED = 4
+# The dispatch_admission.LimitFailure limits that pass by themselves. Any other refusal, or none named, needs a person.
+_PASSING_LIMITS = frozenset({"load", "memory_pressure", "worker_memory_pool", "release_hold"})
+
+
 def _decode_output(data: str | bytes | None) -> str:
     if data is None:
         return ""
@@ -2992,8 +3002,9 @@ class Cut:
             self.say(f"contract canary admission: unread ({type(exc).__name__}); the canary decides")
             return
         if refused is not None:
-            raise CutError(f"contract canary cannot be admitted: {refused}; cut when the shared pool has room "
-                           "(nothing built or published)")
+            error = CutNotAdmittedError if getattr(refused, "limit", None) in _PASSING_LIMITS else CutError
+            raise error(f"contract canary cannot be admitted: {refused}; cut when the shared pool has room "
+                        "(nothing built or published)")
         self.say(f"contract canary admission: {status}")
 
     def verify_ci_receipt(self, clone: Path, run_rows: Sequence[Mapping[str, object]]) -> None:
@@ -5333,7 +5344,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "until scheduled scratch recovery expires it. Use --work to keep caller-managed outputs.\n"
         "Exit codes: 0 released, skipped as unchanged, dry run passed, consumer collection passed, adoption\n"
         "snapshot refreshed or not configured, or changelog check passed; 1 refused or failed (cut and\n"
-        "post-release alert claude-cto); 2 invalid input; 75 deferred (host test slots busy; retry later).\n"
+        "post-release alert claude-cto); 2 invalid input; 4 the contract canary cannot be admitted now (load, memory\n"
+        "or another release's hold; nothing built, no work directory kept; retry later); 75 deferred (host test\n"
+        "slots busy; retry later).\n"
         "Related: docs/release.md#cut-a-release.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -5890,6 +5903,21 @@ def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None
         except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
             print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
         return test_slots.EXIT_REFUSED
+    except CutNotAdmittedError as exc:
+        cut.say(f"DEFERRED at {cut.step}: {exc}")
+        try:
+            cut.alert_cto(f"release-cut DEFERRED ({'dry run' if cut.dry_run else 'cut'}) at {cut.step}: {exc}\n"
+                          f"main {cut.head or 'unknown'}; nothing was built and no version was used.",
+                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{cut.step}-deferred-{attempt}")
+        except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
+            print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
+        if scratch is not None:
+            try:
+                scratch.remove()
+            except (OSError, task_scratch.TaskScratchError) as cleanup_exc:
+                cut.say(f"FAILED at work cleanup of a refused cut: {cleanup_exc}; work directory: {work}")
+                return 1  # another try would leave another directory
+        return EXIT_NOT_ADMITTED
     except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         failed_step = cut.step
         cause = f"{failed_step}: {exc}"
