@@ -87,13 +87,11 @@ def _normalize_valid_projects(projects: Sequence[str]) -> list[str]:
 
 
 def _urgency_from_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> str:
+    if item.in_kev or item.active_exposure:
+        return "urgent"
     if verdict is None:
         return item.urgency if item.urgency in news_store.NEWS_URGENCIES else "daily"
-    if verdict.impact == "HIGH":
-        return "urgent"
-    if item.urgency == "urgent":
-        return "urgent"
-    return "daily"
+    return "urgent" if verdict.impact == "HIGH" else "daily"
 
 
 def _summary_with_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> str:
@@ -135,6 +133,7 @@ def _fetch_keys_via_postgres(
     conn: Any,
     *,
     candidate_keys: Sequence[str] | None,
+    urgencies: dict[str, str],
     max_pages: int,
 ) -> set[str]:
     found: set[str] = set()
@@ -146,13 +145,16 @@ def _fetch_keys_via_postgres(
             for start in range(0, len(unique_keys), _POSTGRES_KEY_BATCH_SIZE):
                 chunk = unique_keys[start : start + _POSTGRES_KEY_BATCH_SIZE]
                 rows = conn.execute(
-                    "SELECT event_key FROM driver_state.news_items WHERE event_key = ANY(%s)",
+                    "SELECT id, event_key, urgency FROM driver_state.news_items WHERE event_key = ANY(%s)",
                     (chunk,),
                 ).fetchall()
                 for row in rows:
                     key = _extract_row_event_key(row)
                     if key is not None:
                         found.add(key)
+                        urgency = row.get("urgency") if isinstance(row, Mapping) else row[2] if len(row) > 2 else None
+                        if urgency in news_store.NEWS_URGENCIES:
+                            urgencies[key] = urgency
             return found
 
         last_id = 0
@@ -185,7 +187,7 @@ def _fetch_keys_via_postgres(
         raise NewsLookupError(f"postgres_lookup_failed:{type(exc).__name__}") from exc
 
 
-def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int) -> set[str]:
+def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int, urgencies: dict[str, str]) -> set[str]:
     found: set[str] = set()
     offset = 0
     for _ in range(max_pages):
@@ -221,6 +223,8 @@ def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int) -> set[str]
         for entry in entries:
             if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str) and entry["event_key"]:
                 found.add(entry["event_key"])
+                if isinstance(entry.get("urgency"), str) and entry["urgency"] in news_store.NEWS_URGENCIES:
+                    urgencies[entry["event_key"]] = entry["urgency"]
 
         if "next_offset" in payload:
             next_off = payload["next_offset"]
@@ -245,7 +249,7 @@ def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int) -> set[str]
     raise NewsLookupError("news_cli_pagination_limit_exceeded")
 
 
-def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int) -> set[str]:
+def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int, urgencies: dict[str, str]) -> set[str]:
     parsed = urlsplit(news_api_url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
@@ -285,6 +289,8 @@ def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int) -
         for entry in entries:
             if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str) and entry["event_key"]:
                 found.add(entry["event_key"])
+                if isinstance(entry.get("urgency"), str) and entry["urgency"] in news_store.NEWS_URGENCIES:
+                    urgencies[entry["event_key"]] = entry["urgency"]
 
         next_off = payload.get("next_offset")
         if next_off is None:
@@ -298,6 +304,7 @@ def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int) -
 def fetch_existing_event_keys(
     *,
     candidate_keys: Sequence[str] | None = None,
+    prior_urgencies: dict[str, str] | None = None,
     conn: Any | None = None,
     news_cli: str | None = None,
     news_api_url: str | None = None,
@@ -305,29 +312,32 @@ def fetch_existing_event_keys(
     max_pages: int = DEFAULT_MAX_LOOKUP_PAGES,
 ) -> set[str]:
     """Read existing news_store event_keys completely and fail closed on lookup failure."""
+    # The daily runner also needs the prior urgency for known candidates. Old
+    # key-only listings carry no evidence of a change and must not re-alert.
+    urgencies = prior_urgencies if prior_urgencies is not None else {}
     if max_pages < 1:
         raise NewsLookupError("invalid_max_pages")
 
     if conn is not None:
-        return _fetch_keys_via_postgres(conn, candidate_keys=candidate_keys, max_pages=max_pages)
+        return _fetch_keys_via_postgres(conn, candidate_keys=candidate_keys, max_pages=max_pages, urgencies=urgencies)
 
     explicit_cli_env = os.environ.get(NEWS_STORE_CLI_ENV)
     if news_cli is not None or explicit_cli_env is not None:
         cli = _resolve_news_cli(news_cli)
         if cli is None:
             raise NewsLookupError("news_cli_unavailable")
-        return _fetch_keys_via_cli(cli, timeout=timeout, max_pages=max_pages)
+        return _fetch_keys_via_cli(cli, timeout=timeout, max_pages=max_pages, urgencies=urgencies)
 
     api_url = news_api_url if news_api_url is not None else (os.environ.get(NEWS_API_URL_ENV) or "").strip() or None
     if api_url is not None:
-        return _fetch_keys_via_http(api_url, timeout=timeout, max_pages=max_pages)
+        return _fetch_keys_via_http(api_url, timeout=timeout, max_pages=max_pages, urgencies=urgencies)
 
     try:
         opened = news_store.connect()
     except Exception as exc:
         raise NewsLookupError(f"news_store_unavailable:{type(exc).__name__}") from exc
     try:
-        return _fetch_keys_via_postgres(opened, candidate_keys=candidate_keys, max_pages=max_pages)
+        return _fetch_keys_via_postgres(opened, candidate_keys=candidate_keys, max_pages=max_pages, urgencies=urgencies)
     finally:
         opened.close()
 
@@ -402,7 +412,7 @@ def persist_items(
 
     opened_conn: Any | None = None
     active_conn = conn
-    if not dry_run and active_conn is None and resolved_cli is None and direct_add_fn is None:
+    if items and not dry_run and active_conn is None and resolved_cli is None and direct_add_fn is None:
         try:
             opened_conn = news_store.connect()
             active_conn = opened_conn
@@ -594,13 +604,9 @@ def select_high_impact_items(
     high: list[tuple[IntakeItem, TriageVerdict | None]] = []
     for item in items:
         verdict = verdicts.get(item.event_key)
-        is_high = (
-            (verdict is not None and verdict.impact == "HIGH")
-            or item.active_exposure
-            or item.in_kev
-            or (item.collector == "drift" and item.urgency == "urgent")
-        )
-        if is_high:
+        if _urgency_from_verdict(item, verdict) == "urgent" and (
+            verdict is not None or item.in_kev or item.active_exposure or item.collector == "drift"
+        ):
             high.append((item, verdict))
     return high
 

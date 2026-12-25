@@ -187,6 +187,7 @@ def run_intake(
     all_items = list(collected_by_key.values())
     runtime_errors: list[str] = []
 
+    prior_urgencies: dict[str, str] = {}
     if existing_keys is not None:
         known_keys = existing_keys
     elif dry_run and not _has_configured_news_backend(conn=news_conn, news_cli=news_cli, news_api_url=news_api_url):
@@ -195,6 +196,7 @@ def run_intake(
         try:
             known_keys = fetch_existing_event_keys(
                 candidate_keys=[item.event_key for item in all_items],
+                prior_urgencies=prior_urgencies,
                 conn=news_conn,
                 news_cli=news_cli,
                 news_api_url=news_api_url,
@@ -235,8 +237,15 @@ def run_intake(
         llm_runner=llm_runner,
     )
 
+    # news_store merges the higher urgency on conflict. Re-adding a known item
+    # without its original verdict would undo a LOW or MEDIUM classification.
+    # Confirmed exposure can change after first sight, e.g. a later KEV listing.
+    exposures = [
+        i for i in all_items if i.event_key in known_keys and (i.in_kev or i.active_exposure)
+        and prior_urgencies.get(i.event_key) not in ("urgent", "dropped")
+    ]
     persistence = persist_items(
-        all_items,
+        unseen_items + exposures,
         verdicts,
         dry_run=dry_run,
         conn=news_conn,
@@ -244,11 +253,12 @@ def run_intake(
         direct_add_fn=direct_add_fn,
     )
 
-    # Alert CTO on newly unseen HIGH-impact items plus any previously queued pending_high items
-    # whose prior publish failed, marking keys alerted only AFTER publish succeeds.
+    # A key-only legacy listing allows an idempotent promotion, but does not
+    # prove a new alert is due. Pending delivery retries are handled separately.
+    promotions = [i for i in exposures if i.event_key in prior_urgencies]
     try:
         alert = alert_cto_if_high(
-            unseen_items,
+            unseen_items + promotions,
             verdicts,
             dry_run=dry_run,
             publisher=cto_publisher,
