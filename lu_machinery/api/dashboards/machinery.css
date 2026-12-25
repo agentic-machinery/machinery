@@ -1449,7 +1449,7 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 .subs-details > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 /* ---- Morning edition daily brief (home) ---- */
-body[data-monitor-home] main { width: min(100%, 1140px); margin-inline: auto; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+body[data-monitor-home] main { width: min(100%, 1440px); margin-inline: auto; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 @media (min-width: 791px) {
   body[data-monitor-home] main { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -1827,6 +1827,120 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   .owner-wait-link { min-height: 44px; padding: 8px 12px; }
   .brief-row { font-size: 13px; padding: 2px 0; }
   .brief-fold > details > summary { min-height: 44px; }
+}
+
+/* ---- Shared full account table (#3608): /machinery and /subscriptions ---- */
+.acct-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+table.acct-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+table.acct-table th {
+  font-size: 11.5px;
+  padding: 5px 8px 5px 0;
+  white-space: nowrap;
+  border-bottom: 2px solid var(--line);
+}
+table.acct-table td {
+  padding: 6px 8px 6px 0;
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+}
+table.acct-table td.num {
+  padding-right: 14px;
+}
+table.acct-table th:first-child,
+table.acct-table td:first-child {
+  padding-left: 8px;
+}
+table.acct-table tr.acct-row td:first-child {
+  border-left: 4px solid var(--line);
+}
+table.acct-table tr.acct-row.is-used-up td:first-child,
+table.acct-table tr.acct-row.is-too-fast td:first-child {
+  border-left-color: var(--pace-runs-dry);
+}
+table.acct-table tr.acct-row.is-too-slow td:first-child {
+  border-left-color: var(--pace-unused);
+}
+table.acct-table tr.acct-row.is-ok td:first-child {
+  border-left-color: var(--pace-on-pace);
+}
+table.acct-table tr.acct-row.is-unknown td:first-child {
+  border-left-color: var(--unknown);
+}
+table.acct-table td.acct-name {
+  min-width: 112px;
+  max-width: 150px;
+}
+table.acct-table .bar {
+  width: 44px;
+  height: 7px;
+  margin-right: 5px;
+}
+.acct-main {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.acct-sub {
+  font-size: 11.5px;
+  line-height: 1.3;
+  margin-top: 1px;
+}
+.acct-verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.acct-verdict.is-used-up,
+.acct-verdict.is-too-fast {
+  color: var(--pace-runs-dry);
+  background: var(--pace-runs-dry-fill);
+}
+.acct-verdict.is-too-slow {
+  color: var(--pace-unused);
+  background: var(--pace-unused-fill);
+}
+.acct-verdict.is-ok {
+  color: var(--pace-on-pace);
+  background: var(--pace-on-pace-fill);
+}
+.acct-verdict.is-unknown {
+  color: var(--unknown);
+  background: var(--unknown-fill);
+}
+.acct-credit-item + .acct-credit-item {
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px dashed var(--line);
+}
+.acct-signin-line {
+  white-space: nowrap;
+  font-size: 12px;
+}
+@media (max-width: 640px) {
+  .acct-table-wrap { overflow-x: visible; }
+  table.acct-table tr.acct-row td:first-child { border-left: 0; padding-left: 0; }
+  table.acct-table tr.acct-row { border-left: 4px solid var(--line); }
+  table.acct-table tr.acct-row.is-used-up,
+  table.acct-table tr.acct-row.is-too-fast { border-left-color: var(--pace-runs-dry); }
+  table.acct-table tr.acct-row.is-too-slow { border-left-color: var(--pace-unused); }
+  table.acct-table tr.acct-row.is-ok { border-left-color: var(--pace-on-pace); }
+  table.acct-table tr.acct-row.is-unknown { border-left-color: var(--unknown); }
+  table.acct-table td.acct-name { min-width: 0; max-width: none; }
+  .acct-main, .acct-signin-line { white-space: normal; }
 }
 
 @media (forced-colors: active) {

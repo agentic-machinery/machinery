@@ -40,9 +40,9 @@
 <script>
 "use strict";
 const {
-  escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, labelled, table, td, text, unknown,
-  readingState, freshnessCell, windowLeft, formatHeadroomCell, readingCell, signInCell,
-  subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
+  escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, table, text, unknown,
+  readingState, freshnessCell, subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
+  accountRowsFromSubscriptions, renderAccountTable, tickAccountReadingAges,
 } = Machinery;
 
 const UNIFIED_VERDICT_META = {
@@ -216,23 +216,34 @@ function limitsHeadline(limits) {
   return "All measured limits are on pace.";
 }
 
-function renderLimitsBlock(aiAccounts, receivedAt = Date.now()) {
+function renderLimitsBlock(aiAccounts, receivedAt = Date.now(), covered = null) {
   const limits = aiAccounts?.limits;
   if (!limits || typeof limits !== "object") {
+    if (covered) return "";
     return '<div class="limits-lead" id="limits-summary"><p class="limits-headline">Limits ranking is warming or unavailable.</p>'
       + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing are checked separately.</p></div>';
   }
-  const runsOut = Array.isArray(limits.runs_out) ? limits.runs_out : [];
-  const unspent = Array.isArray(limits.unspent) ? limits.unspent : [];
-  const fine = Array.isArray(limits.fine) ? limits.fine : [];
-  const unknownList = Array.isArray(limits.unknown) ? limits.unknown : [];
+  const keep = item => {
+    if (!covered) return true;
+    if (item.window === "weekly" || item.window === "session") return !covered.pools.has(item.pool_id);
+    if (item.window === "credit") return !covered.creditIds.has(item.id);
+    return true;
+  };
+  const runsOut = (Array.isArray(limits.runs_out) ? limits.runs_out : []).filter(keep);
+  const unspent = (Array.isArray(limits.unspent) ? limits.unspent : []).filter(keep);
+  const fine = (Array.isArray(limits.fine) ? limits.fine : []).filter(keep);
+  const unknownList = (Array.isArray(limits.unknown) ? limits.unknown : []).filter(keep);
+  if (covered && !runsOut.length && !unspent.length && !fine.length && !unknownList.length) return "";
   const section = (title, items) => items.length
     ? `<div class="limits-group"><h3>${title}</h3><ul class="limits-list">${items.map(i => renderLimitRow(i, receivedAt)).join("")}</ul></div>` : "";
   const fineHtml = fine.length
     ? `<p class="limits-fine"><strong>Fine (${fine.length}):</strong> ${escapeHtml(fine.map(i => { const n = limitName(i); return `${n.account} (${n.kind})`; }).join(", "))}.</p>` : "";
+  const headline = covered
+    ? '<p class="limits-scope">Other limits not listed in the account table above. Forecast and routing come from separate sources.</p>'
+    : `<p class="limits-headline">${escapeHtml(limitsHeadline(limits))}</p>`
+      + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing come from separate sources.</p>';
   return `<div class="limits-lead" id="limits-summary">`
-    + `<p class="limits-headline">${escapeHtml(limitsHeadline(limits))}</p>`
-    + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing come from separate sources.</p>'
+    + headline
     + section("First to run out", runsOut) + section("Will be left unspent (nearest reset first)", unspent)
     + fineHtml + section("Cannot be judged", unknownList) + "</div>";
 }
@@ -241,55 +252,6 @@ function renderLimitsBlock(aiAccounts, receivedAt = Date.now()) {
 function reportedReset(value) {
   const moment = toDate(value);
   return moment && moment.getTime() > 0 ? moment : null;
-}
-
-function resetText(window) {
-  if (!window || window.status !== "ok") return null;
-  if (!reportedReset(window.resets_at)) return "reset not reported";
-  if (window.reset_passed || toDate(window.resets_at) <= Date.now()) return `${utc(window.resets_at)} (passed; awaiting a new reading)`;
-  return `${utc(window.resets_at)} (${relative(window.resets_at)})`;
-}
-
-function weeklyResetCell(window) {
-  if (!window || window.status !== "ok") return text("unknown", "muted");
-  if (!reportedReset(window.resets_at)) return text("reset not reported", "muted");
-  if (window.reset_passed || toDate(window.resets_at) <= Date.now()) return text(`passed; awaiting a new reading (${utc(window.resets_at)})`, "warn");
-  return td(renderWeeklyResetHtml(window.resets_at));
-}
-
-function sessionCell(window) {
-  if (!window) return text("unknown", "muted");
-  if (window.status === "none") return text("none", "muted");
-  if (window.status !== "ok" && window.reason_code === "not_reported") return text("Not reported by the provider", "muted");
-  if (window.status !== "ok" || !validPct(window.left_pct)) return text("unknown", "muted");
-  return text(`${pct(window.left_pct)} left · ${resetText(window)}`);
-}
-
-function extraAndCreditsCell(row) {
-  if (!row.reading?.read_at) return text("unknown", "muted");
-  const windows = (Array.isArray(row.extra_windows) ? row.extra_windows : []).map(window =>
-    `${window.label || "window"} ${window.status === "ok" && validPct(window.left_pct) ? `${pct(window.left_pct)} left` : "unknown"}`);
-  const breakdown = (Array.isArray(row.breakdown) ? row.breakdown : []).map(item => `${item.label} ${item.value}`);
-  const credits = row.credits;
-  const parts = [...windows, ...breakdown];
-  if (credits?.status === "ok" && typeof credits.balance === "number" && Number.isFinite(credits.balance)) {
-    const balance = credits.balance.toLocaleString("en-US", {maximumFractionDigits: 1});
-    parts.push(`Credits: ${credits.renews_on ? `${balance} (renew ${credits.renews_on} with the plan)` : balance}`);
-  } else if (credits && credits.status !== "none") {
-    parts.push("Credits: unknown");
-  }
-  return text(parts.join("; ") || "none", parts.length ? "" : "muted");
-}
-
-function planCell(plan) {
-  const name = "plan";
-  if (!plan || plan.status !== "ok") return text(`${name} · renewal unknown`, "muted");
-  if (plan.cancelled) {
-    return text(`${name} · ${plan.ends_on ? `${plan.ended ? "ENDED" : "cancelled, ends"} ${plan.ends_on} (${plan.days_to_end} d)`
-      : "cancelled, end date not configured"}`, "warn");
-  }
-  if (!plan.next_renewal_on) return text(`${name} · renewal not configured`, "muted");
-  return text(`${name} · renews ${plan.next_renewal_on} (in ${plan.days_to_renewal} d)`, plan.days_to_renewal <= 3 ? "warn" : "muted");
 }
 
 const RESET_SOURCES = {codexbar_oauth: "CodexBar OAuth", codex_native: "Codex", agy_cli_usage: "Gemini /usage",
@@ -310,111 +272,6 @@ function resetCreditsCell(inventory, snapshotStale) {
     return expiry === null ? "no expiry" : time ? `expires ${time.toISOString().replace(".000Z", "Z")}` : "expiry unknown";
   });
   return text([inventory.available_count, ...expiries, ...event].join(" · "), inventory.available_count ? "ok" : "");
-}
-
-function appendSubline(cellHtml, subHtml) {
-  return cellHtml.replace(/<\/td>$/, `<br>${subHtml}</td>`);
-}
-
-function weeklyLeftCell(weekly, pool, snapshotStale, subFresh) {
-  const base = windowLeft(weekly);
-  if (!subFresh || !pool || snapshotStale || pool.stale === true || !validPct(pool.target_used_pct)) return base;
-  return appendSubline(base, `<span class="muted">target ${escapeHtml(pct(pool.target_used_pct))} used</span>`);
-}
-
-function dispatchPaceCell(pool, stale) {
-  if (stale) return text("routing verdict withheld (stale)", "warn");
-  if (!pool) return text("unknown", "muted");
-  const {burn_pct_per_hour: current, required_burn_pct_per_hour: required} = pool;
-  const rate = value => typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)} pp/h` : "unknown";
-  return appendSubline(poolVerdictCell(pool),
-    `<span class="muted">${escapeHtml(`current ${rate(current)} · required ${rate(required)}`)}</span>`);
-}
-
-function inFlightCell(pool, snapshotStale) {
-  if (snapshotStale) return text("hidden (stale reading)", "muted");
-  if (pool && typeof pool.in_flight === "number" && Number.isFinite(pool.in_flight)) return text(String(pool.in_flight));
-  return text("unknown", "muted");
-}
-
-const SUBSCRIPTION_HEADERS = [
-  "Account", "Weekly resets", "Weekly left", "Unspent at reset", "Dispatch pace", "5-hour",
-  "In flight", "Free resets", "Other windows & credits", "Plan · renews or ends",
-  "Sign-in", "Reading",
-];
-
-function subscriptionRows(subs, budget, logins) {
-  const staleAfter = subs.stale_after_s;
-  const snapshotStale = budget?.diagnostics?.stale === true;
-  const pools = budget?.pools && typeof budget.pools === "object" ? budget.pools : null;
-  const hidden = [];
-  const seenPools = new Set();
-  const endedPools = new Set();
-  const groups = (Array.isArray(subs.providers) ? subs.providers : []).map(provider => {
-    const accounts = (Array.isArray(provider.accounts) ? provider.accounts : []).filter(row => {
-      const poolId = POOL_IDS_BY_LABEL[row.account];
-      if (row.plan?.ended) {
-        if (poolId) endedPools.add(poolId);
-        hidden.push(`${labelAccount(row.account)} (ended ${row.plan.ends_on})`);
-        return false;
-      }
-      return true;
-    });
-    if (!accounts.length) return "";
-    const groupLabel = labelAccount(provider.label || provider.provider);
-    return `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">${escapeHtml(groupLabel)}</th></tr>`
-      + accounts.map(row => {
-        const subFresh = readingState(row.reading?.status, row.reading?.age_s, staleAfter) === "fresh";
-        const usage = subFresh ? row : {};
-        const weekly = usage.weekly || {};
-        const poolId = POOL_IDS_BY_LABEL[row.account];
-        if (poolId) seenPools.add(poolId);
-        const pool = poolId && pools ? pools[poolId] : null;
-        const poolStale = snapshotStale || pool?.stale === true;
-        return `<tr>${labelled([
-          text(labelAccount(row.account)),
-          weeklyResetCell(weekly),
-          weeklyLeftCell(weekly, pool, snapshotStale, subFresh),
-          formatHeadroomCell(!subFresh || poolStale ? null : pool ? pool.unspent_headroom : row.unspent_headroom),
-          row.watch_only ? text("no work runs here", "muted") : dispatchPaceCell(pool, poolStale),
-          sessionCell(usage.session),
-          inFlightCell(pool, poolStale),
-          resetCreditsCell(pool?.reset_credits, poolStale),
-          extraAndCreditsCell(usage),
-          planCell(row.plan),
-          signInCell(row.account, logins),
-          readingCell(row.reading, staleAfter),
-        ], SUBSCRIPTION_HEADERS)}</tr>`;
-      }).join("");
-  }).join("");
-  let extraPoolGroup = "";
-  if (pools) {
-    const hiddenCell = text("hidden (stale reading)", "muted");
-    const extraRows = Object.entries(POOL_LABELS)
-      .filter(([id]) => Object.hasOwn(pools, id) && !seenPools.has(id) && !endedPools.has(id))
-      .map(([id, label]) => {
-        const pool = pools[id];
-        const stale = snapshotStale || pool?.stale === true;
-        return `<tr>${labelled([
-          text(label),
-          stale ? hiddenCell : poolResetCell(pool),
-          stale ? hiddenCell : poolPaceCell(pool),
-          formatHeadroomCell(pool.unspent_headroom),
-          dispatchPaceCell(pool, stale),
-          stale ? hiddenCell : poolSessionCell(pool?.session),
-          inFlightCell(pool, stale),
-          resetCreditsCell(pool?.reset_credits, stale),
-          text("unknown", "muted"),
-          text("plan · renewal unknown", "muted"),
-          signInCell(label, logins),
-          text(stale ? "STALE" : "routing budget only", stale ? "warn" : "muted"),
-        ], SUBSCRIPTION_HEADERS)}</tr>`;
-      }).join("");
-    if (extraRows) {
-      extraPoolGroup = `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">Additional routing pools</th></tr>${extraRows}`;
-    }
-  }
-  return {groups: groups + extraPoolGroup, hidden};
 }
 
 const PROBE_REASONS = {
@@ -495,124 +352,11 @@ function cursorUsage(budget) {
   return table(["Cursor window", "Remaining"], rows, true);
 }
 
-// Routing's pool view (routing-budget ``pools``): one row per pool the catalog routes to,
-// Gemini accounts' Claude/GPT quota as its own pool, with the same verdict the alerts read.
 const POOL_LABELS = {
   "claude:a": "Claude a", "claude:b": "Claude b", "codex:a": "Codex a", "codex:b": "Codex b",
   "agy:gemini": "Gemini account a (Gemini)", "agy:gemini:b": "Gemini account b (Gemini)",
   "agy:claude_gpt": "Gemini account a (Claude/GPT)", "agy:claude_gpt:b": "Gemini account b (Claude/GPT)",
 };
-const OPTIONAL_POOLS = new Set(["agy:gemini:b", "agy:claude_gpt:b"]);
-const POOL_IDS_BY_LABEL = {
-  ...Object.fromEntries(Object.entries(POOL_LABELS).map(([id, label]) => [label, id])),
-  "AGY Gemini": "agy:gemini",
-  "AGY b Gemini": "agy:gemini:b",
-  "AGY Claude/GPT": "agy:claude_gpt",
-  "AGY b Claude/GPT": "agy:claude_gpt:b",
-  "Grok bot": "grok",
-};
-const POOL_VERDICTS = {
-  weekly_used_up: "EXHAUSTED · weekly window used up",
-  session_used_up: "EXHAUSTED · 5-hour window used up",
-  ran_out_before_reset: "EXHAUSTED · ran out before reset",
-  runs_out_before_reset: "runs out before reset",
-  lasts_to_reset: "lasts to reset",
-  on_pace: "on pace",
-  too_early_in_window: "too early in the window for a pace",
-};
-
-function planBindingNote(pool) {
-  if (pool.target_reason === "plan_stale") {
-    const plan = reportedReset(pool.plan_window_resets_at) ? pool.plan_window_resets_at : "an unreadable window";
-    const meter = reportedReset(pool.weekly_resets_at) ? pool.weekly_resets_at : "not reported";
-    return `the plan is for the week that resets ${plan}, but this week resets ${meter}, so it does not apply`;
-  }
-  const problem = PLAN_PROBLEMS[pool.plan_problem];
-  return problem ? `${problem}, so it does not apply` : "";
-}
-
-function poolVerdictParts(pool) {
-  const binding = planBindingNote(pool);
-  if (Object.hasOwn(UNIFIED_VERDICT_META, pool.verdict)) {
-    const unified = UNIFIED_VERDICT_META[pool.verdict];
-    const reasonText = pool.pace_reason
-      ? (POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason).replaceAll("_", " "))
-      : "";
-    const isClosed = pool.status === "near_cap" && pool.verdict !== "used_up" && Boolean(reasonText);
-    const base = (pool.verdict === "unknown" && reasonText) || isClosed
-      ? `${unified.label} · ${reasonText}`
-      : unified.label;
-    const cls = isClosed
-      ? "bad"
-      : (binding && pool.status !== "near_cap" ? "warn" : unified.cls);
-    return {label: binding ? `${base} · ${binding}` : base, cls};
-  }
-  const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
-  if (binding) {
-    const shown = pool.status === "unknown" ? `unknown · ${reason}` : reason;
-    return {label: `${shown} · ${binding}`, cls: pool.status === "near_cap" ? "bad" : "warn"};
-  }
-  if (pool.status === "near_cap") return {label: reason, cls: "bad"};
-  if (pool.status === "hot") {
-    const when = pool.runs_out_at ? ` ${utc(pool.runs_out_at)} (${relative(pool.runs_out_at)})` : "";
-    return {label: `${reason}${when}`, cls: "warn"};
-  }
-  if (pool.status === "cool") return {label: reason, cls: "ok"};
-  return {label: `unknown · ${reason}`, cls: "muted"};
-}
-
-function poolVerdictCell(pool) {
-  const {label, cls} = poolVerdictParts(pool);
-  return text(label, cls);
-}
-
-function poolPaceCell(pool) {
-  if (!validPct(pool.used_pct)) return text("unknown", "muted");
-  if (!validPct(pool.target_used_pct)) return text(`${pct(pool.used_pct)} used · target unknown`, "muted");
-  return text(`${pct(pool.used_pct)} used · target ${pct(pool.target_used_pct)}`,
-    pool.used_pct > pool.target_used_pct ? "warn" : "");
-}
-
-function poolResetCell(pool) {
-  if (pool.pace_reason === "session_used_up" && reportedReset(pool.resets_at)) {
-    return text(`5-hour ${utc(pool.resets_at)} (${relative(pool.resets_at)})`);
-  }
-  return weeklyResetCell({status: "ok", resets_at: pool.resets_at});
-}
-
-function poolSessionCell(session) {
-  if (!validPct(session?.used_pct)) return text("not reported", "muted");
-  const reset = reportedReset(session.resets_at) ? ` · resets ${relative(session.resets_at)}` : "";
-  return text(`${pct(session.used_pct)} used${reset}`, session.used_pct >= 99 ? "bad" : "");
-}
-
-const POOL_HEADERS = ["Pool", "Unspent at reset", "Dispatch pace", "Weekly: actual vs target", "Back at", "5-hour", "Free resets", "In flight"];
-
-function burnPlan(budget) {
-  const pools = budget?.pools;
-  if (!pools || typeof pools !== "object") return unknown("pool view: the routing budget did not answer");
-  const snapshotStale = budget.diagnostics?.stale === true;
-  const hidden = text("hidden (stale reading)", "muted");
-  const rows = Object.entries(POOL_LABELS).filter(([id]) => !OPTIONAL_POOLS.has(id) || Object.hasOwn(pools, id)).map(([id, label]) => {
-    const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
-    const rowStale = snapshotStale || pool.stale === true;
-    const freeResets = resetCreditsCell(pool.reset_credits, rowStale);
-    const flight = rowStale ? hidden
-      : text(typeof pool.in_flight === "number" && Number.isFinite(pool.in_flight) ? String(pool.in_flight) : "unknown",
-        typeof pool.in_flight === "number" && Number.isFinite(pool.in_flight) ? "" : "muted");
-    if (rowStale) {
-      return [text(label), formatHeadroomCell(pool.unspent_headroom), dispatchPaceCell(pool, true),
-        hidden, hidden, hidden, freeResets, flight];
-    }
-    return [text(label), formatHeadroomCell(pool.unspent_headroom), dispatchPaceCell(pool, false),
-      poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), freeResets, flight];
-  });
-  const unattributed = budget.unattributed_in_flight;
-  const note = !snapshotStale && typeof unattributed === "number" && unattributed > 0
-    ? `<p class="muted">${unattributed} running task(s) recorded no subscription account and are not counted on any pool.</p>` : "";
-  return "<h3>Burn plan: each pool's verdict, actual use against target pace, and when it is back</h3>"
-    + table(POOL_HEADERS, rows, true) + note;
-}
 
 // Measured burn per pool and the tasks behind it (``measured_burn`` in each routing-budget pool row, #2955).
 const BURN_REASONS = {
@@ -675,35 +419,41 @@ function renderPoolBurn(budget) {
     + `<ul class="limits-list">${items.join("")}</ul></div>`;
 }
 
-const detailState = {accounts: false, extra: false};
+const detailState = {extra: false};
 function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now()) {
   if (typeof document === "object" && document && typeof document.getElementById === "function") {
-    const a = document.getElementById("subs-accounts-detail"), e = document.getElementById("subs-extra-detail");
-    if (a) detailState.accounts = Boolean(a.open);
+    const e = document.getElementById("subs-extra-detail");
     if (e) detailState.extra = Boolean(e.open);
   }
-  const limitsHtml = renderLimitsBlock(aiAccounts, receivedAt) + renderPoolBurn(budget);
-  const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
-    : unknown("API account balances: the routing budget did not answer");
-  if (!subs) return limitsHtml + burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
-  const {groups, hidden} = subscriptionRows(subs, budget, logins);
+  const now = Date.now();
+  const model = accountRowsFromSubscriptions(subs, budget, logins, aiAccounts, now, receivedAt);
+  const covered = {
+    pools: new Set(model.rows.map(r => r.pool).filter(Boolean)),
+    creditIds: new Set(model.rows.flatMap(r => [r.pool, ...(r.credits || []).map(c => c.id)]).filter(Boolean)),
+  };
   const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
-  const facts = subs.sources?.plan_facts, cache = subs.sources?.usage_cache, notes = [];
+  const notes = [];
+  if (!subs) notes.push("Subscription account snapshot unavailable.");
   if (!snapshotStale && typeof unattributed === "number" && unattributed > 0)
     notes.push(`${unattributed} running task(s) recorded no subscription account and are not counted on any pool.`);
   if (!budget?.pools || typeof budget.pools !== "object")
     notes.push("Routing budget pool targets and in-flight counts unavailable: the routing budget did not answer.");
+  const facts = subs?.sources?.plan_facts, cache = subs?.sources?.usage_cache;
   if (facts?.reason_code) notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
   if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
-  if (hidden.length) notes.push(`Hidden, subscription ended: ${hidden.join(", ")}.`);
+  if (model.hidden.length) notes.push(`Hidden, subscription ended: ${model.hidden.join(", ")}.`);
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
-  const head = `<thead><tr>${SUBSCRIPTION_HEADERS.map(h => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
-  const subsTable = groups ? `<table class="subs">${head}<tbody>${groups}</tbody></table>` : '<p class="muted">None.</p>';
-  const activeCount = (subs.providers || []).flatMap(p => p.accounts || []).filter(row => !row.plan?.ended).length;
-  return limitsHtml
-    + `<details class="subs-details" id="subs-accounts-detail"${detailState.accounts ? " open" : ""}>`
-    + `<summary>All subscription accounts (${activeCount} active · weekly, 5-hour, pace, sign-in)</summary>${subsTable}`
-    + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + "</details>"
+
+  const tableHtml = (snapshotStale ? '<p class="warn">Stale routing budget — pool figures withheld until refreshed.</p>' : "")
+    + (model.rows.length ? renderAccountTable(model, now) : unknown("subscription account snapshot unavailable"))
+    + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
+  const otherLimitsHtml = renderLimitsBlock(aiAccounts, receivedAt, covered);
+  const burnHtml = renderPoolBurn(budget);
+  const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
+    : unknown("API account balances: the routing budget did not answer");
+  return tableHtml
+    + otherLimitsHtml
+    + burnHtml
     + `<details class="subs-details" id="subs-extra-detail"${detailState.extra ? " open" : ""}>`
     + `<summary>Cursor windows and API account balances</summary>${cursorUsage(budget)}${api}</details>`;
 }
@@ -738,7 +488,7 @@ const PANELS = [
     onData: (data, latest) => { latest.logins = data[1]; latest.aiAccounts = data[2]; },
     onError: latest => { latest.logins = null; latest.aiAccounts = null; },
     retry: (budget, logins, aiAccounts) => !budget?.subscriptions || !logins || logins.state === "pending" || !aiAccounts,
-    onTick: (_panel, _latest, _chips, now) => tickLimitAges(now),
+    onTick: (_panel, _latest, _chips, now) => { tickAccountReadingAges(now); tickLimitAges(now); },
   },
 ];
 

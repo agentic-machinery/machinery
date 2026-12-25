@@ -4122,7 +4122,37 @@ def _pace_sign_in(
     login_row: Mapping[str, Any] | None,
     logins_state: str,
     now: datetime,
+    server_rows: list[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    peers: list[dict[str, Any]] = []
+    peer_problem = False
+    if logins_state == "ok" and server_rows:
+        for srow in server_rows:
+            server = srow.get("server")
+            if not isinstance(server, str) or not server:
+                continue
+            s_logged = srow.get("logged_in")
+            s_exp_dt = subscriptions._moment(srow.get("expires_at"))
+            s_exp_iso = subscriptions._iso(s_exp_dt) if s_exp_dt is not None else None
+            s_reason = srow.get("reason_code")
+            if s_logged is not True or (
+                s_exp_dt is not None and (s_exp_dt - now).total_seconds() / 86400.0 < 7.0
+            ):
+                peer_problem = True
+            peers.append({
+                "server": server,
+                "logged_in": s_logged if isinstance(s_logged, bool) else None,
+                "expires_at": s_exp_iso,
+                "reason_code": str(s_reason) if isinstance(s_reason, str) and s_reason else None,
+            })
+
+    def _finish(result: dict[str, Any]) -> dict[str, Any]:
+        if peers:
+            result = {**result, "servers": peers}
+            if peer_problem:
+                result["problem"] = True
+        return result
+
     if logins_state != "ok":
         return {
             "status": "unknown",
@@ -4132,63 +4162,80 @@ def _pace_sign_in(
             "reason": "pending" if logins_state == "pending" else "unavailable",
         }
     if login_row is None:
-        return {
+        return _finish({
             "status": "unknown",
             "logged_in": None,
             "expires_at": None,
             "problem": False,
             "reason": "no_sign_in_reader",
-        }
+        })
     logged_in = login_row.get("logged_in")
     if logged_in is False:
-        return {
+        return _finish({
             "status": "signed_out",
             "logged_in": False,
             "expires_at": None,
             "problem": True,
             "reason": str(login_row.get("reason_code") or "signed_out"),
-        }
+        })
     if logged_in is not True:
-        return {
+        return _finish({
             "status": "unknown",
             "logged_in": None,
             "expires_at": None,
             "problem": True,
             "reason": str(login_row.get("reason_code") or "probe_failed"),
-        }
+        })
     exp_dt = subscriptions._moment(login_row.get("expires_at"))
     if exp_dt is None:
-        return {
+        return _finish({
             "status": "signed_in",
             "logged_in": True,
             "expires_at": None,
             "problem": False,
             "reason": None,
-        }
+        })
     days_left = (exp_dt - now).total_seconds() / 86400.0
     exp_iso = subscriptions._iso(exp_dt)
     if days_left <= 0:
-        return {
+        return _finish({
             "status": "expired",
             "logged_in": True,
             "expires_at": exp_iso,
             "problem": True,
             "reason": "sign_in_expired",
-        }
+        })
     if days_left < 7.0:
-        return {
+        return _finish({
             "status": "expiring_soon",
             "logged_in": True,
             "expires_at": exp_iso,
             "problem": True,
             "reason": "sign_in_expiring_soon",
-        }
-    return {
+        })
+    return _finish({
         "status": "signed_in",
         "logged_in": True,
         "expires_at": exp_iso,
         "problem": False,
         "reason": None,
+    })
+
+
+def _pace_plan(plan: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Public plan renewal/end facts for the shared account table."""
+    if not plan:
+        return None
+    status = plan.get("status")
+    return {
+        "status": str(status) if isinstance(status, str) else "unknown",
+        "cancelled": plan.get("cancelled") is True,
+        "ended": plan.get("ended") is True,
+        "ends_on": plan.get("ends_on") if isinstance(plan.get("ends_on"), str) else None,
+        "days_to_end": plan.get("days_to_end") if isinstance(plan.get("days_to_end"), int) and not isinstance(plan.get("days_to_end"), bool) else None,
+        "next_renewal_on": plan.get("next_renewal_on") if isinstance(plan.get("next_renewal_on"), str) else None,
+        "days_to_renewal": plan.get("days_to_renewal") if isinstance(plan.get("days_to_renewal"), int) and not isinstance(plan.get("days_to_renewal"), bool) else None,
+        "reason_code": plan.get("reason_code") if isinstance(plan.get("reason_code"), str) else None,
     }
 
 
@@ -4274,6 +4321,7 @@ def compute_account_pace(
     login_row: Mapping[str, Any] | None,
     logins_state: str,
     now: datetime,
+    server_login_rows: list[Mapping[str, Any]] | None = None,
     in_flight: int | None = None,
     recent_burn_pp_per_h: float | None = None,
     recent_avg_workers: float | None = None,
@@ -4321,7 +4369,7 @@ def compute_account_pace(
         reading_reason=reading_reason,
         now=now,
     )
-    sign_in = _pace_sign_in(account, login_row, logins_state, now)
+    sign_in = _pace_sign_in(account, login_row, logins_state, now, server_rows=server_login_rows)
 
     weekly = panel_values.mapping(row.get("weekly"))
     pace = panel_values.mapping(row.get("pace"))
@@ -4531,6 +4579,7 @@ def compute_account_pace(
         "pool": pool,
         "account": account,
         "provider": provider,
+        "watch_only": subscriptions.is_watch_only(account),
         "verdict": acct_verdict["verdict"],
         "verdict_label": acct_verdict["verdict_label"],
         "projected_expire_pct": acct_verdict["projected_expire_pct"],
@@ -4565,6 +4614,7 @@ def compute_account_pace(
         "deadline_at": deadline_at,
         "five_hour": five_hour,
         "credits_left": credits_left,
+        "plan": _pace_plan(panel_values.mapping(row.get("plan"))),
         "sign_in": sign_in,
         "reading": reading,
     }
@@ -4580,6 +4630,7 @@ def build_pace_snapshot(
     config: Mapping[str, Any] | None = None,
     pool_states: Mapping[str, Mapping[str, Any]] | None = None,
     logins: Mapping[str, Any] | None = None,
+    credit_pools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the compact per-account weekly pace projection from cached reader state only."""
     current_time = (now or datetime.now(UTC)).astimezone(UTC)
@@ -4602,6 +4653,10 @@ def build_pace_snapshot(
         for item in panel_values.rows(public_logins.get("accounts"), 16)
         if isinstance(item.get("account"), str)
     }
+    login_servers_by_account: dict[str, list[Mapping[str, Any]]] = {}
+    for item in panel_values.rows(public_logins.get("servers"), 64):
+        if isinstance(item.get("account"), str):
+            login_servers_by_account.setdefault(str(item["account"]), []).append(item)
     pool_flight = (
         in_flight_by_pool
         if in_flight_by_pool is not None
@@ -4652,6 +4707,7 @@ def build_pace_snapshot(
                     login_row=login_by_account.get(login_key),
                     logins_state=logins_state,
                     now=current_time,
+                    server_login_rows=login_servers_by_account.get(login_key),
                     in_flight=None if pool_flight is None else pool_flight.get(pool_id, 0),
                     recent_burn_pp_per_h=recent_burn,
                     recent_avg_workers=recent_workers,
@@ -4698,7 +4754,7 @@ def build_pace_snapshot(
         else:
             section_state, section_reason = "fresh", None
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": PACE_SCHEMA_VERSION,
         "generated_at": _isoformat_z(current_time),
         "source": "subscriptions,account_logins",
@@ -4710,6 +4766,9 @@ def build_pace_snapshot(
         "active_count": len(accounts),
         "accounts": accounts,
     }
+    if credit_pools is not None:
+        out["credit_pools"] = credit_pools
+    return out
 
 
 @router.get("/pace/v1")

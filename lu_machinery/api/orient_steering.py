@@ -25,7 +25,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -815,23 +815,15 @@ def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime
     return _brief_src("planning", issues.get("observed_at"), bound, now, state=state, reason=f"planning_{state}" if state else None), items, private_count
 
 
-def _brief_running_out(
+def _brief_credit_rows(
     ctx: Any,
     readers: Any,
     now: datetime,
-    *,
-    snapshot: Mapping[str, Any] | None = None,
-    config: Mapping[str, Any] | None = None,
-    pool_states: Mapping[str, Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
+    rows: Mapping[str, Mapping[str, Any]],
+    config: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]]:
+    """Build cached prepaid credit rows (including Google AI plan a/b) without starting probes."""
     ai, subs = readers.ai_accounts, readers.subscriptions
-    if snapshot is None:
-        snapshot = subs.subscriptions_snapshot(now=now)
-    if config is None:
-        config = subs.pace_config_or_none()
-    if pool_states is None:
-        pool_states = subs.pool_statuses(snapshot, config=config, now=now, readings=subs.READINGS)
-    rows = {r["account"]: r for p in snapshot.get("providers") or [] for r in p.get("accounts") or [] if isinstance(r, dict) and isinstance(r.get("account"), str)}
     stored = readers.state_helpers.cache_get_stored(readers.state_helpers.ctx_scoped_ttl_key(ctx, ai._SCHEMA))
     local = stored[0] if stored is not None and isinstance(stored[0], dict) else None
     credit_models = config["credit_pools"] if config is not None else (local or {}).get("credit_models", {})
@@ -855,10 +847,56 @@ def _brief_running_out(
                              spent=ai._figure(None if lb and not data.get("usage_usd") else ai._nonnegative(data.get("usage_usd")), "estimate", local["observed_at"]),
                              left=ai._figure(None if lb else ai._nonnegative(data.get("balance")), "estimate", local["observed_at"]),
                              expiry=ai._figure(data.get("target_at"), "estimate", local["observed_at"]))
-            credit_rows.append({**row, "spent_lower_bound": True} if lb else row)
+            if lb:
+                row["spent_lower_bound"] = True
+            if data.get("pace_reason"):
+                row["pace_reason"] = data.get("pace_reason")
+            credit_rows.append(row)
+    gemini_local = _map((local or {}).get("gemini"))
+    for account_key, gdata in gemini_local.items():
+        if not isinstance(account_key, str) or not isinstance(gdata, Mapping):
+            continue
+        valid_through = subs._plan_day(gdata.get("valid_until"))
+        observed_at = gdata.get("fetched_at")
+        valid = valid_through is not None and valid_through.date() >= now.date()
+        expires_at = None
+        if valid_through is not None and valid_through.date() < date.max:
+            expires_at = ai.panel_values.isoformat_z(valid_through + timedelta(days=1))
+        spent = ai._nonnegative(gdata.get("usage_usd")) if valid else None
+        left = ai._nonnegative(gdata.get("estimated_remaining_usd")) if valid else None
+        credit_rows.append(ai._credit(
+            f"gemini:{account_key}:api_credit", f"Google AI plan {account_key}", "USD",
+            spent=ai._figure(spent, "estimate", observed_at),
+            left=ai._figure(left, "estimate", observed_at),
+            expiry=ai._figure(expires_at, "estimate", observed_at),
+        ))
     # Cache-only prepaid API snapshots: get_api_accounts_snapshot() can call trigger_api_account_background_refresh().
     api_snaps = {p: readers.sub_usage._api_account_snapshot(p) for p in readers.sub_usage.API_ACCOUNT_PROVIDERS}
     credit_rows.extend(ai._other_credits(api_snaps))
+    return credit_rows, credit_statuses, credit_models
+
+
+def _brief_running_out(
+    ctx: Any,
+    readers: Any,
+    now: datetime,
+    *,
+    snapshot: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+    pool_states: Mapping[str, Mapping[str, Any]] | None = None,
+    credit_bundle: tuple[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    ai, subs = readers.ai_accounts, readers.subscriptions
+    if snapshot is None:
+        snapshot = subs.subscriptions_snapshot(now=now)
+    if config is None:
+        config = subs.pace_config_or_none()
+    if pool_states is None:
+        pool_states = subs.pool_statuses(snapshot, config=config, now=now, readings=subs.READINGS)
+    rows = {r["account"]: r for p in snapshot.get("providers") or [] for r in p.get("accounts") or [] if isinstance(r, dict) and isinstance(r.get("account"), str)}
+    credit_rows, credit_statuses, credit_models = (
+        _brief_credit_rows(ctx, readers, now, rows, config) if credit_bundle is None else credit_bundle
+    )
     limits = ai.build_limits(account_rows=rows, active_pools=subs.shown_pool_ids(),
                              pool_states=pool_states,
                              credit_rows=credit_rows, credit_statuses=credit_statuses, credit_models=credit_models,
@@ -1093,9 +1131,19 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
             subs_bundle.update(snapshot=snap, config=cfg, pool_states=states)
         return subs_bundle["snapshot"], subs_bundle["config"], subs_bundle["pool_states"]
 
-    limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now, **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
+    credits_bundle: tuple[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]] | None = None
+
+    def _load_credits() -> tuple[list[dict[str, Any]], dict[str, Any], Mapping[str, Any]]:
+        nonlocal credits_bundle
+        if credits_bundle is None:
+            snap, cfg, _states = _load_subs()
+            rows = {r["account"]: r for p in snap.get("providers") or [] for r in p.get("accounts") or [] if isinstance(r, dict) and isinstance(r.get("account"), str)}
+            credits_bundle = _brief_credit_rows(ctx, readers, now, rows, cfg)
+        return credits_bundle
+
+    limits = safe("ai_accounts", lambda: _brief_running_out(ctx, readers, now, credit_bundle=_load_credits(), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                   {"bound_s": 900, "lead": None, "items": [], "total": None, "runs_out_count": 0, "unspent_count": 0, "fine_count": 0, "unknown_count": 0, "unknown_items": [], "more_url": "/subscriptions"})
-    pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, ctx=ctx, in_flight_by_pool=_pool_worker_counts(ctx, readers), **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
+    pace = safe("pace", lambda: readers.state.build_pace_snapshot(now=now, ctx=ctx, in_flight_by_pool=_pool_worker_counts(ctx, readers), credit_pools=_load_credits()[0], **dict(zip(("snapshot", "config", "pool_states"), _load_subs(), strict=True))),
                 {"schema_version": readers.state.PACE_SCHEMA_VERSION, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                  "bound_s": 900, "active_count": 0, "accounts": []})
     delivered = safe("milestones_history", lambda: _brief_delivered(ctx, readers, monitor, confirmed, now),

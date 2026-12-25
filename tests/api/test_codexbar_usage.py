@@ -2278,7 +2278,7 @@ def _render_home_usage(subs, budget=None):
 def _home_row(rendered, pool):
     import re
 
-    row = re.search(rf'<tr><td>{re.escape(pool)}</td>(.*?)</tr>', rendered, re.S)
+    row = re.search(rf'<tr\b[^>]*><td class="acct-name"><strong>{re.escape(pool)}</strong>(?:<div[^>]*>.*?</div>)?</td>(.*?)</tr>', rendered, re.S)
     assert row is not None, rendered
     return row.group(1)
 
@@ -2339,32 +2339,27 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     assert 'arbitrary-cache-label' not in rendered
     assert 'Current catalog models.' not in rendered
     row = _home_row(rendered, 'Codex a')
-    assert '70%' in row and 'deficit' not in row.lower()
-    assert 'class="warn">used 30 %, at this speed used up on 2 Jan 01:59 UTC, 22 hours too early' in row
-    assert 'resets Thu 3 Jan, 00:00 UTC' in row and 'in 1 day 12 h' in row
-    assert 'fresh, &lt; 1 min old' in row
+    assert '70% left' in row and 'deficit' not in row.lower()
+    assert 'Too fast' in row and 'too early' in row
+    assert 'Thu 3 Jan, 00:00 UTC' in row and 'in 1 d 12 h' in row
+    assert 'fresh' in row and '30 s old' in row
     pools = {
-        'codex:a': {'status': 'cool', 'reset_credits': {'status': 'ok', 'available_count': 2, 'expires_at': [
-            '2030-01-03T08:13:52Z', '2030-01-03T15:43:02Z',
-        ]}},
-        'codex:b': {'status': 'cool', 'reset_credits': {'status': 'ok', 'available_count': 0, 'expires_at': []}},
-        'claude:a': {'status': 'cool', 'reset_credits': {
-            'status': 'unavailable', 'reason_code': 'inventory_not_reported', 'source': 'codexbar_oauth',
-        }},
+        'codex:a': {'status': 'cool', 'verdict': 'too_fast', 'in_flight': 2, 'target_used_pct': 40.0},
+        'codex:b': {'status': 'cool', 'verdict': 'ok', 'in_flight': 0, 'target_used_pct': 30.0},
+        'claude:a': {'status': 'cool', 'verdict': 'ok', 'in_flight': 1, 'target_used_pct': 30.0},
     }
     pool_table = _render_home_usage(payload, {'pools': pools}).split('</table>', 1)[0]
-    assert '2 · expires 2030-01-03T08:13:52Z · expires 2030-01-03T15:43:02Z' in _home_row(pool_table, 'Codex a')
-    assert 'data-label="Free resets">0</td>' in _home_row(pool_table, 'Codex b')
-    assert 'no reset credit inventory · CodexBar OAuth' in _home_row(pool_table, 'Claude a')
+    assert 'should be 60%' in _home_row(pool_table, 'Codex a')
+    assert 'data-label="Agents" class="num">0</td>' in _home_row(pool_table, 'Codex b')
     stale = _render_home_usage(payload, {'pools': pools, 'diagnostics': {'stale': True}}).split('</table>', 1)[0]
-    assert 'stale inventory' in _home_row(stale, 'Codex a') and '08:13:52Z' not in stale
+    assert 'reading is stale' in _home_row(stale, 'Codex a') and 'should be 60%' not in stale
 
 
 @pytest.mark.parametrize('invalid', [None, 'bad', '', True, [], {}, '42', -1, 101],
                          ids=['null', 'text', 'empty', 'boolean', 'array', 'object', 'numeric-string', 'negative', 'over-100'])
 def test_home_usage_invalid_percentages_are_unknown(invalid):
-    row = _home_row(_render_home_usage(_home_subs(weekly=_weekly(left_pct=invalid))), 'Codex a')
-    assert '%</td>' not in row.split('</td>')[0] + '</td>'
+    row = _home_row(_render_home_usage(_home_subs(weekly=_weekly(left_pct=invalid, used_pct=invalid))), 'Codex a')
+    assert '% left' not in row
     assert 'class="bar"' not in row
 
 
@@ -2373,17 +2368,17 @@ def test_home_usage_missing_stale_and_unavailable_are_explicit():
     missing = _home_row(_render_home_usage(_home_subs(
         reading={'status': 'unknown', 'read_at': None, 'age_s': None, 'reason_code': 'no_reading'},
         weekly={'status': 'unknown', 'reason_code': 'no_reading'}, pace={'status': 'unknown', 'reason_code': 'no_reading'})), 'Codex a')
-    assert 'NO READING (no reading)' in missing and '70%' not in missing and '2030-01-03' not in missing
+    assert '⚠ NO READING' in missing and 'no reading' in missing and '70% left' not in missing and '2030-01-03' not in missing
     stale = _home_row(_render_home_usage(_home_subs(
         reading={'status': 'stale', 'read_at': '2030-01-01T11:30:00Z', 'age_s': 1800})), 'Codex a')
-    assert 'STALE, 30m old' in stale and '70%' not in stale and '2030-01-03' not in stale
+    assert '⚠ STALE' in stale and '30 min old' in stale and '70% left' not in stale and '2030-01-03' not in stale
     # A fresh flag cannot override elapsed age.
     aged = _home_row(_render_home_usage(_home_subs(
         reading={'status': 'fresh', 'read_at': '2030-01-01T11:00:00Z', 'age_s': 3600})), 'Codex a')
-    assert 'STALE, 1h 0m old' in aged and 'fresh' not in aged
+    assert '⚠ STALE' in aged and '1 hr old' in aged and 'class="acct-main ok">fresh' not in aged
     unknown = _home_row(_render_home_usage(_home_subs(
         reading={'status': 'fresh', 'read_at': '2030-01-01T11:00:00Z', 'age_s': 'bad'})), 'Codex a')
-    assert 'FRESHNESS UNKNOWN, age unknown' in unknown
+    assert '⚠ unknown' in unknown and 'age unknown' in unknown
     budget = {'agents': {'cursor': {'probe_state': 'NEED_PROBE'}}}
     rendered = _render_home_usage(_home_subs(), budget)
     assert '<td>Cursor Auto</td>' in rendered and '<td>Cursor API</td>' in rendered
@@ -2409,7 +2404,7 @@ def test_home_usage_missing_stale_and_unavailable_are_explicit():
 @pytest.mark.parametrize('timestamp', [1893628800, 1893628800000], ids=['seconds', 'milliseconds'])
 def test_home_usage_epoch_reset_matches_iso(timestamp):
     row = _home_row(_render_home_usage(_home_subs(weekly=_weekly(resets_at=timestamp))), 'Codex a')
-    assert 'resets Thu 3 Jan, 00:00 UTC' in row and 'in 1 day 12 h' in row and '1970' not in row
+    assert 'Thu 3 Jan, 00:00 UTC' in row and 'in 1 d 12 h' in row and '1970' not in row
 
 
 def test_home_usage_unsafe_labels_are_escaped():
@@ -2432,17 +2427,17 @@ def test_home_usage_ended_subscription_disappears_and_cancelled_is_marked():
     rendered = _render_home_usage(_home_subs(
         {'provider': 'grok', 'label': 'Grok', 'accounts': [_home_account('Grok bot', plan=ended)]},
         {'provider': 'codex', 'label': 'Codex', 'accounts': [_home_account('Codex b', plan=open_end)]}))
-    assert '<td>Grok bot</td>' not in rendered and 'Hidden, subscription ended: Grok bot (ended 2029-12-31)' in rendered
-    assert 'cancelled, end date not configured' in _home_row(rendered, 'Codex b')
+    assert '<strong>Grok bot</strong>' not in rendered and 'Hidden, subscription ended: Grok bot (ended 2029-12-31)' in rendered
+    assert 'cancelled, end unknown' in _home_row(rendered, 'Codex b')
     # Both Gemini rows belong to one subscription and render plain Gemini display labels.
     agy = [_home_account('AGY Gemini', plan=ended), _home_account('AGY Claude/GPT', plan=ended)]
     gone = _render_home_usage(_home_subs({'provider': 'agy', 'label': 'AGY', 'accounts': agy}))
-    assert '<td>Gemini account a (Gemini)</td>' not in gone and '<td>Gemini account a (Claude/GPT)</td>' not in gone
-    assert '<td>AGY Gemini</td>' not in gone and '<td>AGY Claude/GPT</td>' not in gone
+    assert '<strong>Gemini account a (Gemini)</strong>' not in gone and '<strong>Gemini account a (Claude/GPT)</strong>' not in gone
+    assert 'AGY Gemini' not in gone and 'AGY Claude/GPT' not in gone
     assert 'Hidden, subscription ended: Gemini account a (Gemini) (ended 2029-12-31)' in gone
     agy = [_home_account('AGY Gemini', plan=open_end), _home_account('AGY Claude/GPT', plan=open_end)]
     cancelled = _render_home_usage(_home_subs({'provider': 'agy', 'label': 'AGY', 'accounts': agy}))
-    assert cancelled.count('cancelled, end date not configured') == 2
+    assert cancelled.count('cancelled, end unknown') == 2
 
 
 _CODEX_ACCOUNT_KEYS = ("codex", "codex:a", "codex:b")
@@ -2714,7 +2709,8 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
     }
     assert failed["weekly"]["status"] == "unknown" and failed["weekly"].get("used_pct") is None
     assert secret not in json.dumps(payload)
-    assert "NO READING (grok usage http 503)" in _home_row(_render_home_usage(payload), "Grok bot")
+    grok_fail_row = _home_row(_render_home_usage(payload), "Grok bot")
+    assert "⚠ NO READING" in grok_fail_row and "grok usage http 503" in grok_fail_row
 
     cache_entry = {"usage": healthy["record"]}
     pools["Grok+Cursor"] = cache_entry
@@ -2731,7 +2727,7 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
     recovered, payload = row()
     assert recovered["source"] == "monitor" and recovered["reading"]["status"] == "fresh"
     assert recovered["reading"]["reason_code"] is None and recovered["weekly"]["used_pct"] == 37.5
-    assert "63%</td>" in _home_row(_render_home_usage(payload), "Grok bot")
+    assert "63% left" in _home_row(_render_home_usage(payload), "Grok bot")
 
 
 def test_path_loaded_private_module_normalizes_data(private_binding, capsys):
