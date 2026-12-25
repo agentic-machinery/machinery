@@ -1395,6 +1395,7 @@ def test_recovery_concurrent_rerun_vs_reenqueue_and_keeper_sole_ownership(
                 }}}}), "")
             data = {"data": {"repository": {"pullRequest": {
                 "headRefOid": HEAD_A, "isMergeQueueEnabled": True, "id": "PR_42",
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "change (#42)", "viewerMergeBodyText": "change",
             }}}}
         elif argv[1] == "api":

@@ -551,6 +551,7 @@ class _recovery_Transport:
                             "headRefOid": self.head,
                             "isMergeQueueEnabled": True,
                             "id": "PR_fixture_42",
+                            "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                             "viewerMergeHeadlineText": "change (#42)",
                             "viewerMergeBodyText": "change",
                         }
@@ -1286,6 +1287,7 @@ def test_merge_readiness_applies_to_public_and_private(synthetic_opsec, repo, st
                 return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
             body = {"data": {"repository": {"pullRequest": {
                 "id": "PR_fixture_1", "headRefOid": "a" * 40, "isMergeQueueEnabled": True,
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "clean (#1)", "viewerMergeBodyText": "clean"}}}}
         elif args[1:4] == ["api", "--method", "GET"]:
             reads.append(args)
@@ -1326,6 +1328,7 @@ def test_review_contract_change_without_canary_evidence_can_merge(synthetic_opse
         elif args[1:5] == ["api", "--method", "POST", "graphql"]:
             body = {"data": {"repository": {"pullRequest": {
                 "id": "PR_fixture_1", "headRefOid": "a" * 40, "isMergeQueueEnabled": False,
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "clean (#1)", "viewerMergeBodyText": "clean"}}}}
         elif args[1:4] == ["api", "--method", "GET"]:
             if "/pulls/1/files" in args[4]:

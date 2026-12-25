@@ -420,6 +420,7 @@ def test_merge_readiness_reads_and_the_merge_receive_no_override(synthetic_opsec
             pull = {
                 "id": "PR_node", "headRefOid": head,
                 "isInMergeQueue": bool(queued), "isMergeQueueEnabled": True,
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "clean (#1)",
                 "viewerMergeBodyText": "* " + TOKEN,
             }
