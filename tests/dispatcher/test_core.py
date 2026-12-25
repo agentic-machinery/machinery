@@ -1672,6 +1672,7 @@ def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_f
 @pytest.mark.parametrize("case", [
     "valid",
     "updated_from_newer_main",
+    "unchanged_midrun_accepted_pr",
     "outside_owned",
     "outside_owned_without_trailer",
     "second_pr_closed",
@@ -1679,10 +1680,10 @@ def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_f
     "no_task_commit",
 ])
 def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, monkeypatch, case):
-    """Defect class (#3167 / #3494 / #3505 R1-F2, cto-opus56-livesfix): a write task given explicit --pr-scope
+    """Defect class (#3167 / #3494 / #3505 R1-F2, R3-F9, cto-opus56-livesfix): a write task given explicit --pr-scope
     numbers that pushes X-Agent commits to those open PRs and exits on a clean worktree settles as no_deliverable
-    (no_commits_or_unknown), or fails to enforce owned_paths across unattributed post-start commits and all
-    scoped PRs."""
+    (no_commits_or_unknown), refuses valid work when another mid-run accepted scoped PR is left unchanged, or
+    fails to enforce owned_paths across unattributed post-start commits and all scoped PRs."""
     identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
 
     def run_git(cwd: Path, *args: str) -> str:
@@ -1743,7 +1744,12 @@ def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, 
     run_git(repo, "push", "-q", "origin", "HEAD:refs/heads/pr-14532")
 
     run_git(repo, "checkout", "-q", "pr-14533")
-    if case not in ("no_task_commit", "second_pr_closed"):
+    if case == "unchanged_midrun_accepted_pr":
+        # Another task advances PR #14533 after task start; this task then accepts it unchanged while fixing #14532.
+        (repo / "other-midrun.txt").write_text("other worker mid-run\n")
+        run_git(repo, "add", "other-midrun.txt")
+        run_git(repo, *identity, "commit", "-qm", "Other mid-run\n\nX-Agent: codex/other-task-2")
+    elif case not in ("no_task_commit", "second_pr_closed"):
         (repo / "owned-b.txt").write_text("fix b\n")
         run_git(repo, "add", "owned-b.txt")
         run_git(repo, *identity, "commit", "-qm", "Fix 14533\n\nX-Agent: claude/livesfix-test")
@@ -1793,10 +1799,23 @@ def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, 
         "pr_scope": ["14532", "14533"],
         "task_start_remote_refs": None if case == "no_pre_start_refs" else [start, pre_14532, pre_14533],
     }
+    if case == "unchanged_midrun_accepted_pr":
+        record["run_nonce"] = "n" * 32
+        record["owned_path_grants"] = [{
+            "task_id": "livesfix-test",
+            "run_nonce": "n" * 32,
+            "grant_id": "grant-14533",
+            "owned_paths": ["other-midrun.txt"],
+            "pull_request": {"number": 14533, "branch": "pr-14533", "head": head_14533},
+        }]
     worker._enforce_delivery(record)
     if case in ("valid", "updated_from_newer_main"):
         assert (record["status"], record["error"]) == ("done", None)
         assert record["delivery_prs"] == [f"{slug}#14532", f"{slug}#14533"]
+        assert "delivery_merge_sha" not in record
+    elif case == "unchanged_midrun_accepted_pr":
+        assert (record["status"], record["error"]) == ("done", None)
+        assert record["delivery_prs"] == [f"{slug}#14532"]
         assert "delivery_merge_sha" not in record
     elif case == "outside_owned":
         assert record["status"] == "no_deliverable"
