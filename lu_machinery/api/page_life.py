@@ -79,7 +79,7 @@ _MAX_TITLE_SCAN_BYTES = 16 * 1024  # not-a-parameter: structural prefix cap for 
 
 _RECEIPT_KINDS = {"owner_read", "live_check", "a1_sound"}
 _OWNER_IDENTITIES = {"owner", "site-owner", "operator"}
-_ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued")
+_ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued", "needs_finalize")
 _PLAN_FP_KEYS = frozenset({
     "workflow_sha256",
     "workflow_version",
@@ -407,14 +407,13 @@ def _evaluate_plan_version(
 
     rec_prompt = recorded.get("prompt_sha256")
     rec_tutor = recorded.get("tutor_sha256")
-    if isinstance(rec_prompt, str) and current_prompt_sha is not None:
+    if current_prompt_is_private:
+        effective_prompt = rec_tutor if isinstance(rec_tutor, str) else rec_prompt
+    else:
+        effective_prompt = rec_prompt
+    if isinstance(effective_prompt, str) and current_prompt_sha is not None:
         comparable += 1
-        if rec_prompt != current_prompt_sha:
-            changed_fields.append("prompt")
-    elif current_prompt_is_private and isinstance(rec_tutor, str) and current_prompt_sha is not None:
-        # Only compare tutor_sha256 when the step explicitly configures a private tutor prompt digest.
-        comparable += 1
-        if rec_tutor != current_prompt_sha:
+        if effective_prompt != current_prompt_sha:
             changed_fields.append("prompt")
 
     rec_inputs = recorded.get("inputs_sha256")
@@ -441,8 +440,7 @@ def _evaluate_plan_version(
         older_ver = (
             rec_ver
             or (rec_wf[:12] if isinstance(rec_wf, str) else None)
-            or (rec_prompt[:12] if isinstance(rec_prompt, str) else None)
-            or (rec_tutor[:12] if current_prompt_is_private and isinstance(rec_tutor, str) else None)
+            or (effective_prompt[:12] if isinstance(effective_prompt, str) else None)
             or (rec_inputs[:12] if isinstance(rec_inputs, str) else None)
             or "older"
         )
@@ -1398,13 +1396,20 @@ def collect_task_and_verdict_index(
     if tasks_dir.is_dir():
         try:
             task_files = sorted(
-                (p for p in tasks_dir.iterdir() if p.name.endswith(".json") and not p.name.startswith(".")),
+                (
+                    p
+                    for p in tasks_dir.iterdir()
+                    if p.name.endswith(".json")
+                    and not p.name.startswith(".")
+                    and not p.name.endswith(".archived.json")
+                ),
                 key=lambda p: p.stat().st_mtime if not p.is_symlink() else 0.0,
                 reverse=True,
             )[:_MAX_TASK_FILES]
         except OSError:
             task_files = []
 
+        seen_live_tids: set[str] = set()
         for path in task_files:
             if path.is_symlink():
                 continue
@@ -1414,6 +1419,10 @@ def collect_task_and_verdict_index(
             tid = rec.get("task_id")
             if not isinstance(tid, str) or not tid:
                 continue
+            # Superseded or non-canonical task files never overwrite the live <task_id>.json state.
+            if path.name != f"{tid}.json" or tid in seen_live_tids:
+                continue
+            seen_live_tids.add(tid)
             if _is_private_task(rec, fleet_repos):
                 # Fail closed: private-classified tasks never expose metadata or prompts here.
                 # Retain only anonymous active page/path flags so the duplicate-start guard still blocks.
@@ -1422,7 +1431,12 @@ def collect_task_and_verdict_index(
                     priv_page = rec.get("page")
                     if out_private_active_pages is not None and isinstance(priv_page, str) and parse_page_ref(priv_page):
                         out_private_active_pages.add(priv_page.strip())
-                    if out_private_active_paths is not None:
+                    rec_repo = rec.get("repo") or rec.get("repository")
+                    if (
+                        out_private_active_paths is not None
+                        and isinstance(rec_repo, str)
+                        and rec_repo in allowed_repos
+                    ):
                         out_private_active_paths.update(_extract_task_paths(rec))
                 tasks_by_key.pop(tid, None)
                 continue

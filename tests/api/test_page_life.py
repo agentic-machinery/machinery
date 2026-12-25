@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1853,12 +1854,26 @@ def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: 
     assert act_spawning["active_task_id"] == "write-l1-active"
     assert act_spawning["starts_by_itself"] is False
 
-    # 2. Re-dispatched task (same task_id has an older failed settlement event) still blocks duplicate start.
+    # 2. Re-dispatched task (same task_id has an older failed settlement event AND a superseded archived.json)
+    # still reflects the live running task rather than being overwritten by archived history (F6).
     old_failed = telemetry_emit.settlement_event(
         {"task_id": "write-l1-active", "run_nonce": "0" * 32, "status": "failed", "repo": "public", "page": "a1/lesson-01"},
         now=now_dt,
     )
     (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(old_failed) + "\n", encoding="utf-8")
+    archived_path = tasks_dir / "write-l1-active.20261224T100000123456Z.archived.json"
+    _write_json(
+        archived_path,
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "0" * 32,
+            "status": "failed",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
     _write_json(
         tasks_dir / "write-l1-active.json",
         {
@@ -1872,15 +1887,78 @@ def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: 
             "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
         },
     )
+    # Ensure archived file has older mtime (so it is visited after the live file, matching production order).
+    os.utime(archived_path, (1_700_000_000, 1_700_000_000))
     snap_running = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
     act_running = snap_running["pages"]["a1/lesson-01"]["summary"]["next"]
     assert act_running["in_progress"] is True
     assert act_running["active_task_id"] == "write-l1-active"
     assert act_running["starts_by_itself"] is False
 
-    # 3. Private active task blocks duplicate start anonymously without exposing task metadata or ID.
+    # Reverse F6 case: an archived running record must not keep a page in progress after live task settles.
+    archived_running = tasks_dir / "write-l1-active.20261224T110000123456Z.archived.json"
+    _write_json(
+        archived_running,
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "9" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "b" * 32,
+            "status": "failed",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    snap_settled = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    assert snap_settled["pages"]["a1/lesson-01"]["summary"]["next"]["in_progress"] is False
+    archived_path.unlink()
+    archived_running.unlink()
+
+    # F7: needs_finalize also counts as in-progress.
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "d" * 32,
+            "status": "needs_finalize",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    assert page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)["pages"]["a1/lesson-01"]["summary"]["next"]["in_progress"] is True
+
+    # 3. Private active task blocks duplicate start anonymously without exposing task metadata or ID;
+    # a private task in an unrelated repo matching only a relative path does not block (F9).
     (tasks_dir / "write-l1-active.json").unlink()
     (pub_dir / "2026-12-25.jsonl").unlink()
+    _write_json(
+        tasks_dir / "private-other-repo.json",
+        {
+            "task_id": "private-other-repo",
+            "run_nonce": "e" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "private-other",
+            "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
+        },
+    )
+    assert page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)["pages"]["a1/lesson-01"]["summary"]["next"]["in_progress"] is False
+    (tasks_dir / "private-other-repo.json").unlink()
     _write_json(
         tasks_dir / "private-l1-active.json",
         {
@@ -2111,6 +2189,7 @@ def test_plan_version_changed_workflow_marks_only_invalidated_steps_and_never_gu
             "model": "gemini-4-neon",
             "date": "2026-12-25",
             "tutor_sha256": tutor_sha,
+            "prompt_sha256": "8" * 64,  # F8: private-prompt step prefers tutor_sha256 over generic prompt_sha256
             "plan_sha256": packet_sha,
             "fingerprint": "sha256-b64:" + "A" * 43,
             "could_count": 0,
@@ -2122,9 +2201,30 @@ def test_plan_version_changed_workflow_marks_only_invalidated_steps_and_never_gu
     tr_steps = {s["id"]: s for s in tr_snap["pages"]["a1/lesson-01"]["steps"]}
     assert tr_steps["teacher_read"]["status"] == "done"
     assert tr_steps["teacher_read"]["actual"]["plan_version"]["status"] == "current"
-    assert tr_steps["teacher_repairs"]["status"] == "done"
-    assert tr_steps["teacher_repairs"]["actual"]["plan_version"]["status"] == "not_recorded"
-    assert tr_steps["teacher_repairs"]["actual"]["plan_version"]["label"] == "version not recorded"
+    assert tr_steps["teacher_repairs"]["status"] == "done under an older plan"
+    assert tr_steps["teacher_repairs"]["actual"]["plan_version"]["changed_fields"] == ["prompt"]
+    # Without generic prompt_sha256, public-script teacher_repairs never compares tutor_sha256 and says version not recorded.
+    _write_json(
+        tr_repo / "plans/teacher-reads/a1/lesson-01.json",
+        {
+            "page": "a1/lesson-01",
+            "model": "gemini-4-neon",
+            "date": "2026-12-25",
+            "tutor_sha256": tutor_sha,
+            "plan_sha256": packet_sha,
+            "fingerprint": "sha256-b64:" + "A" * 43,
+            "could_count": 0,
+            "must": [],
+        },
+    )
+    _git_commit_all(tr_repo, "feat(a1): teacher read without generic prompt_sha256")
+    tr_snap2 = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "tr-ctx2"), repo_root=tr_repo)
+    tr_steps2 = {s["id"]: s for s in tr_snap2["pages"]["a1/lesson-01"]["steps"]}
+    assert tr_steps2["teacher_read"]["status"] == "done"
+    assert tr_steps2["teacher_read"]["actual"]["plan_version"]["status"] == "current"
+    assert tr_steps2["teacher_repairs"]["status"] == "done"
+    assert tr_steps2["teacher_repairs"]["actual"]["plan_version"]["status"] == "not_recorded"
+    assert tr_steps2["teacher_repairs"]["actual"]["plan_version"]["label"] == "version not recorded"
 
 
 def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_and_hist(tmp_path: Path) -> None:
