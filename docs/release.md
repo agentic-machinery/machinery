@@ -671,7 +671,8 @@ does these steps in order:
      `$WORK/accept` (`$P`), so `$WORK/accept` stays machinery-only for
      publication, promotion, post-release publishing, and failure rollback
      (standalone `release_cut consumer-collection` writes the overlay into the
-     given `--python` venv for CI's key-test step). It adds one `.pth` file to
+     given `--python` venv; in CI the collection and the key tests are separate
+     parts of the `Installed wheel` job, and each writes its own overlay). It adds one `.pth` file to
      `$C`'s site-packages that runs `site.addsitedir` on the product
      environment's site-packages, so the candidate's own packages come first
      and product-only packages come from the product environment. The command
