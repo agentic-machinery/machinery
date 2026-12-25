@@ -4,6 +4,7 @@
 # pinned: unknown and source: host means the repository does not pin a version.
 pins:
   - name: claude-code
+    release_watch: {github: anthropics/claude-code, classify: true}
     pinned: unknown
     source: host
     owner: Infra
@@ -23,6 +24,7 @@ pins:
         field: loggedIn
         allow_nonzero_false: true
   - name: codex
+    release_watch: {github: openai/codex, page_size: 2, classify: true}
     pinned: unknown
     source: host
     owner: Infra
@@ -118,6 +120,7 @@ pins:
         field: isAuthenticated
         allow_nonzero_false: true
   - name: agy
+    release_watch: {manifest: true, classify: true}
     pinned: unknown
     source: host
     owner: Infra
@@ -139,6 +142,7 @@ pins:
         signed_out_pattern: "Please sign in"
         allow_nonzero_for_signed_out: true
   - name: opencode
+    release_watch: {github: anomalyco/opencode, page_size: 2}
     pinned: unknown
     source: host
     owner: Infra
@@ -154,6 +158,13 @@ pins:
         kind: command
         argv: ["opencode", "auth", "list"]
         parser: credential_count
+  - name: t3code
+    pinned: unknown
+    source: host
+    owner: Infra
+    review_by: "2027-01-19"
+    note: Release watch only. No installation probe.
+    release_watch: {github: pingdotgg/t3code, classify: true}
   - name: gh
     pinned: unknown
     source: host

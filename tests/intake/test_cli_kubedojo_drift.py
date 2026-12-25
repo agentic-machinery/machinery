@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from lu_machinery.control_plane import news_store
-from lu_machinery.intake import cli_watch, drift, kubedojo
+from lu_machinery.intake import cli_watch, drift, kubedojo, persist, triage
 from lu_machinery.intake.http_safe import UnsafeFetchError
 from lu_machinery.intake.triage import deterministic_triage
 
@@ -21,7 +21,12 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
     """Defect class: missing CLI release feed (agy/claude/codex/t3code) or non-deterministic baseline event_key format."""
     now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
 
+    urls: list[str] = []
+
     def fake_fetch(url: str, _headers: Any, _timeout: float, _max_bytes: int) -> bytes:
+        urls.append(url)
+        if "anomalyco/opencode" in url:
+            return b'[{"tag_name":"v1.0.5","body":"New CLI features."}]'
         if "manifests/linux_amd64.json" in url:
             return json.dumps(
                 {
@@ -73,13 +78,12 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
 
     installed = {"agy": "1.4.2", "claude": "2.1.320", "codex": "0.49.0", "t3code": "0.9.0"}
 
-    # Keep the ten-release window, splitting asset-heavy Codex responses across pages.
-    assert "per_page=10" in cli_watch.CLAUDE_RELEASES_URL
-    assert "per_page=2" in cli_watch.CODEX_RELEASES_URL
-    assert "per_page=10" in cli_watch.T3CODE_RELEASES_URL
-
     daily = cli_watch.collect_cli_releases(fetcher=fake_fetch, installed_versions=installed, baseline=False, now=now)
     assert daily.status == "ok"
+    assert "https://api.github.com/repos/anthropics/claude-code/releases?per_page=10" in urls
+    assert "https://api.github.com/repos/openai/codex/releases?per_page=2" in urls
+    assert "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=10" in urls
+    assert "cli:opencode:1.0.5" in {i.event_key for i in daily.items}
     daily_keys = {i.event_key for i in daily.items}
     assert {"cli:agy:1.5.0", "cli:claude:2.2.0", "cli:codex:0.50.0", "cli:t3code:0.9.4"} <= daily_keys
 
@@ -88,6 +92,7 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
     base_keys = {i.event_key for i in base.items}
     assert base_keys == {
         "cli-baseline:agy:1.5.0",
+        "cli-baseline:opencode:1.0.5",
         "cli-baseline:claude:2.2.0",
         "cli-baseline:codex:0.50.0",
         "cli-baseline:t3code:0.9.4",
@@ -95,6 +100,99 @@ def test_cli_watch_daily_and_baseline_event_keys_for_all_tracked_clis() -> None:
     claude_base = next(i for i in base.items if i.event_key == "cli-baseline:claude:2.2.0")
     assert "90-day" in claude_base.summary
     assert "2.1.330" in claude_base.summary
+
+
+def test_new_watch_data_needs_no_code_or_additional_model_call(tmp_path: Path) -> None:
+    """Defect class: release list, coverage or model budget hard-coded to the original tools."""
+    config = tmp_path / "lu_machinery" / "config"
+    config.mkdir(parents=True)
+    pins = config / "stack_pins.yaml"
+    pins.write_text(
+        "pins:\n  - name: newtool\n    pinned: '1.0'\n    release_watch: {github: example/newtool}\n"
+    )
+    urls: list[str] = []
+
+    def fetch(url: str, *_: Any) -> bytes:
+        urls.append(url)
+        return b'[{"tag_name":"v2.0", "body":"New feature."}]'
+
+    result = cli_watch.collect_cli_releases(stack_pins_path=pins, installed_versions={}, fetcher=fetch)
+    assert [item.event_key for item in result.items] == ["cli:newtool:2.0"]
+    assert urls == ["https://api.github.com/repos/example/newtool/releases?per_page=10"]
+    assert "pinned=1.0" in result.items[0].summary
+    _, stats = triage.triage_items(result.items, llm_runner=lambda *_: pytest.fail("extra model call"))
+    assert stats["triaged"] == 1
+
+    pins.write_text("pins: [{name: bad, release_watch: {github: 'bad/slug?token=bad'}}]")
+    bad = cli_watch.collect_cli_releases(stack_pins_path=pins, installed_versions={}, fetcher=fetch)
+    assert bad.status == "error" and not bad.items and len(urls) == 1
+
+
+def test_fleet_versions_use_fresh_health_only_and_do_not_hide_an_unreadable_peer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: local version passed off as fleet parity, stale peer drift or repeated model use."""
+    now = datetime(2026, 12, 19, 12, tzinfo=UTC)
+    samples: list[dict[str, Any]] = []
+
+    def sample(server: str, installed: str, age: int = 0) -> None:
+        labels = {"server": server, "instance": "not-public-" + server, "job": "export"}
+        samples.extend([
+            {"metric": dict(labels, __name__="lu_cli_health_info", cli="codex", installed=installed),
+             "value": [now.timestamp(), "1"]},
+            {"metric": dict(labels, __name__="lu_cli_health_last_run_timestamp_seconds"),
+             "value": [now.timestamp(), str(now.timestamp() - age)]},
+        ])
+
+    sample("server-1", "1.1.0")
+    sample("server-2", "1.0.0")
+    monkeypatch.setattr(cli_watch, "_prometheus_vector", lambda _: samples, raising=False)
+    monkeypatch.setattr(cli_watch.cli_health_check, "_probe_installed", lambda *_a, **_kw: pytest.fail("unexpected local probe"))
+
+    def collect() -> Any:
+        return cli_watch.collect_cli_releases(
+            clis=["codex"], now=now, fetcher=lambda *_: b'[{"tag_name":"v1.2.0","body":"Fix."}]',
+        )
+
+    result = collect()
+    assert len(result.items) == 2
+    for item in result.items:
+        assert "server-1=1.1.0" in item.summary and "server-2=1.0.0" in item.summary
+        assert "not-public" not in item.summary
+    drift = next(i for i in result.items if i.event_key != "cli:codex:1.2.0")
+    assert "codex" in drift.title
+    triage.triage_items([drift], llm_runner=lambda *_: pytest.fail("model called for a version difference"))
+    assert [i.event_key for i in collect().items] == [i.event_key for i in result.items]
+
+    del samples[2:]
+    sample("server-2", "1.0.0", age=7201)
+    stale = collect()
+    assert len(stale.items) == 1 and "server-2=unknown" in stale.items[0].summary
+    del samples[2:]
+    missing = collect()
+    assert len(missing.items) == 1 and "server-2=unknown" in missing.items[0].summary
+    sample("server-2", "1.1.0")
+    same = collect()
+    assert len(same.items) == 1 and "server-2=1.1.0" in same.items[0].summary
+
+
+def test_fleet_prefix_does_not_cut_a_verified_line_in_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: adding the versions to a full baseline clips the last quote in news."""
+    for i in range(3):
+        (tmp_path / (str(i) + "x" * 102 + ".py")).write_text("codex --session-flag")
+    monkeypatch.setattr(cli_watch, "machinery_root", lambda: tmp_path)
+    lines = [(c + " --session-flag ").ljust(320, c) for c in "ab"]
+    row = {"tag_name": "v1." + "1" * 256, "body": "\n".join([*lines, "last line"])}
+    result = cli_watch.collect_cli_releases(
+        clis=["codex"], baseline=True, installed_versions={"codex": "1.0." + "1" * 58},
+        fetcher=lambda *_: json.dumps([row]).encode(),
+    )
+    item, = result.items
+    stored = persist._summary_with_verdict(item, deterministic_triage(item))
+    assert "server-2=unknown" in stored and "truncated" in stored
+    assert all(line in stored for line in lines)
 
 
 def test_codex_oversized_release_list_does_not_hide_stable_versions_behind_alphas() -> None:
