@@ -15,6 +15,7 @@ from there:
 | Reviewer resolver and review admission | `review/capacity.py` `review_capacity(..., lane="claude")`, `review_capacity_action` | at or below 1% remaining, or the pool is closed |
 | Unpinned dispatch account pick | `dispatcher/pool_pace.py` `choose` on routing-budget `pools` | the pool verdict is `near_cap` (used up, closed, or at the CTO reserve) |
 | Dispatch admission meter | `orchestration/dispatch_admission.py` `_meter_defer` | below 1% remaining (`near_cap`), at the CTO reserve (`cto_reserve`), or closed (`conserve`) |
+| Ordinary new work | `orchestration/dispatch_admission.py` `_meter_line` on `dispatcher/pool_pace.py` `line` | more than one point ahead of its even line: the start [waits in the queue](placement.md#waiting-for-the-accounts-even-line) |
 | Routing-budget pool verdict | `api/subscriptions.py` `pool_status` | the weekly window is used up, the plan closes the pool, or the CTO reserve is reached |
 | Capacity class (`capacity_pick`, `capacity_verdict`) | `fleet/credit_lane.py` `_capacity_class` | at or below 1% remaining, closed, or at the CTO reserve |
 
@@ -103,7 +104,9 @@ Use account a up before its reset and close account b:
   (`dispatcher.pool_pace.choose` on the served pools), or null.
 - `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
   behind its target. An account in the last 24 hours before its reset with more than 5% left
-  goes before that, earliest reset first, under the same reason. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
+  goes before that, earliest reset first, under the same reason. `default_ahead_of_line` names an account whose
+  burn is not measured yet, for example just after its reset, because it is on its even line and the default
+  account is ahead of its own. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
   dispatcher keeps its default account, and no account is named. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.

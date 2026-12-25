@@ -824,43 +824,45 @@ def _pool_target(
     now: datetime,
     model_target: datetime | None = None,
     early_reset: datetime | None = None,
-) -> tuple[datetime | None, str, bool, float | None]:
-    """The effective target, its reason, the conserve flag and the CTO reserve of a bound plan.
+) -> tuple[datetime | None, str, bool, float | None, datetime | None]:
+    """The effective target, its reason, the conserve flag, the CTO reserve and the deadline of a bound plan.
 
     Only a bound plan's deadline replaces the pool's own target: its reset model's target
     (``model_target``) when the pace file models the pool, else the meter reset. An early reset
     under the plan's own window (``early_reset``) ends the deadline: it was set to spend an
     allowance that is gone. Only a plan whose ``after`` is not before that reset was set for the
     new allowance and keeps it. The plan's closure and reserve do not depend on the deadline.
+    The deadline is None until ``after`` and without a bound plan; once it has passed it is no
+    target any more, but it is still returned: all of the allowance was meant to be spent by then.
     """
     base = model_target or reset
     if pool is None or pool not in plans:
-        return base, "reset", False, None
+        return base, "reset", False, None, None
     plan = plans[pool]
     if plan is None:
-        return base, "plan_invalid", False, None
+        return base, "plan_invalid", False, None, None
     # Keep the CTO reserve even when the plan's binding or target is unusable.
     reserve = plan["cto_reserve_pct"]
     try:
         tolerance_s = int(os.environ.get(DRAIN_RESET_TOLERANCE_ENV, "300"))
     except ValueError:
-        return base, "plan_invalid", False, reserve
+        return base, "plan_invalid", False, reserve, None
     if not 0 <= tolerance_s < 3600:
-        return base, "plan_invalid", False, reserve
+        return base, "plan_invalid", False, reserve, None
     plan_reset = _moment(plan["window_resets_at"])
     if reset is None or plan_reset is None or abs((plan_reset - reset).total_seconds()) > tolerance_s:
-        return base, "plan_stale", False, reserve
+        return base, "plan_stale", False, reserve, None
     deadline, after = _moment(plan["deadline"]), _moment(plan["after"])
     if deadline is not None and early_reset is not None and (after is None or after < early_reset):
         if not plan["conserve"] and reserve is None:
-            return base, "reset", False, None
+            return base, "reset", False, None, None
         deadline = None
     target = deadline or base
     if target is None or target <= now:
-        return base, "plan_invalid", False, reserve
+        return base, "plan_invalid", False, reserve, deadline
     if after is not None and now < after:
-        return base, "reset", False, reserve
-    return target, "plan", plan["conserve"], reserve
+        return base, "reset", False, reserve, None
+    return target, "plan", plan["conserve"], reserve, deadline
 
 
 def _percent_in_range(value: Any, *, low: float = 0.0, high: float = 100.0) -> bool:
@@ -1671,7 +1673,7 @@ def pool_status(
                 and used is not None and read_at is not None and reading.get("status") in ("fresh", "stale")):
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
-    target, target_reason, conserve, reserve = _pool_target(
+    target, target_reason, conserve, reserve, drain_deadline = _pool_target(
         pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
     spend_down = bool(model.get("spend_down")) if model is not None else False
     if spend_down:
@@ -1702,6 +1704,8 @@ def pool_status(
         # value must never round two different resets to the same instant.
         plan_window_resets_at=(plan_reset.astimezone(UTC).isoformat().replace("+00:00", "Z")
                                if plan_reset is not None else None),
+        drain_deadline_at=_iso(drain_deadline) if drain_deadline is not None else None,
+        used_pct_exact=used,  # the shown ``used_pct`` is rounded: too coarse for a limit
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         owner_reserve_pct=model.get("owner_reserve_pct") if model is not None else None,
         spend_down=spend_down, credit_balance=credit_balance,

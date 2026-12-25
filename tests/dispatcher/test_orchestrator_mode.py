@@ -3617,8 +3617,14 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
         "generated_at": datetime.now(UTC).isoformat(),
         "pools": {"grok": {"pool": "grok", "conserve": True, "status": "near_cap", "target_reason": "plan"}},
     }
+    held_to_line = []
+
+    def meter_budget(_spec, *, placed, keeps_line):
+        held_to_line.append(keeps_line)
+        return "grok+cursor", conserve_budget, None
+
     with monkeypatch.context() as mp:
-        mp.setattr(host_admission, "_meter_budget", lambda _spec, placed=False: ("grok+cursor", conserve_budget, None))
+        mp.setattr(host_admission, "_meter_budget", meter_budget)
         with (
             pytest.raises(host_admission.Refused, match="subscription_meter_defer=conserve") as meter_exc,
             host_admission.reserve(
@@ -3628,6 +3634,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
         ):
             pass
     assert meter_exc.value.refusal_reason is store.RefusalReason.SUBSCRIPTION_CAPACITY
+    assert held_to_line == [False]  # a review never waits for its account's even line
 
     # 4) Active release hold still refuses read-only review.
     hold_nonce = "c" * 32

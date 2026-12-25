@@ -314,6 +314,11 @@ def build_parser() -> argparse.ArgumentParser:
              "later start (default: wait)",
     )
     dispatch.add_argument(
+        "--pace-override", metavar="REASON", default=argparse.SUPPRESS,
+        help="Start although the account is ahead of its even line; the non-empty reason is recorded. Other limits still "
+             "apply (default: ordinary new work waits until the line has caught up)",
+    )
+    dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
         "be #N or owner/repo#N alone, or 'none'. An explicit card refuses an open, unreadable or unparseable "
@@ -706,12 +711,13 @@ def _dispatched_here(task_id: str, nonce: str | None, parent: str) -> bool:
     return record is not None and bool(parent) and record.get("parent_task_id") == parent
 
 
-def _parent_linkage(task_id: str) -> dict:
+def _parent_linkage(task_id: str, queued_by: str | None = None) -> dict:
     """The parent fields of a task dispatched from inside another task's run.
 
     A child of an orchestrator turn also names the turn's run nonce and stream, so the CTO can find
-    it after a crash; a turn that is not running (settled or settling) dispatches nothing. A child of
-    any other running task names that task's run nonce.
+    it after a crash; a turn that is not running (settled or settling) dispatches nothing new. A start that
+    it queued while it was live (``queued_by``: that run of it) still starts. A child of any other running
+    task names that task's run nonce.
     """
     from lu_machinery.dispatcher import ownership, store
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
@@ -735,7 +741,7 @@ def _parent_linkage(task_id: str) -> dict:
     status = record.get("status")
     running = isinstance(status, str) and status in store.ACTIVE and not record.get("settling_at")
     if stream is not None:
-        if not running:
+        if not running and (queued_by is None or queued_by != record.get("run_nonce")):
             raise ValueError("orchestrator_parent_not_running: an orchestrator turn that has settled, or is "
                              "settling, dispatches nothing")
         fields.update(parent_run_nonce=record.get("run_nonce"), parent_stream=stream)
@@ -1276,7 +1282,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if previous is not None and not _dispatch_admission.is_unspawned_terminal_record(previous):
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-        linkage = _parent_linkage(task_id)
+        queued_by = None if submission is None else submission.turn
+        linkage = _parent_linkage(task_id, queued_by)
         author_span = linkage.pop("review_author_span", None)
         if args.mode == "read-only" and args.pr is not None and author_span is not None:
             refusal_context["review_author_span"] = author_span
@@ -1291,7 +1298,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raise ValueError("orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow "
                              "a tree (--cwd)")
         if (
-            linkage.get("parent_stream") is not None
+            linkage.get("parent_stream") is not None and queued_by is None  # else it was asked when the turn queued it
             and isinstance(parent_task_id := linkage.get("parent_task_id"), str)
             and isinstance(parent_run_nonce := linkage.get("parent_run_nonce"), str)
         ):
@@ -1304,6 +1311,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 notify=not args.dry_run,
             ):
                 raise ValueError(refusal)
+        if submission is not None:
+            submission.ordered_by(linkage)
     from lu_machinery.orchestration import release_pause as _release_pause
 
     review_flags = any((
@@ -1335,6 +1344,14 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     read_only_review = orchestrator is None and _dispatch_admission.is_read_only_review(
         {**vars(args), **({"review_attempt": binding} if binding else {})}
     )
+    # Ordinary new work waits while its account is ahead of its even line. A running task's helper and a review do not,
+    # nor does a turn, which cannot queue; a card check starts nothing. An orchestrator turn's children are new work.
+    pace_override = getattr(args, "pace_override", None)
+    if pace_override is not None and not (pace_override := pace_override.strip()):
+        raise ValueError("--pace-override requires a non-empty reason")
+    helper = linkage.get("parent_run_nonce") is not None and linkage.get("parent_stream") is None
+    keeps_line = {} if (orchestrator is not None or read_only_review or helper or intake
+                        or pace_override is not None) else {"keeps_line": True}
     with record_refusal(
         args,
         agent,
@@ -1474,6 +1491,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if pace_override is not None:
+        gate_fields["pace_override"] = pace_override
     if (model_reason := selectors.get("model_reason")) is not None:
         gate_fields["model_reason"] = model_reason
     if selectors.get("provider") != SAVANT_PROVIDER:
@@ -1847,12 +1866,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         else contextlib.nullcontext()
     )
     if submission is not None:
-        submission.confirmed(placement_decision, sha)
+        submission.confirmed(placement_decision, sha, keeps_line=bool(keeps_line))
     with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
             force_reason=force_reason,
-            spec=spec, orchestrator=orchestrator,
+            spec=spec, orchestrator=orchestrator, **keeps_line,
             **({"intake": True} if intake else {}),
             **({"placed": True} if placed else {}),
         )
@@ -2008,8 +2027,11 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
-                else submission.publishing(str(gate_fields["server"]),
-                                           None if decision is None or decision.meter is None else decision.meter.meter))
+                else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
+                                           None if decision is None or decision.meter is None
+                                           or (args.mode == "read-only" and not placed) else decision.meter.meter,
+                                           None if decision is None or decision.meter is None or decision.meter.line is None
+                                           else {"meter": decision.meter.meter, **decision.meter.line}))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
@@ -2025,7 +2047,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
-                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
+                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued, **keeps_line,
                 placement_decision=placement_decision, peer_room=peer_room,
                 write_scope=(info["key"], args.owned_path, args.refuse_on_overlap or worklist is not None)
                 if args.mode == "workspace-write" and args.owned_path else None,
@@ -2522,6 +2544,9 @@ def _classify_host_refusal(exc: BaseException) -> DispatchRefusal | None:
                 if retry_match is not None:
                     retry_after_s = _bounded_wait_seconds(retry_match.group(1))
                     break
+        elif defer == dispatch_admission.MeterDefer.AHEAD_OF_LINE.value:
+            opens = datetime.fromisoformat(record["meter_line"]["starts_at"])
+            retry_after_s = max(1, min(_MAX_RETRY_AFTER_S, math.ceil((opens - datetime.now(UTC)).total_seconds())))
         return DispatchRefusal(RefusalReason.SUBSCRIPTION_CAPACITY.value, defer=defer, retry_after_s=retry_after_s)
     if reason in (None, RefusalReason.HOST_CAPACITY):
         raw_load = record.get("load_defer")

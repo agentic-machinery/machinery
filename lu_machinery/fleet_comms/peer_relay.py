@@ -115,7 +115,7 @@ _COORDINATOR_DISPATCH_FIELDS = frozenset({
     "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
     "full_checkout", "refuse_on_overlap", "dry_run",
     "hard_timeout", "silence_timeout", "initial_response_timeout",
-    *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
+    *_ACCOUNT_FLAGS, "account_reason", "pace_override", "provider", "data_class", "max_budget_usd", "max_tokens",
     "research_role", "research_task_family", "research_track", "language_lane",
     "review_profile", "risk", "review_author_model", "review_mode", "require_review_verdict",
     "subject_seat", "subject_family",
@@ -348,8 +348,7 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
                     raise Refused("relay_request_invalid")
                 for item in items:
                     _token(item)
-        if "account_reason" in request:
-            reason = request["account_reason"]
+        for reason in (request[key] for key in ("account_reason", "pace_override") if key in request):
             if (not isinstance(reason, str) or not reason.strip() or len(reason) > 200
                     or reason.startswith("-") or not reason.isprintable()
                     or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in reason)):
@@ -1505,7 +1504,7 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
     for key in (
         "effort", "job_kind", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
         "hard_timeout", "silence_timeout", "initial_response_timeout",
-        *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
+        *_ACCOUNT_FLAGS, "account_reason", "pace_override", "provider", "data_class", "max_budget_usd", "max_tokens",
         "research_role", "research_task_family", "research_track", "language_lane",
         "review_profile", "risk", "review_author_model", "review_mode",
         "task_card", "advisory_task", "advisory_role", "advisory_binding",

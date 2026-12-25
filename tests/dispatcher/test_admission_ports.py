@@ -902,11 +902,12 @@ def test_review_account_meets_the_gates_of_a_review_not_of_other_work(monkeypatc
     policy = {**model_pause.load_policy(), "headroom": [
         {"lane": "codex:b", "pattern": "gpt-*", "max_weekly_used_pct": 0.0}]}
     monkeypatch.setattr(model_pause, "load_policy", lambda *args, **kwargs: policy)
+    monkeypatch.setattr(model_pause, "routing_budget_used_pct", lambda *args, **kwargs: 10.0)
     monkeypatch.setattr(admission, "codex_account", lambda agent, label: {"codex_account": label})
     monkeypatch.setattr(host_admission, "check_credit", lambda *args: None)
     monkeypatch.setattr(headroom, "check_runtime", lambda *args, **kwargs: None)
     record = {"mode": "read-only"}
-    assert admission.account_refusal("codex", "gpt-6.2-sol", "b-sub", record) is not None
+    assert "MODEL_HEADROOM:" in str(admission.account_refusal("codex", "gpt-6.2-sol", "b-sub", record))
     assert admission.account_refusal("codex", "gpt-6.2-sol", "b-sub", {**record, "pr": 42, "risk": "high"}) is None
 
 

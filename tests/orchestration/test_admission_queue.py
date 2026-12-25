@@ -10,6 +10,8 @@ import json
 import os
 import subprocess
 import time
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +24,7 @@ from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration.task_record_store import archived_task_record_path
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.telemetry.test_refusal_reasons import batch, dispatch  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
@@ -91,7 +94,7 @@ def _paced(tmp_path, defer="cadence", *, cap=1, release_hold=False):
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
             decision=None, confirmed=None, head="a", meanwhile=None, early=None, paced=False,
-            stopped=None, meter=None, account=None):
+            stopped=None, meter=None, account=None, keeps_line=True):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -104,7 +107,7 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
             submission.arrive(args, "codex", decision)
             if early:  # before dispatch frees the id
                 early()
-            submission.confirmed(confirmed or decision, head)
+            submission.confirmed(confirmed or decision, head, keeps_line=keeps_line)
             if (ended := store.read(task_id, missing_ok=True)) is not None:
                 queue.retire(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
@@ -757,6 +760,166 @@ def test_a_try_that_stops_after_the_full_check_keeps_only_the_place_it_had(waiti
     assert (same.ticket["limits"] == ["subscription_pace"]) if pace else isinstance(same, queue.Submission)
     other = _submit("other", brief=b"3", meter="claude:a")  # another subscription, on the same server
     assert (other.ticket["limits"] == ["queue_order"]) if load else isinstance(other, queue.Submission)
+
+
+def _ahead_of_line(tmp_path, *, used=40.0, mode="workspace-write", placed=True, thresholds=None):
+    """Admission's real refusal of ordinary work on ``codex:b``, 42 hours into its week: the even line is at 25%."""
+    start = datetime.now(UTC) - timedelta(hours=42)
+    decision = adm.evaluate(mode, tmp_path / "admission", placed=placed, thresholds=thresholds, meter="codex:b", keeps_line=True, meter_budget={
+        "generated_at": store.now(), "pools": {"codex:b": {
+            "status": "cool", "used_pct": used, "window_started_at": start.isoformat(),
+            "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset"}}})
+    return host_admission.Refused("❌ refused", 3, admission_record=decision.to_record(),
+                                  refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
+
+
+def test_a_start_waits_for_the_even_line_and_the_queue_says_why_and_until_when(waiting, monkeypatch, tmp_path, capsys):
+    """Defect class: ordinary work on an account ahead of its line is dropped, or waits without a reason and a time."""
+    ticket = _submit("ordinary", brief=b"1", refusal=_ahead_of_line(tmp_path)).ticket
+    shown = queue.view(ticket)
+    assert (shown["limits"], shown["line"]["meter"], shown["line"]["used_pct"], shown["line"]["line_pct"]) == (
+        ["subscription_pace"], "codex:b", 40.0, 25.0)
+    starts_in = datetime.fromisoformat(shown["line"]["starts_at"]) - datetime.now(UTC)
+    assert timedelta(hours=23) < starts_in < timedelta(hours=24)
+    queue.Queued(ticket).report()
+    told = capsys.readouterr().err
+    assert "codex:b is 40% used, its even line is at 25%" in told and shown["line"]["starts_at"] in told
+    # Work the line does not hold passes, and another account is free. A later ordinary start keeps the order.
+    assert isinstance(_submit("helper", brief=b"3", meter="codex:b", keeps_line=False), queue.Submission)
+    assert isinstance(_submit("other", brief=b"4", meter="codex:a"), queue.Submission)
+    later = _submit("later", brief=b"2", meter="codex:b")
+    assert later.ticket["limits"] == ["subscription_pace"]
+    # It still waits for the line at the next try, and starts by itself once a try is admitted.
+    assert _retry(monkeypatch, ticket, _ahead_of_line(tmp_path, used=39.0)).again
+    assert queue._held(ticket)["line"]["used_pct"] == 39.0
+    assert isinstance(_retry(monkeypatch, ticket, meter="codex:b"), queue.Submission)
+
+
+def test_a_writer_cap_of_zero_does_not_drop_a_reader_that_waits_for_the_line(waiting, tmp_path):
+    """Defect class: a reader ahead of the line is refused for a cap that never applies to it, or a writer waits in vain."""
+    limits = replace(adm.load_thresholds(), max_live_write_workers_per_meter=0)
+    reader = _ahead_of_line(tmp_path, mode="read-only", placed=False, thresholds=limits)
+    assert _submit("reader", brief=b"1", refusal=reader).ticket["limits"] == ["subscription_pace"]
+    writer = _ahead_of_line(tmp_path, thresholds=limits)
+    with pytest.raises(host_admission.Refused):
+        _submit("writer", brief=b"2", refusal=writer)
+
+
+def test_a_caller_that_never_queues_learns_when_to_ask_again(tmp_path):
+    """Defect class: a turn's child is refused for the line and its caller cannot tell a wait of hours from one of seconds."""
+    soon = cli._classify_dispatch_exception(_ahead_of_line(tmp_path, used=30.0))
+    assert (soon.code, soon.defer) == ("subscription_capacity", "ahead_of_line")
+    assert soon.retry_after_s == pytest.approx(4 * 1.68 * 3600, abs=60)
+    # The relay carries a day at most: a longer wait asks again then.
+    assert cli._classify_dispatch_exception(_ahead_of_line(tmp_path, used=60.0)).retry_after_s == 86_400
+
+
+def test_a_start_free_of_the_line_does_not_take_the_turn_of_a_writer_that_waits_for_another_reason(waiting, tmp_path):
+    """Defect class: a helper passes a writer that waits for the launch interval, and restarts that writer's wait."""
+    _submit("writer", brief=b"1", refusal=_paced(tmp_path))
+    helper = _submit("helper", brief=b"2", meter="codex:b", keeps_line=False)
+    assert helper.ticket["limits"] == ["subscription_pace"]
+
+
+def test_a_writer_whose_line_has_opened_keeps_its_turn(waiting, monkeypatch, tmp_path):
+    """Defect class: a writer that now waits only for the one before it still counts as held by the line: helpers pass it."""
+    _submit("first", brief=b"1", refusal=_paced(tmp_path))
+    second = _submit("second", brief=b"2", refusal=_ahead_of_line(tmp_path)).ticket
+    assert _retry(monkeypatch, second, brief=b"2", meter="codex:b").again  # its check passed; "first" is still ahead
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    queue.cancel("first")
+    helper = _submit("helper", brief=b"3", meter="codex:b", keeps_line=False)
+    assert helper.ticket["limits"] == ["subscription_pace"]
+
+
+def test_a_turns_child_that_waits_for_the_line_starts_after_its_turn_has_ended(
+        waiting, dispatch, monkeypatch, tmp_path, capsys):  # noqa: F811
+    """Defect class: a queued child is lost when its orchestrator turn ends, or an ended turn can still dispatch new work."""
+    from lu_machinery.dispatcher import ownership
+    from lu_machinery.orchestration import coordinator_handoff
+
+    turn = {"schema_version": 2, "task_id": "turn", "run_nonce": "b" * 32, "status": "running", "agent": "claude",
+            "mode": "workspace-write", "pid": os.getpid(), "started_at": store.now(), "orchestrator": {"stream": "epic:1"}}
+    monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "turn")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(ownership, "placed_parent", lambda _task: None)  # the tests may run inside a placed task
+    handoff_due = []
+    monkeypatch.setattr(coordinator_handoff, "child_dispatch_refusal", lambda *_a, **_k: "handoff" if handoff_due else None)
+    refusals = [_ahead_of_line(tmp_path), _ahead_of_line(tmp_path, used=39.0)]
+    monkeypatch.setattr(host_admission, "check", lambda *_a, **_k: (_ for _ in ()).throw(refusals.pop(0)))
+
+    def start(task_id):
+        code = cli.main(["dispatch", "--agent", "sol", "--model", "gpt-6.2-sol", "--mode", "read-only", "--repo", "public",
+                         "--task-id", task_id, "--prompt", task_id], initialize_process=True)
+        return code, capsys.readouterr().err
+
+    store._write(store.record_path("turn"), turn)
+    assert start("child")[0] == 0
+    [ticket] = queue.tickets()
+    handoff_due.append(True)
+    store._write(store.record_path("turn"), {**turn, "status": "done", "finished_at": store.now()})
+    assert "orchestrator_parent_not_running" in start("late")[1]
+    monkeypatch.setenv(queue.TICKET_ENV, _own(ticket))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"child")))  # the waiting process hands over the brief
+    assert start("child") == (os.EX_TEMPFAIL, "")  # it waits on: only the account's line, read again, holds it
+    assert queue._held(ticket)["line"]["used_pct"] == 39.0
+
+
+def test_an_override_never_starts_a_job_twice(waiting, tmp_path):
+    """Defect class: an override of a waiting job joins the wait in silence, or runs beside it."""
+    _submit("ordinary", refusal=_ahead_of_line(tmp_path))
+    with pytest.raises(queue.Conflict, match="cancel ordinary before starting the same job at once"):
+        _submit("now", "--pace-override", "operator order")
+    queue.cancel("ordinary")
+    assert isinstance(_submit("now", "--pace-override", "operator order", meter="codex:b", keeps_line=False), queue.Submission)
+
+
+def test_a_start_that_waits_for_the_line_looks_again_only_every_few_minutes(waiting, monkeypatch, tmp_path):
+    """Defect class: a wait of many hours runs every check of the whole dispatch every few seconds."""
+    line = _submit("line", brief=b"1", refusal=_ahead_of_line(tmp_path)).ticket
+    load = _submit("load", brief=b"2", refusal=_refusal()).ticket
+    monkeypatch.setattr(queue, "_attempt", lambda *_a: subprocess.CompletedProcess([], 2, b"", b"x"))
+    pauses = {}
+    for index, ticket in enumerate((line, load)):
+        monkeypatch.setattr(queue.time, "sleep", lambda seconds, name=ticket["task_id"]: pauses.setdefault(name, seconds))
+        _wait_on(monkeypatch, waiting, index, ticket)
+    assert pauses["line"] >= 300 > pauses["load"]
+
+
+@pytest.mark.parametrize(("flags", "linkage", "held"), [
+    (("--mode", "workspace-write"), {}, True),
+    (("--mode", "read-only"), {}, True),
+    (("--mode", "workspace-write"), {"parent_task_id": "turn", "parent_run_nonce": "n", "parent_stream": "epic:1"}, True),
+    (("--mode", "read-only"), {"parent_task_id": "worker"}, True),  # its parent has ended
+    (("--mode", "read-only"), {"parent_task_id": "worker", "parent_run_nonce": "n"}, False),
+    (("--mode", "workspace-write"), {"parent_task_id": "worker", "parent_run_nonce": "n"}, False),
+    (("--mode", "read-only", "--review-profile", "code"), {}, False),
+    (("--mode", "workspace-write", "--pace-override", "operator order"), {}, False),
+], ids=["writer", "reader", "a turn's child", "child of an ended task", "helper that reads", "helper that writes", "review",
+        "override"])
+def test_only_new_ordinary_work_keeps_to_the_line(dispatch, monkeypatch, flags, linkage, held):  # noqa: F811
+    """Defect class: a coordinator's new work passes the line, or a review or a running task's helper waits for it."""
+    from lu_machinery.orchestration import coordinator_handoff
+
+    monkeypatch.setattr(cli, "_parent_linkage", lambda *_a: dict(linkage))
+    monkeypatch.setattr(coordinator_handoff, "child_dispatch_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_turn_child_cap", lambda *_a, **_k: None)
+    asked = []
+
+    def check(_mode, *, keeps_line=False, **_kwargs):
+        asked.append(keeps_line)
+        raise host_admission.Refused("stop", 3)
+
+    monkeypatch.setattr(host_admission, "check", check)
+    dispatch(*flags[2:], mode=flags[1], expected=3)
+    assert asked == [held]
+
+
+def test_an_override_needs_a_reason(dispatch, capsys):  # noqa: F811
+    """Defect class: an account runs ahead and nobody can say on whose word."""
+    dispatch("--pace-override", " ", mode="workspace-write")
+    assert "--pace-override requires a non-empty reason" in capsys.readouterr().err
 
 
 def test_a_waiting_review_takes_the_next_turn_on_its_subscription(waiting, tmp_path):
