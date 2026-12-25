@@ -118,20 +118,36 @@ class ConfigResolution:
     retained: bool = False
 
 
-_STRICT_YAML_LOADER: type[Any] | None = None
+_STRICT_YAML_LOADERS: dict[type[Any], type[Any]] = {}
 # PyYAML's SafeConstructor also raises native exceptions for malformed scalars
 # (e.g. impossible dates, empty tagged integers and unknown tagged booleans).
 _YAML_SCALAR_ERRORS = (ValueError, OverflowError, LookupError, AttributeError)
 
 
-def _get_strict_yaml_loader() -> type[Any]:
-    """Build and cache the strict YAML SafeLoader lazily so JSON-only callers stay stdlib-only."""
-    global _STRICT_YAML_LOADER
-    if _STRICT_YAML_LOADER is not None:
-        return _STRICT_YAML_LOADER
+def _safe_yaml_base_loader() -> type[Any]:
+    """Return ``yaml.CSafeLoader`` when libyaml is available, else ``yaml.SafeLoader``."""
     import yaml
 
-    class _StrictSafeLoader(yaml.SafeLoader):
+    c_loader: object = getattr(yaml, "CSafeLoader", None)
+    if isinstance(c_loader, type) and issubclass(c_loader, yaml.constructor.SafeConstructor):
+        return c_loader
+    fallback: type[Any] = yaml.SafeLoader
+    return fallback
+
+
+def _get_strict_yaml_loader() -> type[Any]:
+    """Build and cache the strict YAML SafeLoader lazily so JSON-only callers stay stdlib-only.
+
+    Uses ``yaml.CSafeLoader`` when available and falls back to ``yaml.SafeLoader`` otherwise,
+    with identical duplicate-key and scalar-error enforcement on both.
+    """
+    base_loader = _safe_yaml_base_loader()
+    cached = _STRICT_YAML_LOADERS.get(base_loader)
+    if cached is not None:
+        return cached
+    import yaml
+
+    class _StrictSafeLoader(base_loader):  # type: ignore[valid-type, misc]
         """YAML SafeLoader that refuses duplicate mapping keys."""
 
         def construct_sequence(self, node: yaml.SequenceNode, deep: bool = False) -> list[Any]:
@@ -146,7 +162,7 @@ def _get_strict_yaml_loader() -> type[Any]:
                 ) from None
 
     def _construct_unique_mapping(
-        loader: yaml.SafeLoader,
+        loader: Any,
         node: yaml.MappingNode,
         deep: bool = False,
     ) -> dict[Any, Any]:
@@ -174,8 +190,7 @@ def _get_strict_yaml_loader() -> type[Any]:
         yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
         _construct_unique_mapping,
     )
-    _STRICT_YAML_LOADER = _StrictSafeLoader
-    return _StrictSafeLoader
+    return _STRICT_YAML_LOADERS.setdefault(base_loader, _StrictSafeLoader)
 
 
 def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -792,7 +807,10 @@ def read_runtime_yaml(path: Path, *, owner_section: str | None = None) -> Any:
             raise
     import yaml
 
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    if getattr(yaml, "CSafeLoader", None) is not None:
+        return yaml.load(text, Loader=yaml.CSafeLoader)
+    return yaml.safe_load(text)
 
 
 def runtime_config_bytes(path: Path, base: bytes | None = None) -> bytes:
