@@ -183,16 +183,17 @@ The dispatcher binds that recipient from the parent task ID or, for a top-level 
 valid plain message of up to 64 KiB of UTF-8 text with one host publication attempt. A body that
 starts with `question:` (after leading whitespace) is the question; any other body is the final result.
 The broker publishes the question with the kind `question`, so its reader gets it before other mail.
-The broker refuses a second question, any publication after the final result, and a question from a
-placed run, whose deferred delivery carries only the final result. Fleet uses `dispatch-question:` and
+The broker refuses a second question and any publication after the final result. A placed run needs
+the Fleet relay for questions and replies. Deferred delivery carries only the final result. Fleet uses `dispatch-question:` and
 `dispatch-final:` keys bound to the run across format corrections, regardless of the CLI caller's
 `--idempotency-key`. The host publishes through the installed Fleet CLI while the Fleet store remains masked.
 
-Until the final result is attempted, the worker reads the reply with `fleet_comms deliveries receive`
+Until the final result is attempted, a read-only worker with a Fleet target, including AGY, reads the
+reply with `fleet_comms deliveries receive`
 (`--recipient` and `--worker-id` both its task ID, default lease and attempts) and acknowledges it with
 `deliveries ack` and the delivery ID and fence token that `receive` returned. The broker relays both as
 `fleet-deliveries` for this task's inbox only. It refuses a delivery addressed to another task, an ack of
-any other delivery or fence, and both verbs on a placed run. Inside the boundary the Fleet CLI refuses
+any other delivery or fence, and both verbs on a placed run without its relay. Inside the boundary the Fleet CLI refuses
 `--root` and every other `deliveries` command.
 
 The owning write worker records the finished review through `record_cf_verdict.py`. The reviewer supplies its structured result and cannot publish a verdict or act for a child task.

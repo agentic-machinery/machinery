@@ -1399,10 +1399,14 @@ def broker(primary, tmp_path, monkeypatch):
     return instance
 
 
+@pytest.mark.parametrize("agy", [False, True], ids=["native", "agy"])
 @pytest.mark.parametrize("body", [["question: inputs?"], ["inputs?", "--kind", "question"]])
-def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker, monkeypatch, capsys, body):
+def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker, monkeypatch, capsys, body, agy):
+    """A read-only worker loses its own reply or can read or settle another task's mail."""
     from lu_machinery.fleet_comms.cli import main
 
+    if agy:
+        broker.agy_publish, broker.boundary = broker.boundary, None
     broker.final_delivery = ("dispatch-owner", "dispatch-final:wb-test:run")
     broker.final_publish_attempted = broker.question_publish_attempted = False
     broker.deferred_delivery = broker.reply_lease = None
@@ -1431,9 +1435,11 @@ def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker,
     assert main(["deliveries", "receive", "--recipient", "wb-test", "--worker-id", "wb-test"]) == 0
     assert json.loads(capsys.readouterr().out)["delivery"]["body"] == "answer"
     ack = ["deliveries", "ack", "d1", "--worker-id", "wb-test", "--fence-token"]
+    assert main(["deliveries", "ack", "d1", "--worker-id", "other", "--fence-token", "7"]) == 3
     assert main([*ack, "6"]) == 3 and main([*ack, "7"]) == 0
     final = ["channel", "publish", "cto", "result", *publish, "final"]
     assert main(final) == 0 and main(final) == 3
+    assert main(["deliveries", "receive", "--recipient", "wb-test", "--worker-id", "wb-test"]) == 3
     assert [step[-1] for step in broker.steps] == [
         "dispatch-question:wb-test:run", "--worker-id=wb-test", "--fence-token=7", "dispatch-final:wb-test:run"]
     # Defect class: a blocked worker's question waits behind reports, or its final result jumps the order.
