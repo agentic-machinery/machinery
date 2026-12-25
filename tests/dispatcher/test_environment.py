@@ -932,3 +932,23 @@ def test_a_task_dispatched_by_a_placed_worker_uses_the_hosts_task_store(tmp_path
         assert child["LU_TASKS_DIR"] == parent["LU_TASKS_DIR"]
     monkeypatch.setattr(os, "environ", child)
     assert tasks_dir() == state / "batch_state/tasks"
+
+
+def test_child_env_names_only_the_tasks_own_page_and_survives_a_damaged_record(tmp_path, monkeypatch):
+    """Defect class: a worker labels its messages with its dispatcher's or another task's page, or a missing label
+    stops the launch."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
+    monkeypatch.setenv(store.PAGE_ENV, "bio/page-of-the-dispatcher")
+    spec = TaskSpec("page-writer", "claude", "stub", None, "workspace-write", tmp_path, tmp_path / "p", tmp_path / "f")
+
+    def launched(record: str) -> str | None:
+        (tasks / "page-writer.json").write_text(record, encoding="utf-8")
+        return environment.child_env(spec).get(store.PAGE_ENV)
+
+    assert launched(json.dumps({"task_id": "page-writer", "page": "bio/oleksa-dovbush"})) == "bio/oleksa-dovbush"
+    assert launched(json.dumps({"task_id": "page-writer"})) is None
+    assert launched(json.dumps({"task_id": "another-task", "page": "bio/oleksa-dovbush"})) is None
+    assert launched("{damaged") is None

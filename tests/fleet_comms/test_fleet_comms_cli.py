@@ -665,3 +665,54 @@ def test_coordinator_watch_cli_dry_run_apply_and_write_boundary_refusal(
     rc_broker = main(["coordinator-watch"])
     assert rc_broker == EXIT_ERROR
     assert "read-only workers" in capsys.readouterr().err
+
+
+@pytest.fixture
+def page_plane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, placeholder_seats_registered):
+    """A plane with the ``cto`` channel, and ``publish`` that returns the page the stored message carries."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    root, tasks = tmp_path / "plane", tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "writer.json").write_text(json.dumps({"task_id": "writer", "page": "bio/oleksa-dovbush"}))
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(root))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    for name in ("LU_WRITE_BOUNDARY_BROKER", "LU_PAGE"):
+        monkeypatch.delenv(name, raising=False)
+    assert main(["channel", "create", "cto", "--subscriber", "codex"]) == EXIT_OK
+    capsys.readouterr()
+
+    def publish(sender: str, key: str, *extra: str, body: str = "a report") -> tuple[str, str | None]:
+        receipt = _publish_receipt(capsys, ["channel", "publish", "cto", body, "--sender", sender, "--recipient", "codex",
+                                            "--idempotency-key", key, *extra])
+        assert receipt is not None
+        with AuthorityService(root=root) as service:
+            return receipt["message_id"], service.get_message(receipt["message_id"]).provenance.get("Page")
+
+    return publish
+
+
+def test_a_tasks_message_carries_its_page_without_the_sender_naming_it(page_plane, monkeypatch, capsys) -> None:
+    """Defect class: a message of a page's task cannot be found by the page, or a seat's message gets a page."""
+    assert page_plane("writer", "k1")[1] == "bio/oleksa-dovbush"
+    assert page_plane("devops", "k2")[1] is None
+    assert page_plane("writer", "k3", "--page", "hist/kyiv")[1] == "hist/kyiv"
+    monkeypatch.setenv("LU_PAGE", "a1/greetings")  # a worker that signs with another name than its task
+    assert page_plane("devops", "k4")[1] == "a1/greetings"
+    assert main(["channel", "publish", "cto", "text", "--sender", "writer", "--idempotency-key", "k5",
+                 "--page", "../secret"]) == EXIT_ERROR
+    assert "page_invalid" in capsys.readouterr().err
+
+
+def test_a_retry_whose_page_label_changed_returns_the_first_receipt(page_plane, tmp_path: Path, capsys) -> None:
+    """Defect class: a message sent before its task had a page label (or whose record cannot be read for a moment)
+    is refused on its retry as another message, or the label lets a really different message pass under the key."""
+    record = tmp_path / "tasks" / "writer.json"
+    labelled = record.read_text()
+    record.write_text("{damaged")
+    first = page_plane("writer", "retry")
+    record.write_text(labelled)
+    assert first[1] is None and page_plane("writer", "retry") == first
+    assert main(["channel", "publish", "cto", "another report", "--sender", "writer", "--recipient", "codex",
+                 "--idempotency-key", "retry"]) == EXIT_ERROR
+    assert "idempotency_key_reused_with_different_payload" in capsys.readouterr().err
