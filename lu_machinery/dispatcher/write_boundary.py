@@ -238,7 +238,9 @@ MAX_TREE_LISTING_BYTES = 16 * 1024 * 1024
 # Cursor gives a workspace's own ``.cursor/mcp.json`` precedence over HOME's for a server of the same name, and the
 # product's names ``sources`` at a loopback URL the boundary refuses, so Cursor's relay entry has a name of its own.
 _CURSOR_SOURCES_SERVER = "sources-relay"
-_GEMINI_KEY_LABEL = "<gemini-api-key-file>"
+# A read-only Gemini run's two private host files, by option: the probe of each is reported under its label.
+_GEMINI_PRIVATE = {"gemini_api_key_file": "<gemini-api-key-file>",
+                   "gemini_api_accounts_file": "<gemini-api-accounts-file>"}
 # A read-only Cursor run's permission profile (``providers.cursor.read_only_cli_config``): Cursor reads per-command
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
@@ -592,7 +594,9 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         from lu_machinery.dispatcher.providers import opencode
 
         # The launcher's host relay reads the selected account's key; no key file or saved login enters the view.
-        argv += ["--gemini-api-key-file", str(opencode.gemini_api_key_file(spec.provider))]
+        # The binding names every account's key file, so it stays out of the view too.
+        argv += ["--gemini-api-key-file", str(opencode.gemini_api_key_file(spec.provider)),
+                 "--gemini-api-accounts-file", str(opencode.gemini_api_accounts_file())]
     elif not savant and not placed_agy:
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
@@ -2669,6 +2673,8 @@ class _Boundary:
                and not _github_credential_variable(key)}
         # The bwrap argv selects the projection. Never forward the source path.
         env.pop(host_context.CONTEXT_ENV, None)
+        if gemini_key is not None:
+            env.pop(opencode_provider.GEMINI_ACCOUNTS_FILE_ENV, None)
         (tmp / "scratch").mkdir(mode=0o700)
         (tmp / "run").mkdir(mode=0o700)
         # The namespace has no DNS or route out; Node's own fetch uses the forwarder's proxy only when told to.
@@ -2715,9 +2721,10 @@ class _Boundary:
             passed = (isinstance(outcomes, list) and len(outcomes) == len(probes) and not failed and all(
                 {key: probe.get(key) for key in planned} == planned for probe, planned in zip(outcomes, probes,
                                                                                               strict=True)))
-            for probe in outcomes or []:
-                if self.args.gemini_api_key_file is not None and probe.get("path") == self.args.gemini_api_key_file:
-                    probe["path"] = _GEMINI_KEY_LABEL  # the receipt and a refusal never say where the key lies
+            for option, label in _GEMINI_PRIVATE.items():
+                for probe in outcomes or []:  # the receipt and a refusal never say where the key or its binding lies
+                    if getattr(self.args, option) is not None and probe.get("path") == getattr(self.args, option):
+                        probe["path"] = label
             self.receipt["canary"].update(probes=outcomes, passed=passed)
             if not passed:
                 raise Refused("the write boundary canary failed: " + ", ".join(
@@ -3177,10 +3184,11 @@ class _Boundary:
         for path in bound_login_files(dict(os.environ)):
             probes.append({"op": "stat", "path": str(path), "expect_any": ["ENOENT"]})
             seen.add(path)
-        if self.args.gemini_api_key_file is not None:  # the host relay's key is proved absent inside
-            if not _hidden(Path(self.args.gemini_api_key_file), masks, restores):
-                raise Refused("the Gemini API key file lies where the run's view would show it")
-            probes.append({"op": "stat", "path": self.args.gemini_api_key_file, "expect_any": ["ENOENT"]})
+        for option, label in _GEMINI_PRIVATE.items():  # the relay's key and its binding are proved absent inside
+            if (private_file := getattr(self.args, option)) is not None:
+                if not _hidden(Path(private_file), masks, restores):
+                    raise Refused(f"{label} lies where the run's view would show it")
+                probes.append({"op": "stat", "path": private_file, "expect_any": ["ENOENT"]})
         for path in others:
             for name in (path, Path(os.path.realpath(path))):
                 if name not in credentials:
@@ -3601,6 +3609,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--gemini-api-key-file",
                         help="Host path of the Gemini API key the launcher's relay adds to this read-only OpenCode "
                              "run's Neon requests, e.g. /path/to/key; the file never enters the view (default: no relay)")
+    parser.add_argument("--gemini-api-accounts-file",
+                        help="Host path of the account binding that names the key files, e.g. /path/to/accounts.json; "
+                             "required with --gemini-api-key-file and kept out of the view (default: none)")
     parser.add_argument("--cursor-build", choices=("any", "legacy"),
                         help="Identify and record the cursor-agent build the provider is; legacy also refuses every "
                         "other build, for a run that can become a review of record (default: no check)")
@@ -3651,6 +3662,8 @@ def main(argv: list[str]) -> int:
             or args.sources_mcp != "opencode" or len(args.credential or ()) != 1):
         parser.error("--openai-api-key requires read-only --sources-mcp opencode with one --credential "
                      "and no --placement-launch or --snapshot-bytes")
+    if (args.gemini_api_key_file is None) != (args.gemini_api_accounts_file is None):
+        parser.error("--gemini-api-key-file and --gemini-api-accounts-file need each other")
     if args.gemini_api_key_file is not None and (
             write or args.placement_launch is not None or args.snapshot_bytes is not None or args.openai_api_key
             or args.sources_mcp != "opencode" or args.credential):

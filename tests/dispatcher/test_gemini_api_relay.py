@@ -281,11 +281,12 @@ def test_an_answer_google_cut_off_is_not_handed_on_as_complete(egress, google, c
 
 
 @pytest.mark.parametrize(("framing", "tail", "complete"), [
-    ("chunked", b"\r\n0\r\nX-Trailer: 1\r\n\r\n", True), ("chunked", b"??0\r\n\r\n", False), (None, b"", False),
+    ("chunked", b"\r\n0;name=value\r\nX-Trailer: 1\r\n\r\n", True), ("chunked", b"??0\r\n\r\n", False),
+    ("chunked", b"\r\n-1\r\n" + _event("unbounded"), False), (None, b"", False),
 ])
 def test_only_an_answer_proved_whole_ends_cleanly(egress, google, framing, tail, complete):
-    """Defect classes: an answer with trailers is refused, or one with a broken chunk, or with no length at all,
-    is taken as whole."""
+    """Defect classes: an answer with trailers is refused; one with a broken chunk, or with no length at all, is
+    taken as whole; or a negative chunk size reads on without a bound."""
     def play(handler):
         handler.send_response(200)
         if framing:
@@ -300,6 +301,29 @@ def test_only_an_answer_proved_whole_ends_cleanly(egress, google, framing, tail,
     _head, _, body = _ask(egress, _request()).partition(b"\r\n\r\n")
     assert _dechunk(body) == (_event(), complete)
     assert (relay.refusal(egress.gemini_evidence()) is None) is complete
+
+
+def test_an_answer_whose_end_never_reached_the_run_is_not_counted(egress):
+    """Defect class: the run hangs up before the answer's end is sent, and the receipt still counts it as proved."""
+    class Writer:
+        def write(self, data):
+            self.last = data
+
+        async def drain(self):
+            if self.last == b"0\r\n\r\n":
+                raise ConnectionResetError
+
+    async def body():
+        yield _event()
+
+    async def stream():
+        with pytest.raises(ConnectionResetError):
+            await egress._stream(body(), Writer())
+
+    asyncio.run(stream())
+    evidence = egress.gemini_evidence()
+    assert (evidence["interrupted"], evidence["answered"], evidence["attested"]) == (1, 0, 0)
+    assert relay.refusal(evidence).startswith("gemini_api_unattested:")
 
 
 def test_googles_status_reaches_the_run_when_its_text_is_cut_off(egress, google):
@@ -393,7 +417,13 @@ def _key_file(directory: Path) -> Path:
     path = directory / "account.key"
     path.write_text(KEY + "\n", encoding="ascii")
     path.chmod(0o600)
+    path.with_name("accounts.json").write_text(json.dumps({"key_file": str(path)}))
     return path
+
+
+def _relay_flags(key_file: Path, accounts: Path | None = None) -> tuple[str, ...]:
+    return ("--sources-mcp", "opencode", "--gemini-api-key-file", str(key_file),
+            "--gemini-api-accounts-file", str(accounts or key_file.with_name("accounts.json")))
 
 
 def _inside(primary, google, tmp_path, capfd, key_file):
@@ -401,25 +431,29 @@ def _inside(primary, google, tmp_path, capfd, key_file):
     probe.write_text(_INSIDE)
     url = f"{relay.BASE_URL}/models/{NEON}:streamGenerateContent?alt=sse"
     code, receipt = _run(primary, f"python3 -I {probe} {key_file} '{url}' '{BODY.decode()}'",
-                         "--sources-mcp", "opencode", "--gemini-api-key-file", str(key_file))
+                         *_relay_flags(key_file))
     captured = capfd.readouterr()
     assert code == 0 and receipt["status"] == "ran", (receipt, captured.err[-2000:])
     return receipt, json.loads(captured.out.splitlines()[-1]), captured
 
 
-def test_a_read_only_run_reaches_neon_and_never_holds_the_key(primary, google, tmp_path, capfd):
+def test_a_read_only_run_reaches_neon_and_never_holds_the_key(primary, google, tmp_path, monkeypatch, capfd):
     """Defect class (#3162): inside the real read-only boundary the key file, its directory, its content or its
     place is readable, the model is unreachable, or the receipt keeps the key, its place or what was said."""
     key_file = _key_file(Path(os.environ["HOME"]) / ".gemini-fixture")
+    monkeypatch.setenv("LU_GEMINI_API_ACCOUNTS_FILE", str(key_file.with_name("accounts.json")))
     receipt, inside, captured = _inside(primary, google, tmp_path, capfd, key_file)
+    assert "LU_GEMINI_API_ACCOUNTS_FILE" not in inside["environment"]
     assert inside["answer"].encode() == _event() and google.seen[0]["headers"]["x-goog-api-key"] == KEY
     assert not inside["key_file"] and not inside["parent"] and inside["told"] == []
     everything = json.dumps(receipt) + captured.out + captured.err
     assert KEY not in everything
     assert "PROMPT-CONTENT" not in json.dumps(receipt) and "ANSWER-CONTENT" not in json.dumps(receipt)
     assert str(key_file) not in json.dumps(receipt)
-    assert {"op": "stat", "path": "<gemini-api-key-file>", "expect_any": ["ENOENT"], "outcome": "ENOENT"} in (
-        receipt["canary"]["probes"])
+    assert "accounts.json" not in json.dumps(receipt)
+    for label in ("<gemini-api-key-file>", "<gemini-api-accounts-file>"):
+        assert {"op": "stat", "path": label, "expect_any": ["ENOENT"], "outcome": "ENOENT"} in (
+            receipt["canary"]["probes"])
 
 
 def test_a_failed_key_probe_does_not_say_where_the_key_lies(primary, google, tmp_path, monkeypatch):
@@ -434,7 +468,7 @@ def test_a_failed_key_probe_does_not_say_where_the_key_lies(primary, google, tmp
         return outcomes
 
     monkeypatch.setattr(write_boundary._Boundary, "_report", key_seen)
-    code, receipt = _run(primary, "true", "--sources-mcp", "opencode", "--gemini-api-key-file", str(key_file))
+    code, receipt = _run(primary, "true", *_relay_flags(key_file))
     assert code == write_boundary.REFUSED
     assert "stat <gemini-api-key-file> gave OK" in receipt["reason"]
     assert str(key_file) not in json.dumps(receipt)
@@ -453,10 +487,11 @@ def test_the_run_settles_on_the_relays_evidence(primary, google, tmp_path, capfd
     assert (refusal and refusal.partition(":")[0]) == code
 
 
-@pytest.mark.parametrize("place", ["worktree", "primary", "loose", "missing", "visible"])
+@pytest.mark.parametrize("place", ["worktree", "primary", "loose", "missing", "visible", "visible-binding"])
 def test_the_boundary_refuses_a_key_the_run_could_read(primary, tmp_path, place):
-    """Defect class: the run starts although its key lies in a checkout or another visible place, or is not
-    private to its owner, or the refusal, which the task record keeps, names the key's place."""
+    """Defect class: the run starts although its key, or the binding that names the keys, lies in a checkout or
+    another visible place, or the key is not private to its owner, or the refusal, which the task record keeps,
+    names the place."""
     repo, worktree, _ = primary
     root = {"worktree": worktree, "primary": repo, "visible": tmp_path}.get(place, Path(os.environ["HOME"]))
     key_file = _key_file(root / "keys")
@@ -464,13 +499,25 @@ def test_the_boundary_refuses_a_key_the_run_could_read(primary, tmp_path, place)
         key_file.chmod(0o644)
     elif place == "missing":
         key_file.unlink()
+    accounts = tmp_path / "accounts.json" if place == "visible-binding" else None
+    if accounts is not None:
+        accounts.write_text(json.dumps({"key_file": str(key_file)}))
     marker = tmp_path / "started"
-    code, receipt = _run(primary, f"echo started; touch {marker}", "--sources-mcp", "opencode",
-                         "--gemini-api-key-file", str(key_file))
+    code, receipt = _run(primary, f"echo started; touch {marker}", *_relay_flags(key_file, accounts))
     assert code == write_boundary.REFUSED and receipt["status"] == "refused", receipt
     assert not marker.exists() and KEY not in json.dumps(receipt) and str(key_file) not in receipt["reason"]
+    assert "accounts.json" not in receipt["reason"]
+    if place == "visible-binding":
+        assert receipt["reason"] == "<gemini-api-accounts-file> lies where the run's view would show it"
     if place in ("worktree", "primary"):
         assert "outside the primary and worktree" in receipt["reason"]
+
+
+def test_the_relay_flag_is_refused_without_the_binding_to_hide(primary):
+    """Defect class: a launcher that forgets the binding starts the run with nobody checking that it is hidden."""
+    with pytest.raises(SystemExit) as refused:
+        _run(primary, "exit 0", "--sources-mcp", "opencode", "--gemini-api-key-file", "/fixture/account.key")
+    assert refused.value.code == 2
 
 
 @pytest.mark.parametrize("extra", [
@@ -480,5 +527,6 @@ def test_the_boundary_refuses_a_key_the_run_could_read(primary, tmp_path, place)
 def test_the_relay_flag_is_refused_beside_another_credential_or_route(primary, extra):
     """Defect class: a run on the relay also receives a saved login, or another provider's run gets the relay."""
     with pytest.raises(SystemExit) as refused:
-        _run(primary, "exit 0", "--gemini-api-key-file", "/fixture/account.key", *extra)
+        _run(primary, "exit 0", "--gemini-api-key-file", "/fixture/account.key",
+             "--gemini-api-accounts-file", "/fixture/accounts.json", *extra)
     assert refused.value.code == 2

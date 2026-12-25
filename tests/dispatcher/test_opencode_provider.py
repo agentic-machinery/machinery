@@ -967,6 +967,8 @@ def test_gemini_read_only_run_reads_and_advises_without_its_key(spec, gemini_bou
     argv = write_boundary.launcher(run, invocation, tmp_path / "oc.json")
     launcher, provider = argv[:argv.index("--")], argv[argv.index("--"):]
     assert launcher[launcher.index("--gemini-api-key-file") + 1] == key_file  # the launcher stays on the host
+    binding = os.environ["LU_GEMINI_API_ACCOUNTS_FILE"]
+    assert launcher[launcher.index("--gemini-api-accounts-file") + 1] == binding and binding not in provider
     assert "--credential" not in launcher and str(login) not in argv and key_file not in provider
     with pytest.raises(ValueError, match="placement_boundary_unsupported"):  # the key exists only on main
         write_boundary.launcher(run, invocation, tmp_path / "oc.json", placement_launch=1, placement_state=tmp_path)

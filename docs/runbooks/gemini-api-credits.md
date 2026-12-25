@@ -43,7 +43,8 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
 
 ## Read-only runs: the host relay
 
-A read-only run holds no key and cannot see the key file. Its OpenCode config names
+A read-only run holds no key and cannot see the key file or the account binding that names it; it does not start when
+either lies where the run could read it. Its OpenCode config names
 `http://gemini-api.invalid/v1beta` and a placeholder key. The write boundary's egress proxy, a host
 process outside the sandbox that serves this one run, answers that name
 (`lu_machinery/dispatcher/gemini_api_relay.py`):

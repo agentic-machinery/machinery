@@ -107,7 +107,7 @@ _GEMINI_VARIANTS = ("low", "medium", "high")
 _GEMINI_DEFAULT_VARIANT = "high"
 _GEMINI_AGENT = "build"
 # The private binding names each account's key file and credit facts; never the key itself.
-_GEMINI_ACCOUNTS_FILE_ENV = "LU_GEMINI_API_ACCOUNTS_FILE"
+GEMINI_ACCOUNTS_FILE_ENV = "LU_GEMINI_API_ACCOUNTS_FILE"
 _GEMINI_ACCOUNTS_FILE = "gemini_api_accounts.json"
 _GEMINI_KEY_MAX_BYTES = 4096
 # Estimated credit left below which a run is refused: one long run must not reach the paid balance.
@@ -255,7 +255,7 @@ def gemini_api_binding(account: str, environ: Mapping[str, str] | None = None) -
     LU_GEMINI_API_ACCOUNTS_FILE overrides the location.
     """
     return _api_key_binding(
-        account, env_var=_GEMINI_ACCOUNTS_FILE_ENV, filename=_GEMINI_ACCOUNTS_FILE,
+        account, env_var=GEMINI_ACCOUNTS_FILE_ENV, filename=_GEMINI_ACCOUNTS_FILE,
         valid_accounts=GEMINI_ENDPOINTS, prefix="gemini_api", environ=environ,
     )
 
@@ -376,6 +376,16 @@ def gemini_api_key_file(provider: str | None, environ: Mapping[str, str] | None 
     binding = gemini_api_binding(GEMINI_ENDPOINTS[selected], environ)
     read_gemini_api_key(binding.key_file)
     return _resolved_key_file(binding, prefix="gemini_api")
+
+
+def gemini_api_accounts_file(environ: Mapping[str, str] | None = None) -> Path:
+    """Canonical path of the private binding that names every account's key file; it need not be readable here."""
+    from lu_machinery.agent_runtime.attempt_boundary import _user_config_file
+
+    path = _user_config_file(environ, GEMINI_ACCOUNTS_FILE_ENV, _GEMINI_ACCOUNTS_FILE)
+    if path is None:
+        raise ValueError("gemini_api_refused: gemini_api_binding_missing")
+    return Path(os.path.realpath(path))
 
 
 def _dispatch_roles_for_spec(spec: TaskSpec) -> frozenset[str]:

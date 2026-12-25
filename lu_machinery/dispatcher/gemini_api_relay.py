@@ -40,6 +40,7 @@ _MAX_VERSIONS = 8  # not-a-parameter: a receipt bound; a second version already 
 _KEEPALIVE_SECONDS = 20.0  # not-a-parameter: a third of the forwarder's own limit
 _UPSTREAM_SILENCE_SECONDS = 600.0  # not-a-parameter: ends a dead connection, far above a model's think
 _MAX_TRAILERS = 64  # not-a-parameter: Google sends none; ends a trailer section that never closes
+_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]{1,8})[ \t]*(?:;[^\r\n]*)?\r\n")
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 
 
@@ -62,10 +63,17 @@ def _content_length(header: bytes) -> int:
     return int(lengths[0])
 
 
+def _chunk_size(line: bytes) -> int:
+    match = _CHUNK_SIZE.fullmatch(line)
+    if match is None:
+        raise ValueError("malformed chunk size")
+    return int(match[1], 16)  # not-a-parameter: chunk sizes are hexadecimal
+
+
 async def _body(reader: asyncio.StreamReader, headers: http.client.HTTPMessage) -> AsyncIterator[bytes]:
     """The decoded body of an HTTP/1.1 answer; one that is not proved complete raises after its last data."""
     if (headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
-        while size := int((await reader.readuntil(b"\r\n")).split(b";")[0].strip(), 16):  # not-a-parameter: chunk sizes are hexadecimal
+        while size := _chunk_size(await reader.readuntil(b"\r\n")):
             while size:
                 data = await reader.read(min(size, 65536))  # not-a-parameter: one read's buffer
                 if not data:
@@ -100,7 +108,7 @@ class GeminiApiEgress(MonitorReadEgress):
     def gemini_evidence(self) -> dict:
         """The receipt's ``gemini_api``: ``answered`` streams held model output, ``attested`` ones named its model.
 
-        ``interrupted`` ones named it and broke off: the run saw no end, so they prove no answer.
+        ``interrupted`` ones named it and broke off, on either side: the run got no end, so they prove no answer.
         """
         return {"model": MODEL_ID, **self._counts, "statuses": dict(self._statuses),
                 "model_versions": sorted(self._versions)}
@@ -229,9 +237,9 @@ class GeminiApiEgress(MonitorReadEgress):
                 output, version = self._inspect(bytes(buffer))
                 answered, named = answered or output, named or version
                 await send(bytes(buffer))
-            complete = True
             writer.write(b"0\r\n\r\n")
             await asyncio.wait_for(writer.drain(), self.limits.idle_seconds)
+            complete = True
         finally:
             if answered and named and not complete:
                 self._counts["interrupted"] += 1
