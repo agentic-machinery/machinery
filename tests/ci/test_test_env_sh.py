@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from tests.wait_helpers import wait_until
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = machinery_path('ci/test_env.sh')
@@ -139,18 +140,13 @@ def test_marker_is_never_visible_while_its_write_is_in_flight(tmp_path: Path) ->
     assert started.returncode == 0
     env_dir = tmp_path / "test-env"
     marker, temp = env_dir / "bogus.rc", env_dir / "bogus.rc.tmp"
-    deadline = time.monotonic() + 60
-    while not temp.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    # The writer is now stalled in `mv`: nothing may be published yet.
+    # Wait until the writer is stalled in `mv`: nothing may be published yet.
     try:
-        assert temp.exists(), "temp marker was never created"
+        wait_until(temp.exists, timeout=60, interval=0.05, message="temp marker was never created")
         assert not marker.exists(), "marker visible before it was published"
     finally:
         release.touch()
-    deadline = time.monotonic() + 30
-    while not marker.exists() and time.monotonic() < deadline:
-        time.sleep(0.1)
+    wait_until(marker.exists, timeout=30, interval=0.1, message="marker was not published")
     assert marker.read_text().strip() == "2"
     assert not temp.exists()
 
