@@ -1513,7 +1513,10 @@ def test_unknown_proof_cannot_remove_other_steps_or_follow_its_paths(tmp_path: P
             assert steps["sources"]["status"] == "done"
 
 
-def test_a1_evidence_is_bound_to_page_time_and_every_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("auto_time", [False, True])
+def test_a1_evidence_is_bound_to_page_time_and_every_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auto_time: bool,
+) -> None:
     """No later file commit, valid sibling recording or other page can rescue a stale receipt."""
     repo = tmp_path / "content"
     _init_git_repo(repo)
@@ -1534,9 +1537,9 @@ def test_a1_evidence_is_bound_to_page_time_and_every_recording(tmp_path: Path, m
     def at(hour: int) -> str:
         return f"2026-12-25T{hour:02}:00:00Z"
 
-    # All files land together. The activities in the receipts happened at different times.
-    monkeypatch.setenv("GIT_AUTHOR_DATE", at(7))
-    monkeypatch.setenv("GIT_COMMITTER_DATE", at(7))
+    # The lesson lands after the checks. The live receipt lands after publication.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at(14))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at(14))
     teacher = {"page": "a1/lesson-01", "fingerprint": "sha256-b64:" + "A" * 43, "model": "gemini-4-neon",
                "date": "2026-12-25", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": at(10),
                "step_timestamps": {"teacher_repairs": at(11), "teacher_reread": at(11), "publish": at(14)}}
@@ -1555,8 +1558,14 @@ def test_a1_evidence_is_bound_to_page_time_and_every_recording(tmp_path: Path, m
     lesson.write_text("export const lesson = { title: 'Hello!' };")
     _write_json(reads / "a1/lesson-01.json", teacher)
     _write_json(reads / "owner-reads/a1/lesson-01.json", owner)
+    if not auto_time:
+        receipt.pop("recorded_at")
+        _write_json(folder / "receipt.json", receipt)
+    _git_commit_all(repo, "Lesson and receipts (#14527)")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at(16))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at(16))
     _write_json(reads / "live-checks/a1/lesson-01.json", live)
-    _git_commit_all(repo, "Lesson and all receipts (#14527)")
+    _git_commit_all(repo, "Live receipt")
 
     def steps() -> dict[str, Any]:
         snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
@@ -1567,6 +1576,8 @@ def test_a1_evidence_is_bound_to_page_time_and_every_recording(tmp_path: Path, m
     assert {s["id"]: s["reason"] for s in valid.values() if s["status"] != "done"} == {}
     assert valid["owner_read"]["who"] == ["owner"]
     assert valid["live_check"]["when"] == at(15)
+    if not auto_time:
+        return
     cases: list[tuple[str, Path, dict[str, Any], list[dict[str, Any]]]] = [
         ("live_check", reads / "live-checks/a1/lesson-01.json", live, [
             {"url": "http://example.org"}, {"checked_at": at(14)}, {"checked_at": at(13)}, {"page": "a1/lesson-02"},
@@ -1589,6 +1600,14 @@ def test_a1_evidence_is_bound_to_page_time_and_every_recording(tmp_path: Path, m
             assert changed[sid]["status"] == "outdated", (sid, fault)
             assert changed["live_check"]["status"] != "done"
         _write_json(path, original)
+    # The old teacher record cannot backdate a replacement word with unchanged learner text.
+    _write_json(reads / "a1/lesson-01.json", {**teacher, "step_timestamps": {"sound": at(9), "publish": at(14)}})
+    _write_json(folder / "receipt.json", {**receipt, "sound_recorded_at": at(17)})
+    replaced = steps()
+    assert replaced["sound"]["when"] == at(17)
+    assert [sid for sid, s in replaced.items() if s["status"] == "done"] == ["plan", "write", "auto_checks", "sound"]
+    assert replaced["teacher_read"]["status"] == "outdated"
+    _write_json(reads / "a1/lesson-01.json", teacher)
     for key in fact:
         broken = {k: v for k, v in fact.items() if k != key}
         _write_json(folder / "receipt.json", {**receipt, "sound": {"one.mp3": fact, "two.mp3": broken}})

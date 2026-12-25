@@ -2256,8 +2256,8 @@ def _bind_receipts(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Bind the read receipts to the teacher's learner-text digest and order the actual events.
 
-    Several steps can share one committed file. Use the producer's per-step timestamps
-    before falling back to the file date. Task start/finish times are never proof.
+    A commit can contain several earlier activities. Its time bounds publication
+    for the live check, but cannot date the activities relative to one another.
     """
     teachers = [
         ev for step, ev in zip(steps, evaluations, strict=True)
@@ -2273,6 +2273,11 @@ def _bind_receipts(
     applicable = []
     results = []
     times: dict[str, datetime | None] = {}
+    publication = {n for s in steps if s["proof"]["kind"] == "live_check" for n in s["needs"]}
+    sounds = {
+        s["id"] for s in steps if s["proof"]["kind"] == "a1_sound"
+        or (s["proof"]["kind"] == "a1_receipt" and s["proof"].get("section") == "sound")
+    }
     for step, ev in zip(steps, evaluations, strict=True):
         sid = step["id"]
         pkind = step["proof"]["kind"]
@@ -2295,26 +2300,31 @@ def _bind_receipts(
             ev.update(proved=False, outdated=True, reason="invalid_fingerprint",
                       explanation="The teacher reading has no valid fingerprint for this page.")
             continue
-        # The owner, live check and independent verdict have their own authoritative times.
-        when = ev.get("recorded_at")
-        use_step_time = pkind not in {"owner_read", "live_check", "github_verdict"} and sid in timestamps
-        if use_step_time:
-            when = timestamps[sid]
-        if when is not None or use_step_time:
+        # Only the current sound receipt can date a replacement recording.
+        if pkind in {"owner_read", "live_check", "github_verdict"}:
+            moment = _parse_utc_ts(ev.get("when"))
+        else:
+            when = ev.get("recorded_at")
+            if sid not in sounds and sid in timestamps:
+                when = timestamps[sid]
             moment = _receipt_time(when)
             if moment is not None:
                 ev["when"] = when
-        elif pkind == "teacher_read":
-            moment = _parse_utc_ts(ev["proof"]["commit_date"])
-        else:
-            moment = _parse_utc_ts(ev.get("when"))
+            elif when is not None or (sid not in sounds and sid in timestamps):
+                ev.update(proved=False, has_record=True, outdated=True, reason="invalid_time",
+                          explanation="The activity time is not a UTC timestamp.")
+                continue
+        if sid in publication:
+            committed = _parse_utc_ts(ev["proof"].get("commit_date"))
+            if committed is not None and (moment is None or committed > moment):
+                moment = committed
+                ev["when"] = ev["proof"]["commit_date"]
         times[sid] = moment
-        if moment is None or (pkind == "live_check" and not needs) or (
-            pkind in _RECEIPT_KINDS and any(times.get(n) is None for n in needs)
-        ):
+        needs_time = pkind in {"owner_read", "live_check"} or bool(sounds.intersection(needs))
+        if needs_time and (moment is None or not needs or any(times.get(n) is None for n in needs)):
             ev.update(proved=False, has_record=True, outdated=True, reason="unverifiable_time",
                       explanation="The recorded times cannot establish the order of the required steps.")
-        elif any(
+        elif moment is not None and any(
             (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
             for n in needs
         ):
