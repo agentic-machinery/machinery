@@ -923,6 +923,7 @@ def _placement_released(record: dict) -> bool:
 
 def _terminal_child_unsettled_state(other: dict) -> str | None:
     """Return ``'live'`` or ``'unknown'`` when a terminal child lacks proof that its processes and services stopped."""
+    from lu_machinery.dispatcher import queue
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.dispatch_admission import (
         NEVER_STARTED_LAUNCH_FIELDS,
@@ -945,7 +946,13 @@ def _terminal_child_unsettled_state(other: dict) -> str | None:
     if rc_reason is not None and not isinstance(rc_reason, str):
         return "unknown"
 
-    pre_launch_terminated = is_pre_launch_refusal or (
+    queued_cancelled = (
+        other.get("status") == "cancelled"
+        and isinstance(other.get("admission_queue"), dict)
+        and other.get("error") == queue._CANCELLED
+        and all(other.get(k) is None for k in NEVER_STARTED_LAUNCH_FIELDS)
+    )
+    pre_launch_terminated = is_pre_launch_refusal or queued_cancelled or (
         isinstance(rc_reason, str)
         and rc_reason in _PRE_LAUNCH_TERMINAL_REASONS
         and all(other.get(k) is None for k in NEVER_STARTED_LAUNCH_FIELDS)
@@ -1128,6 +1135,43 @@ def _scan_turn_children(record: dict) -> dict:
 
     try:
         with task_archive_lock(root):
+            # Snapshot admission-queue tickets BEFORE scanning hot/archive records so a child that
+            # transitions from ticket to task record mid-scan is guaranteed to be seen in at least one.
+            queued_snapshot: list[dict] = []
+            queue_dir = root / queue.DIRECTORY
+            try:
+                queue_stat = queue_dir.lstat()
+            except FileNotFoundError:
+                queue_present = False
+            except OSError:
+                queue_present = False
+                unreadable.append(queue.DIRECTORY)
+            else:
+                if stat.S_ISDIR(queue_stat.st_mode):
+                    queue_present = True
+                else:
+                    queue_present = False
+                    unreadable.append(queue.DIRECTORY)
+            if queue_present:
+                try:
+                    queue_names = sorted(name for name in os.listdir(queue_dir) if name.endswith(".json"))
+                except OSError:
+                    unreadable.append(queue.DIRECTORY)
+                    queue_names = []
+                for name in queue_names:
+                    ticket_path = queue_dir / name
+                    try:
+                        raw = read_regular_no_follow(ticket_path)
+                        parsed_ticket = json_depth.loads(raw, max_depth=32)
+                    except FileNotFoundError:
+                        continue  # unlinked concurrently; the hot record scan below sees any created record
+                    except (OSError, ValueError, RecursionError):
+                        unreadable.append(f"{queue.DIRECTORY}/{name}")
+                        continue
+                    if not isinstance(parsed_ticket, dict):
+                        unreadable.append(f"{queue.DIRECTORY}/{name}")
+                        continue
+                    queued_snapshot.append(parsed_ticket)
             for listed in scan_record_candidates(root):
                 if not written_before(listed, cutoff):
                     scan_entry(listed, "", "hot")
@@ -1150,63 +1194,43 @@ def _scan_turn_children(record: dict) -> dict:
                 for listed in archive_candidates:
                     if not written_before(listed, cutoff):
                         scan_entry(listed, f"{ARCHIVE_DIR_NAME}/", "archive")
-            queue_dir = root / queue.DIRECTORY
-            try:
-                queue_stat = queue_dir.lstat()
-            except FileNotFoundError:
-                queue_present = False
-            except OSError:
-                queue_present = False
-                unreadable.append(queue.DIRECTORY)
-            else:
-                if stat.S_ISDIR(queue_stat.st_mode):
-                    queue_present = True
-                else:
-                    queue_present = False
-                    unreadable.append(queue.DIRECTORY)
-            if queue_present:
-                try:
-                    queued_tickets = queue.tickets(root)
-                except (OSError, ValueError, KeyError, TypeError):
-                    unreadable.append(queue.DIRECTORY)
-                    queued_tickets = []
-                for ticket in queued_tickets:
-                    t_id = ticket.get("task_id")
-                    t_nonce = ticket.get("run_nonce")
-                    t_turn = ticket.get("turn")
-                    if t_id == own_id:
+            for ticket in queued_snapshot:
+                t_id = ticket.get("task_id")
+                t_nonce = ticket.get("run_nonce")
+                t_turn = ticket.get("turn")
+                if t_id == own_id:
+                    continue
+                if (t_id, t_nonce) not in adopted and not (
+                    _is_valid_run_identity(own_nonce) and t_turn == own_nonce
+                ):
+                    continue
+                if (isinstance(t_id, str) and isinstance(t_nonce, str)
+                        and _is_valid_run_identity(t_id) and _is_valid_run_identity(t_nonce)):
+                    if (t_id, t_nonce, None) in children:
                         continue
-                    if (t_id, t_nonce) not in adopted and not (
-                        _is_valid_run_identity(own_nonce) and t_turn == own_nonce
-                    ):
+                    try:
+                        own_rec = queue._own_record(ticket, root)
+                    except (OSError, ValueError):
+                        unreadable.append(f"{queue.DIRECTORY}/{t_id}")
                         continue
-                    if (isinstance(t_id, str) and isinstance(t_nonce, str)
-                            and _is_valid_run_identity(t_id) and _is_valid_run_identity(t_nonce)):
-                        if (t_id, t_nonce, None) in children:
-                            continue
-                        try:
-                            own_rec = queue._own_record(ticket, root)
-                        except (OSError, ValueError):
-                            unreadable.append(f"{queue.DIRECTORY}/{t_id}")
-                            continue
-                        if own_rec is not None:
-                            classify(own_rec, t_id, f"{queue.DIRECTORY}:{t_id}")
-                            continue
-                        if (ticket.get("cancelling") or "pid" not in ticket
-                                or "process_start" not in ticket or not queue._alive(ticket)):
-                            continue
-                        children[(t_id, t_nonce, None)] = {
-                            "task_id": t_id,
-                            "run_nonce": t_nonce,
-                            "status": "queued",
-                            "started_at": ticket.get("queued_at") if isinstance(ticket.get("queued_at"), str) else None,
-                            "finished_at": None,
-                        }
-                        live.append(t_id)
-                    elif not ticket.get("cancelling") and "pid" in ticket and "process_start" in ticket and queue._alive(ticket):
-                        unknown.append(
-                            t_id if isinstance(t_id, str) and t_id else str(ticket.get("file") or queue.DIRECTORY)
-                        )
+                    if own_rec is not None:
+                        classify(own_rec, t_id, f"{queue.DIRECTORY}:{t_id}")
+                        continue
+                    if (ticket.get("cancelling") or "pid" not in ticket
+                            or "process_start" not in ticket or not queue._alive(ticket)):
+                        continue
+                    children[(t_id, t_nonce, None)] = {
+                        "task_id": t_id,
+                        "run_nonce": t_nonce,
+                        "status": "queued",
+                        "started_at": ticket.get("queued_at") if isinstance(ticket.get("queued_at"), str) else None,
+                        "finished_at": None,
+                    }
+                    live.append(t_id)
+                elif not ticket.get("cancelling") and "pid" in ticket and "process_start" in ticket and queue._alive(ticket):
+                    unknown.append(
+                        t_id if isinstance(t_id, str) and t_id else str(ticket.get("file") or queue.DIRECTORY)
+                    )
     except (OSError, ValueError):
         unreadable.append("task_store_unreadable")
     return {

@@ -1558,7 +1558,10 @@ def test_spawning_and_queued_children_count_as_live_for_handoff_receipt_and_adop
 
     monkeypatch.setenv(
         store.DRIVER_STATE_CLI_ENV,
-        str(_fake_driver_state_cli(tmp_path, {"note-h1": _fresh_note("note-h1")})),
+        str(_fake_driver_state_cli(tmp_path, {
+            "note-h1": _fresh_note("note-h1"),
+            "note-h2": _fresh_note("note-h2"),
+        })),
     )
     monkeypatch.setattr(worker, "_provider_alive", lambda _rec: False)
     monkeypatch.setattr(worker.git, "snapshot_delivery", lambda _spec, _rec: {})
@@ -1600,6 +1603,8 @@ def test_spawning_and_queued_children_count_as_live_for_handoff_receipt_and_adop
     qdir.mkdir(parents=True, exist_ok=True)
     (qdir / "queued-child.json").write_text(json.dumps({
         "file": "queued-child.json", "task_id": "child-queued", "run_nonce": queue_nonce,
+        "agent": "codex", "model": "gpt-6.2-sol", "mode": "workspace-write", "repo": "machinery",
+        "pr": None, "pinned_head": None, "limits": ["write_workers"], "tries": 1,
         "turn": turn_nonce, "review": False, "queued_at": "2026-01-01T00:05:00+00:00",
         "pid": os.getpid(), "process_start": "boot:1", "cancelling": False,
     }), encoding="utf-8")
@@ -1641,6 +1646,49 @@ def test_spawning_and_queued_children_count_as_live_for_handoff_receipt_and_adop
     active, _settled_c, unproven = coordinator_handoff._child_inventory(successor)
     assert active == [{"task_id": "child-queued", "run_nonce": queue_nonce, "status": "queued"}]
     assert unproven == [{"task_id": "child-spawning", "run_nonce": spawn_nonce, "status": "spawning", "reason": "not_started"}]
+
+    # F2: Cancelling an adopted queued child via real queue.cancel settles it as pre-launch terminal
+    # so the successor verifies its own handoff receipt and releases the stream lease once the remaining
+    # spawning child settles (never stuck in unknown).
+    cancelled_rec = queue.cancel("child-queued", queue_nonce)
+    assert cancelled_rec is not None and cancelled_rec["status"] == "cancelled"
+    _write(dict(
+        schema_version=2, task_id="child-spawning", agent="codex", mode="workspace-write",
+        status="done", run_nonce=spawn_nonce, parent_task_id="turn-first",
+        parent_run_nonce=turn_nonce, parent_stream=STREAM,
+        launch_mode="scope", launch_unit="lu-worker-child-spawning", pid=os.getpid(), process_start="boot:1",
+    ))
+    succ_env = {**envelope, "lease": {**envelope["lease"], "lease_id": "l2",
+                                      "holder": {**envelope["lease"]["holder"], "task_id": "turn-second"}}}
+    successor.update(
+        started_at="2026-01-01T00:00:00+00:00",
+        worktree_base_sha="a" * 40, worktree_start_sha="a" * 40, head_sha="a" * 40,
+        commits_ahead=0, worktree_dirty_on_exit=False,
+        launch_mode="scope", launch_unit="lu-worker-turn-second", turn_lease=succ_env,
+    )
+    _write(successor)
+    monkeypatch.setenv(TASK_ENV, "turn-second")
+    store.record_handoff_receipt("turn-second", successor["run_nonce"], STREAM, "note-h2", outcome="handoff")
+    succ_settled = store.read("turn-second")
+    succ_settled.update(status="done", finished_at=store.now())
+    worker._enforce_delivery(succ_settled)
+    store.replace(succ_settled)
+    assert succ_settled["status"] == "no_deliverable"
+    assert succ_settled["no_deliverable_reason"] == "orchestrator_handoff: turn handed off (handoff_ref=note-h2)"
+    assert "unknown_child_tasks" not in succ_settled
+    assert worker._release_stream(succ_settled, evidence_lost=False) is True
+    assert len(releases) == 2
+
+    # F3: Truncated ticket JSON or unreadable admission-queue directory fails closed into unreadable.
+    (qdir / "truncated.json").write_text("{", encoding="utf-8")
+    assert f"{queue.DIRECTORY}/truncated.json" in worker._scan_turn_children(successor)["unreadable"]
+    (qdir / "truncated.json").unlink()
+    if os.geteuid() != 0:
+        qdir.chmod(0o000)
+        try:
+            assert queue.DIRECTORY in worker._scan_turn_children(successor)["unreadable"]
+        finally:
+            qdir.chmod(0o700)
 
 
 # --- the turn's bounds --------------------------------------------------------------------------------------------
@@ -2144,9 +2192,14 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     monkeypatch.setattr(host_admission, "release_turn", lambda lease, **kwargs: releases.append((lease, kwargs)))
     monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)
 
+    from lu_machinery.dispatcher import queue
+
     def _run_case(child_setup):
         for p in task_store.glob("*.json"):
             p.unlink()
+        if (qdir := task_store / queue.DIRECTORY).is_dir():
+            for p in qdir.glob("*.json"):
+                p.unlink()
         releases.clear()
         turn = _settled(**{**_LAUNCHED, "launch_unit": "lu-worker-turn", "turn_lease": envelope})
         _write(turn)
@@ -2186,8 +2239,6 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     assert turn["turn_lease_disposition"] == "held"
     assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-spawning"
     assert rel == []
-
-    from lu_machinery.dispatcher import queue
 
     monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
     turn, rel = _run_case(
