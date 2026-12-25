@@ -70,6 +70,22 @@ to have stopped. A run whose command was stopped, or that gave no result in time
 its time limit and then as `unknown`: its tests may still run. The page shows only sessions started on
 the Monitor's own server, and never one that a person started by hand.
 
+## Record a cloud agent
+
+A cloud session that writes code instead of running tests is a cloud agent. No task record speaks for it, so
+whoever starts one records it right after `claude --cloud` printed its session ID:
+
+```bash
+"$LU_PYTHON" -m lu_machinery.ci.cloud_agents start --repository machinery --branch claude/cloud-queue \
+  --title "Repair the queue" --session session_01AbC --model claude-opus-5-6 \
+  --account a --task-id cloud-queue
+```
+
+`--model` is the model that writes the code, and `--task-id` is the name in the `X-Agent` line of its commits.
+`--account` names the Claude account whose allowance it uses, `--hours` (default 6) its time limit.
+Run the command on the Monitor's own server. It writes one small file below `cloud-agents/` in the scratch root and
+refuses a private repository and a task name that is recorded already. It asks no cloud session and sends nothing.
+
 ## When it does not start
 
 | Message | What to do |
