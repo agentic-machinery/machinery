@@ -6,6 +6,7 @@ import platform
 import re
 import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -358,6 +359,28 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     return Invocation(argv, prompt, env, None)
 
 
+_EXPIRED = "Failed to authenticate: OAuth session expired and could not be refreshed"
+
+
+@dataclass(frozen=True)
+class ClaudeParsedResult(ParsedResult):
+    retry_login: bool = False
+
+
+def _unused(usage: object) -> bool:
+    """Reject malformed accounting and any evidence of model or tool work."""
+    if isinstance(usage, dict):
+        for key, value in usage.items():
+            if key in {"service_tier", "inference_geo", "speed"} and (value is None or isinstance(value, str)):
+                continue
+            if key == "iterations" and value in (None, []):
+                continue
+            if not _unused(value):
+                return False
+        return True
+    return type(usage) in (float, int) and usage == 0
+
+
 def parse(
     stdout: str, stderr: str, returncode: int, final_text: str | None, output_schema: dict | None = None,
 ) -> ParsedResult:
@@ -365,6 +388,8 @@ def parse(
     stream_clean, terminals = True, 0
     synthetic_billing_error = False
     saw_model_activity = False
+    prework = True
+    synthetic_expiry = False
     models: set[str] = set()
     answered: dict[str, None] = {}  # main-thread models by last answer, so the final one answered last
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
@@ -383,6 +408,10 @@ def parse(
         if terminals:
             # Anything after the terminal result (another result, an event) makes the stream untrustworthy.
             stream_clean = False
+        if isinstance(event, dict) and event.get("type") not in ("system", "assistant", "result", "rate_limit_event"):
+            prework = False
+        if isinstance(event, dict) and event.get("type") == "system" and event.get("subtype") != "init":
+            prework = False
         if not isinstance(event, dict):
             error = "claude: invalid event"
             stream_clean = False
@@ -412,6 +441,9 @@ def parse(
                 message = event.get("message")
                 model = message.get("model") if isinstance(message, dict) else None
                 saw_model_activity |= model != "<synthetic>"
+                if model == "<synthetic>":
+                    synthetic_expiry = any(isinstance(item.get("text"), str) and _EXPIRED in item["text"]
+                                           for item in _content(event))
                 if "parent_tool_use_id" in event and event["parent_tool_use_id"] is None:
                     if model != "<synthetic>":
                         models.add(reported := _reported_model(model))
@@ -436,6 +468,15 @@ def parse(
         # it stopped, so the reply is every message after the last tool call, as streamed (#2015).
         text = "".join("".join(parts) for _, parts in final)
     usage = _accounting_usage(result, trustworthy=stream_clean and terminals == 1)
+    if (stream_clean and terminals == 1 and result.get("is_error") is True
+            and (synthetic_expiry or (text is not None and _EXPIRED in text))):
+        # Only a fixed diagnostic leaves the provider. A terminal refusal can follow real work.
+        retry = (returncode in (0, 1) and prework and not saw_model_activity and not final_text
+                 and result.get("modelUsage", {}) == {} and _unused(result.get("total_cost_usd", 0))
+                 and _unused(result.get("usage", {})) and not result.get("structured_output")
+                 and type(result.get("num_turns", 0)) is int and result.get("num_turns", 0) in (0, 1))
+        return ClaudeParsedResult(None, usage, f"claude: {_EXPIRED}", retry_login=retry,
+                                  mcp_failures=mcp_failure_counts(mcp_failures))
     switched = tuple(model or "unknown" for model in answered) if len(answered) > 1 else ()
     if overloaded and stream_clean and terminals == 1 and error == "claude: terminal result unsuccessful" and isinstance(result.get("result"), str):
         return ParsedResult(None, usage, f"claude: {result['result']}", rate_limited=True,

@@ -968,6 +968,33 @@ def claude_credential_fingerprint(record: object) -> str:
     return _canonical_digest(record)
 
 
+_CLAUDE_PARENT_PIN = "LU_CLAUDE_PARENT_PIN"
+
+
+def pin_claude_access(env: dict[str, str], access: str) -> None:
+    """Identify just the worker's own pin, so a nested dispatch can discard it before selection."""
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = access
+    env[_CLAUDE_PARENT_PIN] = _canonical_digest([access, env.get("CLAUDE_CONFIG_DIR")])
+
+
+def without_parent_claude_login(env: Mapping[str, str]) -> dict[str, str]:
+    """Never use a parent's CLI login to authenticate a child. Other ambient conflicts still refuse."""
+    result = dict(env)
+    pin = result.pop(_CLAUDE_PARENT_PIN, None)
+    if pin and claude_fingerprints_match(pin, _canonical_digest([
+        result.get("CLAUDE_CODE_OAUTH_TOKEN"), result.get("CLAUDE_CONFIG_DIR")
+    ])):
+        result.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        result.pop("CLAUDE_CONFIG_DIR", None)
+    return result
+
+
+def claude_access_record(record: dict) -> dict:
+    """The selected login as seen by a confined run. No other key or unrelated credential enters."""
+    return {key: record[key] for key in ("accessToken", "expiresAt", "scopes", "subscriptionType", "rateLimitTier")
+            if key in record}
+
+
 def claude_login_credential_fingerprint(login_dir: str) -> str:
     """``claude_credential_fingerprint`` of the credential in ``login_dir`` now, or why there is none."""
     return _json_fingerprint(
@@ -1040,7 +1067,8 @@ def _checkout_settings_roots(cwd: Path) -> list[Path]:
 
 
 def claude_labelled_inputs_digest(
-    *, login_dir: str, cwd: Path, settings: str, setting_sources: str, environ: Mapping[str, str]
+    *, login_dir: str, cwd: Path, settings: str, setting_sources: str, environ: Mapping[str, str],
+    projected_credential: str | None = None,
 ) -> str:
     """One digest over every input a labelled run's verification depended on (#10619).
 
@@ -1063,7 +1091,7 @@ def claude_labelled_inputs_digest(
         "user_settings": _file_fingerprint(login / "settings.json"),
         "global_config": _json_fingerprint(login / ".claude.json", _global_config_inputs),
         "legacy_global_config": _file_fingerprint(login / CLAUDE_LEGACY_GLOBAL_CONFIG),
-        "credential": claude_login_credential_fingerprint(login_dir),
+        "credential": projected_credential or claude_login_credential_fingerprint(login_dir),
         "policy_caches": {name: _file_fingerprint(login / name) for name in CLAUDE_POLICY_CACHE_NAMES},
         "profile_stores": {
             str(store / name): _file_fingerprint(store / name)

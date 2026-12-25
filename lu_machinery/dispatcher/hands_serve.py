@@ -1793,9 +1793,12 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = host.test_slots()
         elif verb == "codex_logins":
             from lu_machinery.agent_runtime import codex_accounts
+            from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 
-            header = {"accounts": [row for label in codex_accounts.CODEX_SUBSCRIPTION_ACCOUNTS
-                                   for row in codex_accounts.login_report(label)]}
+            header = {"accounts": [
+                *(row for label in codex_accounts.CODEX_SUBSCRIPTION_ACCOUNTS for row in codex_accounts.login_report(label)),
+                *(row for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS for row in codex_accounts.claude_login_report(label)),
+            ]}
         elif verb == "can_run":
             header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"],
                                   request["branch"])
