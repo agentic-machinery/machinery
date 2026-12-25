@@ -2107,9 +2107,15 @@ def _salvage_hold(tree: Path, primary: Path, untracked: list[str]) -> tuple[str,
 
     Neither salvage nor removal keeps the content of a nested repository, tracked submodule or not (Git
     stages it as a bare commit pointer), so one with commits that are on none of its remotes, or with
-    uncommitted work, keeps the tree. So does meaningful ignored output past SALVAGE_IGNORED_LIMIT.
+    uncommitted work, keeps the tree. So does meaningful ignored output past SALVAGE_IGNORED_LIMIT. A file
+    whose bytes equal the primary checkout's file at the same path, compared now, is no such output. The
+    removal records ignored output without copying it, so this check alone protects the content.
     """
-    from lu_machinery.fleet.regenerable_output import committed_release_pins, is_regenerable_ignored_path
+    from lu_machinery.fleet.regenerable_output import (
+        committed_release_pins,
+        copy_proof_run,
+        is_regenerable_ignored_path,
+    )
     from lu_machinery.orchestration.worktree_artifacts import is_disposable_path
 
     ignored = [name for name in _git(tree, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
@@ -2130,13 +2136,14 @@ def _salvage_hold(tree: Path, primary: Path, untracked: list[str]) -> tuple[str,
     release_pins = committed_release_pins(tree, tracked)
     dependency_locks: dict[str, bool] = {}  # one lock verdict per dependency directory, not per file
     total = 0
-    for name in ignored:
-        if not is_disposable_path(Path(name), worktree=tree, primary=primary) and not is_regenerable_ignored_path(
-                name, worktree=tree, tracked=tracked, ignored=ignored_names, release_pins=release_pins,
-                dependency_locks=dependency_locks):
-            total += os.lstat(tree / name).st_size
-            if total > SALVAGE_IGNORED_LIMIT:
-                return "large_ignored_output", f"over {SALVAGE_IGNORED_LIMIT} bytes outside caches"
+    with copy_proof_run(primary=primary, tasks=tasks_dir()):
+        for name in ignored:
+            if not is_disposable_path(Path(name), worktree=tree, primary=primary) and not is_regenerable_ignored_path(
+                    name, worktree=tree, tracked=tracked, ignored=ignored_names, release_pins=release_pins,
+                    dependency_locks=dependency_locks):
+                total += os.lstat(tree / name).st_size
+                if total > SALVAGE_IGNORED_LIMIT:
+                    return "large_ignored_output", f"over {SALVAGE_IGNORED_LIMIT} bytes outside caches"
     return None
 
 
