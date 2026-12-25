@@ -29,6 +29,7 @@ from tests.review.conftest import grok_review_on as grok_review_on  # the catalo
 from tests.review.conftest import (
     neon_code_review_on as neon_code_review_on,  # Neon's code/infra review outside the #2356 pause
 )
+from tests.review.record_support import APPROVAL_REPLY
 from tests.review.record_support import SHA as SHA
 from tests.review.record_support import setup_record as _setup_record
 from tests.review.record_support import write_task as write_task
@@ -4166,6 +4167,29 @@ def test_two_eligible_ukrainian_seats_at_the_same_head_pass(monkeypatch, tmp_pat
     assert [status["state"] for status in statuses] == ["pending", "success"]
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
     assert len(merge(monkeypatch, comments)) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("withheld", [False, True])
+def test_a_verdict_paid_from_the_gemini_api_credit_names_its_route(monkeypatch, tmp_path, withheld):
+    """Defect class (#3162): the published verdict, or its withheld form, hides which of Neon's two routes ran it."""
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"anthropic"})
+    monkeypatch.setattr(recorder, "_security_sensitive", lambda **_kwargs: withheld)
+    evidence = {"model": "gemini-4-neon", "requests": 1, "refused": 0, "answered": 1, "attested": 1,
+                "statuses": {"200": 1}, "model_versions": ["gemini-4-neon"]}
+    write_task(tasks, task_id="review-api", agent="opencode", provider="gemini-a", model="gemini-4-neon-high",
+               review_profile="infra", mode="read-only", reply=APPROVAL_REPLY,
+               result_sha256=hashlib.sha256(APPROVAL_REPLY.encode()).hexdigest(),
+               write_boundary={"status": "ran", "canary_passed": True, "gemini_api": evidence})
+    recorder.record("review-api", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    [comment] = comments
+    assert ("Findings are held privately." in comment["body"]) is withheld
+    assert sweep.parse_marker(comment["body"])["route"] == "opencode"
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+    if withheld:
+        recorder.republish_withheld("review-api", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert "<details>" in comments[-1]["body"]
+        assert sweep.parse_marker(comments[-1]["body"])["route"] == "opencode"
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')

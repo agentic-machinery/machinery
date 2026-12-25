@@ -2341,7 +2341,7 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
         "profile": args.review_profile, "risk": args.risk, "author_model": args.review_author_model,
     }
     option_fields = ("dry_run", "hard_timeout", "silence_timeout", "claude_account", "codex_account", "agy_account",
-                     "owned_path", "subject_seat", "subject_family")
+                     "provider", "owned_path", "subject_seat", "subject_family")
     fields.update({key: getattr(args, key) for key in option_fields})
     allowed = {*option_fields, "command", "repo", "pr", "branch", "pinned_head", "agent", "model", "effort",
                "task_id", "review_profile", "risk", "review_author_model", "mode", "worktree",

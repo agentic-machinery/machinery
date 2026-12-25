@@ -172,6 +172,7 @@ from lu_machinery.review.subject_seat import prepare_subject_exclusion
 from lu_machinery.review.target_resolution import TargetResolutionError, resolve_review_repository
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files
 from lu_machinery.review.ukrainian_seats import (
+    GEMINI,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_seat,
@@ -2490,6 +2491,11 @@ def _coverage_tokens(
     return ",".join(declared), ",".join(covered), ""
 
 
+def _named_route(task: Mapping[str, Any], family: str) -> str | None:
+    """The route a verdict names: only Neon on the Gemini API credit, the second route of its family (#3162)."""
+    return GEMINI_API_ROUTE if (task.get("agent"), family) == (GEMINI_API_ROUTE, GEMINI) else None
+
+
 def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["unknown"]) -> str:
     """The comment already decided, with the reply omitted and the finding count kept."""
     return build_comment(
@@ -2517,6 +2523,7 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
         shared_commit=bool(fields.get("shared_commit")),
         carried_from=fields.get("carried_from"),
         effort=fields.get("effort"),
+        route=fields.get("route"),
     )
 
 
@@ -2547,6 +2554,7 @@ def build_comment(
     shared_commit: bool = False,
     carried_from: str | None = None,
     effort: str | None = None,
+    route: str | None = None,
 ) -> str:
     if not SHA.fullmatch(sha):
         raise RecordError("reviewed SHA must be a full 40-hex commit SHA")
@@ -2624,6 +2632,9 @@ def build_comment(
             raise RecordError("invalid reviewer effort")
         effort_field = f" effort={effort}"
         effort_line = f"Reviewer effort: {effort}\n"
+    if route is not None:
+        effort_field += f" route={route}"
+        effort_line += f"Reviewer route: {route}\n"
     marker = (
         f"<!-- cf-verdict v1 sha={sha} task={task_id} started={started} verdict={verdict} "
         f"model={model} family={family}{mode_field}{history_field}{authorship_field}{profile_field}{sources_field}"
@@ -5796,6 +5807,7 @@ def record(
         second_review=second_review,
         carried_from=carried_from,
         effort=review.effort,
+        route=_named_route(task, family),
     )
     posted = False
     with ExitStack() as locks:
@@ -6415,6 +6427,7 @@ def republish_withheld(
             second_review=second,
             shared_commit=shared and facts.shared_commit,
             effort=recorded_effort,
+            route=_named_route(task, review.family),
         )
         comment = build_comment(**comment_fields)
         withheld_forms = [_withheld_comment(comment_fields, review.finding_count)]

@@ -6,7 +6,9 @@ from dataclasses import replace
 
 import pytest
 
+from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.dispatcher import gemini_api_relay
+from lu_machinery.orchestration import integration_sweep
 from lu_machinery.review import contract_canary, record_cf_verdict, reviewer_resolver
 from lu_machinery.review.model_catalog import ModelCatalogError, load_model_catalog, validate_catalog
 from lu_machinery.review.reviewer_resolver import (
@@ -19,6 +21,7 @@ from lu_machinery.review.reviewer_resolver import (
 from lu_machinery.review.role_resolution import resolve_role
 from tests.claude_route_accounts import HOST_ACCOUNT
 
+HEAD = "a" * 40
 API_A, API_B = "gemini-4-neon-high-api-a", "gemini-4-neon-high-api-b"
 AGY = {"gemini-4-neon-high", "gemini-4-neon-high-b"}
 FRESH = {"freshness": "fresh", "age_s": 60.0}
@@ -33,6 +36,8 @@ OTHERS_BUSY = {"gpt-6.2-sol": 9, "claude-opus-5-6": 9}
 @pytest.fixture(autouse=True)
 def both_accounts_usable(monkeypatch):
     monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda candidate: True)
+    monkeypatch.setattr(agy_accounts, "configured_agy_accounts", lambda *_: ("a", "b"))
+    monkeypatch.setattr(agy_accounts, "agy_account_env", lambda label, environ: dict(environ))
 
 
 def _credit(usd):
@@ -62,7 +67,8 @@ def _resolve(snapshot, **changes):
 
 @pytest.mark.parametrize(("a", "b", "extra"), [
     (USED_UP, USED_UP, {}), (AHEAD, AHEAD, {}), (USED_UP, AHEAD, {}), (PACE_ONLY, PACE_ONLY, {}),
-    (ROOM, ROOM, {"pools": {"agy:gemini": {"status": "near_cap"}, "agy:gemini:b": {"status": "near_cap"}}}),
+    (ROOM, ROOM, {"pools": {"agy:gemini": {"status": "near_cap", "stale": False},
+                            "agy:gemini:b": {"status": "near_cap", "stale": False}}}),
     (ROOM, ROOM, {"pools": {"agy:gemini": {"conserve": True}, "agy:gemini:b": {"conserve": True}}}),
 ])
 @pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
@@ -80,12 +86,48 @@ def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, extr
 @pytest.mark.parametrize(("a", "b"), [
     (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), ({}, USED_UP), (USED_UP, {}),
     ({"status": "unhealthy"}, {"status": "unhealthy"}),
+    # Monitor keeps the old numbers of an expired reading, and calls a merely rate-limited lane hot.
+    (USED_UP, {**AHEAD, "status": "unknown", "eligible": False, "freshness": "stale_last_good"}),
+    (USED_UP, {**ROOM, "status": "hot", "runtime": {"headroom_blocked": True}}),
+    (USED_UP, {"status": "hot", "runtime": {"headroom_blocked": True}, "freshness": "unavailable"}),
 ])
 def test_the_api_credit_is_not_offered_while_a_pool_may_have_room(a, b):
-    """Defect class: paid credit is spent although one subscription pool has room, reads unknown, or is only
-    unhealthy."""
+    """Defect class: paid credit is spent although one subscription pool has room, reads unknown or expired, or is
+    only unhealthy or rate-limited for the moment."""
     resolution = _resolve(_snapshot(a, b))
     assert not [row.name for row in resolution.trace if row.route == "opencode"]
+
+
+@pytest.mark.parametrize("profile", ["code", "ukrainian"])
+@pytest.mark.parametrize(("default", "a", "b"), [("b", ROOM, USED_UP), ("a", USED_UP, ROOM)])
+def test_an_account_the_default_does_not_name_still_counts(monkeypatch, default, a, b, profile):
+    """Defect class: only the account an unpinned seat would draw by default is read, so credit is spent although
+    the other account of this host has room."""
+    monkeypatch.setattr(agy_accounts, "resolve_dispatch_agy_account", lambda explicit=None, **_: (explicit or default, ""))
+    monkeypatch.setattr(reviewer_resolver, "bind_agy_review_account", lambda candidate, snapshot: candidate)
+    resolution = _resolve(_snapshot(a, b), review_profile=profile, risk="high")
+    assert not [row.name for row in resolution.trace if row.route == "opencode"]
+
+
+def test_an_account_this_host_is_not_signed_in_to_does_not_count(monkeypatch):
+    """Defect class: an account no review can run on here keeps the credit closed for good."""
+    def signed_in(label, environ):
+        if label == "b":
+            raise agy_accounts.AgyAccountRefused("agy_account_login_missing")
+        return dict(environ)
+
+    monkeypatch.setattr(agy_accounts, "agy_account_env", signed_in)
+    assert _resolve(_snapshot(USED_UP, ROOM)).selected.name == API_A
+
+
+def test_a_review_pair_names_the_paying_account():
+    """Defect class: a pair of reviewers includes the paid seat, but its record does not say which account pays."""
+    commits = (("1" * 40, "google"), ("2" * 40, "anthropic"), ("3" * 40, "openai"))
+    resolution = _resolve(_snapshot(USED_UP, USED_UP), author_commits=commits, exact_head="3" * 40, risk="high",
+                          author_model=None, author_families=frozenset({"google", "anthropic", "openai"}),
+                          review_profile="infra", domain="infra")
+    assert API_A in {seat.name for seat in resolution.quorum}, resolution.fail_closed_reason
+    assert "bills the Gemini API credit of gemini-a" in resolution.substitution_note
 
 
 def test_only_the_automatic_choice_offers_the_api_credit():
@@ -229,3 +271,47 @@ def test_the_recorder_reads_the_captured_sources_calls_of_an_api_review(tmp_path
     else:
         with pytest.raises(record_cf_verdict.RecordError, match="unverified retained Sources capture"):
             record_cf_verdict._retained_relay_sources(task, "review", tmp_path)
+
+
+def _verdict(index, *, route=None, coverage=None, author="claude-opus-5-6"):
+    body = record_cf_verdict.build_comment(
+        sha=HEAD, task_id=f"review-{index}", started="2026-12-25T09:00:00.000000Z", verdict="APPROVED",
+        model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVED", review_profile="ukrainian",
+        sources_mcp_call_count=3, author_models=[author], route=route,
+        denominator=coverage and ("card-a", "card-b"), coverage=coverage)
+    return {"url": f"https://github.com/org/repo/pull/77#issuecomment-{index}", "body": body, "user": {"login": "fleet"},
+            "author_association": "MEMBER", "created_at": "2026-12-25T10:00:00Z", "updated_at": "2026-12-25T10:00:00Z"}
+
+
+@pytest.mark.parametrize(("routes", "harness"), [
+    ((None,), "agy"), (("opencode",), "opencode"), (("opencode", None), "agy,opencode"),
+])
+def test_a_ukrainian_receipt_names_the_route_each_google_review_ran_on(routes, harness):
+    """Defect class: with two Google routes the receipt of an approved Ukrainian change is refused, also for a
+    verdict recorded before there were two, or it names a harness no review ran on."""
+    items = [("card-a",), ("card-b",)] if len(routes) > 1 else [None]
+    comments = [_verdict(index, route=route, coverage=coverage, author="gpt-6.2-sol")
+                for index, (route, coverage) in enumerate(zip(routes, items, strict=True))]
+    result = integration_sweep.contributing_ukrainian_chunks(comments, HEAD, "fleet")
+    assert result["refused"] is None
+    assert [(seat["family"], seat["harness"]) for seat in result["seats"]] == [("google", harness)]
+
+
+def test_a_verdicts_route_cannot_be_changed_or_borrowed():
+    """Defect class: a verdict's readable text and its marker name different routes, or another family's verdict
+    claims the Gemini route."""
+    body = _verdict(0, route="opencode")["body"]
+    assert integration_sweep.parse_marker(body)["route"] == "opencode"
+    for changed in (body.replace("Reviewer route: opencode\n", ""), body.replace(" route=opencode -->", " -->"),
+                    body.replace("gemini-4-neon-high", "gpt-6.2-sol").replace("google", "openai")):
+        assert integration_sweep.parse_marker(changed) is None
+
+
+@pytest.mark.parametrize(("task", "family", "route"), [
+    ({"agent": "opencode"}, "google", "opencode"), ({"agent": "agy"}, "google", None),
+    ({"agent": "opencode"}, "deepseek", None),
+])
+def test_only_a_neon_review_on_the_api_credit_names_its_route(task, family, route):
+    """Defect class: a published verdict hides that the API credit paid for it, or an older verdict of another
+    OpenCode model no longer matches what was published."""
+    assert record_cf_verdict._named_route(task, family) == route

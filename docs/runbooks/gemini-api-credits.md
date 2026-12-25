@@ -64,13 +64,15 @@ run without an end and is counted apart (`interrupted`).
 
 The reviewer resolver offers `gemini-4-neon-high-api-a`, then `-b`, in its automatic choice only, and only when:
 
-- every AGY pool the review could use is spent: used up, near its cap, held by its plan, or ahead of its pace.
-  An unhealthy AGY route or an unknown meter is not a spent pool;
+- a current reading shows every AGY pool the review could use as spent (used up, near its cap or ahead of its
+  pace), or the pool's plan holds it. That covers every account this host is signed in to. An unhealthy or
+  rate-limited AGY route and an unknown or expired reading are not a spent pool;
 - the account's credit estimate is known and at least USD 5;
 - the change's repository is public, and the change does not touch this route's own code.
 
-Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays. A
-review that has started never changes its route. A caller that brings its own ladder, and the council, never get
+Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays, and
+the published verdict says `Reviewer route: opencode`. A worker on another server starts such a review through the
+review relay, which carries the account the resolver chose. A review that has started never changes its route. A caller that brings its own ladder, and the council, never get
 these seats.
 
 The recorder accepts the verdict only with what the write boundary recorded: a passed canary and the relay's

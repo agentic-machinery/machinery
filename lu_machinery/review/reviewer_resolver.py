@@ -32,6 +32,7 @@ selection unchanged. Ambiguous path inference fails closed instead of guessing.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -55,8 +56,6 @@ from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
 from lu_machinery.review.capacity import (
     ALLOWANCE_EXHAUSTED,
     ALLOWANCE_EXHAUSTION_REASONS,
-    HEADROOM_BLOCKED,
-    POOL_CLOSED,
     STALE_ROUTE,
     ReviewCapacity,
     review_capacity,
@@ -106,7 +105,6 @@ _RECENT_REVIEW_MAX_LINE_BYTES = 1024 * 1024
 _CODE_INFRA_REVIEW_CLASSES = frozenset(
     f"{profile}/{risk}" for profile in VALID_REVIEW_PROFILES for risk in (*VALID_RISKS, "unknown")
 )
-_AGY_ACCOUNT_UNUSABLE = "AGY_ACCOUNT_UNUSABLE"
 _AGY_POOL_SPENT = "AGY pool at its limit or ahead of its pace: the review runs on the Gemini API credit (#3162)"
 _BROWSER_UNAVAILABLE = "REVIEW_BROWSER_UNAVAILABLE"
 _ROUTING_STALE = "REVIEW_ROUTING_STALE"
@@ -1448,37 +1446,51 @@ def _gemini_api_refusal(provider: str, inputs: ResolverInputs) -> str | None:
 
 
 def _pool_spent(candidate: ReviewerCandidate, snapshot: Mapping[str, object] | None) -> bool:
-    """Whether the subscription pool ``candidate`` draws is at its limit, held, or used faster than its pace allows."""
+    """Whether a current reading shows ``candidate``'s subscription pool at its limit or ahead of its pace, or its plan
+    holds it.
+
+    An expired or missing reading, a recent rate limit and an unhealthy route say nothing about the allowance left.
+    """
     record = _route_record(candidate, snapshot, prefer_route=True)
     view: Mapping[str, object] = snapshot if isinstance(snapshot, Mapping) else {}
     diagnostics, pools = view.get("diagnostics"), view.get("pools")
+    row = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
+    verdict: Mapping[str, object] = row if isinstance(row, Mapping) else {}
+    if credit_lane.plan_closed(record) or credit_lane.plan_closed({"pool_pace": verdict}):
+        return True
+    if verdict.get("status") == "near_cap" and verdict.get("stale") is False:
+        return True
     capacity = review_capacity(record, diagnostics if isinstance(diagnostics, Mapping) else None, lane=candidate.route)
-    verdict = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
-    statuses = (
-        credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower()),
-        verdict.get("status") if isinstance(verdict, Mapping) else None,
-    )
-    return (
-        capacity.near_cap or capacity.pressure > 0 or any(status in ("hot", "near_cap") for status in statuses)
-        or capacity.hard_reason in {*ALLOWANCE_EXHAUSTION_REASONS, POOL_CLOSED, HEADROOM_BLOCKED}
-    )
+    if capacity.freshness != credit_lane.FRESH:
+        return False
+    pace = record.get("codexbar") or record.get("pace") or record
+    delta = pace.get("weekly_pace_delta_pct") if isinstance(pace, Mapping) else None
+    ahead = isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta > 0
+    return capacity.near_cap or (ahead and not credit_lane.active_pool_pace(record))
 
 
-def _agy_pools_spent(seats: Iterable[tuple[ReviewerCandidate, CandidateResult]], inputs: ResolverInputs) -> bool:
+def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverInputs) -> bool:
     """Whether every AGY pool this review could draw is spent (#3162).
 
-    An unpinned seat counts with its catalog account and with the account it was bound to. A seat this host cannot
-    dispatch on offers no pool. An unhealthy route or an unknown meter is no spent pool: the credit is for a
-    used-up subscription only.
+    A seat that names no account can run on each account this host is signed in to, whichever one the pace or the
+    default would pick now. An account that is only rate-limited for the moment still counts with its reading.
     """
-    pools = {
-        pool for candidate, result in seats
-        if (candidate.route, candidate.family) == ("agy", "google")
-        and inputs.review_profile.strip().casefold() in candidate.review_profiles
-        and not (result.reason or "").startswith(_AGY_ACCOUNT_UNUSABLE)
-        for pool in (candidate, replace(candidate, invocation=result.invocation))
-    }
-    return bool(pools) and all(_pool_spent(pool, inputs.routing_snapshot) for pool in pools)
+    from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, agy_account_env, configured_agy_accounts
+    from lu_machinery.review.role_resolution import invocation_agy_account
+
+    pools: dict[str, ReviewerCandidate] = {}
+    for candidate in candidates:
+        if (candidate.route, candidate.family) != ("agy", "google") or (
+            inputs.review_profile.strip().casefold() not in candidate.review_profiles
+        ):
+            continue
+        named = "--agy-account" in candidate.invocation
+        for label in (invocation_agy_account(candidate.invocation),) if named else configured_agy_accounts():
+            with contextlib.suppress(AgyAccountRefused):
+                agy_account_env(label, os.environ)
+                pools[label] = candidate if named else replace(
+                    candidate, invocation=f"{candidate.invocation} --agy-account {label}")
+    return bool(pools) and all(_pool_spent(pool, inputs.routing_snapshot) for pool in pools.values())
 
 
 def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs) -> str | None:
@@ -1837,7 +1849,7 @@ def _evaluate_candidate(
             quality_tier=candidate.quality_tier,
             requires_silence_timeout=candidate.requires_silence_timeout,
             status="excluded",
-            reason=f"{_AGY_ACCOUNT_UNUSABLE}: this host cannot dispatch on the seat's AGY account now "
+            reason="AGY_ACCOUNT_UNUSABLE: this host cannot dispatch on the seat's AGY account now "
                    "(binding, login or recent rate limits)",
             health=health,
         )
@@ -2245,6 +2257,16 @@ def _preferred_note(seats: Iterable[CandidateResult], preferred: frozenset[str])
     return f"MODEL_PREFERRED: {names} is preferred by operator policy" if names else None
 
 
+def _billing_note(seats: Iterable[CandidateResult]) -> str | None:
+    """Name the account that pays for each chosen seat on the Gemini API credit (#3162)."""
+    notes = [
+        f"selected {seat.name}: every AGY pool this review could draw is at its limit or ahead of its "
+        f"pace, so it bills the Gemini API credit of {provider} (#3162)"
+        for seat in seats if (provider := gemini_api_provider(seat)) is not None
+    ]
+    return "; ".join(notes) or None
+
+
 def _best_eligible(
     eligible_by_fit_and_tier: dict[
         tuple[bool, int, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
@@ -2603,9 +2625,7 @@ def resolve_reviewer(
     # The automatic choice alone offers the Gemini API credit, and only here, before a review starts (#3162). A caller
     # with its own ladder keeps it: such a caller may name only seat and model, never the account that pays.
     if ladder is None and not inputs.pinned_candidate and _agy_pools_spent(
-        [(candidate, _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode=review_mode))
-         for rung in active_ladder for candidate in rung if candidate.route == "agy"],
-        inputs,
+        [candidate for rung in active_ladder for candidate in rung], inputs,
     ):
         active_ladder = (*active_ladder, tuple(
             candidate for candidate in REVIEW_CANDIDATES.values() if gemini_api_provider(candidate) is not None
@@ -2765,7 +2785,9 @@ def resolve_reviewer(
             selected=None,
             advisory=tuple(advisory),
             trace=tuple(trace),
-            substitution_note=_preferred_note(quorum_results, preferred),
+            substitution_note="; ".join(filter(None, (
+                _preferred_note(quorum_results, preferred), _billing_note(quorum_results),
+            ))) or None,
             policy_version=policy_version,
             catalog_reviewed_on=reviewed_on,
             resolved_risk=risk,
@@ -2880,11 +2902,8 @@ def resolve_reviewer(
             substitution_notes.append(
                 f"explicit pressure override selected {selected.name}: {inputs.pressure_override_reason.strip()}"
             )
-        if (provider := gemini_api_provider(selected)) is not None and not inputs.pinned_candidate:
-            substitution_notes.append(
-                f"selected {selected.name}: every AGY pool this review could draw is at its limit or ahead of its "
-                f"pace, so it bills the Gemini API credit of {provider} (#3162)"
-            )
+        if not inputs.pinned_candidate and (note := _billing_note([selected])):
+            substitution_notes.append(note)
         if selected.credit is not None:
             substitution_notes.append(
                 f"selected {selected.name} on lane {selected.route} past its plan cap: {credit_lane.DRAW_NOT_VERIFIED}; "
