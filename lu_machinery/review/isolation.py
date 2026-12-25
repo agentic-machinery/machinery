@@ -2956,7 +2956,10 @@ def stage_engine_auth(
     if engine_key == "codex":
         codex_home = write_home / ".codex"
         codex_home.mkdir(parents=True, exist_ok=True)
-        env_overrides["CODEX_HOME"] = str(codex_home)
+        from lu_machinery.agent_runtime.codex_accounts import NO_RENEWAL_ENV
+
+        # The copy is thrown away: a renewal made with it would sign the account out on the host (#2942).
+        env_overrides.update(NO_RENEWAL_ENV, CODEX_HOME=str(codex_home))
     elif engine_key == "claude":
         # Keep disposable config empty; safe-mode can use a narrowly staged
         # subscription token without exposing host Claude state.
