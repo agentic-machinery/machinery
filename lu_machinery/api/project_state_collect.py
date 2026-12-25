@@ -22,10 +22,8 @@ from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_re
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _GIT_TIMEOUT_S = 4.0
-_SERVICE_ORDER = ("sources", "api", "astro", "work")
 
 ServiceStateFn = Callable[[str], str]
-ListenerPidFn = Callable[[str], int | None]
 ProcessCwdFn = Callable[[int], Path | None]
 
 

@@ -490,7 +490,6 @@ def gemini_api_credit_estimates(
 # USD per million uncached input, 5-minute cache write, 1-hour cache write, cache read and output tokens
 # (output includes thinking). Haiku 5.5 is priced at its base tier (prompts up to 100k tokens): a run's
 # totals cannot show which of its requests crossed that line, so its cost is a lower bound.
-CLAUDE_API_PRICE_DATE = "2026-12-10"
 _CLAUDE_API_PRICES = {
     "claude-opus-5-5": (Decimal("4"), Decimal("5"), Decimal("8"), Decimal("0.20"), Decimal("20")),
     "claude-sonnet-5-5": (Decimal("2"), Decimal("2.50"), Decimal("4"), Decimal("0.10"), Decimal("10")),

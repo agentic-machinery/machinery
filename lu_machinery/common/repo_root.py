@@ -557,11 +557,6 @@ def is_configured_state_root(path: Path, env: Mapping[str, str] | None = None) -
     return None
 
 
-def state_root_for_checkout(checkout_primary: Path, env: Mapping[str, str] | None = None) -> Path:
-    """Resolve the shared state for a caller operating on a checkout."""
-    return state_root(env=env)
-
-
 def rules_dir() -> Path:
     """Fleet rules shipped beside this machinery package; never configured."""
     return machinery_path(RULES_DIR_REL)
