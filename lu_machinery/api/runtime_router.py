@@ -50,7 +50,7 @@ from lu_machinery.agent_runtime.usage import _iter_usage_records as _iter_usage_
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
-from lu_machinery.config_layer import PACKAGED_SOURCE, config_cache_key
+from lu_machinery.config_layer import PACKAGED_SOURCE, config_cache_key, load_config_data
 from lu_machinery.config_layer.agent_defaults import AGENT_DEFAULTS_CONFIG, load_agent_defaults_resolution
 from lu_machinery.control_plane.storage import Authority, ControlPlaneError, StoreId, resolve_authority
 from lu_machinery.dispatcher.admission import review_typed
@@ -387,7 +387,7 @@ def _update_outcome_bucket(bucket: dict[str, Any], record: dict[str, Any]) -> No
 _LAST_USED_MODELS_CACHE_MAX = 16
 _LAST_USED_MODELS_CACHE: OrderedDict[
     tuple[str, int, str],
-    tuple[tuple[tuple[str, int, int, int, int], ...], dict[str, str], dict[str, int]],
+    tuple[tuple[tuple[str, int, int, int, int], ...], dict[str, tuple[datetime, str]], dict[str, int]],
 ] = OrderedDict()
 _LAST_USED_MODELS_CACHE_LOCK = Lock()
 _ADAPTER_ROSTER_CACHE_MAX = 8
@@ -404,8 +404,9 @@ _ORIG_IMPORT_NAMED_MODULE = import_named_module
 def _last_used_agent_models(
     *, days: int = 7, ctx: MonitorContext | None = None, unreadable: dict[str, int] | None = None
 ) -> dict[str, str]:
-    """Extract the most recently used model per agent from runtime usage records.
+    """The model each agent used last, from its newest dispatched task or runtime usage record.
 
+    Dispatched tasks write no usage record, so their own records name the model.
     ``unreadable`` receives the strict reader's fault counts (#9924) the same
     way ``lu_machinery.agent_runtime.usage.has_headroom`` exposes them; omitted means the
     counts are computed but not surfaced to the caller.
@@ -432,7 +433,10 @@ def _last_used_agent_models(
                     if unreadable is not None:
                         for k, v in cached[2].items():
                             unreadable[k] = unreadable.get(k, 0) + v
-                    return dict(cached[1])
+                else:
+                    cached = None
+            if cached is not None:  # the task records are read outside the lock
+                return _newest_models(cached[1], _dispatched_models(days, ctx))
 
     local_unreadable = {"files": 0, "lines": 0, "records": 0}
     latest_by_agent: dict[str, tuple[datetime, str]] = {}
@@ -448,17 +452,47 @@ def _last_used_agent_models(
         current = latest_by_agent.get(agent)
         if current is None or ts >= current[0]:
             latest_by_agent[agent] = (ts, model_str)
-    result = {agent: model for agent, (_, model) in latest_by_agent.items()}
     if unreadable is not None:
         for k, v in local_unreadable.items():
             unreadable[k] = unreadable.get(k, 0) + v
     if use_cache and cache_key is not None and file_stamps is not None:
         with _LAST_USED_MODELS_CACHE_LOCK:
-            _LAST_USED_MODELS_CACHE[cache_key] = (file_stamps, dict(result), dict(local_unreadable))
+            _LAST_USED_MODELS_CACHE[cache_key] = (file_stamps, latest_by_agent, dict(local_unreadable))
             _LAST_USED_MODELS_CACHE.move_to_end(cache_key)
             while len(_LAST_USED_MODELS_CACHE) > _LAST_USED_MODELS_CACHE_MAX:
                 _LAST_USED_MODELS_CACHE.popitem(last=False)
-    return result
+    return _newest_models(latest_by_agent, _dispatched_models(days, ctx))
+
+
+def _dispatched_models(days: int, ctx: MonitorContext | None) -> dict[str, tuple[datetime, str | None]]:
+    """When and with which model each agent's newest dispatched task started; a model that nobody knows is None."""
+    latest: dict[str, tuple[datetime, str | None]] = {}
+    since = datetime.now(UTC) - timedelta(days=days)
+    records, _complete = delegate_api.records_since(delegate_api._tasks_dir(ctx), since.timestamp())
+    for _path, record, _changed in records or ():
+        agent, started = record.get("agent"), _parse_iso_datetime(record.get("started_at"))
+        # An old record changes again when it is settled or archived, so its own start counts.
+        if not isinstance(agent, str) or started is None or started < since or record.get("never_started_reason") is not None:
+            continue
+        if agent not in latest or started > latest[agent][0]:
+            names = (record.get(name) for name in ("observed_model", "resolved_model", "model"))
+            # The dispatcher writes "unknown" where the provider named no model; the one asked for is then the best answer.
+            latest[agent] = (started, panel_values.model(next((name for name in names if name and name != "unknown"), None)))
+    return latest
+
+
+def _newest_models(*readings: Mapping[str, tuple[datetime, str | None]]) -> dict[str, str]:
+    newest: dict[str, tuple[datetime, str | None]] = {}
+    for reading in readings:
+        for agent, used in reading.items():
+            newest[agent] = max(newest.get(agent, used), used, key=lambda reading: reading[0])
+    return {agent: model for agent, (_, model) in newest.items() if model is not None}
+
+
+def _closed_agent(defaults: object) -> bool:
+    """Whether the job table closes every model that this agent may run."""
+    allowed = defaults.get("allowed_models") if isinstance(defaults, dict) else None
+    return isinstance(allowed, list) and bool(allowed) and set(allowed) <= set(load_config_data("job_routing.yaml")["never"])
 
 
 def _adapters_dir(ctx: MonitorContext) -> Path:
@@ -570,6 +604,8 @@ def list_runtime_agents(ctx: MonitorContext, unreadable: dict[str, int] | None =
     adapters_dir = _adapters_dir(ctx)
     agents: list[dict[str, Any]] = []
     for agent_name, binary, class_default, supported_modes in _discover_adapter_specs(adapters_dir):
+        if _closed_agent(defaults_agents.get(agent_name)):
+            continue
         override_source = defaults_res.sources.get(f"agents.{agent_name}.default_model", PACKAGED_SOURCE)
         if override_source != PACKAGED_SOURCE and isinstance(defaults_agents.get(agent_name), dict):
             registry_default = defaults_agents[agent_name].get("default_model")
