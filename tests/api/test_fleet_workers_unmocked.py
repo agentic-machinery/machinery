@@ -633,8 +633,17 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
     end("no-credit", 8.83, "rate_limited", error="codex: Your workspace is out of credits. Add credits to continue.", **full)
     end("moved", 8.84, "failed", error="placement_landing_refused:remote_moved")
     end("outside-3", 8.85, "failed", error="placement_landing_refused:outside_owned_paths")
-    end("odd-refusal-1", 8.851, "failed", error="placement_landing_refused:vault_key")
-    end("odd-refusal-2", 8.852, "failed", error="placement_landing_refused:other_key")
+    end("odd-refusal-1", 8.851, "failed", error="placement_landing_refused:a_newer_code")
+    end("odd-refusal-2", 8.852, "failed", error="placement_landing_refused:another_code")
+    end("odd-refusal-3", 8.853, "failed", error="placement_landing_refused:another_code: vault_key")
+    end("upload-1", 8.854, "failed", error="placement_upload_refused:deadline: vault_key")
+    end("upload-2", 8.855, "failed", error="placement_upload_refused:deadline: other_key")
+    end("upload-3", 8.856, "failed", error="placement_upload_refused:no_progress: vault_key")
+    end("no-server-1", 8.857, "failed", error="worker_placement: placement_unreachable: vault_key", never_started_reason="worker_placement")
+    end("no-server-2", 8.858, "failed", error="worker_placement: placement_unreachable: other_key", never_started_reason="worker_placement")
+    limited = "codex: exited with status 1: [stderr excerpt withheld: control or format characters] [stderr_cause=rate_limit]"
+    end("limited-1", 8.8591, "failed", error=limited, **full)
+    end("limited-2", 8.8592, "failed", error=limited, **full)
     end("unknown-start", 8.86, "failed", error="placement_start_unknown: no reply")
     end("memory", 8.87, "failed", error="worker_memory_cap_oom: cgroup oom_kill=1 cap_bytes=1 peak_bytes=1")
     end("silent", 8.88, "timeout", error="stdout_silence_timeout fired after 900 s")
@@ -654,13 +663,13 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
             work = workers_collect.ended_work(work_store.ctx)
     else:
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 37, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 45, ["host-peer"])
     assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
         ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False), ("Lead the work", False, False),
     ]
     assert [(row["task_id"], row["count"], row["reason"]) for row in work["failures"]] == [
-        ("auth-new", 2, "The account is not signed in"),
-        ("auth-other", 1, "The account is not signed in"),
+        ("auth-new", 2, "The account's sign-in did not work"),
+        ("auth-other", 1, "The account's sign-in did not work"),
         ("refused", 1, "Did not start: the server could not take it then (disk pressure)"),
         ("no-balance", 1, "Did not start: the balance of the paid account could not be read"),
         ("odd", 1, "It stopped with an error; the cause is not known"),
@@ -683,7 +692,12 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         ("no-credit", 1, "The account reached its spending limit or has no credit"),
         ("moved", 1, "Its result could not be brought back from its server (remote moved)"),
         ("odd-refusal-1", 1, "Its result could not be brought back from its server"),
-        ("odd-refusal-2", 1, "Its result could not be brought back from its server"),
+        ("odd-refusal-2", 2, "Its result could not be brought back from its server"),
+        ("upload-1", 2, "Running it on its server failed (deadline)"),
+        ("upload-3", 1, "Running it on its server failed (no progress)"),
+        ("no-server-1", 2, "Did not start: running it on its server failed"),
+        ("limited-1", 1, "The provider turned it away: the account's limit or its own load, the record does not say which"),
+        ("limited-2", 1, "The provider turned it away: the account's limit or its own load, the record does not say which"),
         ("unknown-start", 1, "Running it on its server failed (placement start unknown)"),
         ("memory", 1, "It needed more memory than it was allowed"),
         ("silent", 1, "It was silent for too long"),

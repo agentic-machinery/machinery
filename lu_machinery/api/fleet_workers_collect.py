@@ -1013,18 +1013,20 @@ _CAUSES = {
     "opencode_endpoint_balance_unknown": "The balance of the paid account could not be read",
     "opencode_endpoint_below_floor": "The paid account has too little money left",
     "opencode_endpoint_no_access": "The paid account gave no access",
-    "placement_agy_login_unavailable": "The account is not signed in",
+    "placement_agy_login_unavailable": "The account's sign-in did not work",
     "placement_landing_refused": "Its result could not be brought back from its server",
     "placement_import_refused": "Its result could not be brought back from its server",
     "initial_response_timeout": "It gave no first answer in time", "stdout_silence_timeout": "It was silent for too long",
     "startup_gate_timeout": "Its start took too long", "process_deadline_timeout": "It hit its time limit",
     "scope_runtime_max_timeout": "It hit its time limit", "placed_provider_deadline_timeout": "It hit its time limit",
 }
-# Why a server's result was refused: ``dispatcher/git.py::land_placed_commits`` and ``placement.PlacementImportRefused``.
-_RESULT_REFUSED = frozenset({
-    "artifacts_invalid", "bundle_heads", "check_invalid", "control_doc_too_large", "delivery_invalid", "digest_mismatch",
-    "gate_not_passed", "get_invalid", "given_pr_differs", "import_budget", "import_deadline", "import_disk_floor",
-    "launch_missing", "lfs_paths", "not_descendant", "opsec", "origin", "outside_owned_paths", "oversize",
+# What stands behind a placement code: ``dispatcher/git.py::land_placed_commits``, ``placement.upload`` and
+# ``placement.PlacementImportRefused``. Another one still joins its own kind, but is not shown.
+_PLACEMENT_DETAILS = frozenset({
+    "artifacts_invalid", "budget", "bundle_heads", "check_invalid", "control_doc_too_large", "deadline", "delivery_invalid",
+    "digest_mismatch", "gate_not_passed", "get_invalid", "given_pr_differs", "import_budget", "import_deadline",
+    "import_disk_floor", "interrupted", "launch_missing", "lfs_paths", "linked_worktree", "name", "no_progress",
+    "not_descendant", "offset_invalid", "opsec", "origin", "outside_owned_paths", "oversize",
     "parser_input_too_large", "paths_unverifiable", "publication_unverifiable", "receipt", "record", "remote_moved",
     "seal_invalid", "seal_invocation_mismatch", "seal_launch_mismatch", "seal_missing", "sources_capture_mismatch",
     "too_many_files", "tree_moved",
@@ -1033,8 +1035,7 @@ _RESULT_REFUSED = frozenset({
 # come the output of a program, whose words name no cause. The first match counts.
 _CODEX_CAUSE = r"^codex: exited with status -?\d+: (?:\[stderr excerpt withheld[^\]]*\] )?\[stderr_cause="
 _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
-    (_CODEX_CAUSE + r"auth\]", "The account is not signed in"),
-    (_CODEX_CAUSE + r"rate_limit\]", "The account reached its limit"),
+    (_CODEX_CAUSE + r"auth\]", "The account's sign-in did not work"),
     (_CODEX_CAUSE + r"network\]", "The network failed"),
     (_CODEX_CAUSE + r"permission\]", "It was not allowed to do something it needed"),
     (_CODEX_CAUSE + r"process_terminated\]", "Its process was killed"),
@@ -1050,7 +1051,7 @@ _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
 ))
 _CODEX_MESSAGES = {
     "rate_limited": "The account reached its spending limit or has no credit", "provider_overloaded": "The provider was overloaded",
-    "provider_auth": "The account is not signed in",
+    "provider_auth": "The account's sign-in did not work",
 }
 _PROVIDER_CODES: dict[str, str] = {
     ClaudeProviderRefusal.BILLING: "The account cannot pay for the work",
@@ -1064,24 +1065,31 @@ _FAILED_UNEXPLAINED = {
     # The dispatcher settles a spent account and a full provider with this one status.
     "rate_limited": "The provider turned it away: the account's limit or its own load, the record does not say which",
 }
+_RATE_LIMITED = re.compile(_CODEX_CAUSE + r"rate_limit\]")  # the marker stands for a spent account and for a full provider
 
 
 def _cause_codes(record: Mapping[str, Any]) -> tuple[str, str]:
-    """The dispatcher's code for how a task ended, and the narrower one that only a refused result has behind it.
+    """The dispatcher's code for how a task ended, and the narrower one that stands right behind a placement code.
 
-    What else stands behind a code is detail, such as the name of a file, and is never read as a cause.
+    What follows a colon and a space is detail, such as the name of a file, and is never read as a cause.
     """
     if (limit := telemetry_emit._settlement_timeout_code(record)) is not None:
         return limit, ""
     text = record.get("no_deliverable_reason") if record["status"] == "no_deliverable" else None
-    parts = re.split(r":\s*", str(text or record.get("error") or ""))
-    code, detail, *_ = [*(parts[1:] if parts[0] in set(StartRefusal) else parts), "", ""]
-    refused = code in {"placement_landing_refused", "placement_import_refused"}
-    return code if _CODE.fullmatch(code) else "", detail if refused and detail in _RESULT_REFUSED else ""
+    first, _, rest = str(text or record.get("error") or "").partition(": ")
+    if first in set(StartRefusal):
+        first = rest.partition(": ")[0]
+    code, _, narrower = first.partition(":")
+    if not _CODE.fullmatch(code):
+        return "", ""
+    return code, narrower if code.startswith("placement_") and _CODE.fullmatch(narrower) else ""
 
 
-def _failure_reason(record: Mapping[str, Any]) -> tuple[str, bool]:
-    """Why a task failed, in words, and whether they name a cause. One that its record does not name is never guessed."""
+def _failure_reason(record: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Why a task failed, in words, and what failures of the same cause have in common.
+
+    A cause that its record does not name is never guessed: then the second value is None.
+    """
     error, (code, narrower) = str(record.get("error") or ""), _cause_codes(record)
     placed = code.startswith("placement_") and code != "placement_agy_login_unavailable" and narrower not in _CAUSES
     named = (
@@ -1092,7 +1100,7 @@ def _failure_reason(record: Mapping[str, Any]) -> tuple[str, bool]:
     )
     detail = ""  # a known code without words here is shown as it is, so that two causes never read as one
     if placed:
-        detail = narrower or (code if code in telemetry_emit._ERROR_CODES and code not in _CAUSES else "")
+        detail = narrower if narrower in _PLACEMENT_DETAILS else code if code in telemetry_emit._ERROR_CODES and code not in _CAUSES else ""
     elif named is None and (code in telemetry_emit._ERROR_CODES or (record["status"] == "no_deliverable" and record.get("no_deliverable_reason"))):
         detail = code
     refused = record.get("never_started_reason")
@@ -1102,10 +1110,13 @@ def _failure_reason(record: Mapping[str, Any]) -> tuple[str, bool]:
         words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "it was refused" if detail else "the cause is not known")
         words = f"Did not start: {words}"
     else:
-        words = named or _FAILED_WITH_STATUS.get(record["status"]) or _FAILED_UNEXPLAINED.get(
-            record["status"], "It stopped with an error" if detail else "It stopped with an error; the cause is not known")
-    explained = bool((named and not placed) or detail or (refused is None and record["status"] in _FAILED_WITH_STATUS))
-    return words + (f" ({detail.replace('_', ' ')})" if detail else ""), explained
+        status = "rate_limited" if _RATE_LIMITED.search(error) else record["status"]
+        words = named or _FAILED_WITH_STATUS.get(status) or _FAILED_UNEXPLAINED.get(
+            status, "It stopped with an error" if detail else "It stopped with an error; the cause is not known")
+    words += f" ({detail.replace('_', ' ')})" if detail else ""
+    if placed:
+        return words, f"{words} {code}:{narrower}"
+    return words, words if named or detail or (refused is None and record["status"] in _FAILED_WITH_STATUS) else None
 
 
 def ended_work(ctx: MonitorContext) -> dict[str, Any]:
@@ -1142,10 +1153,10 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 finished.append({**row, "stopped": status == "cancelled"})
             elif status in {"failed", *_FAILED_WITH_STATUS, *_FAILED_UNEXPLAINED}:
                 accounts = [str(record.get(name) or "") for name in ("claude_account", "codex_account", "agy_account", "provider")]
-                reason, explained = _failure_reason(record)
-                if not explained or (not any(accounts) and "account" in reason):  # it may be another cause, or another account
+                reason, cause = _failure_reason(record)
+                if cause is None or (not any(accounts) and "account" in reason):  # it may be another cause, or another account
                     accounts.append(path.name)
-                causes.setdefault((reason, str(record.get("agent") or ""), *accounts), []).append({**row, "reason": reason})
+                causes.setdefault((cause or reason, str(record.get("agent") or ""), *accounts), []).append({**row, "reason": reason})
             else:
                 complete = False
         except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others
