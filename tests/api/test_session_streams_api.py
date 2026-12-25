@@ -236,7 +236,7 @@ def test_coordinator_pr_coverage_keeps_public_links_but_reports_partial_reads(mo
 
 
 def test_a_turn_that_just_ended_is_not_told_as_lost_from_an_older_reading(monkeypatch, tmp_path):
-    """Defect class: the stored reading still says running after the turn wrote its end and gave its lease back."""
+    """Defect class: the stored reading still says running after the turn wrote its end, with its lease given back or not."""
     now = datetime.now(UTC)
     old = {"task_id": "turn", "run_nonce": "nonce", "status": "running"}
     record = {**old, "status": "done"}
@@ -246,7 +246,7 @@ def test_a_turn_that_just_ended_is_not_told_as_lost_from_an_older_reading(monkey
     monkeypatch.setattr(coordinators, "orchestrator_stream", lambda _turn: "epic:1")
     monkeypatch.setattr(coordinators.task_store, "read", lambda *_args, **_kwargs: record)
     assert coordinators._turn_for_lease(ctx, "epic:1", lease) == record
-    assert coordinators._turn_for_lease(ctx, "epic:1", {**lease, "state": "active"}) == old  # it runs: no read of the store
+    assert coordinators._turn_for_lease(ctx, "epic:1", {**lease, "state": "active"}) == record  # its lease can outlive it
 
     def unreadable(*_args, **_kwargs):
         raise OSError("unreadable")

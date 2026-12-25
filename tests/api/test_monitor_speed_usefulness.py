@@ -1201,6 +1201,8 @@ assert.match(partialEmpty, /No blocked work in readable sources\./);
 assert.doesNotMatch(partialEmpty, /Nothing blocked\./);
 
 // Folded Coordinators shows those that run, need attention or cannot be read; the ended ones and their last work stay folded.
+const realNow = Date.now, frozenNow = realNow();
+Date.now = () => frozenNow;
 const coordHtml = renderCoordinators({
   registry_available: true, reporting_policy_available: true,
   coordinators: [
@@ -1220,9 +1222,13 @@ assert.match(coordHidden, /Core[\s\S]*Ended[\s\S]*2h 0m ago[\s\S]*Old &lt;work&g
 assert.doesNotMatch(coordHidden, /Old blocker|Missing/);
 // The turn ended but another source could not be read: the row stays in the list, and its old work is not told as current.
 const endedUnread = renderCoordinators({registry_available: true, reporting_policy_available: true, coordinators: [
-  {name: 'Core', state: 'finished', roster_state: 'unreadable', attention: false, task: 'Old work', blocker: 'Old blocker'}]});
-assert.match(endedUnread, /None\. Last work: Old work/);
+  {name: 'Core', state: 'finished', roster_state: 'unreadable', attention: false, task: 'Old work', blocker: 'Old blocker'},
+  {name: 'Atlas', state: 'missing', roster_state: 'unreadable', attention: false, task: 'Failed work', blocker: 'Old blocker'},
+  {name: 'Corpus', state: 'missing', roster_state: 'ended', attention: true, task: 'Lost work', blocker: 'Its blocker'}]});
+assert.match(endedUnread, /None\. Last work: Old work[\s\S]*None\. Last work: Failed work/);
+assert.match(endedUnread, /<br>Lost work<br>Blocker: Its blocker/);
 assert.doesNotMatch(endedUnread, /Old blocker/);
+Date.now = realNow;
 """)
 
 

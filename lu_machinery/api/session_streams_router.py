@@ -229,8 +229,8 @@ def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> 
         return None
     try:
         turn = _stored_task_lookup(ctx, task_id, nonce)
-        if turn is None or (turn.get("status") in tuple(_ACTIVE_STATES) and not _live_lease(lease, datetime.now(UTC))):
-            try:  # a turn writes its end before it gives its lease back, so the stored reading can be the older one
+        if turn is None or turn.get("status") in tuple(_ACTIVE_STATES):
+            try:  # a turn writes its end before it gives its lease back, and the stored reading can be the older one
                 turn = task_store.read(task_id, nonce, tasks_root=ctx.roots.resolved_tasks_dir) or turn
             except (OSError, ValueError):
                 if turn is None:

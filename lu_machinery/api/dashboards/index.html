@@ -966,7 +966,7 @@ function coordinatorRowCells(row) {
   return [
     td(`<strong>${escapeHtml(row.name || "Unknown")}</strong><br>${escapeHtml(row.coordinator || "Unknown")} · ${escapeHtml(row.model || "Unknown")}`),
     td(`<strong>${escapeHtml(state)}</strong><br>${escapeHtml(report + reportTime)}`, row.attention === true ? "bad" : ""),
-    td(row.state === "finished" ? `${milestone}<br>None. Last work: ${escapeHtml(row.landed || row.task || "Unknown")}`
+    td(row.state === "finished" || (row.state === "missing" && row.attention !== true) ? `${milestone}<br>None. Last work: ${escapeHtml(row.landed || row.task || "Unknown")}`
       : `${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
       + (row.landed ? `<br>Landed: ${escapeHtml(row.landed)}` : "") + (row.need ? `<br>Needs: ${escapeHtml(row.need)}` : "")),
     td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(ctxPct)}<br>Open PRs: ${prText}`),
