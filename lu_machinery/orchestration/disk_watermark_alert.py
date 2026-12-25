@@ -121,6 +121,9 @@ def growth_report(state_dir: Path) -> str:
     directories = {f"{fs.name}/{category.name}": category.paths for fs in settings.filesystems for category in fs.categories}
     compared = {name for _, name in grown}
     missing = [name.partition("/")[2] for name in directories if name.partition("/")[0] in measured and name not in compared]
+    # The census adds this walk to every filesystem, outside configured paths.
+    if any(f"{name}/{disk_census.UNCLASSIFIED}" not in compared for name in measured):
+        missing.append(disk_census.UNCLASSIFIED)
     rows = [
         f"- {name.partition('/')[2]} +{delta / _GIB:.1f} GiB in {(at - oldest[name][0]) / 3600:.0f} h, now {sizes[name] / _GIB:.1f} GiB"
         + (f" ({_shown(directories[name])})" if name in directories else "")
