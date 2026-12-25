@@ -14,12 +14,14 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
+
 GEMINI = "google"
 SOL = "openai"
 ANTHROPIC = "anthropic"
 OPUS = "claude-opus-5-6"
 UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
-UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
+UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), (GEMINI_API_ROUTE, GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
 
 

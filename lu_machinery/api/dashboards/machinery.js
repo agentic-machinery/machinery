@@ -824,22 +824,13 @@
     return (moment.getTime() - now) / 1000;
   }
 
-  function formatHeadroomCell(info, pace, now = Date.now()) {
-    if (!["red", "amber", "green", "runs_out"].includes(info?.status)) return text("unknown", "muted");
-    if (info.status === "runs_out") {
-      const runsOut = toDate(pace?.runs_out_at);
-      const label = !runsOut ? "runs out before reset"
-        : runsOut.getTime() <= now ? `ran out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`
-        : `runs out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`;
-      return text(label, "warn");
-    }
-    if (info.status === "red") {
-      return td(`<span class="headroom-pill">RED</span>${escapeHtml(`${info.projected_left_pct}% unspent headroom · resets in ${span(info.resets_in_s)}`)}`, "bad");
-    }
-    if (info.status === "amber") {
-      return td(`<span class="headroom-pill">AMBER</span>${escapeHtml(`${info.projected_left_pct}% unspent headroom · resets in ${span(info.resets_in_s)}`)}`, "warn");
-    }
-    return td(`<span class="headroom-pill">GREEN</span>${escapeHtml(`on pace to spend (${info.projected_left_pct}% unspent headroom)`)}`, "ok");
+  // The server's one forecast for the pool: its own sentence, coloured by its status.
+  function formatHeadroomCell(info) {
+    const sentence = info?.text || "no forecast";
+    if (info?.status === "runs_out") return text(sentence, "warn");
+    const pill = {red: ["RED", "bad"], amber: ["AMBER", "warn"], green: ["GREEN", "ok"]}[info?.status];
+    if (!pill) return text(sentence, "muted");
+    return td(`<span class="headroom-pill">${pill[0]}</span>${escapeHtml(sentence)}`, pill[1]);
   }
 
   function taskAccountPool(task) {
@@ -885,6 +876,9 @@
     ["Grok+Cursor", "Grok"],
   ]);
 
+  // A login can end after the snapshot was taken.
+  const signInEnded = row => (toDate(row.expires_at)?.getTime() ?? Infinity) <= Date.now();
+
   function signInCell(account, logins) {
     const loginAccount = SIGN_IN_ACCOUNTS.get(account) ?? account;
     const label = account === "Grok+Cursor" ? "Grok · " : "";
@@ -892,8 +886,9 @@
     if (logins.state === "pending") return text(`${label}checking…`, "muted");
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
     if (!row) return text(`${label}no sign-in reader`, "muted");
+    if (signInEnded(row)) return text(`${label}SIGNED OUT · ended ${relative(row.expires_at)}`, "bad");
     if (row.logged_in === false) return text(`${label}SIGNED OUT`, "bad");
-    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}`, "bad");
+    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}${toDate(row.expires_at) ? ` · ends ${relative(row.expires_at)}` : ""}`, "bad");
     const expires = toDate(row.expires_at);
     if (!expires) return text(`${label}signed in`, "ok");
     const daysLeft = (expires.getTime() - Date.now()) / 86400000;
@@ -916,9 +911,19 @@
       else if (headroom.status === "runs_out") runsOut += 1;
       else unknownCount += 1;
     }
-    const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : []).filter(row => row.logged_in === false).length;
+    const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : [])
+      .filter(row => (row.logged_in === false || signInEnded(row)) && row.account !== "Grok").length;  // closed account
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
+
+  // Why an account's entry in the drain plan is not used, by the server's plan_problem code.
+  const PLAN_PROBLEMS = {
+    file_unreadable: "the plan file cannot be read",
+    entry_unreadable: "this account's entry in the plan has a wrong or missing field",
+    deadline_passed: "the plan's deadline has passed",
+    other_window: "the plan is for another week",
+    setting_invalid: "the plan's allowed reset difference is set wrongly",
+  };
 
   function subscriptionChips(subs, logins, href = "/subscriptions") {
     if (!subs) return [];
@@ -1713,6 +1718,7 @@
     liveAccounts,
     summarizeSubscriptions,
     subscriptionChips,
+    PLAN_PROBLEMS,
     ciLabel,
     reviewLabel,
     prLink,

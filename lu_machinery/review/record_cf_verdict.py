@@ -121,6 +121,7 @@ from lu_machinery.orchestration.task_record_store import (
 )
 from lu_machinery.publish.github import REVIEW_ROUND_EXTENSION_MARKER_PREFIX, CfVerdictRecord, Request, request_run
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT, listing_app_bot_login, verified_app_bot_login
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import (
     REVIEW_ACTIVITY,
@@ -165,12 +166,13 @@ from lu_machinery.review.reviewer_resolver import (
     resolve_reviewer,
     review_task_id_comparison_keys,
 )
-from lu_machinery.review.role_resolution import resolve_routing_reference
+from lu_machinery.review.role_resolution import invocation_provider, resolve_routing_reference
 from lu_machinery.review.security_paths import git_changed_paths, is_security_sensitive_change
 from lu_machinery.review.subject_seat import prepare_subject_exclusion
 from lu_machinery.review.target_resolution import TargetResolutionError, resolve_review_repository
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files
 from lu_machinery.review.ukrainian_seats import (
+    GEMINI,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_seat,
@@ -2305,6 +2307,9 @@ def _review_candidates(task: Mapping[str, Any], model: str, *, published: bool =
     ]
     if published and not candidates:
         return _superseded_seat(agent, canonical)
+    if agent == GEMINI_API_ROUTE:
+        # Each seat of this harness names the endpoint that serves and bills it: no other endpoint borrows it (#3162).
+        return [candidate for candidate in candidates if invocation_provider(candidate.invocation) == task.get("provider")]
     if agent != "agy":
         return candidates
     # #2356 AC-04: a seat pinned to an AGY account qualifies only a review that ran on that account, so an
@@ -2486,6 +2491,11 @@ def _coverage_tokens(
     return ",".join(declared), ",".join(covered), ""
 
 
+def _named_route(task: Mapping[str, Any], family: str) -> str | None:
+    """The route a verdict names: only Neon on the Gemini API credit, the second route of its family (#3162)."""
+    return GEMINI_API_ROUTE if (task.get("agent"), family) == (GEMINI_API_ROUTE, GEMINI) else None
+
+
 def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["unknown"]) -> str:
     """The comment already decided, with the reply omitted and the finding count kept."""
     return build_comment(
@@ -2513,6 +2523,7 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
         shared_commit=bool(fields.get("shared_commit")),
         carried_from=fields.get("carried_from"),
         effort=fields.get("effort"),
+        route=fields.get("route"),
     )
 
 
@@ -2543,6 +2554,7 @@ def build_comment(
     shared_commit: bool = False,
     carried_from: str | None = None,
     effort: str | None = None,
+    route: str | None = None,
 ) -> str:
     if not SHA.fullmatch(sha):
         raise RecordError("reviewed SHA must be a full 40-hex commit SHA")
@@ -2620,6 +2632,9 @@ def build_comment(
             raise RecordError("invalid reviewer effort")
         effort_field = f" effort={effort}"
         effort_line = f"Reviewer effort: {effort}\n"
+    if route is not None:
+        effort_field += f" route={route}"
+        effort_line += f"Reviewer route: {route}\n"
     marker = (
         f"<!-- cf-verdict v1 sha={sha} task={task_id} started={started} verdict={verdict} "
         f"model={model} family={family}{mode_field}{history_field}{authorship_field}{profile_field}{sources_field}"
@@ -4072,6 +4087,18 @@ def _require_formal_reviewer(
         raise RecordError(f"reviewer model refused: {refusal}")
 
 
+def _require_gemini_api_attestation(task: Mapping[str, Any]) -> None:
+    """Refuse an OpenCode review unless the boundary's host relay saw Google serve Neon in every answer (#3162)."""
+    from lu_machinery.dispatcher import gemini_api_relay
+    from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS
+
+    boundary = task.get("write_boundary")
+    if (task.get("provider") not in tuple(GEMINI_ENDPOINTS) or not isinstance(boundary, Mapping)
+            or boundary.get("status") != "ran" or boundary.get("canary_passed") is not True
+            or gemini_api_relay.refusal(boundary.get("gemini_api"))):
+        raise RecordError("OpenCode reviewer model unattested: the Gemini API relay's proof is required")
+
+
 def reviewer_identity(
     task: Mapping[str, Any], *, historical_second_review: bool = False, published_model: str | None = None,
 ) -> tuple[str, str]:
@@ -4093,6 +4120,8 @@ def reviewer_identity(
     source = task.get("resolved_model_source")
     if cursor and not (isinstance(source, str) and source in RUNTIME_REPORTED_MODEL_SOURCES):
         raise RecordError("Cursor reviewer model unattested: its source is not a runtime report")
+    if agent == GEMINI_API_ROUTE:
+        _require_gemini_api_attestation(task)
     if native_grok and (task.get("resolved_model_known") is not True or source != "grok-model-usage"):
         raise RecordError("native Grok reviewer model unattested: modelUsage runtime report required")
     # Only Cursor's runtime reports display names; record its catalog id.
@@ -4783,11 +4812,11 @@ def _require_prior_outcomes(
     if not earlier:
         return
     try:
-        requirements, verdict_labels = model_stats_rows.read_verdict_outcomes(task_root.parent)
+        requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
         tracked = {
-            key: requirements[key]
+            key: finding_ids
             for entry, started in earlier
-            if (key := model_stats_rows.verdict_outcome_key(entry, started)) in requirements
+            if (finding_ids := requirements.get(key := model_stats_rows.verdict_outcome_key(entry, started)))
         }
         if not tracked:
             return
@@ -4795,17 +4824,22 @@ def _require_prior_outcomes(
     except (FleetRepoError, OSError) as exc:
         raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
     missing = []
+    commands = []
     for (task, repo, pr, reviewed, started), finding_ids in tracked.items():
-        if finding_ids:
-            remaining = [fid for fid in finding_ids if (task, repo, pr, fid, reviewed, started) not in finding_labels]
-            if remaining:
-                missing.append(f"{task} ({reviewed[:12]}): {', '.join(remaining)}")
-        elif (task, repo, pr, reviewed, started) not in verdict_labels:
-            missing.append(f"{task} ({reviewed[:12]}): verdict")
+        remaining = [fid for fid in finding_ids if (task, repo, pr, fid, reviewed, started) not in finding_labels]
+        if remaining:
+            missing.append(f"{task} ({reviewed[:12]}): {', '.join(remaining)}")
+            for fid in remaining:
+                commands.append(
+                    f"{RECORDER_COMMAND} finding-outcome --task-id {task} --pr {number} "
+                    f"--finding {fid} --label fixed"
+                )
     if missing:
         raise RecordError(
             "REVIEW_OUTCOME_REQUIRED: " + "; ".join(missing)
-            + f". Record the missing labels with {RECORDER_COMMAND} finding-outcome --task-id <id> --pr {number}."
+            + ". Run for each missing finding (or use --label wrong|invented|no_live_trigger|out_of_scope|duplicate "
+            + "--evidence '<one line>'): "
+            + "; ".join(commands)
         )
 
 
@@ -5487,10 +5521,10 @@ def _item_chunk(
         raise RecordError(str(exc)) from None
 
 
-def _retained_claude_sources(
+def _retained_relay_sources(
     task: Mapping[str, Any], task_id: str, task_root: Path,
 ) -> tuple[dict[str, Any], ...] | None:
-    """Read the launcher's private Sources artifact bound to this run's receipt."""
+    """Read the launcher's private Sources artifact bound to this run's receipt (Claude, and Neon on the Gemini API)."""
     boundary = task.get("write_boundary")
     if not isinstance(boundary, dict):
         return None
@@ -5499,7 +5533,7 @@ def _retained_claude_sources(
         return None  # Older tasks have only the provider stream.
     digest = sources["capture_sha256"]
     if (
-        task.get("agent") != "claude" or boundary.get("status") != "ran"
+        task.get("agent") not in ("claude", GEMINI_API_ROUTE) or boundary.get("status") != "ran"
         or boundary.get("canary_passed") is not True
         or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
     ):
@@ -5547,7 +5581,7 @@ def _require_ukrainian_claim_support(
             raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: invalid review-attempt binding")
         ledger_path = store.receipts_root() / binding["review_id"] / f"{binding['attempt_id']}.jsonl"
     else:
-        retained = _retained_claude_sources(task, task_id, task_root)
+        retained = _retained_relay_sources(task, task_id, task_root)
         if retained is None:
             path = _hot_or_archived(task_root, f"logs/{task_id}.stdout.log")
             try:
@@ -5778,6 +5812,7 @@ def record(
         second_review=second_review,
         carried_from=carried_from,
         effort=review.effort,
+        route=_named_route(task, family),
     )
     posted = False
     with ExitStack() as locks:
@@ -6089,9 +6124,27 @@ def record(
     return result
 
 
+def _require_ci_not_red(repository: str, number: int, head_sha: str) -> None:
+    """Refuse budget-check when required checks are already red on this head (#3494)."""
+    from lu_machinery.dispatcher import checks
+
+    try:
+        checks.check_review_required_checks(repository, number, head_sha)
+    except checks.RefusalError as exc:
+        message = str(exc)
+        if exc.refusal_reason == checks.RefusalReason.REVIEW_CI_FAILED:
+            marker = "has failed required checks: "
+            if marker in message:
+                names = message.split(marker, 1)[1].split(";", 1)[0].strip()
+                raise RecordError(f"CI is red: {names}, fix first") from None
+            raise RecordError("CI is red, fix first") from None
+        raise RecordError(message) from None
+
+
 def budget_check(
     repository: str, number: int, *, task_root: Path | None = None, head: str | None = None,
     review_profile: str | None = None, review_mode: str | None = None, next_round: bool = False,
+    check_ci: bool = True,
 ) -> dict[str, Any]:
     """The recorder's round decision for a verdict at the PR's current head, before any review runs.
 
@@ -6152,6 +6205,8 @@ def budget_check(
         _require_prior_outcomes(
             task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
         )
+        if check_ci:
+            _require_ci_not_red(github.active, number, sha)
     return {"pr": number, "head": sha, "admitted": True, **receipt}
 
 
@@ -6210,7 +6265,7 @@ def dispatch_budget_check(
             number = _open_pr_number(repository, branch)
         if number is not None:
             return budget_check(repository, number, task_root=task_root, head=head,
-                                review_profile=review_profile, review_mode=review_mode)
+                                review_profile=review_profile, review_mode=review_mode, check_ci=False)
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         pr_view = None
@@ -6227,15 +6282,15 @@ def dispatch_budget_check(
             repo = repository_identity(repository)
         except (FleetRepoError, OSError) as exc:
             raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
-        if any(repo_id == repo and pr == number and reviewed != head
-               for _, repo_id, pr, reviewed, _ in requirements):
-            return budget_check(repository, number, task_root=task_root, head=head)
+        if any(finding_ids and repo_id == repo and pr == number and reviewed != head
+               for (_, repo_id, pr, reviewed, _), finding_ids in requirements.items()):
+            return budget_check(repository, number, task_root=task_root, head=head, check_ci=False)
     if not records:
         # With no recorded or reserved review rounds, the first round fits every declared budget.
         return None
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
-        return budget_check(repository, number, task_root=task_root, head=head)
+        return budget_check(repository, number, task_root=task_root, head=head, check_ci=False)
     budget = repository_review_rounds(repository)
     heads = dispatched_rounds(runs=runs, comments=(), login="")
     # Only the full check reads the CTO extension when the default or repository cap is reached.
@@ -6251,7 +6306,7 @@ def dispatch_budget_check(
             f"REVIEW_BUDGET_EXHAUSTED: branch {branch} has {len(heads)} charged or reserved heads and no open PR; "
             f"its budget is {budget} rounds; {roles}; budget end is never approval, escalate instead"
         )
-    return budget_check(repository, number, task_root=task_root, head=head)
+    return budget_check(repository, number, task_root=task_root, head=head, check_ci=False)
 
 
 RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'
@@ -6265,14 +6320,15 @@ RECORDER_EXAMPLES = (
 def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="record_cf_verdict.py budget-check",
-        description="Ask the verdict recorder whether a review round at the PR's current head would be admitted.\n"
+        description="Ask the verdict recorder whether a review round at the PR's current head would be admitted,\n"
+        "including round budget, prior finding outcomes, and required CI checks.\n"
         "Run it before dispatching a reviewer; it reads only and writes no receipt.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} budget-check "
         "--repository owner/name --pr 42\n"
         "Outputs: JSON on stdout: admitted, the budget, unrecorded_rounds (counted heads without a published verdict)\n"
         "  and any review extension, exemption, or repair-round receipt.\n"
-        "Exit codes: 0: admitted; 1: refused (the reason names what to escalate); 2: primary bootstrap refused.\n"
+        "Exit codes: 0: admitted; 1: refused (the reason names what to fix or escalate); 2: primary bootstrap refused.\n"
         "Related: agents_extensions/shared/skills/review-loop/references/policy.md",
     )
     parser.add_argument("--repository", required=True, help="GitHub owner/name of the PR")
@@ -6397,6 +6453,7 @@ def republish_withheld(
             second_review=second,
             shared_commit=shared and facts.shared_commit,
             effort=recorded_effort,
+            route=_named_route(task, review.family),
         )
         comment = build_comment(**comment_fields)
         withheld_forms = [_withheld_comment(comment_fields, review.finding_count)]

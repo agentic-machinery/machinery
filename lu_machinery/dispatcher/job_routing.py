@@ -78,10 +78,9 @@ def _pool(agent: str, model: str, label: str | None) -> str | None:
     return meter_pool(meter) if meter else None
 
 
-def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: datetime,
-             *, fixed: bool) -> dict:
+def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: datetime) -> dict:
     """Rank providers by their best measured subscription deficit. Within a provider
-    keep the existing account order, including last-day resets and fixed review seats.
+    keep the existing account order, including last-day resets.
     """
     from lu_machinery.dispatcher.admission import default_account
 
@@ -96,7 +95,7 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
                    if model in preference["models"] and _pool(agent, model, label) == preference["pool"]
                    and pool_pace.funded(row)), None)
     if funded:
-        default, fixed = funded, True
+        default = funded
     limited = any(limit["model"] == model and kind not in limit["only"] for limit in table["pool_limits"])
 
     def exclude(label: str) -> str | None:
@@ -110,7 +109,7 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
                 return "pool_limit"
         return None
 
-    paced = {} if fixed else pool_pace.choose(agent, default, budget, exclude, now=now)
+    paced = {} if funded else pool_pace.choose(agent, default, budget, exclude, now=now)
     candidates = paced.get("candidates") or {default: {"excluded": exclude(default)}}
     accounts = {}
     for label, candidate in candidates.items():
@@ -129,7 +128,7 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
     if selected.get("excluded") is None and selected.get("deficit_pct_per_hour") is not None:
         known = (accounts[pool]["deficit_pct_per_hour"] for pool in eligible)
         score = max((value for value in known if value is not None), default=None)
-    reason = "funded_preference" if funded else paced.get("reason", "review_keeps_default")
+    reason = "funded_preference" if funded else paced["reason"]
     return {"pool": chosen, "pools": accounts, "excluded": None if chosen else "no_eligible_account",
             "account_reason": reason.partition(":")[0],
             "deficit_pct_per_hour": score}
@@ -163,7 +162,7 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
             if excluded:
                 result["candidates"][model] = {"excluded": excluded}
                 continue
-            account = _account(kind, model, table, budget, now, fixed=bool(job.get("review")))
+            account = _account(kind, model, table, budget, now)
             result["candidates"][model] = account
             if account["pool"] is not None:
                 deficit = account["deficit_pct_per_hour"]

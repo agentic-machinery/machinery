@@ -22,6 +22,7 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer.loader import ConfigOverrideError
 from lu_machinery.config_layer.schemas import validate_config
+from lu_machinery.dispatcher import pool_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.telemetry import cost_report
 from tests.helpers import current_sol
@@ -504,7 +505,7 @@ def test_per_account_in_flight_is_never_reported_as_the_lane_aggregate(tmp_path:
     }
 
 
-def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch, tmp_path) -> None:
+def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch, tmp_path, even_use) -> None:
     """Defect class: one meter masks an independent pool's pace or exhaustion.
 
     AGY answers 429 for Claude/GPT models while that quota's five-hour window is used
@@ -648,7 +649,7 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
     ],
 )
 def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
-    monkeypatch, tmp_path, case, target_reason, status, target_verdict, spend_allowed,
+    monkeypatch, tmp_path, case, target_reason, status, target_verdict, spend_allowed, even_use,
 ):
     """Defect class: an invalid or active drain hides early exhaustion or near-cap evidence.
 
@@ -747,6 +748,166 @@ def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> di
     }
 
 
+def _claude_a(
+    now: datetime, used: float, anchor: datetime, plan: dict[str, object], readings, status: str = "fresh",
+) -> dict[str, object]:
+    """Monitor's verdict on Claude account a, whose weekly anchor stays put, under one drain plan entry."""
+    row = {"account": "Claude a", **_deficit_row(now, used, reset_hours=(anchor - now).total_seconds() / 3600)}
+    row["pace"] = {**row["pace"], "expected_used_pct": 50.0}  # a real meter never expects less than nothing used
+    row["reading"] = {**row["reading"], "status": status}
+    entry = subscriptions._parse_drain_plan({"window_resets_at": anchor.isoformat(), **plan}, "claude:a")
+    assert entry is not None
+    return subscriptions.pool_statuses(
+        {"providers": [{"accounts": [row]}]}, plans={"claude:a": entry}, now=now,
+        config=subscriptions.read_pace_config(), readings=readings)["claude:a"]
+
+
+def test_an_early_reset_ends_the_drain_deadline() -> None:
+    """Defect class: a deadline set to spend the old allowance also paces the allowance an early reset gave.
+
+    Nine hours before the deadline the account is reset by hand. The full allowance until that deadline
+    would be 10.8 points an hour; its own target, 84 hours after the reset, allows 1.2.
+    """
+    start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+    anchor, deadline = start + timedelta(hours=100), start + timedelta(hours=9.25)
+    plan = {"deadline": deadline.isoformat()}
+    readings = subscriptions.PaceReadings()
+    before = _claude_a(start - timedelta(minutes=10), 92.0, anchor, plan, readings)
+    assert (before["target_reason"], before["target_source"]) == ("plan", "plan")
+
+    after = _claude_a(start, 0.0, anchor, plan, readings)
+    assert (after["target_reason"], after["target_source"], after["spend_allowed"]) == ("reset", "model", True)
+    assert (before["drain_deadline_at"], after["drain_deadline_at"]) == ("2026-12-24T17:15:00Z", None)
+    assert after["required_burn_pct_per_hour"] == pytest.approx(100 / 84)
+    # It stays ended while the new allowance is used, and past the old deadline.
+    for hours, used in ((2, 12.0), (12, 20.0)):
+        later = _claude_a(start + timedelta(hours=hours), used, anchor, plan, readings)
+        assert (later["target_reason"], later["spend_allowed"]) == ("reset", True)
+        assert later["required_burn_pct_per_hour"] == pytest.approx((100 - used) / (84 - hours))
+
+    # A deadline set for the new allowance says so with ``after``; one that began before the reset does not.
+    now, new = start + timedelta(hours=2), {"deadline": (start + timedelta(hours=40)).isoformat()}
+    fresh = _claude_a(now, 12.0, anchor, {**new, "after": start.isoformat()}, readings)
+    assert (fresh["target_source"], fresh["required_burn_pct_per_hour"]) == ("plan", pytest.approx(88 / 38))
+    old = _claude_a(now, 12.0, anchor, {**new, "after": (start - timedelta(hours=1)).isoformat()}, readings)
+    assert old["target_source"] == "model"
+    # The reset ends the deadline only: a closed pool stays closed and the CTO's share stays kept.
+    closed = _claude_a(now, 12.0, anchor, {**plan, "conserve": True}, readings)
+    assert (closed["status"], closed["pace_reason"]) == ("near_cap", "conserve")
+    reserved = _claude_a(now, 90.0, anchor, {**plan, "cto_reserve_pct": 15}, readings)
+    assert (reserved["status"], reserved["pace_reason"]) == ("near_cap", "cto_reserve")
+
+
+def _served_pools(monkeypatch, tmp_path, now: datetime, accounts: dict[str, dict[str, object]], plan=None) -> dict[str, dict]:
+    """The pool rows that Monitor serves the dispatcher for Claude accounts ``a`` and ``b``; ``plan`` drains account a."""
+    rows = [{"account": f"Claude {label}", **row} for label, row in accounts.items()]
+    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings())
+    monkeypatch.delenv(subscriptions.DRAIN_PLAN_ENV, raising=False)
+    if plan is not None:
+        path = tmp_path / "drain.json"
+        path.write_text(json.dumps({"claude:a": {"window_resets_at": accounts["a"]["weekly"]["resets_at"], **plan}}))
+        monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
+    pools = state_router._pool_view(state_router._pool_pace(now, tmp_path / "tasks"), None, now=now)
+    return state_router._public_routing_budget({"pools": pools})["pools"]
+
+
+@pytest.mark.parametrize(("deadline_h", "plan", "line_pct"), [
+    (84, {}, 50.0), (60, {}, 70.0), (30, {}, 100.0), (None, {"cto_reserve_pct": 15}, 25.0), (None, None, 25.0),
+], ids=["deadline at the pool's own target", "other deadline", "deadline has passed", "only a reserve", "no plan"])
+def test_only_a_drain_deadline_ends_the_even_line_before_the_reset(monkeypatch, tmp_path, deadline_h, plan, line_pct) -> None:
+    """Defect class: a deadline that equals the pool's own target or has passed reads as none, or a reserve reads as one.
+
+    Then ordinary work waits against the operator's order to drain, or runs ahead without one.
+    """
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)  # 42 hours into the week
+    if deadline_h is not None:
+        plan = {"deadline": (now + timedelta(hours=deadline_h - 42)).isoformat()}
+    pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, 40.0, reset_hours=126)}, plan)
+    even = pool_pace.line(pools["claude:a"], now)
+    assert (even["line_pct"], even["starts_at"] is None) == (line_pct, deadline_h is not None)
+
+
+@pytest.mark.parametrize(("used", "held"), [(94.96, False), (95.04, True)])
+def test_the_last_day_is_judged_by_the_unrounded_reading(monkeypatch, tmp_path, used, held) -> None:
+    """Defect class: 5.04% left is shown as 5%, and the account is held through its last day although that share is lost."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    row = _deficit_row(now, used, reset_hours=23)
+    row["weekly"].update(used_pct=95.0, left_pct=5.0)
+    pools = _served_pools(monkeypatch, tmp_path, now, {"a": row})
+    assert pools["claude:a"]["used_pct"] == 95.0
+    assert (pool_pace.line(pools["claude:a"], now)["starts_at"] is not None) == held
+
+
+@pytest.mark.parametrize("reset_known", [True, False])  # some meters name the next reset only after the first use
+def test_new_work_moves_to_an_account_that_was_just_reset(monkeypatch, tmp_path, reset_known) -> None:
+    """Defect class: a just reset account has no measured burn, so new work waits on its twin, which is ahead of its line."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+
+    def choose(used_a: float, reading_b: str = "fresh") -> dict[str, object]:
+        twin = _deficit_row(now, 0.0, reset_hours=168)
+        twin.update(pace=subscriptions._unknown("too_early_in_window"), reading={**twin["reading"], "status": reading_b})
+        if not reset_known:
+            twin["weekly"]["resets_at"] = None
+        pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, used_a, reset_hours=126), "b": twin})
+        assert pools["claude:b"]["pace_deficit_pct_per_hour"] is None
+        return pool_pace.choose("claude", "a", {"generated_at": now.isoformat(), "pools": pools}, lambda _label: None, now=now)
+
+    record = choose(40.0)  # account a is at 40%, its line at 25%
+    assert (record["chosen"], record["source"], record["reason"]) == ("b", "pace", "default_ahead_of_line")
+    # Unknown pace stays no preference while the default takes work itself, and an old reading proves no room.
+    for kept in (choose(24.0), choose(40.0, "stale")):
+        assert (kept["chosen"], kept["reason"]) == ("a", "pace_unknown:b")
+
+
+@pytest.mark.parametrize("hours", [2, 12])  # before and after the old deadline
+def test_a_stale_reading_does_not_bring_the_ended_drain_deadline_back(hours: int) -> None:
+    """Defect class: while the meter cannot be read, the old deadline paces again, or, once it passed, opens a closed pool."""
+    start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+    anchor, now = start + timedelta(hours=100), start + timedelta(hours=hours)
+    plan = {"deadline": (start + timedelta(hours=9.25)).isoformat()}
+    readings = subscriptions.PaceReadings()
+    _claude_a(start - timedelta(minutes=10), 92.0, anchor, plan, readings)
+    _claude_a(start, 0.0, anchor, plan, readings)
+
+    stale = _claude_a(now, 12.0, anchor, plan, readings, "stale")
+    assert (stale["target_reason"], stale["target_source"]) == ("reset", "model")
+    closed = _claude_a(now, 12.0, anchor, {**plan, "conserve": True}, readings, "stale")
+    assert (closed["target_reason"], closed["conserve"], closed["spend_allowed"]) == ("plan", True, False)
+
+
+def test_an_early_reset_before_a_monitor_restart_still_ends_the_drain_deadline(monkeypatch, tmp_path) -> None:
+    """Defect class: a restarted Monitor forgets the early reset and paces by the old deadline again."""
+    from lu_machinery.fleet import quota_history
+
+    start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+    anchor, now = start + timedelta(hours=100), start + timedelta(hours=2)
+    plan = {"deadline": (start + timedelta(hours=9.25)).isoformat()}
+    path = tmp_path / "history" / "samples.jsonl"
+    monkeypatch.setenv(quota_history.FILE_ENV, str(path))
+
+    def restarted() -> dict[str, object]:
+        return _claude_a(now, 12.0, anchor, plan, subscriptions.PaceReadings(subscriptions._quota_history))
+
+    def sample(slot: str, minutes: int, used: float) -> dict[str, object]:
+        at = (start + timedelta(minutes=minutes)).isoformat()
+        return {"provider": "claude", "slot": slot, "window": "weekly", "observed_at": at,
+                **quota_history._fields("known", None, at, used, anchor.isoformat())}
+
+    assert restarted()["target_source"] == "plan"  # no history: nothing says that the account was reset
+    quota_history.append(path, [sample("claude:b", -10, 92.0), sample("claude:b", 0, 0.0),
+                                sample("claude:a", -10, 5.0), sample("claude:a", 60, 9.0)])
+    assert restarted()["target_source"] == "plan"  # the other account's reset is not this one's
+    with path.open("ab") as handle:
+        handle.write(b'{"slot": "claude:a", damaged\n')
+    quota_history.append(path, [sample("claude:a", 70, 92.0), sample("claude:a", 80, 0.0)])
+    verdict = restarted()
+    assert (verdict["target_source"], verdict["window_start_source"]) == ("model", "early_reset")
+    assert verdict["window_started_at"] == "2026-12-24T09:20:00Z"
+    assert subscriptions.READINGS._history is subscriptions._quota_history
+
+
 def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch, tmp_path) -> None:
     """Defect class: a hot pool with headroom is refused spend.
 
@@ -758,6 +919,8 @@ def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch, tmp_path) ->
 
     now = datetime(2026, 12, 2, 13, 21, tzinfo=UTC)
     rows = [{"account": "Grok+Cursor", **_deficit_row(now, 50.0)}, {"account": "AGY Gemini", **_deficit_row(now, 50.0)}]
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(
+        lambda _pool: [(40.0, now + timedelta(hours=72), now - timedelta(hours=4.8))]))
     snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}
     monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
     monkeypatch.delenv(subscriptions.DRAIN_PLAN_ENV, raising=False)
@@ -1517,55 +1680,56 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
             subscriptions._credit_model("codex:a:api_credit", {**good, **bad})
 
 
-@pytest.mark.parametrize(("used", "seconds", "lasts", "elapsed", "expected"), [
-    (47.6, 72 * 3600, True, 0, ("red", 5, "unspent_urgent")),
-    (47.6, 72 * 3600 + 1, True, 0, ("amber", 5, "unspent_headroom")),
-    (47.6, 72 * 3600 + 1, True, 1, ("red", 5, "unspent_urgent")),
-    (47.8, 72 * 3600, True, 0, ("green", 4, "on_pace")),
-    # Final-day (<= 24h) threshold catches 2%-4% unspent headroom that was previously shown green.
-    (48.2, 24 * 3600, True, 0, ("red", 4, "unspent_urgent")),
-    (49.0, 3600, True, 0, ("red", 2, "unspent_urgent")),
-    (49.6, 3600, True, 0, ("green", 1, "on_pace")),
-    (55, 60, False, 0, ("runs_out", 0, "runs_out_before_reset")),
-    (45, 59, True, 60, ("unknown", None, "reset_passed")),
-    (45, None, True, 0, ("unknown", 10, "reset_unknown")),
-    (45, 60, None, 0, ("unknown", None, "no_pace")),
-    (None, 60, True, 0, ("unknown", None, "leftover_unknown")),
+@pytest.mark.parametrize(("used", "hours", "burn", "elapsed_s", "expected"), [
+    (40.0, 72, 55 / 72, 0, ("red", 5, "unspent_urgent")),
+    (40.0, 73, 55 / 73, 0, ("amber", 5, "unspent_headroom")),
+    (40.0, 72.1, 55 / 72.1, 600, ("red", 5, "unspent_urgent")),
+    (40.0, 72, 55.6 / 72, 0, ("green", 4, "on_pace")),
+    # Two to four percent left matter only in the last day.
+    (72.0, 24, 1.0, 0, ("red", 4, "unspent_urgent")),
+    (97.0, 2, 0.5, 0, ("red", 2, "unspent_urgent")),
+    (98.0, 2, 0.5, 0, ("green", 1, "on_pace")),
+    # An account that runs out within an hour of its reset is on pace; earlier is too early.
+    (50.0, 50, 50 / 49.5, 0, ("green", 0, "on_pace")),
+    (50.0, 50, 50 / 48.5, 0, ("runs_out", 0, "runs_out_before_reset")),
+    (45.0, 0.1, 1.0, 600, ("unknown", None, "reset_passed")),
+    (45.0, None, 1.0, 0, ("unknown", None, "reset_unknown")),
+    (45.0, 60, None, 0, ("unknown", None, "recent_use_unknown")),
+    (None, 60, 1.0, 0, ("unknown", None, "no_weekly")),
+    (100.0, 60, None, 0, ("runs_out", 0, "weekly_used_up")),
 ])
-def test_unspent_headroom_uses_display_rounding_and_current_reset(used, seconds, lasts, elapsed, expected):
-    """Defect class: warning drift at the rounding or urgency boundary, final-day 2-4% leftover hidden
-    as green, or a stale reset shown as green."""
-    now = datetime.now(UTC)
-    row = {
-        "reading": {"status": "fresh", "age_s": 0, "read_at": now.isoformat()},
-        "weekly": {"status": "ok", "used_pct": used, "resets_in_s": seconds},
-        "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": lasts},
-    }
-    thresholds = subscriptions.read_pace_config()["unspent_headroom"]
-    warning = subscriptions.unspent_headroom(row, thresholds, now=now + timedelta(seconds=elapsed), elapsed_s=elapsed)
-    assert (warning["status"], warning["projected_left_pct"], warning["reason"]) == expected
+def test_the_forecast_changes_colour_at_its_limits(used, hours, burn, elapsed_s, expected):
+    """Defect class: the forecast drifts at a rounding or urgency limit, or invents a number it cannot know."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    weekly = {"status": "ok", "used_pct": used, "resets_at": None if hours is None else (now + timedelta(hours=hours)).isoformat()}
+    forecast = subscriptions._forecast(
+        {"status": "fresh", "age_s": 0, "read_at": now.isoformat()}, weekly, burn, None,
+        subscriptions.read_pace_config()["unspent_headroom"], now + timedelta(seconds=elapsed_s))
+    assert (forecast["status"], forecast["projected_left_pct"], forecast["reason"]) == expected
 
 
-def test_unspent_headroom_withdraws_stale_and_unconfigured_warnings(tmp_path):
-    """Defect class: stale allowance or invalid warning thresholds publish actionable colors or alter dispatch targets."""
-    now = datetime.now(UTC)
-    row = {
-        "reading": {"status": "fresh", "age_s": 900, "read_at": (now - timedelta(seconds=900)).isoformat()},
-        "weekly": {"status": "ok", "used_pct": 49.6, "resets_in_s": 3600},
-        "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": True},
-    }
+def test_a_forecast_is_withdrawn_without_a_current_reading_or_limits(tmp_path):
+    """Defect class: a stale allowance or invalid warning limits still publish a colour, or alter dispatch targets."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    reading = {"status": "fresh", "age_s": 900, "read_at": (now - timedelta(seconds=900)).isoformat()}
+    weekly = {"status": "ok", "used_pct": 40.0, "resets_at": (now + timedelta(hours=60)).isoformat()}
     config = subscriptions.read_pace_config()
-    thresholds = config["unspent_headroom"]
-    assert subscriptions.unspent_headroom(row, thresholds, now=now)["status"] == "green"
-    assert subscriptions.unspent_headroom(row, thresholds, now=now + timedelta(seconds=1))["reason"] == "stale"
-    assert subscriptions.unspent_headroom({**row, "reading": {}}, thresholds, now=now)["reason"] == "no_reading"
-    assert subscriptions.unspent_headroom({**row, "weekly": {}}, thresholds, now=now)["reason"] == "no_weekly"
+    limits = config["unspent_headroom"]
+
+    def judged(reading=reading, weekly=weekly, limits=limits, now=now):
+        return subscriptions._forecast(reading, weekly, 1.0, None, limits, now)
+
+    assert judged()["status"] == "green"
+    assert judged(now=now + timedelta(seconds=1))["reason"] == "stale"
+    assert judged(reading={"status": "stale", "age_s": 10, "read_at": now.isoformat()})["reason"] == "stale"
+    assert judged(reading={})["reason"] == "no_reading"
+    assert judged(weekly={})["reason"] == "no_weekly"
     path = tmp_path / "pool_pace.yaml"
     path.write_text(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8").replace(
         "material_leftover_pct: 5", "material_leftover_pct: false"), encoding="utf-8")
     invalid_warning = subscriptions.read_pace_config(path)
     assert invalid_warning == {**config, "unspent_headroom": None}
-    assert subscriptions.unspent_headroom(row, None, now=now)["reason"] == "headroom_config_unavailable"
+    assert judged(limits=None)["reason"] == "headroom_config_unavailable"
     with pytest.raises(ConfigOverrideError, match=r"unspent_headroom\.material_leftover_pct"):
         validate_config(path.name, yaml.safe_load(path.read_text(encoding="utf-8")), path)
     # Unknown keys in unspent_headroom are still refused by schema validation.

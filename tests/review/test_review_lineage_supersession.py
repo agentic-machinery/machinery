@@ -299,7 +299,7 @@ def test_verification_probe_does_not_block_the_post_approval_repair_round(tmp_pa
         if isinstance(request, recorder.Request) and request.verb == "read-commits":
             return [[{"sha": sha} for sha in (first, second, approved, candidate)]]
         assert request[:3] == ["gh", "pr", "view"]
-        return {"headRefOid": candidate, "headRefName": branch, "state": "OPEN"}
+        return {"headRefOid": candidate, "headRefName": branch, "state": "OPEN", "statusCheckRollup": []}
 
     monkeypatch.setattr(recorder, "_run_json", github_json)
     monkeypatch.setattr(

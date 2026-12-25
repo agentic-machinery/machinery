@@ -18,6 +18,7 @@ from typing import Any
 
 from lu_machinery.fleet import credit_lane
 from lu_machinery.fleet.claude_account_lane import CLAUDE_LANE, is_claude_lane_key, require_bound
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 from lu_machinery.review.model_catalog import load_model_catalog, usage_pool_for_seat
 
 
@@ -77,6 +78,15 @@ def agy_account_key(candidate: Any) -> str | None:
 
     label = invocation_agy_account(getattr(candidate, "invocation", ""), resolve_default=True)
     return None if label == DEFAULT_AGY_ACCOUNT else agy_pool(label, candidate.concrete_model)
+
+
+def gemini_api_provider(candidate: Any) -> str | None:
+    """The Gemini API endpoint (``gemini-a``) a seat's invocation bills, or None on every other route (#3162)."""
+    if candidate.route != GEMINI_API_ROUTE:
+        return None
+    from lu_machinery.review.role_resolution import invocation_provider
+
+    return invocation_provider(getattr(candidate, "invocation", "")) or ""
 
 
 def bind_codex_review_account(candidate: Any, snapshot: Mapping[str, object] | None) -> Any:
@@ -310,8 +320,8 @@ def _lane_record(
     unbound snapshot rather than reading a meter or its absence. A flat
     health map holds no meter and is read as is.
     """
-    if not isinstance(snapshot, Mapping):
-        return {}
+    if not isinstance(snapshot, Mapping) or gemini_api_provider(candidate) is not None:
+        return {}  # the API credit has no lane: ``opencode`` is DeepSeek's and ``google`` is AGY's
     keys = (
         candidate.name, candidate.route, candidate.concrete_model, getattr(candidate, "family", ""),
         *sorted(candidate.health_keys),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import heapq
 import json
@@ -28,7 +29,12 @@ from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fiel
 from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.agent_runtime.codex_accounts import CODEX_ACCOUNT_ALIASES, CODEX_ACCOUNT_LABELS, DEFAULT_CODEX_ACCOUNT
 from lu_machinery.common import json_depth
-from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record, read_monitor_task
+from lu_machinery.common.task_store_paths import (
+    collector_task_batch,
+    listed_task_store,
+    read_cached_task_record,
+    read_monitor_task,
+)
 from lu_machinery.dispatcher import queue
 from lu_machinery.dispatcher.admission import REVIEW_TASK_FLAG_FIELDS
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
@@ -37,7 +43,7 @@ from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.orchestration import dead_worker_state, dispatch_admission
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
-from lu_machinery.orchestration.task_record_store import iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import iter_task_record_stats, parse_task_record
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
@@ -784,6 +790,57 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
     return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs)}
 
 
+def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tuple[list[tuple[Path, dict[str, Any], float]] | None, bool]:
+    """The task records that changed after ``since``, or None without a listing, and whether all could be read.
+
+    The collector's inventory is used where there is one. Archiving keeps the time of a record's last change. With
+    ``archive``, a record on its way there can have neither name: that raises ``BlockingIOError``, and nothing waits.
+    """
+    found: list[tuple[Path, Any, float]] = []
+    failures: list[Path] = []
+    moving, stranded = False, {}
+    if (batch := collector_task_batch(tasks_dir)) is not None:
+        for directory in (tasks_dir, tasks_dir / TASK_ARCHIVE_DIR_NAME) if archive else (tasks_dir,):
+            listing = batch.directories()[directory]
+            moving |= listing.moving
+            stranded = listing.stranded
+            failures.extend(listing.failures)
+            found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
+    else:
+        try:
+            with listed_task_store(tasks_dir) as store:
+                moving, stranded = store.moving, store.stranded
+                failures.extend(store.failures if archive else ())
+                for directory, (fd, names) in store.directories.items():
+                    if directory != tasks_dir and not archive:
+                        continue
+                    for name, inode in names:
+                        path = directory / name
+                        try:
+                            if (changed := os.stat(name, dir_fd=fd).st_mtime) >= since:
+                                found.append((path, _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), changed))
+                            moving |= os.stat(name, dir_fd=fd, follow_symlinks=False).st_ino != inode  # its name may be a newer run's
+                        except FileNotFoundError:
+                            moving = True
+                        except (OSError, ValueError):
+                            failures.append(path)
+        except OSError:
+            return None, False
+    if archive and moving:
+        raise BlockingIOError(errno.EAGAIN, "a task record is being moved")
+    for path, (name, changed) in stranded.items() if archive else ():  # what a killed archive run left, maybe the only copy
+        if changed >= since:
+            try:
+                found.append((path.with_name(name), parse_task_record(path.with_name(name), path.read_bytes(), display_unknown_schema=True), changed))
+            except (OSError, ValueError):
+                failures.append(path)
+    if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
+        return None, False
+    recent = [(path, data, changed) for path, data, changed in found if changed >= since and data is not None]
+    records = [(path, data, changed) for path, data, changed in recent if isinstance(data, dict) and isinstance(data.get("status"), str)]
+    return records, not failures and len(records) == len(recent)
+
+
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
@@ -810,6 +867,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
     live_by_repository: dict[str, int] = {}
     live_by_server: dict[str, int] = {}
     coordinator_active: list[dict[str, Any]] = []
+    active_records: list[tuple[Path, dict[str, Any]]] = []
     now, incomplete, unreadable = datetime.now(UTC), False, 0
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
@@ -852,6 +910,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
                     settled[path_str] = fingerprint
                 continue
             if allowed is None:
+                active_records.append((path, task))
                 coordinator_active.append(_coord_rec(task, catalog(), liveness=_coordinator_task_liveness(task, now=now)))
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
@@ -901,6 +960,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
         "live_by_server": live_by_server if store_readable and not incomplete else None,
         "coordinator_active": coordinator_active if allowed is None and store_readable else None,
+        "active_records": active_records if allowed is None and store_readable else None,
         "coordinator_incomplete": (not store_readable) or incomplete,
         "coordinator_unreadable": unreadable,
     }
@@ -1556,6 +1616,15 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
     return result
 
 
+def _panel_line(line: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The account beside its even line at the start's last full check, or why that line is unknown."""
+    if not isinstance(line, dict):
+        return None
+    codes = {key: line[key] for key in ("meter", "unknown")
+             if isinstance(line.get(key), str) and re.fullmatch(r"[a-z0-9_:+]{1,64}", line[key])}  # never free text
+    return {**codes, **panel_values.scalars(line, numbers=("used_pct", "line_pct"), times=("starts_at",))}
+
+
 def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
     """The starts that wait for host capacity, first in line first."""
     return [{
@@ -1566,6 +1635,7 @@ def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
         **panel_values.scalars(row, numbers=("position", "tries"), flags=("waiter_alive", "cancelling"), times=("queued_at",)),
         "age_s": panel_values.observation_age_s(row["queued_at"]),
         "limits": [limit for limit in row["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)],  # codes, never free text
+        "line": _panel_line(row["line"]),
     } for row in queue.rows(_tasks_dir(ctx))]
 
 

@@ -1445,7 +1445,8 @@ def test_sealed_executable_catalog_and_resolver_parity():
     for name, candidate in REVIEW_CANDIDATES.items():
         if candidate.formal_review_eligible:
             executable = (
-                {"native_agy": "lu_machinery/dispatch.py", "native_muse": "lu_machinery/dispatch.py"}.get(
+                {"native_agy": "lu_machinery/dispatch.py", "native_muse": "lu_machinery/dispatch.py",
+                 "native_opencode": "lu_machinery/dispatch.py"}.get(
                     candidate.adapter_transport, _SEALED_REVIEW_EXECUTABLE
                 )
             )
@@ -1468,6 +1469,7 @@ def test_sealed_executable_catalog_and_resolver_parity():
                 {
                     "native_agy": "native AGY review endpoint identity is invalid",
                     "native_muse": "native Muse review endpoint identity is invalid",
+                    "native_opencode": "Gemini API review endpoint identity is invalid",
                 }.get(candidate.adapter_transport, "candidate is not bound to the sealed ACP executable")
             )
             assert _hard_exclusion_reason(mismatched, inputs) == expected

@@ -22,10 +22,9 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
 - `--model` must name Neon (`gemini-4-neon-high` or another Neon spelling). Any other model is refused.
 - `--effort` is `low`, `medium` or `high` (default `high`), the Gemini API thinking level of the same
   name. `xhigh` is refused, because the Google SDK in OpenCode has no such level.
-- Author work only. A review, advisory or driving dispatch is refused (`gemini_api_role_refused`).
-  The route is not a review-of-record seat until the CTO says so.
-- `--mode workspace-write` only. A read-only run is refused (`gemini_api_mode_refused`): OpenCode reads
-  the key file itself, and the read-only view hides the host's home directory.
+- `--mode workspace-write` takes author work. `--mode read-only` takes reading, advisory work and
+  reviews of record, and uses the host relay below. Driving is refused in both modes, and advice or a
+  review in a write run too (`gemini_api_role_refused`).
 - The binding and key files exist only on the main host, so dispatch never places a Gemini run on a
   peer, whether `--provider` names it or the configured default endpoint does.
 - The run's OpenCode config enables only the `google` provider and pins every agent (the summary
@@ -42,14 +41,57 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   (`opencode_endpoint_config_conflict`) when an operator- or account-level setting changes the
   `google` provider block, such as another API key, base URL or header.
 
+## Read-only runs: the host relay
+
+A read-only run holds no key and cannot see the key file or the account binding that names it; it does not start when
+either lies where the run could read it. Its OpenCode config names
+`http://gemini-api.invalid/v1beta` and a placeholder key. The write boundary's egress proxy, a host
+process outside the sandbox that serves this one run, answers that name
+(`lu_machinery/dispatcher/gemini_api_relay.py`):
+
+- It admits only streaming Neon requests. Any other model, method or path gets 403 and never leaves the host.
+- It adds the selected account's key and sends the request to `generativelanguage.googleapis.com` over
+  verified TLS. The run's own headers are dropped.
+- It streams Google's answer back, with keep-alives while the model thinks.
+
+The boundary receipt and the record's `write_boundary.gemini_api` hold request counts, HTTP statuses and
+the `modelVersion` Google named in its answers, never a request, an answer or the key. The run fails when an
+answer names no model (`gemini_api_unattested`) or one that is not Neon or a numbered revision of it
+(`gemini_api_model_mismatch`), and when Google gave no complete answer. An answer that broke off reaches the
+run without an end and is counted apart (`interrupted`).
+
+## Reviews of record
+
+The reviewer resolver offers `gemini-4-neon-high-api-a`, then `-b`, in its automatic choice only, and only when:
+
+- Monitor's current `pools` row shows every AGY pool the review could use as spent: at least 99% used, or ahead of
+  its even line, the measure by which other new work waits (a plan's deadline moves the line, and in the last day
+  before a reset nothing is ahead). A pool that its plan holds counts too. That covers every account this host is
+  signed in to. An unhealthy or rate-limited AGY route, an unknown or old reading, a week that has reset and a
+  dollar estimate are not a spent pool, and an old snapshot does not prove a plan's hold;
+- the account's credit estimate is known and at least USD 5;
+- the change's repository is public, and the change does not touch this route's own code.
+
+Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays,
+and the published verdict says `Reviewer route: opencode`. A worker on another server starts such a review
+through the review relay, which refuses any account but the one main's resolver chooses at that moment. A review
+that has started never changes its route. A caller that names a seat or brings its own ladder, and the council,
+never get these seats.
+
+The recorder accepts the verdict only with what the write boundary recorded: a passed canary and the relay's
+proof that Google served Neon for every answer. Without it the verdict is refused as unattested. For a Ukrainian
+review the boundary also keeps each Sources call and its answer, as it does for Claude. The
+[review contract canary](write-worker-boundary.md#review-contract-canary) does not run this route.
+
 ## Private binding
 
 Keys stay in the host's private secret files. The dispatcher checks the selected account's key file
-at admission and spawn, and hands OpenCode only a `{file:...}` reference to it in the run's config,
-which OpenCode substitutes when it loads the config. No key is in the run's environment, which
+at admission and spawn, and hands a write run's OpenCode only a `{file:...}` reference to it in the run's
+config, which OpenCode substitutes when it loads the config. No key is in the run's environment, which
 OpenCode's shell tool and every command it runs inherit; the dispatcher also drops every Google or
 DeepSeek key variable from that run. The key never appears on a command line, in a task record or in
-a refusal. The agent can still read the key file on purpose, as it can any file of the same user.
+a refusal. A write run's agent can still read the key file on purpose, as it can any file of the same user;
+a read-only run's cannot.
 
 The private `gemini_api_accounts.json` sits in the user's learn-ukrainian config directory beside
 `codex_accounts.json`, owner-only (mode 600). `LU_GEMINI_API_ACCOUNTS_FILE` overrides its location.
@@ -108,4 +150,5 @@ Studio, then re-baseline the entry as above.
 ## Spend order
 
 Use Anthropic API credits first, then OpenAI API credits, then these Gemini credits, which last
-longest. Choose this route when AGY Neon quota is low or by choice. Nothing selects it automatically.
+longest. Choose this route when AGY Neon quota is low or by choice. Only the reviewer resolver selects it
+automatically, as [above](#reviews-of-record).

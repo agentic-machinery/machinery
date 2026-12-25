@@ -52,7 +52,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import yaml
 from prometheus_client.core import GaugeMetricFamily
@@ -114,7 +114,7 @@ def _cached_api_credit_cycle_spends(
     )
     return dict(result)
 
-from . import account_logins
+from . import account_logins, panel_values
 from .subscription_usage import (
     ON_PACE_BAND_PCT,
     PROVIDER_ERROR,
@@ -707,6 +707,17 @@ POOL_IDS = {
 }
 
 
+def shown_pool_ids() -> dict[str, str]:
+    """:func:`active_pool_ids` without the closed accounts: what pages and limit lists show."""
+    closed = closed_pools()
+    return {account: pool for account, pool in active_pool_ids().items() if pool not in closed}
+
+
+def closed_pools() -> frozenset[str]:
+    """``closed_pools`` of the pace config; an unusable config closes nothing."""
+    return frozenset((pace_config_or_none() or {}).get("closed_pools", ()))
+
+
 def active_pool_ids() -> dict[str, str]:
     """``POOL_IDS`` of the fleet as configured: AGY account b's pools only while its binding file exists."""
     if agy_accounts_configured():
@@ -717,6 +728,7 @@ def active_pool_ids() -> dict[str, str]:
 # These are meter facts. Dispatcher pacing (#3103) applies the window budgets after the hard gates.
 POOL_STATUSES = ("cool", "near_cap", "unknown")
 POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
+PLAN_PROBLEMS = ("file_unreadable", "entry_unreadable", "deadline_passed", "other_window", "setting_invalid")
 POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset",
@@ -732,7 +744,7 @@ _EXHAUSTED_USED_PCT = credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT  # the one rout
 _EARLY_RUNOUT_TOLERANCE_S = 3600
 _MIN_PROJECTED_UNSPENT_PCT = 2.0
 _LEGACY_DRAIN_KEYS = {account: POOL_IDS[account] for account in ("Codex a", "Codex b")}
-_DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve", "cto_reserve_pct"}
+_DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve", "cto_reserve_pct", "reset_at"}
 # Only the Claude accounts carry the CTO seat, so only their entries may hold a reserve for it.
 _CTO_RESERVE_POOLS = frozenset({"claude:a", "claude:b"})
 
@@ -743,6 +755,7 @@ class DrainPlan(TypedDict):
     after: str | None
     conserve: bool
     cto_reserve_pct: float | None
+    reset_at: NotRequired[str | None]
 
 
 def _unique_plan_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -758,7 +771,8 @@ def _parse_drain_plan(raw: Any, pool: str) -> DrainPlan | None:
     """One pool entry, or None when it is invalid.
 
     ``cto_reserve_pct`` (Claude pools only) is the weekly percent left that worker spend may not
-    take: the CTO seat's share until the window resets. With it, ``deadline`` is optional.
+    take: the CTO seat's share until the window resets. ``reset_at`` records an early reset of that window
+    that the meter readings did not show. With either, ``deadline`` is optional.
     """
     if not isinstance(raw, dict) or raw.keys() - _DRAIN_PLAN_FIELDS:
         return None
@@ -776,7 +790,10 @@ def _parse_drain_plan(raw: Any, pool: str) -> DrainPlan | None:
     reset = _moment(raw["window_resets_at"]) if isinstance(raw.get("window_resets_at"), str) else None
     deadline = _moment(raw["deadline"]) if isinstance(raw.get("deadline"), str) else None
     after = _moment(raw["after"]) if isinstance(raw.get("after"), str) else None
-    if reset is None or (deadline is None and ("deadline" in raw or not (conserve or reserve is not None))):
+    recorded = _moment(raw["reset_at"]) if isinstance(raw.get("reset_at"), str) else None
+    if reset is None or ("reset_at" in raw and (recorded is None or recorded >= reset)):
+        return None
+    if deadline is None and ("deadline" in raw or not (conserve or reserve is not None or recorded is not None)):
         return None
     if (raw.get("after") is not None and after is None) or (after is not None and after >= (deadline or reset)):
         return None
@@ -786,6 +803,7 @@ def _parse_drain_plan(raw: Any, pool: str) -> DrainPlan | None:
         window_resets_at=reset.isoformat(), deadline=deadline.isoformat() if deadline else None,
         after=after.isoformat() if after else None, conserve=conserve,
         cto_reserve_pct=None if reserve is None else float(reserve),
+        reset_at=recorded.isoformat() if recorded else None,
     )
 
 
@@ -817,42 +835,61 @@ def read_drain_plans() -> dict[str, DrainPlan | None]:
     return plans
 
 
+def _binding_problem(plan: DrainPlan, reset: datetime | None) -> str | None:
+    """Why this entry does not belong to the window the meter is in (:data:`PLAN_PROBLEMS`), or ``None``."""
+    try:
+        tolerance_s = int(os.environ.get(DRAIN_RESET_TOLERANCE_ENV, "300"))
+    except ValueError:
+        return "setting_invalid"
+    if not 0 <= tolerance_s < 3600:
+        return "setting_invalid"
+    bound = _moment(plan["window_resets_at"])
+    if reset is None or bound is None or abs((bound - reset).total_seconds()) > tolerance_s:
+        return "other_window"
+    return None
+
+
 def _pool_target(
     pool: str | None,
     reset: datetime | None,
     plans: Mapping[str, DrainPlan | None],
     now: datetime,
     model_target: datetime | None = None,
-) -> tuple[datetime | None, str, bool, float | None]:
-    """The effective target, its reason, the conserve flag and the CTO reserve of a bound plan.
+    early_reset: datetime | None = None,
+) -> tuple[datetime | None, str, bool, float | None, datetime | None]:
+    """The effective target, its reason, the conserve flag, the CTO reserve and the deadline of a bound plan.
 
     Only a bound plan's deadline replaces the pool's own target: its reset model's target
-    (``model_target``) when the pace file models the pool, else the meter reset.
+    (``model_target``) when the pace file models the pool, else the meter reset. An early reset
+    under the plan's own window (``early_reset``) ends the deadline: it was set to spend an
+    allowance that is gone. Only a plan whose ``after`` is not before that reset was set for the
+    new allowance and keeps it. The plan's closure and reserve do not depend on the deadline.
+    The deadline is None until ``after`` and without a bound plan; once it has passed it is no
+    target any more, but it is still returned: all of the allowance was meant to be spent by then.
     """
     base = model_target or reset
     if pool is None or pool not in plans:
-        return base, "reset", False, None
+        return base, "reset", False, None, None
     plan = plans[pool]
     if plan is None:
-        return base, "plan_invalid", False, None
+        return base, "plan_invalid", False, None, None
     # Keep the CTO reserve even when the plan's binding or target is unusable.
     reserve = plan["cto_reserve_pct"]
-    try:
-        tolerance_s = int(os.environ.get(DRAIN_RESET_TOLERANCE_ENV, "300"))
-    except ValueError:
-        return base, "plan_invalid", False, reserve
-    if not 0 <= tolerance_s < 3600:
-        return base, "plan_invalid", False, reserve
-    plan_reset = _moment(plan["window_resets_at"])
-    if reset is None or plan_reset is None or abs((plan_reset - reset).total_seconds()) > tolerance_s:
-        return base, "plan_stale", False, reserve
-    target = _moment(plan["deadline"]) or base
+    deadline, after = _moment(plan["deadline"]), _moment(plan["after"])
+    if deadline is None and not plan["conserve"] and reserve is None:
+        return base, "reset", False, None, None  # the entry only records an early reset: in no week does it steer
+    if (problem := _binding_problem(plan, reset)) is not None:
+        return base, "plan_stale" if problem == "other_window" else "plan_invalid", False, reserve, None
+    if deadline is not None and early_reset is not None and (after is None or after < early_reset):
+        if not plan["conserve"] and reserve is None:
+            return base, "reset", False, None, None
+        deadline = None
+    target = deadline or base
     if target is None or target <= now:
-        return base, "plan_invalid", False, reserve
-    after = _moment(plan["after"])
+        return base, "plan_invalid", False, reserve, deadline
     if after is not None and now < after:
-        return base, "reset", False, reserve
-    return target, "plan", plan["conserve"], reserve
+        return base, "reset", False, reserve, None
+    return target, "plan", plan["conserve"], reserve, deadline
 
 
 def _percent_in_range(value: Any, *, low: float = 0.0, high: float = 100.0) -> bool:
@@ -862,88 +899,128 @@ def _percent_in_range(value: Any, *, low: float = 0.0, high: float = 100.0) -> b
 
 HEADROOM_STATUSES = frozenset({"red", "amber", "green", "runs_out", "unknown"})
 HEADROOM_REASONS = frozenset({
-    "stale", "no_reading", "no_weekly", "reset_passed", "no_pace", "runs_out_before_reset",
-    "leftover_unknown", "reset_unknown", "headroom_config_unavailable", "unspent_urgent",
+    "stale", "no_reading", "no_weekly", "reset_passed", "runs_out_before_reset", "weekly_used_up",
+    "recent_use_unknown", "reset_unknown", "headroom_config_unavailable", "unspent_urgent",
     "unspent_headroom", "on_pace",
 })
+_NO_FORECAST = {
+    "stale": "the reading is too old", "no_weekly": "the weekly use is not reported",
+    "reset_passed": "the reset has passed and there is no new reading yet",
+    "reset_unknown": "the time of the next reset is not known",
+    "recent_use_unknown": "there is not yet an hour of readings since the last reset",
+}
 
 
-def _headroom(status: str, reason: str, leftover: int | None = None, resets: float | None = None) -> dict[str, Any]:
-    return {"status": status, "reason": reason, "projected_left_pct": leftover, "resets_in_s": resets}
+def _day_and_time(moment: datetime) -> str:
+    return f"{moment.day} {calendar.month_abbr[moment.month]} {moment:%H:%M} UTC"
 
 
-def _projected_leftover(weekly: Mapping[str, Any], pace: Mapping[str, Any]) -> int | None:
-    used = _number(weekly.get("used_pct"))
-    if used is None or not 0 <= used <= 100:
-        left = _number(weekly.get("left_pct"))
-        if left is None or not 0 <= left <= 100:
-            return None
-        used = 100 - left
-    expected = _number(pace.get("expected_used_pct"))
-    if expected is None or not 0 < expected <= 100:
-        headroom = _number(pace.get("headroom_pct"))
-        expected = None if headroom is None else used + headroom
-    if expected is None or not 0 < expected <= 100:
-        return None
-    # Match the dashboard's original rounding before comparing to the threshold.
-    return math.floor(max(0.0, 100 - used * 100 / expected) + 0.5)
+def _rough_span(seconds: float) -> str:
+    hours = max(1, round(seconds / 3600))
+    count, unit = (round(hours / 24), "day") if hours >= 36 else (hours, "hour")  # not-a-parameter: wording
+    return f"{count} {unit}{'' if count == 1 else 's'}"
 
 
-def unspent_headroom(
-    row: Mapping[str, Any], thresholds: Mapping[str, float] | None, *, now: datetime,
-    elapsed_s: float = 0, stale_after_s: float = STALE_AFTER_S,
+def speed_text(runs_out: datetime | None, short_s: float | None, left: str, end: str = "at the reset") -> str:
+    """What happens at the measured speed: used up at a time, or ``left`` over at the end."""
+    if runs_out is None:
+        return f"at this speed {left} is left over {end}"
+    early = f", {_rough_span(short_s)} too early" if short_s is not None else ""
+    return f"at this speed used up on {_day_and_time(runs_out)}{early}"
+
+
+def forecast_text(forecast: Mapping[str, Any]) -> str:
+    """The one plain sentence for a forecast, built from its own fields only."""
+    used = _number(forecast.get("used_pct"))
+    start = "" if used is None else f"used {used:g} %, "
+    reason, left = str(forecast.get("reason")), _number(forecast.get("projected_left_pct"))
+    if reason == "weekly_used_up":
+        return "used up"
+    if reason in _NO_FORECAST or left is None:
+        return f"{start}no forecast: {_NO_FORECAST.get(reason, 'there is no reading')}"
+    if forecast.get("burn_pct_per_hour") == 0:
+        start += "nothing in the last hours, "
+    runs_out = _moment(forecast.get("runs_out_at"))
+    return start + speed_text(runs_out, _number(forecast.get("short_s")), f"{left:g} %",
+                              "at the plan's deadline" if forecast.get("ends_with") == "plan" else "at the reset")
+
+
+def _headroom(status: str, reason: str, leftover: int | None = None, resets: float | None = None,
+              **measured: Any) -> dict[str, Any]:
+    result = {"status": status, "reason": reason, "projected_left_pct": leftover, "resets_in_s": resets,
+              "used_pct": None, "burn_pct_per_hour": None, "runs_out_at": None, "short_s": None,
+              "ends_with": None, **measured}
+    return {**result, "text": forecast_text(result)}
+
+
+def public_forecast(raw: Any) -> dict[str, Any]:
+    """A forecast with checked fields only. Its sentence is written again from them, never copied."""
+    row = panel_values.mapping(raw)
+    public = {
+        **panel_values.scalars(row, numbers=("projected_left_pct", "resets_in_s", "used_pct", "burn_pct_per_hour", "short_s"),
+                               times=("runs_out_at",)),
+        "status": panel_values.choice(row.get("status"), HEADROOM_STATUSES, "unknown"),
+        "reason": panel_values.choice(row.get("reason"), HEADROOM_REASONS),
+        "ends_with": panel_values.choice(row.get("ends_with"), {"plan", "reset"}),
+    }
+    if public.get("projected_left_pct") is not None and public.get("burn_pct_per_hour") is None and public["reason"] != "weekly_used_up":
+        # A row stored by an older Monitor projects from the whole week, not from a measured speed.
+        return _headroom("unknown", "recent_use_unknown", resets=public.get("resets_in_s"), used_pct=public.get("used_pct"))
+    return {**public, "text": forecast_text(public)}
+
+
+def _forecast(
+    reading: Mapping[str, Any], weekly: Mapping[str, Any], burn: float | None, deadline: datetime | None,
+    thresholds: Mapping[str, float] | None, now: datetime,
 ) -> dict[str, Any]:
-    """The owner-facing weekly reset warning, independent of target burn for dispatch.
+    """What is left of the weekly allowance at its reset, or when it runs out: the only forecast there is.
 
-    Elapsed time ages the countdown in a cached row. Reading freshness also
-    uses its observation timestamp, including when a caller has aged the row.
+    Every page, the pace route and the dispatcher's pool verdict read this one. ``burn`` is the use measured
+    over the last hours since the last real reset (:meth:`PaceReadings.recent_burn`); without it there is no number.
+    A bound plan's coming ``deadline`` ends the forecast instead of the reset.
     """
-    reading = _dict(row.get("reading"))
-    age = _number(reading.get("age_s"))
-    if reading.get("status") in {"stale", "stale_last_good"}:
-        return _headroom("unknown", "stale")
-    if reading.get("status") != "fresh" or age is None or age < 0:
+    read_at, age = _moment(reading.get("read_at")), _number(reading.get("age_s"))
+    if reading.get("status") not in ("fresh", "stale", "stale_last_good") or (read_at is None and age is None):
         return _headroom("unknown", "no_reading")
-    read_at = _moment(reading.get("read_at"))
-    if age > stale_after_s or (read_at is not None and (now - read_at).total_seconds() > stale_after_s):
+    if (reading["status"] != "fresh" or (age is not None and age > STALE_AFTER_S)
+            or (read_at is not None and (now - read_at).total_seconds() > STALE_AFTER_S)):
         return _headroom("unknown", "stale")
-    weekly = _dict(row.get("weekly"))
-    if weekly.get("status") != "ok":
+    used = _window_used_pct(weekly)
+    if weekly.get("status") != "ok" or used is None or read_at is None:
         return _headroom("unknown", "no_weekly")
-    resets = _number(weekly.get("resets_in_s"))
-    if resets is not None:
-        resets -= elapsed_s
-    elif (reset := _moment(weekly.get("resets_at"))) is not None and reset.timestamp() > 0:
-        resets = (reset - now).total_seconds()
+    shown = round(used, 1)
+    reset = _moment(weekly.get("resets_at"))
+    resets = None if reset is None else (reset - now).total_seconds()
     if weekly.get("reset_passed") is True or (resets is not None and resets <= 0):
-        return _headroom("unknown", "reset_passed", resets=0 if weekly.get("reset_passed") is True else resets)
-    pace = _dict(row.get("pace"))
-    lasts = pace.get("lasts_to_reset")
-    if pace.get("status") != "ok" or not isinstance(lasts, bool):
-        return _headroom("unknown", "no_pace", resets=resets)
-    if not lasts:
-        return _headroom("runs_out", "runs_out_before_reset", 0, resets)
-    leftover = _projected_leftover(weekly, pace)
-    if leftover is None:
-        return _headroom("unknown", "leftover_unknown", resets=resets)
-    if resets is None:
-        return _headroom("unknown", "reset_unknown", leftover)
+        return _headroom("unknown", "reset_passed", resets=resets)
+    if used == 100 or (used >= _EXHAUSTED_USED_PCT and (reset is None or burn is None)):
+        return _headroom("runs_out", "weekly_used_up", 0, resets, used_pct=shown, burn_pct_per_hour=burn)
+    if reset is None:
+        return _headroom("unknown", "reset_unknown", used_pct=shown)
+    if burn is None:
+        return _headroom("unknown", "recent_use_unknown", resets=resets, used_pct=shown)
+    by_plan = deadline is not None and now < deadline < reset
+    end = deadline if by_plan and deadline is not None else reset
+    measured = {"used_pct": shown, "burn_pct_per_hour": burn, "ends_with": "plan" if by_plan else "reset"}
+    runs_out = _after(read_at, (100.0 - used) * 3600.0 / burn) if burn > 0 else None
+    if runs_out is not None and (short := (end - runs_out).total_seconds()) > _EARLY_RUNOUT_TOLERANCE_S:
+        if used >= _EXHAUSTED_USED_PCT:
+            return _headroom("runs_out", "weekly_used_up", 0, resets, used_pct=shown, burn_pct_per_hour=burn)
+        return _headroom("runs_out", "runs_out_before_reset", 0, resets, **measured,
+                         runs_out_at=_iso(runs_out), short_s=short)
+    left = 100.0 - used - burn * (end - read_at).total_seconds() / 3600.0
+    leftover = math.floor(max(0.0, left) + 0.5)
     if thresholds is None:
-        return _headroom("unknown", "headroom_config_unavailable", leftover, resets)
-    final_hours = thresholds.get("final_day_hours")
-    final_leftover = thresholds.get("final_day_leftover_pct")
-    if (
-        final_hours is not None
-        and final_leftover is not None
-        and resets <= final_hours * 3600
-        and leftover >= final_leftover
-    ):
-        return _headroom("red", "unspent_urgent", leftover, resets)
-    if leftover < thresholds["material_leftover_pct"]:
-        return _headroom("green", "on_pace", leftover, resets)
-    if resets <= thresholds["urgent_reset_hours"] * 3600:
-        return _headroom("red", "unspent_urgent", leftover, resets)
-    return _headroom("amber", "unspent_headroom", leftover, resets)
+        return _headroom("unknown", "headroom_config_unavailable", leftover, resets, **measured)
+    final_hours, final_leftover = thresholds.get("final_day_hours"), thresholds.get("final_day_leftover_pct")
+    ends_in = (end - now).total_seconds()
+    urgent = (final_hours is not None and final_leftover is not None and ends_in <= final_hours * 3600
+              and leftover >= final_leftover)
+    if not urgent and leftover < thresholds["material_leftover_pct"]:
+        return _headroom("green", "on_pace", leftover, resets, **measured)
+    if urgent or ends_in <= thresholds["urgent_reset_hours"] * 3600:
+        return _headroom("red", "unspent_urgent", leftover, resets, **measured)
+    return _headroom("amber", "unspent_headroom", leftover, resets, **measured)
 
 
 def _pace_row_readable(pace: Mapping[str, Any]) -> bool:
@@ -1022,6 +1099,10 @@ _QUOTA_HISTORY_TAIL_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, over
 _MIN_CREDIT_BURN_S = 3600.0
 # A burn measured over less than this since an early reset is too early for a forecast.
 _EARLY_RESET_SETTLE_S = 3600.0  # not-a-parameter: the shortest span that one whole-point meter step does not dominate
+# The forecast's speed is the use over at most this long, and never from before the last reset.
+_RECENT_USE = timedelta(hours=6)  # not-a-parameter: long enough for whole-point meters, short enough for a changed load
+# A recorded early reset and one seen on the meter are the same when the meter shows it this soon after.
+_SAME_RESET = timedelta(hours=2)  # not-a-parameter: stored readings are up to an hour apart
 # A window first read this soon after its start was watched from the start: no early reset was missed.
 _WATCHED_FROM_START_S = 3600.0
 # Where a pool's window start comes from (``window_start_source``): the meter's reset (a rolling
@@ -1231,8 +1312,12 @@ def protected_balance(row: Mapping[str, Any], owner: float | None = None) -> flo
 def parse_pace_config(data: Any) -> dict[str, Any]:
     """Validate pool decisions before an edited document becomes the last good version."""
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
-            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing"}):
+            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing",
+                             "closed_pools"}):
         raise PaceConfigError("pace_config_invalid")
+    closed = data.get("closed_pools", [])
+    if not isinstance(closed, list) or any(pool not in POOL_IDS.values() for pool in closed):
+        raise PaceConfigError("pace_config_invalid", field="closed_pools")
     # An absent or empty (null) section is an empty map; any other non-mapping value is invalid.
     subscriptions_raw = {} if data.get("subscription_pools") is None else data["subscription_pools"]
     credits_raw = {} if data.get("credit_pools") is None else data["credit_pools"]
@@ -1258,6 +1343,7 @@ def parse_pace_config(data: Any) -> dict[str, Any]:
     return {
         "subscription_pools": subscription_pools,
         "credit_pools": credit_pools,
+        "closed_pools": closed,
         # A bad display threshold withholds the warning without changing any routing model.
         "unspent_headroom": _headroom_thresholds(data.get("unspent_headroom")),
         "account_watch": _account_watch_config(data.get("account_watch")),
@@ -1287,64 +1373,111 @@ class PaceReadings:
     def __init__(self, history: Callable[[str], Iterable[tuple[float, datetime, datetime]]] | None = None) -> None:
         self._history = history
         self._lock = threading.Lock()
-        # pool -> (used percent, reset, read time, early reset (its read time and used percent) or None,
+        # pool -> (used percent, reset, read time, this window's early resets (read time and used percent of each),
         #          first read of this window)
-        self._windows: dict[str, tuple[float, datetime, datetime, tuple[datetime, float] | None, datetime]] = {}
-        # pool -> (baseline balance, baseline time, last balance, last time, cycle end)
-        self._credits: dict[str, tuple[float, datetime, float, datetime, datetime | None]] = {}
+        self._windows: dict[str, tuple[float, datetime, datetime, tuple[tuple[datetime, float], ...], datetime]] = {}
+        # pool -> (read time, used percent, reset) of the last hours, oldest first
+        self._recent: dict[str, list[tuple[datetime, float, datetime]]] = {}
+        # pool -> its cycle end and (balance, read time) of the last hours, oldest first, since a renewal or top-up
+        self._credits: dict[str, tuple[datetime | None, list[tuple[float, datetime]]]] = {}
 
     def window_start(
         self, pool: str, used: float, reset: datetime, read_at: datetime, window: timedelta,
+        recorded: datetime | None = None,
     ) -> tuple[datetime, str, float | None]:
         """A fixed-anchor window's start, its source (:data:`WINDOW_START_SOURCES`) and its baseline.
 
         The anchor's window, or a later early reset seen on the meter. A window this process
         did not watch from its start keeps the anchor's start as ``anchor_fallback``. The baseline
         is the used percent the meter showed at an early reset (``None`` otherwise): use since
-        that reset is the rise above it, never the level itself.
+        that reset is the rise above it, never the level itself. ``recorded`` is an early reset the
+        operator wrote down (a plan's ``reset_at``), for one the readings did not show or showed late.
         """
         derived = reset - window
-        with self._lock:
-            if pool not in self._windows and self._history is not None:
-                for stored in self._history(pool):
-                    self._observe(pool, *stored)
-            started, first_seen = self._observe(pool, used, reset, read_at)
+        started, first_seen = self.observe(pool, used, reset, read_at)
+        if (recorded is not None and derived < recorded <= read_at
+                and (started is None or started[0] - recorded <= _SAME_RESET)):
+            return recorded, "early_reset", 0.0
         if started is not None and derived < started[0] < reset:
             return started[0], "early_reset", started[1]
         watched = (first_seen - derived).total_seconds() <= _WATCHED_FROM_START_S
         return derived, "meter" if watched else "anchor_fallback", None
+
+    def observe(
+        self, pool: str, used: float, reset: datetime, read_at: datetime,
+    ) -> tuple[tuple[datetime, float] | None, datetime]:
+        """Take one reading, after the stored ones when it is the pool's first: see :meth:`_observe`."""
+        with self._lock:
+            if pool not in self._windows and self._history is not None:
+                for stored in self._history(pool):
+                    self._observe(pool, *stored)
+            return self._observe(pool, used, reset, read_at)
+
+    def recent_burn(
+        self, pool: str, used: float, reset: datetime, read_at: datetime, since: datetime | None = None,
+    ) -> float | None:
+        """Percentage points used per hour over the last hours (``_RECENT_USE``) up to this reading.
+
+        ``None`` with less than an hour of readings since the last reset. ``since`` is a recorded early reset:
+        the allowance was full then, so it is the first point when it is among the last hours. Only readings
+        before this one count: a caller may judge a kept reading after another one saw a reset.
+        """
+        with self._lock:
+            kept = [point for point in self._recent.get(pool, []) if read_at - _RECENT_USE <= point[0] < read_at]
+        points: list[tuple[datetime, float]] = []
+        later = used
+        for at, level, end in reversed(kept):
+            # Less used later on, or another weekly date, is a reset in between: the measured use starts after it.
+            if level > later or abs((end - reset).total_seconds()) > _RESET_JITTER_S:
+                break
+            points.insert(0, (at, level))
+            later = level
+        if since is not None and read_at - _RECENT_USE <= since:
+            points = [(since, 0.0), *(point for point in points if point[0] > since)]
+        if not points or (read_at - points[0][0]).total_seconds() < _EARLY_RESET_SETTLE_S:
+            return None
+        start, before = points[0]
+        return (used - before) * 3600.0 / (read_at - start).total_seconds()
 
     def _observe(
         self, pool: str, used: float, reset: datetime, read_at: datetime,
     ) -> tuple[tuple[datetime, float] | None, datetime]:
         """Take one reading of the pool's window: its early reset, if one was seen, and its first read."""
         last = self._windows.get(pool)
-        started, first_seen = None, read_at
-        if last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S:
-            started, first_seen = last[3], min(last[4], read_at)
+        resets: tuple[tuple[datetime, float], ...] = ()
+        first_seen = read_at
+        same = last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S
+        if last is None or read_at > last[2]:
+            # Twice the span: a reading that is judged again later still finds its own last hours.
+            self._recent[pool] = [*(point for point in self._recent.get(pool, []) if point[0] >= read_at - 2 * _RECENT_USE),
+                                  (read_at, used, reset)]
+        if last is not None and same:
+            first_seen = min(last[4], read_at)
+            resets = last[3]
             if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
-                started = (read_at, used)
+                resets = (*resets, (read_at, used))
         if last is None or read_at >= last[2]:
-            self._windows[pool] = (used, reset, read_at, started, first_seen)
-        return started, first_seen
+            self._windows[pool] = (used, reset, read_at, resets, first_seen)
+        # The last one up to this reading: a kept reading may be judged after a later reset was seen.
+        return next((seen for seen in reversed(resets) if seen[0] <= read_at), None), first_seen
 
     def credit_burn(self, pool: str, balance: float, read_at: datetime, cycle: datetime | None = None) -> float | None:
-        """Units per hour spent since the baseline; ``None`` until the baseline is old enough.
+        """Units per hour spent over the last hours (``_RECENT_USE``); ``None`` until an hour is measured.
 
         ``cycle`` is the credit cycle's end: a reading in another cycle never measures against the
         last cycle's baseline, even when the balance did not rise across the renewal.
         """
         with self._lock:
-            base = self._credits.get(pool)
-            if base is not None and read_at < base[3]:
+            known, points = self._credits.get(pool, (cycle, []))
+            if points and read_at < points[-1][1]:
                 return None  # an older reading never moves the baseline
-            if base is None or balance > base[2] or cycle != base[4]:
-                # A first reading, a renewal or a top-up starts a new baseline.
-                self._credits[pool] = (balance, read_at, balance, read_at, cycle)
-                return None
-            self._credits[pool] = (base[0], base[1], balance, read_at, cycle)
-        elapsed = (read_at - base[1]).total_seconds()
-        return None if elapsed < _MIN_CREDIT_BURN_S else (base[0] - balance) * 3600.0 / elapsed
+            if known != cycle or (points and balance > points[-1][0]):
+                points = []  # a renewal or a top-up starts a new baseline
+            points = [*(point for point in points if read_at - _RECENT_USE <= point[1] < read_at), (balance, read_at)]
+            self._credits[pool] = (cycle, points)
+        before, start = points[0]
+        elapsed = (read_at - start).total_seconds()
+        return None if elapsed < _MIN_CREDIT_BURN_S else (before - balance) * 3600.0 / elapsed
 
 
 def _quota_history(pool: str) -> list[tuple[float, datetime, datetime]]:
@@ -1621,6 +1754,28 @@ def account_credit_balance(row: Mapping[str, Any]) -> tuple[float | None, str | 
     return balance, unit if isinstance(unit, str) and unit else "credits"
 
 
+def _recorded_reset(
+    plans: Mapping[str, DrainPlan | None] | None, pool: str | None, reset: datetime | None,
+) -> datetime | None:
+    """The early reset that the pool's plan entry records for the window the meter is in, or ``None``."""
+    plan = (plans or {}).get(pool) if pool is not None else None
+    return None if plan is None or _binding_problem(plan, reset) is not None else _moment(plan.get("reset_at"))
+
+
+def _plan_problem(
+    plans: Mapping[str, DrainPlan | None], pool: str | None, reset: datetime | None, reason: str,
+) -> str | None:
+    """Why the pool's plan entry is not used (:data:`PLAN_PROBLEMS`), or ``None`` when nothing is wrong."""
+    if pool is None or pool not in plans:
+        return None
+    plan = plans[pool]
+    if plan is None:
+        whole = len(plans) >= len(POOL_IDS) and not any(plans.values())
+        return "file_unreadable" if whole else "entry_unreadable"
+    ended = "other_window" if plan["deadline"] is None else "deadline_passed"
+    return _binding_problem(plan, reset) or (ended if reason == "plan_invalid" else None)
+
+
 def pool_status(
     row: Mapping[str, Any],
     *,
@@ -1629,15 +1784,19 @@ def pool_status(
     now: datetime | None = None,
     model: Mapping[str, Any] | None = None,
     readings: PaceReadings | None = None,
+    thresholds: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Compute one effective usage target and routing verdict for an account.
 
     ``model`` is the pool's reset model from the pace file (:func:`read_pace_config`). With it
     the target is the model's (``target_model``, ``window_started_at`` and its
-    ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``).
-    ``readings`` (the Monitor process's :data:`READINGS`) detects an early reset under an unmoved anchor;
-    a reading that has gone stale still tells of it. ``pace_deficit_pct_per_hour`` is the required burn minus
-    the current burn: positive means the pool is behind its target.
+    ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``)
+    until an early reset ends that deadline. ``readings`` (the Monitor process's :data:`READINGS`)
+    detects an early reset under an unmoved anchor; a reading that has gone stale still tells of it.
+    ``pace_deficit_pct_per_hour`` is the required burn minus the current burn: positive means the pool
+    is behind its target. The current burn is the use of the last hours (``readings``). Before an hour of it is
+    measured the average since the window began still ranks the account, but nothing is forecast from it.
+    ``unspent_headroom`` is the pool's forecast (:func:`_forecast`), with ``thresholds`` for its colour.
 
     Only three things withhold worker spend from a pool: the window is used up
     (``exhausted``), the bound plan entry says ``conserve`` (``near_cap`` with reason
@@ -1653,16 +1812,22 @@ def pool_status(
     reset = _moment(weekly.get("resets_at"))
     used = _window_used_pct(weekly)
     read_at = _moment(reading.get("read_at"))
-    window_start = model_target = start_source = reset_used = None
+    window_start = model_target = start_source = reset_used = burn_now = None
+    seen = used is not None and read_at is not None and reading.get("status") in ("fresh", "stale")
+    recorded = _recorded_reset(plans, pool, reset)
     if model is not None and reset is not None and reset > now:
         window = timedelta(hours=model["window_hours"])
         # A rolling window's meter reports every reset itself; only a fixed anchor can hide one.
         window_start, start_source = reset - window, "meter" if model["reset_model"] == "rolling" else "anchor_fallback"
         if (model["reset_model"] == "fixed_anchor" and readings is not None and pool is not None
-                and used is not None and read_at is not None and reading.get("status") in ("fresh", "stale")):
-            window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
+                and seen and used is not None and read_at is not None):
+            window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window, recorded)
         model_target = _model_target(model, reset, window_start, now)
-    target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
+    if readings is not None and pool is not None and seen and reset is not None and used is not None and read_at is not None:
+        readings.observe(pool, used, reset, read_at)
+        burn_now = readings.recent_burn(pool, used, reset, read_at, window_start if window_start == recorded else None)
+    target, target_reason, conserve, reserve, drain_deadline = _pool_target(
+        pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
     spend_down = bool(model.get("spend_down")) if model is not None else False
     if spend_down:
         conserve = False
@@ -1692,12 +1857,16 @@ def pool_status(
         # value must never round two different resets to the same instant.
         plan_window_resets_at=(plan_reset.astimezone(UTC).isoformat().replace("+00:00", "Z")
                                if plan_reset is not None else None),
+        drain_deadline_at=_iso(drain_deadline) if drain_deadline is not None else None,
+        used_pct_exact=used,  # the shown ``used_pct`` is rounded: too coarse for a limit
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         owner_reserve_pct=model.get("owner_reserve_pct") if model is not None else None,
         spend_down=spend_down, credit_balance=credit_balance,
         headroom_source="credits" if spend_down else "plan",
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
         burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,
+        plan_problem=_plan_problem(plans or {}, pool, reset, target_reason),
+        unspent_headroom=_forecast(reading, weekly, burn_now, drain_deadline, thresholds, now),
     )
     if not row:
         result["pace_reason"] = "no_account_row"
@@ -1713,7 +1882,10 @@ def pool_status(
             left = max(0.0, 100.0 - used)
             seconds_left = (target - now).total_seconds()
             result["required_burn_pct_per_hour"] = left * 3600.0 / seconds_left
-            if read_at is not None and read_at < target and pace.get("status") == "ok":
+            if read_at is not None and read_at < target and burn_now is not None:
+                result.update(burn_pct_per_hour=burn_now, projected_left_at_target_pct=max(
+                    0.0, left - burn_now * (target - read_at).total_seconds() / 3600.0))
+            elif read_at is not None and read_at < target and pace.get("status") == "ok":
                 window_minutes = weekly.get("window_minutes")
                 sampled = compute_usage_pace(used, reset.isoformat(), window_minutes=window_minutes, now=read_at)
                 sampled_burn = _number(sampled["burn_pct_per_hour"]) if sampled is not None and pace_is_visible(sampled) else None
@@ -1766,19 +1938,24 @@ def pool_status(
     result["required_burn_pct_per_hour"] = left * 3600.0 / seconds_left
     may_spend = left > 100.0 - _EXHAUSTED_USED_PCT and not conserve
     result["spend_allowed"] = may_spend and target_reason in {"reset", "plan"}
-    if read_at is None or read_at >= target or pace.get("status") != "ok":
+    if read_at is None or read_at >= target:
+        return result
+    if readings is not None and burn_now is None:
+        result.update(pace_reason="too_early_in_window", runs_out_at=None, runs_out_in_s=None)
+    if burn_now is None and pace.get("status") != "ok":
         return result
 
     window_minutes = weekly.get("window_minutes")
     meter_start = reset - timedelta(minutes=window_minutes or _WEEKLY_MINUTES)
-    base_used = 0.0
-    if early and window_start is not None and reset_used is not None:
+    base_used = reset_used if early and reset_used is not None else 0.0
+    if burn_now is not None:
+        burn, runout_at = burn_now, None
+    elif early and window_start is not None and reset_used is not None:
         # Since an early reset the burn is the rise above the level the meter showed at it, and the
         # run-out follows from that burn. At the reset reading itself no time has passed, so the
         # current burn is not yet measured.
         if read_at <= window_start:
             return result
-        base_used = reset_used
         burn = max(0.0, used - reset_used) * 3600.0 / (read_at - window_start).total_seconds()
         runout_at = None
     else:
@@ -1808,7 +1985,7 @@ def pool_status(
             # The schedule spends what the window started with (all of it, or what an early reset left).
             expected = min(100.0, base_used + (100.0 - base_used) * elapsed_s / target_window_s)
             result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
-        if early and elapsed_s < _EARLY_RESET_SETTLE_S:
+        if burn_now is None and (readings is not None or (early and elapsed_s < _EARLY_RESET_SETTLE_S)):
             # The dispatcher may rank by this burn, but it forecasts no run-out yet.
             result.update(pace_reason="too_early_in_window", runs_out_at=None, runs_out_in_s=None)
         elif runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S:
@@ -1816,6 +1993,11 @@ def pool_status(
                           runs_out_in_s=int((runout_at - now).total_seconds()))
         else:
             result.update(pace_reason="behind_target" if behind else "on_target", runs_out_at=None, runs_out_in_s=None)
+    elif burn_now is not None:
+        early_end = runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S
+        result.update(pace_reason="runs_out_before_reset" if early_end else "lasts_to_reset",
+                      runs_out_at=_iso(runout_at) if early_end and runout_at is not None else None,
+                      runs_out_in_s=int((runout_at - now).total_seconds()) if early_end and runout_at is not None else None)
     return result
 
 
@@ -1839,8 +2021,9 @@ def pool_statuses(
         # One AGY account: its pools keep their meter reset and carry no route, as before accounts existed.
         models = {pool: model for pool, model in models.items() if _dict(model.get("route")).get("agent") != "agy"}
     rows = {row.get("account"): row for provider in snapshot.get("providers") or [] for row in provider.get("accounts") or []}
+    thresholds = _headroom_thresholds((config or {}).get("unspent_headroom"))
     return {pool: pool_status(_dict(rows.get(account)), pool=pool, plans=plans, now=now, model=models.get(pool),
-                              readings=readings)
+                              readings=readings, thresholds=thresholds)
             for account, pool in pool_ids.items()}
 
 

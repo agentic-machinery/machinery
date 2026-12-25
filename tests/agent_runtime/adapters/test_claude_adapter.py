@@ -417,6 +417,8 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
             dispatch = shlex.split(route["invocation"].format(wire_id=wire_id))
             effort = dispatch[dispatch.index("--effort") + 1] if "--effort" in dispatch else None
             agent = dispatch[dispatch.index("--agent") + 1]
+            if agent == "opencode":
+                continue  # needs a bound account: tests/dispatcher/test_opencode_provider.py checks these seats
             model = dispatch[dispatch.index("--model") + 1]
             argv = providers.load(agent).build(
                 TaskSpec("review-effort", agent, model, effort, "read-only", tmp_path, brief, tmp_path / "reply"),

@@ -6,8 +6,12 @@ no role resolver invents a second family policy or ranking engine.
 
 from __future__ import annotations
 
-# #10073, NEON-SOLTIER-1120: native AGY Gemini code review is admitted at every
-# risk tier, including critical and security paths; non-AGY routes stay excluded.
+# #10073, NEON-SOLTIER-1120: Gemini code review is admitted at every risk tier, including critical and
+# security paths, on two (route, transport) pairs only: native AGY, and the Gemini API through OpenCode (#3162),
+# whose host relay attests the model Google served.
+GEMINI_API_ROUTE = "opencode"
+GEMINI_REVIEW_TRANSPORTS = frozenset({("agy", "agy"), (GEMINI_API_ROUTE, "opencode")})
+GEMINI_ROUTE_REFUSAL = "Gemini code review requires the native AGY route (#10073) or the Gemini API route (#3162)"
 
 
 def family_exclusion(
@@ -26,9 +30,9 @@ def family_exclusion(
         if family in {"moonshot", "deepseek"}:
             return "excluded", "code-review family exclusions"
         if (family == "google" or (route == "agy" and family != "anthropic")) and not (
-            family == "google" and route == "agy" and transport == "agy"
+            family == "google" and (route, transport) in GEMINI_REVIEW_TRANSPORTS
         ):
-            return "excluded", "Gemini code review requires the native AGY route (#10073)"
+            return "excluded", GEMINI_ROUTE_REFUSAL
         return None
     reviewer_family = family
     family = author_family

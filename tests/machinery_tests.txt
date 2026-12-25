@@ -679,6 +679,7 @@ tests/test_agent_github_identity.py
 tests/test_sibling_git_https.py
 tests/test_worktree_claims_lock_identity.py
 tests/tools/test_detach_session_task.py
+tests/tools/test_failure_causes.py
 tests/utils/test_claude_version.py
 tests/work/test_github_rest_cache.py
 tests/work/test_work_contract.py
@@ -694,6 +695,7 @@ tests/review/test_capability_charge.py
 tests/review/test_capability_failure.py
 tests/review/test_carried_approval.py
 tests/review/test_findings_db.py
+tests/review/test_gemini_api_review.py
 tests/review/test_luna_max_routing_contract.py
 tests/review/test_mixed_review_sets.py
 tests/review/test_model_catalog_roles.py
@@ -730,6 +732,7 @@ tests/dispatcher/test_core_worktree_entry.py
 tests/dispatcher/test_drive_epic_review_docs.py
 tests/dispatcher/test_environment.py
 tests/dispatcher/test_external_repositories.py
+tests/dispatcher/test_gemini_api_relay.py
 tests/dispatcher/test_git_settlement_reads.py
 tests/dispatcher/test_hands_ssh.py
 tests/dispatcher/test_installed_dispatch_linked_worktree.py

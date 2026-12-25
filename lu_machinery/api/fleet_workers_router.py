@@ -24,10 +24,14 @@ from lu_machinery.api.state_helpers import PeriodicSnapshot
 # so 90 s prevents false STALE between refreshes while flagging a stopped source in 1.5 min.
 WORKERS_SNAPSHOT_REFRESH_S = 5.0
 WORKERS_SNAPSHOT_STALE_AFTER_S = 90.0
+# Where the snapshot keeps ``running_work`` and ``ended_work``, whose titles are for the local-only brief. Not strings,
+# so no ``host_id`` query of the public route can name them.
+RUNNING_WORK = ("running_work",)
+ENDED_WORK = ("ended_work",)
 
 
-def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
-    payloads: dict[str | None, dict[str, Any]] = {}
+def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
+    payloads: dict[Any, dict[str, Any]] = {}
     workers_collect._build_workers_payload(
         tasks_dir=delegate_router._tasks_dir(ctx),
         session_db=ctx.roots.session_streams_db_path,
@@ -46,15 +50,27 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
                 host["freshness"] = snapshot.freshness
                 host["age_s"] = snapshot.age_s
         workers_collect.reconcile_worker_counts(payload)
+    payloads[RUNNING_WORK] = workers_collect.running_work(ctx)
+    try:
+        payloads[ENDED_WORK] = workers_collect.ended_work(ctx)
+    except BlockingIOError:  # keep the last one, which has its own time
+        if (last := stored_work(ctx, ENDED_WORK)) is not None:
+            payloads[ENDED_WORK] = last[0]
     return payloads
 
 
-def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str | None, dict[str, Any]]]:
-    snapshot: PeriodicSnapshot[dict[str | None, dict[str, Any]]] = ctx.runtime.get_or_create_derived(
+def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[Any, dict[str, Any]]]:
+    snapshot: PeriodicSnapshot[dict[Any, dict[str, Any]]] = ctx.runtime.get_or_create_derived(
         "fleet-workers-snapshot",
         lambda: PeriodicSnapshot(lambda: _collect_snapshots(ctx), WORKERS_SNAPSHOT_REFRESH_S),
     )
     return snapshot
+
+
+def stored_work(ctx: MonitorContext, which: tuple[str]) -> tuple[dict[str, Any], float] | None:
+    """The last reading under ``RUNNING_WORK`` or ``ENDED_WORK`` and its age, for the local-only brief; starts nothing."""
+    stored = workers_snapshot(ctx).read_stored(wake=False)
+    return None if stored is None or which not in stored[0] else (stored[0][which], stored[1])
 
 
 @asynccontextmanager

@@ -166,19 +166,18 @@ def test_steering_freshness_coverage_and_ready_now_gaps(tmp_path, monkeypatch, c
     assert planning._workers(ctx, {}) is None
 
 
-def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_path, monkeypatch):
+def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_path, monkeypatch, even_use):
     """Defect class: warnings are buried in catalog order or live work is counted against the wrong account."""
     ctx = fixture_context(tmp_path)
     reset = 3 * 86400
 
     def account(name, used, seconds, *, status="fresh"):
         return {
-            "account": name, "reading": {"status": status, "age_s": 0},
-            "weekly": {"status": "ok", "used_pct": used, "resets_in_s": seconds},
-            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50},
+            "account": name, "reading": {"status": status, "age_s": 0, "read_at": _NOW.isoformat()},
+            "weekly": {"status": "ok", "used_pct": used, "resets_at": (_NOW + timedelta(seconds=seconds)).isoformat()},
         }
 
-    accounts = [account("Claude a", 40, reset + 3600), account("Claude b", 49, reset - 3600),
+    accounts = [account("Claude a", 40, reset + 3600), account("Claude b", 57, reset - 3600),
                 account("Codex a", 35, reset - 3600), account("Codex b", 35, reset, status="stale"),
                 account("AGY Gemini", 35, reset - 3601)]
     monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: {"providers": [{"accounts": accounts}]})
@@ -194,15 +193,29 @@ def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_
     packet = orient_steering.build_packet(ctx, now=_NOW)
     rows = packet["sections"]["pools"]["pools"]
     assert [row["pool"] for row in rows][:3] == ["agy:gemini", "codex:a", "claude:a"]
-    assert set(row["pool"] for row in rows) == set(subscriptions.active_pool_ids().values())
+    assert set(row["pool"] for row in rows) == set(subscriptions.active_pool_ids().values()) - {"grok"}
     assert [(row["unspent_headroom"]["status"], row["live_workers"]) for row in rows[:3]] == [
         ("red", 1), ("red", 1), ("amber", 1),
     ]
     assert next(row for row in rows if row["pool"] == "codex:b")["unspent_headroom"]["status"] == "unknown"
     text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
     pools = text.splitlines()[2]
-    assert "codex:a=red(30% projected, 71h to reset, workers=1)" in pools
+    assert "codex:a=red(39% projected, 71h to reset, workers=1)" in pools
     assert pools.index("codex:a=red") < pools.index("claude:a=amber")
+    assert "codex:b=unknown(no forecast: " in pools
+
+    # Defect class: the text says "0% projected" and drops the time when the account runs dry.
+    rows[0]["unspent_headroom"] = subscriptions._headroom(
+        "runs_out", "runs_out_before_reset", 0, 3600.0, used_pct=20.0, burn_pct_per_hour=4.5,
+        runs_out_at="2026-12-25T18:00:00Z", short_s=7200.0, ends_with="reset")
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert f"{rows[0]['pool']}=runs_out(used up 2026-12-25T18:00Z, " in text
+    # Defect class: an account at its cap reads as a projection, and the short text gives no reason for "unknown".
+    rows[0]["unspent_headroom"] = subscriptions._headroom("runs_out", "weekly_used_up", 0, 3600.0, used_pct=100.0)
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert f"{rows[0]['pool']}=runs_out(used up, " in text
+    short = "\n".join(orient_steering._lines(packet, detail=0, profile="cto"))
+    assert f"{rows[0]['pool']}=runs_out(used up/" in short and "codex:b=unknown(? " in short
 
     active["live_by_server"] = None
     packet = orient_steering.build_packet(ctx, now=_NOW)
@@ -929,7 +942,7 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
     })
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
         {"registry_available": True, "reporting_policy_available": True, "coordinators": [
-            {"name": "Monitor", "state": "running", "attention": False, "blocker": "Owner decision text"},
+            {"name": "Monitor", "state": "running", "roster_state": "assigned", "attention": False, "blocker": "Owner decision text"},
         ]},
         headers={"X-Snapshot-Age-S": "5", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"},
     ))
@@ -1020,7 +1033,8 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
 
 def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(tmp_path, monkeypatch, clean_caches):
     """Defect class: routine dependency PRs or late-report coordinators outrank real blockers, blocker prose cuts
-    mid-sentence, or brief invents a work-failure count when Telemetry work_health is absent."""
+    mid-sentence, a coordinator that ended still blocks with its old words, or brief invents a work-failure count when
+    Telemetry work_health is absent."""
     from fastapi.responses import JSONResponse
 
     from lu_machinery.api import config as api_config
@@ -1054,7 +1068,9 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
         {"registry_available": True, "reporting_policy_available": True, "coordinators": [
             {"name": "A1 lessons", "state": "running", "attention": True, "report_state": "overdue", "blocker": None},
-            {"name": "Machinery", "state": "missing", "attention": True, "report_state": "ok",
+            {"name": "Ended", "state": "missing", "roster_state": "ended", "attention": False, "blocker": "An old blocker"},
+            {"name": "CTO", "state": "missing", "roster_state": "ended", "attention": True, "blocker": "Another old blocker"},
+            {"name": "Machinery", "state": "running", "roster_state": "assigned", "attention": False, "report_state": "ok",
              "blocker": "Step-four #2796 AC-02 asks for a configured 4,000-character default. The current prepare validator reads a constant."},
         ]},
         headers={"X-Snapshot-Age-S": "5", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"},
@@ -1085,6 +1101,7 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     brief = orient_steering.build_brief(ctx, now=_NOW)
     items = brief["blocked"]["items"]
     assert [i["title"] for i in items] == [
+        "CTO",
         "Machinery",
         "Major blocker",
         "Minor blocker",
@@ -1094,10 +1111,11 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
         "2 automated dependency updates",
     ]
     # Sentence-boundary cut: ends cleanly at "default." without "The…".
-    assert items[0]["detail"] == "not running · Step-four #2796 AC-02 asks for a configured 4,000-character default."
-    assert items[5]["detail"] == "late report (overdue)"
-    assert items[6]["count"] == 2
-    assert brief["blocked"]["total"] == 8  # 6 individual + 2 collapsed dep PRs
+    assert items[0]["detail"] == "not running"
+    assert items[1]["detail"] == "Step-four #2796 AC-02 asks for a configured 4,000-character default."
+    assert items[6]["detail"] == "late report (overdue)"
+    assert items[7]["count"] == 2
+    assert brief["blocked"]["total"] == 9  # 7 individual + 2 collapsed dep PRs
     # Telemetry without work_health must stay unknown rather than inventing a second count.
     assert brief["machinery"]["failures"]["state"] == "unknown"
     assert brief["machinery"]["failures"]["failed_work"] is None
@@ -1523,3 +1541,72 @@ def test_monitor_brief_delivered_marks_cached_truncated_or_partial_journal_parti
                      "coverage_partial": True, "projects": pub_proj, "entries": [base_entry]})
     assert b_stale["delivered"]["sources"]["journal"]["state"] == "stale"
     assert b_stale["delivered"]["journal_24h_total"] is None
+
+
+def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tmp_path, monkeypatch, clean_caches):
+    """Defect class: the brief calls an unread or partly read task store an idle fleet, leaks a host path in a title,
+    or shows the title or the name of a repository that GitHub no longer confirms as public."""
+    from lu_machinery.api import fleet_workers_router
+
+    ctx = fixture_context(tmp_path)
+    assert orient_steering.build_brief(ctx, now=_NOW)["running"]["state"] == "unknown"
+
+    item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
+            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
+    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 1, "waiting": 0, "items": [item]}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
+    unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
+    assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
+
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    running = orient_steering.build_brief(ctx, now=_NOW)["running"]
+    assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
+    assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
+    assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
+
+    for gap, reason in (({"unseen_servers": ["host-peer"]}, "other_servers_own_tasks_unknown"),
+                        ({"queue_readable": False}, "waiting_starts_unreadable"),
+                        ({"complete": False}, "some_task_records_unreadable")):
+        work.update(gap)
+        partial = orient_steering.build_brief(ctx, now=_NOW)["running"]
+        assert (partial["state"], partial["reason"], partial["total"]) == ("partial", reason, 1)
+    assert partial["waiting"] is None
+    work["readable"] = False
+    unread = orient_steering.build_brief(ctx, now=_NOW)["running"]
+    assert (unread["state"], unread["reason"], unread["total"]) == ("unknown", "task_store_unreadable", None)
+
+
+def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title(tmp_path, monkeypatch, clean_caches):
+    """Defect class: an unread or partly read task store reads as hours without a failure, or a title of a repository
+    that GitHub does not confirm as public is shown, or a reading that was kept passes for a new one."""
+    from lu_machinery.api import fleet_workers_router
+
+    ctx = fixture_context(tmp_path)
+    empty = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
+
+    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False, "title_withheld": False}
+    private = {**row, "title": None, "private": True, "result": "finished", "code": None}  # private work in a public repository
+    elsewhere = {**private, "repository": None, "project": "Private project"}
+    work = {"readable": True, "complete": True, "read_at": _NOW.isoformat(), "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
+            "items": [{**row, "result": "failed", "code": "crashed"}, {**row, "title": None, "result": "finished", "code": None}, private, elsewhere]}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
+    held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    shown = ("title", "title_withheld", "repository", "project")
+    assert [[item[name] for name in shown] for item in held["items"]] == [
+        [None, True, None, None], [None, False, None, None], [None, False, None, None], [None, False, None, "Private project"]]
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)
+    assert [[item[name] for name in ("title", "repository", "project", "code")] for item in ended["items"]] == [
+        ["Repair the queue", "pub", "Pub", "crashed"], [None, "pub", "Pub", None], [None, "pub", "Pub", None], [None, None, "Private project", None]]
+
+    bound = timedelta(seconds=fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
+    kept = orient_steering.build_brief(ctx, now=_NOW + bound * 2)["ended"]
+    assert (kept["state"], kept["age_s"]) == ("stale", bound.total_seconds() * 2)
+
+    work["complete"] = False
+    assert orient_steering.build_brief(ctx, now=_NOW)["ended"]["state"] == "partial"
+    work["readable"] = False
+    unread = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert (unread["state"], unread["reason"], unread["failed"]) == ("unknown", "task_store_unreadable", None)

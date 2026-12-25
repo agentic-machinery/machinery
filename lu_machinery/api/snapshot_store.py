@@ -1116,7 +1116,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             wave=3, visibility_gated=True,
         ),
         # Wave 4: composite views built after waves 0-3 warm all prerequisites
-        _spec("monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only", wave=4),
+        _spec("monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only", aging_kind="monitor_brief", wave=4),
         _spec(
             "orient:steering", "/api/orient", query="lean=true&view=steering&cache_only=true", scope="local_only",
             wave=4,
@@ -1639,6 +1639,10 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(payload.get("ranked_by_headroom"), list):
         payload["ranked_by_headroom"] = []
     if isinstance(payload.get("pools"), dict):
+        # Lazy: readers that never serve a budget stay light.
+        from lu_machinery.api import subscriptions  # noqa: PLC0415
+
+        no_forecast = subscriptions._headroom("unknown", "stale")
         payload["pools"] = {
             pool: {
                 **panel_values.mapping(row),
@@ -1650,12 +1654,7 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
                 "required_burn_pct_per_hour": None,
                 "credit_balance": None,
                 "extra_workers": None,
-                "unspent_headroom": {
-                    "status": "unknown",
-                    "reason": "stale",
-                    "projected_left_pct": None,
-                    "resets_in_s": None,
-                },
+                "unspent_headroom": no_forecast,
                 "projected_left_at_target_pct": None,
                 "burn_pct_per_hour": None,
             }
@@ -1668,12 +1667,92 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _forecast_over(now: float, read_at: object, reset: object, deadline: object) -> str | None:
+    """Why a stored forecast no longer holds: its reading is too old, or the time it runs to has passed."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    if _sample_age(reset, now) is not None:  # only a time in the past has an age
+        return "reset_passed"
+    age = _sample_age(read_at, now)
+    too_old = age is not None and age > subscriptions.STALE_AFTER_S
+    return "stale" if too_old or _sample_age(deadline, now) is not None else None
+
+
+def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
+    """Withdraw the forecasts of a current pace copy that no longer hold; whether there was one."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    changed = False
+    for row in panel_values.rows(data.get("accounts"), 32):
+        read_at = panel_values.mapping(row.get("reading")).get("read_at")
+        # An older Monitor's row has no sentence: its projection comes from the whole week, not from a measured speed.
+        reason = (_forecast_over(now, read_at, row.get("resets_at"), row.get("deadline_at"))
+                  or (None if "forecast" in row else "recent_use_unknown"))
+        if reason is not None:
+            changed = True
+            row.update(status="unknown", status_reason="stale_reading" if reason == "stale" else reason, exhausted=False,
+                       burn_pp_per_h=None, affordable_pp_per_h=None, headroom_pp_per_h=None, headroom_workers=None,
+                       projected_at_reset_pct=None, projected_unused_pct=None, runs_out_at=None, runs_out_before_reset_s=None,
+                       forecast=subscriptions._headroom("unknown", reason)["text"])
+    return changed
+
+
+def _age_stored_forecasts(budget: dict[str, Any], now: float) -> None:
+    """Withdraw a pool's forecast that no longer holds, or that an older Monitor stored."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    for row in panel_values.mapping(budget.get("pools")).values():
+        if not isinstance(row, dict) or "unspent_headroom" not in row:
+            continue
+        by_plan = panel_values.mapping(row["unspent_headroom"]).get("ends_with") == "plan"
+        reason = _forecast_over(now, row.get("meter_read_at"), row.get("weekly_resets_at"),
+                                row.get("drain_deadline_at") if by_plan else None)
+        if reason is not None:
+            row["unspent_headroom"] = subscriptions._headroom("unknown", reason)
+            row.update(burn_pct_per_hour=None, projected_left_at_target_pct=None)
+        else:
+            row["unspent_headroom"] = subscriptions.public_forecast(row["unspent_headroom"])
+        why = row["unspent_headroom"]["reason"]
+        if why in ("stale", "reset_passed", "recent_use_unknown"):
+            row.update(runs_out_at=None, runs_out_in_s=None)
+            if str(row.get("pace_reason")).startswith("runs_out_before"):
+                row["pace_reason"] = "too_early_in_window" if why == "recent_use_unknown" else "stale_reading"
+
+
+def _copy_forecasts_to_accounts(budget: dict[str, Any]) -> None:
+    """Give the account rows beside the pools the pools' forecasts, so one answer never holds two."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    pools = panel_values.mapping(budget.get("pools"))
+    for provider in panel_values.rows(panel_values.mapping(budget.get("subscriptions")).get("providers"), 16):
+        for account in panel_values.rows(provider.get("accounts"), 16):
+            if "unspent_headroom" in account:
+                pool = panel_values.mapping(pools.get(subscriptions.POOL_IDS.get(str(account.get("account")), "")))
+                account["unspent_headroom"] = subscriptions.public_forecast(pool.get("unspent_headroom"))
+
+
 def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     try:
         parsed = json_depth.loads(body, max_depth=512)
     except (ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
+    """Drop the titles and project names of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
+
+    True when one was dropped.
+    """
+    sections = [section for name in ("running", "ended") if isinstance(section := brief.get(name), dict)]
+    public = {key for key, _slug in confirmed}
+    dropped = False
+    for item in (row for section in sections for row in section.get("items") or ()):
+        titled = item.get("title") is not None
+        if (titled or item.get("repository") is not None) and item.get("repository") not in public:
+            item.update(title=None, title_withheld=titled or item.get("title_withheld"), repository=None, project=None)
+            dropped = True
+    return dropped
 
 
 def _apply_dynamic_aging(
@@ -1707,6 +1786,9 @@ def _apply_dynamic_aging(
             diag["stale"] = True
             data["diagnostics"] = diag
             data = _withdraw_stale_routing_budget(data)
+        else:
+            _age_stored_forecasts(data, now)
+        _copy_forecasts_to_accounts(data)
         # Lazy: readers that never serve a budget stay light.
         from lu_machinery.api import pool_burn_attribution  # noqa: PLC0415
 
@@ -1714,12 +1796,22 @@ def _apply_dynamic_aging(
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), expired
 
-    if spec.aging_kind == "pace":
-        if age_s <= spec.stale_after_s:
+    if spec.aging_kind == "monitor_brief":
+        data = _load_json_dict(record.body)
+        if data is None or not _withhold_unconfirmed_titles(data, options.get("confirmed_public") or frozenset()):
             return record.body, record.etag, False
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), False
+
+    if spec.aging_kind == "pace":
         data = _load_json_dict(record.body)
         if data is None:
-            return record.body, record.etag, True
+            return record.body, record.etag, age_s > spec.stale_after_s
+        if age_s <= spec.stale_after_s:
+            if not _age_stored_pace(data, now):
+                return record.body, record.etag, False
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), False
         data["age_s"] = round(age_s, 1)
         data["state"] = "stale"
         data["reason"] = "stale_reading"
@@ -1746,6 +1838,7 @@ def _apply_dynamic_aging(
                     projected_unused_pct=None,
                     runs_out_at=None,
                     runs_out_before_reset_s=None,
+                    forecast="no forecast: the reading is too old",
                     resets_at=None,
                     resets_in_s=None,
                     target_at=None,
@@ -2056,6 +2149,9 @@ class SnapshotServeMiddleware:
             )
         else:
             extra_options = {**options, "trusted": is_trusted}
+            if spec.aging_kind == "monitor_brief":
+                decided = reader.current_visibility()  # None: GitHub confirms nothing now, so no title is served
+                extra_options["confirmed_public"] = decided.confirmed if decided is not None else frozenset()
             injected_telemetry = False
             if spec.aging_kind == "orient":
                 orient_telemetry = await _resolve_orient_session_telemetry(request)

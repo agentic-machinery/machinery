@@ -306,6 +306,34 @@ def test_broker_starts_either_seat_of_a_resolved_pair(author, monkeypatch, capsy
     assert started == [(pair[seat][1], "claude-opus-5-6")]
 
 
+@pytest.mark.parametrize("account", ["gemini-a", "gemini-b"])
+@pytest.mark.parametrize("asked", ["same", "other", "none"])
+def test_a_worker_starts_the_seat_that_bills_the_named_gemini_account(author, monkeypatch, capsys, account, asked):
+    """Defect class (#3162): the resolver offers a worker Neon on a Gemini account's credit, and the relay drops or
+    refuses the account, or starts the review on another account than the resolver chose."""
+    seat = ["--agent", "opencode", "--model", "gemini-4-neon-high", "--effort", "high"]
+    author.resolution["selected"]["invocation"] = " ".join(["dispatch", *seat, "--provider", account])
+    monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/broker.sock")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+
+    def broker(verb, fields, *, path):
+        code = _host_request(monkeypatch, verb, fields)
+        captured = capsys.readouterr()
+        return {"returncode": code, "stdout": captured.out, "stderr": captured.err}
+
+    started = []
+    monkeypatch.setattr(write_boundary, "broker_call", broker)
+    monkeypatch.setattr(cli, "_dispatch", lambda args, _submission=None: started.append((args.agent, args.provider)) or 0)
+    provider = {"same": account, "other": "gemini-b" if account == "gemini-a" else "gemini-a", "none": None}[asked]
+    code = cli.main(["dispatch", *seat, *(["--provider", provider] if provider else []), "--worktree", "--mode", "read-only",
+                     "--require-review-verdict", "--review-profile", "infra", "--risk", "critical", "--repo", "machinery",
+                     "--pr", "17", "--branch", BRANCH, "--pinned-head", HEAD, "--task-id", CHILD,
+                     "--prompt-file", str(author.brief)])
+    assert (code, started) == ((0, [("opencode", account)]) if asked == "same" else (3, []))
+    if asked != "same":
+        assert "relay_review_route_changed" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("defect", "reason"), [
     ("foreign", "relay_review_branch_mismatch"), ("moved", "relay_review_head_moved"),
     ("other-pr", "relay_review_pr_mismatch"),

@@ -14,11 +14,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import urlencode
 
 # A checkout that tracks DESCRIPTOR is enrolled in the installed agent deployment; STATE is its ownership manifest.
@@ -37,7 +39,7 @@ from lu_machinery.common.repo_root import (
     repos_root,
     state_root,
 )
-from lu_machinery.common.task_scratch import TaskScratchError, allocate
+from lu_machinery.common.task_scratch import TaskScratchError, allocate, ensure_scratch_root
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import site_deps
 from lu_machinery.dispatcher.types import TaskSpec
@@ -1591,9 +1593,27 @@ def _delivery_prs(record: dict, repo: str) -> list[int]:
     return sorted(numbers)
 
 
+def _commit_pull_candidates(repo: str, commit_sha: str, seen: set[int]) -> Iterator[int]:
+    # --slurp keeps every page on the client's conditional path: without it a page that is not
+    # a list is re-sent as a native gh read, which is never conditional.
+    listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{commit_sha}/pulls", missing_commit=True)
+    pages = json_depth.loads(listed or "[]", max_depth=512)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise ValueError("commit pull-request listing has unexpected shape")
+    for pr in (pr for page in pages for pr in page):
+        if not isinstance(pr, dict):
+            raise ValueError("commit pull-request row has unexpected shape")
+        candidate = pr.get("number")
+        if type(candidate) is not int or candidate <= 0:
+            raise ValueError("commit pull-request row has invalid number")
+        if candidate not in seen and _same_repo_pr(pr, repo):
+            seen.add(candidate)
+            yield candidate
+
+
 def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
     """Try recorded-branch candidates before exact-head association; neither is attribution by itself."""
-    seen = set()
+    seen: set[int] = set()
     for number in _delivery_prs(record, repo):
         seen.add(number)
         yield number
@@ -1602,22 +1622,19 @@ def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
     # merged PR can share that starting head. A branch candidate still needs a task trailer,
     # acceptance, or an unchanged exit head on the recorded publish branch.
     commits = record.get("commits_ahead")
+    queried_head: str | None = None
     if head and type(commits) is int and commits > 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
-        # --slurp keeps every page on the client's conditional path: without it a page that is not
-        # a list is re-sent as a native gh read, which is never conditional.
-        listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{head}/pulls", missing_commit=True)
-        pages = json_depth.loads(listed or "[]", max_depth=512)
-        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
-            raise ValueError("commit pull-request listing has unexpected shape")
-        for pr in (pr for page in pages for pr in page):
-            if not isinstance(pr, dict):
-                raise ValueError("commit pull-request row has unexpected shape")
-            candidate = pr.get("number")
-            if type(candidate) is not int or candidate <= 0:
-                raise ValueError("commit pull-request row has invalid number")
-            if candidate not in seen and _same_repo_pr(pr, repo):
-                seen.add(candidate)
-                yield candidate
+        queried_head = head
+        yield from _commit_pull_candidates(repo, head, seen)
+    merged_tip = record.get("placement_merged_tip")
+    start = record.get("worktree_start_sha", record.get("worktree_base_sha"))
+    if (
+        isinstance(merged_tip, str)
+        and merged_tip != start
+        and merged_tip != queried_head
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_tip)
+    ):
+        yield from _commit_pull_candidates(repo, merged_tip, seen)
 
 
 _DEFAULT_BRANCH = re.compile(r"ref: refs/heads/([^\r\n\t ]+)\tHEAD")
@@ -1708,6 +1725,14 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
         strong_delivery = False
         snapshot = record.get("head_sha")
         start = record.get("worktree_start_sha", record["worktree_base_sha"])
+        merged_tip = record.get("placement_merged_tip")
+        if (
+            (snapshot is None or snapshot == start)
+            and isinstance(merged_tip, str)
+            and merged_tip != start
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_tip)
+        ):
+            snapshot = merged_tip
         # A reset to an ancestor can have zero commits ahead while leaving unpublished work.
         snapshot_covered = snapshot is not None and snapshot == start
         branches = {record["worktree_branch"], record.get("publish_branch")} - {None}
@@ -1796,6 +1821,130 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
         # The refusal remains fail-closed, but a later investigation can distinguish an empty lookup
         # from an exception. Exception text can contain credentials or private paths, so keep only its type.
         record["merged_delivery_lookup"] = f"error:{type(exc).__name__}"
+        return None
+    return None
+
+
+def open_scoped_pr_delivery(record: dict) -> dict | None:
+    """Verify open ``--pr-scope`` PRs that carry this task's published ``X-Agent`` commits (#3167).
+
+    Only considers explicit positive-integer PR numbers granted in ``record['pr_scope']`` (never
+    ``'all'``), only when the task exited with a clean worktree at its start head and no unpushed
+    branch commits, and only when pre-start remote tips (``task_start_remote_refs`` or
+    ``ownership.given_prs``) establish a verified baseline. Fails closed for the whole delivery if
+    any scoped PR is not OPEN, is a fork, targets an unaccepted base, does not advertise its
+    ``headRefOid`` on the canonical remote, or has unattributed post-start commits. Walks every
+    commit above ``upstream``, ``start``, and the verified pre-start bases through
+    ``ownership.delivered_paths`` (whether or not a commit carries an ``X-Agent`` trailer) so
+    no post-start edit can escape ``owned_paths``.
+    """
+    from lu_machinery.dispatcher import ownership
+
+    if record.get("mode") != "workspace-write" or record.get("worktree_dirty_on_exit") is not False:
+        return None
+    raw_scope = record.get("pr_scope")
+    if not isinstance(raw_scope, list) or not raw_scope:
+        return None
+    scoped_numbers = sorted({
+        int(item) for item in raw_scope
+        if isinstance(item, str) and re.fullmatch(r"[1-9][0-9]{0,8}", item)
+    })
+    if not scoped_numbers:
+        return None
+    start = record.get("worktree_start_sha", record.get("worktree_base_sha"))
+    if (
+        not isinstance(start, str)
+        or not _OBJECT_NAME.fullmatch(start)
+        or record.get("head_sha") != start
+        or (record.get("commits_ahead") or 0) != 0
+    ):
+        return None
+    agent = record.get("agent")
+    task_id = record.get("task_id")
+    if not isinstance(agent, str) or not agent or not isinstance(task_id, str) or not task_id:
+        return None
+    raw_start_refs = record.get("task_start_remote_refs")
+    pre_start_tips: set[str] = {
+        sha for sha in (raw_start_refs if isinstance(raw_start_refs, list) else ())
+        if isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha)
+    }
+    if not pre_start_tips:
+        pre_start_tips.update(
+            head for head in ownership.inherited_heads(record)
+            if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
+        )
+    if not pre_start_tips:
+        return None
+    trailer_re = rf"^X-Agent:[[:space:]]+{re.escape(agent)}/{re.escape(task_id)}[[:space:]]*$"
+    try:
+        repo, base = _repo_and_base(record)
+        if repo is None:
+            return None
+        default_branch, default_tip = remote_default(record)
+        if not _OBJECT_NAME.fullmatch(default_tip):
+            return None
+
+        deliveries: list[dict[str, Any]] = []
+        paths: set[str] = set()
+        for number in scoped_numbers:
+            pr = json_depth.loads(_gh(
+                "pr", "view", str(number), "--repo", repo, "--json",
+                "state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            ), max_depth=512)  # not-a-parameter: JSON depth bound matching sibling gh parsers
+            if (
+                not isinstance(pr, dict)
+                or pr.get("state") != "OPEN"
+                or pr.get("isCrossRepository")
+                or not isinstance(pr.get("baseRefName"), str)
+                or pr["baseRefName"] not in (base, default_branch)
+            ):
+                return None
+            pr_head = pr.get("headRefOid")
+            head_ref = pr.get("headRefName")
+            if (
+                not isinstance(pr_head, str)
+                or not _OBJECT_NAME.fullmatch(pr_head)
+                or not isinstance(head_ref, str)
+                or not head_ref
+            ):
+                return None
+            advertised_tip, _ = _canonical_publication(record, f"refs/heads/{head_ref}", pr_head)
+            if advertised_tip != pr_head:
+                return None
+            with ownership_git(record, head=pr_head) as run:
+                shallow = ("--unshallow",) if run("rev-parse", "--is-shallow-repository") == "true" else ()
+                _ownership_fetch(run, record, *shallow, "--", "origin", default_tip, phase="scoped-upstream")
+                if run("rev-parse", "--is-shallow-repository") != "false":
+                    return None
+                upstream = run("rev-parse", "--verify", f"{default_tip}^{{commit}}")
+                if pr_head in pre_start_tips:
+                    continue
+                walked = set(run("rev-list", pr_head, "--not", upstream, start).split())
+                if not walked:
+                    continue
+                other_bases = sorted(pre_start_tips.intersection(walked))
+                new_commits = run("rev-list", pr_head, "--not", upstream, start, *other_bases).split()
+                if not new_commits:
+                    continue
+                attributed = run(
+                    "rev-list", "--extended-regexp", f"--grep={trailer_re}",
+                    pr_head, "--not", upstream, start, *other_bases,
+                ).split()
+                if not attributed:
+                    return None
+                paths.update(ownership.delivered_paths(
+                    run, pr_head, upstream, start,
+                    commits_expected=True, other_bases=other_bases, record=record,
+                ))
+            deliveries.append({"repo": repo, "number": number, "head_sha": pr_head, "branch": head_ref})
+        if deliveries:
+            return {
+                "repo": deliveries[0]["repo"],
+                "number": deliveries[0]["number"],
+                "pull_requests": deliveries,
+                "paths": sorted(paths - {""}),
+            }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
         return None
     return None
 
@@ -2197,6 +2346,304 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
     return common, pr is not None
 
 
+PLACED_UNFINISHED_REF = "refs/placed/unfinished"
+PLACED_UNFINISHED_TRAILER = "X-Placed-Unfinished: true"
+
+_RECOVERY_PRIVATE_COMPONENT = re.compile(
+    r"\.git|\.gitconfig|\.env.*|.*\.env|\.?secrets?(\..*)?|\.ssh|\.gnupg|\.aws|\.docker|\.kube|\.netrc"
+    r"|\.npmrc|\.pypirc|\.mcp\.json|\.git-credentials|\.?credentials(\..*)?|id_(rsa|dsa|ecdsa|ed25519)(\..*)?"
+    r"|.*\.(pem|key|p12|pfx|jks|keystore|kdbx|gpg|asc)|auth\.json",
+    re.IGNORECASE,
+)
+_RECOVERY_SECRET_CONTENT = re.compile(
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}"
+    rb"|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})"
+)
+
+
+class PlacedRecoveryError(RuntimeError):
+    """Creating a recovery bundle for a placed write run failed or exceeded bounds."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+def _is_recovery_private_path(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    return not parts or any(part in {"", ".", ".."} or _RECOVERY_PRIVATE_COMPONENT.fullmatch(part) for part in parts)
+
+
+def _uncommitted_porcelain_paths(output: bytes) -> tuple[list[str], list[str]]:
+    """Return ``(tracked_paths, untracked_paths)`` from ``git status --porcelain -z`` bytes.
+
+    For renames/copies both the destination and source path are included in ``tracked_paths`` so the
+    temporary index records the removal of the old path alongside the new file.
+    """
+    fields = iter(output.split(b"\0"))
+    tracked: list[str] = []
+    untracked: list[str] = []
+    for field in fields:
+        if not field or len(field) < 4:
+            continue
+        if field.startswith(b"?? "):
+            untracked.append(os.fsdecode(field[3:]))
+            continue
+        tracked.append(os.fsdecode(field[3:]))
+        if b"R" in field[:2] or b"C" in field[:2]:
+            source = next(fields, None)
+            if source:
+                tracked.append(os.fsdecode(source))
+    return list(dict.fromkeys(tracked)), list(dict.fromkeys(untracked))
+
+
+def _ignored_subset(worktree: Path, paths: list[str]) -> set[str]:
+    """Paths among ``paths`` matched by Git ignore rules, never copied into a recovery bundle."""
+    if not paths:
+        return set()
+    try:
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [GIT_BINARY or "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-C", str(worktree), "check-ignore", "-z", "--stdin"],
+            input=b"\0".join(os.fsencode(path) for path in paths) + b"\0",
+            capture_output=True,
+            check=False,
+            timeout=VERIFICATION_FETCH_TIMEOUT,
+            env={**sanitized_git_env(strip_config_injection=True), "GIT_CONFIG_GLOBAL": os.devnull,
+                 "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
+    if proc.returncode not in (0, 1):
+        raise PlacedRecoveryError("placement_recovery_failed", "check-ignore failed")
+    return {os.fsdecode(item) for item in proc.stdout.split(b"\0") if item}
+
+
+def _bundle_heads(tree: Path, bundle: Path) -> list[tuple[str, str]]:
+    """Return ``[(oid, refname), ...]`` listed by ``git bundle list-heads``."""
+    raw = _verification_git(tree, "bundle", "list-heads", str(bundle), timeout=VERIFICATION_FETCH_TIMEOUT)
+    heads: list[tuple[str, str]] = []
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not _OBJECT_NAME.fullmatch(parts[0]):
+            raise PlacedLandingRefused("placement_landing_refused:bundle_heads")
+        heads.append((parts[0], parts[1]))
+    return heads
+
+
+def bundle_has_head(tree: Path, bundle_bytes: bytes) -> bool:
+    """Whether a placed bundle carries a real ``HEAD`` commit ref (not only ``refs/placed/unfinished``)."""
+    with tempfile.NamedTemporaryFile(dir=ensure_scratch_root(), suffix=".bundle") as stream:
+        stream.write(bundle_bytes)
+        stream.flush()
+        try:
+            heads = _bundle_heads(tree, Path(stream.name))
+        except (PlacedLandingRefused, OSError, ValueError, subprocess.SubprocessError):
+            return False
+    return any(ref == "HEAD" for _, ref in heads)
+
+
+def bundle_placed_work(
+    worktree: Path,
+    start: str,
+    bundle: Path,
+    *,
+    max_bytes: int,
+    include_unfinished: bool = True,
+) -> dict[str, Any]:
+    """Bundle a placed write run's commits and (optionally) non-ignored uncommitted files.
+
+    Uncommitted files travel as one extra commit on ``refs/placed/unfinished`` (marked with
+    ``X-Placed-Unfinished: true``) built in a temporary index so the checkout's ``HEAD``, index
+    and working tree are never modified. Private/credential paths, secret contents and ignored
+    files are excluded. Exceeding ``max_bytes`` raises ``PlacedRecoveryError("placement_recovery_too_large")``.
+    """
+    if max_bytes <= 0:
+        raise PlacedRecoveryError("placement_recovery_too_large", "invalid recovery budget")
+    try:
+        head = _verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
+        status_bytes = execution_safe_git(
+            ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+            cwd=worktree,
+            capture_output=True,
+            check=True,
+            stat_integrity=True,
+            text=False,
+            timeout=VERIFICATION_FETCH_TIMEOUT,
+        ).stdout
+        changed_lines, untracked_raw = _porcelain(status_bytes)
+        tracked_paths, untracked_paths = _uncommitted_porcelain_paths(status_bytes)
+        hidden = list(_hidden_paths(worktree))
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
+
+    has_commits = head != start
+    dirty = bool(changed_lines or untracked_raw or hidden)
+    untracked_only = bool(untracked_raw) and not changed_lines and not hidden
+
+    unbundled_count = len(hidden)  # hidden (assume-unchanged / skip-worktree) edits are never staged
+    to_stage: list[tuple[str, str | None, bytes | None]] = []  # (rel_path, git_mode_or_None_for_delete, content_bytes)
+    if include_unfinished and (tracked_paths or untracked_paths):
+        ignored = _ignored_subset(worktree, untracked_paths)
+        candidates = list(dict.fromkeys([*tracked_paths, *(p for p in untracked_paths if p not in ignored)]))
+        total_bytes = 0
+        worktree_root = worktree.resolve()
+        for rel in candidates:
+            if _is_recovery_private_path(rel):
+                unbundled_count += 1
+                continue
+            target = worktree_root / rel
+            try:
+                resolved_parent = target.parent.resolve()
+                if resolved_parent != worktree_root and worktree_root not in resolved_parent.parents:
+                    unbundled_count += 1
+                    continue
+                info = os.lstat(target)
+            except FileNotFoundError:
+                to_stage.append((rel, None, None))
+                continue
+            except OSError as exc:
+                raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
+            if stat.S_ISDIR(info.st_mode):
+                unbundled_count += 1  # nested repository / submodule / dir replacing file stays unbundled
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    link_bytes = os.fsencode(os.readlink(target))
+                except OSError as exc:
+                    raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
+                if _RECOVERY_SECRET_CONTENT.search(link_bytes):
+                    unbundled_count += 1
+                    continue
+                total_bytes += len(link_bytes)
+                if total_bytes > max_bytes:
+                    raise PlacedRecoveryError("placement_recovery_too_large")
+                to_stage.append((rel, "120000", link_bytes))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                unbundled_count += 1
+                continue
+            if total_bytes + info.st_size > max_bytes:
+                raise PlacedRecoveryError("placement_recovery_too_large")
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    opened = os.fstat(fd)
+                    if not stat.S_ISREG(opened.st_mode) or total_bytes + opened.st_size > max_bytes:
+                        raise PlacedRecoveryError("placement_recovery_too_large")
+                    data = os.fdopen(fd, "rb").read(max_bytes - total_bytes + 1)
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+            except PlacedRecoveryError:
+                raise
+            except OSError as exc:
+                raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
+            if total_bytes + len(data) > max_bytes:
+                raise PlacedRecoveryError("placement_recovery_too_large")
+            if _RECOVERY_SECRET_CONTENT.search(data):
+                unbundled_count += 1
+                continue
+            total_bytes += len(data)
+            mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
+            to_stage.append((rel, mode, data))
+
+    has_unfinished = False
+    unfinished_oid: str | None = None
+    refs: list[str] = ["HEAD"] if has_commits else []
+    tmp_bundle = bundle.with_name(f".{bundle.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        if to_stage:
+            with tempfile.TemporaryDirectory(prefix="lu-placed-recovery-") as idx_dir:
+                idx_env = {
+                    **sanitized_git_env(strip_config_injection=True),
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_INDEX_FILE": str(Path(idx_dir) / "index"),
+                    "GIT_AUTHOR_NAME": "Placed Recovery",
+                    "GIT_AUTHOR_EMAIL": "placed-recovery@local.invalid",  # not-a-parameter: synthetic commit author for unfinished recovery bundle
+                    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+0000",
+                    "GIT_COMMITTER_NAME": "Placed Recovery",
+                    "GIT_COMMITTER_EMAIL": "placed-recovery@local.invalid",  # not-a-parameter: synthetic commit committer for unfinished recovery bundle
+                    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000",
+                }
+                git_bin = GIT_BINARY or "git"
+
+                def idx_git(*args: str, stdin_bytes: bytes | None = None) -> bytes:
+                    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                        [git_bin, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                         "-C", str(worktree), *args],
+                        input=stdin_bytes,
+                        capture_output=True,
+                        check=True,
+                        timeout=VERIFICATION_FETCH_TIMEOUT,
+                        env=idx_env,
+                    ).stdout
+
+                idx_git("read-tree", head)
+                del_paths = [stage_rel for stage_rel, stage_mode, _ in to_stage if stage_mode is None]
+                if del_paths:
+                    idx_git("update-index", "--force-remove", "-z", "--stdin",
+                            stdin_bytes=b"\0".join(os.fsencode(p) for p in del_paths) + b"\0")
+                for stage_rel, stage_mode, stage_data in to_stage:
+                    if stage_mode is None or stage_data is None:
+                        continue
+                    blob_oid = idx_git("hash-object", "-w", "--no-filters", "--stdin",
+                                       stdin_bytes=stage_data).decode("ascii").strip()
+                    idx_git("update-index", "--add", "--cacheinfo", f"{stage_mode},{blob_oid},{stage_rel}")
+                tree_oid = idx_git("write-tree").decode("ascii").strip()
+                head_tree = _verification_git(worktree, "rev-parse", "--verify", f"{head}^{{tree}}")
+                if tree_oid != head_tree:
+                    msg = f"WIP(placed-unfinished): uncommitted files from placed run\n\n{PLACED_UNFINISHED_TRAILER}\n"
+                    unfinished_oid = idx_git("commit-tree", tree_oid, "-p", head, stdin_bytes=msg.encode("utf-8")).decode("ascii").strip()
+                    has_unfinished = True
+                    refs.append(PLACED_UNFINISHED_REF)
+
+        if not refs:
+            return {
+                "bundled": False,
+                "has_commits": has_commits,
+                "has_unfinished": False,
+                "dirty": dirty,
+                "untracked_only": untracked_only,
+                "unbundled_count": unbundled_count,
+                "unfinished_count": 0,
+            }
+
+        if unfinished_oid is not None:
+            _verification_git(worktree, "update-ref", PLACED_UNFINISHED_REF, unfinished_oid)
+        try:
+            _verification_git(worktree, "bundle", "create", "--quiet", str(tmp_bundle), *refs, f"^{start}",
+                              timeout=VERIFICATION_FETCH_TIMEOUT)
+        finally:
+            if unfinished_oid is not None:
+                with suppress(OSError, ValueError, subprocess.SubprocessError):
+                    _verification_git(worktree, "update-ref", "-d", PLACED_UNFINISHED_REF)
+
+        if tmp_bundle.stat().st_size > max_bytes:
+            raise PlacedRecoveryError("placement_recovery_too_large")
+        with tmp_bundle.open("rb") as stream:
+            os.fsync(stream.fileno())
+        os.replace(tmp_bundle, bundle)
+    except PlacedRecoveryError:
+        tmp_bundle.unlink(missing_ok=True)
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        tmp_bundle.unlink(missing_ok=True)
+        raise PlacedRecoveryError("placement_recovery_failed", type(exc).__name__) from exc
+
+    return {
+        "bundled": True,
+        "has_commits": has_commits,
+        "has_unfinished": has_unfinished,
+        "dirty": dirty,
+        "untracked_only": untracked_only,
+        "unbundled_count": unbundled_count,
+        "unfinished_count": len(to_stage) if has_unfinished else 0,
+    }
+
+
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
                         refuse_paths: Callable[[list[str]], str | None]) -> str:
     """Land a placed write run's commits on its task branch, then fast-forward its worktree; return the commit.
@@ -2251,16 +2698,21 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             raise refuse("origin")
         if run("rev-parse", "--verify", "HEAD^{commit}") != start or run("status", "--porcelain", "--untracked-files=all"):
             raise refuse("tree_moved")
-        heads = [line.split() for line in run("bundle", "list-heads", str(bundle)).splitlines()]
-        if (len(heads) != 1 or len(heads[0]) != 2 or heads[0][1] != "HEAD"
-                or not _OBJECT_NAME.fullmatch(heads[0][0]) or heads[0][0] == start):
+        heads = _bundle_heads(tree, bundle)
+        head_map = {ref: oid for oid, ref in heads}
+        if (len(head_map) != len(heads) or not (set(head_map) <= {"HEAD", PLACED_UNFINISHED_REF})
+                or "HEAD" not in head_map or head_map["HEAD"] == start):
             raise refuse("bundle_heads")
-        tip = heads[0][0]
+        tip = head_map["HEAD"]
         run("-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(bundle), "HEAD")
         try:
             run("merge-base", "--is-ancestor", start, tip)
         except subprocess.CalledProcessError:
             raise refuse("not_descendant") from None
+        # Unfinished recovery commits carry X-Placed-Unfinished and must never land or be pushed.
+        commit_bodies = run("log", "--format=%B", tip, "--not", start, strip=False)
+        if PLACED_UNFINISHED_TRAILER in commit_bodies:
+            raise refuse("unfinished_commit")
         held = advertised()
         # The worker may have pushed this tip to a pull request main gave it: that is the publication, not a second
         # branch. Once merged, its branch may be gone; ``_placed_upstream`` then checks the merged pull request.

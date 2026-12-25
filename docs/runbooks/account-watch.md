@@ -101,3 +101,60 @@ role, model and share.
 
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
+
+## Codex sign-ins
+
+The provider accepts a Codex renewal key once. If a run uses it and the renewed login is not saved, the account is
+signed out. So dispatched runs cannot renew (`codex_accounts.NO_RENEWAL_ENV`), and one command per server does it.
+A timer runs it every ten minutes as the user who owns the logins, on every server that has one:
+
+```bash
+.venv/bin/python -m lu_machinery.agent_runtime.codex_accounts renew
+```
+
+It must be a system unit with `User=`: the alerts for failed units (`SystemdUnitFailed`, on other servers
+`RemoteHostSystemdUnitFailed`) watch system units only. The unit needs access to the provider and to the account's Codex
+home. A renewal that is cut off can lose the login. So a stop must wait for it: set `KillSignal=SIGCONT`, which ends
+nothing, and a stop timeout of at least six minutes.
+
+- **Renewal.** A login lasts ten days and is renewed when seven are left. Codex renews a copy in a new private folder
+  `.login-renewal-*` in the account's Codex home, and the result replaces `auth.json` only when it is the same login with
+  newer tokens. The key is sent only right after the provider answered a check, so an outage just means another try in ten
+  minutes. `.login-renewal.json` names the key by a checksum, the folder and the process, so the next run saves what a
+  killed one left.
+- **Unknown outcome.** If the key was sent and no new login came back, the key may be spent. It is not sent again until
+  the last day of the login, because a second use could end the login that still works.
+- **Exit code.** The command ends with 1, and so the unit fails, when a renewal failed or has an unknown outcome, when it
+  is a day late, or when a login has ended, is missing, damaged or refused. An outage alone is no error in the first day.
+  The output names each account with its end, the state of the login (`code`) and of the renewal (`renewal`).
+- **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew. Main's
+  Monitor does it about every ten minutes for main's own logins, and the command above for those of its server. Checks and
+  renewals of one login take turns. The answer is kept in `.login-proof.json` beside the login and counts only for exactly
+  that file. Codex runs on a copy of the login in a new private folder `.login-check-*`, also there, without the settings
+  of that home. The folder is removed right after the check.
+- **Folders that stay.** Only a folder that this code made is ever removed. A killed check, or a renewal that was killed
+  before it wrote its record, leaves its folder. It can be deleted by hand while the login works.
+- **Page.** A login is signed in only when the provider accepted it. An ended one, a missing one and one that the
+  provider refused (401 or 403) are signed out. A check without an answer (network, time limit) is "unknown". Every
+  login shows the end that it names itself, also after that end.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `codex_account_login_expired` | The login ended, and no renewal was saved | Check the timer, run the command once. If that fails, sign in again |
+| `codex_account_login_rejected` | The provider refuses the login | Sign in again |
+| `codex_account_not_logged_in` | There is no login file | Sign in |
+| `codex_account_login_unreadable` | The login file is damaged, or not private | Compare its owner and mode (`0600`), then sign in again |
+| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing, or the disk is full | Fix the cause |
+| `codex_account_renewal_failed` | The renewal could not start, or its record or folder cannot be read | Check the disk and the rights of `.login-renewal.json` and the folder it names, then run the command again. If the record is damaged, sign in again and delete it |
+| `codex_account_renewal_unknown` | The key was sent and no new login came back | Sign in again before the login ends. Until then it still works |
+| `codex_account_renewal_refused` | The new login does not have the shape of the old one | It stays in the folder that `.login-renewal.json` names. Compare the field names, then sign in again |
+| `codex_account_renewal_busy` | The Codex of a killed renewal still runs | Nothing: the next run goes on |
+
+A new sign-in clears the state. Sign in under the login's lock, so that no renewal overlaps, and run the command above
+right after it. For account a:
+
+```bash
+flock ~/.codex codex login
+```
+
+For account b, put its Codex home in place of `~/.codex` and set `CODEX_HOME` to it.

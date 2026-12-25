@@ -57,6 +57,11 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
         replacement["glm_routes"]["glmcc_alias"] = new_id
     raw["models"][new_id] = replacement
     raw["seats"][seat]["model_id"] = new_id
+    if seat == "google_bounded":
+        # The Gemini API seats stand in for this one (#3162): the catalog refuses to let their models part.
+        with pytest.raises(ModelCatalogError, match="must reference a primary transport of the same model"):
+            validate_catalog(raw)
+        raw["seats"]["google_api_credit"]["model_id"] = new_id
     if seat == "anthropic_authority":
         with pytest.raises(ModelCatalogError, match="not an eligible Ukrainian review route|only Anthropic Ukrainian reviewer"):
             validate_catalog(raw)

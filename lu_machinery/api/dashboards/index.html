@@ -32,6 +32,16 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
+  <section class="brief-section wide" id="brief-running" aria-labelledby="brief-running-title">
+    <h2 id="brief-running-title">Working now <span class="age" id="brief-running-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
+    <p id="brief-running-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-running-content">Loading…</div>
+  </section>
+  <section class="brief-section wide" id="brief-ended" aria-labelledby="brief-ended-title">
+    <h2 id="brief-ended-title">Finished and failed <span class="age" id="brief-ended-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
+    <p id="brief-ended-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-ended-content">Loading…</div>
+  </section>
   <section class="brief-section" id="brief-blocked" aria-labelledby="brief-blocked-title">
     <h2 id="brief-blocked-title">Blocked <span class="age" id="brief-blocked-age"></span> <a class="more" href="/projects">Projects →</a></h2>
     <p id="brief-blocked-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -106,7 +116,7 @@
 const {
   escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, relative, ageSpan, validPct, table, td, text, unknown, chip,
   clockUtc, displayAgent, poolDisplayLabel, ciLabel, fetchJson, snapshotClockStamp, panelFreshness, panelBoundSeconds,
-  plainHeadingAge, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError,
+  plainHeadingAge, PLAN_PROBLEMS, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError, taskAccountPool,
 } = Machinery;
 
 const BRIEF_URL = "/api/monitor/brief/v1";
@@ -136,6 +146,9 @@ function safeHref(value) {
 
 function briefElapsedSeconds(reading, now = Date.now()) {
   if (!reading) return 0;
+  // The server may send an old brief again; only its header says how old it was then.
+  const servedS = Number(reading.ageHeader ?? 0);
+  if (!Number.isFinite(servedS)) return null;
   let elapsed = 0;
   if (typeof reading.receivedMono === "number") {
     if (!Number.isFinite(reading.receivedMono)) return null;
@@ -148,7 +161,7 @@ function briefElapsedSeconds(reading, now = Date.now()) {
   const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
     ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
   reading._heldElapsedS = held;
-  return held;
+  return Math.max(0, servedS) + held;
 }
 
 function sourceFreshness(section, elapsedS) {
@@ -203,6 +216,125 @@ function sectionMetaFooter(section, st, moreHtml = "") {
     + `<span class="brief-meta"><span class="brief-tag ${tagCls}">${tagLabel}</span> ${src} · <span data-brief-age>${escapeHtml(age)}</span></span></div>`;
 }
 
+const WORK_STATES = {
+  working: {cls: "ok", label: "Working"},
+  in_review: {cls: "ok", label: "In review"},
+  starting: {cls: "", label: "Starting"},
+  waiting: {cls: "warn", label: "Waiting"},
+  waiting_gone: {cls: "bad", label: "Start gone"},
+  gone: {cls: "bad", label: "Process gone"},
+};
+const WAIT_REASONS = {
+  load: "the server is busy", load_above_aim: "the server is busy", load_unknown: "the server's load is unknown",
+  host_memory: "the server is short of memory", memory_pressure: "the server is short of memory",
+  memory_pressure_high: "the server is short of memory", below_memory_floor: "the server is short of memory",
+  pressure_unknown: "the server's memory is unknown", worker_memory_pool: "the workers' memory is used up",
+  does_not_fit: "it does not fit on the server now", write_workers: "all places for writers are taken",
+  test_slots: "all test places are taken", queue_order: "earlier starts go first",
+  subscription_pace: "its subscription is not due yet", subscription: "its subscription has no room",
+  allowance: "its subscription has no room", release_pause: "a release is running", disk: "the disk is full",
+};
+
+// An OpenCode run names the API endpoint it pays through; without one its account is not known.
+const ENDPOINT_ACCOUNTS = {
+  "openai-a": "OpenAI API a", "openai-b": "OpenAI API b", "gemini-a": "Gemini API a", "gemini-b": "Gemini API b",
+};
+
+function waitReason(limits) {
+  const reasons = (Array.isArray(limits) ? limits : [])
+    .map(code => Object.hasOwn(WAIT_REASONS, code) ? WAIT_REASONS[code] : String(code).replaceAll("_", " "));
+  return [...new Set(reasons)].join(", ") || "reason unknown";
+}
+
+const queuedStart = item => item.state === "waiting" || item.state === "waiting_gone";
+
+function workName(item) {
+  const title = item.private ? "Private work" : item.title;
+  return title ? escapeHtml(title)
+    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "No title recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
+}
+
+const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
+const workAccount = item => item.agent === "opencode" ? ENDPOINT_ACCOUNTS[item.endpoint] : taskAccountPool(item);
+
+function runningRow(item, elapsedS) {
+  const state = Object.hasOwn(WORK_STATES, item.state) ? WORK_STATES[item.state] : {cls: "warn", label: "State unknown"};
+  const name = workName(item);
+  const age = typeof item.age_s === "number" && elapsedS !== null ? span(item.age_s + elapsedS) : null;
+  const waits = queuedStart(item);
+  const account = workAccount(item);
+  const facts = [
+    known(item.project, "project"), known(item.observed_model || item.model, "model"),
+    waits ? "account not recorded yet" : known(account, "account"),
+    waits && !item.server ? "any server" : known(item.server, "server"),
+  ];
+  const depth = Number.isInteger(item.depth) ? Math.min(Math.max(item.depth, 0), 3) : 0;
+  return `<li class="run-row" data-depth="${depth}" data-state="${escapeHtml(item.state)}">`
+    + `<span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
+    + `<span class="run-title">${depth ? '<span class="visually-hidden">Helper: </span>' : ""}${name}`
+    + (waits ? ` <span class="brief-who">(${escapeHtml(waitReason(item.limits))})</span>` : "") + "</span>"
+    + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
+    + `<span class="run-age">${age ? `${waits ? "waits " : ""}${escapeHtml(age)}` : '<span class="warn">time unknown</span>'}</span></li>`;
+}
+
+function renderBriefRunning(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  const items = Array.isArray(section?.items) ? section.items : [];
+  if (st.state === "unknown") {
+    return `<p class="warn">Unknown who is working: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
+      + sectionMetaFooter(section, st);
+  }
+  const unseen = Array.isArray(section.unseen_servers) ? section.unseen_servers : [];
+  const missing = section.reason === "other_servers_own_tasks_unknown"
+    ? `tasks that ${unseen.join(" and ")} started itself are not known` : plainReason(st.reason) || "some task records could not be read";
+  const notes = st.state === "partial" ? `<p class="warn">Not complete: ${escapeHtml(missing)}.</p>` : "";
+  const others = Array.isArray(section.other_servers) ? section.other_servers : [];
+  const perServer = new Map();
+  for (const item of items) {
+    if (!queuedStart(item) && item.state !== "gone") perServer.set(item.server || "unknown server", (perServer.get(item.server || "unknown server") || 0) + 1);
+  }
+  const where = [...perServer].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, count]) => `${count} on ${name}`).join(", ");
+  const waiting = typeof section.waiting === "number" ? section.waiting : null;
+  const lead = st.state === "stale" ? '<span class="warn">Unknown who is working now. Last seen:</span> ' : st.state === "partial" ? "At least " : "";
+  const count = `<p class="run-count">${lead}<strong>${section.total}</strong> ${section.total === 1 ? "agent" : "agents"} running${where ? `: ${escapeHtml(where)}` : ""}`
+    + `${waiting ? ` · <strong>${waiting}</strong> waiting to start` : waiting === null ? ' · <span class="warn">queue unknown</span>' : ""}</p>`;
+  const elapsedS = briefElapsedSeconds(reading, now);
+  return notes + count
+    + (items.length ? `<ul class="run-list">${items.map(item => runningRow(item, elapsedS)).join("")}</ul>` : "")
+    + (others.length ? `<p class="brief-meta">${escapeHtml(others.join(" and "))} reports no more than the name, state and age of a task it started itself, and none that still waits there.</p>` : "")
+    + sectionMetaFooter(section, st);
+}
+
+function endedRow(item) {
+  const state = {failed: {cls: "bad", label: "Failed"}, stopped: {cls: "", label: "Stopped"}, finished: {cls: "ok", label: "Finished"}}[item.result];
+  const facts = [known(item.project, "project"), known(item.observed_model || item.model, "model"), known(workAccount(item), "account")];
+  return `<li class="run-row" data-depth="0"><span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
+    + `<span class="run-title">${item.code ? `<strong>${escapeHtml(item.code.replaceAll("_", " "))}</strong>: ` : ""}${workName(item)}</span>`
+    + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
+    + `<span class="run-age">${escapeHtml(relative(item.ended_at))}</span></li>`;
+}
+
+function renderBriefEnded(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  if (st.state === "unknown") {
+    return `<p class="warn">Unknown what finished or failed: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
+      + sectionMetaFooter(section, st);
+  }
+  const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
+  const short = section.state === "partial" || section.reason === "some_task_records_unreadable";  // an old reading stays incomplete
+  const partial = short ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
+  const list = (rows, key) => {
+    const [first, rest] = [rows.slice(0, MAX_BRIEF_ITEMS), rows.slice(MAX_BRIEF_ITEMS)];
+    return (first.length ? `<ul class="run-list">${first.map(endedRow).join("")}</ul>` : "")
+      + (rest.length ? `<details class="brief-subfold" data-subfold-key="${key}"${subfoldOpenAttr(key)}><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
+  };
+  const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${short ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
+    + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
+  const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
+  return stale + partial + count + list(section.items.filter(item => item.result === "failed"), "ended-failures") + list(section.items.filter(item => item.result !== "failed"), "ended-items")
+    + elsewhere + sectionMetaFooter(section, st);
+}
+
 function renderBriefBlocked(section, reading = null, now = Date.now()) {
   const st = briefSectionState(section, reading, now);
   if (st.state === "unknown") return `<p class="muted">Unknown: ${escapeHtml(plainReason(st.reason) || "unavailable")}.</p>` + sectionMetaFooter(section, st);
@@ -244,20 +376,18 @@ function formatLimitLine(item, now) {
     const past = !item.exhausted && item.runs_out_at && toDate(item.runs_out_at) <= now;
     const when = item.exhausted ? '<strong class="bad">used up now</strong>'
       : past ? `<strong class="bad">projected out ${escapeHtml(utc(item.runs_out_at))}</strong>`
-      : `<strong class="warn">runs out ${escapeHtml(item.runs_out_at ? relative(item.runs_out_at) : "before reset")}</strong>`;
+      : `<strong class="warn">${escapeHtml(item.forecast || "runs out before reset")}</strong>`;
     const back = item.comes_back_at ? ` · resets ${escapeHtml(relative(item.comes_back_at))}` : "";
     const rt = item.routing?.state === "held" ? " · held" : item.routing?.state === "admitting" ? " · still admitting" : "";
     return `${acct} (${kind}): ${when}${back}<span class="brief-who">${escapeHtml(rt)}</span>`;
   }
   if (item.category === "unspent") {
     const cls = item.severity === "red" ? "bad" : "warn";
-    const amt = item.window === "credit" && typeof item.projected_left === "number"
-      ? `${BRIEF_NUM.format(item.projected_left)} ${item.unit || ""} unspent`
-      : typeof item.projected_left_pct === "number" ? `${item.projected_left_pct}% unspent` : "unspent projected";
+    const amt = item.forecast || "unspent projected";
     const back = item.comes_back_at ? ` · resets ${escapeHtml(relative(item.comes_back_at))}` : "";
     return `${acct} (${kind}): <strong class="${cls}">${escapeHtml(amt)}</strong>${back}`;
   }
-  return `${acct} (${kind}): <span class="brief-who">unknown (${escapeHtml(plainReason(item.reason) || "unmeasured")})</span>`;
+  return `${acct} (${kind}): <span class="brief-who">${escapeHtml(item.forecast || `unknown (${plainReason(item.reason) || "unmeasured"})`)}</span>`;
 }
 
 function renderBriefLimits(section, reading = null, now = Date.now()) {
@@ -311,49 +441,16 @@ function formatPaceLeadTime(seconds) {
   return `${Math.max(1, Math.round(seconds / 60))} min`;
 }
 
+// The server's one forecast sentence; only a used-up account and a passed run-out time say something else.
 function formatPaceProjection(acct, now = Date.now()) {
   if (!acct || typeof acct !== "object") return "unknown";
-  const status = acct.status;
-  const deadline = toDate(acct.deadline_at);
-  const early = deadline && deadline < toDate(acct.resets_at) ? formatPaceWeekdayUtc(acct.deadline_at) : "";
-  const end = early ? `the ${early} deadline` : "reset";
-  const by = early ? ` by ${early}` : "";
-  if (status === "runs_dry") {
-    if (acct.exhausted) {
-      const waitTxt = formatPaceLeadTime(acct.resets_in_s);
-      return waitTxt ? `used up now, ${waitTxt} until reset` : "used up now";
-    }
-    if (acct.runs_out_at) {
-      const runDt = toDate(acct.runs_out_at);
-      const when = formatPaceWeekdayUtc(acct.runs_out_at);
-      if (runDt && runDt.getTime() <= now) {
-        return `projected dry ${when}; awaiting reading`;
-      }
-      const before = formatPaceLeadTime(acct.runs_out_before_reset_s);
-      return before ? `runs dry ${when}, ${before} before ${end}` : `runs dry ${when}`;
-    }
-    return `runs dry before ${end}`;
+  if (acct.exhausted) {
+    const waitTxt = formatPaceLeadTime(acct.resets_in_s);
+    return waitTxt ? `used up now, ${waitTxt} until reset` : "used up now";
   }
-  if (status === "leaves_unused") {
-    if (typeof acct.projected_at_reset_pct === "number" && Number.isFinite(acct.projected_at_reset_pct)) {
-      const endPct = Math.round(acct.projected_at_reset_pct);
-      const unused = typeof acct.projected_unused_pct === "number" && Number.isFinite(acct.projected_unused_pct)
-        ? Math.round(acct.projected_unused_pct)
-        : Math.max(0, 100 - endPct);
-      return `ends near ${endPct}%, ${unused}% unused${by}`;
-    }
-    return "leaves budget unused";
-  }
-  if (status === "on_pace") {
-    if (typeof acct.projected_at_reset_pct === "number" && Number.isFinite(acct.projected_at_reset_pct)) {
-      const endPct = Math.round(acct.projected_at_reset_pct);
-      const unused = typeof acct.projected_unused_pct === "number" && Number.isFinite(acct.projected_unused_pct)
-        ? Math.round(acct.projected_unused_pct)
-        : Math.max(0, 100 - endPct);
-      return unused > 0 ? `on pace · ends near ${endPct}%, ${unused}% unused${by}` : `on pace · ends near ${endPct}%${by}`;
-    }
-    return "on pace";
-  }
+  const runDt = toDate(acct.runs_out_at);
+  if (runDt && runDt.getTime() <= now) return `projected dry ${formatPaceWeekdayUtc(acct.runs_out_at)}; awaiting reading`;
+  if (acct.forecast) return acct.forecast;
   const why = plainReason(acct.status_reason);
   return why ? `unknown (${why})` : "unknown";
 }
@@ -491,6 +588,7 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
         projected_unused_pct: null,
         runs_out_at: null,
         runs_out_before_reset_s: null,
+        forecast: null,
         target_at: null,
         deadline_at: null,
         credits_left: acct?.credits_left && acct.credits_left.status !== "none"
@@ -542,6 +640,8 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
     + `<div class="pace-row-meta">`
     + `<span class="pace-proj-group">`
     + `<span class="pace-proj-text is-${meta.cls}">${escapeHtml(projText)}</span>`
+    + (Object.hasOwn(PLAN_PROBLEMS, effective?.plan_problem || "")
+      ? `<span class="brief-who">${escapeHtml(`plan not used: ${PLAN_PROBLEMS[effective.plan_problem]}`)}</span>` : "")
     + renderPaceHeadroom(effective)
     + renderPaceCreditsLeft(effective?.credits_left, rowStale)
     + "</span>"
@@ -884,7 +984,8 @@ function renderAlerts(alerts) {
     + (info.length ? `<h3>Recent information</h3>${table(INFO_HEAD, info.map(alertRow), true)}` : "") + beat;
 }
 
-const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Finished", missing: "Missing"};
+const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Finished", missing: "Not running"};
+const COORDINATOR_ENDED = {ended: "Ended", succeeded_by: "Ended, a newer one followed", resting: "No run recorded"};
 const COORDINATOR_REPORT = {none: "No report yet", overdue: "Report overdue", not_applicable: "No report required"};
 
 function coordinatorLink(item, kind, fallback) {
@@ -906,22 +1007,28 @@ function coordinatorRowCells(row) {
   return [
     td(`<strong>${escapeHtml(row.name || "Unknown")}</strong><br>${escapeHtml(row.coordinator || "Unknown")} · ${escapeHtml(row.model || "Unknown")}`),
     td(`<strong>${escapeHtml(state)}</strong><br>${escapeHtml(report + reportTime)}`, row.attention === true ? "bad" : ""),
-    td(`${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
+    td(row.state === "finished" || (row.state === "missing" && row.attention !== true) ? `${milestone}<br>None. Last work: ${escapeHtml(row.landed || row.task || "Unknown")}`
+      : `${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
       + (row.landed ? `<br>Landed: ${escapeHtml(row.landed)}` : "") + (row.need ? `<br>Needs: ${escapeHtml(row.need)}` : "")),
     td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(ctxPct)}<br>Open PRs: ${prText}`),
   ];
 }
 
+function endedCoordinatorCells(row) {
+  return [text(row.name), text(COORDINATOR_ENDED[row.roster_state]), text(relative(row.last_report_at)), text(row.landed || row.task)];
+}
+
 function renderCoordinators(view) {
   if (!Array.isArray(view?.coordinators)) return unknown("coordinator data unavailable");
   const cols = ["Coordinator", "Status and last report", "Current work", "Workers and links"];
-  const attention = view.coordinators.filter(r => r.attention === true).map(coordinatorRowCells);
-  const others = view.coordinators.filter(r => r.attention !== true).map(coordinatorRowCells);
+  const over = r => r.attention !== true && Object.hasOwn(COORDINATOR_ENDED, r.roster_state);
+  const current = view.coordinators.filter(r => !over(r)).sort((a, b) => (b.attention === true) - (a.attention === true)).map(coordinatorRowCells);
+  const others = view.coordinators.filter(over);
   const notice = view.registry_available !== true ? '<p class="warn">Coordinator roster unavailable.</p>'
     : view.reporting_policy_available !== true ? '<p class="warn">Reporting policy unavailable.</p>' : "";
-  const primary = attention.length ? table(cols, attention, true) : '<p class="ok">No coordinators need attention.</p>';
+  const primary = current.length ? table(cols, current, true) : '<p class="muted">No coordinator is running.</p>';
   const restBlock = others.length
-    ? `<details class="brief-subfold" data-subfold-key="coordinators-others"${subfoldOpenAttr("coordinators-others")}><summary>and ${others.length} other${others.length === 1 ? "" : "s"}</summary>${table(cols, others, true)}</details>` : "";
+    ? `<details class="brief-subfold" data-subfold-key="coordinators-others"${subfoldOpenAttr("coordinators-others")}><summary>${others.length} not running: last work</summary>${table(["Coordinator", "Status", "Last report", "Last work"], others.map(endedCoordinatorCells), true)}</details>` : "";
   return notice + primary + restBlock;
 }
 
@@ -1015,6 +1122,11 @@ function renderTools(check) {
 function renderChips(brief, reading = null, now = Date.now(), journalState = null) {
   if (!brief) return "";
   const out = [];
+  const run = brief.running?.total;
+  const runSt = reading ? briefSectionState(brief.running, reading, now).state : (brief.running?.state || "unknown");
+  if (typeof run === "number" && (runSt === "fresh" || runSt === "partial")) {
+    out.push(chip("#brief-running", run, runSt === "partial" ? "working, or more" : "working", ""));
+  }
   const blk = brief.blocked?.total;
   const blkSt = reading ? briefSectionState(brief.blocked, reading, now).state : (brief.blocked?.state || "fresh");
   if (typeof blk === "number" && blkSt !== "unknown") {
@@ -1119,9 +1231,9 @@ function announceOnce(id, message) {
   el.textContent = message;
 }
 
-function canUpdateNode(el) {
+function canUpdateNode(el, focusKept = false) {
   if (!el || typeof document !== "object" || !document) return false;
-  if (el.contains && document.activeElement && el.contains(document.activeElement)) return false;
+  if (!focusKept && el.contains && document.activeElement && el.contains(document.activeElement)) return false;
   const sel = document.getSelection?.();
   if (sel?.rangeCount && !sel.isCollapsed && sel.getRangeAt(0)?.intersectsNode?.(el)) return false;
   return true;
@@ -1130,9 +1242,12 @@ function canUpdateNode(el) {
 function setHtmlStable(id, html) {
   if (lastRenderedHtml.get(id) === html) return;
   const el = document.getElementById(id);
-  if (!el || !canUpdateNode(el)) return;
+  // Focus on the line of a fold stays there for as long as nobody moves it: update around it and give it back.
+  const held = document.activeElement?.tagName === "SUMMARY" && el?.contains?.(document.activeElement) ? document.activeElement.parentElement?.dataset?.subfoldKey : null;
+  if (!el || !canUpdateNode(el, Boolean(held))) return;
   el.innerHTML = html;
   lastRenderedHtml.set(id, html);
+  if (held) el.querySelector(`details[data-subfold-key="${held}"] > summary`)?.focus({preventScroll: true});
 }
 
 function syncFoldDisclosure(key, hasProblem) {
@@ -1223,9 +1338,18 @@ function feedOwnerWaits(brief, reading) {
 }
 
 const BRIEF_CONTENT_IDS = [
-  "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
+  "brief-running-content", "brief-ended-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
   "brief-machinery-content", "repo-status-content",
 ];
+
+// False when the page holds the write back, for example while its text is selected: the next paint then tries again.
+function paintSection(id, stateKey, html) {
+  setHtmlStable(`${id}-content`, html);
+  const painted = lastRenderedHtml.get(`${id}-content`) === html;
+  if (painted) lastSectionStates.set(id, stateKey);
+  else lastSectionStates.delete(id);
+  return painted;
+}
 
 function paintBrief(now = Date.now(), forceRender = false) {
   if (!briefReading?.data) {
@@ -1238,6 +1362,8 @@ function paintBrief(now = Date.now(), forceRender = false) {
   const jState = currentJournalState();
   const deliveredData = mergeDeliveredWithJournal(brief.delivered, briefReading, now, jState);
   const sections = [
+    ["brief-running", brief.running, renderBriefRunning, null],
+    ["brief-ended", brief.ended, renderBriefEnded, null],
     ["brief-blocked", brief.blocked, renderBriefBlocked, null],
     ["brief-limits", brief.running_out, renderBriefLimits, null],
     ["brief-pace", brief.pace, renderBriefPace, null],
@@ -1265,8 +1391,11 @@ function paintBrief(now = Date.now(), forceRender = false) {
       ? `${st.state}|${paceRowMask}`
       : st.state;
     if (forceRender || prevState !== stateKey || !lastRenderedHtml.has(`${id}-content`)) {
-      lastSectionStates.set(id, stateKey);
-      setHtmlStable(`${id}-content`, extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now));
+      const html = extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now);
+      if (!paintSection(id, stateKey, html) && ageEl) {
+        ageEl.textContent = "older reading shown while you select here";
+        ageEl.className = "age warn";
+      }
     } else {
       const spanEl = document.querySelector?.(`#${id}-content [data-brief-age]`);
       if (spanEl) {
@@ -1288,8 +1417,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     briefRefreshError ? briefRefreshError.at : "",
   ].join("|");
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
-    lastSectionStates.set("brief-machinery", machSig);
-    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
+    paintSection("brief-machinery", machSig, renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
   }
   const chipsEl = document.getElementById("chips");
   if (chipsEl) {
@@ -1305,8 +1433,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     repoAgeEl.className = rb.cls;
   }
   if (forceRender || lastSectionStates.get("repo-status") !== repoState.state || !lastRenderedHtml.has("repo-status-content")) {
-    lastSectionStates.set("repo-status", repoState.state);
-    setHtmlStable("repo-status-content", renderRepoStatus(brief.repo_status, briefReading, now));
+    paintSection("repo-status", repoState.state, renderRepoStatus(brief.repo_status, briefReading, now));
   }
   const statusEl = document.getElementById("last-refresh");
   if (statusEl && briefRefreshError) {
@@ -1343,7 +1470,7 @@ async function refreshBrief() {
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
-    for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
     if (retryBtn) retryBtn.hidden = true;
@@ -1372,7 +1499,7 @@ async function refreshBrief() {
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
     for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
-    for (const ageId of ["brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
+    for (const ageId of ["brief-running-age", "brief-ended-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
       const ageEl = document.getElementById(ageId);
       if (ageEl) {
         ageEl.textContent = refused ? "Unavailable" : "Unknown";
@@ -1381,7 +1508,7 @@ async function refreshBrief() {
     }
     const chipsEl = document.getElementById("chips");
     if (chipsEl) chipsEl.innerHTML = "";
-    for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
     const statusEl = document.getElementById("last-refresh");

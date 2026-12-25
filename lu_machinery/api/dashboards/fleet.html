@@ -179,13 +179,20 @@ function projectOf(task) {
   return task && typeof task.project === "string" && task.project ? task.project : null;
 }
 
+// A start that waits for its account's even line says how far ahead the account is and when the line catches up.
+function lineText(line) {
+  if (line?.unknown) return `; line of ${line.meter} unknown: ${line.unknown.replaceAll("_", " ")}`;
+  if (!line?.starts_at) return "";
+  return `; ${line.meter} ${line.used_pct}% used, line ${line.line_pct}%, starts ${relative(line.starts_at)}`;
+}
+
 function renderQueued(queued) {
   if (!Array.isArray(queued) || !queued.length) return "";
   return "<h3>Waiting for capacity</h3>" + table(["Task", "Agent", "Model", "Priority", "Position", "Waiting", "Limit hit"],
     queued.map(row => [
       text(row.task_id), text(displayAgent(row.agent)), text(row.model), text(row.priority), text(row.position, "num"),
       text(span(row.age_s), "num"),
-      text(row.waiter_alive ? row.limits.join(", ").replaceAll("_", " ") : "Waiting process gone", row.waiter_alive ? "" : "bad"),
+      text(row.waiter_alive ? row.limits.join(", ").replaceAll("_", " ") + lineText(row.line) : "Waiting process gone", row.waiter_alive ? "" : "bad"),
     ]), true);
 }
 

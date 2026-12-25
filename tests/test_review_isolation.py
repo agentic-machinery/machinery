@@ -12,6 +12,7 @@ import stat
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -1674,7 +1675,24 @@ def test_codex_auth_staging_honors_custom_codex_home(tmp_path: Path) -> None:
     )
 
     assert (write_home / ".codex" / "auth.json").read_text(encoding="utf-8") == '{"account":"custom"}\n'
+    assert env.pop("CODEX_REFRESH_TOKEN_URL_OVERRIDE")
     assert env == {"CODEX_HOME": str(write_home / ".codex")}
+
+
+def test_a_review_on_a_login_copy_cannot_renew_it(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a review renews the login in its disposable copy; the host keeps the spent one (#2942)."""
+    login = tmp_path / "login"
+    login.mkdir()
+    (login / "auth.json").write_text("{}", encoding="utf-8")
+    (login / "auth.json").chmod(0o600)
+    provider = "https://provider.invalid/oauth/token"
+    monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", provider)
+
+    env = stage_engine_auth("codex", write_home=tmp_path / "review", source_env={
+        "CODEX_HOME": str(login), "CODEX_REFRESH_TOKEN_URL_OVERRIDE": provider})
+
+    address = urlsplit(env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"])
+    assert address.scheme not in ("", "http", "https") and address.hostname is None
 
 
 class TestExecRootAcceptsSentinel:

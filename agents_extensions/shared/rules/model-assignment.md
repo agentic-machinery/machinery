@@ -549,9 +549,10 @@ credits (owner order 2026-12-10).** `--agent opencode --provider gemini-a|gemini
 gemini-4-neon-high` runs Neon through OpenCode's `google` provider. It uses one Google AI plan
 account's paid key and that account's monthly Gemini API credits. Each account is its own pool and is
 never pooled. Choose it when AGY Neon quota is low or by choice, after Anthropic and then OpenAI API
-credits. It takes workspace-write author work only, never a review of record, advice or driving,
-until the CTO says so. Admission refuses an account whose routing-budget `gemini_api_credit` estimate is unknown or
-below USD 5. Runbook: `docs/runbooks/gemini-api-credits.md`. No other direct Gemini key, Gemini CLI
+credits. It takes workspace-write author work and read-only advisory, reading and review work, never
+driving. The reviewer resolver offers it only when every AGY pool the review could use is spent. A read-only run
+holds no key: a host relay adds it and proves the served model. Admission refuses an account whose routing-budget
+`gemini_api_credit` estimate is unknown or below USD 5. Runbook: `docs/runbooks/gemini-api-credits.md`. No other direct Gemini key, Gemini CLI
 or Code Assist route exists.
 
 **OpenAI API-key route through OpenCode (owner order 2026-12-11, #2549).** `--agent opencode

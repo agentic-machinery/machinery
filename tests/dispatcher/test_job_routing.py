@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from lu_machinery.dispatcher import job_routing, store
+from lu_machinery.dispatcher import job_routing, pool_pace, store
 from lu_machinery.review.model_catalog import load_model_catalog
 
 NOW = datetime(2026, 12, 20, 18, 42, tzinfo=UTC)
@@ -84,6 +84,8 @@ def test_unknown_balance_and_stale_review_seat_cannot_become_eligible_by_losing_
     stale = pool("claude:a", 0.9, status="unknown", stale=True, spend_allowed=False)
     snapshot = budget(codex_a=unknown, codex_b=pool("codex:b", 0.5), claude_a=stale)
     assert choose("everyday_code", snapshot)["pool"] == "codex:b"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["pool"] == "claude:b"
+    snapshot["pools"]["claude:b"] = pool("claude:b", 0.5, status="near_cap")
     assert choose("ukrainian_review", snapshot, author_model=NEON)["reason"] == "no_eligible_model"
 
 
@@ -193,9 +195,13 @@ def test_unknown_pace_cannot_admit_astra_or_invent_a_security_fallback():
         assert choose("machinery_security_code", snapshot)["reason"] == "no_eligible_model"
 
 
-def test_fixed_review_seat_never_borrows_a_sibling_meter_or_reviews_its_own_family():
+def test_review_compares_both_accounts_of_a_seat_and_never_reviews_its_own_family():
+    """Defect class: the table compares a review on the default account's pace while its twin is far behind."""
     snapshot = budget(agy_gemini_b=pool("agy:gemini:b", 5), claude_a=pool("claude:a", 0.2))
-    assert choose("ukrainian_review", snapshot, author_model=ASTRA)["model"] == OPUS
+    review = choose("ukrainian_review", snapshot, author_model=ASTRA)
+    assert (review["model"], review["pool"]) == (NEON, "agy:gemini:b")
+    assert review["candidates"][NEON]["account_reason"] == "largest_deficit"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["model"] == OPUS
     assert choose("ukrainian_review", snapshot, author_model=HAIKU)["model"] == NEON
     assert choose("ukrainian_review", snapshot)["reason"] == "author_family_unknown"
     assert choose("council", snapshot, named_model=SOL)["reason"] == "no_eligible_model"
@@ -276,3 +282,27 @@ def test_isolated_observer_cannot_rewrite_the_live_record_or_send_nonfinite_data
     assert record["job_shadow"]["reason"] == "shadow_unavailable"
     assert record["model"] == SOL and record["owned_paths"] == ["example.py"]
     json.dumps(record, allow_nan=False)
+
+
+def test_an_account_ahead_of_its_line_is_taken_only_when_its_twin_is_too():
+    """Defect class: a start waits on an account that is ahead of its line while the twin account has room.
+
+    Account a has used 60% in a quarter of its week and idles now, so it has the larger deficit.
+    """
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    start = now - timedelta(hours=42)
+
+    def pool(account, used, deficit):
+        return {"route": {"agent": "claude", "account": account}, "status": "cool", "target_model": "fixed_anchor",
+                "used_pct": used, "window_started_at": start.isoformat(), "target_reason": "reset",
+                "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "pace_deficit_pct_per_hour": deficit}
+
+    def choose(used_b):
+        return pool_pace.choose("claude", "a", {"generated_at": now.isoformat(), "pools": {
+            "claude:a": pool("a", 60.0, 0.9), "claude:b": pool("b", used_b, 0.4)}}, lambda _label: None, now=now)
+
+    record = choose(20.0)
+    assert record["chosen"] == "b"
+    assert record["candidates"]["a"]["starts_at"] and record["candidates"]["b"]["starts_at"] is None
+    assert "ahead of its line until" in pool_pace.summary(record)
+    assert choose(50.0)["chosen"] == "a"  # both are ahead: the pace decides as before

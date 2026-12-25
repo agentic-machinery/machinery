@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -208,3 +209,21 @@ def _isolate_status_ttl_cache(monkeypatch):
     yield
     cache_invalidate()
     claude_account_usage._reset_for_tests()
+
+
+@pytest.fixture
+def even_use(monkeypatch: pytest.MonkeyPatch) -> type:
+    """The Monitor's readings show accounts used evenly since their week began, so a test has a measured speed."""
+    from lu_machinery.api import subscriptions
+
+    class EvenUse(subscriptions.PaceReadings):
+        def observe(self, pool, used, reset, read_at):
+            start = reset - timedelta(days=7)
+            if pool not in self._windows:
+                for hours in (5, 4, 3, 2, 1):
+                    if (at := read_at - timedelta(hours=hours)) > start:
+                        super().observe(pool, used * ((at - start) / (read_at - start)), reset, at)
+            return super().observe(pool, used, reset, read_at)
+
+    monkeypatch.setattr(subscriptions, "READINGS", EvenUse())
+    return EvenUse

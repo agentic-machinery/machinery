@@ -12,6 +12,8 @@ STALE_ROUTE = "route unavailable on stale routing data"
 ALLOWANCE_EXHAUSTED = "Review allowance exhausted (0% remaining)"
 CODEX_ALLOWANCE_EXHAUSTED = "Codex subscription allowance exhausted (0% remaining)"
 CODEX_SCHEDULER_EXHAUSTED = "Codex subscription allowance exhausted (0% scheduler quota remaining)"
+POOL_CLOSED = "pool closed by its bound plan (conserve): no automatic work until its reset"
+HEADROOM_BLOCKED = "runtime headroom blocked"
 ALLOWANCE_EXHAUSTION_REASONS = frozenset({
     ALLOWANCE_EXHAUSTED, CODEX_ALLOWANCE_EXHAUSTED, CODEX_SCHEDULER_EXHAUSTED,
 })
@@ -99,11 +101,11 @@ def review_capacity(
     elif credit_lane.cto_reserve_held(record):
         hard_reason = "Claude pool at its CTO seat reserve: workers and reviewers may not spend it"
     elif credit_lane.plan_closed(record):
-        hard_reason = "pool closed by its bound plan (conserve): no automatic work until its reset"
+        hard_reason = POOL_CLOSED
     elif record.get("login_state") == "NEED_LOGIN" or record.get("probe_state") == "NEED_LOGIN":
         hard_reason = "NEED_LOGIN"
     elif isinstance(runtime, Mapping) and runtime.get("headroom_blocked"):
-        hard_reason = "runtime headroom blocked"
+        hard_reason = HEADROOM_BLOCKED
     elif isinstance(scheduler, Mapping) and scheduler.get("capacity_exhausted"):
         hard_reason = "credential bucket has no unreserved concurrency slot"
     elif record.get("eligible") is False:

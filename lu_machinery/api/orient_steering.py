@@ -158,6 +158,7 @@ def _readers() -> Any:
         ai_accounts,
         config,
         delegate_router,
+        fleet_workers_router,
         git_hygiene_router,
         journal_router,
         milestones_router,
@@ -177,7 +178,8 @@ def _readers() -> Any:
                            journal=journal_router, milestones=milestones_router, model_stats=model_stats_router,
                            ops=ops_router, opsec=opsec_sanitize, planning=planning,
                            session_streams=session_streams_router, state_helpers=state_helpers, state=state_router,
-                           sub_usage=subscription_usage, subscriptions=subscriptions, telemetry=telemetry_router)
+                           sub_usage=subscription_usage, subscriptions=subscriptions, telemetry=telemetry_router,
+                           workers=fleet_workers_router)
 
 
 def _free_resets(account: Mapping[str, Any]) -> dict[str, Any]:
@@ -230,14 +232,14 @@ def _pools_section(ctx: Any, readers: Any, payload: Mapping[str, Any], now: date
                 if isinstance(row, Mapping) and _token(row.get("pool"))}
     snapshot = readers.subscriptions.subscriptions_snapshot(now=now)
     config = readers.subscriptions.pace_config_or_none()
-    thresholds = (config or {}).get("unspent_headroom")
+    states = readers.subscriptions.pool_statuses(snapshot, config=config, now=now, readings=readers.subscriptions.READINGS)
     workers = _pool_worker_counts(ctx, readers)
     accounts = {row["account"]: row for provider in snapshot["providers"] for row in provider["accounts"]}
     pools = []
-    for name, pool in readers.subscriptions.active_pool_ids().items():
+    for name, pool in readers.subscriptions.shown_pool_ids().items():
         account = accounts.get(name, {})
         row = capacity.get(pool, {})
-        headroom = readers.subscriptions.unspent_headroom(account, thresholds, now=now)
+        headroom = states[pool]["unspent_headroom"]
         seconds = headroom["resets_in_s"]
         pools.append({"pool": pool, "left_pct": _pct(row.get("remaining_pct")), "reset_at": _stamp(row.get("reset_at")),
                       "burn": _pct(row.get("burn_pct_per_hour")), "sustainable": _pct(row.get("sustainable_pct_per_hour")),
@@ -519,6 +521,56 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
             "age_s": lead["age_s"] if lead else None, "bound_s": lead["bound_s"] if lead else None, "state": state, "reason": reason}
 
 
+def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, str]], readers: Any) -> dict[str, Any]:
+    """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
+    public = item["repository"] in {key for key, _slug in confirmed}
+    withheld = item["title_withheld"] or (item["title"] is not None and not public)
+    # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
+    return {**item, "repository": item["repository"] if public else None,
+            "project": item["project"] if public or item["repository"] is None else None,
+            "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
+
+
+def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
+    """Who works on what: running, starting and queued tasks, helpers below their starter."""
+    bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
+    empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "other_servers": [], "items": []}
+    stored = readers.workers.stored_work(ctx, readers.workers.RUNNING_WORK)
+    if stored is None:
+        return {**_brief_src("task_store", None, bound, now, reason="task_store_not_read_yet"), **empty}
+    work, age = stored
+    if not work["readable"]:
+        return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
+    reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"]
+              else "other_servers_own_tasks_unknown" if work["unseen_servers"] else None)
+    items = []
+    for item in work["items"]:
+        started = _stamp(item["started_at"])
+        since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
+        items.append({**_confirmed_title(item, confirmed, readers),
+                      "age_s": round(since) if since is not None and since >= 0 else None})
+    meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
+    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None,
+            "unseen_servers": work["unseen_servers"], "other_servers": work["other_servers"], "items": items}
+
+
+def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
+    """What finished and what failed in the past hours, one row for each task."""
+    bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
+    stored = readers.workers.stored_work(ctx, readers.workers.ENDED_WORK)
+    if stored is None or not stored[0]["readable"]:
+        reason = "task_store_not_read_yet" if stored is None else "task_store_unreadable"
+        return {**_brief_src("task_store", None, bound, now, reason=reason), **_NOTHING_ENDED}
+    work = stored[0]
+    state, gap = (None, None) if work["complete"] else ("partial", "some_task_records_unreadable")
+    meta = _brief_src("task_store", work["read_at"], bound, now, state=state, reason=gap)
+    return {**meta, **{name: work[name] for name in ("window_hours", "other_servers", "total", "failed")},
+            "items": [_confirmed_title(item, confirmed, readers) for item in work["items"]]}
+
+
+_NOTHING_ENDED: dict[str, Any] = {"window_hours": None, "other_servers": [], "total": None, "failed": None, "items": []}
+
+
 def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     payload, bound = readers.journal.stored_owner_waits(ctx), int(OWNER_WAITS_FRESH_S)
     if payload is None or payload.get("availability") != "available":
@@ -550,7 +602,8 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
         if not isinstance(row, Mapping):
             continue
         name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
-        has_blocker = bool(blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
+        # What a coordinator reported before it ended blocks nobody any more.
+        has_blocker = bool(row.get("roster_state") == "assigned" and blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
         is_missing = row.get("state") == "missing"
         is_overdue = row.get("report_state") == "overdue"
         if row.get("attention") is not True and not has_blocker:
@@ -729,7 +782,7 @@ def _brief_running_out(
     # Cache-only prepaid API snapshots: get_api_accounts_snapshot() can call trigger_api_account_background_refresh().
     api_snaps = {p: readers.sub_usage._api_account_snapshot(p) for p in readers.sub_usage.API_ACCOUNT_PROVIDERS}
     credit_rows.extend(ai._other_credits(api_snaps))
-    limits = ai.build_limits(account_rows=rows, active_pools=subs.active_pool_ids(),
+    limits = ai.build_limits(account_rows=rows, active_pools=subs.shown_pool_ids(),
                              pool_states=pool_states,
                              credit_rows=credit_rows, credit_statuses=credit_statuses, credit_models=credit_models,
                              thresholds=(config or {}).get("unspent_headroom"), now=now)
@@ -931,6 +984,8 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     wait_refs.add(f"{slug}#{num}".lower())
             if isinstance(r.get("url"), str) and (m := re.match(r"^https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)$", r["url"])):
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
+    running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "other_servers": [], "items": []})
+    ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
     pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
@@ -973,7 +1028,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})
     disk = safe("disk", lambda: _brief_disk(ctx, readers, now), {"bound_s": 120, "problem": None, "summary": None, "url": "/machinery#disk"})
     untrusted = [{"label": lbl, "source": src.get("source"), "state": src.get("state"), "reason": src.get("reason"), "url": url}
-                 for lbl, src, url in (("Owner waits", needs, "#owner-waits"), ("Coordinators", coord_meta, "/machinery#coordinators"),
+                 for lbl, src, url in (("Running agents", running, "#brief-running"), ("Owner waits", needs, "#owner-waits"), ("Coordinators", coord_meta, "/machinery#coordinators"),
                                        ("Pull requests", pr_meta, "/pull-requests"), ("Planning", plan_meta, "/projects"), ("Limits", limits, "/subscriptions"),
                                        ("Delivered history", _map(delivered.get("sources")).get("milestones_history") or delivered, "/projects"),
                                        ("Journal", _map(delivered.get("sources")).get("journal") or delivered, "/journal"),
@@ -987,7 +1042,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     machinery = {**_combine_brief(mach_sources), "ok": mach_ok, "alerts": alerts, "failures": failures, "disk": disk, "untrusted_readings": untrusted}
     return {"schema_version": BRIEF_SCHEMA, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "lead": _brief_lead(needs, blocked, limits, delivered, machinery), "projects": monitor.catalog(),
-            "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
+            "running": running, "ended": ended, "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
             "machinery": machinery, "repo_status": {**pr_meta, **repo_status}}
 
 
@@ -1051,13 +1106,21 @@ def _pool_text(row: Mapping[str, Any], *, detail: int, include_free_resets: bool
     status = _token(warning.get("status"))
     left = _pct(row.get("left_pct"))
     if status in _HEADROOM_PRIORITY:
-        projected = _count(warning.get("projected_left_pct"))
-        projected_text = str(projected) if projected is not None and projected <= 100 else "?"
+        projected, runs_out = _count(warning.get("projected_left_pct")), _stamp(warning.get("runs_out_at"))
+        reason = _token(warning.get("reason")) or "no_reading"
+        if reason == "weekly_used_up":
+            outlook = "used up"
+        elif runs_out:
+            outlook = f"used up {runs_out[:16]}Z"
+        elif projected is not None and projected <= 100:
+            outlook = f"{projected}% projected" if detail else f"{projected}%"
+        else:
+            outlook = f"no forecast: {reason}" if detail else f"? {reason}"
         hours, workers = _n(row.get("reset_hours")), _n(row.get("live_workers"))
         if detail:
-            text = f"{row['pool']}={status}({projected_text}% projected, {hours}h to reset, workers={workers})"
+            text = f"{row['pool']}={status}({outlook}, {hours}h to reset, workers={workers})"
         else:
-            text = f"{row['pool']}={status}({projected_text}%/{hours}h/{workers})"
+            text = f"{row['pool']}={status}({outlook}/{hours}h/{workers})"
         if detail and left is not None:
             text += f" left={left}%"
     else:

@@ -29,6 +29,7 @@ from tests.review.conftest import grok_review_on as grok_review_on  # the catalo
 from tests.review.conftest import (
     neon_code_review_on as neon_code_review_on,  # Neon's code/infra review outside the #2356 pause
 )
+from tests.review.record_support import APPROVAL_REPLY
 from tests.review.record_support import SHA as SHA
 from tests.review.record_support import setup_record as _setup_record
 from tests.review.record_support import write_task as write_task
@@ -2254,6 +2255,7 @@ def test_historical_cursor_grok_verdict_loses_finding_outcome_or_carry_over_afte
 @pytest.mark.parametrize("kind", ["structured", "prose", "blocked", "withheld_security"])
 def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, monkeypatch, tmp_path, capsys):
     """Defect class: a blocking verdict reaches its next round or landing with no recorded outcome."""
+    import shlex
     from dataclasses import replace
     from datetime import UTC, datetime, timedelta
 
@@ -2304,8 +2306,36 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
 
     moving_head = next_head
     write_task(tasks, task_id="review-two", reply=attested_approval(), worktree_base_sha=moving_head)
-    with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
+    if labels == [None]:
+        # Blocking reviews with no structured findings (prose/Ukrainian, BLOCKED) must not block the
+        # next round with a bare ": verdict" REVIEW_OUTCOME_REQUIRED refusal (#3494).
+        assert recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)["admitted"]
+        assert recorder.dispatch_budget_check(REPOSITORY, number=42, branch=None, head=moving_head, task_root=tasks) is None
+        # Optional verdict-level labeling still works for callers that record it explicitly.
+        args = ["--task-id", "review-one", "--pr", "42",
+                "--label", "fixed", "--evidence", "The next head supplies the missing behavior and test evidence."]
+        assert recorder.finding_outcome_main(args) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "recorded"
+        assert recorder.record("review-two", pr_number=42, task_root=tasks, lock_root=lock_root)["verdict"] == "APPROVED"
+        assert len(comments) == 2
+        assert first_pass_report.main(["--batch-state-dir", str(tmp_path), "--days", "30", "--json"]) == 0
+        after = json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"]
+        assert after["verdict_labels_by_outcome"] == {"fixed": 1}
+        assert not model_stats_rows.read_finding_outcomes(tmp_path)[0]
+        return
+
+    with pytest.raises(recorder.RecordError) as exc_info:
         recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)
+    refusal_text = str(exc_info.value)
+    assert "REVIEW_OUTCOME_REQUIRED:" in refusal_text
+    assert "--finding-class" not in refusal_text
+    printed_commands = [cmd.strip() for cmd in refusal_text.split("'): ", 1)[1].split(";")]
+    assert len(printed_commands) == len(labels)
+    for cmd, expected_fid in zip(printed_commands, labels, strict=True):
+        tokens = shlex.split(cmd)
+        assert tokens[tokens.index("finding-outcome") + 1:] == [
+            "--task-id", "review-one", "--pr", "42", "--finding", expected_fid, "--label", "fixed",
+        ]
     with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
         recorder.dispatch_budget_check(REPOSITORY, number=42, branch=None, head=moving_head, task_root=tasks)
     with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
@@ -2317,16 +2347,14 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
     before = json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"]
     assert (before["blocking_verdicts"], before["verdicts_without_outcome"], before["no_outcome_share"]) == (1, 1, 1.0)
 
-    for index, finding in enumerate(labels):
-        args = ["--task-id", "review-one", "--pr", "42",
-                "--label", "fixed", "--evidence", "The next head supplies the missing behavior and test evidence."]
-        if finding is not None:
-            args.extend(["--finding", finding])
-        assert recorder.finding_outcome_main(args) == 0
+    for index, cmd in enumerate(printed_commands):
+        tokens = shlex.split(cmd)
+        cli_args = tokens[tokens.index("finding-outcome") + 1:]
+        assert recorder.finding_outcome_main(cli_args) == 0
         outcome = json.loads(capsys.readouterr().out)
         assert outcome["status"] == "recorded"
         if index + 1 < len(labels):
-            with pytest.raises(recorder.RecordError, match=r"REVIEW_OUTCOME_REQUIRED:.*F2"):
+            with pytest.raises(recorder.RecordError, match=r"REVIEW_OUTCOME_REQUIRED:.*--finding F2 --label fixed$"):
                 recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)
             assert first_pass_report.main(report_args) == 0
             assert json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"] == before
@@ -2338,9 +2366,61 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
     after = json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"]
     print(f"{kind}: {json.dumps(before, sort_keys=True)} -> {json.dumps(after, sort_keys=True)}")
     assert (after["blocking_verdicts"], after["verdicts_without_outcome"], after["no_outcome_share"]) == (1, 0, 0.0)
-    if labels == [None]:
-        assert after["verdict_labels_by_outcome"] == {"fixed": 1}
-        assert not model_stats_rows.read_finding_outcomes(tmp_path)[0]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_budget_check_refuses_red_required_checks_and_admits_green_or_proven_infra(monkeypatch, tmp_path, capsys):
+    """Defect class: budget-check admits a review on a head with failed required checks instead of telling the
+    caller which checks are red to fix first, or falsely blocks green/proven-infra checks or write-round checks (#3494)."""
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.dispatcher import checks
+    from tests.review.record_support import REPOSITORY
+
+    tasks, _comments, _calls = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr("lu_machinery.fleet_comms.peer_relay.placed_coordinator", lambda: False)
+    monkeypatch.setattr("lu_machinery.fleet_comms.peer_relay.placed_review", lambda: False)
+
+    def red_checks(repo, number, head):
+        raise checks.RefusalError(
+            checks.RefusalReason.REVIEW_CI_FAILED,
+            f"REVIEW_REQUIRED_CHECK_FAILED: {repo}#{number} head {head[:12]} has failed required checks: "
+            "Ruff, SAST (Semgrep CE); not proven CI infrastructure (missing RECOVERY_RUN_ID); "
+            "fix the failure and push a new head before review",
+        )
+
+    monkeypatch.setattr(checks, "check_review_required_checks", red_checks)
+    rc = recorder.budget_check_main(["--repository", REPOSITORY, "--pr", "42"])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "admitted": False,
+        "pr": 42,
+        "refusal": "CI is red: Ruff, SAST (Semgrep CE), fix first",
+    }
+
+    # A write task asking for the next round (to push a fix for red CI) is not blocked by red checks on the old head.
+    assert recorder.budget_check(REPOSITORY, 42, task_root=tasks, next_round=True, check_ci=True)["admitted"] is True
+
+    # Unverifiable check state fails closed in budget-check.
+    def unavailable_checks(repo, number, head):
+        raise checks.RefusalError(
+            checks.RefusalReason.REVIEW_CI_UNAVAILABLE,
+            f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: check state for {repo}#{number} at {head[:12]} is missing",
+        )
+
+    monkeypatch.setattr(checks, "check_review_required_checks", unavailable_checks)
+    rc_unavail = recorder.budget_check_main(["--repository", REPOSITORY, "--pr", "42"])
+    assert rc_unavail == 1
+    assert "REVIEW_REQUIRED_CHECK_UNVERIFIABLE" in json.loads(capsys.readouterr().out)["refusal"]
+
+    # Green, pending, or proven-infrastructure checks (check_review_required_checks returns None) are admitted.
+    seen: list[tuple[str, int, str]] = []
+    monkeypatch.setattr(checks, "check_review_required_checks", lambda repo, num, head: seen.append((repo, num, head)))
+    rc_ok = recorder.budget_check_main(["--repository", REPOSITORY, "--pr", "42"])
+    assert rc_ok == 0
+    assert json.loads(capsys.readouterr().out)["admitted"] is True
+    assert seen == [(REPOSITORY, 42, SHA)]
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
@@ -4166,6 +4246,29 @@ def test_two_eligible_ukrainian_seats_at_the_same_head_pass(monkeypatch, tmp_pat
     assert [status["state"] for status in statuses] == ["pending", "success"]
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
     assert len(merge(monkeypatch, comments)) == 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("withheld", [False, True])
+def test_a_verdict_paid_from_the_gemini_api_credit_names_its_route(monkeypatch, tmp_path, withheld):
+    """Defect class (#3162): the published verdict, or its withheld form, hides which of Neon's two routes ran it."""
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"anthropic"})
+    monkeypatch.setattr(recorder, "_security_sensitive", lambda **_kwargs: withheld)
+    evidence = {"model": "gemini-4-neon", "requests": 1, "refused": 0, "answered": 1, "attested": 1,
+                "statuses": {"200": 1}, "model_versions": ["gemini-4-neon"]}
+    write_task(tasks, task_id="review-api", agent="opencode", provider="gemini-a", model="gemini-4-neon-high",
+               review_profile="infra", mode="read-only", reply=APPROVAL_REPLY,
+               result_sha256=hashlib.sha256(APPROVAL_REPLY.encode()).hexdigest(),
+               write_boundary={"status": "ran", "canary_passed": True, "gemini_api": evidence})
+    recorder.record("review-api", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    [comment] = comments
+    assert ("Findings are held privately." in comment["body"]) is withheld
+    assert sweep.parse_marker(comment["body"])["route"] == "opencode"
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+    if withheld:
+        recorder.republish_withheld("review-api", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert "<details>" in comments[-1]["body"]
+        assert sweep.parse_marker(comments[-1]["body"])["route"] == "opencode"
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')

@@ -595,6 +595,7 @@ def _validate_recordable_reviewer_seat(
     repository: str | None = None,
     claude_account: str | None = None,
     agy_account: object = None,
+    provider: object = None,
     review_mode: str = "cross_family",
     low_tier: bool = False,
     published: bool = False,
@@ -686,6 +687,8 @@ def _validate_recordable_reviewer_seat(
         task_stub[CLAUDE_ACCOUNT_KEY] = claude_account
     if agy_account is not None:
         task_stub[AGY_ACCOUNT_KEY] = agy_account
+    if provider is not None:
+        task_stub["provider"] = provider  # the account of a Gemini API seat (#3162)
     try:
         candidates = _review_candidates(task_stub, canonical_model, published=published)
     except RecordError as exc:
@@ -915,6 +918,7 @@ def _existing_head_review(
                     repository=repository,
                     claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
                     agy_account=run.record.get(AGY_ACCOUNT_KEY),
+                    provider=run.record.get("provider"),
                     review_mode=run_mode,
                     low_tier=low_tier,
                 )
@@ -1024,6 +1028,7 @@ def _existing_head_review(
                 repository=repository,
                 claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
                 agy_account=run.record.get(AGY_ACCOUNT_KEY),
+                provider=run.record.get("provider"),
                 review_mode=run_mode,
                 low_tier=low_tier,
                 published=published,
@@ -4415,6 +4420,7 @@ class Cut:
             repository=repository,
             claude_account=reviewer_options.get("--claude-account"),
             agy_account=reviewer_options.get("--agy-account"),
+            provider=reviewer_options.get("--provider"),
             review_mode="cross_family",
             low_tier=False,
         )

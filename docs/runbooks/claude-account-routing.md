@@ -15,6 +15,7 @@ from there:
 | Reviewer resolver and review admission | `review/capacity.py` `review_capacity(..., lane="claude")`, `review_capacity_action` | at or below 1% remaining, or the pool is closed |
 | Unpinned dispatch account pick | `dispatcher/pool_pace.py` `choose` on routing-budget `pools` | the pool verdict is `near_cap` (used up, closed, or at the CTO reserve) |
 | Dispatch admission meter | `orchestration/dispatch_admission.py` `_meter_defer` | below 1% remaining (`near_cap`), at the CTO reserve (`cto_reserve`), or closed (`conserve`) |
+| Ordinary new work | `orchestration/dispatch_admission.py` `_meter_line` on `dispatcher/pool_pace.py` `line` | more than one point ahead of its even line: the start [waits in the queue](placement.md#waiting-for-the-accounts-even-line) |
 | Routing-budget pool verdict | `api/subscriptions.py` `pool_status` | the weekly window is used up, the plan closes the pool, or the CTO reserve is reached |
 | Capacity class (`capacity_pick`, `capacity_verdict`) | `fleet/credit_lane.py` `_capacity_class` | at or below 1% remaining, closed, or at the CTO reserve |
 
@@ -52,6 +53,15 @@ Use account a up before its reset and close account b:
 - **Burn**: a `deadline` before the reset makes the pool's target the deadline. A pool
   behind that target has a positive `pace_deficit_pct_per_hour`, and the unpinned pick
   takes the account furthest behind. The account stays usable down to the 1% floor.
+- **Early reset**: when the account is reset before its weekly anchor (the used share drops while
+  `weekly_resets_at` stays), its `deadline` ends and the pool's own target applies again
+  (`target_reason: reset`). To set a deadline for the new allowance, also set `after` to the time of
+  that reset or later. `conserve` and `cto_reserve_pct` stay until you remove them or the window ends.
+- **Reset by hand**: Monitor finds it in its readings. If it missed one, or saw it late, write the time
+  into the account's entry: `"reset_at": "<time of the reset>"`. An entry may hold only that and
+  `window_resets_at`. The even line, the target and the forecast then start at that time. Such an entry closes
+  nothing: once its week is over it is ignored, and `plan_problem` reads `other_window` until you remove it. A Monitor older
+  than this field reads the entry as `plan_invalid`, so write it only after the release.
 - **Close**: `conserve: true` makes the pool's verdict `near_cap` with `pace_reason`
   `conserve` until its window resets. No automatic Claude work goes to it: the resolver
   excludes its Claude seats ("pool closed by its bound plan (conserve)"), the pick skips it,
@@ -60,6 +70,10 @@ Use account a up before its reset and close account b:
   Leave the deadline out, because a deadline in the past invalidates the entry and reopens the pool.
 - **Reopen**: remove `conserve` from the entry. A closure also ends when the window it is
   bound to resets (the entry reads `plan_stale`).
+- **Forecast**: `unspent_headroom` is the only forecast of a pool, and `text` says it in one sentence:
+  the use of the last six hours at most, never from before the last reset, continued to the weekly
+  reset or the plan's coming deadline. With less than an hour of readings it says so and has no number.
+  The pages, the pace route and the limits list show this one.
 - **Expired or invalid entry**: a deadline in the past, a malformed entry or a bad tolerance
   setting reads `target_reason: plan_invalid` (`spend_allowed` false). The pool keeps its
   own reset target; an invalid entry closes nothing. Refresh the file before its deadlines pass.
@@ -77,7 +91,9 @@ Use account a up before its reset and close account b:
 `GET /api/state/routing-budget`:
 
 - `pools.<pool>`: `status`, `pace_reason` (`conserve`, `cto_reserve`, `behind_target`, ...),
-  `target_reason` (`plan`, `plan_stale`, `plan_invalid`, `reset`) and `conserve`.
+  `target_reason` (`plan`, `plan_stale`, `plan_invalid`, `reset`) and `conserve`. `plan_problem`
+  says why a plan does not steer the pool: `file_unreadable`, `entry_unreadable`, `deadline_passed`,
+  `other_window` or `setting_invalid`.
   `plan_window_resets_at` is the window a readable plan entry is bound to (null without
   one); beside `weekly_resets_at` it shows a stale binding. The Subscriptions page's pool
   verdict names both for a `plan_stale` or `plan_invalid` entry.
@@ -99,7 +115,9 @@ Use account a up before its reset and close account b:
   (`dispatcher.pool_pace.choose` on the served pools), or null.
 - `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
   behind its target. An account in the last 24 hours before its reset with more than 5% left
-  goes before that, earliest reset first, under the same reason. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
+  goes before that, earliest reset first, under the same reason. `default_ahead_of_line` names an account whose
+  burn is not measured yet, for example just after its reset, because it is on its even line and the default
+  account is ahead of its own. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
   dispatcher keeps its default account, and no account is named. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.

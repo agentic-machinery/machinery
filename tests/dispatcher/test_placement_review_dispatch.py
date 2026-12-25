@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -37,7 +38,7 @@ def authority(tmp_path, monkeypatch):
         "placement": {"server": "test-peer"}, "repo": "machinery", "repository": REPO,
         "worktree_branch": BRANCH, "model": "gpt-6.2-sol",
     }), encoding="utf-8")
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda repo, number, **_: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=REPO))
     return pr
@@ -390,6 +391,33 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     }
 
 
+@pytest.mark.parametrize(("chosen", "asked", "starts"), [
+    ("--agent opencode --provider gemini-a", "gemini-a", True), ("--agent opencode --provider gemini-b", "gemini-b", True),
+    ("--agent opencode --provider gemini-a", "gemini-b", False), ("--agent agy", "gemini-a", False),
+])
+def test_a_placed_worker_starts_a_paid_review_only_on_the_account_main_chose(
+    authority, tmp_path, monkeypatch, capsys, chosen, asked, starts,
+):
+    """Defect class (#3162): a worker on another server names a Gemini account itself, and main bills it although its
+    own resolver chose the other account or a subscription."""
+    seat = "--model gemini-4-neon-high --effort high"
+    resolved = Mock(return_value=(0, {"selected": {"invocation": f"dispatch {chosen} {seat}"}}))
+    monkeypatch.setattr(closeout_cli, "resolve_placed_pr", resolved)
+    monkeypatch.setattr(peer_relay, "_configure_authority_host_context", lambda _code: None)
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+    started = []
+    monkeypatch.setattr(cli, "_dispatch", lambda args, _submission=None: started.append((args.agent, args.provider)) or 0)
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD, "repo": "machinery",
+        "branch": BRANCH, "agent": "opencode", "provider": asked, "model": "gemini-4-neon-high", "effort": "high",
+        "profile": "infra", "risk": "critical",
+    }
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief"))
+    output = capsys.readouterr().out
+    assert (code, started) == ((0, [("opencode", asked)]) if starts else (3, [])), output
+    assert starts or json.loads(output)["error"] == "relay_review_route_changed"
+
+
 @pytest.mark.parametrize("knows_nonce", [True, False])
 @pytest.mark.parametrize("defect", [None, "other_parent", "other_nonce", "unsealed", "changed_reply"])
 def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_path, defect, knows_nonce, capsys):
@@ -593,7 +621,7 @@ def round_two(tmp_path, monkeypatch, capsys):
         ),
     ])
 
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     active = fleet_repos.ActiveFleetRepo(
         repo=fleet_repos.load_fleet_repos()["machinery"],
         active_github=repository,
@@ -801,7 +829,7 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
         "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
     }), encoding="utf-8")
 
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: SimpleNamespace(active_github=repository))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
@@ -918,7 +946,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
         "worktree_branch": BRANCH, "model": "gemini-4-neon-high",
     }), encoding="utf-8")
 
-    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False, "statusCheckRollup": []}
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *a, **k: SimpleNamespace(active_github=repository))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)

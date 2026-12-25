@@ -1564,11 +1564,20 @@ def _enforce_delivery(record: dict) -> None:
     # merged pull request is the evidence; it refuses an outside-owned path the same way.
     rescuable = cause is None or cause.split(":", 1)[0] in MERGE_RESCUABLE
     merged = None
+    open_scoped = None
     if (provider_failed or cause) and rescuable and (
             record.get("worktree_dirty_on_exit") is False or record.get("worktree_untracked_only_on_exit") is True):
         if merged := git.merged_delivery(record):
             _record_delivery(record, merged)
             paths = merged["paths"]
+            cause = _outside_cause(paths, owned) if owned else None
+            record.update(status="done", error=None)
+            record.pop("no_deliverable_reason", None)
+        elif (not provider_failed and cause == "no_commits_or_unknown"
+              and record.get("worktree_dirty_on_exit") is False
+              and (open_scoped := git.open_scoped_pr_delivery(record))):
+            _record_open_scoped_delivery(record, open_scoped)
+            paths = open_scoped["paths"]
             cause = _outside_cause(paths, owned) if owned else None
             record.update(status="done", error=None)
             record.pop("no_deliverable_reason", None)
@@ -1610,6 +1619,15 @@ def _record_delivery(record: dict, merged: dict) -> None:
     record["delivery_pr_merged_at"] = {
         f"{pr['repo']}#{pr['number']}": _forge_merge_timestamp(pr.get("merged_at")) for pr in prs
     }
+
+
+def _record_open_scoped_delivery(record: dict, scoped: dict) -> None:
+    """Name the open ``--pr-scope`` pull requests carrying this task's published commits (#3167)."""
+    if "audit_before" in record or "change_audit" in record or "audit_peer" in record:
+        change_audit.merged(record, scoped.get("paths", []))
+    prs = scoped.get("pull_requests") or [scoped]
+    record["delivery_pr"] = f"{scoped['repo']}#{scoped['number']}"
+    record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in prs]
 
 
 def _answer_merged_refusal(record: dict, merged: dict) -> None:
@@ -2469,6 +2487,8 @@ def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
         try:
             record.update(git.settle_worktree(record, borrowed=borrowed, salvage=salvage,
                                               verified_merged_head=verified_merged_head))
+            if _placed_server(record) is not None:
+                _apply_placed_worktree_disposition(record)
         except ImportError as exc:
             # Settlement's code could not be loaded: keep the tree and let the scheduled cleanup, a fresh process, finish.
             record.update(worktree_disposition="retained", worktree_disposition_reason=git.CODE_UNAVAILABLE,
@@ -2770,9 +2790,13 @@ def _format_correction(record: dict, text: str | None, launches: int) -> tuple[b
     """A second launch after the receipt gate refuses a schemaless code review.
 
     Schema-capable providers fail closed on their own schema check. An ambiguous
-    reply is not rewritten into one verdict. One launch is the limit.
+    reply is not rewritten into one verdict. One launch is the limit. A Gemini API review gets none: the second
+    launch's receipt and usage would replace the review's own model proof and cost (#3162).
     """
-    if launches >= 1 or record.get("require_review_verdict") is not True:
+    from lu_machinery.dispatcher.providers.opencode import is_gemini_endpoint
+
+    if (launches >= 1 or record.get("require_review_verdict") is not True
+            or is_gemini_endpoint(record.get("provider"))):
         return None
     if not text or not text.strip():
         return None
@@ -3231,6 +3255,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             try:
                 lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
+                                       activity=activity_observer(spec, invocation),
                                        terminal_result=observer(stdout_path) if observer else None,
                                        on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
@@ -3239,7 +3264,14 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 _mark_provider_ended(record, path)
                 status = 0 if lingered else child.returncode
                 if start is None and status == 0:
-                    placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
+                    try:
+                        placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
+                    except placement.PlacementError:
+                        # Never throw away a finished read-only answer because its artifact tree is invalid (#3494):
+                        # leave out/ clean so main settles the answer, then collect_artifacts records the refusal
+                        # and keeps trash/<run> on the peer.
+                        for blob in run_dir.glob("artifact-*"):
+                            blob.unlink(missing_ok=True)
                 return status
             except DeadlineExpired:
                 child.terminate()
@@ -3406,8 +3438,9 @@ def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
     """Bundle a placed write run's commits on its start head, the deliverable main lands. No commit, no bundle.
 
-    The peer's journal names what main cannot see: work left uncommitted, or a bundle that could not be made
-    (main then settles the run without commits).
+    Uncommitted files are never bundled into the landing ``commits`` blob (so leftover/oversized/unreadable files
+    can never jeopardize a successful run's deliverable); non-done runs recover uncommitted files on demand through
+    ``hands_serve._exported_recovery`` before peer release (#3492).
     """
     try:
         if git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all"):
@@ -3425,32 +3458,67 @@ def _merged_without_commits(record: dict) -> bool:
     return git.merged_delivery(dict(record, head_sha=record["worktree_start_sha"], commits_ahead=0)) is not None
 
 
+def _open_scoped_without_commits(record: dict) -> bool:
+    """Whether explicit open ``--pr-scope`` pull requests carry a placed run's published commits (#3167)."""
+    return git.open_scoped_pr_delivery(
+        dict(record, head_sha=record["worktree_start_sha"], commits_ahead=0, worktree_dirty_on_exit=False)
+    ) is not None
+
+
+def _bundle_head(tree: Path, bundle: Path) -> str | None:
+    """Return the exact ``HEAD`` commit SHA advertised by a placed bundle, or None."""
+    try:
+        listing = git._verification_git(tree, "bundle", "list-heads", str(bundle))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    for raw_line in listing.splitlines():
+        parts = raw_line.split()
+        if len(parts) == 2 and parts[1] == "HEAD":
+            return parts[0]
+    return None
+
+
+def _tip_on_upstream(record: dict, tree: Path, tip: str) -> bool:
+    """Whether ``tip`` is already an ancestor of the remote default branch."""
+    remote = record["worktree_remote_url"]
+    try:
+        _, upstream = git.remote_default(record)
+        git._verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, upstream,
+                              credential_remote=remote, timeout=git.VERIFICATION_FETCH_TIMEOUT)
+        git._verification_git(tree, "merge-base", "--is-ancestor", tip, upstream)
+    except (OSError, ValueError, IndexError, TaskScratchError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def _merged_and_moved_on(record: dict, tree: Path, bundle: Path) -> bool:
     """Whether a placed run's tip is already on the default branch and merged pull requests carry its work.
 
     A worker that merged its pull requests and moved to new main has nothing left to land, and no pull request has
     that tip as its head. Settlement then reads the merged delivery itself, owned paths included.
     """
-    remote = record["worktree_remote_url"]
-    try:
-        tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
-        _, upstream = git.remote_default(record)
-        git._verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, upstream,
-                              credential_remote=remote, timeout=git.VERIFICATION_FETCH_TIMEOUT)
-        git._verification_git(tree, "merge-base", "--is-ancestor", tip, upstream)
-    except (OSError, ValueError, IndexError, TaskScratchError, subprocess.SubprocessError):
+    tip = _bundle_head(tree, bundle)
+    if not tip or not _tip_on_upstream(record, tree, tip):
         return False  # own commits, or no proof that there are none: the refusal stands
     return _merged_without_commits(record)
 
 
-def _tip_merged(record: dict, tree: Path, bundle: Path) -> bool:
-    """Whether a merged pull request of the run has its tip: one it took over may start from an older main than the run."""
-    try:
-        tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return False
-    # Without a count, only the run's own and accepted pull requests are asked, as settlement asks them after this.
-    return git.merged_delivery(dict(record, head_sha=tip, commits_ahead=0), covered=True) is not None
+def _tip_merged(record: dict, tree: Path, bundle: Path) -> tuple[bool, str | None]:
+    """Return ``(merged, tip_for_settlement)`` when a merged pull request of the run covers the bundle's ``HEAD``.
+
+    When the tip is already on the remote default branch (e.g. a ``--branch`` takeover that moved to its squash
+    commit), pass ``commits_ahead=0`` so commit-PR lookup is skipped for upstream commits and settlement resolves
+    the merged PR directly without setting ``placement_merged_tip``. Otherwise pass ``commits_ahead=1`` so
+    commit-PR association finds squash-merged PRs on renamed or follow-up branches while ``merged_delivery``
+    still enforces task attribution and exact coverage.
+    """
+    tip = _bundle_head(tree, bundle)
+    if not tip or tip == record.get("worktree_start_sha"):
+        return False, None
+    on_upstream = _tip_on_upstream(record, tree, tip)
+    if git.merged_delivery(dict(record, head_sha=tip, commits_ahead=0 if on_upstream else 1), covered=True) is not None:
+        return True, None if on_upstream else tip
+    return False, None
 
 
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
@@ -3489,12 +3557,21 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside)
         except git.PlacedLandingRefused as exc:
-            if (exc.code in {"placement_landing_refused:publication_unverifiable",
-                             "placement_landing_refused:paths_unverifiable"}
-                    and _merged_and_moved_on(record, spec.worktree, Path(stream.name))):
-                return None
-            if exc.code == "placement_landing_refused:not_descendant" and _tip_merged(record, spec.worktree, Path(stream.name)):
-                return None  # settlement reads the merged delivery itself, owned paths included
+            if exc.code in (
+                "placement_landing_refused:publication_unverifiable",
+                "placement_landing_refused:paths_unverifiable",
+                "placement_landing_refused:not_descendant",
+            ):
+                if (
+                    exc.code != "placement_landing_refused:not_descendant"
+                    and _merged_and_moved_on(record, spec.worktree, Path(stream.name))
+                ):
+                    return None
+                merged_ok, merged_tip = _tip_merged(record, spec.worktree, Path(stream.name))
+                if merged_ok:
+                    if merged_tip is not None:
+                        record["placement_merged_tip"] = merged_tip
+                    return None  # settlement reads the merged delivery itself, owned paths included
             if exc.pushed is not None:
                 record["placement_landing_unconfirmed"] = exc.pushed  # the ref and tip a push may have published
             return exc.code
@@ -3605,20 +3682,82 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
-    """Copy a placed run's artifact files to main; False when the copy failed and its server must keep them.
+    """Copy a placed run's artifact files and write-recovery bundle to main; False when the peer must keep them.
 
-    That failure sends one message: its key names the run. A message that cannot be sent raises, and the run stays
-    charged until a later pass sends it.
+    Each failure sends one message whose key names the run. A message that cannot be sent raises, and the run
+    stays charged until a later pass sends it.
     """
+    keep = False
     outcome = run.collect_artifacts()
-    if outcome["state"] != "kept":
-        return True
-    record = run.read()
-    key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
-    change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
-                             f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
-                             f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
-    return False
+    if outcome["state"] == "kept":
+        keep = True
+        record = run.read()
+        key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
+        change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
+                                 f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
+                                 f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
+    recovery = run.collect_recovery()
+    if recovery["state"] == "kept":
+        keep = True
+        record = run.read()
+        key = store.digest(f"placed-recovery:{record['task_id']}:{record['nonce']}".encode())
+        change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
+                                 f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
+                                 f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")
+    return not keep
+
+
+_PEER_TREE_GAPS = frozenset({"checkout_status", "checkout_inventory_incomplete", "peer_capture_too_large"})
+
+
+def _apply_placed_tree_state(record: dict, outcome: Mapping | None) -> None:
+    """Record the peer checkout's dirty/clean/unknown state on a placed task record (#3492 AC-02)."""
+    recovery_tree = outcome.get("recovery_tree") if isinstance(outcome, Mapping) else None
+    recovery_bundle = outcome.get("recovery_bundle") if isinstance(outcome, Mapping) else None
+    audit_peer = record.get("audit_peer")
+
+    audit_dirty = (
+        bool(audit_peer.get("dirty"))
+        if isinstance(audit_peer, Mapping) and isinstance(audit_peer.get("dirty"), list)
+        else None
+    )
+    audit_gaps = set(audit_peer.get("gaps") or ()) if isinstance(audit_peer, Mapping) else set()
+    audit_clean = (
+        audit_dirty is False
+        and isinstance(audit_peer, Mapping)
+        and not (audit_gaps & _PEER_TREE_GAPS)
+    )
+    tree_dirty = recovery_tree.get("dirty") if isinstance(recovery_tree, Mapping) else None
+    bundle_unfinished = bool(recovery_bundle.get("has_unfinished")) if isinstance(recovery_bundle, Mapping) else False
+
+    if audit_dirty is True or tree_dirty is True or bundle_unfinished:
+        record["worktree_dirty_on_exit"] = True
+        record["worktree_untracked_only_on_exit"] = (
+            bool(recovery_tree.get("untracked_only")) if isinstance(recovery_tree, Mapping) else None
+        )
+    elif tree_dirty is False or audit_clean:
+        record["worktree_dirty_on_exit"] = False
+        record["worktree_untracked_only_on_exit"] = False
+    else:
+        record["worktree_dirty_on_exit"] = None
+        record["worktree_untracked_only_on_exit"] = None
+
+
+def _apply_placed_worktree_disposition(record: dict) -> None:
+    """Never label a placed run's worktree disposition ``clean`` when the peer tree was dirty or unknown (#3492)."""
+    if record.get("worktree_disposition_reason") != "clean":
+        return
+    dirty = record.get("worktree_dirty_on_exit")
+    if dirty is True:
+        rb = (record.get("placement") or {}).get("recovery_bundle")
+        if isinstance(rb, Mapping) and (rb.get("state") == "kept" or rb.get("error")):
+            record["worktree_disposition_reason"] = "placed_dirty_kept"
+        elif isinstance(rb, Mapping) and rb.get("path"):
+            record["worktree_disposition_reason"] = "placed_dirty_recovered"
+        else:
+            record["worktree_disposition_reason"] = "placed_dirty"
+    elif dirty is None:
+        record["worktree_disposition_reason"] = "unknown"
 
 
 def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict,
@@ -3815,11 +3954,15 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         return
     store.replace(record, store.record_path(spec.task_id), require_existing=True)
     if "orchestrator" not in record and spec.mode == "workspace-write":
-        if run.imported_output(n, placement.COMMITS_BLOB) is None:
-            # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure.
+        commits_blob = run.imported_output(n, placement.COMMITS_BLOB)
+        if commits_blob is None or not git.bundle_has_head(spec.worktree, commits_blob):
+            # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure,
+            # or carry only refs/placed/unfinished (which never lands and stays in the recovery bundle).
             peer = run.read()["launches"][str(n)].get("change_capture")
             head = peer.get("head") if isinstance(peer, dict) else None
-            if head and head == record.get("worktree_start_sha") and _merged_without_commits(record):
+            if head and head == record.get("worktree_start_sha") and (
+                _merged_without_commits(record) or _open_scoped_without_commits(record)
+            ):
                 run.commit(spec.final_file, response=text.encode())
                 return
             run.abandon("no_deliverable", "placement_commits_missing")
@@ -4765,6 +4908,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     cause = ("orchestrator_tree_unproven: the turn's processes were not proven gone before its tree "
                              "was checked")
                     record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
+            if placed_run is not None:
+                _apply_placed_tree_state(record, placed_outcome)
             change_audit.settle(record, spec.worktree, placed=placed_server is not None, drafts=_savant_draft(record))
             if "orchestrator" not in record and (running_children := _running_children(record)):
                 # A run that ends while a task it dispatched still runs left that result unconsumed (#12156).

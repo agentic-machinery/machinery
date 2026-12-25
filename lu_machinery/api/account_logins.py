@@ -2,9 +2,10 @@
 
 Each Claude subscription label is asked ``claude auth status --json`` with its
 own ``CLAUDE_CONFIG_DIR`` (the probe dispatcher admission runs before every
-labelled launch). Each Codex subscription label is asked ``codex login status``
-with its own ``CODEX_HOME`` (``codex_accounts._require_login``): exit 0 is
-signed in, a non-zero exit that prints ``Not logged in`` is signed out.
+labelled launch). A Codex subscription label is signed in only when the
+provider accepted its login (``codex_accounts.login_report``): ``codex login
+status`` says "Logged in" for any login file, an ended one too. An ended, rejected
+or missing login is signed out; one that could not be checked is unknown.
 AGY reads the account quota response from ``agy usage --json``. Grok reads the
 login message from ``grok models``. Both use the CLI's explicit signed-out
 response. A row carries the account label, provider and sign-in state, with
@@ -70,8 +71,8 @@ from lu_machinery.agent_runtime.attempt_boundary import (
 from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
-    CodexAccountRefused,
-    codex_account_home,
+    SIGNED_OUT_CODES,
+    login_report,
 )
 from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.scratch import ensure_scratch_root
@@ -90,8 +91,6 @@ _MAX_BANKED_COUNT = 999
 _CLAUDE_NAMES = {DEFAULT_CLAUDE_ACCOUNT: "Claude a", "b": "Claude b"}
 _CODEX_NAMES = {DEFAULT_CODEX_ACCOUNT: "Codex a", "b-sub": "Codex b"}
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
-# The line ``codex login status`` prints, with a non-zero exit, for a home without a login.
-_CODEX_SIGNED_OUT = "Not logged in"
 
 _lock = threading.Lock()
 _snapshot: dict[str, Any] | None = None
@@ -242,26 +241,11 @@ def _claude_row(label: str) -> dict[str, Any]:
 
 
 def _codex_row(label: str) -> dict[str, Any]:
-    row: dict[str, Any] = {"account": _CODEX_NAMES.get(label, f"Codex {label}"), "provider": "codex"}
-    try:
-        home = codex_account_home(label)
-    except CodexAccountRefused as exc:
-        return {**row, "logged_in": None, "error": exc.code}
-    codex = _cli("codex")
-    if codex is None:
-        return {**row, "logged_in": None, "error": "codex_cli_not_found"}
-    result = _run([codex, "login", "status"], _child_env({"CODEX_HOME": str(home)}), home, with_stderr=True)
-    if result is None:
-        return {**row, "logged_in": None, "error": "probe_failed"}
-    returncode, output = result
-    if returncode == 0:
-        logged_in: bool | None = True
-    elif _CODEX_SIGNED_OUT in output.decode("utf-8", "replace").splitlines():
-        logged_in = False
-    else:
-        return {**row, "logged_in": None, "error": "probe_failed"}
-    # Codex reports no sign-in end date; the row says so rather than guessing.
-    return {**row, "logged_in": logged_in, "expires_at": None, "expiry_reported": False}
+    login = login_report(label)[0]  # the gravest thing about it
+    code = login["code"]
+    return {"account": _CODEX_NAMES.get(label, f"Codex {label}"), "provider": "codex",
+            "logged_in": True if code is None else False if code in SIGNED_OUT_CODES else None, "error": code,
+            "expires_at": login["ends_at"], "expiry_reported": login["ends_at"] is not None}
 
 
 def _agy_login(returncode: int, output: bytes) -> bool | None:

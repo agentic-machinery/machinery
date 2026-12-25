@@ -31,12 +31,12 @@ _CODEX_POOL = "codex:a:api_credit"
 _GOOGLE_POOL = "gemini:a:api_credit"
 _ACCOUNT_IDS = {
     "claude:a", "claude:b", "codex:a", "codex:b", "agy:gemini", "agy:claude_gpt",
-    "agy:gemini:b", "agy:claude_gpt:b", "grok",
+    "agy:gemini:b", "agy:claude_gpt:b",
 }
 
 
 @pytest.fixture
-def monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, even_use):
     ctx = fixture_context(tmp_path).with_roots(dashboards_dir=Path(ai_accounts.__file__).parent / "dashboards")
     now = datetime.now(UTC)
     reset = (now + timedelta(days=2)).isoformat()
@@ -48,8 +48,7 @@ def monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return {
             "account": name, "plan": plan,
             "reading": {"status": "fresh", "read_at": read_at, "age_s": 121},
-            "weekly": {"status": "ok", "left_pct": 35.5, "resets_at": reset},
-            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 75},
+            "weekly": {"status": "ok", "left_pct": 35.5, "used_pct": 64.5, "resets_at": reset},
         }
 
     accounts = [account(name) for name in subscriptions.POOL_IDS]
@@ -135,7 +134,7 @@ def test_account_route_keeps_unreadable_figures_unknown(monitor):
     assert rows["claude:b"]["windows"][0]["resets_at"] == _UNKNOWN
     assert rows["codex:b"]["windows"][0]["quota_left_pct"] == _UNKNOWN
     assert rows["claude:a"]["unspent_headroom"]["status"] == "red"
-    assert rows["claude:a"]["unspent_headroom"]["projected_left_pct"] == 14
+    assert rows["claude:a"]["unspent_headroom"]["projected_left_pct"] == 10
     assert rows["claude:b"]["unspent_headroom"]["status"] == "unknown"
 
     credits = _credit_rows(client)
@@ -510,6 +509,10 @@ def test_limits_ranking_orders_runouts_unspent_fine_unknown_and_separates_routin
         "grok": {"status": "near_cap", "pace_reason": "conserve", "spend_allowed": False},
     }
     thresholds = {"material_leftover_pct": 10.0, "urgent_reset_hours": 72.0}
+    speeds = {"AGY b Claude/GPT": 1.0, "Codex a": 60 / (121 / 60), "AGY Gemini": 0.5, "Claude a": 1.0, "Codex b": 0.5, "Grok+Cursor": 0.1}
+    for name, speed in speeds.items():
+        pool_states[active_pools[name]]["unspent_headroom"] = subscriptions._forecast(
+            reading, accounts[name]["weekly"], speed, None, thresholds, now)
     limits = ai_accounts.build_limits(
         account_rows=accounts,
         active_pools=active_pools,
@@ -563,13 +566,14 @@ def test_credit_limit_arithmetic_and_refusals():
     assert leaves_six is not None and leaves_six["category"] == "unspent"
     assert leaves_six["projected_left"] == 6.0 and leaves_six["unit"] == "USD"
 
-    # $18 left at $4/h (= 22.222%/h of $18) for 6 hours is $6 short (runs out in 4.5h, 1.5h = 5400s before expiry).
+    # $18 left at $4/h (= 22.222%/h of $18) for 6 hours is too much (runs out in 4.5h, 1.5h = 5400s before expiry).
     short_six = ai_accounts._credit_limit(
         row(18.0), {"burn_pct_per_hour": 4.0 * 100.0 / 18.0, "unmeasured": []},
         None, None, {}, thresholds, now,
     )
     assert short_six is not None and short_six["category"] == "runs_out" and short_six["exhausted"] is False
-    assert short_six["shortfall_amount"] == 6.0 and short_six["runs_out_in_s"] == 16200 and short_six["shortfall_s"] == 5400
+    assert short_six["forecast"] == "at this speed used up on 1 Jan 13:30 UTC, 2 hours too early"
+    assert short_six["runs_out_in_s"] == 16200 and short_six["shortfall_s"] == 5400
 
     # Genuine zero balance is exhausted now; measured burn of 0 is a real zero (unspent).
     zero = ai_accounts._credit_limit(row(0.0), None, None, None, {}, thresholds, now)
@@ -626,7 +630,6 @@ def test_ai_accounts_serves_fresh_subscriptions_and_excludes_ended_when_task_cac
             "account": "Claude a", "plan": {"status": "ok", "ended": False, "next_renewal_on": plan_day},
             "reading": {"status": "fresh", "read_at": read_at, "age_s": 30},
             "weekly": {"status": "ok", "used_pct": 24.0, "left_pct": 76.0, "resets_at": reset, "reset_passed": False},
-            "pace": {"status": "ok", "lasts_to_reset": False, "runs_out_at": (now + timedelta(hours=12)).isoformat()},
         },
         {
             "account": "Grok+Cursor", "plan": {"status": "ok", "ended": True, "cancelled": True, "ends_on": "2026-12-14"},
@@ -635,6 +638,8 @@ def test_ai_accounts_serves_fresh_subscriptions_and_excludes_ended_when_task_cac
         },
     ]}]}
     monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: fresh_snapshot)
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(
+        lambda _pool: [(9.0, now + timedelta(days=2), now - timedelta(hours=5))]))
     monkeypatch.setattr(ai_accounts, "_LOCAL_TTL_S", 3600.0)
     data = client.get(_ROUTE).json()
     subs_by_id = {row["id"]: row for row in data["subscriptions"]}
@@ -666,11 +671,11 @@ def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_sessio
         {"reading": {"status": "fresh", "read_at": read_at},
          "weekly": {"status": "ok", "used_pct": 100.0, "left_pct": 0.0, "resets_at": (now + timedelta(days=5)).isoformat()},
          "pace": {"status": "unknown", "reason": "no_pace"}},
-        {"status": "cool", "spend_allowed": False, "target_reason": "plan_invalid"},
-        {"material_leftover_pct": 10.0, "urgent_reset_hours": 72.0}, now,
+        {"status": "cool", "spend_allowed": False, "target_reason": "plan_invalid", "plan_problem": "deadline_passed",
+         "unspent_headroom": subscriptions._headroom("runs_out", "weekly_used_up", 0)}, now,
     )
     assert exhausted_no_pace["category"] == "runs_out" and exhausted_no_pace["exhausted"] is True
-    assert exhausted_no_pace["routing"] == {"state": "admitting", "reason": "plan_invalid", "source": "pool_status"}
+    assert exhausted_no_pace["routing"] == {"state": "admitting", "reason": "deadline_passed", "source": "pool_status"}
 
     # F6 + F8: stale reading with a reported 5-hour window stays named as unknown/stale_reading;
     # a missing-reading blank placeholder (no reported 5-hour window) is omitted.

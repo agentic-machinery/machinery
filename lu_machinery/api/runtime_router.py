@@ -3057,11 +3057,12 @@ _SUBSCRIPTION_REASONS = frozenset({
 _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
     code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES
 } | {
-    "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found", "codex_cli_not_found",
+    "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found",
     "agy_cli_not_found", "grok_cli_not_found",
     "codex_account_binding_invalid", "codex_account_unbound", "codex_account_login_unverified",
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",
+    "codex_account_login_expired", "codex_account_login_rejected", "codex_account_login_unreadable",
 }
 _WINDOW_LABELS = frozenset({
     "Weekly", "Session", "Primary", "Secondary", "Tertiary", "primary", "secondary", "tertiary",
@@ -3100,11 +3101,13 @@ def _subscription_section(raw: object) -> dict[str, Any]:
 def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | None = None) -> dict[str, Any]:
     snapshot = panel_values.mapping(raw)
     now = subscriptions._moment(snapshot.get("generated_at")) or datetime.now(UTC)
-    thresholds = ((subscriptions.pace_config_or_none() or {}).get("unspent_headroom")
-                  if routing_pools is None else None)
+    if routing_pools is None:
+        routing_pools = subscriptions.pool_statuses(snapshot, now=now, config=subscriptions.pace_config_or_none(),
+                                                    readings=subscriptions.READINGS)
     providers = []
     identities = {provider: (label, {account: key for account, key, *_ in accounts})
                   for provider, label, accounts in subscriptions.PROVIDERS}
+    closed = subscriptions.closed_pools()
     for provider in panel_values.rows(snapshot.get("providers"), 16):
         provider_id = provider.get("provider")
         identity = identities.get(provider_id) if isinstance(provider_id, str) else None
@@ -3114,17 +3117,14 @@ def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | Non
         rows = []
         for account in panel_values.rows(provider.get("accounts"), 16):
             name = panel_values.choice(account.get("account"), accounts)
-            if name is None:
+            if name is None or subscriptions.POOL_IDS[name] in closed:
                 continue
             row: dict[str, Any] = {"account": name, "plan_key": accounts[name],
                    "source": panel_values.choice(account.get("source"), {"usage_cache", "monitor"})}
             for section in ("reading", "weekly", "session", "pace", "credits", "banked_resets", "plan"):
                 row[section] = _subscription_section(account.get(section))
-            if routing_pools is None:
-                row["unspent_headroom"] = subscriptions.unspent_headroom(account, thresholds, now=now)
-            else:
-                pool = panel_values.mapping(routing_pools.get(subscriptions.POOL_IDS[name]))
-                row["unspent_headroom"] = pool.get("unspent_headroom")
+            pool = panel_values.mapping(routing_pools.get(subscriptions.POOL_IDS[name]))
+            row["unspent_headroom"] = subscriptions.public_forecast(pool.get("unspent_headroom"))
             row["extra_windows"] = [_subscription_section(window)
                                     for window in panel_values.rows(account.get("extra_windows"), 20)]
             # Percent breakdown labels have their own closed vocabulary in the reader.
@@ -3136,7 +3136,8 @@ def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | Non
                 and re.fullmatch(r"(?:100|[0-9]{1,2})(?:\.[0-9]{1,2})?%", item["value"])
             ]
             rows.append(row)
-        providers.append({"provider": provider["provider"], "label": label, "accounts": rows})
+        if rows:
+            providers.append({"provider": provider["provider"], "label": label, "accounts": rows})
     sources = panel_values.mapping(snapshot.get("sources"))
     try:
         catalog_model_ids = current_catalog_model_ids(load_model_catalog())

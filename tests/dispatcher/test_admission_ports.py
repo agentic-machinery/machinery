@@ -859,6 +859,58 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
         "schema": None, "agent": "claude", "chosen": "a", "source": "explicit", "reason": "owner order"}
 
 
+@pytest.mark.parametrize(("agent", "model", "labels"), [
+    ("codex", "gpt-6.2-sol", ("sub", "b-sub")), ("agy", "gemini-4-neon-high", ("a", "b")),
+    ("claude", "claude-opus-5-6", ("a", "b")),
+])
+@pytest.mark.parametrize("flags", [("--pr", "42", "--risk", "high"), ("--risk", "high"), ()])
+def test_unpinned_review_goes_to_the_account_behind_pace(monkeypatch, agent, model, labels, flags):
+    """Defect class: a review stays on the default account, ahead of its pace, while the seat's twin is behind.
+
+    A read-only run without review flags takes the same choice. An account the resolver named still wins.
+    """
+    from lu_machinery.agent_runtime import agy_accounts
+    from lu_machinery.dispatcher import pool_selector
+
+    now = datetime.now(UTC)
+    rows = {f"{agent}:{label}": {
+        "route": {"agent": agent, "account": label}, "status": "cool", "target_model": "rolling", "used_pct": used,
+        "weekly_resets_at": (now + timedelta(days=2)).isoformat(), "pace_deficit_pct_per_hour": deficit,
+    } for label, used, deficit in zip(labels, (92.0, 30.0), (-0.4, 1.1), strict=True)}
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {"generated_at": now.isoformat(), "pools": rows})
+    monkeypatch.setattr(agy_accounts, "agy_accounts_configured", lambda: True)
+    monkeypatch.setattr(admission, "default_account", lambda agent: (labels[0], "builtin"))
+    monkeypatch.setattr(admission, "account_refusal", lambda agent, model, label, record: None)
+    argv = ["dispatch", "--agent", agent, "--model", model, "--mode", "read-only", "--prompt", "x", *flags]
+
+    args = cli.build_parser().parse_args(argv)
+    record = cli.choose_account(args, agent)
+    assert (record["chosen"], record["source"], record["reason"]) == (labels[1], "pace", "largest_deficit")
+    assert getattr(args, f"{agent}_account") == labels[1]
+    assert record["candidates"][labels[0]]["deficit_pct_per_hour"] == -0.4
+
+    pinned = cli.build_parser().parse_args([*argv, f"--{agent}-account", labels[0], "--account-reason", "resolver"])
+    assert cli.choose_account(pinned, agent)["source"] == "explicit"
+    assert getattr(pinned, f"{agent}_account") == labels[0]
+
+
+def test_review_account_meets_the_gates_of_a_review_not_of_other_work(monkeypatch):
+    """Defect class: a plan stop that never binds reviews takes an account out of a review's pace choice."""
+    from lu_machinery.agent_runtime import model_pause
+    from lu_machinery.dispatcher import headroom, host_admission
+
+    policy = {**model_pause.load_policy(), "headroom": [
+        {"lane": "codex:b", "pattern": "gpt-*", "max_weekly_used_pct": 0.0}]}
+    monkeypatch.setattr(model_pause, "load_policy", lambda *args, **kwargs: policy)
+    monkeypatch.setattr(model_pause, "routing_budget_used_pct", lambda *args, **kwargs: 10.0)
+    monkeypatch.setattr(admission, "codex_account", lambda agent, label: {"codex_account": label})
+    monkeypatch.setattr(host_admission, "check_credit", lambda *args: None)
+    monkeypatch.setattr(headroom, "check_runtime", lambda *args, **kwargs: None)
+    record = {"mode": "read-only"}
+    assert "MODEL_HEADROOM:" in str(admission.account_refusal("codex", "gpt-6.2-sol", "b-sub", record))
+    assert admission.account_refusal("codex", "gpt-6.2-sol", "b-sub", {**record, "pr": 42, "risk": "high"}) is None
+
+
 def test_unknown_pace_is_never_treated_as_a_preference():
     """Defect class: unknown pace treated as a preference.
 

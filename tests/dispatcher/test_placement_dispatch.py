@@ -201,11 +201,14 @@ class Hands(placement.InProcessHands):
         return result
 
     def get(self, h, n, name, offset, limit, *, timeout):
-        """Artifact files come from the peer's own code and run directory, as every real copy reads them."""
+        """Artifact and recovery files come from the peer's own code and run directory, as every real copy reads them."""
         try:
             return super().get(h, n, name, offset, limit, timeout=timeout)
         except placement.HandsRefused as exc:
-            if exc.code != "not_listed" or not name.startswith("artifact-") or self.peer is None:
+            delegated = name.startswith("artifact-") or name in {
+                placement.RECOVERY_META_BLOB, placement.RECOVERY_BUNDLE_BLOB,
+            }
+            if exc.code != "not_listed" or not delegated or self.peer is None:
                 raise
         try:
             return self.peer.get(h, n, name, offset, limit)[1]
@@ -3342,3 +3345,890 @@ def test_placed_no_deliverable_settlements_always_record_settle_cause(tmp_path, 
     stale = {"placement": {"server": PEER}, "no_deliverable_reason": "placement_commits_missing"}
     worker._project_placement(stale, {"status": "done", "error": None})
     assert "no_deliverable_reason" not in stale
+
+
+@pytest.mark.parametrize("case", ["untracked_file", "changed_file_with_ignored", "changed_file_with_private_exclusions"])
+def test_failed_placed_write_keeps_uncommitted_files_in_never_landing_recovery_bundle(
+    world, local_origin, tmp_path, monkeypatch, case,
+):
+    """Defect class (#3492 AC-01..AC-05): a failed placed write run drops uncommitted untracked or modified files
+    and reports the tree as clean, or leaks ignored/private/credential files, or silently deletes skipped files,
+    or allows landing unfinished commits."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    remote = local_origin
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+    (world.repo / "tracked.txt").write_text("original\n")
+    (world.repo / ".gitignore").write_text("*.ignored\n")
+    run_git(world.repo, "add", "tracked.txt", ".gitignore")
+    run_git(world.repo, *identity, "commit", "-qm", "Seed tracked file and gitignore")
+    run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/main")
+    run_git(world.repo, "fetch", "-q", "origin")
+    run_git(world.hands.scratch / "repo", "fetch", "-q", "origin")
+    run_git(world.hands.scratch / "repo", "reset", "--hard", "-q", "origin/main")
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stderr = kwargs["cwd"], kwargs["stderr"]
+        if case == "untracked_file":
+            (cwd / "draft.md").write_text("uncommitted draft work\n")
+        elif case == "changed_file_with_ignored":
+            (cwd / "tracked.txt").write_text("updated tracked work\n")
+            (cwd / "scratch.ignored").write_text("ignored build cache\n")
+        else:
+            (cwd / "tracked.txt").write_text("updated tracked work\n")
+            (cwd / "scratch.ignored").write_text("ignored build cache\n")
+            (cwd / ".env.local").write_text("PRIVATE_KEY=do-not-copy\n")
+            (cwd / "token.txt").write_text("prefix ghp_" + "A" * 36 + " suffix\n")
+        Path(argv[1]).write_text("")
+        stderr.write(b"provider stopped early\n")
+        return SimpleNamespace(returncode=1)
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
+    world.hands.write = provider
+    world.hands.exit_status = 1
+    world.hands.commits = False
+    world.hands.deletes = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "draft.md", "--owned-path", "tracked.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    assert record["worktree_dirty_on_exit"] is True
+    # world fixture stubs _reap_settled; exercise the real placed disposition adjustment directly.
+    record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
+    worker._apply_placed_worktree_disposition(record)
+
+    recovery = record["placement"]["recovery_bundle"]
+    bundle = world.tasks / recovery["path"]
+    assert bundle.parent == world.tasks / f"{TASK}.artifacts"
+    assert store.digest(bundle.read_bytes()) == recovery["sha256"]
+    peer_state = world.hands.scratch / "peer-state"
+    assert world.index.count(PEER) == 0
+
+    if case == "changed_file_with_private_exclusions":
+        assert record["worktree_disposition_reason"] == "placed_dirty_kept"
+        assert recovery["state"] == "kept" and recovery["error"] == "placement_recovery_unbundled_files"
+        assert recovery["unbundled_count"] == 2
+        kept_dir = peer_state / "trash" / recovery["run"]
+        assert (kept_dir / "checkout" / "token.txt").is_file()
+        assert any(f"trash/{recovery['run']}" in msg and "placement_recovery_unbundled_files" in msg for _, msg in alerts)
+    else:
+        assert record["worktree_disposition_reason"] == "placed_dirty_recovered"
+        assert recovery["state"] == "promoted"
+        # Peer run directory was removed only after main obtained the verified bundle (not left in trash/).
+        assert not (peer_state / "trash").exists() or not list((peer_state / "trash").iterdir())
+        assert not alerts
+
+    # Verify the recovery bundle carries the exact unfinished files on refs/placed/unfinished with marker trailer.
+    check_repo = tmp_path / "check-recovery"
+    run_git(tmp_path, "clone", "-q", str(remote), str(check_repo))
+    heads = run_git(check_repo, "bundle", "list-heads", str(bundle))
+    assert git.PLACED_UNFINISHED_REF in heads and "HEAD" not in heads.split()
+    run_git(check_repo, "fetch", "-q", str(bundle), git.PLACED_UNFINISHED_REF)
+    commit_msg = run_git(check_repo, "log", "-1", "--format=%B", "FETCH_HEAD")
+    assert git.PLACED_UNFINISHED_TRAILER in commit_msg
+    tree_files = set(run_git(check_repo, "ls-tree", "-r", "--name-only", "FETCH_HEAD").splitlines())
+    if case == "untracked_file":
+        assert "draft.md" in tree_files
+        assert run_git(check_repo, "show", "FETCH_HEAD:draft.md") == "uncommitted draft work"
+    else:
+        assert run_git(check_repo, "show", "FETCH_HEAD:tracked.txt") == "updated tracked work"
+        assert "scratch.ignored" not in tree_files
+        assert ".env.local" not in tree_files
+        assert "token.txt" not in tree_files
+
+    # Belt and suspenders: git.land_placed_commits must refuse to land an unfinished-only bundle.
+    with pytest.raises(git.PlacedLandingRefused, match="bundle_heads"):
+        git.land_placed_commits(record, check_repo, bundle, lambda _paths: None)
+
+
+def test_land_placed_commits_refuses_unfinished_trailer_even_on_head(tmp_path, monkeypatch):
+    """Defect class (#3492): an unfinished recovery commit re-tagged as HEAD could be landed or pushed."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    run_git(tmp_path, "init", "--bare", "-q", str(remote))
+    run_git(tmp_path, "init", "-q", str(repo))
+    (repo / "base.txt").write_text("base\n")
+    run_git(repo, "add", "base.txt")
+    run_git(repo, *identity, "commit", "-qm", "base")
+    start = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "remote", "add", "origin", str(remote))
+    run_git(remote, "fetch", "-q", str(repo), "HEAD:refs/heads/main")
+    (repo / "wip.txt").write_text("wip\n")
+    run_git(repo, "add", "wip.txt")
+    run_git(repo, *identity, "commit", "-qm", f"WIP\n\n{git.PLACED_UNFINISHED_TRAILER}")
+    bundle = tmp_path / "wip.bundle"
+    run_git(repo, "bundle", "create", "-q", str(bundle), "HEAD", f"^{start}")
+    run_git(repo, "reset", "--hard", "-q", start)
+
+    monkeypatch.setattr(git, "canonical_origins", lambda _info: {str(remote)})
+    monkeypatch.setattr(git, "resolve_repo", lambda _key: (repo, {"github": "sample/repo"}))
+    record = {
+        "repo": "pub",
+        "worktree_branch": "codex/test-wip",
+        "worktree_start_sha": start,
+        "worktree_remote_url": str(remote),
+    }
+    with pytest.raises(git.PlacedLandingRefused, match="unfinished_commit"):
+        git.land_placed_commits(record, repo, bundle, lambda _paths: None)
+
+
+@pytest.mark.parametrize("fault", ["size_limit_exceeded", "copy_refused"])
+def test_placed_recovery_failure_or_oversize_keeps_peer_folder_and_alerts(
+    world, local_origin, tmp_path, monkeypatch, fault,
+):
+    """Defect class (#3492 AC-03..AC-05): when copying unfinished files fails or exceeds the size limit,
+    the peer run folder is deleted instead of kept in trash/<run> with an alert and non-clean disposition."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+
+    if fault == "size_limit_exceeded":
+        monkeypatch.setattr(placement.PlacementSettings, "import_budget_bytes", 128)
+    else:
+        monkeypatch.setattr(git, "bundle_placed_work",
+                            lambda *_a, **_kw: (_ for _ in ()).throw(git.PlacedRecoveryError("placement_recovery_failed")))
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        (kwargs["cwd"] / "big.txt").write_text("x" * 1024)
+        Path(argv[1]).write_text("")
+        return SimpleNamespace(returncode=1)
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
+    world.hands.write = provider
+    world.hands.exit_status = 1
+    world.hands.commits = False
+    world.hands.deletes = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "big.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    assert record["worktree_dirty_on_exit"] is True
+    record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
+    worker._apply_placed_worktree_disposition(record)
+    assert record["worktree_disposition_reason"] == "placed_dirty_kept"
+
+    recovery = record["placement"]["recovery_bundle"]
+    assert recovery["state"] == "kept"
+    expected_err = "placement_recovery_too_large" if fault == "size_limit_exceeded" else "placement_recovery_failed"
+    assert expected_err in recovery["error"]
+    kept_dir = world.hands.scratch / "peer-state" / "trash" / recovery["run"]
+    assert (kept_dir / "checkout" / "big.txt").read_text() == "x" * 1024
+    assert any(f"trash/{recovery['run']}" in msg and expected_err in msg for _, msg in alerts)
+
+
+def test_cancelled_placed_write_recovers_uncommitted_files_on_demand(tmp_path):
+    """Defect class (#3492 AC-01..AC-03, AC-06): a cancelled placed write run killed before _finish_placed_write
+    loses its uncommitted files because recovery was only built inside run_placed_provider's finally block."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    primary = tmp_path / "primary"
+    run_git(tmp_path, "init", "-q", str(primary))
+    (primary / "base.txt").write_text("base\n")
+    run_git(primary, "add", "base.txt")
+    run_git(primary, *identity, "commit", "-qm", "base")
+    start = run_git(primary, "rev-parse", "HEAD")
+
+    peer_state = tmp_path / "peer-state"
+    peer = hands_serve.Host(
+        hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={ORIGIN: primary}),
+        tmp_path / "peer.json",
+    )
+    peer._launch_busy = lambda *_: False
+    task_id, nonce = "cancelled-write", "c" * 32
+    h = placement.run_hash(task_id, nonce)
+    run_dir = peer.run_dir(h)
+    launch = peer.launch_dir(h, 1)
+    checkout = run_dir / "checkout"
+    run_git(primary, "worktree", "add", "--detach", str(checkout), start)
+    (launch / "out").mkdir(parents=True)
+    placement._write_json(run_dir / "run.json", {"task_id": task_id, "nonce": nonce, "origin_url": ORIGIN}, root=peer_state)
+    placement._write_json(launch / "audit-before", {"head": start, "dirty": {}, "gaps": []}, root=peer_state)
+    # Simulate worker writing a file then getting SIGTERM/cancelled without creating out/commits.
+    (checkout / "unfinished.md").write_text("work before cancel\n")
+
+    class DirectPeerHands:
+        server = PEER
+
+        def get(self, rh, rn, name, offset, limit, *, timeout):
+            try:
+                return peer.get(rh, rn, name, offset, limit)[1]
+            except hands_serve.Refusal as exc:
+                raise placement.HandsRefused(exc.code) from None
+
+    state_root = tmp_path / "main-state"
+    state_root.mkdir()
+    tasks_root = tmp_path / "main-tasks"
+    tasks_root.mkdir()
+    run = placement.PlacementRun.create(
+        state_root,
+        task_record={"task_id": task_id, "run_nonce": nonce},
+        task_id=task_id, nonce=nonce, server=PEER, mode="workspace-write",
+        hard_deadline=None, hands=DirectPeerHands(), settings=placement.PlacementSettings(enabled=True),
+        result_root=tasks_root,
+    )
+    with run._locked() as rec:
+        rec["current_launch"] = 1
+        rec["status"] = "cancelled"
+
+    outcome = run.collect_recovery()
+    assert outcome["state"] == "promoted" and outcome["has_unfinished"] is True
+    bundle = tasks_root / outcome["path"]
+    assert bundle.is_file() and store.digest(bundle.read_bytes()) == outcome["sha256"]
+    check_repo = tmp_path / "check"
+    run_git(tmp_path, "clone", "-q", str(primary), str(check_repo))
+    run_git(check_repo, "fetch", "-q", str(bundle), git.PLACED_UNFINISHED_REF)
+    assert run_git(check_repo, "show", "FETCH_HEAD:unfinished.md") == "work before cancel"
+
+    # Peer tree state reflects dirty checkout, never clean.
+    task_rec = {"placement": {"server": PEER, "recovery_bundle": outcome}, "worktree_disposition_reason": "clean"}
+    worker._apply_placed_tree_state(task_rec, run.read())
+    worker._apply_placed_worktree_disposition(task_rec)
+    assert task_rec["worktree_dirty_on_exit"] is True
+    assert task_rec["worktree_disposition_reason"] == "placed_dirty_recovered"
+
+
+def test_placed_tree_state_reports_unknown_when_peer_checkout_unreadable():
+    """Defect class (#3492 AC-02): a placed run whose peer tree could not be read is falsely marked clean."""
+    # Case 1: audit_peer missing and no recovery_tree (e.g. peer unreachable before seal).
+    rec_missing = {"placement": {"server": PEER}, "worktree_disposition_reason": "clean"}
+    worker._apply_placed_tree_state(rec_missing, {})
+    worker._apply_placed_worktree_disposition(rec_missing)
+    assert rec_missing["worktree_dirty_on_exit"] is None
+    assert rec_missing["worktree_disposition_reason"] == "unknown"
+
+    # Case 2: audit_peer present with checkout_status gap.
+    rec_gap = {
+        "placement": {"server": PEER},
+        "audit_peer": {"dirty": [], "gaps": ["checkout_status"]},
+        "worktree_disposition_reason": "clean",
+    }
+    worker._apply_placed_tree_state(rec_gap, {})
+    worker._apply_placed_worktree_disposition(rec_gap)
+    assert rec_gap["worktree_dirty_on_exit"] is None
+    assert rec_gap["worktree_disposition_reason"] == "unknown"
+
+
+def test_run_placed_provider_passes_agy_activity_observer_to_communicate(tmp_path, monkeypatch):
+    """Defect class (#3492 / cto-neon-keepfiles 80-minute timeout): run_placed_provider omitted
+    activity=activity_observer(spec, invocation), so placed AGY runs hit silence_timeout (3600s)
+    while actively issuing model RPCs logged to --log-file."""
+    worktree = tmp_path / "checkout"
+    peer_state = tmp_path / "peer-state"
+    run_dir = peer_state / "out"
+    worktree.mkdir()
+    run_dir.mkdir(parents=True)
+    log_file = run_dir / ".task" / "final.log"
+
+    seen: dict[str, object] = {}
+
+    def fake_communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
+                         activity=None, **kwargs):
+        seen["activity"] = activity
+        seen["hard_timeout"] = hard_timeout
+        seen["silence_timeout"] = silence_timeout
+        if callable(activity):
+            seen["before"] = activity()
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text("streamGenerateContent\n", encoding="utf-8")
+            seen["after"] = activity()
+        child.returncode = 0
+        return False
+
+    monkeypatch.setattr(worker, "_placed_write_start", lambda *_a, **_kw: "a" * 40)
+    monkeypatch.setattr(worker, "_push_gate_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_admit_invocation", lambda _spec, inv, _rec: inv)
+    monkeypatch.setattr(worker, "_placed_write_invocation", lambda inv, _wt: inv)
+    monkeypatch.setattr(worker, "_build_invocation", lambda spec, *, placed_tasks: Invocation(
+        ["agy", "--log-file", str(log_file)], b"prompt", {}, spec.final_file,
+    ))
+    from lu_machinery.dispatcher import checks as dispatcher_checks
+
+    monkeypatch.setattr(worker.providers, "load", lambda _agent: SimpleNamespace(terminal_result_observer=None))
+    monkeypatch.setattr(dispatcher_checks, "check_model_admission", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.scratch, "start", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "_finish_placed_write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker, "communicate", fake_communicate)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=12345, returncode=0))
+    monkeypatch.setattr(worker, "_raise_child_oom_score_adj", lambda *_a, **_kw: None)
+
+    spec_doc = {
+        "task_id": "placed-agy-timeout",
+        "run_nonce": "d" * 32,
+        "agent": "agy",
+        "model": "gemini-4-neon-high",
+        "effort": "high",
+        "mode": "workspace-write",
+        "provider": None,
+        "claude_account": None,
+        "codex_account": None,
+        "agy_account": "a",
+        "agy_inputs": [],
+        "recipient": "claude-cto",
+        "hard_timeout": 21600.0,
+        "silence_timeout": 3600.0,
+        "initial_response_timeout": 600.0,
+        "options": {"placement_github_networks": ""},
+    }
+    from lu_machinery.agent_runtime import agy_accounts as runtime_agy_accounts
+
+    blobs = {"spec": json.dumps(spec_doc).encode(), "prompt": b"hello"}
+    monkeypatch.setattr(placement, "validate_request", lambda *_a, **_kw: spec_doc)
+    monkeypatch.setattr(runtime_agy_accounts, "default_state_projected", lambda: False)
+
+    rc = worker.run_placed_provider(
+        task_id="placed-agy-timeout", run_nonce="d" * 32, launch_number=1,
+        worktree=worktree, run_dir=run_dir, peer_state=peer_state, blobs=blobs, put_quota_bytes=1024 * 1024,
+    )
+    assert rc == 0
+    assert callable(seen.get("activity"))
+    assert seen["before"] is False and seen["after"] is True
+    assert seen["hard_timeout"] == 21600.0 and seen["silence_timeout"] == 3600.0
+
+
+def test_successful_placed_write_lands_despite_unbundleable_leftover(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3492 R1-F1): an oversized or unreadable leftover file on the peer causes _bundle_placed_commits
+    to discard a successful run's HEAD commits bundle and settle no_deliverable: placement_commits_missing."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    remote = local_origin
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+    monkeypatch.setattr(git, "_require_public_push", lambda *_a: None)
+    monkeypatch.setattr(placement.PlacementSettings, "import_budget_bytes", 4096)
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        (cwd / "placed.txt").write_text("good deliverable\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, *identity, "commit", "-qm", "Good commit")
+        # Oversized leftover file (> import_budget_bytes) must never spoil the HEAD commits bundle.
+        (cwd / "huge_leftover.bin").write_bytes(b"z" * 16384)
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write = provider
+    world.hands.exit_status = 0
+    world.hands.commits = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["placement_landed_commit"] == record["head_sha"]
+    assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{record['worktree_branch']}").split()[0] == record["head_sha"]
+
+
+def test_failed_placed_write_with_only_secret_like_draft_keeps_peer_folder(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3492 R1-F2): a failed placed write whose only uncommitted file matches a token pattern is
+    silently deleted from the peer with no copy on main, no kept folder, and no alert."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        (kwargs["cwd"] / "draft.md").write_text("quoted key: AIza" + "B" * 35 + "\nimportant notes\n")
+        Path(argv[1]).write_text("")
+        return SimpleNamespace(returncode=1)
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
+    world.hands.write = provider
+    world.hands.exit_status = 1
+    world.hands.commits = False
+    world.hands.deletes = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "draft.md")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert record["status"] == "failed"
+    assert record["worktree_dirty_on_exit"] is True
+    record.update(worktree_disposition="removed", worktree_disposition_reason="clean")
+    worker._apply_placed_worktree_disposition(record)
+    assert record["worktree_disposition_reason"] == "placed_dirty_kept"
+
+    recovery = record["placement"]["recovery_bundle"]
+    assert recovery["state"] == "kept" and recovery["error"] == "placement_recovery_unbundled_files"
+    assert "path" not in recovery  # secret-like file was never copied to main
+    kept_dir = world.hands.scratch / "peer-state" / "trash" / recovery["run"]
+    assert "important notes" in (kept_dir / "checkout" / "draft.md").read_text()
+    assert any(f"trash/{recovery['run']}" in msg and "placement_recovery_unbundled_files" in msg for _, msg in alerts)
+
+
+def test_bundle_placed_work_does_not_execute_clean_filter_or_fsmonitor(tmp_path):
+    """Defect class (#3492 R1-F3): recovery bundling executes checkout-configured filter.*.clean or core.fsmonitor
+    commands inside hands_serve after the launch was proven quiet."""
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    repo = tmp_path / "repo"
+    run_git(tmp_path, "init", "-q", str(repo))
+    (repo / "base.txt").write_text("base\n")
+    run_git(repo, "add", "base.txt")
+    run_git(repo, *identity, "commit", "-qm", "base")
+    start = run_git(repo, "rev-parse", "HEAD")
+
+    marker = tmp_path / "executed.marker"
+    run_git(repo, "config", "filter.evil.clean", f"touch {shlex.quote(str(marker))} && cat")
+    run_git(repo, "config", "core.fsmonitor", f"touch {shlex.quote(str(marker))}")
+    (repo / ".gitattributes").write_text("*.txt filter=evil\n")
+    (repo / "note.txt").write_text("safe note\n")
+
+    bundle = tmp_path / "out.bundle"
+    summary = git.bundle_placed_work(repo, start, bundle, max_bytes=1024 * 1024)
+    assert summary["bundled"] is True and summary["has_unfinished"] is True
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("second_pr_unowned", [False, True])
+def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_paths(
+    world, local_origin, tmp_path, monkeypatch, second_pr_unowned,
+):
+    """Defect class (#3494 / #3167, cto-opus56-reviewpace & cto-opus56-geminireview): a placed write run that
+    squash-merges a second PR on another branch settles as failed (publication_unverifiable) instead of done, or
+    skips owned-path verification on that second PR."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    remote = local_origin
+    identity = ("-c", "user.name=Peer", "-c", "user.email=peer@example.invalid")
+    slug = "agentic-machinery/machinery"
+    monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, record["worktree_base_ref"].split("/", 1)[1]))
+    monkeypatch.setattr(git, "_accepted_prs", lambda *_: [])
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir(exist_ok=True)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+    real_popen = subprocess.Popen
+    real_git = git._verification_git
+    pr_info: dict[int, dict] = {}
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        # First PR (#8) on the recorded worktree branch, squash-merged and branch deleted.
+        branch1 = store.read(TASK)["worktree_branch"]
+        (cwd / "placed.txt").write_text("first pr\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, *identity, "commit", "-qm", f"First PR\n\nX-Agent: codex/{TASK}")
+        tip1 = run_git(cwd, "rev-parse", "HEAD")
+        real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch1}")
+        merge1 = run_git(remote, *identity, "commit-tree", tip1 + "^{tree}", "-p", "main", "-m", "Squash #8")
+        run_git(remote, "update-ref", "refs/heads/main", merge1)
+        run_git(remote, "update-ref", "refs/pull/8/head", tip1)
+        run_git(remote, "update-ref", "-d", f"refs/heads/{branch1}")
+        pr_info[8] = {"branch": branch1, "tip": tip1, "merge": merge1, "msg": f"First PR\n\nX-Agent: codex/{TASK}"}
+
+        # Second PR (#9) on a new branch, squash-merged and branch deleted (reviewpace / geminireview shape).
+        branch2 = f"{branch1}-second"
+        run_git(cwd, "fetch", "-q", str(remote), "main")
+        run_git(cwd, "checkout", "-q", "-b", branch2, "FETCH_HEAD")
+        (cwd / "placed.txt").write_text("second pr\n")
+        run_git(cwd, "add", "placed.txt")
+        if second_pr_unowned:
+            (cwd / "unowned.txt").write_text("sneaky\n")
+            run_git(cwd, "add", "unowned.txt")
+        run_git(cwd, *identity, "commit", "-qm", f"Second PR\n\nX-Agent: codex/{TASK}")
+        tip2 = run_git(cwd, "rev-parse", "HEAD")
+        real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch2}")
+        merge2 = run_git(remote, *identity, "commit-tree", tip2 + "^{tree}", "-p", "main", "-m", "Squash #9")
+        run_git(remote, "update-ref", "refs/heads/main", merge2)
+        run_git(remote, "update-ref", "refs/pull/9/head", tip2)
+        run_git(remote, "update-ref", "-d", f"refs/heads/{branch2}")
+        pr_info[9] = {"branch": branch2, "tip": tip2, "merge": merge2, "msg": f"Second PR\n\nX-Agent: codex/{TASK}"}
+
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    def github(*args, missing_commit=False):
+        started = store.read(TASK)["started_at"]
+        if missing_commit:
+            for num, info in pr_info.items():
+                if args[-1] == f"repos/{slug}/commits/{info['tip']}/pulls":
+                    return json.dumps([[{
+                        "number": num,
+                        "head": {"repo": {"full_name": slug}, "ref": info["branch"], "sha": info["tip"]},
+                        "base": {"repo": {"full_name": slug}, "ref": "main"},
+                    }]])
+            return "[[]]"
+        if args[:2] == ("pr", "view"):
+            num = int(args[2])
+            info = pr_info[num]
+            return json.dumps({
+                "state": "MERGED", "baseRefName": "main", "mergedAt": started,
+                "headRefOid": info["tip"], "headRefName": info["branch"],
+                "mergeCommit": {"oid": info["merge"]}, "isCrossRepository": False,
+            })
+        if args[-1].startswith(f"repos/{slug}/pulls?") or args[-1].startswith(f"repos/{slug}/pulls&"):
+            from urllib.parse import parse_qs, urlsplit
+            head_q = (parse_qs(urlsplit(args[-1]).query).get("head") or [""])[0]
+            branch_q = head_q.split(":", 1)[1] if ":" in head_q else head_q
+            rows = [
+                {
+                    "number": num, "state": "closed", "merged_at": started, "merge_commit_sha": info["merge"],
+                    "head": {"ref": info["branch"], "sha": info["tip"], "repo": {"full_name": slug}},
+                    "base": {"ref": "main", "repo": {"full_name": slug}},
+                }
+                for num, info in pr_info.items() if info["branch"] == branch_q
+            ]
+            return json.dumps([rows])
+        for num, info in pr_info.items():
+            if args[-1] == f"repos/{slug}/pulls/{num}/commits?per_page=100":
+                return json.dumps([[{"commit": {"message": info["msg"]}}]])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(git, "_gh", github)
+    world.hands.write = provider
+    world.hands.commits = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    if second_pr_unowned:
+        assert record["status"] == "no_deliverable"
+        assert record["error"] == "outside_owned_paths: unowned.txt"
+    else:
+        assert (record["status"], record["error"]) == ("done", None)
+        assert record["delivery_merge_sha"] == pr_info[9]["merge"]
+        assert set(record["delivery_prs"]) == {f"{slug}#8", f"{slug}#9"}
+
+
+def test_placed_write_rebased_other_branch_squash_merge_settles_done(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3494, cto-opus56-life-semen-palii): a placed write run whose tip started from an older main
+    and squash-merged on another branch fails with placement_landing_refused:not_descendant because _tip_merged
+    passed commits_ahead=0 and never queried commits/{tip}/pulls."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    remote = local_origin
+    identity = ("-c", "user.name=Peer", "-c", "user.email=peer@example.invalid")
+    slug = "agentic-machinery/machinery"
+    # Advance main by one commit so start^ exists.
+    (world.repo / "extra.txt").write_text("extra\n")
+    run_git(world.repo, "add", "extra.txt")
+    run_git(world.repo, *identity, "commit", "-qm", "Extra base")
+    run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/main")
+    run_git(world.repo, "fetch", "-q", "origin", "main")
+    monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, record["worktree_base_ref"].split("/", 1)[1]))
+    monkeypatch.setattr(git, "_accepted_prs", lambda *_: [])
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir(exist_ok=True)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+    real_popen = subprocess.Popen
+    real_git = git._verification_git
+    pr_info: dict[str, str] = {}
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        run_git(cwd, "checkout", "-q", "-b", "other-merged-branch", "HEAD^")
+        (cwd / "placed.txt").write_text("rebased work\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, *identity, "commit", "-qm", f"Rebased PR\n\nX-Agent: codex/{TASK}")
+        tip = run_git(cwd, "rev-parse", "HEAD")
+        real_git(cwd, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/other-merged-branch")
+        merge = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", "-m", "Squash #11")
+        run_git(remote, "update-ref", "refs/heads/main", merge)
+        run_git(remote, "update-ref", "refs/pull/11/head", tip)
+        run_git(remote, "update-ref", "-d", "refs/heads/other-merged-branch")
+        pr_info.update(branch="other-merged-branch", tip=tip, merge=merge)
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    def github(*args, missing_commit=False):
+        started = store.read(TASK)["started_at"]
+        if missing_commit:
+            if args[-1] == f"repos/{slug}/commits/{pr_info['tip']}/pulls":
+                return json.dumps([[{
+                    "number": 11,
+                    "head": {"repo": {"full_name": slug}, "ref": pr_info["branch"], "sha": pr_info["tip"]},
+                    "base": {"repo": {"full_name": slug}, "ref": "main"},
+                }]])
+            return "[[]]"
+        if args[:3] == ("pr", "view", "11"):
+            return json.dumps({
+                "state": "MERGED", "baseRefName": "main", "mergedAt": started,
+                "headRefOid": pr_info["tip"], "headRefName": pr_info["branch"],
+                "mergeCommit": {"oid": pr_info["merge"]}, "isCrossRepository": False,
+            })
+        if args[-1].startswith(f"repos/{slug}/pulls?"):
+            return "[[]]"
+        if args[-1] == f"repos/{slug}/pulls/11/commits?per_page=100":
+            return json.dumps([[{"commit": {"message": f"Rebased PR\n\nX-Agent: codex/{TASK}"}}]])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(git, "_gh", github)
+    world.hands.write = provider
+    world.hands.commits = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["delivery_pr"] == f"{slug}#11"
+    assert record["delivery_merge_sha"] == pr_info["merge"]
+
+
+def test_placed_read_only_invalid_artifacts_keeps_finished_answer_and_reports_kept(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3494, cto-seatpin-rev1): an invalid artifact entry on a placed read-only run crashes
+    run_placed_provider with placement_artifacts_invalid and discards the finished answer."""
+    from lu_machinery.dispatcher import hands_serve
+
+    world.bind_state()
+    saved_ctx = os.environ.get(host_context.CONTEXT_ENV)
+    real_exec = hands_serve.Host.exec
+
+    def preserve_ctx(self, *args, **kwargs):
+        try:
+            return real_exec(self, *args, **kwargs)
+        finally:
+            if saved_ctx is not None:
+                os.environ[host_context.CONTEXT_ENV] = saved_ctx
+
+    monkeypatch.setattr(hands_serve.Host, "exec", preserve_ctx)
+    real_export = placement.export_artifacts
+
+    def export_with_symlink(root: Path, out: Path) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        bad = root / "bad-link"
+        if not bad.is_symlink():
+            bad.symlink_to(tmp_path / "nowhere")
+        real_export(root, out)
+
+    monkeypatch.setattr(placement, "export_artifacts", export_with_symlink)
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker.change_audit, "_alert", lambda key, text: alerts.append((key, text)))
+    world.hands.deletes = True
+    world.enable(("codex:read-only",))
+    code, output = world.dispatch("--server", PEER, "--mode", "read-only", "--base", "origin/main")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["result_sha256"] is not None
+    assert Path(record["result_file"]).read_text().strip() != ""
+    art = record["placement"]["artifacts"]
+    assert art["state"] == "kept" and "placement_artifacts_invalid" in art["error"]
+    assert any(f"trash/{art['run']}" in msg and "placement_artifacts_invalid" in msg for _, msg in alerts)
+
+
+def test_collect_recovery_failure_preserves_existing_commits_bundle_pointer(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3492 R2-F4): when collect_recovery fails on a run that already retained a commits-only bundle
+    on main, overwriting recovery_bundle drops the retained bundle's path/sha256/size."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir(exist_ok=True)
+    world.hands.exit_status = 1
+    world.hands.commits = False
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    run = worker._open_placed_run(store.record_path(TASK), record)
+    existing = {"path": f"{TASK}.artifacts/placed-{record['run_nonce']}.bundle", "sha256": "a" * 64, "size": 1234}
+    with run._locked() as doc:
+        doc["recovery_checked"] = False
+        doc["recovery_bundle"] = dict(existing)
+    monkeypatch.setattr(run, "_collect_recovery", Mock(side_effect=placement.PlacementError("placement_recovery_failed")))
+    outcome = run.collect_recovery()
+    assert outcome["state"] == "kept" and outcome["error"] == "placement_recovery_failed"
+    assert outcome["path"] == existing["path"]
+    assert outcome["sha256"] == existing["sha256"]
+    assert outcome["size"] == existing["size"]
+
+
+def test_exported_recovery_before_audit_before_returns_clean_manifest(tmp_path):
+    """Defect class (#3492 R2-F5): a write launch refused before audit-before/provider start raises
+    placement_recovery_failed and triggers a spurious kept state and alert."""
+    from lu_machinery.dispatcher.hands_serve import Host, Refusal, ServeSettings
+
+    settings = ServeSettings(
+        state_root=tmp_path / "peer", server=PEER, repositories={}, wheel_sha256="0" * 64,
+    )
+    host = Host(settings, tmp_path / "settings.json")
+    h = "a" * 64
+    launch = host.launch_dir(h, 1)
+    (host.run_dir(h) / "checkout").mkdir(parents=True)
+    launch.mkdir(parents=True)
+
+    # Pre-provider refusal (neither audit-before nor task.json exists): clean empty manifest.
+    exported = host._exported_recovery(h, launch)
+    manifest = json.loads((exported / placement.RECOVERY_META_BLOB).read_text(encoding="utf-8"))
+    assert manifest == {
+        "dirty": False, "untracked_only": False, "has_commits": False,
+        "has_unfinished": False, "unbundled_count": 0, "bundle": None,
+    }
+
+    # If task.json exists (provider started) without valid audit-before, still fail closed.
+    launch2 = host.launch_dir(h, 2)
+    (launch2 / "out" / ".task").mkdir(parents=True)
+    (launch2 / "out" / ".task" / "task.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(Refusal, match="placement_recovery_failed"):
+        host._exported_recovery(h, launch2)
+
+
+def test_placed_takeover_squash_merged_then_moved_to_new_main_settles_done(world, local_origin, tmp_path, monkeypatch):
+    """Defect class (#3505 R1-F1): a placed --branch takeover whose PR was squash-merged and which then reset to
+    the squash commit on main settles failed (not_descendant) because _tip_merged returned None when tip was on upstream."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    remote = local_origin
+    identity = ("-c", "user.name=Peer", "-c", "user.email=peer@example.invalid")
+    slug = "agentic-machinery/machinery"
+    # Create an existing PR branch ahead of main for --branch takeover.
+    run_git(world.repo, "checkout", "-q", "-b", "takeover-pr", "origin/main")
+    (world.repo / "placed.txt").write_text("initial pr\n")
+    run_git(world.repo, "add", "placed.txt")
+    run_git(world.repo, *identity, "commit", "-qm", "Initial takeover PR")
+    real_git = git._verification_git
+    real_git(world.repo, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/takeover-pr")
+    run_git(world.repo, "checkout", "-q", "main")
+    run_git(world.repo, "fetch", "-q", "origin")
+
+    monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, record["worktree_base_ref"].split("/", 1)[1]))
+    monkeypatch.setattr(git, "_accepted_prs", lambda *_: [12])
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir(exist_ok=True)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+    real_popen = subprocess.Popen
+    pr_info: dict[str, str] = {}
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        (cwd / "placed.txt").write_text("updated takeover\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, *identity, "commit", "-qm", f"Finish takeover\n\nX-Agent: codex/{TASK}")
+        tip = run_git(cwd, "rev-parse", "HEAD")
+        real_git(cwd, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/takeover-pr")
+        merge = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", "-m", "Squash #12")
+        run_git(remote, "update-ref", "refs/heads/main", merge)
+        run_git(remote, "update-ref", "refs/pull/12/head", tip)
+        run_git(remote, "update-ref", "-d", "refs/heads/takeover-pr")
+        # Worker moves its worktree onto the squash-merged main commit (not a descendant of start on PR branch).
+        run_git(cwd, "fetch", "-q", str(remote), "main")
+        run_git(cwd, "reset", "-q", "--hard", "FETCH_HEAD")
+        pr_info.update(tip=tip, merge=merge)
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    def github(*args, missing_commit=False):
+        started = store.read(TASK)["started_at"]
+        if missing_commit:
+            raise AssertionError(f"must not query commits/pulls for upstream commit: {args}")
+        if args[:3] == ("pr", "view", "12"):
+            return json.dumps({
+                "state": "MERGED", "baseRefName": "main", "mergedAt": started,
+                "headRefOid": pr_info["tip"], "headRefName": "takeover-pr",
+                "mergeCommit": {"oid": pr_info["merge"]}, "isCrossRepository": False,
+            })
+        if args[-1].startswith(f"repos/{slug}/pulls?"):
+            return json.dumps([[{
+                "number": 12, "state": "closed", "merged_at": started, "merge_commit_sha": pr_info["merge"],
+                "head": {"ref": "takeover-pr", "sha": pr_info["tip"], "repo": {"full_name": slug}},
+                "base": {"ref": "main", "repo": {"full_name": slug}},
+            }]])
+        if args[-1] == f"repos/{slug}/pulls/12/commits?per_page=100":
+            return json.dumps([[{"commit": {"message": f"Finish takeover\n\nX-Agent: codex/{TASK}"}}]])
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(git, "_gh", github)
+    world.hands.write = provider
+    world.hands.commits = True
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--branch", "takeover-pr", "--owned-path", "placed.txt")
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["delivery_pr"] == f"{slug}#12"
+    assert record["delivery_merge_sha"] == pr_info["merge"]

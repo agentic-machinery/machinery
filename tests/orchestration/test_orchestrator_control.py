@@ -696,10 +696,10 @@ def test_an_ordinary_worker_and_a_damaged_request_are_refused(turn, capsys):
     assert json.loads(capsys.readouterr().out) == {"error": "not_a_coordinator_turn"}
 
 
-def test_agy_stale_stdout_falls_back_to_fresh_native_transcript_and_preserves_stale_fail_closed(
+def test_agy_stale_stdout_falls_back_to_native_transcript_across_waits_and_preserves_stdout_stale_fail_closed(
     turn, tmp_path: Path, monkeypatch
 ):
-    """Defect class: AGY stdout stops flushing mid-turn and hides a 400K+ crossing as stale_sample (#2952)."""
+    """Defect class: AGY stdout stops flushing mid-turn or a waiting AGY turn's native transcript expires as stale_sample (#2952, #3494)."""
     import os
 
     now = 1_797_600_000.0
@@ -745,18 +745,47 @@ def test_agy_stale_stdout_falls_back_to_fresh_native_transcript_and_preserves_st
     crossed = coordinator_handoff.check(TURN, NONCE, now=now)
     assert (crossed["action"], crossed["duplicate"], crossed["request"]["context_tokens"]) == ("handoff", False, 405_000)
 
-    # A genuinely stale transcript.jsonl (>300s old created_at) still fails closed as stale_sample.
+    # A waiting AGY coordinator turn's native transcript.jsonl (>300s old created_at during a 10-minute timer
+    # or dispatch wait) keeps its true reading instead of firing stale_sample, enforcing the handoff boundary
+    # and avoiding spurious context_unknown alerts (#3494).
     coordinator_handoff.request_path(TURN, NONCE).unlink()
-    stale_iso = datetime.fromtimestamp(now - 360.0, UTC).isoformat().replace("+00:00", "Z")
+    waiting_iso = datetime.fromtimestamp(now - 615.0, UTC).isoformat().replace("+00:00", "Z")
     tx.write_text(
         json.dumps({
             "step_index": 40, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-            "created_at": stale_iso, "input_tokens": 5_000, "cache_read_tokens": 400_000,
+            "created_at": waiting_iso, "input_tokens": 5_000, "cache_read_tokens": 400_000,
         }) + "\n",
         encoding="utf-8",
     )
-    stale_tx = coordinator_handoff.check(TURN, NONCE, now=now)
-    assert (stale_tx["action"], stale_tx["context"], stale_tx["reason"]) == ("continue", "unknown", "stale_sample")
+    waiting_tx = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (waiting_tx["action"], waiting_tx.get("duplicate"), waiting_tx.get("reason")) == ("handoff", False, None)
+    assert waiting_tx["request"]["context_tokens"] == 405_000
+
+    # Below the 400K boundary, a waiting AGY turn's native transcript stays readable across the alert window.
+    coordinator_handoff.request_path(TURN, NONCE).unlink()
+    tx.write_text(
+        json.dumps({
+            "step_index": 41, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": waiting_iso, "input_tokens": 3_000, "cache_read_tokens": 322_000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    below_wait = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now, notify=True, plane_root=tmp_path)
+    below_later = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + 310.0, notify=True, plane_root=tmp_path)
+    assert (below_wait["action"], below_wait["context"], below_wait["context_tokens"]) == ("continue", "below_boundary", 325_000)
+    assert "alert" not in below_wait and "alert" not in below_later
+    assert coordinator_handoff.turn_context_percent(record_b, now=now + 310.0) == 32.5
+
+    # Missing or future created_at in transcript.jsonl still fails closed as undated_sample.
+    tx.write_text(
+        json.dumps({
+            "step_index": 42, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 5_000, "cache_read_tokens": 400_000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    undated_tx = coordinator_handoff.check(TURN, NONCE, now=now)
+    assert (undated_tx["action"], undated_tx["context"], undated_tx["reason"]) == ("continue", "unknown", "undated_sample")
 
     # Conflicting conversation_id between stdout init and provider log fails closed as ambiguous_session.
     provider_log = tmp_path / "tasks" / f"{TURN}.log"

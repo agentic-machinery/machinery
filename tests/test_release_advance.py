@@ -3048,3 +3048,54 @@ def test_product_review_is_refused_when_recorded_from_the_machinery_checkout(
     monkeypatch.setenv("LU_PRODUCT_ROOT", str(checkouts[MACHINERY_REPO]))
     with pytest.raises(record_cf_verdict.RecordError, match="review repository checkout unavailable"):
         record_cf_verdict._review_repository_root(PRODUCT_REPO, checkouts[MACHINERY_REPO])
+
+
+def test_trailing_output_after_placed_review_receipt_does_not_stop_advance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class (#3494): lines printed after the dispatch-review JSON receipt cause a false stop."""
+    ports = _review_ports(tmp_path, monkeypatch, "adopt", [])
+    live = _live_ports(ports.task_root)
+    cut = object.__new__(release_cut.Cut)
+    cut.started = 0.0
+    cut.say("adoption review routed to gemini-4-neon-high (agy:a)")
+    receipt = json.dumps({
+        "base": "main",
+        "branch": "release/lu-machinery-0.1.134",
+        "custody_status": "recorded",
+        "decision_owner": "claude-cto",
+        "fleet_repo": "public",
+        "head": REL_134_ADOPT_HEAD,
+        "kind": "adopt",
+        "pr": 14041,
+        "repository": PRODUCT_REPO,
+        "review_profile": "infra",
+        "review_status": "dispatched",
+        "reviewer_agent": "agy",
+        "reviewer_family": "google",
+        "reviewer_model": "gemini-4-neon",
+        "risk": "medium",
+        "run_nonce": "06757701866b41af86c05ce270b4fa63",
+        "task_id": "relrev-public-pr14041-a1b2c3d4",
+        "tier": "medium",
+    }, sort_keys=True)
+    output = (
+        capsys.readouterr().out
+        + receipt
+        + "\nplacement: started on host-peer (relrev-public-pr14041-a1b2c3d4)\n"
+    )
+    monkeypatch.setattr(live, "_run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, output, ""))
+    monkeypatch.setattr(ports, "dispatch_review", live.dispatch_review)
+    started = _advance_after(ports, tmp_path, 0)
+    assert (started.status, started.step) == ("advanced", "adopt_dispatch_review")
+
+    # Duplicate/conflicting receipts or mismatched heads still fail closed.
+    dup = receipt + "\n" + json.dumps({"head": "0" * 40, "review_status": "waiting_ci"}) + "\n"
+    monkeypatch.setattr(live, "_run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, dup, ""))
+    with pytest.raises(release_advance.AdvanceStopError, match="missing or mismatched release review receipt"):
+        live.dispatch_review("public", 14041, "adopt", REL_134_ADOPT_HEAD)
+
+    wrong_head = json.dumps({"head": "0" * 40, "review_status": "dispatched"}) + "\ntrailing line\n"
+    monkeypatch.setattr(live, "_run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, wrong_head, ""))
+    with pytest.raises(release_advance.AdvanceStopError, match="missing or mismatched release review receipt"):
+        live.dispatch_review("public", 14041, "adopt", REL_134_ADOPT_HEAD)

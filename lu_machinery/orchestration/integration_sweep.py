@@ -61,6 +61,7 @@ from lu_machinery.common.github_client import GitHubRateLimited, timer
 from lu_machinery.common.repo_root import MachineryConfigError, ProductRootError, product_root
 from lu_machinery.github_check_rollup import group_collapsed_by_name
 from lu_machinery.publish.github import CF_VERDICT_MARKER_PREFIX, Request, request_run
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import VARIANT_SUFFIX
@@ -111,7 +112,7 @@ MARKER = re.compile(  # nosemgrep: python.lang.security.audit.regex_dos
     r"(?: second_review=(?P<second_review>carbon))?"
     r"(?: shared_commit=(?P<shared_commit>yes))?"
     r"(?: carried_from=(?P<carried_from>[0-9a-f]{40}))?"
-    rf"(?: effort=(?P<effort>{_EFFORT_PATTERN}))? -->\Z"
+    rf"(?: effort=(?P<effort>{_EFFORT_PATTERN}))?(?: route=(?P<route>{GEMINI_API_ROUTE}))? -->\Z"
 )
 # The marker token, and its readable line, of a binding second review (operator 2026-11-11).
 # The token is a fixed wire value, whichever model is the second reviewer: renaming it
@@ -395,6 +396,11 @@ def parse_marker(body: str) -> dict[str, Any] | None:
     shared = item.pop("shared_commit")
     carried_from = item.pop("carried_from")
     effort = item.pop("effort")
+    route = item.pop("route")
+    if route is not None:  # only a review on the Gemini API credit names its route (#3162)
+        if (route, item["family"]) not in UKRAINIAN_SEAT_ROUTES:
+            return None
+        item["route"] = route
     raw_scope = item.pop("scope_commits")
     if carried_from is not None:
         if item["verdict"] != "APPROVED" or item["review_mode"] is not None or carried_from == item["sha"]:
@@ -518,6 +524,8 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         identity.append(f"Carried from: {carried_from}")
     if effort is not None:
         identity.append(f"Reviewer effort: {effort}")
+    if route is not None:
+        identity.append(f"Reviewer route: {route}")
     if any(line not in readable for line in identity):
         return None
     if sum(line.casefold().startswith("reviewer effort:") for line in readable) != (1 if effort is not None else 0):
@@ -1022,11 +1030,12 @@ def _comment_page_url(comment: Mapping[str, Any]) -> str:
     return ""
 
 
-def _seat_harness(family: str) -> str | None:
-    matches = sorted({harness for harness, seat_family in UKRAINIAN_SEAT_ROUTES if seat_family == family})
-    if len(matches) != 1:
+def _seat_harness(family: str, chunks: Iterable[Mapping[str, Any]]) -> str | None:
+    """The harness, or harnesses, these chunks ran on. A chunk that names no route ran on its family's own harness."""
+    own = {harness for harness, seat_family in UKRAINIAN_SEAT_ROUTES if seat_family == family} - {GEMINI_API_ROUTE}
+    if len(own) != 1:
         return None
-    return matches[0]
+    return ",".join(sorted({chunk.get("route") or next(iter(own)) for chunk in chunks}))
 
 
 def contributing_ukrainian_chunks(
@@ -1109,7 +1118,7 @@ def contributing_ukrainian_chunks(
         family_chunks = [marker for marker in admitted if marker.get("family") == family]
         if not family_chunks:
             return {"refused": "seat-quorum", "author_models": (), "author_families": (), "seats": ()}
-        harness = _seat_harness(family)
+        harness = _seat_harness(family, family_chunks)
         if harness is None:
             return {"refused": "seat-harness", "author_models": (), "author_families": (), "seats": ()}
         denominators = {tuple(marker.get("denominator") or ()) for marker in family_chunks}

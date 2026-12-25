@@ -314,6 +314,54 @@ def test_dynamic_aging_withdraws_stale_routing_budget_authorization(tmp_path: Pa
         assert data["preferred_claude_account_reason"] == "budget_stale"
 
 
+def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_path: Path) -> None:
+    """Defect class: a forecast from before the upgrade, or from a reading that aged since, is served as current."""
+    from lu_machinery.api import subscriptions
+
+    now = time.time()
+
+    def at(seconds: float) -> str:
+        return datetime.fromtimestamp(now + seconds, tz=UTC).isoformat().replace("+00:00", "Z")
+
+    def pool(read_ago: float, resets_in: float = 9e4, **forecast: Any) -> dict[str, Any]:
+        return {"status": "cool", "pace_reason": "runs_out_before_reset", "meter_read_at": at(-read_ago), "spend_allowed": True,
+                "weekly_resets_at": at(resets_in), "drain_deadline_at": at(-15),
+                "burn_pct_per_hour": 4.5, "projected_left_at_target_pct": 0.0, "runs_out_at": "2030-01-02T00:00:00Z",
+                "runs_out_in_s": 3600, "unspent_headroom": forecast}
+
+    measured = subscriptions._headroom("runs_out", "runs_out_before_reset", 0, 9e4, used_pct=20.0, burn_pct_per_hour=4.5,
+                                       runs_out_at="2030-01-02T00:00:00Z", short_s=7200.0, ends_with="reset")
+    budget = {"pools": {
+        "claude:a": pool(10, **measured), "claude:b": pool(subscriptions.STALE_AFTER_S + 60, **measured),
+        "agy:gemini": pool(10, -15, **measured), "agy:gemini:b": pool(10, **{**measured, "ends_with": "plan"}),
+        "codex:b": pool(10, status="red", reason="unspent_urgent", projected_left_pct=81, resets_in_s=9e4),
+    }}
+    # The chips above the table count this second copy of the same forecasts.
+    budget["subscriptions"] = {"providers": [{"provider": "any", "accounts": [
+        {"account": name, "unspent_headroom": budget["pools"][pool_id]["unspent_headroom"]}
+        for name, pool_id in subscriptions.POOL_IDS.items() if pool_id in budget["pools"]]}]}
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    writer.write_snapshot(key="routing-budget:dispatch:subs", status_code=200, content_type="application/json",
+                          body=json.dumps(budget).encode("utf-8"), collected_at=now, stale_after_s=ROUTING_BUDGET_MAX_AGE_S)
+    writer.close()
+    with _snapshot_client(ctx) as client:
+        served = client.get("/api/state/routing-budget?include_subscriptions=true").json()
+    pools = served["pools"]
+    accounts = {row["account"]: row["unspent_headroom"] for row in served["subscriptions"]["providers"][0]["accounts"]}
+    assert accounts == {name: pools[pool_id]["unspent_headroom"] for name, pool_id in subscriptions.POOL_IDS.items()
+                        if pool_id in pools}
+    assert pools["claude:a"]["unspent_headroom"] == measured
+    assert (pools["claude:a"]["runs_out_at"], pools["claude:a"]["pace_reason"]) == (
+        "2030-01-02T00:00:00Z", "runs_out_before_reset")
+    for name, reason in (("claude:b", "stale"), ("codex:b", "recent_use_unknown"), ("agy:gemini", "reset_passed"),
+                         ("agy:gemini:b", "stale")):
+        forecast = pools[name]["unspent_headroom"]
+        assert (forecast["status"], forecast["reason"], forecast["projected_left_pct"]) == ("unknown", reason, None)
+        assert pools[name]["runs_out_at"] is None and pools[name]["pace_reason"] == (
+            "too_early_in_window" if reason == "recent_use_unknown" else "stale_reading")
+
+
 def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:
     """Defect class: custom limit on /api/delegate/tasks bypassing snapshot store or returning wrong count."""
     ctx = fixture_context(tmp_path)
@@ -1019,6 +1067,52 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
         assert public.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
         assert public.get("/api/session-streams/v1/coordinators/not-valid").status_code == 403
         assert public.get("/api/session-streams/v1/coordinators?view=details").status_code == 403
+
+
+@pytest.mark.usefixtures("public_registry")
+@pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
+    ({"machinery", "kubedojo-labs"}, 5, False, True),
+    ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public
+    ({"machinery", "kubedojo-labs"}, VISIBILITY_FRESHNESS_BOUND_S + 1, False, False),  # nobody confirmed it since
+    ({"machinery", "kubedojo-labs"}, 5, True, False),  # the next reading failed, so the collector took the decision back
+    (None, 0, False, False),  # no decision yet
+])
+def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_is_confirmed_public(
+    tmp_path: Path, confirmed: set[str] | None, decision_age: float, withdrawn: bool, shown: bool,
+) -> None:
+    """Defect class: a stored brief shows the title or the project of a task after GitHub's confirmation expired or was
+    withdrawn."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    registry = snapshot_store.registry_public_pairs()
+    assert registry is not None
+    if confirmed is not None:
+        pairs = frozenset(pair for pair in registry if pair[0] in confirmed)
+        writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
+    if withdrawn:
+        writer.publish_visibility(None)
+    item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery", "project": "Machinery"}
+    brief = {
+        "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
+        "ended": {"items": [item, {**item, "title": None}]},
+    }
+    writer.write_snapshot(
+        key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
+        collected_at=now, stale_after_s=180.0,
+    )
+    writer.close()
+    with _snapshot_client(ctx) as client:
+        response = client.get("/api/monitor/brief/v1")
+    assert response.status_code == 200 and response.json()["running"]["total"] == 1
+    first, second = response.json()["running"]["items"]
+    ended = response.json()["ended"]
+    for row in (first, ended["items"][0]):
+        assert (row["title"], row["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
+    for row in (first, *ended["items"]):
+        assert (row["repository"], row["project"]) == (("machinery", "Machinery") if shown else (None, None))
+    assert ended["items"][1]["title_withheld"] is False
+    assert second["title_withheld"] is False
 
 
 # Invented values: every setting of monitor_schedule.yaml outside the snapshot rows and lesson_report.
