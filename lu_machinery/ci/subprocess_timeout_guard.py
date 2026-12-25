@@ -436,7 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--root",
         type=Path,
         default=None,
-        help="Repository root directory (default: the selected product checkout)",
+        help="Repository root (default: checkout at the working directory, otherwise the selected product checkout).",
     )
     parser.add_argument(
         "--allowlist",

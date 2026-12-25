@@ -76,6 +76,13 @@ def _scan_trees_text() -> str:
     return f"{', '.join(head)} and {last}" if head else last
 
 
+def _default_root() -> Path:
+    cwd = Path.cwd().resolve()
+    has_checkout_marker = (cwd / "pyproject.toml").is_file() or (cwd / ".git").exists()
+    has_source_tree = (cwd / _machinery_top()).is_dir() or (cwd / "scripts").is_dir()
+    return cwd if has_checkout_marker and has_source_tree else product_root().resolve()
+
+
 READER_BOUNDARY = _mp("lib/readonly_sqlite.py")
 REFERENCE_MANIFEST = Path(__file__).with_name("sqlite_reference_allowlist.json")
 SQLITE_MODULES = frozenset({"sqlite3", "sqlite3.dbapi2", "_sqlite3"})
@@ -1226,10 +1233,11 @@ def _scan_all(jobs: list) -> list[_FileScan]:
 
 @_without_cyclic_gc
 def find_violations(
-    repo_root: Path | None = None, allowlist: tuple[AllowedReference, ...] | None = None
+    repo_root: Path | None = None, allowlist: tuple[AllowedReference, ...] | None = None, *, use_cwd: bool = False
 ) -> tuple[list[str], list[str]]:
+    """Scan an explicit root, or select the product root (the invoking checkout with ``use_cwd``)."""
     if repo_root is None:
-        root = product_root().resolve()
+        root = _default_root() if use_cwd else product_root().resolve()
         apply_baseline = True
     else:
         root = repo_root.resolve()
@@ -1298,9 +1306,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--census", metavar="COMMIT", help=f"Emit deterministic JSON census of tracked {_scan_trees_text()} at COMMIT (e.g. origin/main); default: lint working tree.")
     args = parser.parse_args(argv)
     if args.census:
-        print(json.dumps(census(args.census), indent=2) + "")
+        print(json.dumps(census(args.census, _default_root()), indent=2) + "")
         return 0
-    violations, unreadable = find_violations()
+    violations, unreadable = find_violations(use_cwd=True)
     if violations or unreadable:
         print("\n".join([*violations, *(f"{path}: unreadable" for path in unreadable)]), file=sys.stderr)
         return 1
