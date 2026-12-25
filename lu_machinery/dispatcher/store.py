@@ -910,7 +910,7 @@ def record_admission_refusal(
     trace: dict | None = None,
     observation: dict | None = None,
 ) -> None:
-    """Record the refusal without consuming the requested id or losing an attributed worktree.
+    """Keep the announced run or an attributed worktree findable without consuming a retryable id.
 
     Both paths carry the attempt's trace identity: the dispatch's own (``trace``), else its hold's, else a new one.
     The dispatch context may also carry its observed request time and verified review-author link.
@@ -958,11 +958,12 @@ def record_admission_refusal(
                           worktree_reserved_at=current.get("worktree_reserved_at"))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
-            if worktree_may_exist(current.get("worktree_path")):
-                current.update(record, task_id=task_id, run_nonce=hold["run_nonce"], repo=current["repo"])
-                _write(path, current)  # Its worktree can still need cleanup under the original id.
+            announced = trace is not None and trace.get("announced_run_nonce") == hold["run_nonce"]
+            if announced or worktree_may_exist(current.get("worktree_path")):
+                current.update(record, task_id=task_id, run_nonce=hold["run_nonce"], repo=current.get("repo", record["repo"]))
+                _write(path, current)
                 return
-    # With no tree, reserve() releases its hold as before. The refused attempt has its own id.
+    # Other callers without a tree release the hold. The refused attempt has its own id.
     _write(record_path(refusal_id), record, exclusive=True)
 
 
