@@ -5708,6 +5708,8 @@ def read_only_routes_admission(
 ) -> tuple[str | None, str]:
     """``(refusal, status)``: whether read-only workers of ``agents`` can all be admitted together now.
 
+    A refusal names its limit (:class:`LimitFailure`), as the routes' own admission does.
+
     Report-only (admission-reserve-fix, release-cut preflight): it neither sweeps, records HWM state nor writes
     anything. A release pause, active release hold or load deferral refuses, as the routes' own admission would.
     So does a shared pool that cannot fit every route's read-only reserve at once. A skipped or unmeasured pool refuses
@@ -5717,15 +5719,17 @@ def read_only_routes_admission(
     clock = now or datetime.now(UTC)
     agent_list = sorted(agents)
     if (pause := release_pause_refusal(tasks_dir)) is not None:
-        return pause, "release pause active"
+        return LimitFailure("release_pause", pause), "release pause active"
     if (hold := release_hold_refusal(tasks_dir, limits, now=clock.timestamp(), holder_nonce=None)) is not None:
-        return hold, "release hold active"
+        unreadable = hold.startswith(RELEASE_HOLD_UNREADABLE)
+        return LimitFailure("host_reading" if unreadable else "release_hold", hold), "release hold active"
     _, load_defer, load_failure = _read_only_load(limits)
     if load_defer is not None:
-        return load_failure, load_failure
-    _psi_reason, psi_failure = check_memory_pressure(probe_memory_pressure(), limits)
+        return LimitFailure("load" if load_defer is LoadDefer.ABOVE_LIMIT else "host_reading", load_failure), load_failure
+    psi_reason, psi_failure = check_memory_pressure(probe_memory_pressure(), limits)
     if psi_failure is not None:
-        return psi_failure, psi_failure
+        return LimitFailure("host_reading" if psi_reason == MEMORY_PRESSURE_UNKNOWN else "memory_pressure",
+                            psi_failure), psi_failure
     limits, _basis = measured_class_reserves(limits, tasks_dir, now=clock)
     reserves = [worker_reserve_for("read-only", agent, limits) for agent in agent_list]
     total = sum(gib for _class, gib in reserves)
@@ -5748,7 +5752,7 @@ def read_only_routes_admission(
     )
     if outcome.failure is None:
         return None, status
-    return f"read-only routes cannot be admitted together now: {status}", status
+    return LimitFailure("worker_memory_pool", f"read-only routes cannot be admitted together now: {status}"), status
 
 
 def _worker_ids(workers: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
