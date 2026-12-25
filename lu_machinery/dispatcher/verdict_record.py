@@ -147,6 +147,12 @@ def _tell(record: dict[str, Any]) -> str:
         if state != RECORDED:
             said = (f"{receipt['verdict']} is on the pull request at {receipt['head']}, but its commit status "
                     f"{receipt['status']}" + (" The hourly cleanup tries again." if state == PENDING else ""))
+        commands = receipt.get("finding_outcome_commands")
+        if isinstance(commands, list) and commands and all(isinstance(cmd, str) and cmd for cmd in commands):
+            said += (
+                " Before the next round, label each finding (or use --label wrong|invented|no_live_trigger|"
+                "out_of_scope|duplicate --evidence '<one line>'): " + "; ".join(commands)
+            )
     elif state == PENDING:
         said = f"the verdict is not recorded yet, the hourly cleanup tries again: {text}"
     else:

@@ -180,15 +180,29 @@ def finished_review(low_review, item_seats, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("reply", "verdict"), [(None, "APPROVED"), (_blocking_reply(["P1"]), "CHANGES_REQUESTED")])
 def test_a_finished_review_is_recorded_once_and_its_author_told(finished_review, reply, verdict, capsys):
-    """Defect class: a finished verdict waits for its author, or recording it by hand afterwards posts it twice."""
+    """Defect class: a finished verdict waits for its author, recording it by hand afterwards posts it twice,
+    or a recorded CHANGES_REQUESTED verdict omits the exact finding-outcome command so round 2 fails (#3494)."""
     assert finished_review.finish(reply)["state"] == "recorded"
     [comment] = finished_review.comments
     assert f"verdict={verdict}" in comment["body"]
-    assert [(seats, body) for seats, body, _ in finished_review.mail] == [
-        (["author"], f"Review review-one, PR #1: {verdict} is recorded at {finished_review.head}.")]
+    [(seats, body, _)] = finished_review.mail
+    assert seats == ["author"]
+    expected_prefix = f"Review review-one, PR #1: {verdict} is recorded at {finished_review.head}."
+    if verdict == "APPROVED":
+        assert body == expected_prefix
+    else:
+        expected_cmd = (
+            f"{recorder.RECORDER_COMMAND} finding-outcome --task-id review-one --pr 1 --finding F1 --label fixed"
+        )
+        assert body.startswith(expected_prefix) and expected_cmd in body
 
     assert recorder.main(["--task-id", "review-one", "--pr", "1"]) == 0
-    assert json.loads(capsys.readouterr().out)["comment"] == "existing"
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["comment"] == "existing"
+    if verdict == "APPROVED":
+        assert "finding_outcome_commands" not in receipt
+    else:
+        assert receipt["finding_outcome_commands"] == [expected_cmd]
     assert len(finished_review.comments) == 1
 
 
