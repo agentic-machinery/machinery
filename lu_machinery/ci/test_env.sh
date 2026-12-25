@@ -92,7 +92,10 @@ compile_bytecode() {
   local python="$RUNNER_TEMP/test-venv/bin/python" roots
   roots="$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"), sysconfig.get_path("purelib"), sep="\n")')" || return 1
   mapfile -t roots <<< "$roots"
-  "$python" -I -m compileall -q -j 0 "${roots[@]}" || echo "some modules have no bytecode; tests that import them run slower"
+  # The parallel compiler needs a short writable directory for its socket, which some sandboxes lack.
+  # The second pass needs none and skips what is compiled already.
+  "$python" -I -m compileall -q -j 0 "${roots[@]}" || "$python" -I -m compileall -q -j 1 "${roots[@]}" ||
+    echo "some modules have no bytecode; tests that import them run slower"
 }
 
 run_task() {

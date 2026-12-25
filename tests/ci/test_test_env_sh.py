@@ -10,6 +10,8 @@ import venv
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+
 from lu_machinery.common.repo_root import machinery_path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -79,8 +81,12 @@ def test_start_publishes_marker_atomically(tmp_path: Path) -> None:
     assert not (tmp_path / "test-env" / "bogus.rc.tmp").exists()
 
 
-def test_bytecode_task_compiles_packages_and_survives_a_broken_module(tmp_path: Path) -> None:
-    """Defect class: tests recompile every import, or one uncompilable module of a dependency fails the shard."""
+@pytest.mark.parametrize("parallel", ["works", "refused"])
+def test_bytecode_task_compiles_packages_and_survives_a_broken_module(tmp_path: Path, parallel: str) -> None:
+    """Defect class: tests recompile every import, or one uncompilable module of a dependency fails the shard.
+
+    ``refused``: a sandbox where the parallel compiler cannot start, which then left every module uncompiled.
+    """
     venv.EnvBuilder(with_pip=False, symlinks=True).create(tmp_path / "test-venv")
     python = tmp_path / "test-venv/bin/python"
     wrapper = python.with_name("real-python")
@@ -92,8 +98,9 @@ def test_bytecode_task_compiles_packages_and_survives_a_broken_module(tmp_path: 
         root.mkdir()
         (root / "good.py").write_text("VALUE = 1\n")
     (packages / "broken.py").write_text("def broken(:\n")
-    python.write_text(
-        f'#!/bin/sh\nif [ "$2" = -c ]; then printf "%s\\n" "{stdlib}" "{packages}"; else exec "{wrapper}" "$@"; fi\n')
+    refusal = 'case " $* " in *" -j 0 "*) exit 1;; esac\n' if parallel == "refused" else ""
+    python.write_text(f'#!/bin/sh\nif [ "$2" = -c ]; then printf "%s\\n" "{stdlib}" "{packages}"; exit; fi\n'
+                      f'{refusal}exec "{wrapper}" "$@"\n')
     python.chmod(0o755)
     subprocess.run(["bash", str(SCRIPT), "start", "bytecode"], env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
                    timeout=60, check=True)
