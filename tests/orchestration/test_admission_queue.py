@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration.task_record_store import archived_task_record_path
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.telemetry.test_refusal_reasons import batch, dispatch  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
@@ -91,7 +93,7 @@ def _paced(tmp_path, defer="cadence", *, cap=1, release_hold=False):
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
             decision=None, confirmed=None, head="a", meanwhile=None, early=None, paced=False,
-            stopped=None, meter=None, account=None):
+            stopped=None, meter=None, account=None, keeps_line=True):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -104,7 +106,7 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
             submission.arrive(args, "codex", decision)
             if early:  # before dispatch frees the id
                 early()
-            submission.confirmed(confirmed or decision, head)
+            submission.confirmed(confirmed or decision, head, keeps_line=keeps_line)
             if (ended := store.read(task_id, missing_ok=True)) is not None:
                 queue.retire(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
@@ -757,6 +759,95 @@ def test_a_try_that_stops_after_the_full_check_keeps_only_the_place_it_had(waiti
     assert (same.ticket["limits"] == ["subscription_pace"]) if pace else isinstance(same, queue.Submission)
     other = _submit("other", brief=b"3", meter="claude:a")  # another subscription, on the same server
     assert (other.ticket["limits"] == ["queue_order"]) if load else isinstance(other, queue.Submission)
+
+
+def _ahead_of_line(tmp_path, *, used=40.0):
+    """Admission's real refusal of ordinary work on ``codex:b``, 42 hours into its week: the even line is at 25%."""
+    start = datetime.now(UTC) - timedelta(hours=42)
+    decision = adm.evaluate("workspace-write", tmp_path / "admission", placed=True, meter="codex:b", keeps_line=True, meter_budget={
+        "generated_at": store.now(), "pools": {"codex:b": {
+            "status": "cool", "used_pct": used, "window_started_at": start.isoformat(),
+            "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset"}}})
+    return host_admission.Refused("❌ refused", 3, admission_record=decision.to_record(),
+                                  refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
+
+
+def test_a_start_waits_for_the_even_line_and_the_queue_says_why_and_until_when(waiting, monkeypatch, tmp_path, capsys):
+    """Defect class: ordinary work on an account ahead of its line is dropped, or waits without a reason and a time."""
+    ticket = _submit("ordinary", brief=b"1", refusal=_ahead_of_line(tmp_path)).ticket
+    shown = queue.view(ticket)
+    assert (shown["limits"], shown["line"]["meter"], shown["line"]["used_pct"], shown["line"]["line_pct"]) == (
+        ["subscription_pace"], "codex:b", 40.0, 25.0)
+    starts_in = datetime.fromisoformat(shown["line"]["starts_at"]) - datetime.now(UTC)
+    assert timedelta(hours=23) < starts_in < timedelta(hours=24)
+    queue.Queued(ticket).report()
+    told = capsys.readouterr().err
+    assert "codex:b is 40% used, its even line is at 25%" in told and shown["line"]["starts_at"] in told
+    # A later ordinary start keeps the order. Work the line does not hold passes, and another account is free.
+    later = _submit("later", brief=b"2", meter="codex:b")
+    assert later.ticket["limits"] == ["subscription_pace"]
+    assert isinstance(_submit("helper", brief=b"3", meter="codex:b", keeps_line=False), queue.Submission)
+    assert isinstance(_submit("other", brief=b"4", meter="codex:a"), queue.Submission)
+    # It still waits for the line at the next try, and starts by itself once a try is admitted.
+    assert _retry(monkeypatch, ticket, _ahead_of_line(tmp_path, used=39.0)).again
+    assert queue._held(ticket)["line"]["used_pct"] == 39.0
+    assert isinstance(_retry(monkeypatch, ticket, meter="codex:b"), queue.Submission)
+
+
+def test_an_override_never_starts_a_job_twice(waiting, tmp_path):
+    """Defect class: an override of a waiting job joins the wait in silence, or runs beside it."""
+    _submit("ordinary", refusal=_ahead_of_line(tmp_path))
+    with pytest.raises(queue.Conflict, match="cancel ordinary before starting the same job at once"):
+        _submit("now", "--pace-override", "operator order")
+    queue.cancel("ordinary")
+    assert isinstance(_submit("now", "--pace-override", "operator order", meter="codex:b", keeps_line=False), queue.Submission)
+
+
+def test_a_start_that_waits_for_the_line_looks_again_only_every_few_minutes(waiting, monkeypatch, tmp_path):
+    """Defect class: a wait of many hours runs every check of the whole dispatch every few seconds."""
+    line = _submit("line", brief=b"1", refusal=_ahead_of_line(tmp_path)).ticket
+    load = _submit("load", brief=b"2", refusal=_refusal()).ticket
+    monkeypatch.setattr(queue, "_attempt", lambda *_a: subprocess.CompletedProcess([], 2, b"", b"x"))
+    pauses = {}
+    for index, ticket in enumerate((line, load)):
+        monkeypatch.setattr(queue.time, "sleep", lambda seconds, name=ticket["task_id"]: pauses.setdefault(name, seconds))
+        _wait_on(monkeypatch, waiting, index, ticket)
+    assert pauses["line"] >= 300 > pauses["load"]
+
+
+@pytest.mark.parametrize(("flags", "linkage", "held"), [
+    (("--mode", "workspace-write"), {}, True),
+    (("--mode", "read-only"), {}, True),
+    (("--mode", "workspace-write"), {"parent_task_id": "turn", "parent_run_nonce": "n", "parent_stream": "epic:1"}, True),
+    (("--mode", "read-only"), {"parent_task_id": "worker"}, True),  # its parent has ended
+    (("--mode", "read-only"), {"parent_task_id": "worker", "parent_run_nonce": "n"}, False),
+    (("--mode", "workspace-write"), {"parent_task_id": "worker", "parent_run_nonce": "n"}, False),
+    (("--mode", "read-only", "--review-profile", "code"), {}, False),
+    (("--mode", "workspace-write", "--pace-override", "operator order"), {}, False),
+], ids=["writer", "reader", "a turn's child", "child of an ended task", "helper that reads", "helper that writes", "review",
+        "override"])
+def test_only_new_ordinary_work_keeps_to_the_line(dispatch, monkeypatch, flags, linkage, held):  # noqa: F811
+    """Defect class: a coordinator's new work passes the line, or a review or a running task's helper waits for it."""
+    from lu_machinery.orchestration import coordinator_handoff
+
+    monkeypatch.setattr(cli, "_parent_linkage", lambda _task: dict(linkage))
+    monkeypatch.setattr(coordinator_handoff, "child_dispatch_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_turn_child_cap", lambda *_a, **_k: None)
+    asked = []
+
+    def check(_mode, *, keeps_line=False, **_kwargs):
+        asked.append(keeps_line)
+        raise host_admission.Refused("stop", 3)
+
+    monkeypatch.setattr(host_admission, "check", check)
+    dispatch(*flags[2:], mode=flags[1], expected=3)
+    assert asked == [held]
+
+
+def test_an_override_needs_a_reason(dispatch, capsys):  # noqa: F811
+    """Defect class: an account runs ahead and nobody can say on whose word."""
+    dispatch("--pace-override", " ", mode="workspace-write")
+    assert "--pace-override requires a non-empty reason" in capsys.readouterr().err
 
 
 def test_a_waiting_review_takes_the_next_turn_on_its_subscription(waiting, tmp_path):

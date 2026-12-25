@@ -314,6 +314,11 @@ def build_parser() -> argparse.ArgumentParser:
              "later start (default: wait)",
     )
     dispatch.add_argument(
+        "--pace-override", metavar="REASON", default=argparse.SUPPRESS,
+        help="Start although the account is ahead of its even line; the non-empty reason is recorded. Other limits still "
+             "apply (default: ordinary new work waits until the line has caught up)",
+    )
+    dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
         "be #N or owner/repo#N alone, or 'none'. An explicit card refuses an open, unreadable or unparseable "
@@ -1335,6 +1340,14 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     read_only_review = orchestrator is None and _dispatch_admission.is_read_only_review(
         {**vars(args), **({"review_attempt": binding} if binding else {})}
     )
+    # Ordinary new work waits while its account is ahead of its even line. A running task's helper and a review do not,
+    # nor does a turn, which cannot queue; a card check starts nothing. An orchestrator turn's children are new work.
+    pace_override = getattr(args, "pace_override", None)
+    if pace_override is not None and not (pace_override := pace_override.strip()):
+        raise ValueError("--pace-override requires a non-empty reason")
+    helper = linkage.get("parent_run_nonce") is not None and linkage.get("parent_stream") is None
+    keeps_line = {} if (orchestrator is not None or read_only_review or helper or intake
+                        or pace_override is not None) else {"keeps_line": True}
     with record_refusal(
         args,
         agent,
@@ -1474,6 +1487,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if pace_override is not None:
+        gate_fields["pace_override"] = pace_override
     if (model_reason := selectors.get("model_reason")) is not None:
         gate_fields["model_reason"] = model_reason
     if selectors.get("provider") != SAVANT_PROVIDER:
@@ -1847,12 +1862,12 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         else contextlib.nullcontext()
     )
     if submission is not None:
-        submission.confirmed(placement_decision, sha)
+        submission.confirmed(placement_decision, sha, keeps_line=bool(keeps_line))
     with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
             force_reason=force_reason,
-            spec=spec, orchestrator=orchestrator,
+            spec=spec, orchestrator=orchestrator, **keeps_line,
             **({"intake": True} if intake else {}),
             **({"placed": True} if placed else {}),
         )
@@ -2008,8 +2023,9 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
-                else submission.publishing(str(gate_fields["server"]),
-                                           None if decision is None or decision.meter is None else decision.meter.meter))
+                else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
+                                           None if decision is None or decision.meter is None
+                                           or (args.mode == "read-only" and not placed) else decision.meter.meter))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
@@ -2025,7 +2041,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
-                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
+                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued, **keeps_line,
                 placement_decision=placement_decision, peer_room=peer_room,
                 write_scope=(info["key"], args.owned_path, args.refuse_on_overlap or worklist is not None)
                 if args.mode == "workspace-write" and args.owned_path else None,

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from lu_machinery.dispatcher import job_routing, store
+from lu_machinery.dispatcher import job_routing, pool_pace, store
 from lu_machinery.review.model_catalog import load_model_catalog
 
 NOW = datetime(2026, 12, 20, 18, 42, tzinfo=UTC)
@@ -282,3 +282,27 @@ def test_isolated_observer_cannot_rewrite_the_live_record_or_send_nonfinite_data
     assert record["job_shadow"]["reason"] == "shadow_unavailable"
     assert record["model"] == SOL and record["owned_paths"] == ["example.py"]
     json.dumps(record, allow_nan=False)
+
+
+def test_an_account_ahead_of_its_line_is_taken_only_when_its_twin_is_too():
+    """Defect class: a start waits on an account that is ahead of its line while the twin account has room.
+
+    Account a has used 60% in a quarter of its week and idles now, so it has the larger deficit.
+    """
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    start = now - timedelta(hours=42)
+
+    def pool(account, used, deficit):
+        return {"route": {"agent": "claude", "account": account}, "status": "cool", "target_model": "fixed_anchor",
+                "used_pct": used, "window_started_at": start.isoformat(), "target_reason": "reset",
+                "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "pace_deficit_pct_per_hour": deficit}
+
+    def choose(used_b):
+        return pool_pace.choose("claude", "a", {"generated_at": now.isoformat(), "pools": {
+            "claude:a": pool("a", 60.0, 0.9), "claude:b": pool("b", used_b, 0.4)}}, lambda _label: None, now=now)
+
+    record = choose(20.0)
+    assert record["chosen"] == "b"
+    assert record["candidates"]["a"]["starts_at"] and record["candidates"]["b"]["starts_at"] is None
+    assert "ahead of its line until" in pool_pace.summary(record)
+    assert choose(50.0)["chosen"] == "a"  # both are ahead: the pace decides as before

@@ -17,6 +17,9 @@ A subscription window in its last day goes before all of that (:func:`in_final_d
 2026-12-20): what it has left is lost at the reset, so it takes the work first, earliest reset first,
 even when its own or a sibling's pace is unknown.
 
+An account ahead of its even line (:func:`line`, operator order 2026-12-24) is taken only when no other
+account can be: admission lets ordinary new work wait there until the line has caught up.
+
 Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
 ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
 model pauses, credit period, recent rate limits). A credit pool that only API or batch jobs can
@@ -31,7 +34,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 SCHEMA = "account-choice.v1"
@@ -39,6 +42,8 @@ SCHEMA = "account-choice.v1"
 MAX_BUDGET_AGE_S = 900.0
 # Owner order 2026-12-20: in the last 24 hours before a reset, spend the allowance down to about 5% left.
 FINAL_DAY_HOURS, TARGET_LEFT_PCT = 24.0, 5.0
+# Operator order 2026-12-24: further ahead of its even line than this, an account takes no ordinary new work.
+LINE_TOLERANCE_PCT = 1.0  # not-a-parameter: one step of the meters, which report whole points
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
                 "pace_deficit_pct_per_hour", "in_flight", "extra_workers",
@@ -145,6 +150,32 @@ def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> b
             and 0 < (reset - now).total_seconds() <= FINAL_DAY_HOURS * 3600.0)
 
 
+def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    """The pool's use beside its even line: all of it spread evenly from the last real reset to the next one.
+
+    A bound drain plan's deadline ends the line instead of the reset. ``starts_at`` is when an account that is
+    more than ``LINE_TOLERANCE_PCT`` ahead takes ordinary new work again if nothing more is spent; it is None
+    for an account that takes it now. Without a current reading ``unknown`` says why, and nobody waits for it.
+    A pool that spends down credits has no line, and in its last day (:func:`in_final_day`) nothing holds a pool.
+    """
+    if row.get("spend_down") is True:
+        return {"starts_at": None}
+    used, start = _number(row.get("used_pct")), _moment(row.get("window_started_at"))
+    reset = _moment(row.get("weekly_resets_at"))
+    end = _moment(row.get("target_at")) if row.get("target_source") == "plan" else reset
+    if row.get("status") == "unknown" or used is None:
+        return {"unknown": str(row.get("pace_reason") or "no_reading"), "starts_at": None}
+    if start is None or reset is None or end is None or not start <= now < end:
+        return {"unknown": "no_window", "starts_at": None}
+    result: dict[str, Any] = {"used_pct": used, "line_pct": round(100.0 * ((now - start) / (end - start)), 1), "starts_at": None}
+    opens = start + (end - start) * ((used - LINE_TOLERANCE_PCT) / 100.0)
+    if 100.0 - used > TARGET_LEFT_PCT:
+        opens = min(opens, reset - timedelta(hours=FINAL_DAY_HOURS))
+    if opens > now:
+        result["starts_at"] = opens.isoformat(timespec="seconds").replace("+00:00", "Z")
+    return result
+
+
 def rank_key(
     final_day: bool, deficit: float, reset: datetime | None, room: float | None,
 ) -> tuple[tuple[int, float], float, tuple[int, float], tuple[int, float]]:
@@ -193,7 +224,7 @@ def choose(
     ranked: dict[str, tuple[bool, float, datetime | None, float | None]] = {}
     unknown: list[str] = []
     for label in sorted(routes):
-        candidate: dict[str, Any] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": None}
+        candidate: dict[str, Any] = {"pools": {}, "deficit_pct_per_hour": None, "excluded": None, "starts_at": None}
         record["candidates"][label] = candidate
         usable: list[tuple[bool, float, datetime | None, float | None]] = []
         pace_unknown = False
@@ -201,6 +232,8 @@ def choose(
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
             reset, room = _pool_reset(row, now), _pool_room(row)
+            if kind == "subscription":
+                candidate["starts_at"] = line(row, now)["starts_at"]
             final_day = kind == "subscription" and in_final_day(reset, room, now)
             if row.get("status") == "near_cap":
                 continue
@@ -236,7 +269,9 @@ def choose(
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
         return keep_default("none_behind_pace")
-    chosen = min(ranked, key=lambda label: (*rank_key(*ranked[label]), 0 if label == default else 1, label))
+    ahead = {label for label in ranked if record["candidates"][label]["starts_at"] is not None}
+    chosen = min(ranked, key=lambda label: (
+        label in ahead, *rank_key(*ranked[label]), 0 if label == default else 1, label))
     record.update(chosen=chosen, source="pace", reason="largest_deficit")
     return record
 
@@ -247,6 +282,8 @@ def summary(record: Mapping[str, Any]) -> str:
     for label, candidate in (record.get("candidates") or {}).items():
         deficit = candidate.get("deficit_pct_per_hour")
         parts.append(f"{label} {deficit:+.3f}%/h" if isinstance(deficit, float) else f"{label} {candidate.get('excluded') or 'last day, pace unknown'}")
+        if candidate.get("starts_at"):
+            parts[-1] += f", ahead of its line until {candidate['starts_at']}"
     detail = "; ".join(parts) or "no candidates"
     return (f"dispatcher: {record.get('agent')} account {record.get('chosen')} ({record.get('source')}: "
             f"{record.get('reason')}; {detail})")
