@@ -971,10 +971,25 @@ def claude_credential_fingerprint(record: object) -> str:
 _CLAUDE_PARENT_PIN = "LU_CLAUDE_PARENT_PIN"
 
 
-def pin_claude_access(env: dict[str, str], access: str) -> None:
-    """Identify just the worker's own pin, so a nested dispatch can discard it before selection."""
-    env["CLAUDE_CODE_OAUTH_TOKEN"] = access
-    env[_CLAUDE_PARENT_PIN] = _canonical_digest([access, env.get("CLAUDE_CONFIG_DIR")])
+def claude_writer_config(env: dict[str, str], login: Path, access: Path, *, default: bool) -> str:
+    """Keep CLI writes in task scratch, following the timer's access record by name.
+
+    Link the existing worker settings and session stores, never the renewable
+    credential or other files an earlier worker left in the login directory.
+    """
+    view = Path(tempfile.mkdtemp(prefix="claude-", dir=env["LU_TASK_SCRATCH"]))
+    (view / ".credentials.json").symlink_to(access / ".credentials.json")
+    config = login.parent if default else login
+    (view / ".claude.json").symlink_to(config / ".claude.json")
+    for name in ("settings.json", CLAUDE_LEGACY_GLOBAL_CONFIG):
+        (view / name).symlink_to(login / name)
+    for name in ("projects", "skills", "commands", "hooks", "agents", "plugins", "CLAUDE.md", "rules", "settings.local.json"):
+        if (login / name).exists():
+            (view / name).symlink_to(login / name)
+    env["CLAUDE_CONFIG_DIR"] = str(view)
+    # The same marker also recognizes pins inherited from pre-upgrade parents.
+    env[_CLAUDE_PARENT_PIN] = _canonical_digest([None, str(view)])
+    return str(view)
 
 
 def without_parent_claude_login(env: Mapping[str, str]) -> dict[str, str]:
@@ -1068,7 +1083,7 @@ def _checkout_settings_roots(cwd: Path) -> list[Path]:
 
 def claude_labelled_inputs_digest(
     *, login_dir: str, cwd: Path, settings: str, setting_sources: str, environ: Mapping[str, str],
-    projected_credential: str | None = None,
+    projected_credential: str | None = None, projected_login_dir: str | None = None,
 ) -> str:
     """One digest over every input a labelled run's verification depended on (#10619).
 
@@ -1087,7 +1102,7 @@ def claude_labelled_inputs_digest(
     inputs = {
         "settings": settings,
         "setting_sources": setting_sources,
-        "login_dir": login_dir,
+        "login_dir": projected_login_dir or login_dir,
         "user_settings": _file_fingerprint(login / "settings.json"),
         "global_config": _json_fingerprint(login / ".claude.json", _global_config_inputs),
         "legacy_global_config": _file_fingerprint(login / CLAUDE_LEGACY_GLOBAL_CONFIG),
@@ -1104,6 +1119,24 @@ def claude_labelled_inputs_digest(
             for name in ("settings.json", "settings.local.json")
         },
     }
+    if projected_login_dir:
+        inputs["writer_origin"] = login_dir
+    elif _CLAUDE_PARENT_PIN in environ:
+        # Keep the original account in the guard, even though CLI cache writes
+        # stay in scratch. Bind the source and reject even broken policy links.
+        from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, _refuse_policy_caches
+
+        try:
+            origin = (login / ".claude.json").readlink().parent
+            inputs["writer_origin"] = str(origin)
+            for directory in (origin, login):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    _refuse_policy_caches(fd)
+                finally:
+                    os.close(fd)
+        except (OSError, ClaudeAccountRefused):
+            return "unavailable"
     return _inputs_digest(inputs)
 
 

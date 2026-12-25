@@ -184,8 +184,18 @@ _FAKE_CLAUDE = textwrap.dedent(
                 lines.append(mode[len("text_line:"):] + ": fixture")
             print("\\n".join(lines))
         sys.exit(0 if status["loggedIn"] else 1)
+    # 2.1.358 fetches managed policy if an OAuth override hides the consumer plan.
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") and not os.environ.get("CLAUDE_CODE_SUBSCRIPTION_TYPE"):
+        with open(os.path.join(config_dir, "remote-settings.json"), "w") as cache:
+            cache.write("{}")
+    account = load(os.path.join(config_dir, ".claude.json")).get("oauthAccount") or {}
+    access = os.path.join(config_dir, ".credentials.json")
+    record = load(access).get("claudeAiOauth") or {}
     with open(log, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"kind": "run", "argv": argv, "env": dict(os.environ)}) + "\\n")
+        handle.write(json.dumps({"kind": "run", "argv": argv, "env": dict(os.environ),
+                                 "owner": account.get("accountUuid"),
+                                 "live_access_only": os.path.islink(access) and bool(record.get("accessToken"))
+                                 and "refreshToken" not in record}) + "\\n")
     session = "00000000-0000-4000-8000-000000010619"
     print(json.dumps({"type": "system", "subtype": "init", "session_id": session}))
     if os.environ.get("LU_FAKE_CLAUDE_FAIL_RUN"):
@@ -225,7 +235,7 @@ def accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
     identities.update({found.default_token: DEFAULT_ACCOUNT_UUID, found.bound_token: BOUND_ACCOUNT_UUID})
     _credentials(home / ".claude" / ".credentials.json", found.default_token)
     (home / ".claude").chmod(0o700)
-    _private_json(home / ".claude.json", {"oauthAccount": {"accountUuid": DEFAULT_ACCOUNT_UUID}})
+    _private_json(home / ".claude.json", {"oauthAccount": _login_identity(DEFAULT_ACCOUNT_UUID)})
     found.config_dir.mkdir(mode=0o700)
     _credentials(found.config_dir / ".credentials.json", found.bound_token)
     _private_json(found.config_dir / ".claude.json", {"oauthAccount": _login_identity(BOUND_ACCOUNT_UUID)})
@@ -887,9 +897,11 @@ def test_bound_label_consumer_plan_tier_is_admitted(accounts, monkeypatch, mode,
 def test_bound_label_logged_out_status_is_refused(accounts):
     accounts.config_dir.joinpath(".credentials.json").unlink()
     binding = attempt_boundary.ClaudeAccountBinding("b", accounts.config_dir, BOUND_ACCOUNT_UUID)
-    with patch.object(claude, "_claude_account_binding", return_value=binding):
-        with pytest.raises(ClaudeAccountRefused) as refused:
-            _plan(accounts, claude_account="b")
+    with (
+        patch.object(claude, "_claude_account_binding", return_value=binding),
+        pytest.raises(ClaudeAccountRefused) as refused,
+    ):
+        _plan(accounts, claude_account="b")
 
     assert refused.value.code == "claude_account_auth_method_conflict"
 
@@ -1473,7 +1485,7 @@ def test_bound_label_account_metadata_changed_after_verification_never_launches(
 
 def _policy_helper(accounts: SimpleNamespace) -> Path:
     """Configure a machine policy helper answering from a policy service (a file here); return that answer."""
-    answer = accounts.workdir.parent / "policy-service-answer.json"
+    answer: Path = accounts.workdir.parent / "policy-service-answer.json"
     answer.write_text(json.dumps({"managedSettings": {}}), encoding="utf-8")
     helper = accounts.workdir.parent / "policy-helper.sh"
     helper.write_text(f'#!/bin/sh\nexec cat "{answer}"\n', encoding="utf-8")
@@ -1785,9 +1797,9 @@ def timed_logins(accounts, monkeypatch, tmp_path):
     for label, directory in homes.items():
         path = directory / ".credentials.json"
         path.write_text(template.substitute(label=label, end=int((time.time() + 3600) * 1000)))
-    _private_json(accounts.home / ".claude.json", {"oauthAccount": _login_identity(DEFAULT_ACCOUNT_UUID)})
     calls = tmp_path / "exchanges"
-    accounts.binary.write_text(f"""#!{sys.executable} -I
+    renew_cli = tmp_path / "renew-cli"
+    renew_cli.write_text(f"""#!{sys.executable} -I
 import json, os, sys, time
 from pathlib import Path
 assert sys.argv[-2:] == ["auth", "login"]
@@ -1807,7 +1819,8 @@ os.umask(0o077)
 (home / ".credentials.json").write_text(json.dumps(dict(claudeAiOauth=record)))
 print("fixture-sensitive-output")
 """)
-    monkeypatch.setattr(claude, "_default_claude_bin", lambda: str(accounts.binary))
+    renew_cli.chmod(0o700)
+    monkeypatch.setattr(claude, "_default_claude_bin", lambda: str(renew_cli))
     monkeypatch.setattr(codex_accounts, "CODEX_SUBSCRIPTION_ACCOUNTS", ())
 
     def identity(token, **kwargs):
@@ -1816,7 +1829,8 @@ print("fixture-sensitive-output")
 
     profile = attempt_boundary._claude_selected_identity
     monkeypatch.setattr(attempt_boundary, "_claude_selected_identity", identity)
-    return SimpleNamespace(profile=profile, homes=homes, calls=calls, timer=codex_accounts, lost=tmp_path / "lost")
+    return SimpleNamespace(profile=profile, homes=homes, calls=calls, timer=codex_accounts, lost=tmp_path / "lost",
+                           renew_cli=renew_cli)
 
 
 def test_timer_rotates_both_idle_logins_once_under_contention(timed_logins, capsys):
@@ -1905,9 +1919,10 @@ def test_rejected_claude_login_cannot_look_signed_in(timed_logins, monkeypatch):
     assert not timed_logins.calls.exists()
 
 
-def test_rejected_replacement_stays_refused_on_the_read_only_probe(timed_logins, accounts):
+def test_rejected_replacement_stays_refused_on_the_read_only_probe(timed_logins):
     """Defect class: the observer reports a rejected replacement as merely lost or installs it itself."""
-    accounts.binary.write_text(accounts.binary.read_text().replace('subscriptionType="max"', 'subscriptionType="pro"'))
+    cli = timed_logins.renew_cli
+    cli.write_text(cli.read_text().replace('subscriptionType="max"', 'subscriptionType="pro"'))
     login = timed_logins.homes["b"] / ".credentials.json"
     before = login.read_bytes()
     assert timed_logins.timer._claude_round("b", renew=True)[0]["code"] == "claude_account_renewal_refused"

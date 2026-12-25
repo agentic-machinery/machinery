@@ -3222,7 +3222,7 @@ def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> I
 
     admitted: Invocation
     if spec.agent == "claude" and spec.mode == "workspace-write" and spec.claude_account in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
-        admitted = admission.claude_launch(spec, invocation, pin_access=True)
+        admitted = admission.claude_launch(spec, invocation, writer=True)
     else:
         admitted = admission.claude_launch(spec, invocation)
     if spec.agent == "claude" and spec.claude_account not in (None, "a"):
