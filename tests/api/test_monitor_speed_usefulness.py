@@ -2049,7 +2049,7 @@ assert.match(rows[5], /Process gone[\s\S]*Title withheld[\s\S]*job-6[\s\S]*OpenA
 for (const word of ['Working', 'Repair the &lt;queue&gt;', 'Machinery', 'claude-opus-5-6', 'Claude a', 'main', '1h 0m']) assert.ok(rows[0].includes(word), word);
 assert.match(rows[1], /data-depth="1"[\s\S]*Starting[\s\S]*Helper: /);
 assert.match(rows[2], /Private work[\s\S]*project unknown[\s\S]*account unknown[\s\S]*server unknown/);
-assert.match(rows[3], /Waiting[\s\S]*job-4[\s\S]*all places for writers are taken, new code[\s\S]*account not recorded yet[\s\S]*any server[\s\S]*waits 2m/);
+assert.match(rows[3], /Waiting[\s\S]*run-title">job-4 <[\s\S]*all places for writers are taken, new code[\s\S]*account not recorded yet[\s\S]*any server[\s\S]*waits 2m/);
 
 const unread = renderBriefRunning({source: 'task_store', state: 'unknown', reason: 'task_store_unreadable', age_s: null, bound_s: 90, total: null, waiting: null, items: []});
 assert.match(unread, /Unknown who is working: task store unreadable/);
@@ -2088,7 +2088,7 @@ assert.match(html, /Past 12 hours: <strong>30<\/strong> finished or stopped · <
 assert.match(rows[0], />Failed<[\s\S]*outside owned paths<\/strong>: Repair the &lt;queue&gt;[\s\S]*Claude b[\s\S]*1h/);
 assert.match(rows[1], />Failed<[\s\S]*other<\/strong>: Private work/);
 assert.match(rows[2], /Finished[\s\S]*Repair the/);
-assert.match(rows[3], /Stopped[\s\S]*No title recorded[\s\S]*job[\s\S]*project unknown[\s\S]*account unknown/);
+assert.match(rows[3], /Stopped<[\s\S]*run-title">job<\/span>[\s\S]*project unknown[\s\S]*account unknown/);
 assert.match(html, /<details class="brief-subfold" data-subfold-key="ended-items" data-rendered-state="0"><summary>25 more<\/summary>/);
 assert.match(html, /Without the tasks that host-peer started itself/);
 

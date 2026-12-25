@@ -6,7 +6,7 @@ A start the admission checks refuse for host capacity becomes a ticket: one JSON
 ``admission-queue`` directory, named by its brief and request, so a repeated submission joins the first. The ticket
 fixes the task id and run nonce the task will have. One small detached process per ticket keeps the submitted
 command, brief and environment in memory only, and runs that same dispatch again until it is not refused for
-capacity. Placement and every admission check run again on each try. Of the brief, the ticket keeps the first heading
+capacity. Placement and every admission check run again on each try. Of the brief, the ticket keeps the card
 when the work is public, so that a page can say what waits.
 
 Order is reviews first, then oldest first, among the tickets that wait for the same capacity on the same server. A
@@ -37,7 +37,6 @@ import functools
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import time
@@ -83,9 +82,6 @@ _SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_me
 _NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initiator", "account_reason", "model_reason",
                           "force_admission", "no_queue", "pace_override", "dry_run", "print_advisory_binding",
                           "claude_account", "codex_account", "agy_account"})
-
-_HEADING = re.compile(r"#{1,6}\s+([^\s#].*)")
-_TITLE_CHARS = 200  # not-a-parameter: storage bound of a ticket; the page cuts shorter
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
@@ -133,33 +129,21 @@ def _line_text(ticket: Ticket) -> str:
     return f"; the even line of {line['meter']} is unknown: {line['unknown']}" if line.get("unknown") else ""
 
 
-def brief_heading(brief: str) -> str | None:
-    """The first Markdown heading of a brief, which names its work."""
-    fenced = False
-    for line in map(str.strip, brief.splitlines()):
-        if line.startswith("```"):
-            fenced = not fenced
-        elif not fenced and (heading := _HEADING.fullmatch(line)):
-            return heading[1].rstrip("# ")[:_TITLE_CHARS]
-    return None
-
-
-def _public_title(args: argparse.Namespace, repo: str, brief: bytes) -> str | None:
-    """The heading of a brief that names only public things; the ticket of any other start keeps none."""
+def _public_card(args: argparse.Namespace, repo: str, brief: bytes) -> str | None:
+    """The issue that a start names, for a page to call its work by; none for a start that is not surely public."""
     from lu_machinery.dispatcher.cli import _dispatch_ticket
     from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo
     from lu_machinery.telemetry import emit
 
-    text = brief.decode(errors="replace")
     # Private inputs mark a task as private only when it starts, so a start with inputs waits for its record.
     if args.input or getattr(args, "input_from_task", None):  # the second is absent unless given
         return None
     try:
-        ticket = _dispatch_ticket(args.task_card, text, resolve_active_fleet_repo(repo).active_github)
+        card = _dispatch_ticket(args.task_card, brief.decode(errors="replace"), resolve_active_fleet_repo(repo).active_github)
     except FleetRepoError:
         return None
-    start = {"repo": repo, "data_class": args.data_class, "ticket": ticket}
-    return brief_heading(text) if emit.record_visibility(start) == emit.PUBLIC else None
+    start = {"repo": repo, "data_class": args.data_class, "ticket": card}
+    return card if emit.record_visibility(start) == emit.PUBLIC else None
 
 
 def directory() -> Path:
@@ -529,7 +513,7 @@ class Submission:
             "write": args.mode in dispatch_admission.WRITE_CAPABLE_MODES,
             "review": dispatch_admission.is_read_only_review(vars(args)),
             "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "writer_run": self.writer_run,
-            "queued_at": None, "tries": 0, "title": _public_title(args, repo, brief),
+            "queued_at": None, "tries": 0, "ticket": _public_card(args, repo, brief),
             "cancelling": False, "waits_for": [], "unfit": {}, "meter": None,
             "refusal_reason": None, "never_started_reason": str(StartRefusal.CAPACITY),
         }

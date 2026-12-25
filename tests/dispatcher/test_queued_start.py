@@ -55,26 +55,26 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
 
 
-def test_a_waiting_start_keeps_the_title_of_its_brief(host):
-    """Defect class: a waiting start is known only by its task id, or ``status`` shows a title that nobody confirmed."""
-    task_id = host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "-",
-                       stdin="Owner: none\n\n## Sort the shelves\n\nMore words.").stdout.split()[0]
+def test_a_waiting_start_keeps_its_card_and_no_words_of_its_brief(host):
+    """Defect class: a waiting start is known only by its task id, or a heading of its brief is told as its title."""
+    host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "-",
+             stdin="Card: none\n\n## How you work\n\nMore words.")
     [path] = (host.tasks / "admission-queue").glob("*.json")
-    assert json.loads(path.read_text())["title"] == "Sort the shelves"
-    assert "title" not in json.loads(host.cli("status", task_id).stdout)
+    ticket = json.loads(path.read_text())
+    assert ticket["ticket"] == "none" and "How you work" not in json.dumps(ticket)
 
 
-@pytest.mark.parametrize(("brief", "options", "title"), [
-    ("# Sort the vault", {}, "Sort the vault"),
-    ("# Sort the vault", {"data_class": "private-test"}, None),
-    ("# Sort the vault", {"input": ["notes.md"]}, None),
-    ("Card: someone/unregistered#1\n\n# Sort the vault", {}, None),
+@pytest.mark.parametrize(("brief", "options", "named"), [
+    ("Card: #7", {}, True),
+    ("Card: #7", {"data_class": "private-test"}, False),
+    ("Card: #7", {"input": ["notes.md"]}, False),
+    ("Card: someone/unregistered#1", {}, False),
 ])
-def test_the_ticket_of_private_work_does_not_name_it(brief, options, title):
-    """Defect class: the ticket of private work, or of work that may turn out private, keeps the title of its brief."""
+def test_the_ticket_of_private_work_does_not_name_it(brief, options, named):
+    """Defect class: the ticket of private work, or of work that may turn out private, keeps the card of its issue."""
     args = argparse.Namespace(**{"task_card": None, "data_class": None, "input": [], **options})
     public = next(key for key, repo in load_fleet_repos().items() if repo.authorized_visibility == "public")
-    assert queue._public_title(args, public, brief.encode()) == title
+    assert (queue._public_card(args, public, brief.encode()) is not None) is named
 
 
 def test_a_start_pinned_to_an_account_joins_only_a_start_with_that_pin(host):
