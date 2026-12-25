@@ -14,7 +14,8 @@ WORKER_SOURCES = frozenset({"driver", "delegate", "job", "marker", "project_stat
 MAX_WORKERS_PER_REPORT = 200
 
 _AGENT_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_ID_CHARS = 64  # not-a-parameter: the width of a worker id in the row schema
+_ID_RE = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9._:-]{{0,{_ID_CHARS - 1}}}$")
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 _EPIC_RE = re.compile(r"^epic:[1-9][0-9]{0,6}$")
 

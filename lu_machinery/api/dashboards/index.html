@@ -141,6 +141,9 @@ function safeHref(value) {
 
 function briefElapsedSeconds(reading, now = Date.now()) {
   if (!reading) return 0;
+  // The server may send an old brief again; only its header says how old it was then.
+  const servedS = Number(reading.ageHeader ?? 0);
+  if (!Number.isFinite(servedS)) return null;
   let elapsed = 0;
   if (typeof reading.receivedMono === "number") {
     if (!Number.isFinite(reading.receivedMono)) return null;
@@ -153,7 +156,7 @@ function briefElapsedSeconds(reading, now = Date.now()) {
   const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
     ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
   reading._heldElapsedS = held;
-  return held;
+  return Math.max(0, servedS) + held;
 }
 
 function sourceFreshness(section, elapsedS) {

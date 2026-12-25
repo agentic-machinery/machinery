@@ -1538,12 +1538,12 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_running_work", lambda _ctx: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
-    assert (unconfirmed["title"], unconfirmed["title_withheld"]) == (None, True)
+    assert (unconfirmed["title"], unconfirmed["title_withheld"], unconfirmed["repository"]) == (None, True, None)
 
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"]) == (300, False)
+    assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
     for gap, reason in (({"unseen_servers": ["host-peer"]}, "other_servers_own_tasks_unknown"),

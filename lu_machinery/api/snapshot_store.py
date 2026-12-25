@@ -1116,7 +1116,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             wave=3, visibility_gated=True,
         ),
         # Wave 4: composite views built after waves 0-3 warm all prerequisites
-        _spec("monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only", wave=4),
+        _spec("monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only", aging_kind="monitor_brief", wave=4),
         _spec(
             "orient:steering", "/api/orient", query="lean=true&view=steering&cache_only=true", scope="local_only",
             wave=4,
@@ -1676,6 +1676,24 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs, now: float) -> bool:
+    """Drop the task titles of a stored brief that GitHub no longer confirms as public; True when one was dropped.
+
+    The brief checked them against the pull request reading that ``repo_status`` names, so they last as long as that
+    reading does. ``confirmed`` is the latest decision and may already be narrower.
+    """
+    status, running = brief.get("repo_status"), brief.get("running")
+    reading = panel_values.parse_iso_datetime(status.get("observed_at")) if isinstance(status, dict) else None
+    current = reading is not None and visibility_epoch_is_current(reading.timestamp(), now)
+    public = {key for key, _slug in confirmed} if current else set()
+    dropped = False
+    for item in (running.get("items") or ()) if isinstance(running, dict) else ():
+        if item.get("title") is not None and item.get("repository") not in public:
+            item.update(title=None, title_withheld=True)
+            dropped = True
+    return dropped
+
+
 def _apply_dynamic_aging(
     spec: SnapshotSpec,
     record: SnapshotRecord,
@@ -1713,6 +1731,13 @@ def _apply_dynamic_aging(
         pool_burn_attribution.serve_rows(data, named=options.get("trusted") is True, now=now, expired=expired)
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), expired
+
+    if spec.aging_kind == "monitor_brief":
+        data = _load_json_dict(record.body)
+        if data is None or not _withhold_unconfirmed_titles(data, options.get("confirmed_public") or frozenset(), now):
+            return record.body, record.etag, False
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), False
 
     if spec.aging_kind == "pace":
         if age_s <= spec.stale_after_s:
@@ -2056,6 +2081,10 @@ class SnapshotServeMiddleware:
             )
         else:
             extra_options = {**options, "trusted": is_trusted}
+            if spec.aging_kind == "monitor_brief":
+                # Without a published decision the registry and the age of the brief's own reading decide.
+                decided = reader.current_visibility()
+                extra_options["confirmed_public"] = decided.confirmed if decided is not None else registry_public_pairs()
             injected_telemetry = False
             if spec.aging_kind == "orient":
                 orient_telemetry = await _resolve_orient_session_telemetry(request)

@@ -540,7 +540,8 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
         since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
         # Checked again: an old snapshot may outlive GitHub's last confirmation.
         withheld = item["title_withheld"] or (item["title"] is not None and item["repository"] not in public)
-        items.append({**{name: value for name, value in item.items() if name != "repository"},
+        # The store checks a shown title once more by its repository when it serves an older brief.
+        items.append({**item, "repository": item["repository"] if item["title"] is not None and not withheld else None,
                       "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld,
                       "age_s": round(since) if since is not None and since >= 0 else None})
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)

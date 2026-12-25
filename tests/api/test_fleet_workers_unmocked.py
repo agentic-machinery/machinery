@@ -502,7 +502,7 @@ def work_store(tmp_path: Path, monkeypatch):
         if brief is not None:
             (tasks / f"{task_id}.prompt").write_text(brief, encoding="utf-8")
 
-    def wait(task_id: str, minute: int, **fields: object) -> None:
+    def wait(task_id: str, minute: int, /, **fields: object) -> None:
         (tasks / queue.DIRECTORY / f"{task_id}.json").write_text(json.dumps({
             "file": f"{task_id}.json", "task_id": task_id, "run_nonce": task_id, "agent": "codex", "model": "gpt-6.2-sol",
             "mode": "read-only", "repo": public, "server": None, "submitter": None, "brief_sha256": "0",
@@ -544,7 +544,10 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     work_store.wait("queued-old", 14, review=False)  # an older release wrote no title
     work_store.wait("queued-odd", 15, review=False, title={"not": "a title"})
     work_store.add("unconfirmed", 16, "# Not yet confirmed\n", repo=work_store.unconfirmed)
-    _peer_report(work_store, ("reviewer", 60), ("ended", 60), ("peer-helper", 5))
+    ended_id = "settled-" + "y" * 90
+    work_store.add(ended_id, 17, status="done")
+    _peer_report(work_store, ("reviewer", 60), ("ended", 60), ("peer-helper", 5), (workers_collect._short_id(ended_id), 60),
+                 (workers_collect._short_id(long_id), 60))
 
     with _snapshot_client(work_store.ctx) as running:
         stored = fleet_workers_router.stored_running_work(work_store.ctx)
@@ -604,9 +607,23 @@ def test_running_work_says_what_it_could_not_read(work_store) -> None:
     assert (first["complete"], first["queue_readable"], first["unseen_servers"]) == (True, True, ["host-peer"])
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks) == []
     assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks / "missing") is None
+    for name in ("a", "b"):  # names that dispatch accepts and that differ only behind the width of a row
+        work_store.add("writer-" + "x" * 90 + name, 1)
+    reported = {row["id"] for row in workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks)}
+    assert len(reported) == 2 and all(name.startswith("writer-xxx") for name in reported)
     (work_store.tasks / "damaged.json").write_text('{"task_id": "damaged", "status": "runn', encoding="utf-8")
     for _again in range(2):  # a second look at the same damaged file still says so
         assert workers_collect.running_work(work_store.ctx)["complete"] is False
+    (work_store.tasks / "damaged.json").unlink()
+    work_store.add("odd", 2, repo=["not", "text"])
+    odd = workers_collect.running_work(work_store.ctx)
+    assert (odd["complete"], odd["total"]) == (False, 2)
+    work_store.wait("healthy", 3)
+    for wrong in ({"task_id": ["not", "text"]}, {"repo": ["not", "text"]}):
+        work_store.wait("strange", 4, **wrong)
+        odd = workers_collect.running_work(work_store.ctx)
+        assert (odd["queue_readable"], odd["waiting"]) == (False, 1)
+    (work_store.tasks / queue.DIRECTORY / "strange.json").unlink()
     (work_store.tasks / queue.DIRECTORY / "damaged.json").write_text("{", encoding="utf-8")
     assert workers_collect.running_work(work_store.ctx)["queue_readable"] is False
 

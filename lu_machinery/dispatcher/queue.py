@@ -160,6 +160,8 @@ def _load(path: Path, run_nonce: str | None = None) -> Ticket | None:
         ticket = placement._read_json(path)
     except (FileNotFoundError, ValueError):  # writes are atomic: a damaged file is no ticket and must stop nobody
         return None
+    if not isinstance(ticket.get("task_id"), str):
+        return None
     if not isinstance(ticket.get("title"), str):  # an older release wrote none
         ticket["title"] = None
     return ticket if run_nonce in (None, ticket["run_nonce"]) else None

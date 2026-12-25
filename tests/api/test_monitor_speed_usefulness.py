@@ -1990,6 +1990,10 @@ assert.match(renderBriefRunning(section({state: 'partial', reason: 'other_server
 assert.match(renderBriefRunning(section({other_servers: ['host-peer']})), /host-peer reports no more than the name[\s\S]*none that still waits there/);
 assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
 assert.match(renderBriefRunning(section({age_s: 200})), /Unknown who is working now. Last seen:<\/span> <strong>4/);
+const servedAgain = () => ({ageHeader: '240', receivedAt: Date.now()});
+for (const _read of [1, 2]) {
+  assert.match(renderBriefRunning(section({total: 0, waiting: 0, items: []}), servedAgain()), /Unknown who is working now. Last seen:/);
+}
 assert.match(renderChips({running: section({})}), /4[\s\S]*working/);
 assert.doesNotMatch(renderChips({running: section({state: 'stale'})}), /working/);
 assert.match(renderBriefRunning(section({total: 0, waiting: 0, items: []})), /<strong>0<\/strong> agents running/);

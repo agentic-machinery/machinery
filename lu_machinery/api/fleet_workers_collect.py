@@ -24,6 +24,7 @@ from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
     _EPIC_RE,
+    _ID_CHARS,
     _ID_RE,
     WorkerRow,
     worker_row_dict,
@@ -162,6 +163,14 @@ def _epic_token(value: Any) -> str | None:
     if text.isdigit():
         text = f"epic:{text}"
     return text if _EPIC_RE.fullmatch(text) else None
+
+
+def _short_id(task_id: str) -> str:
+    """A task id as a worker row can hold it: one that is too long keeps its start and gets a digest."""
+    if len(task_id) <= _ID_CHARS or not _ID_RE.fullmatch(task_id[:_ID_CHARS]):
+        return task_id
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:12]
+    return f"{task_id[:_ID_CHARS - len(digest) - 1]}-{digest}"
 
 
 def _worker_id_token(value: Any, *, tally: SkipTally | None = None) -> str | None:
@@ -358,7 +367,7 @@ def collect_delegate_workers(
         mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
         if mapped is None:
             continue
-        task_id = _worker_id_token(task.get("task_id") or entry.stem, tally=tally)
+        task_id = _worker_id_token(_short_id(str(task.get("task_id") or entry.stem)), tally=tally)
         agent = _agent_token(task.get("agent"))
         if task_id is None or agent is None:
             continue
@@ -807,18 +816,26 @@ def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str], boo
     The queue itself skips a damaged ticket.
     """
     seen: set[str] = set()
+    readable = True
     try:
         for name in os.listdir(tasks_dir / queue.DIRECTORY):
+            if not name.endswith(".json"):
+                continue
             try:
-                if name.endswith(".json"):
-                    seen.add(placement._read_json(tasks_dir / queue.DIRECTORY / name)["task_id"])
+                task_id = placement._read_json(tasks_dir / queue.DIRECTORY / name).get("task_id")
             except FileNotFoundError:  # it started or ended meanwhile
                 continue
+            except (OSError, ValueError):
+                task_id = None
+            if isinstance(task_id, str):
+                seen.add(task_id)
+            else:
+                readable = False
         waiting = queue.rows(tasks_dir)
-        return waiting, seen - {start["task_id"] for start in waiting}, True
+        return waiting, seen - {start["task_id"] for start in waiting}, readable
     except FileNotFoundError:  # nothing ever waited here
         return [], set(), True
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return [], set(), False
 
 
@@ -897,28 +914,38 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         for path, record in active or ()
     }
     in_review = {
-        record.get("parent_task_id") for path, record in active or () if states[path] != "gone" and review_typed(record)
+        str(record.get("parent_task_id")) for path, record in active or () if states[path] != "gone" and review_typed(record)
     }
+    complete = not scan["coordinator_incomplete"]
     for path, record in active or ():
         task_id = str(record.get("task_id") or path.stem)
         state = "in_review" if states[path] == "working" and task_id in in_review else states[path]
-        items[task_id] = (record.get("parent_task_id"), row(record, title=_work_title(path, record), state=state))
+        try:
+            items[task_id] = (record.get("parent_task_id"), row(record, title=_work_title(path, record), state=state))
+        except (TypeError, ValueError, AttributeError):  # a field of the wrong type costs this row, not the others
+            complete = False
     for peer in peers:  # a placed run is in both stores; one that main has settled may still be in the last report
-        if peer["task_id"] not in items and not (tasks_dir / f"{peer['task_id']}.json").exists():
+        if peer["task_id"] not in items and not any(
+            _short_id(path.stem) == peer["task_id"] for path in tasks_dir.glob(f"{peer['task_id'][:_ID_CHARS // 2]}*.json")
+        ):
             unknown = row({"agent": peer["agent"]}, title=None, state=peer["state"])
             items[peer["task_id"]] = (None, {**unknown, "private": None, **peer})
     total, waiting = sum(item["state"] != "gone" for _parent, item in items.values()), 0
     for start in queued:
         if start["task_id"] in items:
             continue
+        try:
+            item = row({**start, "started_at": start["queued_at"]}, title="Review" if start["priority"] == "review" else start["title"],
+                       state="waiting" if start["waiter_alive"] else "waiting_gone")
+        except (TypeError, ValueError, AttributeError):
+            queue_readable = False
+            continue
         waiting += start["waiter_alive"]
-        item = row({**start, "started_at": start["queued_at"]}, title="Review" if start["priority"] == "review" else start["title"],
-                   state="waiting" if start["waiter_alive"] else "waiting_gone")
         item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
         item["server"] = item["server"] if start["server"] else None
         items[start["task_id"]] = (start["submitter"], item)
     return {
-        "readable": active is not None, "complete": not scan["coordinator_incomplete"],
+        "readable": active is not None, "complete": complete,
         "queue_readable": queue_readable, "unseen_servers": unseen, "total": total,
         "other_servers": [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()],
         "waiting": waiting, "items": _below_their_starter(items),
