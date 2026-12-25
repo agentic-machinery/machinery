@@ -1109,6 +1109,118 @@ def test_a_stopped_run_still_serves_its_artifacts_and_a_retained_run_stays_on_di
     assert peer.call("release", h=H)[0] == {"ok": True} and not kept.exists()
 
 
+@pytest.mark.parametrize("rule", ["symlink", "hardlink", "special_file", "unsafe_name", "unreadable_file",
+                                  "unreadable_directory", "depth"])
+def test_bad_entry_cannot_hide_a_safe_sibling_or_leak_its_name(tmp_path, monkeypatch, rule):
+    """#3362: the peer threw away a complete handoff because one other entry could not travel."""
+    host = _bare_host(tmp_path / "peer", monkeypatch)
+    host.prepare(H, TASK, NONCE, _BARE_SPEC)
+    root = host.launch_dir(H, 1) / "out" / ".task" / f"{TASK}.artifacts"
+    root.mkdir(parents=True)
+    (root / "good").write_bytes(b"safe")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"private")
+    bad = root / "private-name"
+    if rule == "symlink":
+        bad.symlink_to(tmp_path, target_is_directory=True)
+    elif rule == "hardlink":
+        bad.hardlink_to(outside)
+    elif rule == "special_file":
+        os.mkfifo(bad)
+    elif rule == "unreadable_file":
+        bad.touch(mode=0o200)
+    elif rule == "unreadable_directory":
+        bad.mkdir(mode=0o300)
+    elif rule == "depth":
+        bad = root.joinpath(*(["dir"] * 32), bad.name)
+        bad.parent.mkdir(parents=True)
+        bad.touch()
+    else:
+        bad = root / "private-name\n"
+        bad.touch()
+    try:
+        raw = host.get(H, 1, pl.ARTIFACT_MANIFEST, 0, 1 << 20)[1]
+        assert b"private" not in raw
+        manifest = json.loads(raw)
+        assert manifest["omitted"] == {rule: [hashlib.sha256(os.fsencode(bad.relative_to(root))).hexdigest()]}
+        assert [row["path"] for row in manifest["files"]] == ["good"]
+        assert host.get(H, 1, "artifact-0", 0, 10)[1] == b"safe"
+        with pytest.raises(hs.Refusal, match="not_listed"):
+            host.get(H, 1, "artifact-1", 0, 10)
+    finally:
+        if rule == "unreadable_directory":
+            bad.chmod(0o700)
+
+
+@pytest.mark.parametrize("rule", ["file_count", "directory_count", "byte_budget", "unreadable_directory",
+                                  "symlink", "parent_symlink", "output_symlink", "changed", "omission_count"])
+def test_artifact_refusals_do_not_lose_the_rule_or_expose_paths(tmp_path, monkeypatch, rule):
+    """#3362: a refused export was indistinguishable from every other failure, or even from an empty tree."""
+    host = _bare_host(tmp_path / "peer", monkeypatch)
+    host.prepare(H, TASK, NONCE, _BARE_SPEC)
+    launch = host.launch_dir(H, 1)
+    root = launch / "out" / ".task" / f"{TASK}.artifacts"
+    root.parent.mkdir(parents=True)
+    if rule == "output_symlink":
+        root.parent.rmdir()
+        root.parent.parent.rmdir()
+        root.parent.parent.symlink_to(tmp_path)
+        (tmp_path / ".task").mkdir()
+    if rule == "parent_symlink":
+        root.parent.rmdir()
+        root.parent.symlink_to(tmp_path)
+    if rule == "symlink":
+        root.symlink_to(tmp_path)
+    else:
+        root.mkdir()
+    leaf = root / "private-name"
+    if rule == "file_count":
+        for i in range(129):
+            (root / str(i)).touch()
+    elif rule == "directory_count":
+        for i in range(257):
+            (root / str(i)).mkdir()
+    elif rule == "omission_count":
+        for i in range(385):
+            (root / f"bad:{i}").touch()
+    elif rule == "byte_budget":
+        with leaf.open("wb") as stream:
+            stream.truncate(512 * 1024 * 1024 + 1)
+    elif rule == "unreadable_directory":
+        root.chmod(0o300)
+    elif rule in {"changed", "parent_symlink", "output_symlink"}:
+        leaf.write_bytes(b"private")
+        if rule == "changed":
+            original = pl.safe_open_below
+
+            def swap(fd, name, flags):
+                leaf.rename(root / "old")
+                leaf.write_bytes(b"new")
+                return original(fd, name, flags)
+
+            monkeypatch.setattr(pl, "safe_open_below", swap)
+    try:
+        with pytest.raises(hs.Refusal) as refused:
+            host.get(H, 1, pl.ARTIFACT_MANIFEST, 0, 1 << 20)
+        assert refused.value.code == f"placement_artifacts_invalid_{rule}"
+        assert not (launch / "artifacts").exists()
+    finally:
+        if rule == "unreadable_directory":
+            root.chmod(0o700)
+
+
+def test_missing_identity_cannot_turn_a_retained_handoff_into_no_file(tmp_path, monkeypatch):
+    """#3362: missing run metadata must not select a nonexistent artifact directory and allow release."""
+    host = _bare_host(tmp_path / "peer", monkeypatch)
+    host.prepare(H, TASK, NONCE, _BARE_SPEC)
+    root = host.launch_dir(H, 1) / "out" / ".task" / f"{TASK}.artifacts"
+    root.mkdir(parents=True)
+    (root / "proof").touch()
+    (host.run_dir(H) / "run.json").unlink()
+    with pytest.raises(hs.Refusal, match="identity_mismatch"):
+        host.get(H, 1, pl.ARTIFACT_MANIFEST, 0, 1 << 20)
+
+
 def test_a_power_loss_never_turns_artifact_files_into_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#3362): the peer lost blobs it had not synced and answers ``not_listed``, so main records that
     there was no file and releases the run directory that still holds the worker's own copy."""

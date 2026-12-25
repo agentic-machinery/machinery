@@ -1692,7 +1692,8 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
             (directory / name).parent.mkdir(parents=True, exist_ok=True)
             (directory / name).write_bytes(body)
         if ending == "copy_failed":
-            (directory / "link").symlink_to(directory / "handoff.md")
+            (directory / "private-link").symlink_to(directory / "handoff.md")
+            (directory / "private:note").write_bytes(b"unsafe")
         (kwargs["cwd"] / "placed.txt").write_text("written on the peer\n")
         run_git(kwargs["cwd"], "add", "placed.txt")
         run_git(kwargs["cwd"], "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-qm",
@@ -1745,10 +1746,16 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
     assert record["placement"]["artifacts"] == summary  # copied before the terminal record: its reader finds the files
     root = world.tasks / f"{TASK}.artifacts"
     if ending == "copy_failed":
-        assert (summary["state"], summary["error"]) == ("kept", "placement_import_refused:get_placement_artifacts_invalid")
+        assert summary["state"] == "kept" and summary["count"] == len(files)
+        assert summary["omitted"] == {"symlink": [store.digest(b"private-link")],
+                                      "unsafe_name": [store.digest(b"private:note")]}
+        copied = world.tasks / summary["path"]
+        assert {str(p.relative_to(copied)): p.read_bytes() for p in copied.rglob("*") if p.is_file()} == files
         kept = peer_state / "trash" / h / "launches/1/out/.task" / f"{TASK}.artifacts"
         assert {name: (kept / name).read_bytes() for name in files} == files
         assert len(dict(alerts)) == 1 and TASK in alerts[0][1] and h in alerts[0][1]
+        assert summary["error"] in alerts[0][1] and "private" not in alerts[0][1]
+        assert "symlink" in summary["error"] and "unsafe_name" in summary["error"]
         return
     assert summary["state"] == "promoted" and summary["count"] == len(files) and not alerts
     copied = world.tasks / summary["path"]
@@ -4060,12 +4067,12 @@ def test_placed_read_only_invalid_artifacts_keeps_finished_answer_and_reports_ke
     monkeypatch.setattr(hands_serve.Host, "exec", preserve_ctx)
     real_export = placement.export_artifacts
 
-    def export_with_symlink(root: Path, out: Path) -> None:
+    def export_with_symlink(root: Path, out: Path, **kwargs) -> None:
         root.mkdir(parents=True, exist_ok=True)
         bad = root / "bad-link"
         if not bad.is_symlink():
             bad.symlink_to(tmp_path / "nowhere")
-        real_export(root, out)
+        real_export(root, out, **kwargs)
 
     monkeypatch.setattr(placement, "export_artifacts", export_with_symlink)
     alerts: list[tuple[str, str]] = []
@@ -4080,6 +4087,9 @@ def test_placed_read_only_invalid_artifacts_keeps_finished_answer_and_reports_ke
     assert Path(record["result_file"]).read_text().strip() != ""
     art = record["placement"]["artifacts"]
     assert art["state"] == "kept" and "placement_artifacts_invalid" in art["error"]
+    assert art["count"] == 0 and "path" not in art
+    assert art["omitted"] == {"symlink": [store.digest(b"bad-link")]}
+    assert "symlink" in art["error"] and "bad-link" not in json.dumps(alerts)
     assert any(f"trash/{art['run']}" in msg and "placement_artifacts_invalid" in msg for _, msg in alerts)
 
 
