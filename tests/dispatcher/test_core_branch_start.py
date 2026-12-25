@@ -1356,4 +1356,69 @@ def test_scheduled_settlement_does_not_retain_regenerable_dependencies_as_unique
             with unique.open("rb") as stream:
                 assert stream.read(20) == b"unpublished evidence"
 
+
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("primary", ["same-bytes", "same-size-other-bytes", "file-links-to-task", "folder-links-to-task",
+                                     "copy-of-a-name-with-another-line-break", "ignored-by-the-user-only"])
+def test_scheduled_settlement_compares_ignored_output_with_the_primary_copy(sandbox, monkeypatch, tmp_path, primary):
+    """Defect class: a copy of data the primary checkout holds keeps a finished tree for ever.
+
+    A primary path that only links into the task's tree is no second copy: removal would destroy the only one. Nor
+    is the copy of another file whose name differs in CR and LF only, which a text read of the names makes equal.
+    A file that only the user's own Git configuration ignores counts like any other.
+    """
+    from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
+
+    user_only = primary == "ignored-by-the-user-only"
+    if user_only:
+        (tmp_path / "user/git").mkdir(parents=True)
+        (tmp_path / "user/git/ignore-rules").write_text("*.db\n")
+        (tmp_path / "user/git/config").write_text(f"[core]\n\texcludesFile = {tmp_path / 'user/git/ignore-rules'}\n")
+    (sandbox.repo / ".gitignore").write_text("*.tmp\n" if user_only else "*.db\n/store\n")
+    run_git(sandbox.repo, "add", ".gitignore")
+    run_git(sandbox.repo, "commit", "-m", "ignored data")
+    run_git(sandbox.repo, "push", "origin", "main")
+    record = sandbox.settle(sandbox.dispatch("unpushed", "--mode", "workspace-write"), expected=1)
+    tree = Path(record["worktree_path"])
+
+    def store(root: Path, head: bytes, name: str = "words.db") -> Path:
+        (root / "store").mkdir(exist_ok=True)
+        with (root / "store" / name).open("wb") as stream:
+            stream.write(head)
+            stream.truncate(git.SALVAGE_IGNORED_LIMIT + 1)
+        return root / "store" / name
+
+    line_break = primary == "copy-of-a-name-with-another-line-break"
+    output = store(tree, b"dictionary", "words\r.db" if line_break else "words.db")
+    copy = sandbox.repo / "store/words.db"
+    if primary == "folder-links-to-task":
+        copy.parent.symlink_to(output.parent, target_is_directory=True)
+    elif primary == "file-links-to-task":
+        copy.parent.mkdir()
+        copy.symlink_to(output)
+    elif line_break:
+        store(tree, b"dictionary", "words\n.db")
+        copy = store(sandbox.repo, b"dictionary", "words\n.db")
+    else:
+        store(sandbox.repo, b"dictionary" if primary == "same-bytes" else b"dictionarY")
+
+    successor = run_git(tree, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "successor publication")
+    run_git(tree, "push", str(sandbox.remote), f"{successor}:refs/heads/successor")
+    in_process_repo(sandbox, monkeypatch)
+    if user_only:
+        monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user"))
+    (sandbox.repo / "batch_state").mkdir(exist_ok=True)
+    (sandbox.repo / "batch_state/tasks").symlink_to(sandbox.tasks, target_is_directory=True)
+    report = cleanup.settle_terminal_worktrees(apply=True, github=cleanup.GitHubReads())
+    settled = json.loads((sandbox.tasks / f"{record['task_id']}.json").read_text())
+    assert report["complete"] and report["error"] is None
+    disposition = (settled["worktree_disposition"], settled["worktree_disposition_reason"])
+    if primary == "same-bytes":
+        assert disposition == ("removed", "clean") and not tree.exists()
+    else:
+        assert disposition == ("retained", "large_ignored_output") and output.is_file()
+    with copy.open("rb") as stream:  # never without its content afterwards
+        assert stream.read(9) == b"dictionar"
+
 pytestmark = [pytest.mark.usefixtures('configured_roots')]
