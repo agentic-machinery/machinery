@@ -996,7 +996,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             wave=0,
         ),
         _spec("epics:v1", "/api/epics/v1", wave=0),
-        _spec("runtime:logins", "/api/runtime/logins", wave=0),
+        _spec("runtime:logins", "/api/runtime/logins", aging_kind="logins", wave=0),
         _spec("runtime:agents", "/api/runtime/agents", wave=0),
         _spec("owner-waits:default", "/api/state/owner-waits/v1", scope="local_only", wave=0),
         _spec("owner-waits:monitor", "/api/state/owner-waits/v1", query="view=monitor", scope="local_only", wave=0),
@@ -1849,6 +1849,15 @@ def _apply_dynamic_aging(
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), False
 
+    if spec.aging_kind == "logins":
+        from lu_machinery.api import account_logins  # noqa: PLC0415  # lazy-ok: other readers stay light
+
+        data = _load_json_dict(record.body)
+        if data is None or not account_logins.expire(data, datetime.fromtimestamp(now, UTC)):
+            return record.body, record.etag, False
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return body, compute_etag(body), True
+
     if spec.aging_kind == "pace":
         data = _load_json_dict(record.body)
         if data is None:
@@ -1889,6 +1898,8 @@ def _apply_dynamic_aging(
                     resets_in_s=None,
                     target_at=None,
                     deadline_at=None,
+                    sign_in={"status": "unknown", "logged_in": None, "expires_at": None, "problem": False,
+                             "reason": "stale_reading"},
                 )
                 fh = row.get("five_hour")
                 if isinstance(fh, dict) and fh.get("status") != "none":

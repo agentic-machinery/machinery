@@ -342,7 +342,8 @@ _FIELD: dict[str, Callable[[object], bool]] = {
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
     "test_slots": frozenset(),
-    "codex_logins": frozenset(),
+    "logins": frozenset(),
+    "codex_logins": frozenset(),  # asked by a main that does not know ``logins`` yet; it refuses rows of other accounts
     "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
@@ -1791,6 +1792,10 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = host.hello()
         elif verb == "test_slots":
             header = host.test_slots()
+        elif verb == "logins":
+            from lu_machinery.api.account_logins import placed_logins
+
+            header = {"accounts": placed_logins()}
         elif verb == "codex_logins":
             from lu_machinery.agent_runtime import codex_accounts
             from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS

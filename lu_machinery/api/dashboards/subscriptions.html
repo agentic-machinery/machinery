@@ -41,7 +41,7 @@
 "use strict";
 const {
   escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, labelled, table, td, text, unknown,
-  readingState, freshnessCell, windowLeft, formatHeadroomCell, readingCell, signInCell,
+  readingState, freshnessCell, windowLeft, formatHeadroomCell, readingCell, signInAccount, signInCell,
   subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
 } = Machinery;
 
@@ -350,9 +350,11 @@ function subscriptionRows(subs, budget, logins) {
   const hidden = [];
   const seenPools = new Set();
   const endedPools = new Set();
+  const seenLogins = new Set();
   const groups = (Array.isArray(subs.providers) ? subs.providers : []).map(provider => {
     const accounts = (Array.isArray(provider.accounts) ? provider.accounts : []).filter(row => {
       const poolId = POOL_IDS_BY_LABEL[row.account];
+      seenLogins.add(signInAccount(row.account));
       if (row.plan?.ended) {
         if (poolId) endedPools.add(poolId);
         hidden.push(`${labelAccount(row.account)} (ended ${row.plan.ends_on})`);
@@ -394,6 +396,7 @@ function subscriptionRows(subs, budget, logins) {
       .filter(([id]) => Object.hasOwn(pools, id) && !seenPools.has(id) && !endedPools.has(id))
       .map(([id, label]) => {
         const pool = pools[id];
+        seenLogins.add(signInAccount(label));
         const stale = snapshotStale || pool?.stale === true;
         return `<tr>${labelled([
           text(label),
@@ -414,7 +417,18 @@ function subscriptionRows(subs, budget, logins) {
       extraPoolGroup = `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">Additional routing pools</th></tr>${extraRows}`;
     }
   }
-  return {groups: groups + extraPoolGroup, hidden};
+  return {groups: groups + extraPoolGroup, hidden, seenLogins};
+}
+
+// An account that only another server has: main reads no quota for it, but its sign-in can end like any other.
+function otherSignInRows(logins, seenLogins) {
+  const servers = Array.isArray(logins?.servers) ? logins.servers : [];
+  const accounts = [...new Set(servers.map(row => row.account))].filter(account => !seenLogins.has(account));
+  return !accounts.length ? "" : `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">Sign-ins of other servers</th></tr>`
+    + accounts.map(account => `<tr>${labelled([
+      text(account), ...Array(SUBSCRIPTION_HEADERS.length - 3).fill(text("not read here", "muted")),
+      signInCell(account, logins), text("sign-in only", "muted"),
+    ], SUBSCRIPTION_HEADERS)}</tr>`).join("");
 }
 
 const PROBE_REASONS = {
@@ -686,7 +700,8 @@ function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.
   const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
     : unknown("API account balances: the routing budget did not answer");
   if (!subs) return limitsHtml + burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
-  const {groups, hidden} = subscriptionRows(subs, budget, logins);
+  const {groups: ownGroups, hidden, seenLogins} = subscriptionRows(subs, budget, logins);
+  const groups = ownGroups + otherSignInRows(logins, seenLogins);
   const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
   const facts = subs.sources?.plan_facts, cache = subs.sources?.usage_cache, notes = [];
   if (!snapshotStale && typeof unattributed === "number" && unattributed > 0)
