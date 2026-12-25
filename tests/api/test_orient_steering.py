@@ -1573,7 +1573,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
 
 def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title(tmp_path, monkeypatch, clean_caches):
     """Defect class: an unread or partly read task store reads as hours without a failure, or a title of a repository
-    that GitHub does not confirm as public is shown."""
+    that GitHub does not confirm as public is shown, or a reading that was kept passes for a new one."""
     from lu_machinery.api import fleet_workers_router
 
     ctx = fixture_context(tmp_path)
@@ -1581,7 +1581,7 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
 
     row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "private": False, "title_withheld": False}
-    work = {"readable": True, "complete": True, "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
+    work = {"readable": True, "complete": True, "read_at": _NOW.isoformat(), "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
             "failures": [{**row, "reason": "It ran out of time", "count": 1}], "items": [row]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
     held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
@@ -1590,6 +1590,10 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)
     assert [ended[name][0]["title"] for name in ("failures", "items")] == ["Repair the queue"] * 2
+
+    bound = timedelta(seconds=fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
+    kept = orient_steering.build_brief(ctx, now=_NOW + bound * 2)["ended"]
+    assert (kept["state"], kept["age_s"]) == ("stale", bound.total_seconds() * 2)
 
     work["complete"] = False
     assert orient_steering.build_brief(ctx, now=_NOW)["ended"]["state"] == "partial"
