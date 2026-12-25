@@ -1278,6 +1278,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     for output in generated:
         print(f"dispatcher: owned paths include {output}; a commit gate regenerates it from the owned paths",
               file=sys.stderr)
+    from lu_machinery.docs import order_docs
+
+    raw_prompt = prompt
+    prompt = order_docs.deliver(repo, args.mode, args.owned_path, prompt, orchestrator=orchestrator is not None)
     excluded = git.sparse_excludes(args.sparse_include, [*args.owned_path, *args.research_owned_path])
     if args.print_advisory_binding:
         print(checks.advisory_binding(args, prompt)[2])
@@ -1351,7 +1355,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             branch=args.branch,
             expected_head=expected_head,
             prompt_file=args.prompt_file,
-            prompt_bytes=prompt,
+            prompt_bytes=raw_prompt,
             cwd=args.cwd,
             pinned_head=args.pinned_head,
             repo_key=info.get("key"),

@@ -1034,25 +1034,26 @@ def _receive_all(service: Any, args: argparse.Namespace) -> int:
     from lu_machinery.fleet_comms.authority import AuthorityServiceError
 
     rows: dict[str, dict[str, Any]] = {}
-    errors, limit = 0, args.limit
+    errors = 0
+    remaining = args.limit
     while True:
-        for lease in service.claim_deliveries(
-            args.recipient, args.worker_id, limit=limit,
+        leases = service.claim_deliveries(
+            args.recipient, args.worker_id, limit=remaining, exclude_ids=rows,
             lease_seconds=args.lease_seconds, max_attempts=args.max_attempts,
-        ):
+        )
+        for lease in leases:
             delivery_id = lease.delivery.delivery_id
-            if delivery_id in rows:
-                continue
             try:
                 rows[delivery_id] = _received_delivery(service, lease, args.worker_id, body=True)
+                if remaining is not None:
+                    remaining -= 1
             except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
                 # No fence token: a message nobody could read must not reach a settle list.
                 errors += 1
                 reason = str(exc) if isinstance(exc, AuthorityServiceError) else "delivery_body_unavailable"
                 rows[delivery_id] = {"delivery_id": delivery_id, "error": reason}
-        if limit is None or limit == args.limit + errors:
+        if remaining is None or not remaining or not leases:
             break
-        limit = args.limit + errors
     sys.stdout.write(_json_dump({
         "deliveries": list(rows.values()), "count": len(rows), "errors": errors, "content_included": bool(rows),
     }))
@@ -1356,7 +1357,8 @@ def _add_deliveries_parser(sub: Any) -> None:
             operation.add_argument("--lease-seconds", type=int, default=300, help="Positive lease duration in seconds (default: 300)")
             operation.add_argument("--max-attempts", type=int, default=3, help="Positive delivery attempt limit (default: 3)")
             if name == "receive-all":
-                operation.add_argument("--limit", type=int, default=None, help="Most readable deliveries to return (default: all)")
+                operation.add_argument("--limit", type=int, default=None,
+                                       help="Maximum readable deliveries. Errors are reported separately (default: all)")
         elif name == "settle":
             operation.add_argument("items", nargs="+", type=_settle_item, metavar="DELIVERY:FENCE",
                                    help="delivery_id and fence_token of one received delivery, joined by a colon")

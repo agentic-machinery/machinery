@@ -728,6 +728,7 @@ tests/dispatcher/test_core_admission.py
 tests/dispatcher/test_queued_start.py
 tests/dispatcher/test_real_run.py
 tests/dispatcher/test_dispatch_card_gate.py
+tests/dispatcher/test_dispatch_docs_injection.py
 tests/dispatcher/test_core_branch_start.py
 tests/dispatcher/test_core_delivery.py
 tests/dispatcher/test_core_delivery_heads.py
