@@ -20,7 +20,7 @@ from markdown_it import MarkdownIt
 
 from lu_machinery.api import page_life
 from lu_machinery.common.git_context import sanitized_git_env
-from lu_machinery.docs import catalogue
+from lu_machinery.docs import catalogue, order_docs
 from lu_machinery.review.security_paths import is_security_sensitive_change
 
 SETTINGS = "docs/knowledge/docs-as-code.yaml"
@@ -126,7 +126,10 @@ def strings(values: object, source: str) -> list[str]:
 def settings(tree: Tree) -> dict:
     data = tree.yaml(SETTINGS)
     require(type(data.get("version")) is int and data["version"] == 1
-            and not data.keys() - {"version", "mappings", "tables", "exclusions", "code_roots", "protected", "deferrable", "deferrals"},
+            and not data.keys() - {
+                "version", "mappings", "tables", "exclusions", "code_roots",
+                "protected", "deferrable", "deferrals", "dispatch_injection",
+            },
             f"Use version 1 and supported fields in {SETTINGS}.")
     for section in ("mappings", "tables"):
         rows = data.setdefault(section, {})
@@ -149,6 +152,7 @@ def settings(tree: Tree) -> dict:
                 and not any(matches(path, p) for p in data["protected"]),
                 f"Remove protected path {path} from deferrable in {SETTINGS}.")
     require(isinstance(data.setdefault("deferrals", {}), dict), f"Supply a deferrals mapping in {SETTINGS}.")
+    data["dispatch_injection"] = order_docs.validate_rules(data.get("dispatch_injection"), SETTINGS)
     return data
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +16,7 @@ import lu_machinery.api.config as api_config
 import lu_machinery.api.delegate_router as delegate_router
 import lu_machinery.api.state_helpers as state_helpers
 from lu_machinery.api.main import app
+from tests.wait_helpers import wait_until
 
 _LISTENER_ORIGIN = f"http://{api_config.API_HOST}:{api_config.API_PORT}"
 
@@ -34,17 +34,19 @@ def _snapshot_client(ctx=None):
     snapshot_app.state.ctx = ctx or app.state.ctx
     snapshot_app.include_router(delegate_router.router, prefix="/api/delegate")
     with _loopback_client(snapshot_app) as running:
-        deadline = time.monotonic() + 5
         for snapshot in (delegate_router.active_snapshot(snapshot_app.state.ctx),
                          delegate_router.recent_snapshot(snapshot_app.state.ctx)):
-            while True:
+            def _snapshot_ready(snap=snapshot) -> bool:
+                status_code: int | None = None
                 try:
-                    snapshot.read()
-                    break
+                    snap.read()
+                    return True
                 except HTTPException as exc:
-                    assert exc.status_code == 503
-                    assert time.monotonic() < deadline, "initial snapshot did not become ready"
-                    time.sleep(0.01)
+                    status_code = exc.status_code
+                assert status_code == 503
+                return False
+
+            wait_until(_snapshot_ready, timeout=5.0, interval=0.01, message="initial snapshot did not become ready")
         yield running
 
 
@@ -1167,9 +1169,18 @@ def test_active_snapshot_never_collects_on_requests(tmp_path, monkeypatch):
         await lifetime.__aenter__()
         assert await asyncio.to_thread(entered.wait, 5)
         failing.interval = 60
+        refresh_task = next(
+            t for t in asyncio.all_tasks() if t.get_name() == "monitor-snapshot-refresh"
+        )
         closing = asyncio.create_task(lifetime.__aexit__(None, None, None))
-        # Deliver shutdown cancellation before making the worker fail.
-        await asyncio.sleep(0.01)
+        # Step the event loop so shutdown cancels the refresh task before the
+        # worker fails.
+        loop = asyncio.get_running_loop()
+        for _ in range(3):
+            step = loop.create_future()
+            loop.call_soon(step.set_result, None)
+            await step
+        assert refresh_task.cancelling() > 0
         release.set()
         done, _ = await asyncio.wait({closing}, timeout=1)
         try:
@@ -1233,7 +1244,7 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
     monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
     lock = threading.Lock()
     calls = []
-    waking, release = threading.Event(), threading.Event()
+    third_done, waking, release = threading.Event(), threading.Event(), threading.Event()
 
     def compute():
         with lock:
@@ -1243,6 +1254,7 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
                 # Nobody reads for a whole window. Advancing inside the third
                 # collection means no later refresh can start before the jump.
                 now[0] += state_helpers.DEMAND_WINDOW_S
+                third_done.set()
         if n == 4:  # the wake-up collection, held open for an overlapping reader
             waking.set()
             assert release.wait(5), "the test never released the wake-up collection"
@@ -1252,25 +1264,26 @@ def test_periodic_snapshot_refreshes_only_while_read(monkeypatch):
         with lock:
             return len(calls)
 
-    async def until(predicate, timeout=5.0):
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not predicate():
-            assert asyncio.get_running_loop().time() < deadline, "condition never held"
-            await asyncio.sleep(0.01)
-
     async def scenario():
         snapshot = state_helpers.PeriodicSnapshot(compute, 0.01)
         async with snapshot.lifespan():
-            await until(lambda: count() >= 3)  # demanded at startup: refreshes repeat
+            assert await asyncio.to_thread(third_done.wait, 5), "condition never held"
             await asyncio.sleep(0.3)  # thirty intervals without a reader
             assert count() == 3, "an unread snapshot kept refreshing"
 
             # Handlers read in the thread pool, as production routes do.
             first = asyncio.ensure_future(asyncio.to_thread(snapshot.read))
-            await until(waking.is_set)  # the first read woke the writer
-            second = asyncio.ensure_future(asyncio.to_thread(snapshot.read))
-            await asyncio.sleep(0.2)
-            assert not second.done(), "an overlapping read returned the dormant observation"
+            assert await asyncio.to_thread(waking.wait, 5), "condition never held"
+            second_entered = threading.Event()
+
+            def read_second():
+                second_entered.set()
+                return snapshot.read()
+
+            second = asyncio.ensure_future(asyncio.to_thread(read_second))
+            assert await asyncio.to_thread(second_entered.wait, 5), "overlapping reader never started"
+            done, _ = await asyncio.wait({second}, timeout=0.2)
+            assert not done, "an overlapping read returned the dormant observation"
             release.set()
             assert await first == (4, 0.0), "a dormant read returned the old observation"
             assert await second == (4, 0.0)

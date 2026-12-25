@@ -1837,3 +1837,68 @@ def test_closeout_cli_refuses_direct_task_store_writes_and_reads_existing_legacy
         assert reason in refused_proc.stderr
     assert sorted(path.name for path in outside.iterdir()) == ["dangling.json", "dir-target.json"]
     assert list(dir_target.iterdir()) == []
+
+
+def test_closeout_cli_and_resolver_defer_heavy_imports_until_needed() -> None:
+    """Defect class: eager top-level imports in closeout_cli or reviewer_resolver pull in
+    record_cf_verdict, acpx, jsonschema, fleet_comms, or model_stats_rows at CLI startup."""
+    project_root = str(Path(__file__).resolve().parents[2])
+    cli_probe = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import lu_machinery.review.closeout_cli as cli; "
+        "help_text = cli._build_parser().format_help(); "
+        "assert 'resolve-reviewer' in help_text; "
+        "eager = [m for m in ("
+        "'lu_machinery.review.record_cf_verdict', "
+        "'lu_machinery.review.reviewer_resolver', "
+        "'lu_machinery.agent_runtime.adapters.acpx', "
+        "'lu_machinery.api.model_stats_rows', "
+        "'lu_machinery.fleet_comms', "
+        "'jsonschema'"
+        ") if m in sys.modules]; "
+        "print(json.dumps(eager))"
+    )
+    cli_proc = subprocess.run(
+        [str(project_python()), "-I", "-c", cli_probe, project_root],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+    assert json.loads(cli_proc.stdout) == []
+
+    resolver_probe = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import lu_machinery.review.reviewer_resolver as rr; "
+        "import lu_machinery.review.model_catalog as mc; "
+        "eager = [m for m in ("
+        "'lu_machinery.agent_runtime.adapters.acpx', "
+        "'lu_machinery.api.model_stats_rows', "
+        "'jsonschema'"
+        ") if m in sys.modules]; "
+        "catalog_parsed_at_import = bool(mc._CATALOG_CACHE); "
+        "lazy_ok = ("
+        "rr.OPENAI_FRONTIER.name == 'openai_frontier' "
+        "and len(rr.DEFAULT_CODE_LADDER) > 0 "
+        "and len(rr.CRITICAL_CODE_LADDER) > 0 "
+        "and isinstance(rr.FORMAL_CURSOR_REVIEW_MODELS, frozenset)"
+        "); "
+        "print(json.dumps({'eager': eager, 'catalog_parsed_at_import': catalog_parsed_at_import, 'lazy_ok': lazy_ok}))"
+    )
+    res_proc = subprocess.run(
+        [str(project_python()), "-I", "-c", resolver_probe, project_root],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_proc.returncode == 0, res_proc.stderr
+    payload = json.loads(res_proc.stdout)
+    assert payload == {"eager": [], "catalog_parsed_at_import": False, "lazy_ok": True}
+
+    from lu_machinery.review import closeout_cli, model_catalog
+
+    assert tuple(sorted(model_catalog.VALID_RISKS)) == closeout_cli._CLI_RISKS
