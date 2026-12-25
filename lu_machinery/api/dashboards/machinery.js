@@ -761,11 +761,6 @@
     return validPct(value) ? `${Math.round(value)}%` : "—";
   }
 
-  function bar(left) {
-    if (!validPct(left)) return "";
-    return `<span class="bar"><span style="width:${left}%;background:var(--link)"></span></span>`;
-  }
-
   // A cell carries its column name, so a stacked (card) layout can show it beside the value.
   // The first cell is the card's own heading, so it keeps no label.
   function labelled(cells, headers) {
@@ -1673,26 +1668,6 @@
   const ACCOUNT_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const ACCOUNT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-  const ACCOUNT_POOL_LABELS = Object.freeze({
-    "claude:a": "Claude a", // not-a-parameter: UI display label lookup
-    "claude:b": "Claude b", // not-a-parameter: UI display label lookup
-    "codex:a": "Codex a", // not-a-parameter: UI display label lookup
-    "codex:b": "Codex b", // not-a-parameter: UI display label lookup
-    "agy:gemini": "Gemini account a (Gemini)", // not-a-parameter: UI display label lookup
-    "agy:gemini:b": "Gemini account b (Gemini)", // not-a-parameter: UI display label lookup
-    "agy:claude_gpt": "Gemini account a (Claude/GPT)", // not-a-parameter: UI display label lookup
-    "agy:claude_gpt:b": "Gemini account b (Claude/GPT)", // not-a-parameter: UI display label lookup
-    grok: "Grok bot", // not-a-parameter: UI display label lookup
-  });
-
-  const ACCOUNT_POOL_IDS_BY_NAME = Object.freeze({
-    ...Object.fromEntries(Object.entries(ACCOUNT_POOL_LABELS).map(([id, label]) => [label, id])),
-    "AGY Gemini": "agy:gemini", // not-a-parameter: legacy UI display alias
-    "AGY b Gemini": "agy:gemini:b", // not-a-parameter: legacy UI display alias
-    "AGY Claude/GPT": "agy:claude_gpt", // not-a-parameter: legacy UI display alias
-    "AGY b Claude/GPT": "agy:claude_gpt:b", // not-a-parameter: legacy UI display alias
-  });
-
   const ACCOUNT_REASONS = Object.freeze({
     stale_reading: "reading is stale",
     stale: "reading is stale",
@@ -1799,7 +1774,7 @@
     return d ? Math.ceil((d.getTime() - now) / 86400000) : null;
   }
 
-  function normalizeCreditEntries(creditPools, staleAfterS = ACCOUNT_DEFAULT_BOUND_S, now = Date.now(), elapsedS = 0) {
+  function normalizeCreditEntries(creditPools, staleAfterS, elapsedS) {
     const byAccount = new Map();
     const standalone = [];
     const list = Array.isArray(creditPools) ? creditPools : [];
@@ -1813,11 +1788,11 @@
       const spentFig = pool.spent && typeof pool.spent === "object" ? pool.spent : null;
       const rawAge = [leftFig?.age_s, spentFig?.age_s, expFig?.age_s].find(v => typeof v === "number" && Number.isFinite(v) && v >= 0);
       const ageS = typeof rawAge === "number" ? rawAge + Math.max(0, elapsedS || 0) : null;
-      const stale = ageS !== null && staleAfterS > 0 && ageS > staleAfterS;
+      const stale = elapsedS === Infinity || (ageS !== null && staleAfterS > 0 && ageS > staleAfterS);
       const lowerBound = pool.spent_lower_bound === true || pool.spend_lower_bound === true;
       const rawBal = leftFig && typeof leftFig.value === "number" && Number.isFinite(leftFig.value) ? leftFig.value : null;
-      const balance = stale || lowerBound ? null : rawBal;
-      const expiresAt = expFig && typeof expFig.value === "string" ? expFig.value : null;
+      const balance = stale || lowerBound || ageS === null ? null : rawBal;
+      const expiresAt = !stale && expFig && typeof expFig.value === "string" ? expFig.value : null;
       const entry = {
         id,
         account,
@@ -1843,59 +1818,6 @@
     return {byAccount, standalone};
   }
 
-  function fallbackCreditPoolsFromBudget(budget, now = Date.now()) {
-    if (!budget || typeof budget !== "object") return [];
-    const out = [];
-    const creditPools = budget.credit_pools && typeof budget.credit_pools === "object" ? budget.credit_pools : {};
-    for (const [id, row] of Object.entries(creditPools)) {
-      if (!row || typeof row !== "object") continue;
-      const readAt = accountReportedDate(row.meter_read_at);
-      const ageS = readAt ? Math.max(0, (now - readAt.getTime()) / 1000) : null;
-      const lowerBound = row.spend_lower_bound === true;
-      const bal = !lowerBound && typeof row.balance === "number" && Number.isFinite(row.balance) ? row.balance : null;
-      out.push({
-        id,
-        account: row.account || id,
-        unit: row.unit || "USD",
-        kind: id.endsWith(":credits") ? "plan_credits" : "api_credit",
-        left: {value: bal, source: id.endsWith(":credits") ? "provider" : "estimate", age_s: ageS},
-        spent: {value: typeof row.usage_usd === "number" ? row.usage_usd : null, source: "estimate", age_s: ageS},
-        expires_at: {value: row.target_at || null, source: "estimate", age_s: ageS},
-        spend_lower_bound: lowerBound,
-        pace_reason: row.pace_reason || null,
-      });
-    }
-    const gemini = budget.gemini_api_credit && typeof budget.gemini_api_credit === "object" ? budget.gemini_api_credit : {};
-    for (const acct of ["a", "b"]) {
-      const row = gemini[acct];
-      if (!row || typeof row !== "object") continue;
-      const readAt = accountReportedDate(row.fetched_at);
-      const ageS = typeof row.age_s === "number" && Number.isFinite(row.age_s) ? row.age_s
-        : (readAt ? Math.max(0, (now - readAt.getTime()) / 1000) : null);
-      let expiresAt = null;
-      if (typeof row.valid_until === "string" && /^\d{4}-\d{2}-\d{2}$/.test(row.valid_until)) {
-        const dt = new Date(`${row.valid_until}T00:00:00Z`);
-        if (!Number.isNaN(dt.getTime())) {
-          dt.setUTCDate(dt.getUTCDate() + 1);
-          expiresAt = dt.toISOString().replace(".000Z", "Z");
-        }
-      }
-      const valid = !expiresAt || Date.parse(expiresAt) > now;
-      const bal = valid && typeof row.estimated_remaining_usd === "number" && Number.isFinite(row.estimated_remaining_usd)
-        ? row.estimated_remaining_usd : null;
-      out.push({
-        id: `gemini:${acct}:api_credit`,
-        account: `Google AI plan ${acct}`,
-        unit: "USD",
-        kind: "api_credit",
-        left: {value: bal, source: "estimate", age_s: ageS},
-        spent: {value: valid && typeof row.usage_usd === "number" ? row.usage_usd : null, source: "estimate", age_s: ageS},
-        expires_at: {value: expiresAt, source: "estimate", age_s: ageS},
-      });
-    }
-    return out;
-  }
-
   function standaloneCreditAccountRow(entry, staleAfterS) {
     const exhausted = !entry.stale && entry.balance === 0;
     const verdict = entry.stale ? "unknown"
@@ -1908,8 +1830,8 @@
       : entry.balance === null ? "not measured"
       : entry.paceReason === "credit_expiring_unspent" ? "expiring unspent"
       : "speed not measured";
-    const readingSt = entry.ageS === null ? "missing"
-      : entry.stale ? "stale"
+    const readingSt = entry.stale ? "stale"
+      : entry.ageS === null ? "missing"
       : "fresh";
     return {
       kind: "credit_only",
@@ -1940,7 +1862,7 @@
     };
   }
 
-  function normalizeResetCredits(rawResetCredits, bankedResets, fresh) {
+  function normalizeResetCredits(rawResetCredits, fresh) {
     if (!fresh) return null;
     if (rawResetCredits && typeof rawResetCredits === "object" && rawResetCredits.status === "ok"
       && typeof rawResetCredits.available_count === "number" && rawResetCredits.available_count > 0) {
@@ -1949,14 +1871,6 @@
         .filter(x => x.dt)
         .sort((a, b) => a.dt.getTime() - b.dt.getTime());
       return {count: rawResetCredits.available_count, earliestExpiry: dates[0]?.raw || null};
-    }
-    if (bankedResets && typeof bankedResets === "object" && bankedResets.status === "ok"
-      && typeof bankedResets.count === "number" && bankedResets.count > 0) {
-      const dates = (Array.isArray(bankedResets.items) ? bankedResets.items : [])
-        .map(item => ({raw: item?.expires_on, dt: accountReportedDate(item?.expires_on)}))
-        .filter(x => x.dt)
-        .sort((a, b) => a.dt.getTime() - b.dt.getTime());
-      return {count: bankedResets.count, earliestExpiry: dates[0]?.raw || null};
     }
     return null;
   }
@@ -1989,39 +1903,6 @@
       plan: null,
       signIn,
     };
-  }
-
-  function resolveRowLoginKey(account) {
-    if (SIGN_IN_ACCOUNTS.has(account)) return SIGN_IN_ACCOUNTS.get(account);
-    const label = poolDisplayLabel(account);
-    return signInAccount(label);
-  }
-
-  function buildSignInServersFromLogins(account, logins) {
-    if (!logins) return {kind: "oauth", state: "unavailable", servers: []};
-    if (logins.state === "pending") return {kind: "oauth", state: "pending", servers: []};
-    const key = resolveRowLoginKey(account);
-    const mainRow = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === key);
-    const others = (Array.isArray(logins.servers) ? logins.servers : []).filter(item => item.account === key);
-    if (!mainRow && !others.length) return {kind: "oauth", state: "no_reader", servers: []};
-    const servers = [];
-    if (mainRow) {
-      servers.push({
-        server: others.length ? "main" : null,
-        loggedIn: mainRow.logged_in,
-        expiresAt: mainRow.expires_at || null,
-        reasonCode: mainRow.reason_code || null,
-      });
-    }
-    for (const item of others) {
-      servers.push({
-        server: item.server || "peer",
-        loggedIn: item.logged_in,
-        expiresAt: item.expires_at || null,
-        reasonCode: item.reason_code || null,
-      });
-    }
-    return {kind: "oauth", state: "ok", servers};
   }
 
   function buildSignInServersFromPace(signIn) {
@@ -2072,16 +1953,6 @@
     if (rawStatus === "leaves_unused" || rawStatus === "red" || rawStatus === "amber") return "too_slow";
     if (rawStatus === "on_pace" || rawStatus === "green" || rawPaceReason === "on_pace" || rawPaceReason === "lasts_to_reset") return "ok";
     return "unknown";
-  }
-
-  function planProblemFromPool(pool) {
-    if (!pool || typeof pool !== "object") return null;
-    if (pool.target_reason === "plan_stale") {
-      const planReset = accountReportedDate(pool.plan_window_resets_at) ? pool.plan_window_resets_at : "an unreadable window";
-      const meterReset = accountReportedDate(pool.weekly_resets_at) ? pool.weekly_resets_at : "not reported";
-      return `plan is for the week that resets ${planReset}, but this week resets ${meterReset}`;
-    }
-    return Object.hasOwn(PLAN_PROBLEMS, pool.plan_problem || "") ? PLAN_PROBLEMS[pool.plan_problem] : null;
   }
 
   function buildVerdictDetail(row, now = Date.now()) {
@@ -2142,36 +2013,39 @@
     return String(ka[3]).localeCompare(String(kb[3]));
   }
 
-  function accountRowsFromBriefPace(section, reading = null, now = Date.now(), elapsedS = 0) {
+  function accountRowsFromBriefPace(section, reading = null, now = Date.now(), elapsedS = 0, creditElapsedS = elapsedS) {
     const boundS = typeof section?.bound_s === "number" && Number.isFinite(section.bound_s) && section.bound_s > 0
       ? section.bound_s : ACCOUNT_DEFAULT_BOUND_S;
-    const sectionStale = section?.state === "stale"
-      || (typeof section?.age_s === "number" && Number.isFinite(section.age_s) && (section.age_s + (elapsedS || 0)) > boundS);
+    const sectionStale = section?.state === "stale";
     const hasCreditPools = Array.isArray(section?.credit_pools);
-    const creditIndex = normalizeCreditEntries(section?.credit_pools, boundS, now, elapsedS);
+    const creditIndex = normalizeCreditEntries(section?.credit_pools, boundS, sectionStale ? Infinity : creditElapsedS);
     const accounts = Array.isArray(section?.accounts) ? section.accounts : [];
     const rows = [];
     for (const acct of accounts) {
       if (!acct || typeof acct !== "object") continue;
-      const baseAge = typeof acct?.reading?.age_s === "number" && Number.isFinite(acct.reading.age_s)
-        ? acct.reading.age_s + Math.max(0, elapsedS || 0) : null;
+      const age = parseSnapshotSeconds(acct.reading?.age_s);
+      const baseAge = age === null ? null : age + elapsedS;
       const rawStatus = acct?.reading?.status;
       const rowStale = sectionStale || rawStatus === "stale" || (baseAge !== null && baseAge > boundS);
+      const reset = accountReportedDate(acct.resets_at);
+      const deadline = accountReportedDate(acct.deadline_at);
+      const resetPassed = reset && reset.getTime() <= now;
+      const expired = resetPassed || (deadline && deadline.getTime() <= now);
       const readingStatus = rowStale ? "stale"
         : (rawStatus === "fresh" && baseAge !== null) ? "fresh"
         : !acct?.reading?.read_at ? "missing" : "unknown";
       const fresh = readingStatus === "fresh";
       const label = poolDisplayLabel(acct.account || acct.pool || "Unknown");
-      const usedPct = fresh && validPct(acct.used_pct) ? acct.used_pct : null;
+      const usedPct = fresh && !resetPassed && validPct(acct.used_pct) ? acct.used_pct : null;
       const leftPct = usedPct !== null ? Math.max(0, Math.min(100, 100 - usedPct)) : null;
-      const targetUsed = fresh && validPct(acct.target_used_pct) ? acct.target_used_pct : null;
+      const targetUsed = fresh && !expired && validPct(acct.target_used_pct) ? acct.target_used_pct : null;
       const shouldBeLeftPct = targetUsed !== null ? Math.max(0, Math.min(100, 100 - targetUsed)) : null;
-      const verdict = deriveCentralVerdict(acct.verdict, acct.status, acct.exhausted === true, fresh);
-      const burnPpPerH = fresh && typeof acct.burn_pp_per_h === "number" && Number.isFinite(acct.burn_pp_per_h)
+      const verdict = deriveCentralVerdict(acct.verdict, acct.status, acct.exhausted === true, fresh && !expired);
+      const burnPpPerH = fresh && !expired && typeof acct.burn_pp_per_h === "number" && Number.isFinite(acct.burn_pp_per_h)
         ? acct.burn_pp_per_h : null;
       const rawNeed = typeof acct.required_burn_pp_per_h === "number" && Number.isFinite(acct.required_burn_pp_per_h)
         ? acct.required_burn_pp_per_h : acct.affordable_pp_per_h;
-      const needPpPerH = fresh && typeof rawNeed === "number" && Number.isFinite(rawNeed) ? rawNeed : null;
+      const needPpPerH = fresh && !expired && typeof rawNeed === "number" && Number.isFinite(rawNeed) ? rawNeed : null;
       const fh = acct.five_hour && typeof acct.five_hour === "object" ? acct.five_hour : null;
       const fiveHour = !fresh
         ? {status: readingStatus, usedPct: null, leftPct: null, resetsAt: null, resetPassed: false, reason: rowStale ? "stale_reading" : acct?.reading?.reason}
@@ -2216,16 +2090,17 @@
           reason: rowStale ? "stale_reading" : (acct?.reading?.reason || null),
         },
         verdict,
-        unknownReason: rowStale ? "stale_reading" : (acct.status_reason || acct?.reading?.reason || null),
+        unknownReason: rowStale ? "stale_reading" : resetPassed ? "reset_passed"
+          : expired ? "deadline_passed" : (acct.status_reason || acct?.reading?.reason || null),
         forecast: fresh ? (acct.forecast || null) : null,
-        routingHeld: fresh && acct.routing_held_reason ? (accountPlainReason(acct.routing_held_reason) || "held") : null,
+        routingHeld: fresh && !expired && acct.routing_held_reason ? (accountPlainReason(acct.routing_held_reason) || "held") : null,
         planProblem,
         fullSpeed: fresh && acct.full_speed === true,
         leftPct,
         shouldBeLeftPct,
         resetsAt: fresh ? (acct.resets_at || null) : null,
-        resetPassed: Boolean(fresh && acct.resets_at && accountReportedDate(acct.resets_at)?.getTime() <= now),
-        resetCredits: normalizeResetCredits(acct.reset_credits, null, fresh),
+        resetPassed: Boolean(fresh && resetPassed),
+        resetCredits: normalizeResetCredits(acct.reset_credits, fresh && !resetPassed),
         runsOutAt: fresh ? (acct.runs_out_at || null) : null,
         runsOutBeforeResetS: fresh && typeof acct.runs_out_before_reset_s === "number" ? acct.runs_out_before_reset_s : null,
         projectedExpirePct: fresh
@@ -2238,7 +2113,7 @@
         credits,
         creditSourceMissing: !hasCreditPools && !credits.length,
         plan: acct.plan || null,
-        signIn: buildSignInServersFromPace(acct.sign_in),
+        signIn: buildSignInServersFromPace(rowStale ? null : acct.sign_in),
       });
     }
     for (const entry of creditIndex.standalone) {
@@ -2253,199 +2128,7 @@
     }
     rows.sort((a, b) => compareAccountRows(a, b, now));
     // ageS already includes elapsedS up to now, so the one-second tick anchors at now (not reading.receivedAt).
-    return {rows, hidden: [], boundS, snapshotStale: sectionStale, receivedAt: now};
-  }
-
-  function accountRowsFromSubscriptions(subs, budget, logins, aiAccounts = null, now = Date.now(), receivedAt = now) {
-    const staleAfter = typeof subs?.stale_after_s === "number" && subs.stale_after_s > 0 ? subs.stale_after_s : ACCOUNT_DEFAULT_BOUND_S;
-    const snapshotStale = budget?.diagnostics?.stale === true;
-    const pools = budget?.pools && typeof budget.pools === "object" ? budget.pools : null;
-    const rawCreditPools = Array.isArray(aiAccounts?.credit_pools)
-      ? aiAccounts.credit_pools
-      : fallbackCreditPoolsFromBudget(budget, now);
-    const hasCreditSource = Array.isArray(aiAccounts?.credit_pools)
-      || Boolean(budget?.credit_pools || budget?.gemini_api_credit);
-    const creditIndex = normalizeCreditEntries(rawCreditPools, staleAfter, now, 0);
-    const rows = [];
-    const hidden = [];
-    const seenPools = new Set();
-    const endedPools = new Set();
-    const seenLogins = new Set();
-
-    const makeSubRow = (row, poolId, pool) => {
-      const rdState = readingState(row.reading?.status, row.reading?.age_s, staleAfter);
-      const subFresh = rdState === "fresh";
-      const poolStale = snapshotStale || pool?.stale === true;
-      const fresh = subFresh && !poolStale;
-      const readingStatus = rdState === "stale" ? "stale"
-        : rdState === "missing" || (rdState === "unknown" && !row.reading?.read_at) ? "missing"
-        : rdState === "fresh" ? (poolStale ? "stale" : "fresh")
-        : "unknown";
-      const weekly = subFresh ? (row.weekly || {}) : {};
-      const leftPct = subFresh && weekly.status === "ok" && validPct(weekly.left_pct)
-        ? weekly.left_pct
-        : (subFresh && weekly.status === "ok" && validPct(weekly.used_pct) ? 100 - weekly.used_pct : null);
-      const targetUsed = fresh && validPct(pool?.weekly_expected_used_pct)
-        ? pool.weekly_expected_used_pct
-        : (fresh && validPct(pool?.target_used_pct) ? pool.target_used_pct : null);
-      const shouldBeLeftPct = targetUsed !== null ? Math.max(0, Math.min(100, 100 - targetUsed)) : null;
-      const uh = fresh ? (pool?.unspent_headroom || row.unspent_headroom || {}) : {};
-      const exhausted = fresh && (pool?.verdict === "used_up" || uh.reason === "weekly_used_up" || pool?.pace_reason === "weekly_used_up");
-      const verdict = deriveCentralVerdict(pool?.verdict, uh.status, exhausted, fresh, pool?.pace_reason);
-      const rawBurn = pool?.burn_3h_pct_per_hour ?? uh.burn_pct_per_hour ?? pool?.burn_pct_per_hour;
-      const burnPpPerH = fresh && typeof rawBurn === "number" && Number.isFinite(rawBurn) ? rawBurn : null;
-      const rawNeed = pool?.required_burn_weekly_pct_per_hour ?? pool?.required_burn_pct_per_hour;
-      const needPpPerH = fresh && typeof rawNeed === "number" && Number.isFinite(rawNeed) ? rawNeed : null;
-      const sess = subFresh ? row.session : null;
-      const fiveHour = !subFresh
-        ? {status: readingStatus, usedPct: null, leftPct: null, resetsAt: null, resetPassed: false, reason: readingStatus === "stale" ? "stale_reading" : row.reading?.reason_code}
-        : sess
-        ? {
-            status: sess.status,
-            usedPct: validPct(sess.used_pct) ? sess.used_pct : (validPct(sess.left_pct) ? 100 - sess.left_pct : null),
-            leftPct: validPct(sess.left_pct) ? sess.left_pct : (validPct(sess.used_pct) ? 100 - sess.used_pct : null),
-            resetsAt: sess.resets_at || null,
-            resetPassed: sess.reset_passed === true,
-            reason: sess.reason || sess.reason_code || null,
-          }
-        : null;
-      const label = poolDisplayLabel(row.account);
-      let credits = creditIndex.byAccount.get(label) ? [...creditIndex.byAccount.get(label)] : [];
-      if (!credits.length && row.credits && row.credits.status !== "none") {
-        credits = [{
-          id: `${poolId || row.account}:credits`,
-          account: label,
-          kind: "plan_credits",
-          unit: row.credits.unit || "credits",
-          balance: subFresh && row.credits.status === "ok" && typeof row.credits.balance === "number" && Number.isFinite(row.credits.balance)
-            ? row.credits.balance : null,
-          expiresAt: row.credits.renews_on || null,
-          ageS: typeof row.reading?.age_s === "number" ? row.reading.age_s : null,
-          stale: rdState === "stale",
-          lowerBound: false,
-          paceReason: null,
-          status: rdState === "stale" ? "stale" : (subFresh && row.credits.status === "ok" ? "ok" : "unknown"),
-          reason: rdState === "stale" ? "stale_reading" : null,
-        }];
-      }
-      const planProblem = planProblemFromPool(pool);
-      const routingHeld = fresh && pool?.status === "near_cap" && verdict !== "used_up"
-        ? (accountPlainReason(pool.pace_reason) || "held") : null;
-      const resetsAt = subFresh && weekly.status === "ok" ? (weekly.resets_at || null) : null;
-      return {
-        kind: "subscription",
-        pool: poolId || "",
-        account: row.account,
-        watchOnly: row.watch_only === true || poolId === "grok", // not-a-parameter: UI watch-only display flag
-        reading: {
-          status: readingStatus,
-          ageS: typeof row.reading?.age_s === "number" && Number.isFinite(row.reading.age_s) ? row.reading.age_s : null,
-          boundS: staleAfter,
-          reason: row.reading?.reason_code || row.reading?.reason || (readingStatus === "stale" ? "stale_reading" : null),
-        },
-        verdict,
-        unknownReason: readingStatus === "stale" ? "stale_reading" : (uh.reason || pool?.pace_reason || row.reading?.reason_code || null),
-        forecast: fresh ? (uh.text || null) : null,
-        routingHeld,
-        planProblem,
-        fullSpeed: fresh && pool?.full_speed === true,
-        leftPct,
-        shouldBeLeftPct,
-        resetsAt,
-        resetPassed: Boolean(subFresh && (weekly.reset_passed === true || (resetsAt && accountReportedDate(resetsAt)?.getTime() <= now))),
-        resetCredits: normalizeResetCredits(pool?.reset_credits, row.banked_resets, fresh),
-        runsOutAt: fresh ? (uh.runs_out_at || pool?.runs_out_at || null) : null,
-        runsOutBeforeResetS: fresh && typeof uh.short_s === "number" ? uh.short_s : null,
-        projectedExpirePct: fresh
-          ? (typeof pool?.projected_expire_pct === "number" ? pool.projected_expire_pct : uh.projected_left_pct)
-          : null,
-        burnPpPerH,
-        needPpPerH,
-        inFlight: !poolStale && typeof pool?.in_flight === "number" && Number.isFinite(pool.in_flight) ? pool.in_flight : null,
-        fiveHour,
-        credits,
-        creditSourceMissing: !hasCreditSource && !credits.length,
-        plan: row.plan || null,
-        signIn: buildSignInServersFromLogins(row.account, logins),
-      };
-    };
-
-    for (const provider of Array.isArray(subs?.providers) ? subs.providers : []) {
-      for (const row of Array.isArray(provider.accounts) ? provider.accounts : []) {
-        const poolId = ACCOUNT_POOL_IDS_BY_NAME[row.account] || null;
-        seenLogins.add(resolveRowLoginKey(row.account));
-        if (row.plan?.ended) {
-          if (poolId) endedPools.add(poolId);
-          hidden.push(`${poolDisplayLabel(row.account)} (ended ${row.plan.ends_on})`);
-          continue;
-        }
-        if (poolId) seenPools.add(poolId);
-        const pool = poolId && pools ? pools[poolId] : null;
-        rows.push(makeSubRow(row, poolId, pool));
-      }
-    }
-
-    if (pools) {
-      for (const [id, label] of Object.entries(ACCOUNT_POOL_LABELS)) {
-        if (!Object.hasOwn(pools, id) || seenPools.has(id) || endedPools.has(id)) continue;
-        seenLogins.add(resolveRowLoginKey(label));
-        const pool = pools[id];
-        const stale = snapshotStale || pool?.stale === true;
-        const fresh = !stale && pool?.status !== "unknown";
-        const uh = fresh ? (pool.unspent_headroom || {}) : {};
-        const verdict = deriveCentralVerdict(pool?.verdict, uh.status, pool?.verdict === "used_up", fresh, pool?.pace_reason);
-        const rawBurn = pool?.burn_3h_pct_per_hour ?? uh.burn_pct_per_hour ?? pool?.burn_pct_per_hour;
-        const rawNeed = pool?.required_burn_weekly_pct_per_hour ?? pool?.required_burn_pct_per_hour;
-        const credits = creditIndex.byAccount.get(label) ? [...creditIndex.byAccount.get(label)] : [];
-        rows.push({
-          kind: "subscription",
-          pool: id,
-          account: label,
-          watchOnly: id === "grok", // not-a-parameter: UI watch-only display flag
-          reading: {status: stale ? "stale" : "fresh", ageS: null, boundS: staleAfter, reason: stale ? "stale_reading" : "routing_budget_only"},
-          verdict,
-          unknownReason: stale ? "stale_reading" : (uh.reason || pool?.pace_reason || null),
-          forecast: fresh ? (uh.text || null) : null,
-          routingHeld: fresh && pool?.status === "near_cap" && verdict !== "used_up" ? (accountPlainReason(pool.pace_reason) || "held") : null,
-          planProblem: planProblemFromPool(pool),
-          fullSpeed: fresh && pool?.full_speed === true,
-          leftPct: !stale && validPct(pool?.used_pct) ? Math.max(0, Math.min(100, 100 - pool.used_pct)) : null,
-          shouldBeLeftPct: !stale && validPct(pool?.weekly_expected_used_pct)
-            ? Math.max(0, Math.min(100, 100 - pool.weekly_expected_used_pct))
-            : (!stale && validPct(pool?.target_used_pct) ? Math.max(0, Math.min(100, 100 - pool.target_used_pct)) : null),
-          resetsAt: !stale ? (pool?.weekly_resets_at || pool?.resets_at || null) : null,
-          resetPassed: Boolean(!stale && (pool?.weekly_resets_at || pool?.resets_at) && accountReportedDate(pool.weekly_resets_at || pool.resets_at)?.getTime() <= now),
-          resetCredits: normalizeResetCredits(pool?.reset_credits, null, !stale),
-          runsOutAt: fresh ? (uh.runs_out_at || pool?.runs_out_at || null) : null,
-          runsOutBeforeResetS: fresh && typeof uh.short_s === "number" ? uh.short_s : null,
-          projectedExpirePct: fresh ? (typeof pool?.projected_expire_pct === "number" ? pool.projected_expire_pct : uh.projected_left_pct) : null,
-          burnPpPerH: fresh && typeof rawBurn === "number" && Number.isFinite(rawBurn) ? rawBurn : null,
-          needPpPerH: fresh && typeof rawNeed === "number" && Number.isFinite(rawNeed) ? rawNeed : null,
-          inFlight: !stale && typeof pool?.in_flight === "number" && Number.isFinite(pool.in_flight) ? pool.in_flight : null,
-          fiveHour: !stale && pool?.session && validPct(pool.session.used_pct)
-            ? {status: "ok", usedPct: pool.session.used_pct, leftPct: Math.max(0, Math.min(100, 100 - pool.session.used_pct)), resetsAt: pool.session.resets_at || null, resetPassed: false, reason: null}
-            : null,
-          credits,
-          creditSourceMissing: !hasCreditSource && !credits.length,
-          plan: null,
-          signIn: buildSignInServersFromLogins(label, logins),
-        });
-      }
-    }
-
-    for (const entry of creditIndex.standalone) {
-      rows.push(standaloneCreditAccountRow(entry, staleAfter));
-    }
-    const peerAccounts = [...new Set(
-      (Array.isArray(logins?.servers) ? logins.servers : [])
-        .map(item => item?.account)
-        .filter(acct => typeof acct === "string" && acct),
-    )].filter(acct => !seenLogins.has(acct));
-    for (const account of peerAccounts) {
-      rows.push(signInOnlyAccountRow(account, buildSignInServersFromLogins(account, logins), staleAfter));
-    }
-    rows.sort((a, b) => compareAccountRows(a, b, now));
-    return {rows, hidden, boundS: staleAfter, snapshotStale, receivedAt};
+    return {rows, boundS, snapshotStale: sectionStale, receivedAt: now};
   }
 
   function renderAccountVerdictCell(row, now) {
@@ -2465,11 +2148,12 @@
     if (row.kind === "credit_only") return text("credit only", "muted");
     if (row.reading.status === "stale") return text("stale", "warn");
     if (row.reading.status === "missing") return text("no reading", "bad");
+    if (row.resetPassed) return text("awaiting reading", "warn");
     if (!validPct(row.leftPct)) return text("unknown", "warn");
     const leftText = `${Math.round(row.leftPct)}% left`;
     const shouldText = validPct(row.shouldBeLeftPct) ? `should be ${Math.round(row.shouldBeLeftPct)}%` : "target unknown";
     const behind = validPct(row.shouldBeLeftPct) && row.leftPct < row.shouldBeLeftPct - 1;
-    return td(`<div class="acct-main${behind ? " warn" : ""}">${bar(row.leftPct)}${escapeHtml(leftText)}</div>`
+    return td(`<div class="acct-main${behind ? " warn" : ""}">${escapeHtml(leftText)}</div>`
       + `<div class="acct-sub muted">${escapeHtml(shouldText)}</div>`, "num");
   }
 
@@ -2535,11 +2219,11 @@
     if (fh.status !== "ok" || !validPct(fh.leftPct)) return text("unknown", "warn");
     const resetDt = accountReportedDate(fh.resetsAt);
     const passed = fh.resetPassed || (resetDt && resetDt.getTime() <= now);
-    const blocked = validPct(fh.usedPct) && fh.usedPct >= 99 && !passed;
+    if (passed) return text("reset passed · awaiting reading", "warn");
+    const blocked = validPct(fh.usedPct) && fh.usedPct >= 99;
     const leftText = `${Math.round(fh.leftPct)}% left`;
     let subText = "";
-    if (passed) subText = "reset passed";
-    else if (resetDt) subText = `${blocked ? "free " : "resets "}${formatAccountTimeLeft((resetDt.getTime() - now) / 1000)}`;
+    if (resetDt) subText = `${blocked ? "free " : "resets "}${formatAccountTimeLeft((resetDt.getTime() - now) / 1000)}`;
     else subText = "reset unknown";
     return td(`<div class="acct-main${blocked ? " bad" : ""}">${blocked ? "⚠ " : ""}${escapeHtml(leftText)}</div>`
       + `<div class="acct-sub ${blocked ? "bad" : "muted"}">${escapeHtml(subText)}</div>`);
@@ -2629,9 +2313,6 @@
     if (rd.reason === "sign_in_only") {
       return td('<div class="acct-main muted">sign-in only</div>');
     }
-    if (rd.reason === "routing_budget_only") {
-      return td('<div class="acct-main muted">routing budget only</div>');
-    }
     if (rd.status === "missing") {
       const why = rd.reason ? accountPlainReason(rd.reason) : "";
       return td(`<div class="acct-main bad">⚠ NO READING</div>${why ? `<div class="acct-sub muted">${escapeHtml(why)}</div>` : ""}`);
@@ -2671,6 +2352,64 @@
       return `<tr class="acct-row ${meta.cls}" data-pool="${escapeHtml(row.pool || "")}">${labelled(cells, ACCOUNT_TABLE_HEADERS)}</tr>`;
     }).join("");
     return `<div class="acct-table-wrap"><table class="acct-table">${head}<tbody>${body}</tbody></table></div>`;
+  }
+
+  // The pace header measures the oldest observation. Only its increase since the
+  // projection was built belongs on every row. The credits header ages the cache.
+  function paceElapsed(pace, reading, now) {
+    const age = panelAgeSeconds(reading, now);
+    if (age === null) return null;
+    const original = parseSnapshotSeconds(pace.age_s) ?? 0;
+    return Math.max(0, age - original, reading._elapsedS);
+  }
+
+  function renderPaceTable(pace, reading, now, credits, creditReading) {
+    if (!Array.isArray(pace?.accounts)) return unknown("subscription account snapshot unavailable");
+    const elapsed = paceElapsed(pace, reading, now);
+    const creditElapsed = panelAgeSeconds(creditReading, now);
+    const section = {
+      ...pace,
+      state: elapsed === null || elapsed > pace.bound_s ? "stale" : pace.state,
+      credit_pools: credits?.credit_pools,
+    };
+    const model = accountRowsFromBriefPace(section, reading, now, elapsed ?? 0, creditElapsed ?? Infinity);
+    const notice = model.snapshotStale ? '<p class="warn">Stale reading — account numbers withheld until refreshed.</p>'
+      : pace.state === "partial" ? '<p class="warn">Partial account readings.</p>' : "";
+    return notice + renderAccountTable(model, now);
+  }
+
+  function accountPanel(urls, render = renderPaceTable) {
+    return {
+      id: "brief-pace",
+      label: "Accounts",
+      urls,
+      sourceLabels: ["Pace", "Credits"],
+      withReadings: true,
+      render: (pace, credits, readings, now) => render(pace, readings[0], now, credits, readings[1]),
+      onTick(panel, _latest, _chips, now) {
+        const readings = panel.readings;
+        if (!Array.isArray(readings?.[0]?.data?.accounts)) return;
+        const content = document.getElementById(`${panel.id}-content`);
+        const pace = readings[0].data;
+        const elapsed = paceElapsed(pace, readings[0], now);
+        const creditElapsed = panelAgeSeconds(readings[1], now);
+        const credits = readings[1].data;
+        const expired = (age, delta) => typeof age === "number" && age + delta > pace.bound_s;
+        const mask = [
+          expired(0, elapsed),
+          ...pace.accounts.map(row => expired(row?.reading?.age_s, elapsed)),
+          ...pace.accounts.map(row => [row?.resets_at, row?.deadline_at, row?.five_hour?.resets_at]
+            .some(stamp => accountReportedDate(stamp)?.getTime() <= now)),
+          ...(Array.isArray(credits?.credit_pools) ? credits.credit_pools : []).map(pool => expired(pool?.left?.age_s, creditElapsed)),
+        ].join("|");
+        if (panel.ageMask !== mask) {
+          const html = panel.render(pace, credits, readings, now);
+          replaceHtmlPreservingFocus(content, html);
+          panel.ageMask = mask;
+        }
+        tickAccountReadingAges(now);
+      },
+    };
   }
 
   function tickAccountReadingAges(now = Date.now()) {
@@ -2726,7 +2465,6 @@
     ageSpan,
     validPct,
     pct,
-    bar,
     labelled,
     table,
     td,
@@ -2779,7 +2517,8 @@
     ACCOUNT_TABLE_HEADERS,
     formatAccountTimeLeft,
     accountRowsFromBriefPace,
-    accountRowsFromSubscriptions,
+    accountPanel,
+    renderPaceTable,
     renderAccountTable,
     tickAccountReadingAges,
   };

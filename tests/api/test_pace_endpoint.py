@@ -1225,7 +1225,7 @@ const section = {
   ],
 };
 
-const out = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs);
+const out = api.renderBriefPace(section, {receivedAt: nowMs, ageHeader: "0"}, nowMs, section, {receivedAt: nowMs, ageHeader: "0"});
 // AC-01: all 11 columns present on /machinery, including share left + should be left, reset, verdict, speed, agents, 5h, prepaid credits (Google AI a & b), plan end, per-server sign-in, reading age.
 assert.match(out, /32% left[\s\S]*should be 58%/);
 assert.match(out, /empty 1 d 17 h too early/);
@@ -1261,7 +1261,7 @@ assert.match(out, /⚠ NO READING/);
 assert.doesNotMatch(out, /Claude a[\s\S]*?<\/tr>.*0% left/);
 
 // Stale aging hides all live usage/burn/in-flight numbers, weekly resets, and 5-hour figures
-const staleOut = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs + 1000 * 1000);
+const staleOut = api.renderBriefPace(section, {receivedAt: nowMs, ageHeader: "0"}, nowMs + 1000 * 1000);
 assert.match(staleOut, /Stale reading/);
 assert.match(staleOut, /⚠ STALE/);
 assert.doesNotMatch(staleOut, /0\.95 pp\/h|32% left|28% lost at reset|empty 1 d 17 h|Mon 21 Dec|66% left|free in 40 m|\$63\.72 USD/);
@@ -1278,7 +1278,7 @@ const verdictOut = api.renderBriefPace({
     {...section.accounts[3], verdict: "used_up", verdict_label: "used up", exhausted: true},
     {...section.accounts[5], verdict: "unknown", verdict_label: "unknown"},
   ],
-}, {receivedAt: nowMs}, nowMs);
+}, {receivedAt: nowMs, ageHeader: "0"}, nowMs);
 assert.match(verdictOut, /Too fast/);
 assert.match(verdictOut, /Too slow/);
 assert.match(verdictOut, /Ok/);
@@ -1439,20 +1439,20 @@ function mkSection(creditsLeft) {
 }
 
 // Readable balance renders formatted "<balance> credits" in the Prepaid credit cell.
-const okHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs);
+const okHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs, ageHeader: "0"}, nowMs);
 assert.match(okHtml, /1,250\.5 credits/);
 
 // Zero balance renders "0 credits" with bad class and non-colour ⚠ mark.
-const zeroHtml = api.renderBriefPace(mkSection({status: "ok", balance: 0, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs);
+const zeroHtml = api.renderBriefPace(mkSection({status: "ok", balance: 0, unit: "credits", reason: null}), {receivedAt: nowMs, ageHeader: "0"}, nowMs);
 assert.match(zeroHtml, /⚠ 0 credits/);
 
 // Unreadable / missing balance renders "not measured", never a guessed number or 0.
-const unkHtml = api.renderBriefPace(mkSection({status: "unknown", balance: null, unit: "credits", reason: "balance_not_read"}), {receivedAt: nowMs}, nowMs);
+const unkHtml = api.renderBriefPace(mkSection({status: "unknown", balance: null, unit: "credits", reason: "balance_not_read"}), {receivedAt: nowMs, ageHeader: "0"}, nowMs);
 assert.match(unkHtml, /not measured/);
 assert.doesNotMatch(unkHtml, /\b0 credits/);
 
 // Client-side stale aging withholds the numeric credit balance and marks it stale.
-const staleHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs}, nowMs + 1000 * 1000);
+const staleHtml = api.renderBriefPace(mkSection({status: "ok", balance: 1250.5, unit: "credits", reason: null}), {receivedAt: nowMs, ageHeader: "0"}, nowMs + 1000 * 1000);
 assert.match(staleHtml, /⚠ stale/);
 assert.doesNotMatch(staleHtml, /1,250\.5 credits/);
 """
@@ -1947,11 +1947,12 @@ const {renderBriefPace} = new Function("Machinery", idxInline.slice(0, idxInline
 
 const subsAfter = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>'));
 const subsInline = subsAfter.slice(subsAfter.indexOf("<script>") + 8);
-const {renderUsage} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {renderUsage};")(Machinery);
+const {accounts} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {accounts};")(Machinery);
+const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const overviewOut = renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs);
+const overviewOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
 const overviewText = stripTags(overviewOut);
-const subsOut = renderUsage(input.subs, input.budget, null);
+const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
 const subsText = stripTags(subsOut);
 
 const expectedResetA = "Sat 26 Dec, 21:51 UTC in 1 d 5 h";
@@ -1975,7 +1976,7 @@ assert.equal(Machinery.formatAccountTimeLeft(172800), "in 2 d");
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
-        input=json.dumps({"now": _iso(now), "pace": pace, "subs": snap, "budget": budget}),
+        input=json.dumps({"now": _iso(now), "pace": pace}),
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert res.returncode == 0, res.stderr
@@ -2127,15 +2128,9 @@ def test_brief_pace_carries_plan_server_logins_and_google_ai_credits_and_matches
     )
 
     # Cross-page parity (AC-03): /machinery and /subscriptions render the exact same table rows and numbers
-    # through the real served _public_routing_budget projection.
+    # through the shared pace projection.
     monkeypatch.delenv(snapshot_store.SNAPSHOT_MODE_ENV, raising=False)
     monkeypatch.delenv(snapshot_store.SNAPSHOT_COLLECTOR_ENV, raising=False)
-    subs_snap = subscriptions.subscriptions_snapshot(now=now)
-    pace_cfg = subscriptions.pace_config_or_none()
-    states = subscriptions.pool_statuses(subs_snap, config=pace_cfg, now=now, readings=subscriptions.READINGS)
-    rb_pools_raw = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, None, now=now)
-    rb_pools = state_router._public_routing_budget({"pools": rb_pools_raw})["pools"]
-    public_logins = state_router._cached_public_logins(now)
     dashboards = machinery_path("api/dashboards")
     node_code = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
@@ -2157,16 +2152,17 @@ const extractTableRows = html => {
 const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
 const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
-const {renderUsage} = new Function("Machinery", subsInline + "\nreturn {renderUsage};")(Machinery);
+const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
+const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const briefOut = renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs);
-const subsOut = renderUsage(input.subs, {diagnostics: {stale: false}, pools: input.rb_pools}, input.logins, {credit_pools: input.pace.credit_pools}, nowMs);
+const briefOut = renderBriefPace(input.pace, reading, nowMs, input.pace, reading);
+const subsOut = accounts.render(input.pace, input.pace, [reading, reading], nowMs);
 const briefRows = extractTableRows(briefOut);
 const subsRows = extractTableRows(subsOut);
 assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
 for (let i = 0; i < briefRows.length; i += 1) {
-  // Compare all 10 substantive columns: Account, Verdict, Weekly left, Reset, Speed, Agents, 5-hour, Credit, Plan, Sign-in.
-  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+  // Compare all 11 columns: Account, Verdict, Weekly left, Reset, Speed, Agents, 5-hour, Credit, Plan, Sign-in.
+  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
     assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
   }
 }
@@ -2184,9 +2180,6 @@ assert.ok(gemB.cells[7].includes("not measured"), gemB.cells[7]);
         input=json.dumps({
             "now": _iso(now),
             "pace": pace,
-            "subs": subs_snap,
-            "rb_pools": rb_pools,
-            "logins": public_logins,
         }),
         capture_output=True, text=True, timeout=15, check=False,
     )
@@ -2252,12 +2245,6 @@ def test_cross_page_parity_under_84h_claude_target_held_5h_and_free_resets(monke
         now=now, snapshot=subs_snap, config=config, pool_states=states,
         logins={"state": "ok", "accounts": [], "servers": []}, in_flight_by_pool=in_flight,
     )
-    rb_pools_raw = state_router._pool_view({"subscriptions": subs_snap, "pools": states}, in_flight, now=now)
-    rb_pools = {
-        k: v for k, v in state_router._public_routing_budget({"pools": rb_pools_raw})["pools"].items()
-        if k in in_flight
-    }
-
     dashboards = machinery_path("api/dashboards")
     node_code = r"""
 const assert = require("node:assert/strict"), fs = require("node:fs");
@@ -2279,13 +2266,14 @@ const extractTableRows = html => {
 const idxInline = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst FOLD_PANELS = {")[0];
 const subsInline = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>')).split("<script>")[1].split("\nconst PANELS = [")[0];
 const {renderBriefPace} = new Function("Machinery", idxInline + "\nreturn {renderBriefPace};")(Machinery);
-const {renderUsage} = new Function("Machinery", subsInline + "\nreturn {renderUsage};")(Machinery);
+const {accounts} = new Function("Machinery", subsInline + "\nreturn {accounts};")(Machinery);
+const reading = {receivedAt: nowMs, ageHeader: "0"};
 
-const briefRows = extractTableRows(renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs));
-const subsRows = extractTableRows(renderUsage(input.subs, {diagnostics: {stale: false}, pools: input.rb_pools}, {state: "ok", accounts: [], servers: []}, null, nowMs));
+const briefRows = extractTableRows(renderBriefPace(input.pace, reading, nowMs, input.pace, reading));
+const subsRows = extractTableRows(accounts.render(input.pace, input.pace, [reading, reading], nowMs));
 assert.deepEqual(briefRows.map(r => r.pool), subsRows.map(r => r.pool));
 for (let i = 0; i < briefRows.length; i += 1) {
-  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+  for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
     assert.equal(briefRows[i].cells[col], subsRows[i].cells[col], `pool=${briefRows[i].pool} col=${col}`);
   }
 }
@@ -2298,7 +2286,7 @@ assert.ok(codexA.cells[3].includes("+2 free resets (ends 2027-01-14)"), codexA.c
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
-        input=json.dumps({"now": _iso(now), "pace": pace, "subs": subs_snap, "rb_pools": rb_pools}),
+        input=json.dumps({"now": _iso(now), "pace": pace}),
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert res.returncode == 0, res.stderr

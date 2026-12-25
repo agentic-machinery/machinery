@@ -132,6 +132,79 @@ assert.doesNotMatch(renderWorkers({tasks: []}), /unfinished|zombie/);
 """)
 
 
+def test_account_refresh_uses_same_reading_on_both_pages_after_reset_and_expiry():
+    """Defect class: the brief retains pre-reset figures or Budget substitutes a different cached pool."""
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + r"""
+globalThis.document = document;
+const now = Date.parse("2030-01-01T12:00:00Z");
+Date.now = () => now;
+globalThis.performance = {now: () => 0};
+const before = {pool: "codex:a", account: "Codex a", used_pct: 73, target_used_pct: 41,
+  burn_pp_per_h: 1.25, in_flight: 4, verdict: "too_fast", runs_out_before_reset_s: 7200,
+  reading: {status: "fresh", age_s: 60, read_at: "2030-01-01T11:59:00Z"}};
+const reset = {...before, used_pct: 0, target_used_pct: null, burn_pp_per_h: null, in_flight: 0,
+  verdict: "unknown", status_reason: "recent_use_unknown", runs_out_before_reset_s: null};
+const peer = {...before, pool: "codex:b", account: "Codex b", used_pct: 27,
+  reading: {...before.reading, age_s: 850}};
+const pace = accounts => ({schema_version: "state-pace.v1", state: "partial", age_s: 850, bound_s: 900, accounts});
+let current = pace([before, peer]);
+const responses = {
+  "/api/monitor/brief/v1": {schema_version: "monitor-brief.v1", pace: current},
+  "/api/state/routing-budget?include_subscriptions=true": {subscriptions: {providers: [
+    {provider: "codex", accounts: [{account: "Codex a", reading: before.reading, weekly: {status: "ok", used_pct: 91}}]}]},
+    pools: {"codex:a": {in_flight: 9, target_used_pct: 20}}},
+  "/api/runtime/logins": {state: "ok", accounts: []},
+  "/api/ai-accounts/v1": {credit_pools: []},
+};
+globalThis.fetch = async url => ({ok: true, status: 200, headers: {get: name =>
+  ({"X-Snapshot-Age-S": url === "/api/state/pace/v1" ? "860" : "10",
+    "X-Snapshot-Stale-After-S": "900", "X-Snapshot-State": "fresh"})[name]},
+  text: async () => JSON.stringify(url === "/api/state/pace/v1" ? current : responses[url])});
+const brief = (() => {
+"""
+        + _page_script("index.html", until="\nstartBrief();")
+        + "\nreturn {refreshBrief, accounts};})();\nconst budget = (() => {\n"
+        + _page_script("subscriptions.html")
+        + r"""
+return runner;})();
+const accountTable = id => document.getElementById(id).innerHTML.match(/<table class="acct-table">[\s\S]*?<\/table>/)?.[0];
+const row = (html, pool) => html.split('<tr').find(r => r.includes('data-pool="' + pool + '"'));
+async function refresh() {
+  await brief.refreshBrief();
+  const first = accountTable("brief-pace-content");
+  assert.match(first, /Codex a/);
+  document.getElementById("brief-pace-content").innerHTML = "";
+  await budget.refreshAll();
+  assert.equal(first, accountTable("brief-pace-content"));
+  return first;
+}
+(async () => {
+  const first = await refresh();
+  assert.match(row(first, "codex:a"), /27% left[\s\S]*1\.25 pp\/h/);
+  assert.match(row(first, "codex:a"), /data-acct-age="70"/);
+  assert.match(row(first, "codex:b"), /data-acct-age="860"/);
+  current = pace([reset, peer]);
+  const after = row(await refresh(), "codex:a");
+  assert.match(after, /less than 1 h measured[\s\S]*100% left[\s\S]*target unknown/);
+  assert.doesNotMatch(after, /1\.25 pp\/h|empty 2 h|Ok/);
+  assert.match(after, /data-label="Agents"[^>]*>0</);
+  globalThis.performance.now = () => 600000;
+  brief.accounts.onTick(brief.accounts, null, null, now + 600000);
+  const later = accountTable("brief-pace-content");
+  document.getElementById("brief-pace-content").innerHTML = "";
+  for (const panel of budget.panels) panel.onTick?.(panel, budget.latest, null, now + 600000);
+  assert.equal(later, accountTable("brief-pace-content"));
+  assert.match(row(later, "codex:a"), /100% left/);
+  assert.match(row(later, "codex:b"), /STALE/);
+  assert.doesNotMatch(row(later, "codex:b"), /73% left|1\.25 pp\/h/);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+    )
+
+
 def test_home_hides_stale_subscription_quota_and_api_balances():
     """Stale or unverified readings must not render actionable quota, pace, reset or balance numbers."""
     subs_script = _page_script("subscriptions.html", until="\nconst PANELS = [")
@@ -146,17 +219,13 @@ def test_home_hides_stale_subscription_quota_and_api_balances():
         + overview_script
         + "\nglobalThis.renderAlerts = renderAlerts; globalThis.renderChips = renderChips; globalThis.renderBriefLimits = renderBriefLimits;\n})();\n"
         + r"""
-const row = {account: 'Codex a', reading: {status: 'fresh', age_s: 60, read_at: '2026-11-12T00:00:00Z'},
-  weekly: {status: 'ok', left_pct: 70, resets_at: '2099-01-02T03:04:00Z'},
-  pace: {status: 'ok', state: 'reserve', headroom_pct: 18, lasts_to_reset: true},
-  unspent_headroom: {status: 'amber', projected_left_pct: 38, resets_in_s: 4 * 86400},
-  session: {status: 'ok', left_pct: 61, resets_at: '2099-01-02T03:04:00Z'},
-  extra_windows: [{label: 'Extra', status: 'ok', left_pct: 84}], breakdown: [{label: 'Used', value: '91 units'}],
-  credits: {status: 'ok', balance: 37.2}, plan: {name: 'Fixture plan'},
-  banked_resets: {status: 'ok', source: 'provider', count: 17,
-    items: [{kind: 'reset', count: 17, expires_on: '2099-02-03'}]}};
-const render = (reading) => Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({stale_after_s: 900,
-  providers: [{provider: 'fixture', accounts: [{...row, reading}]}]}, {pools: {'codex:a': {}}}, null));
+const row = {account: 'Codex a', pool: 'codex:a', reading: {status: 'fresh', age_s: 60, read_at: '2026-11-12T00:00:00Z'},
+  used_pct: 30, resets_at: '2099-01-02T03:04:00Z', verdict: 'ok',
+  five_hour: {status: 'ok', used_pct: 39, resets_at: '2099-01-02T03:04:00Z'},
+  credits_left: {status: 'ok', balance: 37.2}, plan: {name: 'Fixture plan'},
+  reset_credits: {status: 'ok', available_count: 17, expires_at: ['2099-02-03']}};
+const render = (reading) => Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace({
+  bound_s: 900, accounts: [{...row, reading}]}));
 assert.match(render(row.reading), /70% left/);
 assert.match(render(row.reading), /37\.2 credits/);
 for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: 'stale'},
@@ -168,13 +237,14 @@ for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: '
 }
 assert.match(renderBriefLimits({source: 'ai_accounts', state: 'unknown', age_s: null, bound_s: 900, reason: 'stale_reading', items: []}), /Unknown: reading is stale/);
 assert.match(renderBriefLimits({source: 'ai_accounts', state: 'stale', age_s: 1200, bound_s: 900, items: [], unknown_count: 1, fine_count: 0}), /Stale reading/);
-const noReader = renderUsage({stale_after_s: 900, providers: [{provider: 'agy', label: 'AGY', accounts: [row]}], sources: {}},
-  null, {state: 'ok', accounts: [{account: 'Claude a', logged_in: true}]});
+const renderSignIn = accounts => Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace({accounts}));
+const noReader = renderSignIn([{...row, sign_in: {reason: 'no_sign_in_reader'}}]);
 assert.match(noReader, /no reader/);
-const loginRows = Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [
-  {label: 'AGY', accounts: [{...row, account: 'AGY Gemini'}, {...row, account: 'AGY Claude/GPT'}]},
-  {label: 'Grok', accounts: [{...row, account: 'Grok bot'}]},
-]}, null, {state: 'ok', accounts: [{account: 'AGY', logged_in: true}, {account: 'Grok', logged_in: false}]}));
+const loginRows = renderSignIn([
+  {...row, account: 'AGY Gemini', sign_in: {logged_in: true}},
+  {...row, account: 'AGY Claude/GPT', sign_in: {logged_in: true}},
+  {...row, account: 'Grok bot', sign_in: {logged_in: false}},
+]);
 assert.match(loginRows, /Gemini account a \(Gemini\)(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Gemini account a \(Claude\/GPT\)(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Grok bot(?:(?!<\/tr>).)*SIGNED OUT/);
@@ -183,8 +253,7 @@ assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [
   {account: 'Grok', logged_in: false}, {account: 'Codex a', logged_in: false}]}).signedOut, 1);
 // A check without an answer does not hide when the login ends.
 const unchecked = {account: 'Grok', logged_in: null, reason_code: 'login_unverified', expires_at: '2099-02-03T00:00:00Z'};
-const uncheckedCell = login => Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [{label: 'Grok', accounts: [{...row, account: 'Grok bot'}]}]},
-  null, {state: 'ok', accounts: [login]}));
+const uncheckedCell = login => renderSignIn([{...row, account: 'Grok bot', sign_in: {...login, reason: login.reason_code}}]);
 assert.match(uncheckedCell(unchecked), /unknown \(login unverified\) · in /);
 assert.doesNotMatch(uncheckedCell({...unchecked, expires_at: null}), /unknown \(login unverified\) · /);
 // A login that ended after the snapshot was taken is not shown as signed in.
@@ -197,8 +266,10 @@ assert.doesNotMatch(uncheckedCell({...endedLogin, logged_in: false, expires_at: 
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [{...endedLogin, account: 'Codex a'},
   {account: 'Codex b', logged_in: true, expires_at: null}]}).signedOut, 1);
 // Each server's login stands in the cell of its account, with its own state and end.
-const codexTable = logins => Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [{label: 'Codex', accounts: [{...row, account: 'Codex a'}]}]},
-  null, {state: 'ok', ...logins}));
+const codexTable = logins => Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace({
+  accounts: [{...row, sign_in: {...logins.accounts[0], servers: logins.servers?.filter(s => s.account === 'Codex a')}}],
+  other_server_sign_ins: [{account: 'Codex b', sign_in: {reason: 'no_sign_in_reader', servers: logins.servers?.filter(s => s.account === 'Codex b')}}],
+}));
 const onMain = {account: 'Codex a', logged_in: true, expires_at: '2099-02-03T00:00:00Z'};
 const everywhere = {accounts: [onMain], servers: [{...onMain, server: 'peer-w', logged_in: false},
   {...onMain, server: 'peer-v', reason_code: 'codex_account_renewal_late'}, {...onMain, server: 'peer-x', account: 'Codex b'}]};
@@ -210,9 +281,7 @@ assert.doesNotMatch(codexARow, /peer-x/);
 assert.match(everywhereHtml, /<strong>Codex b<\/strong>(?:(?!<\/tr>).)*peer-x · signed in/);
 assert.doesNotMatch(codexTable({accounts: [onMain]}), /main · /);
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, everywhere).signedOut, 1);
-const configured = {...row, reading: {...row.reading, status: 'stale'},
-  banked_resets: {...row.banked_resets, source: 'plan_facts'}};
-assert.doesNotMatch(Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({providers: [{accounts: [configured]}]}, null, null)), /2099-02-03/);
+assert.doesNotMatch(render({...row.reading, status: 'stale'}), /2099-02-03/);
 // Defect class (PR #3612 F2): repainting a kept brief reading after elapsedS > 0 must not double-count age on the 1s tick.
 const baseNow = Date.parse('2026-12-25T20:00:00Z');
 const repainted = Machinery.accountRowsFromBriefPace({
@@ -447,7 +516,9 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
-    assert subs_page.count('aria-live="polite"') == 1
+    assert {key for key, value in live_regions(subs_page).items() if value == "polite"} == {
+        "brief-pace-status", "usage-status",
+    }
     assert "Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now." in subs_page
     live = live_regions((dashboards / "fleet.html").read_text())
     for panel in ("workers", "recent", "outside", "decisions", "comms", "seats"):
@@ -700,13 +771,13 @@ assert.match(line({url: '/api/delegate/active', data: {tasks: []}, age: 27, boun
   /· fresh · < 1 min old · bound 1 min$/);
 // Account rows still show the server's age_s. That number is not the panel age.
 const claudeRow = age => ({account: 'Claude a', reading: {status: 'fresh', age_s: age, read_at: '2030-01-01T00:00:00Z'}, plan: {status: 'ok'}});
-const subs = {stale_after_s: 900, providers: [{provider: 'claude', accounts: [claudeRow(51)]}]};
-assert.match(line({url: '/api/runtime/subscriptions', data: subs}).text, /source age unknown/);
-assert.match(Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions(subs, null, null)), /fresh[\s\S]*51 s old/);
-assert.match(Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions({stale_after_s: 900, providers: [{provider: 'claude', accounts: [claudeRow(1800)]}]}, null, null)), /STALE[\s\S]*30 min old/);
-const partial = {stale_after_s: 900, providers: [{provider: 'claude', accounts: [claudeRow(51),
-  {account: 'Claude b', reading: {status: 'unknown', age_s: null, reason_code: 'provider_error'}, plan: {status: 'ok'}}]}]};
-assert.match(Machinery.renderAccountTable(Machinery.accountRowsFromSubscriptions(partial, null, null)), /NO READING/);
+const subs = {bound_s: 900, accounts: [claudeRow(51)]};
+assert.match(line({url: '/api/state/pace/v1', data: subs}).text, /source age unknown/);
+assert.match(Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace(subs)), /fresh[\s\S]*51 s old/);
+assert.match(Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace({bound_s: 900, accounts: [claudeRow(1800)]})), /STALE[\s\S]*30 min old/);
+const partial = {bound_s: 900, accounts: [claudeRow(51),
+  {account: 'Claude b', reading: {status: 'unknown', age_s: null, reason: 'provider_error'}, plan: {status: 'ok'}}]};
+assert.match(Machinery.renderAccountTable(Machinery.accountRowsFromBriefPace(partial)), /NO READING/);
 // Without a monotonic stamp, elapsed still never shrinks: a rollback cannot make an expired snapshot fresh.
 const wall = {ageHeader: '0', boundHeader: '10', state: 'fresh', receivedAt: now, data: {status: 'ok'}};
 assert.equal(panelAgeSeconds(wall, now + 11000), 11);
@@ -937,8 +1008,8 @@ globalThis.fetch = async (url) => {
       d.dataset = {foldKey: k};
     }
     await refreshBrief();
-    // Healthy brief makes exactly one HTTP request and keeps all folded sections closed.
-    assert.deepEqual(fetches, ['/api/monitor/brief/v1']);
+    // The account table reads the same two cached sources as Budget. No folded sections are fetched.
+    assert.deepEqual(fetches, ['/api/state/pace/v1', '/api/ai-accounts/v1', '/api/monitor/brief/v1']);
     assert.equal(document.getElementById('alerts-disclosure').open, false);
     assert.match(document.getElementById('brief-blocked-content').innerHTML, /Nothing blocked/);
     assert.match(document.getElementById('brief-machinery-content').innerHTML, /healthy — 0 alerts/);
@@ -1753,64 +1824,38 @@ def test_subscriptions_page_consolidates_tables_drops_clutter_and_uses_gemini_la
         + r"""
 Date.now = () => Date.parse('2030-01-01T12:00:00Z');
 function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
-const freshRow = (account, extra = {}) => ({
-  account,
-  reading: {status: 'fresh', age_s: 45, read_at: '2030-01-01T11:59:15Z'},
-  weekly: {status: 'ok', left_pct: 64, used_pct: 36, resets_at: '2030-01-05T00:00:00Z', reset_passed: false},
-  pace: {status: 'ok', state: 'on_pace', headroom_pct: 8, lasts_to_reset: true},
-  session: {status: 'ok', left_pct: 90, resets_at: '2030-01-01T16:00:00Z', reset_passed: false},
-  extra_windows: [], breakdown: [], credits: {status: 'none'},
-  plan: {status: 'ok', next_renewal_on: '2030-02-01', days_to_renewal: 31},
-  ...extra,
+const freshRow = (account, pool, extra = {}) => ({
+  account, pool, reading: {status: 'fresh', age_s: 45, read_at: '2030-01-01T11:59:15Z'},
+  used_pct: 36, target_used_pct: 40, resets_at: '2030-01-05T00:00:00Z',
+  verdict: 'ok', in_flight: 2, ...extra,
 });
-const subs = {
-  stale_after_s: 900,
-  catalog_models: ['gemini-4-neon', 'gpt-6.2-sol'],
-  sources: {usage_cache: {status: 'ok'}, plan_facts: {status: 'ok'}},
-  providers: [
-    {provider: 'codex', label: 'Codex', accounts: [freshRow('Codex a')]},
-    {provider: 'agy', label: 'AGY', accounts: [
-      freshRow('AGY Gemini'),
-      freshRow('AGY b Gemini'),
-      freshRow('AGY Claude/GPT'),
-      freshRow('AGY b Claude/GPT'),
-    ]},
-  ],
+const pace = {state: 'partial', bound_s: 900, accounts: [
+  freshRow('Codex a', 'codex:a', {reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-06T00:00:00Z']}}),
+  freshRow('AGY Gemini', 'agy:gemini'), freshRow('AGY b Gemini', 'agy:gemini:b'),
+  freshRow('AGY Claude/GPT', 'agy:claude_gpt', {plan_problem: 'other_window'}),
+  freshRow('AGY b Claude/GPT', 'agy:claude_gpt:b'),
+]};
+const budget = {diagnostics: {stale: false}, unattributed_in_flight: 1, pools: {}, api_accounts: {}};
+const subs = {providers: []};
+const logins = {state: 'ok', accounts: []};
+const show = (pace, limits = null, routing = budget) => {
+  const reading = {ageHeader: '0', receivedAt: Date.now()};
+  const table = Machinery.renderPaceTable(pace, reading, Date.now(), limits, reading);
+  return table + renderUsage(subs, routing, logins, limits, Date.now(), pace);
 };
-const budget = {
-  diagnostics: {stale: false, stale_threshold_s: 900},
-  unattributed_in_flight: 1,
-  pools: {
-    'codex:a': {status: 'cool', pace_reason: 'on_pace', used_pct: 36, target_used_pct: 40, in_flight: 2,
-      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-06T00:00:00Z']}},
-    'agy:gemini': {status: 'cool', pace_reason: 'on_pace', used_pct: 36, target_used_pct: 50, in_flight: 3,
-      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
-    'agy:gemini:b': {status: 'cool', pace_reason: 'on_pace', used_pct: 20, target_used_pct: 50, in_flight: 0,
-      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
-    'agy:claude_gpt': {status: 'hot', pace_reason: 'runs_out_before_reset', used_pct: 80, target_used_pct: 50, in_flight: 1,
-      target_reason: 'plan_stale', plan_window_resets_at: '2030-01-04T00:00:00Z', weekly_resets_at: '2030-01-05T00:00:00Z',
-      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
-    'agy:claude_gpt:b': {status: 'cool', pace_reason: 'on_pace', used_pct: 10, target_used_pct: 50, in_flight: 0,
-      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
-  },
-  api_accounts: {},
-};
-const logins = {state: 'ok', accounts: [{account: 'Codex a', logged_in: true}, {account: 'AGY', logged_in: true}]};
-// Do not turn a missed reading into a provider omission or a measured zero.
 function claudeSession(extra) {
-  const account = freshRow("Claude b", extra);
-  const data = {...subs, providers: [{provider: "claude", accounts: [account]}]};
-  const html = renderUsage(data, budget, logins);
+  const account = freshRow("Claude b", "claude:b", extra);
+  const html = show({...pace, accounts: [account]});
   const rows = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(m => stripTags(m[1]));
   return rows.find(r => r.startsWith("Claude b")) || "";
 }
-const omitted = {status: "unknown", reason_code: "not_reported"};
-assert.match(claudeSession({session: omitted}), /not reported/);
-assert.match(claudeSession({session: {status: "ok", left_pct: 0}}), /0% left reset unknown/);
-const aged = claudeSession({reading: {status: "stale", age_s: 901}, session: omitted});
+const omitted = {status: "unknown", reason: "not_reported"};
+assert.match(claudeSession({five_hour: omitted}), /not reported/);
+assert.match(claudeSession({five_hour: {status: "ok", used_pct: 100}}), /0% left reset unknown/);
+const aged = claudeSession({reading: {status: "stale", age_s: 901}, five_hour: omitted});
 assert.match(aged, /stale/i);
 assert.doesNotMatch(aged, /not reported/);
-const html = renderUsage(subs, budget, logins);
+const html = show(pace);
 const plain = stripTags(html);
 
 // Only one subscription table, unfolded at the top (no <details> around it), no duplicate Burn Plan table.
@@ -1828,50 +1873,22 @@ assert.match(plain, /Gemini account b \(Gemini\)/);
 assert.match(plain, /Gemini account a \(Claude\/GPT\)/);
 assert.match(plain, /Gemini account b \(Claude\/GPT\)/);
 assert.match(plain, /should be 60%/);
-assert.match(plain, /plan is for the week that resets 2030-01-04T00:00:00Z, but this week resets 2030-01-05T00:00:00Z/);
+assert.match(plain, /plan is for another week/);
 assert.match(plain, /1 running task\(s\) recorded no subscription account/);
 
-// Stale routing-budget snapshot withholds target, in-flight, and verdicts.
-const staleBudgetHtml = renderUsage(subs, {...budget, diagnostics: {stale: true, stale_threshold_s: 900}}, logins);
-const stalePlain = stripTags(staleBudgetHtml);
-assert.match(stalePlain, /Stale routing budget/);
+// A stale budget cannot override a fresh pace reading. The account snapshot has its own age.
+const staleBudgetHtml = show(pace, null, {...budget, diagnostics: {stale: true}});
+assert.match(staleBudgetHtml, /Stale routing budget/);
+assert.match(staleBudgetHtml, /should be 60%/);
+const stalePlain = stripTags(show({...pace, state: 'stale'}));
 assert.match(stalePlain, /reading is stale/);
-assert.doesNotMatch(stalePlain, /should be 60%/);
-assert.doesNotMatch(stalePlain, /2030-01-06T00:00:00Z/);
-
-// F1: an individually stale pool in a fresh budget withholds its own in-flight count and verdict
-// while leaving a fresh peer row intact (both in consolidated rows and budget-only fallback).
-const mixedSubs = {
-  ...subs,
-  providers: [{
-    provider: 'codex', label: 'Codex', accounts: [
-      freshRow('Codex a'),
-      freshRow('Codex b', {
-        pace: {status: 'ok', state: 'deficit', headroom_pct: 0, lasts_to_reset: false, runs_out_at: '2030-01-03T12:00:00Z'},
-      }),
-    ],
-  }],
-};
-const mixedBudget = {
-  diagnostics: {stale: false, stale_threshold_s: 900},
-  unattributed_in_flight: 0,
-  pools: {
-    'codex:a': {
-      status: 'unknown', stale: true, pace_reason: 'reading_stale', used_pct: 36, target_used_pct: 40, in_flight: 3,
-      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-02T12:00:00Z']},
-    },
-    // F2: fresh Codex b with active bound drain plan yielding behind_target despite weekly run-out projection.
-    'codex:b': {
-      status: 'cool', stale: false, verdict: 'too_fast', pace_reason: 'behind_target', used_pct: 36, target_used_pct: 31.4, in_flight: 2,
-      unspent_headroom: {status: 'runs_out', text: 'at this speed used up on 3 Jan 12:00 UTC'},
-      burn_pct_per_hour: 0.3, required_burn_pct_per_hour: 0.6,
-      target_reason: 'plan',
-      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-09T00:00:00Z']},
-    },
-  },
-  api_accounts: {},
-};
-const mixedHtml = renderUsage(mixedSubs, mixedBudget, logins);
+assert.doesNotMatch(stalePlain, /should be 60%|2030-01-06T00:00:00Z/);
+const mixedPace = {...pace, accounts: [
+  {...pace.accounts[0], reading: {status:'stale', age_s: 901}},
+  freshRow('Codex b', 'codex:b', {verdict:'too_fast', target_used_pct: 31.4, burn_pp_per_h: 0.3,
+    required_burn_pp_per_h: 0.6, forecast: 'at this speed used up on 3 Jan 12:00 UTC'}),
+]};
+const mixedHtml = show(mixedPace);
 const rowByAccount = (fragment, acct) => {
   const rows = [...fragment.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(m => stripTags(m[1]));
   return rows.find(r => r.startsWith(acct));
@@ -1889,12 +1906,8 @@ assert.match(freshCodexB, /at this speed used up on 3 Jan 12:00 UTC/);
 assert.match(freshCodexB, /0\.30 pp\/h need 0\.60 pp\/h/);
 assert.match(freshCodexB, /Too fast/);
 
-// Budget-only fallback (when subscriptions snapshot is unavailable) also withholds individually stale pool's in-flight and expiry.
-const fallbackHtml = renderUsage(null, mixedBudget, logins);
-const fallbackCodexA = rowByAccount(fallbackHtml, 'Codex a');
-assert.ok(fallbackCodexA, 'expected Codex a fallback row');
-assert.match(fallbackCodexA, /reading is stale/);
-assert.doesNotMatch(fallbackCodexA, /2030-01-02T12:00:00Z/);
+// A missing pace snapshot cannot revive the previous budget figures.
+assert.doesNotMatch(show(null), /Weekly left/);
 
 // AC-02: renderUsage does not duplicate boxes for accounts already shown in the table, while non-table limits still appear after it.
 const aiLimits = {
@@ -1914,7 +1927,7 @@ const aiLimits = {
     ],
   },
 };
-const withLimitsHtml = renderUsage(mixedSubs, mixedBudget, logins, aiLimits, Date.now());
+const withLimitsHtml = show(mixedPace, aiLimits);
 const [beforeLimits, afterLimits = ''] = withLimitsHtml.split('id="limits-summary"');
 assert.match(beforeLimits, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*ends 2030-02-01/);
 assert.match(beforeLimits, /Google AI plan b[\s\S]*not measured[\s\S]*ends 2030-02-01/);

@@ -33,6 +33,8 @@
 <main id="main" tabindex="-1">
   <section class="wide stacked" id="subs">
     <h2>Limits and subscriptions <a class="more" href="/ai-accounts">Prepaid credits →</a> <span class="age" id="usage-age">Loading…</span></h2>
+    <p id="brief-pace-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-pace-content">Loading…</div>
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
   </section>
@@ -42,7 +44,7 @@
 const {
   escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, table, text, unknown,
   readingState, freshnessCell, subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
-  accountRowsFromSubscriptions, renderAccountTable, tickAccountReadingAges,
+  accountPanel,
 } = Machinery;
 
 const UNIFIED_VERDICT_META = {
@@ -420,17 +422,16 @@ function renderPoolBurn(budget) {
 }
 
 const detailState = {extra: false};
-function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now()) {
+function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now(), pace = null) {
   if (typeof document === "object" && document && typeof document.getElementById === "function") {
     const e = document.getElementById("subs-extra-detail");
     if (e) detailState.extra = Boolean(e.open);
   }
-  const now = Date.now();
-  const model = accountRowsFromSubscriptions(subs, budget, logins, aiAccounts, now, receivedAt);
-  const covered = {
-    pools: new Set(model.rows.map(r => r.pool).filter(Boolean)),
-    creditIds: new Set(model.rows.flatMap(r => [r.pool, ...(r.credits || []).map(c => c.id)]).filter(Boolean)),
-  };
+  const covered = Array.isArray(pace?.accounts) ? {
+    pools: new Set(pace.accounts.map(row => row.pool)),
+    creditIds: new Set((aiAccounts?.credit_pools || []).map(row => row.id)
+      .filter(id => id !== "openrouter:api_credit" && id !== "deepseek:api_credit")),
+  } : null;
   const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
   const notes = [];
   if (!subs) notes.push("Subscription account snapshot unavailable.");
@@ -441,11 +442,18 @@ function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.
   const facts = subs?.sources?.plan_facts, cache = subs?.sources?.usage_cache;
   if (facts?.reason_code) notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
   if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
-  if (model.hidden.length) notes.push(`Hidden, subscription ended: ${model.hidden.join(", ")}.`);
+  const rows = (subs?.providers || []).flatMap(p => p.accounts || []);
+  for (const row of rows) {
+    if (row.reading?.status === "unknown" && row.reading.reason_code) {
+      notes.push(`${labelAccount(row.account)}: ${plainReason(row.reading.reason_code)}.`);
+    }
+  }
+  const ended = rows.filter(r => r.plan?.ended)
+    .map(r => `${labelAccount(r.account)} (ended ${r.plan.ends_on})`);
+  if (ended.length) notes.push(`Hidden, subscription ended: ${ended.join(", ")}.`);
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
 
   const tableHtml = (snapshotStale ? '<p class="warn">Stale routing budget — pool figures withheld until refreshed.</p>' : "")
-    + (model.rows.length ? renderAccountTable(model, now) : unknown("subscription account snapshot unavailable"))
     + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
   const otherLimitsHtml = renderLimitsBlock(aiAccounts, receivedAt, covered);
   const burnHtml = renderPoolBurn(budget);
@@ -476,25 +484,27 @@ function tickLimitAges(now = Date.now()) {
   }
 }
 
+const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"]);
 const PANELS = [
+  accounts,
   {
     id: "usage",
     label: "Subscriptions",
-    urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins", "/api/ai-accounts/v1"],
-    sourceLabels: ["Routing budget", "Sign-in", "Limits"],
+    urls: ["/api/state/routing-budget?include_subscriptions=true", "/api/runtime/logins", accounts.urls[1], accounts.urls[0]],
+    sourceLabels: ["Routing budget", "Sign-in", "Limits", "Pace"],
     withReadings: true,
-    render: (budget, logins, aiAccounts, readings, renderNow) =>
-      renderUsage(budget?.subscriptions, budget, logins, aiAccounts, readings?.[2]?.receivedAt ?? renderNow),
+    render: (budget, logins, aiAccounts, pace, readings, renderNow) =>
+      renderUsage(budget?.subscriptions, budget, logins, aiAccounts, readings?.[2]?.receivedAt ?? renderNow, pace),
     onData: (data, latest) => { latest.logins = data[1]; latest.aiAccounts = data[2]; },
     onError: latest => { latest.logins = null; latest.aiAccounts = null; },
     retry: (budget, logins, aiAccounts) => !budget?.subscriptions || !logins || logins.state === "pending" || !aiAccounts,
-    onTick: (_panel, _latest, _chips, now) => { tickAccountReadingAges(now); tickLimitAges(now); },
+    onTick: (_panel, _latest, _chips, now) => { tickLimitAges(now); },
   },
 ];
 
 const runner = createPanelRunner({
   panels: PANELS,
-  optionalUrls: new Set(["/api/runtime/logins", "/api/ai-accounts/v1"]),
+  optionalUrls: new Set(["/api/runtime/logins", ...accounts.urls]),
   renderChips: latest => subscriptionChips(latest.usage?.subscriptions, latest.logins, "#subs").join(""),
 });
 runner.start();

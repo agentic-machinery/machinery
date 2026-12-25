@@ -127,9 +127,11 @@ const {
   escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, relative, ageSpan, validPct, table, td, text, unknown, chip,
   clockUtc, displayAgent, poolDisplayLabel, ciLabel, fetchJson, snapshotClockStamp, panelFreshness, panelBoundSeconds,
   plainHeadingAge, PLAN_PROBLEMS, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError, taskAccountPool,
-  accountRowsFromBriefPace, renderAccountTable, tickAccountReadingAges,
+  accountPanel, createPanelRunner,
 } = Machinery;
 
+const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"], renderBriefPace);
+const accountRunner = createPanelRunner({panels: [accounts], optionalUrls: new Set([accounts.urls[1]])});
 const BRIEF_URL = "/api/monitor/brief/v1";
 const JOURNAL_24H_URL = "/api/journal?since=24h&limit=100&view=monitor";
 const DEFAULT_JOURNAL_BOUND_S = 60;
@@ -514,24 +516,8 @@ function renderBriefLimits(section, reading = null, now = Date.now()) {
   return staleNote + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
 }
 
-function renderBriefPace(section, reading = null, now = Date.now()) {
-  const st = briefSectionState(section, reading, now);
-  const accounts = Array.isArray(section?.accounts) ? section.accounts : [];
-  const creditPools = Array.isArray(section?.credit_pools) ? section.credit_pools : [];
-  if (!accounts.length && !creditPools.length) {
-    return `<p class="muted">Unknown: ${escapeHtml(plainReason(st.reason) || "no subscription account readings")}.</p>`
-      + sectionMetaFooter(section, st);
-  }
-  const elapsedS = briefElapsedSeconds(reading, now) ?? 0;
-  const sectionStale = st.state === "stale";
-  const staleNote = sectionStale
-    ? '<p class="warn">Stale reading — account numbers withheld until refreshed.</p>'
-    : st.state === "partial"
-    ? `<p class="warn">Partial: ${escapeHtml(plainReason(st.reason) || "some accounts unknown")}.</p>`
-    : "";
-  const model = accountRowsFromBriefPace(section, reading, now, elapsedS);
-  const summary = `<span class="brief-meta">${model.rows.length} active account${model.rows.length === 1 ? "" : "s"} · worst first</span>`;
-  return staleNote + renderAccountTable(model, now) + sectionMetaFooter(section, st, summary);
+function renderBriefPace(section, reading, now, credits, creditReading) {
+  return Machinery.renderPaceTable(section, reading, now, credits, creditReading);
 }
 
 function mergeDeliveredWithJournal(section, reading = null, now = Date.now(), journalState = null) {
@@ -1203,7 +1189,7 @@ function feedOwnerWaits(brief, reading) {
 }
 
 const BRIEF_CONTENT_IDS = [
-  "brief-running-content", "brief-cloud-content", "brief-ended-content", "brief-owner-orders-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
+  "brief-running-content", "brief-cloud-content", "brief-ended-content", "brief-owner-orders-content", "brief-blocked-content", "brief-limits-content", "brief-delivered-content",
   "brief-machinery-content", "repo-status-content",
 ];
 
@@ -1233,7 +1219,6 @@ function paintBrief(now = Date.now(), forceRender = false) {
     ["brief-owner-orders", brief.owner_orders, renderBriefOwnerOrders, null],
     ["brief-blocked", brief.blocked, renderBriefBlocked, null],
     ["brief-limits", brief.running_out, renderBriefLimits, null],
-    ["brief-pace", brief.pace, renderBriefPace, null],
     ["brief-delivered", deliveredData, renderBriefDelivered, jState],
   ];
   for (const [id, data, renderFn, extra] of sections) {
@@ -1245,17 +1230,8 @@ function paintBrief(now = Date.now(), forceRender = false) {
       ageEl.className = badge.cls;
     }
     const prevState = lastSectionStates.get(id);
-    const paceElapsed = id === "brief-pace" ? (briefElapsedSeconds(briefReading, now) ?? 0) : 0;
-    const paceRowMask = id === "brief-pace" && Array.isArray(data?.accounts)
-      ? data.accounts.map(a => (
-          a?.reading?.status === "stale"
-          || (typeof a?.reading?.age_s === "number" && st.boundS !== null && (a.reading.age_s + paceElapsed) > st.boundS)
-        ) ? "1" : "0").join("")
-      : "";
     const stateKey = id === "brief-delivered"
       ? `${st.state}|${deliveredData?.sources?.journal?.state || ""}|${jState?.loading ? "1" : "0"}`
-      : id === "brief-pace"
-      ? `${st.state}|${paceRowMask}`
       : st.state;
     if (forceRender || prevState !== stateKey || !lastRenderedHtml.has(`${id}-content`)) {
       const html = extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now);
@@ -1320,6 +1296,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
 async function refreshBrief() {
   if (briefBusy) return;
   briefBusy = true;
+  const accountRefresh = accountRunner.loadPanel(accounts);
   const retryBtn = document.getElementById("refresh-retry");
   try {
     const reading = await fetchJson(BRIEF_URL);
@@ -1339,7 +1316,7 @@ async function refreshBrief() {
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-owner-orders-status", "Owner orders"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-owner-orders-status", "Owner orders"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
     if (retryBtn) retryBtn.hidden = true;
@@ -1368,7 +1345,7 @@ async function refreshBrief() {
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
     for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
-    for (const ageId of ["brief-running-age", "brief-cloud-age", "brief-ended-age", "brief-owner-orders-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
+    for (const ageId of ["brief-running-age", "brief-cloud-age", "brief-ended-age", "brief-owner-orders-age", "brief-blocked-age", "brief-limits-age", "brief-delivered-age", "repo-status-age"]) {
       const ageEl = document.getElementById(ageId);
       if (ageEl) {
         ageEl.textContent = refused ? "Unavailable" : "Unknown";
@@ -1377,7 +1354,7 @@ async function refreshBrief() {
     }
     const chipsEl = document.getElementById("chips");
     if (chipsEl) chipsEl.innerHTML = "";
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-owner-orders-status", "Owner orders"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-owner-orders-status", "Owner orders"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
     const statusEl = document.getElementById("last-refresh");
@@ -1388,6 +1365,7 @@ async function refreshBrief() {
     if (retryBtn) retryBtn.hidden = refused;
   } finally {
     briefBusy = false;
+    await accountRefresh;
   }
 }
 
@@ -1425,7 +1403,7 @@ function startBrief() {
   setInterval(() => {
     const now = Date.now();
     paintBrief(now);
-    tickAccountReadingAges(now);
+    accounts.onTick(accounts, accountRunner.latest, null, now);
     if (briefReading?.data) void refreshJournal24h(briefReading.data, briefReading, now);
     for (const key of Object.keys(FOLD_PANELS)) paintFoldAge(key, now);
   }, 1000);

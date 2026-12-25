@@ -186,7 +186,7 @@ const {renderBriefPace} = new Function("Machinery",
 const now = Date.parse("2026-12-18T20:00:00Z");
 const page = (status, resets_at) => renderBriefPace({state: "fresh", age_s: 60, bound_s: 900, accounts: [
   {account: "Grok bot", pool: "grok", status: "on_pace", used_pct: 40, target_used_pct: 50, resets_at,
-   forecast: "used 40 %", reading: {status, age_s: 60}}]}, {receivedAt: now}, now);
+   forecast: "used 40 %", reading: {status, age_s: 60}}]}, {receivedAt: now, ageHeader: "0"}, now);
 assert.match(page("fresh", "2026-12-22T08:00:00Z"), /Grok bot<\/strong>[\s\S]*60% left[\s\S]*should be 50%[\s\S]*Tue 22 Dec, 08:00 UTC[\s\S]*in 3 d 12 h/);
 assert.match(page("fresh", "2026-12-18T19:00:00Z"), /passed · awaiting reading/);
 assert.doesNotMatch(page("stale", "2026-12-22T08:00:00Z"), /Tue 22 Dec|60% left/);

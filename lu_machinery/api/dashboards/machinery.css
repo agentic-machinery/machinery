@@ -1613,11 +1613,6 @@ table.acct-table td.acct-name {
   min-width: 112px;
   max-width: 150px;
 }
-table.acct-table .bar {
-  width: 44px;
-  height: 7px;
-  margin-right: 5px;
-}
 .acct-main {
   font-weight: 600;
   white-space: nowrap;

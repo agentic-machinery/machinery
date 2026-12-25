@@ -2243,7 +2243,7 @@ def test_public_projection_does_not_trust_cached_provider_metadata():
 
 
 # Presentation controls (#9869), run against the shipped machinery subscriptions renderer.
-def _render_home_usage(subs, budget=None):
+def _render_home_usage(subs, budget=None, *, pace=None):
     import subprocess
 
     from lu_machinery.common.repo_root import machinery_path
@@ -2259,8 +2259,15 @@ def _render_home_usage(subs, budget=None):
     Date.now = () => Date.parse('2030-01-01T12:00:00Z');
     const renderUsage = new Function('Machinery', body + '\nreturn renderUsage;')(globalThis.Machinery);
     const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-    console.log(renderUsage(input.subs, input.budget));
+    const now = Date.now();
+    const table = Machinery.renderPaceTable(input.pace, {ageHeader: "0", receivedAt: now}, now);
+    console.log(table + renderUsage(input.subs, input.budget));
     """
+    if pace is None:
+        pace = state_router.build_pace_snapshot(
+            now=datetime.fromisoformat(subs.get("generated_at", "2030-01-01T12:00:00Z")), snapshot=subs, logins={},
+            in_flight_by_pool={key: row.get("in_flight") for key, row in (budget or {}).get("pools", {}).items()},
+        )
     result = subprocess.run(
         [
             'node',
@@ -2269,7 +2276,7 @@ def _render_home_usage(subs, budget=None):
             str(machinery_path('api/dashboards/machinery.js')),
             str(machinery_path('api/dashboards/subscriptions.html')),
         ],
-        input=json.dumps({'subs': subs, 'budget': budget}), capture_output=True,
+        input=json.dumps({'subs': subs, 'budget': budget, 'pace': pace}), capture_output=True,
         text=True, check=True, timeout=30,
     )
     return result.stdout
@@ -2349,10 +2356,10 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
         'claude:a': {'status': 'cool', 'verdict': 'ok', 'in_flight': 1, 'target_used_pct': 30.0},
     }
     pool_table = _render_home_usage(payload, {'pools': pools}).split('</table>', 1)[0]
-    assert 'should be 60%' in _home_row(pool_table, 'Codex a')
+    assert 'should be 60%' not in _home_row(pool_table, 'Codex a')
     assert 'data-label="Agents" class="num">0</td>' in _home_row(pool_table, 'Codex b')
     stale = _render_home_usage(payload, {'pools': pools, 'diagnostics': {'stale': True}}).split('</table>', 1)[0]
-    assert 'reading is stale' in _home_row(stale, 'Codex a') and 'should be 60%' not in stale
+    assert _home_row(stale, 'Codex a') == _home_row(pool_table, 'Codex a')
 
 
 @pytest.mark.parametrize('invalid', [None, 'bad', '', True, [], {}, '42', -1, 101],
@@ -2376,9 +2383,13 @@ def test_home_usage_missing_stale_and_unavailable_are_explicit():
     aged = _home_row(_render_home_usage(_home_subs(
         reading={'status': 'fresh', 'read_at': '2030-01-01T11:00:00Z', 'age_s': 3600})), 'Codex a')
     assert '⚠ STALE' in aged and '1 hr old' in aged and 'class="acct-main ok">fresh' not in aged
-    unknown = _home_row(_render_home_usage(_home_subs(
-        reading={'status': 'fresh', 'read_at': '2030-01-01T11:00:00Z', 'age_s': 'bad'})), 'Codex a')
+    malformed = {"bound_s": 900, "state": "partial", "accounts": [{
+        "account": "Codex a", "pool": "codex:a", "used_pct": 30,
+        "reading": {"status": "fresh", "read_at": "2030-01-01T11:00:00Z", "age_s": "bad"},
+    }]}
+    unknown = _home_row(_render_home_usage(_home_subs(), pace=malformed), 'Codex a')
     assert '⚠ unknown' in unknown and 'age unknown' in unknown
+    assert '70% left' not in unknown
     budget = {'agents': {'cursor': {'probe_state': 'NEED_PROBE'}}}
     rendered = _render_home_usage(_home_subs(), budget)
     assert '<td>Cursor Auto</td>' in rendered and '<td>Cursor API</td>' in rendered
@@ -2409,7 +2420,7 @@ def test_home_usage_epoch_reset_matches_iso(timestamp):
 
 def test_home_usage_unsafe_labels_are_escaped():
     unsafe = '"><img src=x onerror=alert(1)>&\''
-    account = _home_account(unsafe, extra_windows=[_weekly(label=unsafe)], breakdown=[{'label': unsafe, 'value': unsafe}],
+    account = _home_account("Codex a", extra_windows=[_weekly(label=unsafe)], breakdown=[{'label': unsafe, 'value': unsafe}],
                             plan={'status': 'ok', 'name': unsafe, 'next_renewal_on': unsafe, 'days_to_renewal': 9},
                             banked_resets={'status': 'ok', 'count': 1, 'items': [{'count': 1, 'kind': unsafe}]})
     subs = _home_subs({'provider': 'x', 'label': unsafe, 'accounts': [account]})
@@ -2710,7 +2721,8 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
     assert failed["weekly"]["status"] == "unknown" and failed["weekly"].get("used_pct") is None
     assert secret not in json.dumps(payload)
     grok_fail_row = _home_row(_render_home_usage(payload), "Grok bot")
-    assert "⚠ NO READING" in grok_fail_row and "grok usage http 503" in grok_fail_row
+    assert "⚠ NO READING" in grok_fail_row
+    assert "grok usage http 503" in _render_home_usage(payload)
 
     cache_entry = {"usage": healthy["record"]}
     pools["Grok+Cursor"] = cache_entry
