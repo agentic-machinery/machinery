@@ -259,8 +259,8 @@ class EventLogLimits:
 
     record_bytes: int = 4 * _KIB
     segment_bytes: int = 16 * _MIB
-    scope_bytes: int = 64 * _MIB  # two scopes: a 128 MiB unified ceiling
-    age_days: int = 14
+    scope_bytes: int = 192 * _MIB  # headroom above a month at the measured 4.7 MB daily peak (#3538)
+    age_days: int = 30  # UTC dates including today
     reserve_fraction: float = 0.10
     reserve_floor_bytes: int = 5 * _GIB
     block_bytes: int = 4 * _KIB  # allocation granularity assumed when estimating what a write consumes
