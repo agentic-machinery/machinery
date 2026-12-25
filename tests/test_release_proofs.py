@@ -1,0 +1,559 @@
+"""Tests and planted-fault proofs for parallel GitHub release proofs (#3593)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from lu_machinery import release_cut, release_proofs
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "release-proof.yml"
+
+COMMIT_SHA = "a" * 40
+PRODUCT_SHA = "b" * 40
+WHEEL_SHA = "c" * 64
+ALT_WHEEL_SHA = "d" * 64
+NONCE = "0123456789abcdef0123456789abcdef"
+BASELINE = "v0.1.151"
+REPO = "agentic-machinery/machinery"
+
+
+def _write_junit(path: Path, cases: list[tuple[str, str, str]]) -> None:
+    """Write minimal JUnit XML. Each item is ``(file_path, test_name, outcome)``."""
+    parts = ['<testsuites><testsuite name="pytest">']
+    for file_path, name, outcome in cases:
+        classname = file_path.removesuffix(".py").replace("/", ".")
+        if outcome == "passed":
+            parts.append(f'<testcase classname="{classname}" name="{name}" file="{file_path}"/>')
+        elif outcome == "skipped":
+            parts.append(f'<testcase classname="{classname}" name="{name}" file="{file_path}"><skipped message="skip"/></testcase>')
+        elif outcome == "failed":
+            parts.append(f'<testcase classname="{classname}" name="{name}" file="{file_path}"><failure message="boom"/></testcase>')
+        elif outcome == "error":
+            parts.append(f'<testcase classname="{classname}" name="{name}" file="{file_path}"><error message="err"/></testcase>')
+    parts.append("</testsuite></testsuites>")
+    path.write_text("".join(parts), encoding="utf-8")
+
+
+def _sample_selection(files: list[str], *, needs_history: bool = False) -> dict[str, Any]:
+    return {
+        "tests": files,
+        "needs_history": needs_history,
+        "marker": "(not atlas_release and not slow and not site_toolchain) and not repo_wide",
+        "targets": 3,
+        "imports": len(files),
+        "reads": 0,
+    }
+
+
+def _make_plan(tmp_path: Path, files: list[str], *, shards: int = 3, history: Sequence[str] = ()) -> dict[str, Any]:
+    product = tmp_path / "product"
+    ci_dir = product / "scripts" / "ci"
+    ci_dir.mkdir(parents=True, exist_ok=True)
+    durations = {f: float(10 * (idx + 1)) for idx, f in enumerate(files)}
+    (ci_dir / "pytest-file-durations.json").write_text(json.dumps(durations), encoding="utf-8")
+    if history:
+        (ci_dir / "history-tests.txt").write_text("\n".join(history) + "\n", encoding="utf-8")
+    return release_proofs.build_shard_plan(
+        selection=_sample_selection(files, needs_history=bool(history)),
+        product_root=product,
+        requested_shards=shards,
+        commit_sha=COMMIT_SHA,
+        baseline_tag=BASELINE,
+        product_commit=PRODUCT_SHA,
+        wheel_sha256=WHEEL_SHA,
+        proof_nonce=NONCE,
+    )
+
+
+def _passing_shard_receipts(tmp_path: Path, plan: dict[str, Any]) -> list[dict[str, Any]]:
+    receipts = []
+    for shard_str, files in plan["shards"].items():
+        shard = int(shard_str)
+        junit = tmp_path / f"junit-{shard}.xml"
+        _write_junit(junit, [(f, "test_ok", "passed") for f in files])
+        receipts.append(
+            release_proofs.build_shard_receipt(
+                plan=plan,
+                shard=shard,
+                junit_path=junit,
+                exit_code=0,
+                elapsed_s=45.0,
+                observed_wheel_sha256=WHEEL_SHA,
+            )
+        )
+    return receipts
+
+
+def test_shard_plan_partitions_exactly_and_pins_history_tests_to_shard_one(tmp_path: Path) -> None:
+    """Defect class: shard planning drops/duplicates a test file or places a history test on a shallow shard."""
+    files = [f"tests/test_mod_{i}.py" for i in range(9)]
+    history = ["tests/test_mod_0.py", "tests/test_mod_5.py"]
+    plan = _make_plan(tmp_path, files, shards=4, history=history)
+
+    assert plan["shard_count"] == 4
+    assert plan["matrix"] == [1, 2, 3, 4]
+    assert plan["needs_history"] is True
+    for h in history:
+        assert h in plan["shards"]["1"]
+    all_assigned = [f for bucket in plan["shards"].values() for f in bucket]
+    assert sorted(all_assigned) == sorted(files)
+    assert len(all_assigned) == len(files)
+    assert all(plan["shards"][str(i)] for i in range(1, 5))
+
+
+def test_planted_fault_mismatched_wheel_sha_stops_shard_and_aggregate(tmp_path: Path) -> None:
+    """Defect class (AC-02 planted fault): wheel tested on a shard differs from the candidate wheel SHA-256."""
+    files = ["tests/test_a.py", "tests/test_b.py"]
+    plan = _make_plan(tmp_path, files, shards=2)
+    receipts = _passing_shard_receipts(tmp_path, plan)
+
+    junit = tmp_path / "junit-tampered.xml"
+    _write_junit(junit, [(plan["shards"]["1"][0], "test_ok", "passed")])
+    tampered = release_proofs.build_shard_receipt(
+        plan=plan,
+        shard=1,
+        junit_path=junit,
+        exit_code=0,
+        elapsed_s=10.0,
+        observed_wheel_sha256=ALT_WHEEL_SHA,
+    )
+    assert tampered["ok"] is False
+    assert "wheel SHA-256 mismatch" in str(tampered["failure_reason"])
+
+    receipt, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan,
+        shard_receipts=[tampered, receipts[1]],
+        repository=REPO,
+        run_id=9001,
+    )
+    assert ok is False
+    assert "wheel_sha256 mismatch" in str(receipt["failure_reason"])
+
+
+def test_planted_fault_failing_product_test_stops_release_with_node_id(tmp_path: Path) -> None:
+    """Defect class (AC-02 planted fault): a failing product test node in one shard is masked or ignored."""
+    files = ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    plan = _make_plan(tmp_path, files, shards=2)
+    receipts = _passing_shard_receipts(tmp_path, plan)
+
+    bad_file = plan["shards"]["2"][0]
+    junit_bad = tmp_path / "junit-fail.xml"
+    _write_junit(junit_bad, [(bad_file, "test_planted_regression", "failed")])
+    bad_shard = release_proofs.build_shard_receipt(
+        plan=plan,
+        shard=2,
+        junit_path=junit_bad,
+        exit_code=1,
+        elapsed_s=12.0,
+        observed_wheel_sha256=WHEEL_SHA,
+    )
+    assert bad_shard["ok"] is False
+    assert bad_shard["failed"] == 1
+    assert any("test_planted_regression" in node for node in bad_shard["failed_nodes"])
+
+    receipt, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan,
+        shard_receipts=[receipts[0], bad_shard],
+        repository=REPO,
+        run_id=9002,
+    )
+    assert ok is False
+    assert receipt["failed"] == 1
+    assert any("test_planted_regression" in node for node in receipt["failed_nodes"])
+
+
+def test_planted_fault_missing_shard_or_dropped_file_fails_verification(tmp_path: Path) -> None:
+    """Defect class: a missing shard receipt or dropped test file silently passes aggregate verification."""
+    files = ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    plan = _make_plan(tmp_path, files, shards=3)
+    receipts = _passing_shard_receipts(tmp_path, plan)
+
+    # Plant fault 1: shard 3 omitted
+    receipt_missing, ok_missing = release_proofs.aggregate_and_verify_receipts(
+        plan=plan,
+        shard_receipts=receipts[:2],
+        repository=REPO,
+        run_id=9003,
+    )
+    assert ok_missing is False
+    assert "missing shard receipt" in str(receipt_missing["failure_reason"])
+
+    # Plant fault 2: shard 2 drops its file
+    dropped = dict(receipts[1])
+    dropped["files"] = []
+    receipt_dropped, ok_dropped = release_proofs.aggregate_and_verify_receipts(
+        plan=plan,
+        shard_receipts=[receipts[0], dropped, receipts[2]],
+        repository=REPO,
+        run_id=9004,
+    )
+    assert ok_dropped is False
+    assert "file coverage mismatch" in str(receipt_dropped["failure_reason"])
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_reason"),
+    [
+        (lambda r: r.update({"wheel_sha256": ALT_WHEEL_SHA}), "wheel_sha256_mismatch"),
+        (lambda r: r.update({"commit_sha": "f" * 40}), "commit_sha_mismatch"),
+        (lambda r: r.update({"product_commit": "e" * 40}), "product_commit_mismatch"),
+        (lambda r: r.update({"proof_nonce": "f" * 32}), "proof_nonce_mismatch"),
+        (lambda r: r.update({"baseline_tag": "v0.1.999"}), "baseline_tag_mismatch"),
+        (lambda r: r.update({"selected_files": ["tests/test_a.py"]}), "selection_mismatch"),
+        (lambda r: r.update({"shards_verified": [1]}), "incomplete_shards"),
+        (lambda r: r.update({"passed": 0}), "zero_passed"),
+    ],
+)
+def test_host_receipt_validation_rejects_every_tampered_binding_field(
+    tmp_path: Path, mutator, expected_reason: str
+) -> None:
+    """Defect class: host accepts a replayed, cross-wheel, partial, or tampered GitHub proof receipt."""
+    files = ["tests/test_a.py", "tests/test_b.py"]
+    plan = _make_plan(tmp_path, files, shards=2)
+    receipt, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan,
+        shard_receipts=_passing_shard_receipts(tmp_path, plan),
+        repository=REPO,
+        run_id=9010,
+    )
+    assert ok is True
+    mutator(receipt)
+    with pytest.raises(release_proofs.GitHubProofFailure) as exc_info:
+        release_proofs.validate_proof_receipt(
+            receipt,
+            repository=REPO,
+            run_id=9010,
+            run_event="workflow_dispatch",
+            run_conclusion="success",
+            expected_commit=COMMIT_SHA,
+            expected_baseline=BASELINE,
+            expected_product_commit=PRODUCT_SHA,
+            expected_wheel_sha256=WHEEL_SHA,
+            expected_nonce=NONCE,
+            expected_files=files,
+        )
+    assert exc_info.value.reason == expected_reason
+
+
+def test_slow_github_queue_falls_back_within_60s_and_cancels_run(tmp_path: Path) -> None:
+    """Defect class (AC-05): a queued/slow GitHub Actions runner stalls the cut past 60s without fallback."""
+    clock = [0.0]
+    cancelled: list[int] = []
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def fake_gh(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            runs = {
+                "workflow_runs": [{
+                    "id": 777,
+                    "event": "workflow_dispatch",
+                    "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                    "status": "queued",
+                    "conclusion": "",
+                    "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/777",
+                    "created_at": "2026-12-25T18:00:00Z",
+                }]
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(runs), "")
+        if cmd[:3] == ["gh", "run", "cancel"]:
+            cancelled.append(int(cmd[3]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    with pytest.raises(release_proofs.GitHubProofFallback) as exc_info:
+        release_proofs.run_github_product_tests(
+            repository=REPO,
+            commit_sha=COMMIT_SHA,
+            baseline_tag=BASELINE,
+            product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA,
+            expected_files=["tests/test_a.py"],
+            work_dir=tmp_path,
+            startup_timeout_s=60.0,
+            poll_interval_s=10.0,
+            run_gh=fake_gh,
+            monotonic=lambda: clock[0],
+            sleep=fake_sleep,
+            utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
+            nonce_factory=lambda: NONCE,
+        )
+    assert exc_info.value.reason == "startup_slow"
+    assert exc_info.value.run_id == 777
+    assert clock[0] == 60.0
+    assert cancelled == [777]
+
+
+def test_github_proof_success_measures_runner_minutes_and_returns_result(tmp_path: Path) -> None:
+    """Defect class (AC-06): runner-minutes or verified receipt facts are dropped on a passing GitHub proof."""
+    files = ["tests/test_a.py", "tests/test_b.py"]
+    plan = _make_plan(tmp_path, files, shards=2)
+    receipt, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan,
+        shard_receipts=_passing_shard_receipts(tmp_path, plan),
+        repository=REPO,
+        run_id=888,
+    )
+    assert ok is True
+    clock = [0.0]
+
+    def fake_gh(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            clock[0] += 8.0
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "workflow_runs": [{
+                        "id": 888,
+                        "event": "workflow_dispatch",
+                        "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                        "status": "in_progress",
+                        "conclusion": "",
+                        "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/888",
+                        "created_at": "2026-12-25T18:00:00Z",
+                    }]
+                }),
+                "",
+            )
+        if cmd[:3] == ["gh", "run", "view"]:
+            clock[0] += 75.0
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "status": "completed",
+                    "conclusion": "success",
+                    "event": "workflow_dispatch",
+                    "url": "https://github.com/agentic-machinery/machinery/actions/runs/888",
+                    "jobs": [
+                        {"name": "prepare", "startedAt": "2026-12-25T18:00:10Z", "completedAt": "2026-12-25T18:00:50Z"},
+                        {"name": "shard 1", "startedAt": "2026-12-25T18:00:55Z", "completedAt": "2026-12-25T18:02:10Z"},
+                        {"name": "shard 2", "startedAt": "2026-12-25T18:00:55Z", "completedAt": "2026-12-25T18:02:05Z"},
+                        {"name": "verify", "startedAt": "2026-12-25T18:02:12Z", "completedAt": "2026-12-25T18:02:25Z"},
+                    ],
+                }),
+                "",
+            )
+        if cmd[:3] == ["gh", "run", "download"]:
+            out_dir = Path(cmd[cmd.index("--dir") + 1])
+            (out_dir / "release-proof-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    res = release_proofs.run_github_product_tests(
+        repository=REPO,
+        commit_sha=COMMIT_SHA,
+        baseline_tag=BASELINE,
+        product_commit=PRODUCT_SHA,
+        wheel_sha256=WHEEL_SHA,
+        expected_files=files,
+        work_dir=tmp_path,
+        run_gh=fake_gh,
+        monotonic=lambda: clock[0],
+        sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+        utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
+        nonce_factory=lambda: NONCE,
+    )
+    assert res.run_id == 888
+    assert res.passed_cases == 2
+    assert res.shards == 2
+    # prepare (40s -> 1m) + shard 1 (75s -> 2m) + shard 2 (70s -> 2m) + verify (13s -> 1m) = 6 runner-min
+    assert res.runner_minutes == 6
+    assert "GitHub run 888" in res.summary()
+    assert "6 free runner-min" in res.summary()
+
+
+def test_cut_affected_product_tests_uses_github_and_never_falls_back_on_test_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: Cut falls back to local tests on a real GitHub test failure, or ignores fallback on GitHub outage."""
+    work = tmp_path / "work"
+    work.mkdir()
+    product = work / "product"
+    product.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(product)], check=True)
+    subprocess.run(["git", "-C", str(product), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(product), "config", "user.email", "test@example.invalid"], check=True)
+    (product / "tests").mkdir()
+    (product / "tests/test_one.py").write_text("from lu_machinery.common import test_slots\ndef test_ok(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(product), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(product), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "init"], check=True)
+    wheel = work / "lu_machinery-0.1.153-py3-none-any.whl"
+    wheel.write_bytes(b"candidate-wheel-bytes")
+
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(release_cut.Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+
+    cut = release_cut.Cut(
+        work=work,
+        dry_run=True,
+        machinery_remote="https://github.com/agentic-machinery/machinery.git",
+        product_remote="https://github.com/learn-ukrainian/learn-ukrainian.github.io.git",
+        machinery_repo=REPO,
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"),
+        primary=tmp_path,
+        alert=False,
+        x_agent="agy/test",
+        head=COMMIT_SHA,
+        baseline="0.1.152",
+        product_tests_mode="auto",
+    )
+
+    sandbox_called = [False]
+    monkeypatch.setattr(cut, "_sandboxed", lambda *a, **kw: sandbox_called.__setitem__(0, True))
+
+    # Case 1: real GitHub test failure MUST raise CutError and MUST NOT fall back to local sandbox.
+    def fail_test(**_kwargs):
+        raise release_proofs.GitHubProofFailure(
+            "planted failure: tests/test_one.py::test_ok",
+            reason="proof_failed",
+            run_id=501,
+            failed_nodes=("tests/test_one.py::test_ok",),
+        )
+
+    monkeypatch.setattr(release_proofs, "run_github_product_tests", fail_test)
+    with pytest.raises(release_cut.CutError, match=r"tests/test_one\.py::test_ok"):
+        cut.affected_product_tests(Path("/usr/bin/python3"), product, wheel)
+    assert sandbox_called[0] is False
+
+    # Case 2: GitHub slow/unavailable fallback in auto mode falls back cleanly to local sandbox.
+    def slow_github(**_kwargs):
+        raise release_proofs.GitHubProofFallback("GitHub stayed queued past 60s", reason="startup_slow", run_id=502)
+
+    monkeypatch.setattr(release_proofs, "run_github_product_tests", slow_github)
+    monkeypatch.setattr(cut, "_consumer_interpreter", lambda py, *_a, **_kw: py)
+    monkeypatch.setattr(cut, "refresh_adopt_snapshot", lambda *_: None)
+
+    def local_sandbox(argv, **_kwargs):
+        sandbox_called[0] = True
+        _write_junit(work / "product-affected.xml", [("tests/test_one.py", "test_ok", "passed")])
+        return subprocess.CompletedProcess([str(x) for x in argv], 0, "", "")
+
+    monkeypatch.setattr(cut, "_sandboxed", local_sandbox)
+    summary = cut.affected_product_tests(Path("/usr/bin/python3"), product, wheel)
+    assert sandbox_called[0] is True
+    assert summary == "1 file(s), 1 case(s) passed with the candidate"
+
+    # Case 3: explicit --product-tests=github refuses fallback when GitHub is unavailable.
+    cut.product_tests_mode = "github"
+    sandbox_called[0] = False
+    with pytest.raises(release_cut.CutError, match="disables local fallback"):
+        cut.affected_product_tests(Path("/usr/bin/python3"), product, wheel)
+    assert sandbox_called[0] is False
+
+
+def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check() -> None:
+    """Defect class: release-proof.yml grants write permissions, exposes unverified wheels, or uses unpinned actions."""
+    data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert data["permissions"] == {}
+    triggers = data.get("on", data.get(True))
+    assert list(triggers.keys()) == ["workflow_dispatch"]
+    jobs = data["jobs"]
+    assert set(jobs.keys()) == {"prepare", "product-tests", "verify"}
+    for job_name, job in jobs.items():
+        assert job.get("permissions") == {"contents": "read"}, job_name
+        assert job.get("runs-on") == "ubuntu-26.04", job_name
+        for step in job["steps"]:
+            uses = step.get("uses")
+            if isinstance(uses, str) and not uses.startswith("./"):
+                assert "@" in uses and len(uses.split("@", 1)[1]) == 40, f"unpinned action in {job_name}: {uses}"
+
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "SOURCE_DATE_EPOCH" in text
+    assert "actual_sha256" in text and "EXPECTED_SHA256" in text
+    assert "retention-days: 1" in text
+    assert "persist-credentials: false" in text
+
+
+def test_cut_build_passes_commit_epoch_source_date_epoch_for_reproducible_wheels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: Cut.build omits SOURCE_DATE_EPOCH, making local and GitHub wheels have different SHA-256."""
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.invalid"], check=True)
+    (seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.153"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    commit_env = {
+        **os.environ,
+        "GIT_AUTHOR_DATE": "1798224068 +0000",
+        "GIT_COMMITTER_DATE": "1798224068 +0000",
+    }
+    subprocess.run(
+        ["git", "-C", str(seed), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "seed"],
+        check=True,
+        env=commit_env,
+    )
+    head = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "home").mkdir()
+    (work / "tmp").mkdir()
+    subprocess.run(["git", "clone", "--quiet", str(seed), str(work / "machinery")], check=True)
+
+    captured_env: dict[str, str] = {}
+    real_run = release_cut.Cut.run
+
+    def fake_run(self_cut, argv, **kwargs):
+        cmd = [str(x) for x in argv]
+        if "export" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "build==1.6.1 --hash=sha256:" + "0" * 64 + "\n", "")
+        if len(cmd) >= 4 and cmd[1:4] == ["-I", "-m", "venv"]:
+            venv_dir = Path(cmd[4])
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            py = venv_dir / "bin" / "python"
+            py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            py.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if len(cmd) >= 5 and cmd[1:5] == ["-I", "-m", "pip", "install"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if len(cmd) >= 4 and cmd[1:4] == ["-I", "-m", "build"]:
+            captured_env.update(kwargs.get("env") or {})
+            dist = Path(cmd[cmd.index("--outdir") + 1])
+            (dist / "lu_machinery-0.1.153-py3-none-any.whl").write_bytes(b"wheel")
+            (dist / "lu_machinery-0.1.153.tar.gz").write_bytes(b"sdist")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(self_cut, argv, **kwargs)
+
+    monkeypatch.setattr(release_cut.Cut, "run", fake_run)
+    cut = release_cut.Cut(
+        work=work,
+        dry_run=True,
+        machinery_remote="",
+        product_remote="",
+        machinery_repo=REPO,
+        product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"),
+        primary=tmp_path,
+        alert=False,
+        x_agent="agy/test",
+        head=head,
+    )
+    cut.uv = Path("/usr/bin/uv")
+    files = cut.build("0.1.153")
+    assert captured_env.get("SOURCE_DATE_EPOCH") == "1798224068"
+    assert captured_env.get("PYTHONHASHSEED") == "0"
+    assert hashlib.sha256(files["wheel"].read_bytes()).hexdigest() in files["sums"].read_text(encoding="utf-8")

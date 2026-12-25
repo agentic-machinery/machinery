@@ -49,7 +49,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
-from lu_machinery import host_context
+from lu_machinery import host_context, release_proofs
 from lu_machinery.common import json_depth, task_scratch, test_slots
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import (
@@ -2529,6 +2529,10 @@ class Cut:
     scheduled: bool = False
     now: dt.datetime | None = None
     windows: tuple[tuple[int, int], ...] = SCHEDULED_RELEASE_WINDOWS_UTC
+    product_tests_mode: Literal["auto", "github", "local"] = "auto"
+    github_proof_shards: int = release_proofs.DEFAULT_SHARDS
+    github_startup_timeout_s: float = release_proofs.STARTUP_TIMEOUT_S
+    github_workflow_ref: str = "main"
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
@@ -3059,8 +3063,12 @@ class Cut:
         self.run([build_python, "-I", "-m", "pip", "install", "--no-cache-dir",
                   "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary=:all:",
                   "--no-deps", "--requirement", pins], env=self.scratch_env())
+        commit_epoch = self.git(self.work / "machinery", "show", "-s", "--format=%ct", self.head)
+        if not commit_epoch.isdigit():
+            raise CutError(f"cannot determine commit timestamp for {self.head}: {commit_epoch!r}")
         self.run([build_python, "-I", "-m", "build", "--sdist", "--wheel", "--no-isolation",
-                  "--outdir", dist, src], env=self.scratch_env())
+                  "--outdir", dist, src],
+                 env=self.scratch_env(SOURCE_DATE_EPOCH=commit_epoch, PYTHONHASHSEED="0", LC_ALL="C.UTF-8"))
         files = {"wheel": dist / f"lu_machinery-{built_version}-py3-none-any.whl",
                  "sdist": dist / f"lu_machinery-{built_version}.tar.gz"}
         if sorted(path.name for path in dist.iterdir()) != sorted(path.name for path in files.values()):
@@ -3543,6 +3551,42 @@ class Cut:
                  f"({reads}) {len(targets)} changed wheel file(s) since v{self.baseline}")
         if not selected:
             return f"no product test imports or reads the {len(targets)} changed wheel file(s)"
+        use_github = self.product_tests_mode == "github" or (
+            self.product_tests_mode == "auto"
+            and release_proofs.is_github_remote(self.machinery_remote)
+            and release_proofs.is_github_remote(self.product_remote)
+        )
+        if use_github:
+            if not wheel.is_file():
+                raise CutError(f"candidate wheel missing before GitHub proof: {wheel}")
+            wheel_sha = sha256(wheel)
+            product_head = self.git(product, "rev-parse", "HEAD")
+            try:
+                proof = release_proofs.run_github_product_tests(
+                    repository=self.machinery_repo,
+                    commit_sha=self.head,
+                    baseline_tag=f"v{self.baseline}",
+                    product_commit=product_head,
+                    wheel_sha256=wheel_sha,
+                    expected_files=selected,
+                    work_dir=self.work,
+                    workflow_ref=self.github_workflow_ref,
+                    shards=self.github_proof_shards,
+                    startup_timeout_s=self.github_startup_timeout_s,
+                    say=self.say,
+                )
+            except release_proofs.GitHubProofFailure as exc:
+                raise CutError(str(exc)) from exc
+            except release_proofs.GitHubProofFallback as exc:
+                if self.product_tests_mode == "github":
+                    raise CutError(
+                        f"product tests on GitHub unavailable ({exc}); --product-tests=github disables local fallback"
+                    ) from exc
+                self.say(f"product tests on GitHub unavailable ({exc}); falling back to local sandboxed run")
+            else:
+                summary = proof.summary()
+                self.say(f"product tests the release changes: {summary}")
+                return summary
         if _needs_product_history(product, selected):
             self.say("selected product tests need Git history; unshallowing the product checkout")
             # Fetch main's history without moving the checkout or its origin/main snapshot.
@@ -5311,6 +5355,16 @@ def _utc_windows_value(value: str) -> tuple[tuple[int, int], ...]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _github_shards_value(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected integer in 1..{release_proofs.MAX_SHARDS}, got {value!r}") from exc
+    if not 1 <= parsed <= release_proofs.MAX_SHARDS:
+        raise argparse.ArgumentTypeError(f"expected integer in 1..{release_proofs.MAX_SHARDS}, got {parsed}")
+    return parsed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.release_cut",
@@ -5357,6 +5411,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                                  help="Optional ISO-8601 UTC timestamp override for scheduled window evaluation")
             command.add_argument("--windows-utc", type=_utc_windows_value, default=SCHEDULED_RELEASE_WINDOWS_UTC,
                                  help="Optional comma-separated HH:MM UTC window starts for --scheduled (default: 04:00,17:00)")
+            command.add_argument("--product-tests", choices=release_proofs.PRODUCT_TESTS_MODES, default="auto",
+                                 help="Where to run affected product tests: auto (GitHub with 60s local fallback), github (no fallback), or local")
+            command.add_argument("--github-shards", type=_github_shards_value, default=release_proofs.DEFAULT_SHARDS,
+                                 help=f"Parallel shards for GitHub release-proof.yml (1..{release_proofs.MAX_SHARDS}, default: {release_proofs.DEFAULT_SHARDS})")
         elif name == "post-release":
             command.add_argument(
                 "--product-commit",
@@ -5847,7 +5905,9 @@ def _run(args: argparse.Namespace) -> int:
                   machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue,
                   scheduled=bool(getattr(args, "scheduled", False)),
                   now=getattr(args, "now", None),
-                  windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC))
+                  windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC),
+                  product_tests_mode=getattr(args, "product_tests", "auto"),
+                  github_proof_shards=getattr(args, "github_shards", release_proofs.DEFAULT_SHARDS))
         cut.say(f"work directory {work}")
         name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
         if name and email:

@@ -427,8 +427,10 @@ does these steps in order:
    (`uv export --locked --quiet --format requirements.txt --no-emit-project --only-group build --no-python-downloads`),
    install those wheels into a scratch `build-venv` with
    `pip install --require-hashes --only-binary=:all: --no-deps`, then run
-   `python -I -m build --sdist --wheel --no-isolation`. It writes `SHA256SUMS`
-   for the wheel and sdist.
+   `python -I -m build --sdist --wheel --no-isolation` with `SOURCE_DATE_EPOCH`
+   set to `$SHA`'s commit timestamp, `PYTHONHASHSEED=0`, `LC_ALL=C.UTF-8`, and
+   `umask 022` so the built wheel is bit-for-bit reproducible across the release
+   host and GitHub Actions runners. It writes `SHA256SUMS` for the wheel and sdist.
 4. **Wheelhouse and consumer lock.** The wheelhouse is the wheel plus
    `pip download --require-hashes --only-binary=:all: --no-deps -r <export>`,
    where `<export>` is the runtime closure above, exported from `uv.lock` at
@@ -476,7 +478,27 @@ does these steps in order:
    are not selected: the product's root conftest imports the package, so that
    tier is the whole suite, which the adopt PR's product CI runs.
 
-   The selected files run as product CI runs them. The checkout is a primary
+   The selected files run by default (`--product-tests auto`) in parallel shards
+   on GitHub's free standard `ubuntu-26.04` runners via
+   `.github/workflows/release-proof.yml` (`lu_machinery/release_proofs.py`),
+   with automatic fallback to the local sandboxed run below when GitHub cannot
+   start the run within 60 seconds (`--product-tests local` forces local;
+   `--product-tests github` disables fallback). Nothing is tagged or published
+   before the proof passes: the workflow rebuilds the wheel deterministically
+   from public `$SHA` using `SOURCE_DATE_EPOCH` and fails closed unless its
+   SHA-256 equals the local candidate wheel's SHA-256, shares it only inside
+   the run via a 1-day authenticated Actions artifact (`permissions: {}`,
+   job-level `contents: read` only, zero secrets), verifies the wheel digest on
+   every shard, and aggregates every shard's JUnit outcome into
+   `release-proof-receipt.json`. `release_cut` verifies the receipt's run ID,
+   `workflow_dispatch` event, commit SHA, baseline tag, product commit, wheel
+   SHA-256, random proof nonce, exact selected file set, and zero failures, and
+   records the run ID and free runner-minutes in the Acceptance notes. A real
+   test failure, wheel mismatch, missing shard, or receipt mismatch stops the
+   cut immediately and never falls back.
+
+   When falling back locally (or with `--product-tests local`), the selected
+   files run as product CI runs them. The checkout is a primary
    checkout with the adoption snapshot of step 8 measured from the candidate.
    The candidate wheelhouse is installed offline into its `.venv`, with the
    `.pth` overlay of step 8's collection, so the candidate comes first and
