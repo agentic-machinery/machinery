@@ -605,8 +605,8 @@ def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> N
 
 @pytest.mark.parametrize(("a", "b", "default", "chosen"), [
     pytest.param((-0.55, 48, 50.0), (-0.10, 48, 50.0), "a", "b", id="both-ahead-least-ahead-wins"),
-    pytest.param((-0.10, 48, 50.0), (-0.55, 30, 10.0), "b", "a", id="least-ahead-beats-reset-room-and-default"),
-    pytest.param((-0.20, 30, 10.0), (0.30, 48, 50.0), "a", "b", id="behind-beats-ahead"),
+    pytest.param((-0.10, 48, 50.0), (-0.55, 30, 10.0), "b", "b", id="earliest-reset-beats-deficit"),
+    pytest.param((-0.20, 30, 10.0), (0.30, 48, 50.0), "a", "a", id="earliest-reset-beats-behind"),
     pytest.param((-0.20, 48, 10.0), (-0.20, 2, 50.0), "a", "b", id="tie-earliest-reset"),
     pytest.param((-0.20, 48, 50.0), (-0.20, 48, 10.0), "a", "b", id="tie-most-room"),
     pytest.param((-0.20, 48, 50.0), (-0.20, 48, 50.0), "b", "b", id="full-tie-keeps-default"),
@@ -1152,13 +1152,13 @@ def test_weekly_order_comes_before_pool_order_and_two_start_cap(tmp_path):
              for p, h in [("agy:gemini", 5), ("codex:a", 60), ("codex:b", 80)]}
     pools["codex:b"]["pace_deficit_pct_per_hour"] = 0.6
     preview = _cycle(tmp_path, pools, pytest.fail, now, dry_run=True)
-    assert [r["pool"] for r in preview["dispatches"]] == ["codex:b", "agy:gemini"]
+    assert [r["pool"] for r in preview["dispatches"]] == ["codex:a", "agy:gemini"]
     assert aw.load_queue(state) == [first, second, last] and not (state / "account_watch_state.json").exists()
     calls = []
     actual = _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
     assert [r["item_id"] for r in actual["dispatches"]] == [first["item_id"], second["item_id"]]
     assert len(calls) == 2 and aw.load_queue(state) == [last]
-    assert _state(tmp_path)["dispatches"]["codex:b"]["load_per_cpu"] == 0.4
+    assert _state(tmp_path)["dispatches"]["codex:a"]["load_per_cpu"] == 0.4
 
 
 @pytest.mark.parametrize("other", ["site/src/components/button", "site/src/components", "site/src",
@@ -1487,3 +1487,73 @@ def test_timeout_stdout_keeps_nonce_but_never_copies_stderr(tmp_path, monkeypatc
     state = _state(tmp_path)
     assert state["dispatches"]["codex:a"]["run_nonce"] == "d" * 32
     assert "private-error" not in json.dumps([result, state])
+
+
+def test_verdict_change_sends_one_message_per_transition(tmp_path):
+    """Defect class (#3584): a verdict change to too_slow, too_fast, or unknown fails to notify the seat once,
+    or spams repeated notices while the verdict stays unchanged."""
+    now = dt.datetime(2026, 12, 25, 17, 39, tzinfo=dt.UTC)
+    sent: list[tuple[str, str, str]] = []
+
+    def capture(recipient: str, body: str, key: str) -> bool:
+        sent.append((recipient, body, key))
+        return True
+
+    def run(row: dict[str, Any]) -> dict[str, Any]:
+        return aw.tick(
+            budget={"generated_at": now.isoformat().replace("+00:00", "Z"), "pools": {"claude:b": row}},
+            config=subscriptions.read_pace_config(),
+            history_path=tmp_path / "absent.jsonl",
+            state_dir=tmp_path / "state",
+            now=now,
+            dispatch_fn=pytest.fail,
+            notify_fn=capture,
+            coordinators=["claude-cto"],
+        )
+
+    base = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=1.05)  # ok (~2% left)
+    run(base)
+    assert not [n for n in sent if "verdict changed" in n[1]]
+
+    # Transition ok -> too_slow (31% would expire): sends exactly one message.
+    slow = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=0.67)
+    r1 = run(slow)
+    verdict_msgs = [n for n in sent if "verdict changed" in n[1]]
+    assert len(verdict_msgs) == 1
+    assert "claude:b verdict changed to too slow (31% would expire" in verdict_msgs[0][1]
+    assert any(n["kind"] == "waste" for n in r1["notices_sent"])
+
+    # Unchanged too_slow on next tick: sends no duplicate message.
+    r2 = run(slow)
+    assert len([n for n in sent if "verdict changed" in n[1]]) == 1
+    assert not any(n["kind"] == "waste" for n in r2["notices_sent"])
+
+    # F1 regression: hitting 5-hour session cap sets routing status=near_cap and burn_pct_per_hour=None
+    # while burn_3h_pct_per_hour stays 0.67 — verdict stays too_slow with zero false unknown transitions.
+    session_limited = {
+        **slow,
+        "status": "near_cap",
+        "pace_reason": "session_used_up",
+        "burn_pct_per_hour": None,
+        "burn_3h_pct_per_hour": 0.67,
+    }
+    run(session_limited)
+    run(slow)
+    assert len([n for n in sent if "verdict changed" in n[1]]) == 1
+
+    # Transition too_slow -> too_fast: sends one new message.
+    fast = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=4.0)
+    run(fast)
+    verdict_msgs = [n for n in sent if "verdict changed" in n[1]]
+    assert len(verdict_msgs) == 2
+    assert "claude:b verdict changed to too fast" in verdict_msgs[1][1]
+
+    # Transition too_fast -> ok -> unknown: ok sends nothing, unknown sends one message.
+    run(base)
+    assert len([n for n in sent if "verdict changed" in n[1]]) == 2
+    unknown_row = {**base, "stale": True, "status": "unknown"}
+    run(unknown_row)
+    verdict_msgs = [n for n in sent if "verdict changed" in n[1]]
+    assert len(verdict_msgs) == 3
+    assert "claude:b verdict changed to unknown" in verdict_msgs[2][1]
+
