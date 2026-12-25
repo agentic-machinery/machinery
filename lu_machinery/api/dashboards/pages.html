@@ -238,9 +238,10 @@ function differenceText(step, steps = []) {
   const status = statusOf(step);
   if (status === "accepted_without_step") return acceptedException(step);
   if (status === "done") {
-    return step.plan_version?.status === "older_plan_valid"
-      ? "Done under an older plan. The plan has changed since, but this step still counts."
-      : "None. It was done, and there is a proof.";
+    const version = object(step.plan_version)?.status;
+    if (version === "current") return "None. It was done under today's plan, and there is a proof.";
+    return version === "older_plan_valid" ? "Done under an older plan. The plan has changed since, but this step still counts."
+      : "It was done, and there is a proof. The record does not name the version of the plan, so it is not known whether the plan has changed since.";
   }
   if (status === "next") return "Not done yet. Every step before it is done.";
   if (status === "not yet") {
@@ -254,23 +255,29 @@ function differenceText(step, steps = []) {
 }
 
 const publicSite = page => object(object(page.places)?.public_site);
-const isPublic = page => (publicSite(page) ? publicSite(page).public === true : page.published === true);
+// Only a recorded look at the site makes a page public. "Published" in our files is an intention.
+const isPublic = page => publicSite(page)?.public === true;
 const placeState = (page, place) => object(object(page.places)?.[place])?.state ?? null;
 const mergedNotPublic = page => object(page.places)?.merged_not_public === true;
 const openSteps = page => list(page.steps).filter(step => !settled(step));
 const isComplete = page => list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
+const isAccepted = step => step?.status === "accepted_without_step";
+const completeText = page => (list(page.steps).some(isAccepted) ? "Every step is done or was accepted without being done." : "Every step is done.");
 const isWorking = page => object(page.next_action)?.in_progress === true;
 
 function startText(action) {
-  if (action.in_progress === true) return "Somebody is working on this page now, so nothing new starts.";
-  if (action.needs_decision === true) return `It needs a decision. ${DECISIONS[action.decision_reason] || "The records do not say which one."}`;
+  const working = action.in_progress === true ? "Somebody is working on this page now, so nothing new starts." : "";
+  if (action.needs_decision === true) {
+    return `It needs a decision. ${DECISIONS[action.decision_reason] || "The records do not say which one."}${working && ` ${working}`}`;
+  }
+  if (working) return working;
   return action.starts_by_itself === true ? "It starts by itself." : "It is not known whether it starts by itself.";
 }
 
 function nextText(page) {
   const action = object(page.next_action);
   if (!action) {
-    return isComplete(page) ? "Nothing. Every step is done."
+    return isComplete(page) ? `Nothing. ${completeText(page)}`
       : "Not known. The records do not name a next step.";
   }
   const step = list(page.steps).find(item => item.id === action.step_id);
@@ -281,7 +288,7 @@ function nextText(page) {
 const GROUPS = [
   ["decision", "Waiting for a decision", page => object(page.next_action)?.needs_decision === true],
   ["public", "Public, but not every step is done", page => isPublic(page) && !isComplete(page)],
-  ["hidden", "Ready in our files, but not public", page => mergedNotPublic(page)],
+  ["hidden", "Ready in our files, but not confirmed as public", page => mergedNotPublic(page)],
   ["complete", "Complete", isComplete],
   ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
   ["making", "Being made", () => true],
@@ -293,8 +300,8 @@ const STATES = [
   ["", "All pages", () => true],
   ["decision", "Waiting for a decision", GROUPS[0][2]],
   ["open", "Public, but not every step is done", GROUPS[1][2]],
-  ["hidden", "Merged, but not public", mergedNotPublic],
-  ["unplanned", "Public, but not in the plan", page => page.plan_status === "unplanned_public"],
+  ["hidden", "Merged, but not confirmed as public", mergedNotPublic],
+  ["unplanned", "Public or meant to be, but not in the plan", page => page.plan_status === "unplanned_public"],
   ["making", "Being made", page => groupOf(page) === "making"],
   ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
   ["older", "Done under an older plan", page => list(page.older_plan_steps).length > 0],
@@ -303,13 +310,17 @@ const STATES = [
   ["complete", "Complete", isComplete],
 ];
 
+const MERGED = {
+  stale: "Newer version merged, not confirmed as public", not_public: "Merged, but not public", not_confirmed: "Merged, but nobody has recorded that it is public",
+};
+
 // The tags name what the group heading does not already say.
 function tags(page) {
   const out = [];
   if (isWorking(page)) out.push("Work is going on now");
   if (page.plan_status === "unplanned_public") out.push("Not in the plan");
   if (page.plan_status === "planned_without_files") out.push("No files yet");
-  if (mergedNotPublic(page)) out.push(placeState(page, "public_site") === "stale" ? "Newer version merged, not public yet" : "Merged, but not public");
+  if (mergedNotPublic(page)) out.push(MERGED[placeState(page, "public_site")] || "Merged, but not known whether it is public");
   if (list(page.older_plan_steps).length) out.push("Done under an older plan");
   if (list(page.accepted_exception_steps).length) out.push("Accepted without a step");
   return out.map(tag => ` <span class="pl-tag">${escapeHtml(tag)}</span>`).join("");
@@ -326,18 +337,20 @@ const pageAddress = page => `/pages?page=${encodeURIComponent(page.kind)}/${enco
 
 function reasonLine(page) {
   if (page.plan_status === "unplanned_public") {
-    const decide = page.next_action?.decision_reason === "unplanned_public_page" && !isWorking(page);
-    return `The page is public, but the plan does not name it. ${decide ? DECISIONS.unplanned_public_page : `Next: ${nextText(page)}`}`;
+    const decide = page.next_action?.decision_reason === "unplanned_public_page";
+    const where = isPublic(page) ? "The page is public" : "Our files say that the page is public, but nobody has recorded a look at it";
+    return `${where}${isPublic(page) ? ", but" : ". Also,"} the plan does not name it. ${decide ? DECISIONS.unplanned_public_page : `Next: ${nextText(page)}`}`;
   }
   if (page.plan_status === "planned_without_files") return `The plan names it, but it has no files yet. First: ${nextText(page)}`;
-  return isComplete(page) ? "Every step is done." : `Next: ${nextText(page)}`;
+  return isComplete(page) ? completeText(page) : `Next: ${nextText(page)}`;
 }
 
 function renderRow(page) {
   const steps = list(page.steps);
-  const done = steps.filter(settled).length;
-  const cells = done && steps.length
-    ? `<div class="pl-cells" role="img" aria-label="${done} of ${steps.length} steps are done">${steps.map(mark).join("")}</div>` : "";
+  const accepted = steps.filter(isAccepted).length, done = steps.filter(settled).length - accepted;
+  const label = `${done} of ${steps.length} steps are done${accepted ? `, ${accepted} accepted without being done` : ""}`;
+  const cells = done + accepted
+    ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : "";
   return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
     + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
     + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
@@ -369,7 +382,9 @@ function renderList(data, filter, opened = new Set()) {
     const all = opened.has(id) || pages.length <= ROWS_PER_GROUP;
     const button = pages.length <= ROWS_PER_GROUP ? ""
       : `<p><button type="button" class="retry" id="group-${id}" data-group="${id}" aria-expanded="${all}">${all ? `Show the first ${ROWS_PER_GROUP}` : `Show all ${pages.length}`}</button></p>`;
-    return `<h3 class="pl-group">${label} (${pages.length})</h3><ul class="pl-rows">${pages.slice(0, all ? undefined : ROWS_PER_GROUP).map(renderRow).join("")}</ul>${button}`;
+    // Without a button the heading has its id, so a refresh that takes the button away moves the focus here.
+    const heading = button ? "" : ` id="group-${id}" tabindex="-1"`;
+    return `<h3 class="pl-group"${heading}>${label} (${pages.length})</h3><ul class="pl-rows">${pages.slice(0, all ? undefined : ROWS_PER_GROUP).map(renderRow).join("")}</ul>${button}`;
   }).join("");
 }
 
@@ -566,7 +581,7 @@ function renderPlan(data) {
   const link = (kind, state, value) => (Number.isSafeInteger(value) && value > 0
     ? td(`<a href="/pages?kind=${encodeURIComponent(kind.kind)}&amp;state=${state}">${value}</a>`) : text(value ?? "not known"));
   return "<p>The plan, our files and the public site can differ. This table counts where they do.</p>"
-    + table(["Kind", "Pages in the plan", "No files yet", "Public, but not in the plan", "Merged, but not public"], kinds.map(kind => {
+    + table(["Kind", "Pages in the plan", "No files yet", "Public or meant to be, but not in the plan", "Merged, but not confirmed as public"], kinds.map(kind => {
       const plan = object(kind.plan_comparison) || {};
       const known = plan.plan_list_available === true;
       return [
@@ -658,6 +673,7 @@ function boot() {
   const element = id => document.getElementById(id);
   useRepository(element("pages").dataset.repository);
   let last = null;   // the last good answer; it stays on the page when a later call fails
+  let failure = null;   // why the newest call gave nothing; it stays until a call succeeds
   let held = null;   // the list is large and collected every few minutes: a young answer is used again without a call
 
   element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
@@ -686,7 +702,7 @@ function boot() {
   function repaint() {
     if (!last) return;
     paintFilters(last.data);
-    replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened));
+    replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened, failure));
   }
 
   const runner = createPanelRunner({
@@ -704,14 +720,15 @@ function boot() {
       urls: [sourceUrl(address)],
       withReadings: true,
       render: (data, readings) => {
-        if (data.availability === "ok") last = readings[0];
-        else if (last) return render(address, last.data, last, opened, `The Monitor has no newer records: ${sentenceReason(data.reason)}.`);
+        failure = data.availability === "ok" ? null : `The Monitor has no newer records: ${sentenceReason(data.reason)}.`;
+        if (!failure) last = readings[0];
+        else if (last) return render(address, last.data, last, opened, failure);
         if (isPage && object(data.page)) document.title = `${pageTitle(data.page)} — How each page was made — Machinery`;
         paintFilters(data);
         return render(address, data, readings[0], opened);
       },
       renderError: error => {
-        const failure = failureText(error, isPage);
+        failure = failureText(error, isPage);
         if (last) return render(address, last.data, last, opened, failure);
         return `<p class="warn">${escapeHtml(failure)}</p>${isPage ? '<p><a href="/pages">Look for it in all pages</a></p>' : ""}`;
       },

@@ -1491,8 +1491,8 @@
       }
     }
     if (key) restoreFocus(container, key);
-    // A removed link (or one now hidden in a closed disclosure) needs a local Tab restart.
-    if (hasFocus && active.tagName?.toLowerCase() === "a" && document.activeElement === document.body) {
+    // A removed control (or one now hidden in a closed disclosure) needs a local Tab restart.
+    if (hasFocus && document.activeElement === document.body) {
       const heading = container.closest?.("section, header")?.querySelector("h1, h2");
       if (heading) {
         heading.setAttribute("tabindex", "-1");

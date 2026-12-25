@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from lu_machinery.api.main import app
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
+from tests.api.test_milestones_router import _MONITOR_DOM
 
 _DASHBOARDS = machinery_path("api/dashboards")
 
@@ -48,7 +49,7 @@ const pages = [
   page('complete', {steps: [step('write', 'done')], attention_steps: [], next_action: null}),
   page('no-files', {plan_status: 'planned_without_files', places: site('not_public', false), steps: [step('plan', 'next')],
     attention_steps: [], next_action: act({step_id: 'plan'})}),
-  page('merged', {places: site('not_confirmed', false, true)}),
+  page('merged', {places: site('not_public', false, true)}),
   page('open'),
   page('unplanned', {plan_status: 'unplanned_public', next_action: act({step_id: null, needs_decision: true, starts_by_itself: false,
     decision_reason: 'unplanned_public_page'})}),
@@ -65,6 +66,64 @@ for (const [state, slug] of [['unplanned', 'unplanned'], ['hidden', 'merged'], [
   assert.deepEqual(pages.filter(item => matches(item, {...none, state})).map(item => item.slug), [slug], state);
 }
 assert.equal(pages.filter(item => matches(item, {...none, kind: 'bio'})).length, 0);
+""")
+
+
+def test_a_page_counts_as_public_only_after_a_recorded_look_at_the_site(tmp_path: Path) -> None:
+    """Defect class: the "published" mark in our files is shown as a public page, or an unconfirmed page as not public."""
+    _run(tmp_path, r"""
+const marked = page('marked', {plan_status: 'unplanned_public', published: true, places: site('not_confirmed', false, true)});
+const line = visible(renderRow(marked));
+assert.match(line, /nobody has recorded that it is public/);
+assert.match(line, /Our files say that the page is public, but nobody has recorded a look at it/);
+assert.doesNotMatch(line, /The page is public|but not public/);
+assert.equal(matches(marked, {...none, state: 'open'}), false);
+assert.equal(isPublic({...marked, places: undefined}), false);
+assert.match(visible(renderRow({...marked, places: site('public', true)})), /The page is public, but the plan does not name it/);
+""")
+
+
+def test_work_in_progress_does_not_hide_the_decision_that_a_page_waits_for(tmp_path: Path) -> None:
+    """Defect class: while an agent works on a page, the decision it waits for and the reason disappear."""
+    _run(tmp_path, r"""
+const both = {needs_decision: true, in_progress: true, starts_by_itself: false};
+const read = page('read', {next_action: act({...both, decision_reason: 'owner_approval'})});
+for (const html of [renderRow(read), renderPage({page: read})]) {
+  assert.match(visible(html), /It needs a decision\. The owner has to read it and say yes\. Somebody is working on this page now/);
+}
+const extra = page('extra', {plan_status: 'unplanned_public', next_action: act({...both, step_id: null, decision_reason: 'unplanned_public_page'})});
+assert.match(visible(renderRow(extra)), /Work is going on now[\s\S]*add the page to the plan, or take it offline/);
+""")
+
+
+def test_a_step_without_its_plan_version_and_an_accepted_step_are_not_plainly_done(tmp_path: Path) -> None:
+    """Defect class: proof without a plan version reads as "no difference", or an accepted exception counts as done."""
+    _run(tmp_path, r"""
+const version = status => visible(differenceText(step('write', 'done', {plan_version: status && {status}})));
+assert.match(version('current'), /^None\./);
+for (const unknown of ['not_recorded', null]) assert.match(version(unknown), /not known whether the plan has changed/);
+const steps = [step('write', 'done'), step('sound', 'accepted_without_step')];
+const row = renderRow(page('lesson-01', {steps, next_action: null}));
+assert.match(row, /aria-label="1 of 2 steps are done, 1 accepted without being done"/);
+assert.match(visible(row), /Every step is done or was accepted without being done\./);
+""")
+
+
+def test_focus_goes_to_the_heading_when_a_refresh_takes_the_focused_button_away(tmp_path: Path) -> None:
+    """Defect class: a group shrinks, its "Show all" button goes, and the keyboard place falls back to the document."""
+    _run(tmp_path, _MONITOR_DOM + r"""
+const doc = globalThis.document = makeDom(), box = doc.getElementById('projects-live');
+box.parentElement.innerHTML = '<h2 id="top">All pages</h2><div id="rows"></div>';
+const rows = doc.getElementById('rows');
+const paint = n => replaceHtmlPreservingFocus(rows, renderList({pages: Array.from({length: n}, (_, i) => page(`p${i}`))}, none));
+paint(9);
+doc.getElementById('group-public').focus();
+paint(8);
+assert.equal(doc.activeElement.tagName.toLowerCase(), 'h3');
+paint(9);
+assert.equal(doc.activeElement.tagName.toLowerCase(), 'button');
+paint(0);
+assert.equal(doc.activeElement.id, 'top');
 """)
 
 
@@ -108,7 +167,8 @@ def test_a_failed_refresh_keeps_the_last_answer_and_a_first_failure_says_why(tmp
     _run(tmp_path, r"""
 const elements = new Map(), timers = [];
 const element = id => {
-  if (!elements.has(id)) elements.set(id, {id, innerHTML: '', textContent: '', className: '', value: '', dataset: {}, addEventListener() {}});
+  if (!elements.has(id)) elements.set(id, {id, innerHTML: '', textContent: '', className: '', value: '', dataset: {}, on: {},
+    addEventListener(kind, run) { this.on[kind] = run; }});
   return elements.get(id);
 };
 globalThis.document = {getElementById: element, addEventListener() {}, activeElement: null, title: ''};
@@ -137,6 +197,10 @@ for (const failure of [new Error('x: HTTP 500'), new Error('x: HTTP 404'), {avai
   assert.match(html, /class="warn"[\s\S]*You see the last answer/);
   assert.match(html, /Hello!/);
 }
+// A filter or a group button paints the kept answer again: the reason why it is old must stay.
+assert.match(await show(new Error('x: HTTP 500')), /error 500/);
+element('pages-content').on.click({target: {closest: () => ({dataset: {group: 'public'}})}});
+assert.match(element('pages-content').innerHTML, /error 500[\s\S]*You see the last answer/);
 assert.match(await show({...good, stale: true}), /These records are old/);
 assert.doesNotMatch(await show(good), /class="warn"/);
 """)
