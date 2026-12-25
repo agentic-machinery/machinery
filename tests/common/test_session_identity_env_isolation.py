@@ -60,6 +60,7 @@ _HOST_CONFIG_EXPORTS = frozenset(
         "CODEX_CANONICAL_REPO_ROOT",  # checkout path, not a session
         "CODEX_CC_AUTH_SOURCE",  # credential provenance label
         "CODEX_HOME",  # selects a host account configuration
+        "CODEX_SQLITE_HOME",  # private storage folder of a login check, not a session
         "LU_AGENT_GITHUB_IDENTITY_SOURCE",  # credential provenance label
         "LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS",  # SessionStart-local subprocess bound
         "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT",  # shared-state anchor, the installed launcher's helper root
