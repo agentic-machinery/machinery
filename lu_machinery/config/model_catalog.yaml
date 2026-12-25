@@ -232,7 +232,7 @@ review_scheduler:
       # The one switch for formal Grok review. Designated approval of that requested-effort attestation:
       # operator 2026-12-08 (C-10094, #2315). Re-enabled 2026-12-09 after the #2345 setup fix (owner order
       # REVIEW-CODING-ROUTING-1208). Disabled by the 2026-12-10 routing hold (#2457).
-      # Grok is closed for the fleet since 2026-12-21 (learn-ukrainian #14207, rule 5).
+      # Grok: only 4.8 or newer, after its test here; 4.7 and older are refused (owner decision 2026-12-25, #2888).
       formal_review_eligible: false
       formal_review_exclusion_reason: "native Grok formal review is off under the 2026-12-10 routing hold (#2457)"
       # C-10094: a sampled second-review audit of Grok's first `sample_size` formal approvals published at or
@@ -1187,8 +1187,8 @@ models:
     runtime_model_ids: [grok-4.7-build]
     roles: [coding, standard_review, critical_review]
     transports: [native_grok, cursor]
-    # Grok is closed for the fleet (learn-ukrainian #14207, rule 5): no mode, so every dispatch is refused.
-    # Its seat stays off every ladder, only so that recorded Grok verdicts still resolve.
+    # Grok: only 4.8 or newer, after its test here; 4.7 and older are refused (owner decision 2026-12-25, #2888).
+    # No mode, so every dispatch is refused. Its seat stays off every ladder, only so that recorded Grok verdicts still resolve.
     modes: []
     strengths: [strong_coding, sharp_review, agentic_work, residual_positional_review]
     weaknesses: [native_subscription_window]
