@@ -1671,6 +1671,7 @@ def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_f
 
 @pytest.mark.parametrize("case", [
     "valid",
+    "updated_from_newer_main",
     "outside_owned",
     "outside_owned_without_trailer",
     "second_pr_closed",
@@ -1718,7 +1719,16 @@ def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, 
     run_git(repo, "push", "-q", "origin", "HEAD:refs/heads/pr-14533")
 
     # Worker commits on PR #14532 and PR #14533 after task start.
+    if case == "updated_from_newer_main":
+        # Independent work lands on main after task start; the scoped PR merges newer main cleanly.
+        run_git(repo, "checkout", "-q", "main")
+        (repo / "someone-elses.txt").write_text("merged on main after start\n")
+        run_git(repo, "add", "someone-elses.txt")
+        run_git(repo, *identity, "commit", "-qm", "Upstream commit after start")
+        run_git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
     run_git(repo, "checkout", "-q", "pr-14532")
+    if case == "updated_from_newer_main":
+        run_git(repo, *identity, "merge", "-q", "--no-edit", "main")
     if case != "no_task_commit":
         target = "unowned.txt" if case == "outside_owned" else "owned-a.txt"
         (repo / target).write_text("fix a\n")
@@ -1784,7 +1794,7 @@ def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, 
         "task_start_remote_refs": None if case == "no_pre_start_refs" else [start, pre_14532, pre_14533],
     }
     worker._enforce_delivery(record)
-    if case == "valid":
+    if case in ("valid", "updated_from_newer_main"):
         assert (record["status"], record["error"]) == ("done", None)
         assert record["delivery_prs"] == [f"{slug}#14532", f"{slug}#14533"]
         assert "delivery_merge_sha" not in record

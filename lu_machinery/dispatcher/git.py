@@ -1868,10 +1868,11 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
         sha for sha in (raw_start_refs if isinstance(raw_start_refs, list) else ())
         if isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha)
     }
-    pre_start_tips.update(
-        head for head in ownership.inherited_heads(record)
-        if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
-    )
+    if not pre_start_tips:
+        pre_start_tips.update(
+            head for head in ownership.inherited_heads(record)
+            if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
+        )
     if not pre_start_tips:
         return None
     trailer_re = rf"^X-Agent:[[:space:]]+{re.escape(agent)}/{re.escape(task_id)}[[:space:]]*$"
@@ -1879,15 +1880,9 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
         repo, base = _repo_and_base(record)
         if repo is None:
             return None
-        accepted_default: str | None = None
-
-        def accepted_base(name: str) -> bool:
-            nonlocal accepted_default
-            if name == base:
-                return True
-            if accepted_default is None:
-                accepted_default, _ = remote_default(record)
-            return name == accepted_default
+        default_branch, default_tip = remote_default(record)
+        if not _OBJECT_NAME.fullmatch(default_tip):
+            return None
 
         deliveries: list[dict[str, Any]] = []
         paths: set[str] = set()
@@ -1901,7 +1896,7 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
                 or pr.get("state") != "OPEN"
                 or pr.get("isCrossRepository")
                 or not isinstance(pr.get("baseRefName"), str)
-                or not accepted_base(pr["baseRefName"])
+                or pr["baseRefName"] not in (base, default_branch)
             ):
                 return None
             pr_head = pr.get("headRefOid")
@@ -1917,7 +1912,11 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
             if advertised_tip != pr_head:
                 return None
             with ownership_git(record, head=pr_head) as run:
-                upstream = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
+                shallow = ("--unshallow",) if run("rev-parse", "--is-shallow-repository") == "true" else ()
+                _ownership_fetch(run, record, *shallow, "--", "origin", default_tip, phase="scoped-upstream")
+                if run("rev-parse", "--is-shallow-repository") != "false":
+                    return None
+                upstream = run("rev-parse", "--verify", f"{default_tip}^{{commit}}")
                 if pr_head in pre_start_tips:
                     continue
                 walked = set(run("rev-list", pr_head, "--not", upstream, start).split())
