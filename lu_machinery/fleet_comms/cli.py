@@ -1489,6 +1489,18 @@ def cmd_channel_context(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _message_page(args: argparse.Namespace) -> str | None:
+    """The page a message belongs to: ``--page``, else the sending task's own (its environment, then its record)."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.telemetry.emit import page_reference
+
+    if args.page is not None:
+        if (page := page_reference(args.page)) is None:
+            raise FleetCommsCliError("page_invalid: use <kind>/<slug>, e.g. bio/oleksa-dovbush")
+        return page
+    return page_reference(os.environ.get(store.PAGE_ENV)) or store.task_page(args.sender)
+
+
 def cmd_channel_publish(args: argparse.Namespace) -> int:
     """Append one immutable message and atomically create its fan-out deliveries."""
     from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
@@ -1499,6 +1511,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
         if (args.kind not in {"message", "question"} or len(args.recipient) != 1
                 or any(value is not None for value in (
                     args.conversation_id, args.in_reply_to, args.correlation_id, args.deadline_at, args.root,
+                    args.page,
                 ))):
             raise FleetCommsCliError("a read-only worker may send its dispatcher one question and one final result")
         # Both spellings use the same one-question allowance and a plain message on the authority.
@@ -1510,6 +1523,8 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
     if (alias := _peer_relay(args)) is not None:
         if args.deadline_at is not None:
             raise FleetCommsCliError("a placed worker's relayed message takes no --deadline-at")
+        if args.page is not None:
+            raise FleetCommsCliError("a placed worker's message takes no --page: it gets the page of its task")
         request = {"verb": "publish", "task": args.sender, "channel": args.name, "recipients": args.recipient,
                    "idempotency_key": args.idempotency_key, "source": args.source, "kind": args.kind}
         if args.kind == "status":
@@ -1523,6 +1538,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
                         if (value := getattr(args, name)) is not None})
         return peer_relay.forward(alias, request, body)
 
+    page = _message_page(args)
     try:
         with AuthorityService(root=_authority_root(args)) as service:
             message = service.publish_message(
@@ -1534,7 +1550,8 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
                 conversation_id=args.conversation_id,
                 in_reply_to=args.in_reply_to,
                 correlation_id=args.correlation_id,
-                provenance={"Source": args.source, "Agent": args.sender, "Via": "fleet-comms"},
+                provenance={"Source": args.source, "Agent": args.sender, "Via": "fleet-comms",
+                            **({"Page": page} if page else {})},
                 deadline_at=args.deadline_at,
                 idempotency_key=args.idempotency_key,
             )
@@ -2236,6 +2253,10 @@ def build_parser() -> argparse.ArgumentParser:
     channel_publish.add_argument("--in-reply-to")
     channel_publish.add_argument("--correlation-id")
     channel_publish.add_argument("--deadline-at")
+    channel_publish.add_argument(
+        "--page", help="Content page the message belongs to, <kind>/<slug>, e.g. bio/oleksa-dovbush "
+                       "(default: the page of the sending task; a placed or read-only worker cannot set it)",
+    )
     channel_publish.add_argument(
         "--idempotency-key", required=True,
         help="Retry key: resending the same message under it returns the original receipt, even after the "

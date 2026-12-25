@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import signal
@@ -2272,3 +2273,258 @@ def test_unreadable_session_reset_does_not_hide_measured_exhaustion():
     session = cau.parse_codexbar_claude(payload)["session5h"]
     assert session["left_pct"] == 0
     assert session["resets_at"] is None
+
+
+# ---- scheduler retry, rate-limit backoff, late renewal & visibility (#3170) ----
+
+
+class _FakeSchedulerClock:
+    def __init__(self, start_epoch: float = 1_800_000_000.0):
+        self.mono = 0.0
+        self.epoch = start_epoch
+        self._lock = threading.Lock()
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self.mono += seconds
+            self.epoch += seconds
+
+    def monotonic(self) -> float:
+        with self._lock:
+            return self.mono
+
+    def time(self) -> float:
+        with self._lock:
+            return self.epoch
+
+
+class _FakeSchedulerStop:
+    def __init__(self, clock: _FakeSchedulerClock, *, stop_at: float):
+        self.clock = clock
+        self.stop_at = stop_at
+        self.waits: list[float] = []
+        self._stopped = False
+
+    def is_set(self) -> bool:
+        return self._stopped or self.clock.monotonic() >= self.stop_at
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None
+        self.waits.append(timeout)
+        now = self.clock.monotonic()
+        if now + timeout >= self.stop_at:
+            self.clock.advance(max(0.0, self.stop_at - now))
+            self._stopped = True
+            return True
+        self.clock.advance(timeout)
+        return False
+
+
+def _synthetic_sample_row(epoch: float, *, weekly_used: float = 20.0) -> dict:
+    updated = _iso(datetime.fromtimestamp(epoch, UTC))
+    return cau.parse_codexbar_claude(
+        _codexbar_payload(
+            session_used=10, session_expected=50, weekly_used=weekly_used, weekly_expected=50, updated=updated
+        )
+    )
+
+
+def _synthetic_accounts(label: str) -> cau._Accounts:
+    watch = cau._Watch(roots=(), entries=(), generation=hashlib.sha256(label.encode()).digest(), credentials=None)
+    return cau._Accounts(watch=watch, fingerprints=frozenset({cau._fingerprint("account_id", label)}))
+
+
+def _patch_scheduler_clock(monkeypatch, clock: _FakeSchedulerClock, stop: _FakeSchedulerStop) -> None:
+    fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
+    monkeypatch.setattr(subscription_usage, "time", fake_time)
+    monkeypatch.setattr(cau, "time", fake_time)
+    monkeypatch.setattr(subscription_usage, "_scheduler_stop", stop)
+    monkeypatch.setattr(subscription_usage, "_claude_account_startup_wait_s", lambda _interval: None)
+    monkeypatch.setattr(cau, "_unchanged", lambda _label, _watch: True)
+    monkeypatch.setattr(cau, "_persist_sample", lambda _label, _sample: None)
+    monkeypatch.setattr(cau, "_codexbar_refresh_interval_s", lambda: 720.0)
+    monkeypatch.setattr(cau, "_codexbar_cache_ttl_s", lambda: 810.0)
+    monkeypatch.setattr(subscription_usage, "_codexbar_refresh_interval_s", lambda: 720.0)
+    monkeypatch.setattr(subscription_usage, "_codexbar_cache_ttl_s", lambda: 810.0)
+
+
+def test_scheduler_retries_failed_account_before_ttl_without_reprobing_healthy_account(monkeypatch):
+    """Defect class (#3170 AC-02/AC-03): after one failed Claude usage probe, the scheduler waited
+    the full 720 s interval and let the reading expire past 810 s (MODEL_HEADROOM_USAGE_UNKNOWN),
+    instead of retrying only the failed account before expiry."""
+    from lu_machinery.agent_runtime.model_pause import refusal_reason
+    from lu_machinery.fleet.claude_account_lane import ClaudeAccount, account_weekly_used_pct
+
+    clock = _FakeSchedulerClock()
+    stop = _FakeSchedulerStop(clock, stop_at=1450.0)
+    _patch_scheduler_clock(monkeypatch, clock, stop)
+
+    probed_at: dict[str, list[float]] = {"a": [], "b": []}
+    fail_b_once = [True]
+
+    def fake_probe(label: str, *, timeout_s: float = cau.PROBE_TIMEOUT_S):
+        started = clock.monotonic()
+        probed_at[label].append(started)
+        if label == "b" and started >= 720.0 and fail_b_once[0]:
+            fail_b_once[0] = False
+            clock.advance(60.0)  # cap-length timeout leaving 30 s before 810 s TTL
+            raise cau._ProbeFailed("timeout")
+        return _synthetic_sample_row(clock.time(), weekly_used=20.0 if label == "b" else 30.0), _synthetic_accounts(
+            label
+        )
+
+    monkeypatch.setattr(cau, "probe_account", fake_probe)
+    subscription_usage._claude_account_periodic_loop(720.0, run_immediately=True)
+
+    # Account b retried before its t=0 sample expired at t=810, and succeeded at t=790.
+    assert len(probed_at["b"]) == 3
+    assert probed_at["b"][0] == 0.0
+    assert probed_at["b"][1] == 720.0
+    assert 780.0 < probed_at["b"][2] < 810.0
+
+    # Healthy account a was NOT polled more often while reads succeeded (exact 720 s cadence).
+    assert probed_at["a"] == [0.0, 720.0, 1440.0]
+
+    # At t=820 (past the original sample's 810 s expiry), b has a fresh reading and admission passes.
+    snap = cau.claude_accounts_snapshot(now=clock.epoch - (clock.mono - 820.0))
+    assert snap["claude:b"]["status"] == "ok"
+    assert snap["claude:b"]["stale"] is False
+    used_b = account_weekly_used_pct({"claude_accounts": snap}, account=ClaudeAccount("b", "record"))
+    assert used_b == 20.0
+    policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 87}]}
+    assert refusal_reason("claude-opus-5-6", policy=policy, used_pct=lambda _lane: used_b) is None
+
+
+def test_scheduler_backs_off_repeated_failures_up_to_interval(monkeypatch):
+    """Defect class (#3170 AC-02/AC-03): persistent non-rate-limited failures must use bounded
+    exponential backoff capped at the refresh interval rather than hammering the provider."""
+    clock = _FakeSchedulerClock()
+    stop = _FakeSchedulerStop(clock, stop_at=2200.0)
+    _patch_scheduler_clock(monkeypatch, clock, stop)
+
+    probed_at: dict[str, list[float]] = {"a": [], "b": []}
+
+    def fake_probe(label: str, *, timeout_s: float = cau.PROBE_TIMEOUT_S):
+        probed_at[label].append(clock.monotonic())
+        if label == "b":
+            raise cau._ProbeFailed("exit_nonzero")
+        return _synthetic_sample_row(clock.time()), _synthetic_accounts(label)
+
+    monkeypatch.setattr(cau, "probe_account", fake_probe)
+    subscription_usage._claude_account_periodic_loop(720.0, run_immediately=True)
+
+    # Healthy account a keeps exact 720 s cadence.
+    assert probed_at["a"] == [0.0, 720.0, 1440.0, 2160.0]
+    # Failing account b backs off exponentially: 10, 20, 40, 80, 160, 320, 640, then capped at 720.
+    gaps = [round(b - a, 1) for a, b in itertools.pairwise(probed_at["b"])]
+    assert gaps == [10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 640.0, 720.0]
+
+
+def test_scheduler_respects_rate_limited_backoff_and_probes_when_hold_expires(monkeypatch):
+    """Defect class (#3170 AC-02/AC-03): on rate_limited, the hold ends at finish + interval_s,
+    so the next start-to-start pass skipped the label and waited a second full interval (~24 min);
+    conversely, short failure retries must never probe before the rate-limit hold ends."""
+    clock = _FakeSchedulerClock()
+    stop = _FakeSchedulerStop(clock, stop_at=1500.0)
+    _patch_scheduler_clock(monkeypatch, clock, stop)
+
+    probed_at: dict[str, list[float]] = {"a": [], "b": []}
+    rate_limit_b_once = [True]
+
+    def fake_probe(label: str, *, timeout_s: float = cau.PROBE_TIMEOUT_S):
+        started = clock.monotonic()
+        probed_at[label].append(started)
+        if label == "b" and started >= 720.0 and rate_limit_b_once[0]:
+            rate_limit_b_once[0] = False
+            clock.advance(5.0)
+            raise cau._ProbeFailed("rate_limited")
+        return _synthetic_sample_row(clock.time()), _synthetic_accounts(label)
+
+    monkeypatch.setattr(cau, "probe_account", fake_probe)
+    subscription_usage._claude_account_periodic_loop(720.0, run_immediately=True)
+
+    # Healthy account a stays at exact 720 s cadence.
+    assert probed_at["a"] == [0.0, 720.0, 1440.0]
+    # Rate-limited account b is NOT retried early, and IS probed right when the 720 s hold ends at t=1445.
+    assert probed_at["b"] == [0.0, 720.0, 1445.0]
+    snap = cau.claude_accounts_snapshot(now=clock.epoch)
+    assert snap["claude:b"]["status"] == "ok"
+    assert snap["claude:b"]["reason"] is None
+
+
+def test_scheduler_renews_late_reading_before_expiry_and_keeps_healthy_cadence(monkeypatch):
+    """Defect class (#3170 AC-02/AC-03): a reading whose measured timestamp arrived older than
+    probe start beyond the TTL slack waited a full 720 s and expired before renewal."""
+    clock = _FakeSchedulerClock()
+    stop = _FakeSchedulerStop(clock, stop_at=750.0)
+    _patch_scheduler_clock(monkeypatch, clock, stop)
+
+    probed_at: dict[str, list[float]] = {"a": [], "b": []}
+    late_b_once = [True]
+
+    def fake_probe(label: str, *, timeout_s: float = cau.PROBE_TIMEOUT_S):
+        probed_at[label].append(clock.monotonic())
+        if label == "b" and late_b_once[0]:
+            late_b_once[0] = False
+            # Measured 60 s earlier -> expires at t=750 (leaving only 30 s < 60 s probe budget at t=720).
+            return _synthetic_sample_row(clock.time() - 60.0), _synthetic_accounts(label)
+        return _synthetic_sample_row(clock.time()), _synthetic_accounts(label)
+
+    monkeypatch.setattr(cau, "probe_account", fake_probe)
+    subscription_usage._claude_account_periodic_loop(720.0, run_immediately=True)
+
+    # Healthy account a stays at exact 720 s cadence.
+    assert probed_at["a"] == [0.0, 720.0]
+    # Late account b is renewed early at t=660 (90 s before its t=750 expiry).
+    assert probed_at["b"] == [0.0, 660.0]
+
+    # A persistently near-expiry timestamp (760 s old) backs off instead of polling every 10 s.
+    cau._reset_for_tests()
+    clock2 = _FakeSchedulerClock()
+    stop2 = _FakeSchedulerStop(clock2, stop_at=100.0)
+    _patch_scheduler_clock(monkeypatch, clock2, stop2)
+    stale_probed: list[float] = []
+
+    def always_nearly_expired(label: str, *, timeout_s: float = cau.PROBE_TIMEOUT_S):
+        if label == "b":
+            stale_probed.append(clock2.monotonic())
+            return _synthetic_sample_row(clock2.time() - 760.0), _synthetic_accounts(label)
+        return _synthetic_sample_row(clock2.time()), _synthetic_accounts(label)
+
+    monkeypatch.setattr(cau, "probe_account", always_nearly_expired)
+    subscription_usage._claude_account_periodic_loop(720.0, run_immediately=True)
+    stale_gaps = [round(y - x, 1) for x, y in itertools.pairwise(stale_probed)]
+    assert stale_gaps == [10.0, 20.0, 40.0]
+
+
+def test_failed_and_late_probes_log_public_safe_diagnostics(fake_probe, caplog, monkeypatch):
+    """Defect class (#3170 visibility): failed and late Claude usage probes wrote no warning log,
+    making incident diagnosis impossible; logs must include UTC time, label, and public-safe reason only."""
+    outputs, _ = fake_probe
+    # 1. Seed a good reading for both accounts, then advance past TTL so the next success is late.
+    cau.refresh_claude_account_usage()
+    outputs["b"] = cau._ProbeFailed("timeout")
+    with caplog.at_level("WARNING", logger=cau.__name__):
+        cau.refresh_claude_account_usage()
+
+    failure_msgs = [r.getMessage() for r in caplog.records if r.name == cau.__name__]
+    assert any("label=b" in m and "reason=timeout" in m and "at=" in m for m in failure_msgs), failure_msgs
+
+    caplog.clear()
+    # 2. Age the previous reading past the 810 s TTL so the replacement is a late renewal.
+    cau._last_good["b"] = cau._Sample(
+        cau._last_good["b"].source_at - 900.0,
+        cau._last_good["b"].windows,
+        cau._last_good["b"].accounts,
+        cau._last_good["b"].provider_usage,
+    )
+    outputs["b"] = _payload_b
+    with caplog.at_level("WARNING", logger=cau.__name__):
+        cau.refresh_claude_account_usage()
+
+    late_msgs = [r.getMessage() for r in caplog.records if r.name == cau.__name__]
+    assert any("label=b" in m and "reason=late_renewal" in m and "at=" in m for m in late_msgs), late_msgs
+    # OpSec: no emails, orgs, or UUIDs in warning logs.
+    joined = "\n".join(failure_msgs + late_msgs)
+    for forbidden in (_FAKE_EMAIL, _FAKE_EMAIL_B, _FAKE_ORG, _ACCOUNT_A, _ACCOUNT_B):
+        assert forbidden not in joined

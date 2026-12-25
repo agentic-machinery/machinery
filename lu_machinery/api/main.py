@@ -2116,6 +2116,7 @@ async def monitor_brief(request: Request, ctx: MonitorContext = Depends(get_ctx)
 MACHINERY_HOME_PATHS = frozenset({"machinery"})
 _VERSION_PLACEHOLDER = "__MACHINERY_VERSION__"
 _MACHINERY_REPOSITORY_PLACEHOLDER = "__MACHINERY_REPOSITORY__"
+_CONTENT_REPOSITORY_PLACEHOLDER = "__CONTENT_REPOSITORY__"
 _NAV_PLACEHOLDER = "__MACHINERY_NAV__"
 _PAGE_FILES = frozenset(page.file for page in PAGE_CONTRACTS)
 
@@ -2244,6 +2245,12 @@ def _machinery_page_response(page: Path, current_file: str) -> HTMLResponse:
             repository = ""
         text = text.replace(_VERSION_PLACEHOLDER, version)
         text = text.replace(_MACHINERY_REPOSITORY_PLACEHOLDER, html.escape(repository, quote=True))
+    if _CONTENT_REPOSITORY_PLACEHOLDER in text:
+        try:
+            content = resolve_active_fleet_repo("public").active_github
+        except FleetRepoError:
+            content = ""  # the page then shows its proofs without links
+        text = text.replace(_CONTENT_REPOSITORY_PLACEHOLDER, html.escape(content, quote=True))
     if _NAV_PLACEHOLDER in text:
         text = text.replace(_NAV_PLACEHOLDER, _machinery_nav_html(current_file))
     return HTMLResponse(text)

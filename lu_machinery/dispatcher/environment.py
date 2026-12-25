@@ -373,6 +373,8 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         # that overlaps the dispatcher's Fleet store, as the write boundary does with its --host-env copy. Its
         # sandbox builds AGY's own environment from fixed names, so the provider never receives it.
         env["FLEET_COMMS_ROOT"] = fleet
+    if page := store.task_page(spec.task_id):
+        env[store.PAGE_ENV] = page
     options = getattr(spec, "options", None)
     env.update(_trace_env(options))
     orch_stream = options.get("orchestrator_stream") if isinstance(options, dict) else None

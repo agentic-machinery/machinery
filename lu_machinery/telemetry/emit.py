@@ -568,10 +568,10 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
                     "review_author_span_id")),
     CI_EVENT: (("repo", "pr", "pr_head_sha", "ci_binding", "conclusion", "ownership"),
                ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links",
-                "head_sha", "ticket", "binding", "binding_reason")),
+                "head_sha", "ticket", "page", "binding", "binding_reason")),
     MERGE_GROUP_EVENT: (("repo", "ci_binding", "conclusion", "attribution", "receipt_state"),
                         ("tested_sha", "run_id", "run_attempt", "blamed_pr", "failed_jobs", "receipts", "span_links",
-                         "head_sha", "pr", "ticket", "binding", "binding_reason")),
+                         "head_sha", "pr", "ticket", "page", "binding", "binding_reason")),
     LANDING_EVENT: (("repo", "pr", "head_sha", "merged_at", "timeline_state", "ci_state"),
                     ("queue_stays", "ci_attempts")),
 }
@@ -1512,6 +1512,27 @@ def _eligible_owners(owners: Sequence[Mapping[str, Any]], pr: int, head_sha: str
     return eligible if visibility != PUBLIC else [item for item in eligible if item["trace"] is not None]
 
 
+def _owned_page(owners: Sequence[Mapping[str, Any]], pr: int, visibility: str,
+                repos: Mapping[str, Any] | None) -> str | None:
+    """The one content page named by the tasks that wrote a PR's head (the caller found them by the head itself).
+
+    A page is a label, not linkage: it needs an owner this scope may name and whose record names no other PR, but
+    neither its trace (a public event withholds the one a dispatched task inherits) nor a recorded PR and head,
+    which a task that opens its own PR has only once it settles. Owners of different pages name none.
+    """
+    pages = set()
+    for owner in owners:
+        if not isinstance(owner, Mapping) or (visibility == PUBLIC and record_visibility(owner, repos) != PUBLIC):
+            continue
+        refs = [ref for name in ("delivery_prs", "opened_prs") if isinstance(raw := owner.get(name), list) for ref in raw]
+        numbers = _delivery_numbers(refs, owner.get("repo"), repos)
+        known = [owner.get("pr"), *(numbers if isinstance(numbers, list) else [])]
+        if pr in known or known == [None]:
+            pages.add(page_reference(owner.get("page")))
+    pages.discard(None)
+    return pages.pop() if len(pages) == 1 else None
+
+
 def _owner_links(owners: Sequence[Mapping[str, Any]], pr: int, head_sha: str, visibility: str,
                  repos: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return [{**item["trace"], "pr": pr, "head_sha": head_sha}
@@ -1538,7 +1559,8 @@ def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, ru
     alone, else ``by_head_sha``; anything else is ``unbound`` with its ``binding_reason``. Success and failure are
     published only for ``ci_binding`` ``exact``; otherwise only a cancellation or ``pending`` stays visible, else
     ``unknown`` or ``missing``. One eligible owner of this exact head binds the event to its span; several (an ownership transfer)
-    are span links instead; none is ``unknown``. ``ticket`` is the one ticket every eligible owner names, else null.
+    are span links instead; none is ``unknown``. ``ticket`` is the one ticket every eligible owner names, else null;
+    ``page`` see ``_owned_page``.
     """
     event: dict[str, Any] = {
         "schema": EVENT_SCHEMA_V2, "event_type": CI_EVENT, "ts": _now_ts(now), "visibility": visibility,
@@ -1574,7 +1596,7 @@ def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, ru
         event.update(ownership="transferred", span_links=links[:MAX_GROUP_LINKS])
     else:
         event["ownership"] = "unknown"
-    event["ticket"] = _one_ticket(owned)
+    event.update(ticket=_one_ticket(owned), page=_owned_page(owners, pr, visibility, repos))
     return event
 
 
@@ -1599,7 +1621,7 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
 
     ``pr`` and ``head_sha`` are the PR whose merge-queue ref the run tested and that PR's head, as the caller observed
     them; they bind the event (``binding: "exact"``, ``pr`` as a one-item list, ``ticket`` from that head's eligible
-    owners). Without a valid pair the event is ``unbound`` (``candidate_pr_unknown``). They bind the event to a PR,
+    owners, ``page`` from ``_owned_page``). Without a valid pair the event is ``unbound`` (``candidate_pr_unknown``). They bind the event to a PR,
     never membership: ``receipts`` alone prove which PRs a candidate held.
     """
     event: dict[str, Any] = {
@@ -1638,9 +1660,11 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
         event.update(attribution="candidate_only", blamed_pr=None)
     if isinstance(pr, int) and _int_in(pr, 1, 2**31 - 1) and isinstance(head_sha, str) and _field_ok("head_sha", head_sha):
         event.update(pr=[pr], head_sha=head_sha, binding="exact", binding_reason=None,
-                     ticket=_one_ticket(_eligible_owners(owners, pr, head_sha, visibility, repos)))
+                     ticket=_one_ticket(_eligible_owners(owners, pr, head_sha, visibility, repos)),
+                     page=_owned_page(owners, pr, visibility, repos))
     else:
-        event.update(pr=None, head_sha=None, binding="unbound", binding_reason="candidate_pr_unknown", ticket=None)
+        event.update(pr=None, head_sha=None, binding="unbound", binding_reason="candidate_pr_unknown", ticket=None,
+                     page=None)
     return event
 
 

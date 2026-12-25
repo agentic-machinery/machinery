@@ -657,6 +657,8 @@ signals:
       - {kind: ui_predicate, ref: "projects.html:renderGoalProgress"}
       - {kind: ui_predicate, ref: "pull-requests.html:renderSummaryStrip"}
       - {kind: ui_predicate, ref: "pull-requests.html:renderPrs"}
+      - {kind: ui_predicate, ref: "pages.html:noticeHtml"}
+      - {kind: ui_predicate, ref: "pages.html:repaint"}
       - {kind: ui_predicate, ref: "routing.html:recentNote"}
       - {kind: ui_predicate, ref: "routing.html:recentState"}
       - {kind: ui_predicate, ref: "routing.html:admissionSplit"}
