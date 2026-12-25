@@ -83,7 +83,7 @@ _SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_me
 # first start; in any other option, also one added later, it is another job. ``bind`` adds account and brief as resolved.
 _NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initiator", "account_reason", "model_reason",
                           "force_admission", "no_queue", "pace_override", "dry_run", "print_advisory_binding",
-                          "claude_account", "codex_account", "agy_account"})
+                          "claude_account", "codex_account", "agy_account", "when", "deadline", "job_kind"})
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
@@ -175,9 +175,10 @@ def _save(ticket: Ticket) -> None:
     placement._write_json(directory() / ticket["file"], ticket, root=tasks_dir())
 
 
-def _order(ticket: Ticket) -> tuple[bool, bool, str]:
+def _order(ticket: Ticket) -> tuple[bool, bool, bool, str]:
     queued_at = ticket["queued_at"]  # None: a start that has not joined, which is behind all of its priority that have
-    return not ticket["review"], queued_at is None, queued_at or ""
+    # Prepared work sorts last behind reviews and ordinary starts (#3584).
+    return bool(ticket.get("prepared_file")), not ticket["review"], queued_at is None, queued_at or ""
 
 
 def tickets(tasks: Path | None = None) -> list[Ticket]:
@@ -239,9 +240,13 @@ def _needs_later_checks(ticket: Ticket) -> bool:
 
 
 def taken(task_id: str) -> bool:
-    """Whether an open queued start holds this id. A dry run asks, so nothing is settled or written."""
+    """Whether an open queued or prepared start holds this id. A dry run asks, so nothing is settled or written."""
+    from lu_machinery.dispatcher import prepared_work
+
     ticket = _find(task_id, None)
-    return ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket)
+    if ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket):
+        return True
+    return prepared_work.find_prepared(task_id) is not None
 
 
 def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
@@ -258,7 +263,13 @@ def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
 
 def rows(tasks: Path) -> list[dict[str, Any]]:
     """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
-    return [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
+    from lu_machinery.dispatcher import prepared_work
+
+    live = [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
+    active_prepared = {ticket["prepared_file"] for ticket in tickets(tasks) if ticket.get("prepared_file")}
+    prepared = [prepared_work.view(item) for item in prepared_work.list_prepared(tasks)
+                if item["file"] not in active_prepared]
+    return [*live, *prepared]
 
 
 def _settle(ticket: Ticket, error: str) -> bool:
@@ -330,17 +341,25 @@ def _find(task_id: str, run_nonce: str | None) -> Ticket | None:
 
 
 def find(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
-    """The queued task's view, or None when its record (or no record at all) speaks for this id."""
+    """The queued or prepared task's view, or None when its record (or no record at all) speaks for this id."""
+    from lu_machinery.dispatcher import prepared_work
+
     ticket = _find(task_id, run_nonce)
     if ticket is not None and not _answered(_own_record(ticket)) and not _alive(ticket):
         with contextlib.suppress(OSError), _locked():  # a worker's sandbox may only read the store
             _sweep()
         ticket = _find(task_id, run_nonce)
-    return None if ticket is None or _answered(_own_record(ticket)) else view(ticket)
+    if ticket is not None and not _answered(_own_record(ticket)):
+        return view(ticket)
+    return prepared_work.find_view(task_id, run_nonce)
 
 
 def cancel(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
-    """Drop a queued start. None when it is not queued, or its run is answered and is a task to cancel."""
+    """Drop a queued or prepared start. None when it is not queued, or its run is answered and is a task to cancel."""
+    from lu_machinery.dispatcher import prepared_work
+
+    if prepared_work.find_prepared(task_id, run_nonce) is not None:
+        return prepared_work.cancel_prepared(task_id, run_nonce)
     if _find(task_id, run_nonce) is None:
         return None
     with _locked():
@@ -385,8 +404,12 @@ def unclaimed(task_id: str) -> contextlib.AbstractContextManager[None] | None:
 
 @contextlib.contextmanager
 def _unclaimed(task_id: str) -> Iterator[None]:
+    from lu_machinery.dispatcher import prepared_work
+
     with _locked():
         if any(ticket["task_id"] == task_id for ticket in _sweep()):
+            raise ValueError(_ID_TAKEN)
+        if prepared_work.find_prepared(task_id) is not None:
             raise ValueError(_ID_TAKEN)
         yield
 
@@ -433,9 +456,34 @@ def _setting() -> bool | None:
 
 def submission(argv: Sequence[str], writer_run: str | None = None) -> Submission | None:
     """The queue's part in one dispatch command, or None when nothing can wait and nothing does."""
-    if TICKET_ENV in os.environ or enabled() or (directory().is_dir() and tickets()):
+    from lu_machinery.dispatcher import prepared_work
+
+    if TICKET_ENV in os.environ or enabled() or (directory().is_dir() and (tickets() or prepared_work.has_prepared())):
         return Submission(argv, writer_run)
     return None
+
+
+def job_key(
+    args: argparse.Namespace,
+    agent: str,
+    repo: str,
+    brief_sha256: str,
+    account: str | None = None,
+    writer_run: str | None = None,
+) -> str:
+    """Canonical SHA-256 identity of a dispatch job, shared by queued starts and prepared work."""
+    from lu_machinery.dispatcher.providers.claude import model_id
+
+    route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
+             "pinned_head": (args.pinned_head or "").lower() or None}
+    asked = {name: value for name, value in vars(args).items() if name not in _NOT_THE_JOB}
+    # One spelling for each job: an alias is the model it runs, and a path does not depend on the caller's directory.
+    named = {**asked, **route, "model": model_id(args.model) or args.model, "account": account,
+             "hard_timeout": float(args.hard_timeout), "input": [os.path.abspath(path) for path in args.input],
+             **{name: path and os.path.abspath(path) for name, path in (("cwd", args.cwd), ("worktree", args.worktree))}}
+    # A writer can follow only the review its own run asked for, so it never joins another one.
+    job = [brief_sha256, named] if writer_run is None else [brief_sha256, named, writer_run]
+    return store.digest(json.dumps(job, sort_keys=True).encode())
 
 
 class Submission:
@@ -490,7 +538,6 @@ class Submission:
         ``account``: the one the caller pinned, None for one that dispatch chose, which may choose another next time.
         """
         from lu_machinery.dispatcher.ownership import TASK_ID_ENV
-        from lu_machinery.dispatcher.providers.claude import model_id
         from lu_machinery.orchestration import dispatch_admission
 
         self.brief = brief
@@ -500,14 +547,7 @@ class Submission:
         brief_sha256 = store.digest(brief)
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
                  "pinned_head": (args.pinned_head or "").lower() or None}
-        asked = {name: value for name, value in vars(args).items() if name not in _NOT_THE_JOB}
-        # One spelling for each job: an alias is the model it runs, and a path does not depend on the caller's directory.
-        named = {**asked, **route, "model": model_id(args.model) or args.model, "account": account,
-                 "hard_timeout": float(args.hard_timeout), "input": [os.path.abspath(path) for path in args.input],
-                 **{name: path and os.path.abspath(path) for name, path in (("cwd", args.cwd), ("worktree", args.worktree))}}
-        # A writer can follow only the review its own run asked for, so it never joins another one.
-        job = [brief_sha256, named] if self.writer_run is None else [brief_sha256, named, self.writer_run]
-        key = store.digest(json.dumps(job, sort_keys=True).encode())
+        key = job_key(args, agent, repo, brief_sha256, account=account, writer_run=self.writer_run)
         server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {
             **route, "file": f"{key}.json", "task_id": task_id, "brief_sha256": brief_sha256,
@@ -527,6 +567,8 @@ class Submission:
                 self._join(self.request)
 
     def _join(self, request: Ticket) -> None:
+        from lu_machinery.dispatcher import prepared_work
+
         for ticket in _sweep():
             if ticket["file"] == request["file"]:
                 if ticket["cancelling"]:
@@ -535,6 +577,12 @@ class Submission:
                     raise Conflict(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
+                raise Conflict(_ID_TAKEN)
+        key = str(request["file"]).removesuffix(".json")
+        for prep in prepared_work.list_prepared():
+            if prep["key"] == key:
+                raise Conflict(f"start_already_prepared: cancel {prep['task_id']} before starting the same job at once")
+            if request["task_id"] in {prep["task_id"], prep.get("current_task_id")}:
                 raise Conflict(_ID_TAKEN)
 
     def _own(self) -> None:
@@ -691,9 +739,10 @@ class Submission:
         # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
         learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
                            or _bad_settings(exc))
-        holds_back = (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
+        is_prepared = bool(before.get("prepared_file"))
+        holds_back = (not is_prepared) and (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
-        holds_turn = waits_for == [_PACE] and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
+        holds_turn = (not is_prepared) and waits_for == [_PACE] and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
         if self.ticket is None:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
@@ -818,12 +867,26 @@ def main(argv: Sequence[str]) -> int:
         return cli.main(payload["argv"], initialize_process=True, detached=True)
     [name, run_nonce] = argv
     error = "queued dispatch ended without an answer"
+    first_try = True
     while True:
-        _pause(_load(directory() / name, run_nonce))
+        current = _load(directory() / name, run_nonce)
+        # A freshly released prepared ticket has not tried yet; attempt immediately before pausing on retries.
+        if not (first_try and current is not None and current.get("prepared_file") and current.get("tries", 0) == 0):
+            _pause(current)
+        first_try = False
         if (ticket := _load(directory() / name, run_nonce)) is None:
             return 0
         if ticket["cancelling"]:
             break
+        if ticket.get("prepared_file"):
+            from lu_machinery.dispatcher import prepared_work
+
+            if not prepared_work.waiter_should_continue(ticket):
+                with contextlib.suppress(OSError, ValueError), _locked():
+                    if (held := _load(directory() / name, run_nonce)) is not None and _own_record(held) is None:
+                        (directory() / name).unlink(missing_ok=True)
+                        prepared_work.clear_active_waiter_locked(held)
+                return 0
         if (queues := _setting()) is None:
             continue
         # Only for a start pinned to one server: for another, placement may find one that its last try could not use.
@@ -836,13 +899,22 @@ def main(argv: Sequence[str]) -> int:
             break
     tries = ticket["tries"]
     while True:
+        settled_prepared: Ticket | None = None
         with contextlib.suppress(OSError, ValueError), _locked():  # else keep the answer until a record can be written
             if (ticket := _load(directory() / name, run_nonce)) is None:
                 return 0
             if ticket["tries"] == tries:  # ended outside the recorded refusals: not the capacity it waited for
                 ticket.update(never_started_reason=str(StartRefusal.SETUP), refusal_reason=None)
             if _settle(ticket, error):
-                return 0
+                settled_prepared = ticket if ticket.get("prepared_file") else None
+                if settled_prepared is None:
+                    return 0
+        if settled_prepared is not None:
+            from lu_machinery.dispatcher import prepared_work
+
+            with contextlib.suppress(OSError, ValueError):
+                prepared_work.after_waiter_exit(settled_prepared)
+            return 0
         _pause()
 
 
