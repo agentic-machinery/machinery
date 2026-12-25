@@ -2,8 +2,10 @@
 
 import base64
 import dataclasses
+import errno
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -16,7 +18,7 @@ import pytest
 
 from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
-from lu_machinery.dispatcher import admission, cli, hands_serve, placement, store, worker
+from lu_machinery.dispatcher import admission, cli, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -227,6 +229,7 @@ def test_least_ahead_codex_account_is_chosen_only_while_eligible(b_row, refused,
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
+MAX_AGE = codex_accounts.LOGIN_PROOF_MAX_AGE_S
 DAY = 86400.0
 # A stand-in for ``codex app-server``: it renews the login of its CODEX_HOME with a single-use key, saves before it
 # answers, and answers a usage request with the status the provider has. ``provider`` holds that state.
@@ -434,7 +437,7 @@ def test_a_saved_renewal_survives_a_read_error(codex_provider, days, name):
     left.mkdir(mode=0o700)
     (left / "auth.json").write_text(json.dumps(_login("key-2", days=10)))
     digest = hashlib.sha256(codex_provider.auth.read_bytes()).hexdigest()
-    (left / "attempt").write_text(f"{digest} {_ended_group()}")
+    (left / "attempt").write_text(codex_accounts._attempt_record(digest, _ended_group()))
     (left / name).chmod(0)
     assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_failed"
     (left / name).chmod(0o600)
@@ -442,16 +445,37 @@ def test_a_saved_renewal_survives_a_read_error(codex_provider, days, name):
     assert codex_provider.saved()["tokens"]["refresh_token"] == "key-2" and codex_provider.state()["used"] == ["key-1"]
 
 
-@pytest.mark.parametrize("group", ["", "0", "1", "-1", "word", "9" * 30])
-def test_a_damaged_record_stops_the_renewal_and_keeps_what_was_saved(codex_provider, group):
-    """Defect class: a damaged process number asks about our own processes, or ends the run with a traceback."""
+@pytest.mark.parametrize("damage", [
+    lambda text: "", lambda text: text[1:], lambda text: text[64:], lambda text: text[:-1], lambda text: text.split()[0],
+    lambda text: ("1" if text[0] == "0" else "0") + text[1:],
+    lambda text: text.replace(" ", " 1", 1), lambda text: text.replace(" ", " -", 1), lambda text: "\u00e9" + text])
+def test_a_damaged_record_stops_the_renewal_and_keeps_what_was_saved(codex_provider, damage):
+    """Defect class: a damaged record counts as one for another login or process, so the saved renewal is removed."""
     codex_provider.write(_login("key-1", days=6))
     left = codex_provider.auth.parent / codex_accounts._RENEWAL_DIR
     left.mkdir(mode=0o700)
     (left / "auth.json").write_text(json.dumps(_login("key-2", days=10)))
-    (left / "attempt").write_text(f"{hashlib.sha256(codex_provider.auth.read_bytes()).hexdigest()} {group}")
+    digest = hashlib.sha256(codex_provider.auth.read_bytes()).hexdigest()
+    (left / "attempt").write_text(damage(codex_accounts._attempt_record(digest, _ended_group())))
     assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_failed"
     assert (left / "auth.json").exists() and codex_provider.state()["used"] == []
+
+
+def test_a_key_that_was_not_sent_is_not_recorded_as_sent(codex_provider, monkeypatch):
+    """Defect class: the disk fails after the record is written, so a login that can be renewed counts as spent."""
+    codex_provider.write(_login("key-1", days=6))
+    codex_provider.state(next=_login("key-2", days=10))
+    replace = write_boundary._replace_below
+
+    def fail_after(parent, name, data):
+        replace(parent, name, data)
+        if name == codex_accounts._ATTEMPT_FILE:
+            raise OSError(errno.EIO, "failed")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(write_boundary, "_replace_below", fail_after)
+        assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_failed"
+    assert codex_provider.state()["used"] == [] and codex_accounts.renew_codex_login("sub") is True
 
 
 def test_a_sign_in_during_a_renewal_wins(codex_provider, monkeypatch):
@@ -598,7 +622,8 @@ def test_an_unanswered_check_does_not_undo_a_rejection_made_meanwhile(codex_prov
     home = codex_provider.auth.parent
 
     def rejected_meanwhile(*_):
-        codex_accounts._record_answer(home, codex_accounts._login_version(home), "codex_account_login_rejected")
+        codex_accounts._record_answer(
+            home, codex_accounts._login_version(home), "codex_account_login_rejected", asked_at=time.time())
         return None
 
     monkeypatch.setattr(codex_accounts, "_codex_answer", rejected_meanwhile)
@@ -628,15 +653,89 @@ def test_an_answer_never_counts_for_a_login_that_came_later(codex_provider, monk
     assert codex_provider.state()["asked"] == 2
 
 
-@pytest.mark.parametrize("damage", ['{"checked_at": NaN}', '{"since": Infinity}', "[" * 5000])
+def test_an_older_acceptance_does_not_undo_a_newer_rejection(codex_provider, monkeypatch):
+    """Defect class: two checks run at once; the one that was accepted first is kept last and hides the rejection."""
+    codex_provider.write(_login("key-1", days=9))
+    ask = codex_accounts._codex_answer
+
+    def rejected_meanwhile(*args, **options):
+        answer = ask(*args, **options)
+        monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+        codex_provider.state(usage="401 Unauthorized")
+        assert _refusal(lambda: codex_accounts.codex_login_end("sub")) == "codex_account_login_rejected"
+        return answer
+
+    monkeypatch.setattr(codex_accounts, "_codex_answer", rejected_meanwhile)
+    for _ in range(2):
+        assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
+    codex_provider.state(usage="200")
+    codex_accounts.codex_login_end("sub", max_age_s=0)  # a later question can undo it
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_a_rejection_that_cannot_be_kept_still_takes_the_account_out(codex_provider, alerts, monkeypatch, read_only):
+    """Defect class: the disk is full or read-only, so the older acceptance stays and counts again at the next outage."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_accounts.require_usable_codex_login("sub")
+
+    def refuse(*_, **__):
+        raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr(write_boundary, "_replace_below", refuse)
+    if read_only:
+        monkeypatch.setattr(codex_accounts.Path, "unlink", refuse)
+    codex_provider.state(usage="401 Unauthorized")
+    alerts.round()
+    assert len(alerts.sent) == 1 and "codex_account_login_rejected" in alerts.sent[0][1]
+    codex_provider.state(usage="503 Service Unavailable")
+    alerts.round()
+    assert len(alerts.sent) == 2 and "codex_account_login_unverified" in alerts.sent[1][1]
+    monkeypatch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", MAX_AGE)
+    if read_only:  # the old answer cannot be removed either, and it loses its value with its age
+        monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + 2 * MAX_AGE))
+    assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_unverified"
+
+
+def test_an_outage_that_quotes_a_refusal_is_no_refusal(codex_provider):
+    """Defect class: the text of a server error mentions 401, and a good account is taken out."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_accounts.require_usable_codex_login("sub")
+    codex_provider.state(usage='503 Service Unavailable; content-type=text/plain; body=upstream failed: 401 Unauthorized')
+    assert _refusal(lambda: codex_accounts.codex_login_end("sub", max_age_s=0)) == "codex_account_login_unverified"
+    codex_accounts.require_usable_codex_login("sub")
+
+
+def test_an_outage_after_a_rejection_is_an_alert_of_its_own(codex_provider, alerts, monkeypatch):
+    """Defect class: a known rejection hides that the check gets no answer any more."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    codex_provider.write(_login("key-1", days=9))
+    for usage, minutes, sent in (("401 x", 0, 1), ("503 x", 1, 1), ("503 x", 20, 1), ("503 x", 20, 2), ("503 x", 20, 2),
+                                 ("401 x", 1, 2), ("503 x", 1, 2), ("503 x", 40, 3)):
+        ahead[0] += minutes * 60.0
+        codex_provider.state(usage=usage)
+        alerts.round()
+        assert len(alerts.sent) == sent
+        assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
+
+
+def _set(**fields):
+    return lambda proof: proof.write_text(json.dumps({**json.loads(proof.read_text()), **fields}))
+
+
+@pytest.mark.parametrize("damage", [
+    _set(checked_at=math.nan), _set(since=math.inf), _set(silent_since="x"), _set(accepted=None), _set(accepted=1),
+    lambda proof: proof.write_text(""), lambda proof: proof.write_text("null"), lambda proof: proof.write_text("[" * 1000),
+    lambda proof: proof.write_text(proof.read_text()[:-1]), lambda proof: proof.write_bytes(b"\xff"),
+    lambda proof: proof.write_text(" " * 5000), lambda proof: proof.chmod(0), lambda proof: proof.chmod(0o644),
+    lambda proof: (proof.unlink(), proof.symlink_to(proof.with_name("auth.json")))])
 def test_a_damaged_kept_answer_means_a_new_check(codex_provider, damage):
     """Defect class: a damaged proof file raises outside the typed refusals, or counts as a proof."""
     codex_provider.write(_login("key-1", days=9))
     codex_accounts.codex_login_end("sub")
-    proof = codex_provider.auth.with_name(codex_accounts._PROOF_FILE)
-    kept = json.loads(proof.read_text())
-    proof.write_text(json.dumps({**kept, **json.loads(damage)}) if damage[0] == "{" else damage[:1000])
-    codex_accounts.codex_login_end("sub")
+    damage(codex_provider.auth.with_name(codex_accounts._PROOF_FILE))
+    for _ in range(2):  # the new answer replaces it
+        codex_accounts.codex_login_end("sub")
     assert codex_provider.state()["asked"] == 2
 
 

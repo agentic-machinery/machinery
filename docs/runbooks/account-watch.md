@@ -138,7 +138,7 @@ So a stop must wait for it: set `KillSignal=SIGCONT`, which ends nothing, and a 
 | `codex_account_login_expired` | The login ended, and no renewal was saved | Check the timer. Run the command once. If that fails, sign in again |
 | `codex_account_login_rejected` | The provider refuses the login | Sign in again on that server |
 | `codex_account_not_logged_in` | There is no login file | Sign in on that server |
-| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing | Fix the cause. Work still goes there if the provider's last answer accepted the login |
+| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing, or the disk is full | Fix the cause. Work still goes there if the provider's last answer accepted the login |
 | `codex_account_renewal_failed` | A renewal is a day late, or could not start | Check the timer and the disk, and run the command once. The login still works until it ends. If a file in `.login-renewal` is damaged, sign in again and empty that folder |
 | `codex_account_renewal_unknown` | The key was sent and no new login came back | Sign in again before the login ends. Until then it still works |
 | `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
