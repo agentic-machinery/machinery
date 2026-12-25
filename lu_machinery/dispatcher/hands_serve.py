@@ -104,8 +104,9 @@ def runnable_models() -> list[str] | None:
 def runnable_accounts() -> list[str]:
     """``<agent>:<label>`` for every account a worker here can bind: labels only, never a path, identity or secret.
 
-    A default label needs no binding and is always listed; its login is not probed. Any other label is listed only
-    when this server's private binding file binds it to a private directory that exists.
+    Claude's and AGY's default label needs no binding and is always listed; its login is not probed. Any other label
+    is listed only when this server's private binding file binds it to a private directory that exists. A Codex
+    subscription, the default one included, is listed only while its login is usable (``require_usable_codex_login``).
     """
     from lu_machinery.agent_runtime import agy_accounts, attempt_boundary, codex_accounts
 
@@ -113,14 +114,19 @@ def runnable_accounts() -> list[str]:
         with attempt_boundary._open_claude_directory(attempt_boundary.load_claude_account_binding(label).config_dir):
             pass
 
-    found = [f"agy:{agy_accounts.DEFAULT_AGY_ACCOUNT}", f"claude:{attempt_boundary.DEFAULT_CLAUDE_ACCOUNT}",
-             f"codex:{codex_accounts.DEFAULT_CODEX_ACCOUNT}"]
+    def codex_login(label: str) -> None:
+        if label in codex_accounts.CODEX_SUBSCRIPTION_ACCOUNTS:
+            codex_accounts.require_usable_codex_login(label)
+        else:
+            codex_accounts.codex_account_home(label)
+
+    found = [f"agy:{agy_accounts.DEFAULT_AGY_ACCOUNT}", f"claude:{attempt_boundary.DEFAULT_CLAUDE_ACCOUNT}"]
     bound: tuple[tuple[str, tuple[str, ...], Callable[[str], object]], ...] = (
         ("agy", agy_accounts.AGY_BOUND_ACCOUNTS, agy_accounts.agy_account_home),
         ("claude", tuple(label for label in attempt_boundary.CLAUDE_ACCOUNT_LABELS
                          if label != attempt_boundary.DEFAULT_CLAUDE_ACCOUNT),
          claude_home),
-        ("codex", codex_accounts.CODEX_BOUND_ACCOUNTS, codex_accounts.codex_account_home),
+        ("codex", codex_accounts.CODEX_ACCOUNT_LABELS, codex_login),
     )
     for agent, labels, binding in bound:
         for label in labels:
@@ -336,6 +342,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
     "test_slots": frozenset(),
+    "codex_logins": frozenset(),
     "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
@@ -1695,6 +1702,10 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = host.hello()
         elif verb == "test_slots":
             header = host.test_slots()
+        elif verb == "codex_logins":
+            from lu_machinery.agent_runtime import codex_accounts
+
+            header = {"accounts": codex_accounts.login_reports()}
         elif verb == "can_run":
             header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"],
                                   request["branch"])

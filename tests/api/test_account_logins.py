@@ -7,13 +7,13 @@ import sys
 import threading
 import time
 from contextlib import nullcontext
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.api import account_logins
+from lu_machinery.api import account_logins, runtime_router
 
 
 def _completed(stdout: bytes = b"", returncode: int = 0) -> tuple[int, bytes]:
@@ -25,7 +25,6 @@ def probe_env(monkeypatch, tmp_path):
     monkeypatch.setattr(account_logins.Path, "home", lambda: tmp_path)
     (tmp_path / ".claude").mkdir()
     monkeypatch.setattr(account_logins, "_cli", lambda name: f"/opt/{name}")
-    monkeypatch.setattr(account_logins, "codex_account_home", lambda label: tmp_path / f"codex-{label}")
     monkeypatch.setattr(account_logins, "account_binding", lambda label: nullcontext(
         SimpleNamespace(config_dir=tmp_path / ".claude", account="acct-secret-uuid")))
     monkeypatch.setattr(account_logins, "_open_claude_directory", lambda path: nullcontext(1))
@@ -97,16 +96,34 @@ def test_claude_row_publishes_no_identity_and_unreadable_is_unknown(probe_env, m
     assert account_logins._claude_row("a")["logged_in"] is None
 
 
-def test_codex_signed_out_only_on_its_answer_and_failures_are_unknown(probe_env, monkeypatch):
-    """Defect class: a failed or refused login check reads as signed in, or a failure as signed out."""
-    monkeypatch.setattr(account_logins, "_run", lambda *a, **k: _completed(b"Not logged in\n", returncode=1))
-    row = account_logins._codex_row("sub")
-    assert row["logged_in"] is False and row["expires_at"] is None and row["expiry_reported"] is False
-    monkeypatch.setattr(account_logins, "_run", lambda *a, **k: _completed(b"Logged in using ChatGPT\n"))
-    assert account_logins._codex_row("sub")["logged_in"] is True
-    for failure in (_completed(b"error: config unreadable\n", returncode=2), _completed(returncode=1), None):
-        monkeypatch.setattr(account_logins, "_run", lambda *a, out=failure, **k: out)
-        assert account_logins._codex_row("b-sub")["logged_in"] is None
+def test_the_monitor_refresh_checks_every_codex_login_for_an_alert(monkeypatch):
+    """Defect class: nobody raises the alert when no timer runs, or a slow server holds back the page."""
+    seen = []
+    monkeypatch.setattr(account_logins, "_probe_all", lambda: [{"account": "Codex a"}])
+    monkeypatch.setattr(account_logins, "_snapshot", None)
+    monkeypatch.setattr(account_logins, "_snapshot_at", 0.0)
+    monkeypatch.setattr(account_logins, "alert_broken_logins", lambda: seen.append(account_logins._snapshot["accounts"]))
+    account_logins._refresh()
+    assert seen == [[{"account": "Codex a"}]]
+
+
+def test_codex_row_follows_the_provider_and_shows_the_real_end(monkeypatch):
+    """Defect class: an ended or refused login reads as signed in, or a failed check as signed out."""
+    end = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
+    monkeypatch.setattr(account_logins, "codex_login_end", lambda label: end)
+    assert account_logins._codex_row("b-sub") == {
+        "account": "Codex b", "provider": "codex", "logged_in": True, "expires_at": "2030-01-02T03:04:05Z",
+        "expiry_reported": True}
+    for code, logged_in in (("codex_account_login_expired", False), ("codex_account_login_rejected", False),
+                            ("codex_account_not_logged_in", False), ("codex_account_login_unverified", None),
+                            ("codex_account_unbound", None)):
+        def refuse(label, code=code):
+            raise account_logins.CodexAccountRefused(code)
+
+        monkeypatch.setattr(account_logins, "codex_login_end", refuse)
+        row = account_logins._codex_row("sub")
+        assert row["logged_in"] is logged_in and row["error"] == code
+        assert runtime_router._public_logins({"accounts": [row]}, {})["accounts"][0]["reason_code"] == code
 
 
 def test_probe_output_over_the_cap_is_unknown_and_not_kept(tmp_path, monkeypatch):

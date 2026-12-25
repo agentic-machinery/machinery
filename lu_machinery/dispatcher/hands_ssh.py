@@ -49,6 +49,7 @@ from lu_machinery.dispatcher.placement import (
 )
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_UTC = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 _REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
@@ -266,6 +267,21 @@ class SshHands:
         if set(reply) != {"ok", *counts} or not all(type(count) is int and count >= 0 for count in counts.values()):
             raise HandsReplyLost("test_slots")
         return cast(Mapping[str, int], counts)
+
+    def codex_logins(self, *, timeout: float) -> list[dict[str, Any]]:
+        """The peer's ``codex_accounts.login_reports``: labels, dates and codes. An older peer refuses the request."""
+        from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+        reply, _ = self._call("codex_logins", timeout=timeout)
+        rows = reply.get("accounts")
+        if set(reply) != {"ok", "accounts"} or not isinstance(rows, list) or not all(
+                isinstance(row, dict) and set(row) == {"account", "ends_at", "code", "alert", "version"}
+                and row["account"] in CODEX_SUBSCRIPTION_ACCOUNTS
+                and (row["ends_at"] is None or (isinstance(row["ends_at"], str) and _UTC.fullmatch(row["ends_at"])))
+                and (row["code"] is None or (isinstance(row["code"], str) and _CODE.fullmatch(row["code"])))
+                and type(row["alert"]) is bool and type(row["version"]) is int for row in rows):
+            raise HandsReplyLost("codex_logins")
+        return rows
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
         reply, _ = self._call("prepare", {"h": h, "task_id": task_id, "nonce": nonce, "spec": dict(spec)})

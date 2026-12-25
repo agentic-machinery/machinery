@@ -124,8 +124,10 @@ The peer also reports the model IDs in its own model catalog, runtime overlay in
 retired models left out, and the account labels bound to a directory it has. It sends labels only, never a
 path, identity or secret. Placement refuses a peer that cannot run the task and names what is
 missing, for example `placement_server_ineligible: <peer>: account_binding_missing:codex:api`
-or `model_missing:<model id>`. A default label (`claude:a`, `codex:sub`, `agy:a`) needs no
-binding file, so the peer always reports it without checking its login. The report reads the
+or `model_missing:<model id>`. The default labels `claude:a` and `agy:a` need no
+binding file, so the peer always reports them without checking their login. A Codex subscription
+(`codex:sub`, `codex:b-sub`) is reported only while its login has not ended and the provider's last answer
+accepted it ([Codex sign-ins](account-watch.md#codex-sign-ins)). The report reads the
 same default configuration files as the workers. If the peer's units override those locations
 through environment variables, set the same variables for the SSH session.
 

@@ -101,3 +101,42 @@ role, model and share.
 
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
+
+## Codex sign-ins
+
+The provider accepts a Codex renewal key once. If a run uses it and the renewed login is not saved, the account is
+signed out. So dispatched runs cannot renew (`codex_accounts.NO_RENEWAL_ENV`), and one command per server does it.
+A timer runs it every ten minutes as the user who owns the logins, on every server that has one:
+
+```bash
+.venv/bin/python -m lu_machinery.agent_runtime.codex_accounts renew
+```
+
+The unit needs access to the provider and to the account's Codex home. Give it a stop timeout of at least three
+minutes: a renewal that is cut off can lose the login.
+
+- **Renewal.** A login lasts ten days and is renewed when seven are left, which leaves about 1000 tries. Codex renews
+  a copy in `.login-renewal` below the account's Codex home, and the result replaces `auth.json` only when it is the same
+  login with newer tokens. A renewal that an interrupted run left there is saved by the next one.
+- **Check.** Each run asks the provider for the account's usage with the login. That uses no model and cannot renew.
+  `/api/runtime/logins` and the accounts a peer reports use the same check and keep its answer for five minutes.
+- **Placement.** A peer stops reporting an account when its login has ended, is missing, or is rejected (401 or 403). A
+  check without an answer (network, time limit) keeps the provider's last answer for that login, and the page shows
+  "unknown". A new sign-in is reported after its first accepted check.
+- **Alert.** Main's Monitor checks its own logins and asks each placement server for its logins (`codex_logins`) about
+  every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
+  reason: at once for an ended, rejected or missing login, after 30 minutes when the check gets no answer, and when a
+  renewal is a day late, which leaves six days. A server that gives no answer for 30 minutes is an alert of its own.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `codex_account_login_expired` | The login ended, and no renewal was saved | Check the timer. Run the command once. If that fails, sign in again |
+| `codex_account_login_rejected` | The provider refuses the login | Sign in again on that server |
+| `codex_account_not_logged_in` | There is no login file | Sign in on that server |
+| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing | Fix the cause. Work still goes there if the provider's last answer accepted the login |
+| `codex_account_renewal_failed` | No renewal was saved, though one is due | Check the timer and run the command once. The login still works until it ends. Sign in again before that |
+| `codex_account_renewal_refused` | The new login does not have the shape of the old one | It stays in `.login-renewal/auth.json`. Compare the field names, then sign in again |
+| `codex_account_server_silent` | Main gets no answer about the logins of that server | Check that the server is up and has the same release as main |
+| `codex_account_login_changed` | Someone signed in during the renewal | Nothing: the new sign-in is used |
+
+A new sign-in is checked at once and clears the state.
