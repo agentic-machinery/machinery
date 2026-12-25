@@ -19,7 +19,7 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1746,6 +1746,7 @@ class AuthorityService:
         lease_seconds: int,
         max_attempts: int,
         limit: int | None = None,
+        exclude_ids: Collection[str] = (),
         resume_owned: bool = True,
         now: str | None = None,
     ) -> list[AuthorityDeliveryLease]:
@@ -1754,6 +1755,7 @@ class AuthorityService:
         Each delivery gets its own lease, fence token and attempt row. The worker's current
         leases can be resumed with their fence and expiry unchanged. Stops precede questions,
         then ordinary mail. Ordering uses the sender-assigned kind without reading bodies.
+        Retries exclude already reported deliveries before applying the remaining limit or leasing.
         """
         (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
         recipient_name = _nonempty(target.recipient, field="recipient")
@@ -1777,7 +1779,10 @@ class AuthorityService:
                 (recipient_name, bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name)), _SUPERVISORY_REQUEST_KIND,
                  resume_owned, worker, max_attempts, now_value),
             ).fetchall()
-            rows = [row for row in rows if not self._stored_kimi_delivery(row)]
+            rows = [
+                row for row in rows
+                if row["delivery_id"] not in exclude_ids and not self._stored_kimi_delivery(row)
+            ]
             selected = rows[:limit]
             for row in selected:
                 if row["state"] == "queued":
