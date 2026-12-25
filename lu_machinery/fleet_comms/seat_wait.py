@@ -655,7 +655,7 @@ def _list_open_deliveries(
                JOIN authority_message_metadata meta USING (message_id)
                WHERE d.recipient = ?
                  AND d.state IN ('queued', 'running')
-                 AND (d.deadline_at IS NULL OR d.deadline_at > ?)
+                 AND (m.kind = 'stop' OR d.deadline_at IS NULL OR d.deadline_at > ?)
                  AND NOT EXISTS (SELECT 1 FROM authority_idempotency i
                      WHERE i.namespace = 'supervisory-consumption:' || d.delivery_id)
                  AND """

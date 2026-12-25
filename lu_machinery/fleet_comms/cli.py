@@ -2226,8 +2226,10 @@ def build_parser() -> argparse.ArgumentParser:
     channel_publish.add_argument("--source", default="operator")
     channel_publish.add_argument("--recipient", action="append", default=[])
     channel_publish.add_argument("--kind", default="message",
-                                 help="Use --kind stop to block dispatch, review recording and landing until read "
-                                      "and acknowledged. Stops precede questions and ordinary mail (default: message)")
+                                 help="Use --kind stop to block the worker's dispatch, review recording and landing "
+                                      "until read and acknowledged. Stops stay readable past the delivery deadline. "
+                                      "Use a PR hold to stop other callers, including the queue keeper. "
+                                      "Stops precede questions and ordinary mail (default: message)")
     channel_publish.add_argument("--conversation-id")
     channel_publish.add_argument("--in-reply-to")
     channel_publish.add_argument("--correlation-id")

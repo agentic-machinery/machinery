@@ -701,7 +701,7 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
             conn.execute("BEGIN")
             conn.execute("SELECT delivery_id, state FROM authority_wake_receipts LIMIT 0")
             where = """d.recipient = ? AND d.state IN ('queued', 'running')
-                AND (d.deadline_at IS NULL OR d.deadline_at > ?)
+                AND (m.kind = 'stop' OR d.deadline_at IS NULL OR d.deadline_at > ?)
                 AND NOT EXISTS (SELECT 1 FROM authority_idempotency i
                     WHERE i.namespace = 'supervisory-consumption:' || d.delivery_id)
                 AND """ + _SUPERVISORY_CLAIM_PREDICATE + " AND m.kind <> ?"
@@ -750,14 +750,18 @@ def unread_stop(task: str) -> bool | None:
         return None  # Storage diagnostics can disclose private paths.
 
 
-def stop_refusal(task: str | None = None, *, landing: bool = False) -> str | None:
+def stop_refusal(task: str | None = None, *, landing: bool = False, review_parent: bool = False) -> str | None:
     """Check caller and originating worker, including automatic recording and settlement on their behalf."""
     from lu_machinery.dispatcher.ownership import TASK_ID_ENV
     from lu_machinery.fleet_comms import peer_relay
 
     alias = os.environ.get(peer_relay.RELAY_ENV)
-    for recipient in dict.fromkeys((os.environ.get(TASK_ID_ENV), task)):
+    caller = os.environ.get(TASK_ID_ENV)
+    for recipient in dict.fromkeys((caller, task)):
         if not recipient:
+            continue
+        # A settled parent cannot read mail. Only an independent recorder may proceed on its behalf.
+        if review_parent and recipient != caller and not alias and _task_standing(recipient) == "settled":
             continue
         try:
             stopped = (peer_relay.task_scope(alias, recipient, include_stop=True).get("unread_stop")
@@ -1768,7 +1772,7 @@ class AuthorityService:
                    WHERE d.recipient = ? AND (? OR m.kind <> ?)
                      AND ((? AND d.state = 'running' AND d.lease_owner = ?)
                           OR (d.state = 'queued' AND (m.kind = 'stop' OR d.attempt_count < ?)
-                              AND (d.deadline_at IS NULL OR d.deadline_at > ?)))
+                              AND (m.kind = 'stop' OR d.deadline_at IS NULL OR d.deadline_at > ?)))
                    ORDER BY m.kind <> 'stop', m.kind <> 'question', d.state <> 'running', d.created_at ASC, d.delivery_id ASC""",
                 (recipient_name, bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name)), _SUPERVISORY_REQUEST_KIND,
                  resume_owned, worker, max_attempts, now_value),
@@ -2104,9 +2108,10 @@ class AuthorityService:
         now_value = self._now_string(now)
         cutoff = _iso(_parse_iso(now_value, field="now") - timedelta(days=older_than_days))
         rows = self._conn.execute(
-            """SELECT delivery_id, recipient, message_id FROM authority_deliveries
-               WHERE state IN ('queued', 'running') AND created_at <= ?
-                 AND (deadline_at IS NULL OR deadline_at <= ?)""",
+            """SELECT d.delivery_id, d.recipient, d.message_id FROM authority_deliveries d
+               JOIN comms_messages m USING (message_id)
+               WHERE d.state IN ('queued', 'running') AND d.created_at <= ? AND m.kind <> 'stop'
+                 AND (d.deadline_at IS NULL OR d.deadline_at <= ?)""",
             (cutoff, now_value),
         ).fetchall()
         return [row for row in rows if not self._stored_kimi_delivery(row)]
@@ -2807,7 +2812,7 @@ class AuthorityService:
         ``cleanup_ids`` is given only by the operator's stale-delivery cleanup.
         Its rows dead-letter as ``CLEANUP_EXPIRY_REASON`` and share one summary
         notice. Any other row past a real deadline stays ``deadline_expired``
-        with its per-row notice; inside a cleanup batch a stored session-CTO
+        with its per-row notice except stops, which must stay readable. Inside a cleanup batch a stored session-CTO
         recipient is notified through the durable CTO, so its refusal cannot
         roll back the batch.
 
@@ -2828,10 +2833,11 @@ class AuthorityService:
         # order is the notices' order: keep it the stored row order whichever
         # index serves the filter (#2051).
         expired = self._conn.execute(
-            """SELECT delivery_id, fence_token, recipient, message_id FROM authority_deliveries
-               WHERE state IN ('queued', 'running') AND deadline_at IS NOT NULL
-                 AND deadline_at <= ?
-               ORDER BY rowid""",
+            """SELECT d.delivery_id, d.fence_token, d.recipient, d.message_id FROM authority_deliveries d
+               JOIN comms_messages m USING (message_id)
+               WHERE d.state IN ('queued', 'running') AND d.deadline_at IS NOT NULL
+                 AND d.deadline_at <= ? AND m.kind <> 'stop'
+               ORDER BY d.rowid""",
             (now,),
         ).fetchall()
         for row in expired:
@@ -2895,7 +2901,7 @@ class AuthorityService:
                FROM authority_deliveries d JOIN comms_messages m USING (message_id)
                WHERE d.recipient = ? AND d.state = 'running' AND d.lease_expires_at IS NOT NULL
                  AND d.lease_expires_at <= ?
-                 AND (d.deadline_at IS NULL OR d.deadline_at > ?)""",
+                 AND (m.kind = 'stop' OR d.deadline_at IS NULL OR d.deadline_at > ?)""",
             (lease_recipient, now, now),
         ).fetchall()
         for row in stale:

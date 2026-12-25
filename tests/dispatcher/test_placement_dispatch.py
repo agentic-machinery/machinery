@@ -2732,7 +2732,9 @@ def test_codex_turn_is_never_placed_on_a_peer(world, monkeypatch):
 @pytest.mark.parametrize(("mode", "account"), [
     ("read-only", "a"), ("read-only", "b"), ("workspace-write", "a"), ("workspace-write", "b"), ("orchestrator", "b"),
 ])
-def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe):
+def test_agy_peer_preserves_account_and_delivers(
+    world, local_origin, account_b, tmp_path, monkeypatch, mode, account, dispatch_slice_probe,
+):
     """Defect class: placement-dependent artifact loss, double sandboxing, wrong login or missing inputs."""
     from lu_machinery.agent_runtime import agy_accounts
     from lu_machinery.orchestration import dispatch_isolation
@@ -2760,13 +2762,7 @@ def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, mon
         monkeypatch.setattr(worker.admission, "spawn_supervisor", lambda *a, **kw: (
             spawn(*a, **kw)[0], {"launch_mode": "scope"}))
 
-    remote = tmp_path / "remote.git"
-    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
-    run_git(world.repo, "remote", "set-url", "origin", str(remote))
-    run_git(world.repo, "fetch", "-q", "origin")
-    world.metadata.update(github=str(remote), transport="file")
-    world.hands.origin = str(remote)
-    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    remote = local_origin
     monkeypatch.setattr(git, "_require_public_push", lambda *_: None)  # disposable local bare repository
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
