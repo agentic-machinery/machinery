@@ -1851,6 +1851,11 @@ def _delete_archived_refs(repo: Path, pairs: list[tuple[str, str]]) -> None:
             raise RuntimeError(f"{name}: skipped-worktree at final delete check")
         if name in active:
             raise RuntimeError(f"{name}: skipped-live-task or recent task at final delete check")
+    # A worker can start while we scan released tasks or check the batch.
+    # Retain earlier protections and take one last active snapshot for all refs.
+    started = _active_tasks(repo).intersection(name for name, _ in pairs)
+    if started:
+        raise RuntimeError(f"{min(started)}: skipped-live-task at final delete check")
     result = _git(repo, "update-ref", "--stdin", "--no-deref", input="".join(lines))
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()

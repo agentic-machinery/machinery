@@ -33,8 +33,9 @@ CTO runs **one** and starts the next only after it settles; the code does not en
 
 ## Report current work
 
-Publish an ordinary Fleet Comms message to `claude-cto` from your exact dispatch task ID with `--kind status` and one JSON
-object as the body:
+Send Fleet Comms messages to `claude-cto` from your exact dispatch task ID. For a start notice use `--kind start_notice`
+and plain text beginning with `Start notice:` so it is filed without waking the coordinator. The peer relay refuses
+that kind. For current work use `--kind status` and one JSON object as the body:
 
 ```json
 {"schema":"coordinator-report.v1","landed":"The API change merged.","moving":"Waiting on CI.","stuck":"","need":""}

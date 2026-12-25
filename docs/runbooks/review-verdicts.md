@@ -33,15 +33,14 @@ Recording by hand stays safe at any time. The recorder finds the verdict that is
 
 ## Record outcomes for a blocking verdict
 
-After you record `CHANGES_REQUESTED` or `BLOCKED`, label each blocking finding before the
-next review round. Use the existing IDs from the sealed review. If the verdict has no blocking
-finding IDs, omit `--finding` and supply `--evidence` to label the verdict itself. An author
-label describes what happened. It does not clear a recorded rejection.
+After recording `CHANGES_REQUESTED` or `BLOCKED`, label each blocking finding by its ID from
+the sealed review before the next round. If there are no blocking IDs, no label is required.
+An author label describes what happened. It does not clear a recorded rejection.
 
 The recorder saves the required IDs when it publishes a new blocking verdict. Both review
 admission and publication on a later head refuse with `REVIEW_OUTCOME_REQUIRED` until the
-author labels those IDs or labels a verdict with no IDs. Verdicts recorded before the
-requirement was introduced keep their earlier behavior.
+author labels all required IDs. Verdicts recorded before the requirement was introduced
+keep their earlier behavior.
 
 Outcome records live in the append-only `batch_state/model-stats/finding-outcomes.jsonl`
 ledger (`review-finding-outcome.v1`).
@@ -53,7 +52,7 @@ ledger (`review-finding-outcome.v1`).
      --task-id <id> --pr <N> --finding <F> --label <label> [--evidence <line>] [--finding-class <slug>]
    ```
 
-   See [`review-to-lint.md`](review-to-lint.md) for the optional `--finding-class` defect-class slug table, compatibility note, and 2-PR lint-filing procedure.
+   `--finding-class` requires `--finding`. See [`review-to-lint.md`](review-to-lint.md) for slugs, compatibility and the 2-PR lint-filing procedure.
 
    - `fixed` → `confirmed`
    - `wrong`, `invented`, `no_live_trigger` → `refuted`
@@ -61,7 +60,7 @@ ledger (`review-finding-outcome.v1`).
    - Any label contested by a later review (`CONTEST <id>: <reason>`, `kind="contest"`) → `contested`
 2. **Later-approval diff resolutions (`kind="resolution"`):** When `record_cf_verdict` publishes an `APPROVED` verdict on a new head, it compares each earlier blocking (`CHANGES_REQUESTED`) review's blocking findings (P0–P2 and security findings at any priority) against the local Git diff (`prev_head..approved_head`). A finding whose cited file changed resolves `confirmed`; one whose file remained unchanged resolves `refuted`. The first recorded resolution for a finding is retained across later approvals; these lines never conflict with or overwrite explicit author labels (`kind="label"`) and never enter `real_precision` in `/api/fleet/model-stats`.
 3. **Verdict requirements and labels.** A `verdict_requirement` row carries the blocking
-   finding IDs. A `verdict_label` row carries the author's outcome for a verdict with no
+   finding IDs. An optional `verdict_label` row carries the author's outcome for a verdict with no
    blocking IDs. It has no reviewer model or finding ID. The finding accuracy work in #1667
    uses `kind="label"` for findings and `kind="contest"` for reviewer disputes.
 

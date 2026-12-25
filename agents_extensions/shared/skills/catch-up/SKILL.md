@@ -17,8 +17,11 @@ events, not that nothing happened.
 - **Finished already?** Look for a merged or closed pull request, or a newer one that does the same.
 - **What became of its issue?** If it was closed as a duplicate, does this work serve the issue that took over?
 - **A newer decision?** Read the latest comments, the reason for any hold and the tracker.
-- **Does the problem still exist on today's main?** For a pull request or branch, follow [modernize](../modernize/SKILL.md) up to its verdict, without rebasing yet.
-  Otherwise reproduce the problem.
+- **Does the problem still exist on today's main?** For a PR or branch, follow [modernize](../modernize/SKILL.md) through the verdict only. Otherwise reproduce the problem.
+  Read-only workers skip the fetch and use current base and head SHAs supplied by the dispatcher or read with
+  `git ls-remote origin "refs/heads/$BASE" "refs/pull/$PR/head"` (substitute `"refs/heads/$BRANCH"` for the PR ref on a branch).
+  In either mode, take `OLD_HEAD` for a never-pushed branch from `git rev-parse --verify "refs/heads/$BRANCH"`.
+  If either tip or its history is unavailable, report the gap as **CONTINUE** without rebasing or pushing.
 - **Where does it come from?** Find the issue, order or task that started it.
 
 ## 2. Propose a drop, or continue?
@@ -34,12 +37,14 @@ the CTO if there is none. They decide after reading the issue and the orders in 
 - **The operator ordered it, or its origin is unknown:** nobody drops it. List it as an open question for the operator with your recommendation, and write the four lines
   below.
 
-Whoever closes it cleans up by recorded handle, never by pattern: the task ID, or the PID after reading its command line. A worktree or local branch goes only as
-`workflow.md` § Post-merge cleanup allows, once its content is on GitHub; the unmerged branch there stays. Leave shared data and other people's files alone.
+Whoever closes it cleans up by recorded handle, never by pattern. Use the task ID with its run nonce (`--run-nonce`), or the PID after reading its command line.
+A worktree or local branch goes only as `workflow.md` § Post-merge cleanup allows, once its content is on GitHub. The unmerged branch there stays.
+Leave shared data and other people's files alone.
 
 ## 3. Continue
 
-If the branch is yours to push, finish [modernize](../modernize/SKILL.md). End with four plain lines, for example:
+If the branch is yours to push, finish [modernize](../modernize/SKILL.md). For a first push use `--force-with-lease="refs/heads/$BRANCH:"` so the branch must still be absent.
+End with four plain lines, for example:
 
 > **What it is:** Lesson writers are not told how many practice rows a lesson needs, so they guess, and our check rejects a wrong count.
 > **Where it stands:** Pull request 13870 adds the number and still fits main. The one review finding is fixed, but nobody has reviewed the fix.

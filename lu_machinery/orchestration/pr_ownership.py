@@ -1138,15 +1138,18 @@ def _tick(now, path, observe, service_factory) -> tuple[list[str], bool]:
         if outbox:
             _save(path, data)  # preserve the scan time and payloads before delivery
         errors = _deliver_outbox(data, service_factory)
-        unknown = sorted(key for key, finding in findings.items() if finding.unknown)
+        unknown = {key for key, finding in findings.items() if finding.unknown}
+        # Custody suppresses ownerless alerts, but not a failed head observation.
+        unknown_count = len(unknown | unreadable.keys())
         outstanding = sorted(key for key, episode in data["episodes"].items() if episode["alerted_at"])
-        lines = [
-            f"pr ownership: open={len(keys)} ownerless={len(findings) - len(unknown)} unknown={len(unknown)} "
+        summary = (
+            f"pr ownership: open={len(keys)} ownerless={len(findings) - len(unknown)} unknown={unknown_count} "
             f"alerts_outstanding={len(outstanding)} new={len(notices['alert'])} cleared={len(notices['cleared'])} "
             f"undelivered={len(outbox)}"
-        ]
+        )
+        lines = [summary]
         lines += [f"pr ownership alert outstanding: {key}" for key in outstanding]
-        lines += [f"pr ownership unknown: {key}" for key in unknown if key not in unreadable]
+        lines += [f"pr ownership unknown: {key}" for key in sorted(unknown - unreadable.keys())]
         lines += [f"pr ownership unknown: {key}: {unreadable[key]}" for key in sorted(unreadable)]
         lines += errors
         return lines, bool(errors or unreadable)

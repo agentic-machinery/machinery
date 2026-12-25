@@ -477,7 +477,7 @@ def test_parent_wait_recovers_only_its_own_sealed_read_only_reply(tmp_path, monk
 
 
 def test_agy_unreachable_delivery_tool_in_sandbox(tmp_path, monkeypatch, configured_roots, host_layout):  # noqa: F811
-    """A release symlink outside the mount must not strand the advertised Fleet command."""
+    """A read-only AGY launch loses its Fleet command or cannot receive and ack its own reply."""
 
     if not _bwrap_usable():
         pytest.skip("needs a usable unprivileged bubblewrap")
@@ -509,16 +509,31 @@ def test_agy_unreachable_delivery_tool_in_sandbox(tmp_path, monkeypatch, configu
         return json.loads(proc.stdout)
 
     fleet("channel", "create", "cto")
+    fleet("channel", "publish", "cto", "answer", "--sender", parent, "--recipient", child,
+          "--idempotency-key", "answer")
 
     script = f"""
         set -eu
         test -x "$LU_PYTHON" || {{ echo "LU_PYTHON unreachable" >&2; exit 127; }}
         test ! -e {shlex.quote(str(plane))}
         "$LU_PYTHON" -I - <<'PY'
+import json
 from lu_machinery.dispatcher.write_boundary import broker_call
-for verb in ("github-read", "fleet-deliveries", "test-slots-release-verify"):
+for verb in ("github-read", "test-slots-release-verify", "review-dispatch", "review-wait",
+             "turn-dispatch", "turn-cancel", "supervisor-liveness"):
     refused = broker_call(verb, {{}})
     assert refused["returncode"] == 2 and "verb is not one of fleet-publish" in refused["stderr"]
+assert broker_call("fleet-deliveries", {{}})["returncode"] == 2
+assert broker_call("fleet-deliveries", {{"task": "{parent}", "verb": "receive"}})["returncode"] == 2
+reply = broker_call("fleet-deliveries", {{"task": "{child}", "verb": "receive"}})
+assert reply["returncode"] == 0, reply["stderr"]
+delivery = json.loads(reply["stdout"])["delivery"]
+assert delivery["body"] == "answer"
+ack = {{"verb": "ack", "delivery_id": delivery["delivery_id"], "fence_token": delivery["fence_token"]}}
+assert broker_call("fleet-deliveries", dict(ack, task="{parent}"))["returncode"] == 2
+result = broker_call("fleet-deliveries", dict(ack, task="{child}"))
+assert result["returncode"] == 0, result["stderr"]
+assert json.loads(result["stdout"])["state"] == "acknowledged"
 PY
         publish() {{
             printf %s 'lesson report' | "$LU_PYTHON" -I -m lu_machinery.fleet_comms channel publish cto - \

@@ -581,6 +581,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 paths.extend(sorted(p.rglob("*.py")))
             elif p.is_file():
                 paths.append(p)
+            elif not p.exists():
+                print(f"Error: path does not exist: {p}", file=sys.stderr)
+                return 2
 
     try:
         findings = find_stale_pinned_assertions(repo_root=args.root, paths=paths)

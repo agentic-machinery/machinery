@@ -194,17 +194,91 @@ run directory. The task record says where the files are, under `placement.artifa
 | --- | --- |
 | `promoted` | The files are on main. After a successful read-only run they are directly in `<task-id>.artifacts/`. After any other run they are in the directory that `path` names, `<task-id>.artifacts/placed-<run nonce>/`. |
 | `none` | The worker left no file. |
-| `kept` | The copy failed, and `error` says why. The peer keeps the whole run directory as `trash/<run>` in its state root, and `claude-cto` gets one message. |
+| `kept` | The copy was incomplete, and `error` says why. The peer keeps the whole run directory as `trash/<run>` in its state root, and `claude-cto` gets one message. |
 
-The limits are those of staged inputs (128 regular single-link files, 256 directories, no
-links) and the import budget (512 MiB). A tree outside them is `kept`, never cut down. For a
-`kept` run, copy the files by hand from
-`trash/<run>/launches/1/out/.task/<task-id>.artifacts/` on the named peer, then delete that
-`trash/<run>` directory. Nothing else deletes it.
+The limits remain 128 regular single-link files, 256 directories, depth 32 and 512 MiB.
+A file count, directory count or byte budget refusal keeps the whole tree and reports
+`file_count`, `directory_count` or `byte_budget` in the error. A changed file stops the copy.
+Older errors ending at `placement_artifacts_invalid` contain no rule.
+
+A link, special file, unsafe name, excessive depth, foreign-owned file or unreadable entry
+can leave a partial copy. Main verifies and installs the safe files and records `kept` so
+the peer retains the original tree. Check `count`, `bytes` and, for a nonempty copy, `path`.
+The alert names the rules. In the record, `omitted` groups SHA-256 digests of the raw relative
+path bytes by rule. A skipped directory stands for its entire subtree. More than 384 omissions
+stops the export with `omission_count`. No skipped name or link target enters the alert.
 
 A peer that does not answer keeps the run and its charge, and the next dispatch or
 settlement that reaches the peer copies the files. The task record was then written before the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
+
+### Recover retained artifacts after upgrading
+
+Only an operator with access to the retained files can recover them. Hands `get` answers
+`released` for a retained run. Do not retry `release`, move the run or edit the record.
+Use the upgraded peer's bound Python as the file owner. Set `TRASH` to the retention directory,
+`RUNS` to a private file with one authorized `run-hash launch-number` pair per line from the
+placement records, and `BATCH` to a new private destination outside the runs. Keep diagnostics
+private. This uses the same bounded walk as collection. A hard refusal leaves the original
+in place and prints its rule and line number for investigation.
+
+```bash
+set -eu
+umask 077
+"$LU_PYTHON" -I - "${TRASH:?}" "${RUNS:?}" "${BATCH:?}" <<'PY'
+import json, re, sys
+from pathlib import Path
+from lu_machinery.dispatcher import placement as p
+
+trash, runs, batch = map(Path, sys.argv[1:])
+batch.mkdir(mode=0o700)
+for i, line in enumerate(runs.read_text().splitlines(), 1):
+    h, n = line.split()
+    if not re.fullmatch("[a-f0-9]{24}", h) or not re.fullmatch("[1-9][0-9]*", n):
+        raise SystemExit(f"invalid selection on line {i}")
+    run = trash / h
+    meta = p._read_json(run / "run.json")
+    task = meta["task_id"]
+    if not p._ID.fullmatch(task) or p.run_hash(task, meta["nonce"]) != h:
+        raise SystemExit(f"identity mismatch on line {i}")
+    source = run / "launches" / n / "out" / ".task" / f"{task}.artifacts"
+    omitted = {}
+    try:
+        files = p._staged_files(source, p.PlacementSettings.import_budget_bytes, artifacts=True, omitted=omitted)
+    except p.PlacementError as exc:
+        print(i, exc.code)
+        continue
+    if not files:
+        print(i, "no files copied", sorted(omitted))
+        continue
+    target = batch / f"{h}-{n}"
+    target.mkdir()
+    with target.with_suffix(".sha256").open("x", encoding="utf-8") as sums:
+        for name, data in files.items():
+            dest = target / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            print(p._sha256(data), " " + name, file=sums)
+    target.with_suffix(".json").write_text(json.dumps(omitted))
+    print(i, len(files), "copied", sorted(omitted))
+    del files, data
+PY
+```
+
+On main, set `SOURCE` to that private batch using an authorized rsync source and `RECOVERED`
+to a new private absolute directory. Check the number of verified trees against the selection
+and inspect the adjacent omission reports before using the files. Keep both originals and copies.
+
+```bash
+set -eu
+umask 077
+mkdir -- "${RECOVERED:?}"
+rsync -r -- "${SOURCE:?}/" "$RECOVERED/"
+for sums in "$RECOVERED"/*.sha256; do
+    (cd "${sums%.sha256}" && sha256sum --strict --status -c "$sums")
+    echo verified
+done
+```
 
 ## Recovery bundle for unfinished work on a peer
 

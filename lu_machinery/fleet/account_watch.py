@@ -694,19 +694,23 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
     return "dispatched"
 
 
-def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:
+def _settle(state_dir: Path, state: dict, slot: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:
     """Commit the count and a removal intent together, then replay removal by exact queue row."""
-    attempt = state["dispatches"][pool]
+    attempt = state["dispatches"][slot]
     if attempt["status"] != "dispatched":
+        nonce = attempt.get("run_nonce")
         result = _launch_result(attempt, reply, queue)
         if result == "refused":
-            del state["dispatches"][pool]
+            del state["dispatches"][slot]
         elif result == "dispatched":
             attempt.update(status="dispatched", queue_pending=True)
+            pool = attempt.get("pool", slot)
             totals = state.setdefault("totals", {})
             totals[pool] = totals.get(pool, 0) + 1
         elif reply and reply[0] == 124:
             attempt["status"] = "timeout_uncertain"
+        elif attempt.get("run_nonce") == nonce:
+            return result  # No new evidence to persist for this outstanding request.
         _write_json(state_dir, "account_watch_state.json", state)
         if result != "dispatched":
             return result
@@ -754,8 +758,14 @@ def tick(
         "dispatches": [], "notices_sent": [],
     }
 
-    def note(state: dict[str, Any], key: str, kind: str, pool: str, rcpts: list[str], body: str) -> None:
-        if sent := _send_once(state, key, rcpts, body, notify, now=now, dry_run=dry_run):
+    def note(state: dict[str, Any], key: str, kind: str, pool: str, rcpts: list[str], body: str, *,
+             retry_unsent: bool = False) -> None:
+        # A partial delivery must not suppress the other recipient on the next tick.
+        groups = [(f"{key}:{r}", [r]) for r in dict.fromkeys(rcpts)] if retry_unsent else [(key, rcpts)]
+        sent = []
+        for notice_key, recipients in groups:
+            sent.extend(_send_once(state, notice_key, recipients, body, notify, now=now, dry_run=dry_run))
+        if sent:
             report["notices_sent"].append({"kind": kind, "pool": pool, "recipients": sent})
 
     with _state_lock(resolved_state):
@@ -778,12 +788,16 @@ def tick(
             events = report.setdefault("reconciled", []) if recovered else report["dispatches"]
             events.append({"pool": pool, "task_id": task, "item_id": attempt["item_id"]})
 
+        cto = ["claude-cto"]
         holds = []
+        busy_pools = set()
         refused = set()
-        for pool, prior in list(state.setdefault("dispatches", {}).items()):
+        dispatches = state.setdefault("dispatches", {})
+        for slot, prior in list(dispatches.items()):
+            pool = prior.get("pool", slot)
             if not dry_run:
                 pending = prior["status"] != "dispatched"
-                result = _settle(resolved_state, state, pool, queue)
+                result = _settle(resolved_state, state, slot, queue)
                 if result == "refused":
                     # A late supervisor refusal must not keep reclaiming this
                     # account ahead of the rest of the list on every tick.
@@ -792,8 +806,33 @@ def tick(
                     continue
                 if pending and result == "dispatched":
                     started(pool, prior, recovered=True)
-            if _prior_start_may_run(prior, now):
-                holds.append(prior)
+            if not _prior_start_may_run(prior, now):
+                if slot != pool:  # A late confirmed start has finished its normal hold.
+                    del dispatches[slot]
+                continue
+            holds.append(prior)
+            attempted = _moment(prior.get("dispatched_at"))
+            if (prior["status"] != "launching" or attempted is None
+                    or (now - attempted).total_seconds() <= DISPATCH_TIMEOUT_S):
+                busy_pools.add(pool)
+                continue
+
+            # Keep the item and all effective paths reserved. A new start on this
+            # pool must not overwrite the request we still need to reconcile.
+            task = prior["task_id"]
+            if slot == pool:
+                prior["pool"] = pool
+                dispatches[task] = dispatches.pop(slot)
+            owner = prior.get("owner_coordinator")
+            if not owner:  # Pre-intake readers only recorded the item and issue.
+                owner = next((row.get("owner_coordinator") for row in queue
+                              if row.get("item_id") == prior["item_id"] and row.get("issue_ref") == prior["issue_ref"]
+                              and row.get("mode", "read-only") == "read-only"
+                              and (created := _moment(row.get("created_at"))) and created <= attempted), None)
+            note(state, f"overdue:{task}", "dispatch_failed", pool, [*cto, owner] if owner else cto,
+                 f"Account watch: start of {task} (item {prior['item_id']}, {prior['issue_ref']}) on {pool} "
+                 "is unconfirmed. Check account-watch status and the dispatcher record for this task and run nonce. "
+                 "Do not resubmit the job while its start is uncertain.", retry_unsent=True)
 
         stale_err = "budget_unavailable" if not isinstance(budget, Mapping) else _snapshot_stale(budget, now)
         if stale_err is not None:
@@ -825,7 +864,6 @@ def tick(
                 note(state, f"ledger:{now:%Y-%m-%d}", "ledger_fault", "snapshot", ["claude-cto"],
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
-        cto = ["claude-cto"]
         sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
         eligible: dict[str, float] = {}
         today = f"{now:%Y-%m-%d}"
@@ -872,7 +910,6 @@ def tick(
             elif alert is not None and alert[0] == "waste":
                 note(state, f"waste:{pool}:{reset_key}", "waste", pool, ["claude-cto"],
                      f"Account watch: {pool} {alert[1]} {consumers}")
-            prior = (state.get("dispatches") or {}).get(pool)
             per_worker = 2.0 if pool.startswith("codex") else 1.5
             # Starts are timed to the reset itself: the target may be an earlier plan or pace moment, where nothing is lost.
             if reset_moment is not None:
@@ -904,7 +941,7 @@ def tick(
                     skip = ("blocked_guard", "in_flight_unknown")
                 elif fc["final_day"] and fc["in_flight"] * per_worker * hours >= spendable:
                     skip = ("covered", "covered_by_in_flight")
-                elif prior in holds:
+                elif pool in busy_pools:
                     skip = ("already_dispatched", "one_worker_per_pool")
             if skip is not None:
                 report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
@@ -954,7 +991,7 @@ def tick(
                 attempt = dict(task_id=task_id, item_id=item["item_id"], entry_key=_entry_key(raw),
                                repo=item["repo"], owned_paths=paths, issue_ref=item["issue_ref"],
                                owner_coordinator=item["owner_coordinator"], window_resets_at=reset_key,
-                               status="launching", dispatched_at=_utc(at), max_duration_s=duration)
+                               status="launching", dispatched_at=at.isoformat(), max_duration_s=duration)
                 if dry_run:
                     fc.update(action="would_dispatch", reason=item["item_id"])
                     report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"], "cmd": cmd})

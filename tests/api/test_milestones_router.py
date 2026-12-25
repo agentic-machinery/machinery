@@ -1015,7 +1015,7 @@ assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
 def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
     """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
     (no-op or updating another card, under any fetch arrival order) replaces unchanged cards or header
-    chips and drops keyboard focus or open details."""
+    chips and drops keyboard focus or open details. An unsettled harness must fail even if Node exits 0."""
     from lu_machinery.common.repo_root import machinery_path
 
     dashboards = machinery_path("api/dashboards")
@@ -1345,6 +1345,7 @@ async function runOrder(order) {
 (async () => {
   await runOrder("milestones-first");
   await runOrder("planning-first");
+  console.log("Both project refresh orders completed");
 })().catch(err => { console.error(err); process.exit(1); });
 """
     ran = subprocess.run(
@@ -1352,6 +1353,7 @@ async function runOrder(order) {
         input=script, capture_output=True, text=True, check=False, timeout=15,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert ran.stdout.strip() == "Both project refresh orders completed", ran.stdout + ran.stderr
 
 
 def test_warm_milestones_refreshes_hourly_history_and_respects_hourly_guard(tmp_path, monkeypatch) -> None:

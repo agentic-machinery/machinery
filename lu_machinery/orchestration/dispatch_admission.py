@@ -817,6 +817,9 @@ class AdmissionDecision:
     write_scaler: dict[str, Any] | None = None
     load_defer: LoadDefer | None = None
     placed_write_workers: int | None = None  # Prechecks do not scan task records.
+    # Resolved per-slot reserve before any higher charge retained by existing locks.
+    test_slot_mem_gib: float | None = None
+    test_slot_mem_basis: str | None = None
 
     @property
     def live_write_workers(self) -> int:
@@ -1067,6 +1070,9 @@ class AdmissionDecision:
             ),
             "worker_mem_reserve_class": self.pool_reserve_class,
             "worker_mem_reserve_basis": self.pool_reserve_basis or "configured",
+            "test_slot_mem_gib": self.test_slot_mem_gib,
+            "test_slot_mem_basis": self.test_slot_mem_basis,
+            "test_slot_mem_charge_bytes": self.slot_charge or None,
             "pool_committed_gib": round(committed / _GIB, 2) if committed is not None else None,
             "pool_pending_gib": round(self.pool_pending_bytes / _GIB, 2) if self.pool_pending_bytes is not None else None,
             "pool_measured_worker_bytes": self.pool_measured_worker_bytes,
@@ -2370,6 +2376,7 @@ def measured_class_reserves(
         peak = ordered[max(math.ceil(percentile / 100 * len(ordered)), 1) - 1]
         reserve = max(math.ceil(peak * limits.worker_mem_decay_margin), int(limits.worker_mem_decay_floor_gib * _GIB))
         measured = math.ceil(reserve * 100 / _GIB) / 100
+        basis[reserve_class] = f"measured p{percentile:g} of {len(ordered)} runs in {window} d"
         if reserve_class == _TEST_SLOT_PEAK:
             slot_gib = measured
             continue
@@ -2385,9 +2392,8 @@ def measured_class_reserves(
             if measured_baseline > matrix[reserve_class]:
                 ceilings[reserve_class] = int(matrix[reserve_class] * _GIB)
         derived[reserve_class] = measured
-        basis[reserve_class] = f"measured p{percentile:g} of {len(ordered)} runs in {window} d"
-    if not basis and slot_gib == limits.test_slot_mem_gib:
-        return limits, {}
+    if basis.keys() <= {_TEST_SLOT_PEAK} and slot_gib == limits.test_slot_mem_gib:
+        return limits, basis
     return replace(
         limits, worker_mem_reserve_matrix_gib=tuple(sorted(derived.items())),
         test_slot_mem_gib=slot_gib, burst_credit_ceilings=tuple(sorted(ceilings.items())),
@@ -5469,7 +5475,7 @@ def evaluate(
             orchestrator_cap_refused=orchestrator_cap_refused,
             release_pause_refused=release_pause_refused,
             live_worker_ids=_worker_ids(scan.live_workers),
-            **_pool_fields(outcome),
+            **_pool_fields(outcome, pool_limits, reserve_basis),
         )
         return replace(
             ro_decision,
@@ -5554,7 +5560,7 @@ def evaluate(
         orchestrator_cap_refused=orchestrator_cap_refused,
         release_pause_refused=release_pause_refused,
         live_worker_ids=_worker_ids(scan.live_workers),
-        **_pool_fields(outcome),
+        **_pool_fields(outcome, pool_limits, reserve_basis),
     )
     pressure = None
     if not orchestrator and limits.write_scaler is not None:
@@ -5724,7 +5730,7 @@ def _worker_ids(workers: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
     return tuple(str(state.get("task_id")) for state in workers)
 
 
-def _pool_fields(outcome: PoolOutcome) -> dict[str, Any]:
+def _pool_fields(outcome: PoolOutcome, limits: Thresholds, basis: Mapping[str, str]) -> dict[str, Any]:
     """The :class:`AdmissionDecision` fields one pool check fills."""
     summary = outcome.summary
     return {
@@ -5742,6 +5748,8 @@ def _pool_fields(outcome: PoolOutcome) -> dict[str, Any]:
         "pool_admission_limit_bytes": outcome.admission_limit_bytes,
         "pool_feasibility_warning": outcome.feasibility_warning,
         "pool_reserve_basis": outcome.reserve_basis,
+        "test_slot_mem_gib": limits.test_slot_mem_gib,
+        "test_slot_mem_basis": basis.get(_TEST_SLOT_PEAK, "configured"),
     }
 
 

@@ -113,6 +113,7 @@ _GITHUB_ISSUE_URL_RE = re.compile(
     r"https?://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99})/issues/([1-9][0-9]{0,9})\b",
     re.IGNORECASE,
 )
+_GITHUB_REPO_URL_RE = re.compile(r"\bgithub\.com(?::[0-9]+)?/([\w.-]+/[\w.-]+)", re.IGNORECASE)
 _STANDING_STEP_RE = re.compile(
     r"(?i)(?:"
     r"\bfixed\s+workflow\s+step\b"
@@ -1523,9 +1524,9 @@ def _fleet_repo_maps() -> tuple[set[str], dict[str, str]]:
         key = str(raw_key)
         keys.add(key)
         if isinstance(entry, dict):
-            github = entry.get("github")
-            if isinstance(github, str) and "/" in github:
-                slug_to_key[github.lower()] = key
+            for github in (entry.get("github"), entry.get("alternate_github")):
+                if isinstance(github, str) and "/" in github:
+                    slug_to_key[github.lower()] = key
             for alt in entry.get("aliases") or ():
                 if isinstance(alt, str) and "/" in alt:
                     slug_to_key[alt.lower()] = key
@@ -1801,10 +1802,18 @@ def _public_repo_keys() -> set[str] | None:
     }
 
 
+def contains_non_public_github_url(text: str, public_slugs: set[str]) -> bool:
+    """Withhold GitHub URLs unless the repository is explicitly public, including on registry failure."""
+    return any(match[1].lower() not in public_slugs for match in _GITHUB_REPO_URL_RE.finditer(unquote(text)))
+
+
 def _contains_non_public_repo_ref(raw_text: str, public_keys: set[str] | None) -> bool:
     if not raw_text:
         return False
     keys, slug_to_key = _fleet_repo_maps()
+    public_slugs = {slug for slug, key in slug_to_key.items() if public_keys and key in public_keys}
+    if contains_non_public_github_url(raw_text, public_slugs):
+        return True
     for match in _REPO_KEY_ISSUE_RE.finditer(raw_text):
         key = match.group(1)
         if key in keys and (public_keys is None or key not in public_keys):
@@ -1823,16 +1832,17 @@ def sanitize_public_order_summary(
     from lu_machinery.api.opsec_scan import scan_text
 
     raw = " ".join(str(statement or "").splitlines()).strip()
+    resolved_public = _public_repo_keys() if public_keys is None else public_keys
     safe_alias = (
         alias
         if isinstance(alias, str) and alias and not _QUOTE_MARKS.intersection(alias) and not scan_text(alias)
+        and not _contains_non_public_repo_ref(alias, resolved_public)
         else None
     )
     fallback = f"Order {safe_alias or item_id} (details withheld — run lu-driver-state show {item_id})"
     # Never echo statements that carry quoted speech, verbatim operator chat, or private repo refs.
     if _QUOTE_MARKS.intersection(raw) or _QUOTED_SPAN_RE.search(raw) or _VERBATIM_OWNER_RE.search(raw):
         return fallback, True
-    resolved_public = _public_repo_keys() if public_keys is None else public_keys
     if _contains_non_public_repo_ref(raw, resolved_public):
         return fallback, True
     cleaned = _strip_leading_attribution(raw)
@@ -1929,8 +1939,7 @@ def _scan_unentered_owner_messages(
         return [], 0
     cutoff_start = now - timedelta(days=OWNER_ORDERS_MESSAGES_LOOKBACK_DAYS)
     lead_lane, lead_recipient = _lead_lane_and_recipient()
-    # Keep only items eligible to account for an owner directive (lead lane or explicitly owner-attributed,
-    # excluding routing cards and passive non-actionable decision logs).
+    # Explicit order kinds carry attribution on every lane. Other non-lead items need attribution in text.
     eligible_items: list[dict[str, Any]] = []
     for item in tracked_items:
         created = item.get("created_utc")
@@ -1942,7 +1951,11 @@ def _scan_unentered_owner_messages(
             continue
         if item.get("kind") == "decision" and not decision_requires_action(stmt, dw):
             continue
-        if item.get("lane") != lead_lane and not re.search(r"(?i)\b(?:owner|operator)\b", stmt):
+        if (
+            item.get("kind") not in ("operator_order", "standing_order")
+            and item.get("lane") != lead_lane
+            and not re.search(r"(?i)\b(?:owner|operator)\b", stmt)
+        ):
             continue
         eligible_items.append(item)
     eligible_items.sort(key=lambda r: (r["created_utc"], r.get("id", "")))
@@ -2320,8 +2333,10 @@ def owner_orders_list(
         if safe_alias is not None:
             from lu_machinery.api.opsec_scan import scan_text
 
-            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias):
+            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias) or _contains_non_public_repo_ref(safe_alias, public_keys):
                 safe_alias = None
+        if sc_obj and _contains_non_public_repo_ref(sc_obj["check"], public_keys):
+            sc_obj["check"] = "check withheld"
         missing_text = _describe_missing(
             is_standing_step=is_standing_step,
             standing_check=sc_obj,

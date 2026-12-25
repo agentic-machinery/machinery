@@ -140,7 +140,7 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify", "page-browser")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
-_AGY_PUBLISH_VERBS = ("fleet-publish", "page-browser")
+_AGY_PUBLISH_VERBS = ("fleet-publish", "fleet-deliveries", "page-browser")
 _AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify", "supervisor-liveness")
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify", "supervisor-liveness")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
@@ -1859,7 +1859,7 @@ class _Broker:
         if self.final_delivery is None or self.final_publish_attempted:
             raise _BrokerRefusal("this launch has no active Fleet reply target")
         self._require_fleet_route()
-        task = self.read_boundary.args.task_id
+        task = self.publish_boundary.args.task_id
         if payload.get("task") != task or payload.get("verb") not in ("receive", "ack"):
             raise _BrokerRefusal("only receive and ack for this task are allowed")
         try:

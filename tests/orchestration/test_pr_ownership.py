@@ -195,6 +195,23 @@ def test_unreadable_head_is_unknown_without_losing_other_pr_observations(tmp_pat
     assert failed and not state["last_tick"]["ok"]  # incomplete observation cannot enable queue-exit
 
 
+def test_unreadable_head_in_custody_is_counted_once_without_inflating_ownerless(tmp_path):
+    path = tmp_path / "state.json"
+    with own.locked(path) as data:
+        accepted(data, 0, successor="decider", decision_owner="decider", reason="pending decision", pr_state="OPEN")
+    rows = {
+        own.pr_key(REPO, number): own._UnreadableHead(REPO, number, "topic", "head unavailable", unknown=True)
+        for number in (42, 43)
+    }
+    rows[own.pr_key(REPO, 44)] = ownerless(44, unknown=True)
+    rows[own.pr_key(REPO, 45)] = ownerless(45)
+    lines, failed = own.keeper_tick(now=at(5), path=path, observe=lambda _: (set(rows), rows))
+    assert failed and not own.load(path)["last_tick"]["ok"]
+    details = [line for line in lines if line.startswith("pr ownership unknown:")]
+    assert len(details) == 3 and sum(KEY in line for line in details) == 1
+    assert f"open=4 ownerless=1 unknown={len(details)} " in lines[0]
+
+
 def test_head_commits_of_a_repository_come_from_one_query(monkeypatch):
     """Defect class: the ownership check's length grows by one request per open pull request (#3379)."""
     from lu_machinery.common.github_client import Result

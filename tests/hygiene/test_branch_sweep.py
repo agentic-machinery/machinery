@@ -135,6 +135,34 @@ def test_detached_worktree_at_tip_is_never_deleted(repo: Path, tmp_path: Path) -
     assert git(repo, "ls-remote", "--heads", "origin", "claude/detached")
 
 
+def test_worker_starting_during_final_archive_checks_keeps_whole_batch(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "local"
+    repo.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(repo))
+    git(repo, "init", "-b", "main")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base")
+    heads = {name: branch(repo, name, remote=False) for name in ("codex/free", "codex/worker")}
+    tasks = repo / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    read_active = sweep._active_tasks
+    reads = 0
+
+    def start_after_read(root: Path) -> set[str]:
+        nonlocal reads
+        active = read_active(root)
+        reads += 1
+        if reads == 1:
+            (tasks / "worker.json").write_text(json.dumps({"worktree_branch": "codex/worker", "status": "running"}))
+        return active
+
+    monkeypatch.setattr(sweep, "_active_tasks", start_after_read)
+    with pytest.raises(RuntimeError, match="codex/worker"):
+        sweep._delete_archived_refs(repo, list(heads.items()))
+    assert {name: git(repo, "rev-parse", f"refs/heads/{name}") for name in heads} == heads
+    assert reads == 2
+
+
 @pytest.mark.parametrize("status", ["spawning", "needs_finalize", None, "unexpected", {"unknown": True}])
 def test_unreleased_task_is_never_deleted(repo: Path, status: object) -> None:
     branch(repo, "grok/live")

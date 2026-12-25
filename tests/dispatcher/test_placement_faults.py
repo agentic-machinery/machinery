@@ -1103,6 +1103,18 @@ def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, mo
     assert not list(world.state.glob("*.collect")) and not world.hands.lock_violations
 
 
+@pytest.mark.parametrize("omitted", [{}, {"private-name": ["a" * 64]}, {"symlink": ["private-name"]},
+                                     {"symlink": []}, {"symlink": ["a" * 64] * 385}])
+def test_untrusted_omissions_cannot_supply_alert_text_or_hide_an_empty_manifest(world: World, omitted) -> None:
+    """#3362: only fixed rule names and bounded path digests may enter the record or alert."""
+    world.provider.files[pl.ARTIFACT_MANIFEST] = json.dumps({"files": [], "omitted": omitted}).encode()
+    assert world.run.start(1, "inputs") is not None
+    assert world.run.cancel("client-1") == "cancel_marked"
+    outcome = world.run.collect_artifacts()
+    assert outcome["state"] == "kept" and outcome["error"] == "placement_import_refused:artifact_omissions_invalid"
+    assert "private-name" not in json.dumps(outcome)
+
+
 def test_an_unsent_alert_keeps_the_run_charged_until_it_is_sent(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#3362): the server sets a failed copy aside and nobody ever hears of it."""
     from lu_machinery.dispatcher import change_audit, worker

@@ -338,6 +338,25 @@ def test_dead_task_dry_run_and_common_reap(inventory):
     assert not list(inventory.root.glob(sweep.QUARANTINE_PREFIX + "*"))
 
 
+def test_purge_keeps_thinned_directory_after_its_last_xattr_was_removed(inventory, monkeypatch):
+    path = inventory.make()
+    os.setxattr(path, "user.note", b"before")
+    # Put confirmation safely before the filesystem change, even on coarse clocks.
+    with monkeypatch.context() as clock:
+        clock.setattr(sweep, "time", SimpleNamespace(time=lambda: time.time() - 60))
+        [row] = inventory.run(apply=True)["rows"]
+    assert row["decision"] == "quarantined"
+    held = inventory.root / row["quarantine"] / path.name
+    before = held.stat()
+    (held / "payload").unlink()
+    os.utime(held, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.removexattr(held, "user.note")
+
+    report = inventory.run(apply=True, quarantine_s=1)
+    assert report["purged_entries"] == 0
+    assert held.is_dir()
+
+
 @pytest.mark.parametrize("status", ["running", None])
 def test_unsettled_tasks_preserved(inventory, status):
     path = inventory.make(status=status)

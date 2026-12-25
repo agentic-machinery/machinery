@@ -1,0 +1,9 @@
+decisions:
+  - id: dec-001
+    status: active
+    date: "2026-12-25"
+    authority: council
+    title: Compare documentation obligations with the trusted base before accepting their removal
+    link: https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14138
+    review_by: "2027-01-08"
+    applies_to: [lu_machinery/docs/policy.py]

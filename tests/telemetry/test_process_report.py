@@ -155,9 +155,9 @@ def test_fixture_week_regression_is_the_top_bottleneck_with_every_denominator(ba
                 assert block["value"] is None and block["reason"]  # a gap or a withheld source says why
     assert _metric(document, "rework_after_merge")["this_week"]["reason"] == "no_recorded_source"
     assert _metric(document, "worker_done_rate")["change"]["state"] == "same"
-    # Last week starts before the oldest retained day: its share is stated, and the change says it is partial.
-    assert result["weeks"]["last_week"]["retained_share"] < 1 == result["weeks"]["this_week"]["retained_share"]
-    assert _metric(document, "lead_time_p50_s")["change"]["basis"] == "matched_retained_window"
+    # Default retention covers both rolling weeks, even after midnight.
+    assert result["weeks"]["last_week"]["retained_share"] == 1 == result["weeks"]["this_week"]["retained_share"]
+    assert _metric(document, "lead_time_p50_s")["change"]["basis"] == "full_weeks"
     assert "merge_queue_ejections" not in {metric["id"] for metric in result["metrics"]}
     assert "merge_queue_ejections" not in result["gaps"]
     assert "merge_queue_reentry_rate" in result["removed_metrics"]["merge_queue_ejections"]
@@ -241,8 +241,12 @@ def test_coverage_lost_to_retention_is_never_a_regression(tmp_path: Path, monkey
         _ci(events, early_this_week + timedelta(minutes=index), 410 + index, 9410 + index, "failure")
         _ci(events, THIS_WEEK + timedelta(hours=index), 420 + index, 9420 + index, "success")
     _write(root, events)
-    document = _report(root)
+    # Keep only two calendar weeks, cutting off the start of the first rolling week.
+    limits = emit_mod.EventLogLimits(age_days=2 * WEEK_AGO.days)
+    read = query.open_read(root, query.TRUSTED_CALLER, repos=REPOS, today=NOW, limits=limits)
+    document = process_report.build(read, rows=_stable_rows, first_pass=_stable_first_pass)
     ci = _metric(document, "ci_failure_rate")
+    assert ci["last_week"]["retained_share"] < 1 == ci["this_week"]["retained_share"]
     assert ci["this_week"]["value"] == 0.5 and ci["last_week"]["value"] == 0.0  # the observed weeks stay visible
     assert ci["change"]["basis"] == "matched_retained_window"
     assert ci["change"]["values"] == {"this_week": 0.0, "last_week": 0.0} and ci["change"]["state"] == "same"
@@ -1304,13 +1308,17 @@ def test_settlement_merge_times_only_identify_verified_prs_in_its_repository() -
     assert "delivery_merges" not in emit_mod.settlement_event({**record, "delivery_prs": [verified, foreign]}, repos=REPOS)
 
 
-def test_evicted_landing_marks_retained_settlement_day_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("verified", [True, False], ids=["verified", "opener-only"])
+def test_evicted_landing_marks_retained_settlement_day_incomplete(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool) -> None:
     """Defect class: evicting a landing makes a legacy settlement's false-failure count look exact."""
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     merged, settled = THIS_WEEK - timedelta(days=1), THIS_WEEK
     record = {"task_id": "legacy", "run_nonce": "n1", "status": "timeout", "mode": "workspace-write", "repo": "pub",
-              "opened_prs": ["example-org/pub#601"], "delivery_prs": ["example-org/pub#601"]}
+              "opened_prs": ["example-org/pub#601"]}
+    if verified:
+        record["delivery_prs"] = record["opened_prs"]
 
     def landing(pr: int, at: datetime) -> dict[str, Any]:
         return emit_mod.pr_landed_event(repo="pub", visibility="public", pr=pr, head_sha=f"{pr:040x}",
@@ -1330,7 +1338,8 @@ def test_evicted_landing_marks_retained_settlement_day_incomplete(tmp_path: Path
                                  disk=fixtures._ample_disk) == "written"
     assert not (public / f"{merged:%Y-%m-%d}.jsonl").exists()
     after = settlement_day()
-    assert (after["not_done"], after["complete"], after["false_failures"], after["merged_part_or_later"]) == (1, False, 0, 1)
+    assert (after["not_done"], after["complete"], after["false_failures"], after["merged_part_or_later"]) == (
+        1, False, 0, int(verified))
 
 
 def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

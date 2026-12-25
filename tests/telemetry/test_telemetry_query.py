@@ -289,6 +289,35 @@ def test_public_caller_reads_no_private_counters_or_scopes(batch_state: Path) ->
     assert all(entry["visibility"] == "public" for entry in document["result"]["failures"])
 
 
+def test_cli_window_reaches_oldest_retained_date_and_rejects_an_extra_hour(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A shorter query cap hides failures still in the event log."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    fixtures._settle(tmp_path, NOW - timedelta(days=29), task_id="oldest", run_nonce="r1", status="failed", repo="pub")
+    args = ["--batch-state", str(tmp_path), "errors", "--hours"]
+    assert query.main([*args, "720"]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["window"]["since"] == (NOW - timedelta(days=30)).isoformat()
+    assert [row["task_id"] for row in answer["result"]["failures"]] == ["oldest"]
+    assert query.main([*args, "721"]) == 2
+    assert "720" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_deploy_check_keeps_two_equal_windows_at_retention_limit(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deploy too far back would lose part of its equal-length baseline."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    deployed = NOW - timedelta(hours=360)
+    read = _public(tmp_path)
+    result = query.deploy_check(read, deployed_at=deployed.isoformat(), live_revision=None)["result"]
+    assert result["baseline"]["since"] == (NOW - timedelta(hours=720)).isoformat()
+    assert result["baseline"]["until"] == result["after"]["since"] == deployed.isoformat()
+    assert result["after"]["until"] == NOW.isoformat()
+    with pytest.raises(query.QueryError, match="360"):
+        query.deploy_check(read, deployed_at=(deployed - timedelta(seconds=1)).isoformat(), live_revision=None)
+
+
 def test_settlement_reemitted_later_counts_in_its_finish_window(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a settlement re-emitted after its finish time is counted in a window it did not finish in."""

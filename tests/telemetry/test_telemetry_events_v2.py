@@ -353,17 +353,28 @@ def test_full_daily_segment_drops_and_counts(batch_state: Path) -> None:
     assert _counters(batch_state, "public")["dropped"]["segment_full"] == 1
 
 
-def test_segments_past_retention_age_are_evicted(batch_state: Path) -> None:
-    """Defect class: segments older than the retained window are never removed."""
-    old = _segment(batch_state, "public", NOW - timedelta(days=14))
-    kept = _segment(batch_state, "public", NOW - timedelta(days=13))
-    old.parent.mkdir(parents=True)
-    old.write_bytes(b"old\n")
-    kept.write_bytes(b"kept\n")
+def test_retention_evicts_expired_days_but_keeps_the_oldest_utc_day_readable(batch_state: Path) -> None:
+    """A rolling cutoff can lose midnight on the oldest day or leave an extra day's segment on disk."""
+    for age in (31, 30, 29, 0):
+        at = (NOW - timedelta(days=age)).replace(hour=0) if age else NOW
+        event = emit_mod.settlement_event(_record(f"task-{age}"), now=at, repos=REPOS)
+        assert emit_mod.append_event(batch_state, event, now=at) == "written"
 
+    for age in (31, 30):
+        assert not _segment(batch_state, "public", NOW - timedelta(days=age)).exists()
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS)
+    assert query.trace(read, "task-29")["result"]["timeline"][0]["task_id"] == "task-29"
+
+
+def test_scope_cap_does_not_evict_a_busy_month_early(batch_state: Path) -> None:
+    """A small byte cap can shorten retention even when each day fits its segment."""
+    # Sparse files model 30 days above the measured 4.7 MB peak without writing all those bytes.
+    _segment(batch_state, "public").parent.mkdir(parents=True)
+    for age in range(30):
+        with _segment(batch_state, "public", NOW - timedelta(days=age)).open("wb") as stream:
+            stream.truncate(6 * MIB)
     assert emit_mod.append_event(batch_state, emit_mod.settlement_event(_record(), repos=REPOS)) == "written"
-    assert not old.exists()
-    assert kept.exists()
+    assert reader.complete_from(batch_state, ["public"]) == (NOW - timedelta(days=29)).date().isoformat()
 
 
 def test_reserve_saturation_drops_and_counts(batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:

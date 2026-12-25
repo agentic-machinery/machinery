@@ -5015,14 +5015,15 @@ def test_exact_worker_settlement_unblocks_the_same_aged_fifo_head(tmp_path, prob
     from lu_machinery.dispatcher import store
     from tests.common.test_test_slots import _start, wait_for_line
 
-    directory = _fake_pool(tmp_path / "lu.slice", current=2 * _GIB, file_cache=0, high=12 * _GIB)
+    # Keep four slots within the child governor's own memory cap so it reaches the shared pool with all four.
+    directory = _fake_pool(tmp_path / "lu.slice", current=2 * _GIB, file_cache=0, high=7 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(directory))
     monkeypatch.setenv(slot_pool.COUNT_ENV, "8")
     _activate_slots(tmp_path, monkeypatch)
     tasks = tmp_path / "tasks"
     monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
     monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
-    limits = replace(_LIMITS, test_slot_mem_gib=2, write_admission_headroom_gib=1)
+    limits = replace(_LIMITS, test_slot_mem_gib=0.5, write_admission_headroom_gib=1)
     monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
     initial = host_admission.evaluate("workspace-write", agent="codex", sweep=False, disk_guard=False)
     age = 2 * admission_memory.MAX_AGE_NS
@@ -5038,8 +5039,8 @@ def test_exact_worker_settlement_unblocks_the_same_aged_fifo_head(tmp_path, prob
     head = _start(tmp_path, "same-head", 4, elapsed_ns=age)
     try:
         assert admission_memory.time.monotonic_ns() - admission_memory.read(pool, 8).published_ns >= age
-        # 2 live + 2.5 worker + 8 slots + 1 reader > 12. The worker debit alone makes the difference.
-        assert "queue position 1/1" in wait_for_line(head.queued)
+        # 2 live + 2.5 worker + 4 * 0.5 slots + 1 reader > 7. The worker debit alone makes the difference.
+        assert "queue position 1/1" in wait_for_line(head.queued, stop_if=head.out.exists)
         nonce = hold["run_nonce"]
         original = (pool / admission_memory.NAME).read_bytes()
         host_admission.refresh_after_settlement("leaving", nonce)
@@ -5446,6 +5447,45 @@ def test_memory_psi_unknown_or_stale_fails_closed_every_mode_even_under_force(
     assert exc_info.value.code == 3
     assert exc_info.value.refusal_reason == host_admission.RefusalReason.HOST_CAPACITY
     assert exc_info.value.refusal_reason.retryable is True
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_admission_retains_slot_sample_basis_even_when_price_matches_configuration(tmp_path, probe, monkeypatch, mode):
+    """Defect class: the record loses the per-slot sample count or reports the worker's percentile instead."""
+    from lu_machinery.api import runtime_router
+
+    now = datetime(2026, 12, 18, 12, tzinfo=UTC)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    limits = replace(_LIMITS, class_peak_min_samples=2, test_slot_mem_gib=0.25, test_slot_peak_percentile=95)
+    pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setattr(adm, "probe_test_slots", _burst_slots)
+
+    def snapshot():
+        decision = adm.evaluate(mode, tasks, thresholds=limits, now=now, agent="codex", record_shadow=False)
+        assert decision.admitted, decision.failures
+        return json.loads(json.dumps(decision.to_record()))
+
+    before = snapshot()
+    adm._record_class_peaks(tasks, {"a": ("test-slot", _GIB // 8), "b": ("test-slot", _GIB // 8)},
+                            now=now, window_days=7)
+    same_price = snapshot()
+    adm._record_class_peaks(tasks, {"c": ("test-slot", _GIB)}, now=now, window_days=7)
+    measured = snapshot()
+    assert before["test_slot_mem_basis"] == "configured"
+    assert same_price["test_slot_mem_gib"] == before["test_slot_mem_gib"] == 0.25
+    assert same_price["test_slot_mem_basis"] == "measured p95 of 2 runs in 7 d"
+    assert measured["test_slot_mem_gib"] == 1.25
+    assert measured["test_slot_mem_basis"] == "measured p95 of 3 runs in 7 d"
+    assert measured["worker_mem_reserve_basis"] == "configured"
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: replace(_burst_slots(), locked=1, held_charge=2 * _GIB))
+    held = snapshot()
+    assert held["test_slot_mem_charge_bytes"] == 2 * _GIB
+    assert held["test_slot_mem_gib"] == measured["test_slot_mem_gib"]
+    legacy = {key: value for key, value in measured.items() if not key.startswith("test_slot_mem_")}
+    row = runtime_router._routing_admission({"admission": legacy}, write=mode == "workspace-write", refusal=None)
+    assert row["state"] == "admitted"
 
 
 def test_worker_percentile_split_leaves_test_slot_price_at_p95_and_switches_at_20_samples(tmp_path):

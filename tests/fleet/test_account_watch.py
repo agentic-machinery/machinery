@@ -535,15 +535,16 @@ def test_account_watch_starts_the_next_job_only_after_the_last_one_ended(
     # A 20-minute job plus the 20-minute margin holds the pool for 40 minutes.
     assert [action(minutes) for minutes in (0, 10, 39, 40)] == [
         "dispatched", "already_dispatched", "already_dispatched", "dispatched"]
-    # An unconfirmed launch, and a record from before durations were kept, hold the pool for the rest of its window.
+    # Explicit timeouts and pre-duration receipts hold the pool. A cut-off start only holds its own work.
     state_path = tmp_path / "state" / "account_watch_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     aw.store.record_path(state["dispatches"]["agy:gemini:b"]["task_id"]).unlink()
-    for change in ({"status": "launching"}, {"status": "timeout_uncertain"}, {"max_duration_s": None}):
+    for change in ({"status": "timeout_uncertain"}, {"max_duration_s": None}, {"status": "launching"}):
         held = {**state, "dispatches": {"agy:gemini:b": {**state["dispatches"]["agy:gemini:b"], **change}}}
         state_path.write_text(json.dumps(held), encoding="utf-8")
-        assert action(300) == "already_dispatched", change
-    assert len(dispatched) == 2
+        expected = "dispatched" if change.get("status") == "launching" else "already_dispatched"
+        assert action(300) == expected, change
+    assert len(dispatched) == 3
 
 
 def test_account_watch_holds_the_pool_from_the_launch_not_the_start_of_the_run(
@@ -1102,9 +1103,10 @@ def test_directory_and_symlink_are_not_brief_files(tmp_path):
 
 
 def _cycle(tmp_path, pools, dispatch, now, **options):
+    options.setdefault("notify_fn", lambda *_: True)
     return aw.tick(budget=_budget(now, pools), config={"account_watch": {"enabled": True}},
                    history_path=tmp_path / "empty", state_dir=tmp_path / "state", now=now,
-                   dispatch_fn=dispatch, notify_fn=lambda *_: True, **options)
+                   dispatch_fn=dispatch, **options)
 
 
 def _state(tmp_path):
@@ -1183,6 +1185,120 @@ def test_crash_before_reply_keeps_effective_writer_scope_across_reset(tmp_path, 
     result = _cycle(tmp_path, pools, _capture_dispatch(calls, now=later), later)
     assert [d["item_id"] for d in result["dispatches"]] == ["other-repo"]
     assert len(calls) == 1 and aw.load_queue(state) == [first, overlap]
+
+
+def test_cut_before_record_frees_account_but_never_replays_writer_or_overlapping_paths(tmp_path):
+    """Reusing the pool must not overwrite an uncertain reservation, even across a reset and queue removal."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, {**_writer(tmp_path), "owner_coordinator": "claude-infra"})
+    overlap = aw.enqueue_item(state, {**first, "item_id": "overlap", "owned_paths": ["docs"]})
+    for name in ("next", "other"):
+        aw.enqueue_item(state, {**first, "item_id": name, "owned_paths": [name]})
+    pool = "codex:a"
+    pools = {pool: _pool_row(now, hours_left=72, used_pct=30)}
+
+    def interrupted(cmd):
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        _cycle(tmp_path, pools, interrupted, now)
+    task = _state(tmp_path)["dispatches"][pool]["task_id"]
+    later = now + dt.timedelta(seconds=aw.DISPATCH_TIMEOUT_S + 1)
+    pools["codex:b"] = pools[pool]
+    sent = []
+    preview = _cycle(tmp_path, pools, pytest.fail, later, dry_run=True, notify_fn=pytest.fail)
+    assert [row["item_id"] for row in preview["dispatches"]] == ["next", "other"]
+    report = _cycle(tmp_path, pools, _capture_dispatch([], now=later), later, notify_fn=_capture_notice(sent))
+    assert [row["item_id"] for row in report["dispatches"]] == ["next", "other"]
+    assert aw.load_queue(state) == [first, overlap]
+    after_reset = later + dt.timedelta(days=4)
+    _cycle(tmp_path, {pool: _pool_row(after_reset, hours_left=72, used_pct=30)}, pytest.fail, after_reset,
+           notify_fn=_capture_notice(sent))
+    alerts = [(who, body) for who, body in sent if task in body]
+    assert sorted(who for who, _ in alerts) == ["claude-cto", "claude-infra"]
+    assert all(pool in body and first["item_id"] in body and "dispatch" in body for _, body in alerts)
+    assert aw.remove_item(state, first["item_id"])
+    with pytest.raises(aw.AccountWatchError, match="duplicate_item_id"):
+        aw.enqueue_item(state, first)
+
+
+def test_legacy_cut_off_reader_warns_original_owner_once_even_without_saved_coordinator(tmp_path):
+    """Pre-intake state has no owner field. A replacement must not receive the original reader's notice."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    item = _enqueue(state, *_brief(tmp_path), now=now, expires_at=now + dt.timedelta(days=1))
+    created = dt.datetime.fromisoformat(item["created_at"])
+    attempts = {
+        pool: dict(status="launching", task_id=task, item_id=item["item_id"], issue_ref=item["issue_ref"],
+                   dispatched_at=(created + dt.timedelta(minutes=delta)).isoformat())
+        for pool, task, delta in [("agy:gemini", "aw-old", 1), ("agy:gemini:b", "aw-replaced", -1)]
+    }
+    aw._write_json(state, "account_watch_state.json", {"dispatches": attempts})
+    later = created + dt.timedelta(minutes=10)
+    report = _cycle(tmp_path, {}, pytest.fail, later)
+    assert {row["pool"]: row["recipients"] for row in report["notices_sent"]} == {
+        "agy:gemini": ["claude-cto", "claude-infra"], "agy:gemini:b": ["claude-cto"],
+    }
+    _cycle(tmp_path, {}, pytest.fail, later, notify_fn=pytest.fail)
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_cut_after_admission_reconciles_only_exact_late_receipt_without_losing_new_job(tmp_path, started):
+    """A late refusal releases the item. A late start counts once on the original pool and still holds it."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, _writer(tmp_path))
+    aw.enqueue_item(state, {**first, "item_id": "next", "owned_paths": ["other"], "max_duration_s": 60})
+    pools = {"codex:a": _pool_row(now, hours_left=72, used_pct=30)}
+    calls = []
+
+    def lost(cmd):
+        calls.append(cmd)
+        _record(cmd, now, status="spawning", provider_started_at=None)
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        _cycle(tmp_path, pools, lost, now)
+    late = now + dt.timedelta(minutes=3)
+    report = _cycle(tmp_path, pools, _capture_dispatch(calls, now=late), late)
+    assert [row["item_id"] for row in report["dispatches"]] == ["next"]
+    _record(calls[0], late, status="cancelled", provider_pgid=None, provider_started_at=None, run_nonce="b" * 32)
+    _cycle(tmp_path, {"codex:b": pools["codex:a"]}, pytest.fail, late)
+    assert aw.load_queue(state) == [first]
+    proof = {} if started else dict(status="cancelled", provider_pgid=None, provider_started_at=None)
+    _record(calls[0], late, **proof)
+    _cycle(tmp_path, pools, pytest.fail, late)
+    assert aw.load_queue(state) == ([] if started else [first])
+    assert _state(tmp_path)["dispatches"]["codex:a"]["item_id"] == "next"
+    aw.enqueue_item(state, {**first, "item_id": "last", "owned_paths": ["last"]})
+    later = late + dt.timedelta(minutes=22)
+    report = _cycle(tmp_path, pools, _capture_dispatch(calls, now=later), later)
+    assert [row["item_id"] for row in report["dispatches"]] == ([] if started else [first["item_id"]])
+    assert _state(tmp_path)["totals"] == {"codex:a": 2}
+
+
+def test_slow_launch_keeps_pool_and_only_overdue_notice_retries_missing_recipient(tmp_path, monkeypatch):
+    """No early release or warning. A partial delivery must not silence the owner or repeat the CTO notice."""
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, {**_writer(tmp_path), "owner_coordinator": "claude-infra"})
+    aw.enqueue_item(state, {**first, "item_id": "other", "owned_paths": ["other"]})
+    pools = {"codex:a": _pool_row(now, hours_left=72, used_pct=30)}
+    _cycle(tmp_path, pools, _capture_dispatch([], (0, "")), now)
+    deadline = now + dt.timedelta(seconds=aw.DISPATCH_TIMEOUT_S)
+    _cycle(tmp_path, pools, pytest.fail, deadline - dt.timedelta(seconds=1), notify_fn=pytest.fail)
+    attempts = []
+
+    def notify(recipient, body, key):
+        attempts.append((recipient, key))
+        return recipient == "claude-cto" or len(attempts) > 2
+
+    for offset in (1, 2, 3):
+        _cycle(tmp_path, {}, pytest.fail, deadline + dt.timedelta(seconds=offset), notify_fn=notify)
+    assert [r for r, _ in attempts] == ["claude-cto", "claude-infra", "claude-infra"]
+    assert attempts[0][1] != attempts[1][1] == attempts[2][1]
 
 
 @pytest.mark.parametrize("reply", [(124, ""), (0, ""), (1, "private failure detail")])

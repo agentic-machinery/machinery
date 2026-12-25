@@ -20,6 +20,7 @@
 #   Each needs the product checkout, which this repository does not hold.
 
 # [run]
+tests/docs/test_docs_policy.py
 tests/guards/test_no_hardcoded_parameters.py
 tests/host_context/test_host_context.py
 tests/host_context/test_state_paths.py
@@ -499,6 +500,7 @@ tests/hygiene/test_home_session_retention_check.py
 tests/hygiene/test_inventory_home_sessions.py
 tests/hygiene/test_issue_upkeep.py
 tests/hygiene/test_lane_disk_retention.py
+tests/hygiene/test_lint_source_db_writable_connects.py
 tests/hygiene/test_lint_source_db_writable_connects_speed.py
 tests/hygiene/test_lint_tmp_paths.py
 tests/hygiene/test_lint_tmp_paths_speed.py

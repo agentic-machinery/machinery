@@ -619,75 +619,139 @@ def _owned_paths(record: Mapping[str, Any]) -> list[str]:
     return paths
 
 
-def _staged_files(root: Path, budget: int, *, required: bool = False) -> dict[str, bytes]:
-    """Read only this task's tree, anchored to open directories. Refuse the entire tree on any error."""
+_OMISSION_RULES = {"unsafe_name", "depth", "symlink", "hardlink", "special_file", "unreadable_file",
+                   "unreadable_directory", "foreign_owner"}
+
+
+def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
+                  omitted: dict[str, list[str]] | None = None) -> dict[str, bytes]:
+    """Anchor every read to open directories. Only quiet artifact collection may omit individual entries."""
     files: dict[str, bytes] = {}
     directories = 0
+
+    def refusal(rule: str, detail: str = "cannot verify the .inputs directory on main") -> PlacementError:
+        if artifacts:
+            return PlacementError(f"placement_artifacts_invalid_{rule}")
+        return PlacementError("placement_request_invalid", detail)
+
+    def omit(path: str, rule: str) -> None:
+        if omitted is None:
+            detail = "invalid .inputs path" if rule in {"unsafe_name", "depth"} else "unsafe or unreadable .inputs file"
+            raise refusal(rule, detail)
+        if sum(map(len, omitted.values())) >= MAX_STAGED_FILES + _MAX_STAGED_DIRS:
+            raise refusal("omission_count")
+        omitted.setdefault(rule, []).append(_sha256(os.fsencode(path)))
 
     def visit(fd: int, prefix: str) -> None:
         nonlocal budget, directories
         if not os.fstat(fd).st_mode & stat.S_IRUSR:
-            raise OSError("unreadable directory")
+            raise refusal("unreadable_directory")
         with os.scandir(fd) as entries:
             for entry in entries:
                 path = prefix + entry.name
                 if not _safe_relative(path):
-                    raise PlacementError("placement_request_invalid", "invalid .inputs path")
+                    omit(path, "depth" if path.count("/") >= _MAX_STAGED_DEPTH else "unsafe_name")
+                    continue
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
                     directories += 1
                     if directories > _MAX_STAGED_DIRS:
-                        raise PlacementError("placement_request_invalid", ".inputs directory count exceeded")
-                    child = open_directory_component(fd, entry.name)
+                        raise refusal("directory_count", ".inputs directory count exceeded")
+                    if not info.st_mode & stat.S_IRUSR or (artifacts and not info.st_mode & stat.S_IXUSR):
+                        omit(path, "unreadable_directory")
+                        continue
+                    try:
+                        child = open_directory_component(fd, entry.name)
+                    except PermissionError:
+                        omit(path, "unreadable_directory")
+                        continue
                     try:
                         visit(child, path + "/")
                     finally:
                         os.close(child)
                     continue
+                if not stat.S_ISREG(info.st_mode):
+                    omit(path, "symlink" if stat.S_ISLNK(info.st_mode) else "special_file")
+                    continue
+                if info.st_nlink != 1:
+                    omit(path, "hardlink")
+                    continue
+                if info.st_uid != os.geteuid():
+                    omit(path, "foreign_owner")
+                    continue
+                if not info.st_mode & stat.S_IRUSR:
+                    omit(path, "unreadable_file")
+                    continue
                 if len(files) >= MAX_STAGED_FILES:
-                    raise PlacementError("placement_request_invalid", ".inputs file count exceeded")
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & stat.S_IRUSR:
-                    raise PlacementError("placement_request_invalid", "unsafe or unreadable .inputs file")
-                with os.fdopen(safe_open_below(fd, entry.name, os.O_RDONLY), "rb") as stream:
+                    raise refusal("file_count", ".inputs file count exceeded")
+                try:
+                    leaf = safe_open_below(fd, entry.name, os.O_RDONLY)
+                except PermissionError:
+                    omit(path, "unreadable_file")
+                    continue
+                with os.fdopen(leaf, "rb") as stream:
                     opened = os.fstat(stream.fileno())
                     if not os.path.samestat(info, opened) or opened.st_nlink != 1:
-                        raise OSError("input changed")
+                        raise refusal("changed")
                     if opened.st_size > budget:
-                        raise PlacementError("placement_request_invalid", ".inputs upload budget exceeded")
+                        raise refusal("byte_budget", ".inputs upload budget exceeded")
                     data = stream.read(opened.st_size + 1)
                     if len(data) != opened.st_size or os.fstat(stream.fileno()).st_ctime_ns != opened.st_ctime_ns:
-                        raise OSError("input changed")
+                        raise refusal("changed")
                     files[path] = data
                     budget -= len(data)
 
+    def open_root() -> int:
+        if not artifacts:
+            return open_directory_component(None, str(root))
+        # Pin out and .task independently. Neither may redirect the walk through a link.
+        try:
+            output = open_directory_component(None, str(root.parent.parent))
+        except ComponentOpenError as exc:
+            raise refusal("output_symlink" if exc.kind == "symlinked" else "output_invalid") from exc
+        try:
+            parent = open_directory_component(output, root.parent.name)
+        except ComponentOpenError as exc:
+            raise refusal("parent_symlink" if exc.kind == "symlinked" else "parent_invalid") from exc
+        finally:
+            os.close(output)
+        try:
+            return open_directory_component(parent, root.name)
+        finally:
+            os.close(parent)
+
     try:
         try:
-            fd = open_directory_component(None, str(root))
+            fd = open_root()
         except FileNotFoundError:
-            if required:
-                raise
+            if artifacts and omitted is None:
+                raise refusal("missing") from None
             return {}
         try:
             visit(fd, "")
         finally:
             os.close(fd)
-    except (OSError, ComponentOpenError) as exc:
-        raise PlacementError("placement_request_invalid", "cannot verify the .inputs directory on main") from exc
+    except ComponentOpenError as exc:
+        raise refusal("symlink" if exc.kind == "symlinked" else exc.kind.replace("-", "_")) from exc
+    except PermissionError as exc:
+        raise refusal("unreadable_directory") from exc
+    except OSError as exc:
+        raise refusal("read_error") from exc
     return files
 
 
-def export_artifacts(root: Path, out: Path) -> None:
-    """Copy the private output tree to flat, sealable blobs. Worker names never become protocol names."""
-    try:
-        files = _staged_files(root, PlacementSettings.import_budget_bytes, required=True)
-    except PlacementError as exc:
-        raise PlacementError("placement_artifacts_invalid") from exc
-    if files:
+def export_artifacts(root: Path, out: Path, *, collect: bool = False) -> None:
+    """Keep the read-only seal all-or-nothing. Its worker defers a refusal to quiet collection (#3362)."""
+    omitted: dict[str, list[str]] = {}
+    files = _staged_files(root, PlacementSettings.import_budget_bytes, artifacts=True,
+                          omitted=omitted if collect else None)
+    if files or omitted:
         manifest = []
         for index, (path, data) in enumerate(sorted(files.items())):
             agy_sandbox._write_private(out / f"artifact-{index}", data)
             manifest.append({"path": path, "size": len(data), "sha256": _sha256(data)})
-        agy_sandbox._write_private(out / ARTIFACT_MANIFEST, json.dumps(manifest, ensure_ascii=False).encode())
+        doc = {"files": manifest, "omitted": omitted} if omitted else manifest
+        agy_sandbox._write_private(out / ARTIFACT_MANIFEST, json.dumps(doc, ensure_ascii=False).encode())
 
 
 def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) -> list[str]:
@@ -698,7 +762,13 @@ def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) ->
     if not bounded or ARTIFACT_MANIFEST not in names:
         raise PlacementImportRefused("artifacts_invalid")
     manifest = _load_json(_verify_file(staged / ARTIFACT_MANIFEST, files[ARTIFACT_MANIFEST]), "artifacts_invalid")
-    if not isinstance(manifest, list) or not 0 < len(manifest) <= MAX_STAGED_FILES or len(names) != len(manifest) + 1:
+    if not isinstance(manifest, list) or not manifest or len(names) != len(manifest) + 1:
+        raise PlacementImportRefused("artifacts_invalid")
+    return _validate_artifact_rows(files, manifest)
+
+
+def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> list[str]:
+    if len(manifest) > MAX_STAGED_FILES:
         raise PlacementImportRefused("artifacts_invalid")
     paths = []
     for index, row in enumerate(manifest):
@@ -713,6 +783,23 @@ def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) ->
     if len(set(paths)) != len(paths) or set(paths) & dirs or len(dirs) > _MAX_STAGED_DIRS:
         raise PlacementImportRefused("artifacts_invalid")
     return paths
+
+
+def _collection_manifest(raw: bytes) -> tuple[list[Any], dict[str, list[str]]]:
+    """Only unsealed collection accepts omissions. Older collectors reject the object and retain the run."""
+    doc = _load_json(raw, "artifacts_invalid")
+    if isinstance(doc, list) and doc:
+        return doc, {}
+    if not isinstance(doc, dict) or set(doc) != {"files", "omitted"} or not isinstance(doc["files"], list):
+        raise PlacementImportRefused("artifacts_invalid")
+    omitted = doc["omitted"]
+    if (not isinstance(omitted, dict) or not omitted or not omitted.keys() <= _OMISSION_RULES
+            or any(not isinstance(ids, list) or not ids or
+                   any(not isinstance(key, str) or not _SHA256.fullmatch(key) for key in ids)
+                   for ids in omitted.values())
+            or sum(map(len, omitted.values())) > MAX_STAGED_FILES + _MAX_STAGED_DIRS):
+        raise PlacementImportRefused("artifact_omissions_invalid")
+    return doc["files"], omitted
 
 
 def _check_artifact_space(root: Path, incoming: int, floor: int) -> None:
@@ -1998,18 +2085,24 @@ class PlacementRun:
             if reason == "get_not_collected":
                 raise HandsReplyLost("get") from None
             raise
-        (staged / ARTIFACT_MANIFEST).write_bytes(raw)
-        files: dict[str, dict[str, Any]] = {ARTIFACT_MANIFEST: {"size": len(raw), "sha256": _sha256(raw)}}
+        manifest, omitted = _collection_manifest(raw)
+        files: dict[str, dict[str, Any]] = {}
         try:
-            for index, row in enumerate(cast("list[Any]", _load_json(raw, "artifacts_invalid"))):
+            for index, row in enumerate(manifest):
                 files[f"artifact-{index}"] = {"size": row["size"], "sha256": row["sha256"]}
         except (KeyError, TypeError):
             raise PlacementImportRefused("artifacts_invalid") from None
-        paths = _artifact_paths(files, staged, bounded=True)
+        paths = _validate_artifact_rows(files, manifest)
         entries = [files[f"artifact-{index}"] for index in range(len(paths))]
         total = sum(entry["size"] for entry in entries)
         if total > self.settings.import_budget_bytes:
             raise PlacementImportRefused("import_budget")
+        outcome: dict[str, Any] = {"state": "promoted", "count": len(paths), "bytes": total, "manifest_sha256": _sha256(raw)}
+        if omitted:
+            outcome.update(state="kept", omitted=omitted, server=record["server"], run=h,
+                           error="placement_import_refused:get_placement_artifacts_invalid_" + ",".join(sorted(omitted)))
+            if not paths:
+                return outcome
         _check_artifact_space(self.result_root, total, self.settings.import_free_floor_bytes)
         for index, entry in enumerate(entries):
             self._get_all(h, n, f"artifact-{index}", entry, entry["size"], deadline, staged=staged, settled=True)
@@ -2024,9 +2117,8 @@ class PlacementRun:
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
                     raise
             os.fsync(target)
-        return {"state": "promoted", "count": len(paths), "bytes": total,
-                "manifest_sha256": files[ARTIFACT_MANIFEST]["sha256"],
-                "path": f"{task.with_suffix('.artifacts').name}/{name}"}
+        outcome["path"] = f"{task.with_suffix('.artifacts').name}/{name}"
+        return outcome
 
     @staticmethod
     def _link_artifacts(tree: Path, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:

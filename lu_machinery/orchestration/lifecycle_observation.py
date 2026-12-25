@@ -767,13 +767,26 @@ def _conditional_applies(pull: Mapping[str, Any], pr: Mapping[str, Any], workflo
             missing.append(revision)
         except OSError:
             raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN") from None
-    if missing:
+    # A shallow boundary can hide the common ancestor even when both tips
+    # and the landing parent are present. Only probe depth on a failed proof.
+    try:
+        fork = "" if missing else tl._run_git(root, ["merge-base", "--all", parent, head])
+    except (OSError, tl.LifecycleError):
+        fork = ""
+    if not fork:
+        try:
+            shallow = tl._run_git(root, ["rev-parse", "--is-shallow-repository"]) == "true"
+        except (OSError, tl.LifecycleError):
+            raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN") from None
+        if not missing and not shallow:
+            raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN")
+        revisions_missing = " ".join(missing) or "merge-base"
+        deepen = "--unshallow " if shallow else ""
         raise ObservationRefusal(
-            f"CLOSEOUT_CONDITIONAL_REVISION_MISSING: {' '.join(missing)}; run git fetch --no-tags origin "
+            f"CLOSEOUT_CONDITIONAL_REVISION_MISSING: {revisions_missing}; run git fetch --no-tags {deepen}origin "
             f"{shlex.quote(pull['base']['ref'])} refs/pull/{pull['number']}/head in the closeout checkout, then rerun closeout"
         )
     try:
-        fork = tl._run_git(root, ["merge-base", "--all", parent, head])
         if not re.fullmatch(r"[0-9a-f]{40}", fork):
             raise ValueError
         revisions = (fork, base, head, parent, merged)

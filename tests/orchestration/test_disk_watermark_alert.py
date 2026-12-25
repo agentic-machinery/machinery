@@ -10,11 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.helpers.product_tree import configured_roots as configured_roots
 from lu_machinery.orchestration import backup_failure_alert as alerts
 from lu_machinery.orchestration import disk_watermark_alert as watermark
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import scheduled_worktree_cleanup as cleanup
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
@@ -155,7 +155,7 @@ def test_growth_is_named_only_for_the_disk_that_is_full(tmp_path: Path, monkeypa
     # The oldest run finished one category of two.
     ([{"caches": 1}, {"caches": 1, "records": 5}, {"caches": 1, "records": 12}], "- records +7.0 GiB in 1 h"),
     # The newest run did not finish the category that may have grown.
-    ([{"caches": 1, "records": 5}, {"caches": 1}], "- unknown for records, scratch, tools: no two complete"),
+    ([{"caches": 1, "records": 5}, {"caches": 1}], "- unknown for records, scratch, tools, unclassified: no two complete"),
     ([{}, {"records": 12}], "Largest growth: unknown until a second census run."),
     ([{"records": 5}, {}], "Largest growth: unknown, the disk census has no figures"),
 ])
@@ -166,6 +166,19 @@ def test_a_partial_census_is_never_reported_as_no_growth(tmp_path: Path, monkeyp
         _census(tmp_path, monkeypatch, 1_000_000 + hour * 3600, sizes, other=10)
         _run(tmp_path, 81.0 if hour == len(runs) - 1 else 70.0, publish, "t")
     assert expected in publish.calls[0][0] and "- none" not in publish.calls[0][0]
+
+
+def test_unfinished_unclassified_walk_is_unknown_even_when_configured_sizes_are_flat(tmp_path, monkeypatch):
+    sizes = dict.fromkeys(("records", "scratch", "caches", "tools"), 1)
+    publish = _Recorder()
+    _census(tmp_path, monkeypatch, 1_000_000, {**sizes, "unclassified": 5})
+    _run(tmp_path, 70.0, publish, "t1")
+    _census(tmp_path, monkeypatch, 1_003_600, sizes)
+    _run(tmp_path, 81.0, publish, "t2")
+
+    text = publish.calls[0][0]
+    assert "- none" not in text
+    assert "unknown for unclassified" in text
 
 
 @pytest.mark.parametrize("damage", ["missing", "no-run", "bad-history"])

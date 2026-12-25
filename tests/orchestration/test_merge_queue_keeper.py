@@ -848,6 +848,45 @@ def test_three_failed_or_killed_runs_raise_one_alert_that_names_the_repository(
     assert len(sent) == 2
 
 
+def test_overlapping_report_cannot_clear_a_failing_scheduled_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A manual report that succeeds mid-tick must not erase the scheduled report's failure."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    state = tmp_path / "state.json"
+    argv = [
+        "--report", "--repo", PRIVATE_REPO, "--repo-root", str(tmp_path),
+        "--direct-land-repo", PRIVATE_REPO, "--direct-land-base", "main",
+        "--state-file", str(state), "--lock-file", str(tmp_path / "keeper.lock"),
+    ]
+    started, finish = Event(), Event()
+
+    class Reports(DirectFakeGitHub):
+        def snapshot(self, branches: set[str]) -> dict[str, Any]:
+            if started.is_set():
+                return super().snapshot(branches)
+            started.set()
+            assert finish.wait(timeout=10)
+            raise keeper.KeeperError("scheduled snapshot failed")
+
+    reports = Reports([pr(number=45, headRefOid=HEAD_A)])
+    reports.comments_by_pr[45] = []
+    reports.checks_by_head[HEAD_A] = checks(HEAD_A, conclusion="", status="in_progress")
+    monkeypatch.setattr(keeper, "GitHub", lambda *_args: reports)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        scheduled = pool.submit(keeper.main, argv)
+        try:
+            assert started.wait(timeout=10)
+            assert keeper.main(argv) == 0
+        finally:
+            finish.set()
+        assert scheduled.result() == 1
+    assert keeper._load(keeper._failed_runs_path(state)).get("failed_runs") == 1
+    assert keeper.main(argv) == 0
+    assert not keeper._failed_runs_path(state).exists()
+    assert json.loads(state.read_text())["report_heads"]["45"] == HEAD_A
+
+
 def test_direct_landing_dormant_by_default_and_cli_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: direct landing activates without explicit configuration or accepts mismatched flags."""
     fake = DirectFakeGitHub([pr(number=42)])

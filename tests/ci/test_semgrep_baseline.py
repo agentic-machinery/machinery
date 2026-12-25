@@ -52,7 +52,7 @@ def _load_checker():
 
 def _git(repo: Path, *args: str) -> str:
     command = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-    return subprocess.run([*command, *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run([*command, *args], check=True, capture_output=True, text=True, timeout=15).stdout.strip()
 
 
 def _commit(repo: Path, text: str) -> str:
@@ -108,7 +108,7 @@ def _check(tmp: Path, repo: Path, base: str, baseline: Path, results: Path) -> i
     changed = tmp / "changed"
     changed.write_bytes(subprocess.run(
         ["git", "-C", str(repo), "diff", "-z", "--no-renames", "--name-only", base, "HEAD"],
-        check=True, capture_output=True,
+        check=True, capture_output=True, timeout=15,
     ).stdout)  # fmt: skip
     argv = ["check", "--results", str(results), "--root", str(repo), "--rules-dir", str(tmp / "rules")]
     return _run([*argv, "--baseline", str(baseline), "--changed", str(changed), "--base", base, *_META])

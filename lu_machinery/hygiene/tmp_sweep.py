@@ -1651,6 +1651,13 @@ def quarantine_entry(
             allow_unreadable_owner_files=recorded_scratch,
             allow_endpoints=recorded_scratch,
         )
+        # Only these nodes can qualify for a ctime exception at purge. Record
+        # presence, never attribute names or values, outside the restore manifest.
+        facts["xattr_paths"] = [
+            item["path"] for item in facts["manifest"]
+            if (item["type"] == "directory" or "sha256" in item)
+            and os.listxattr(path / item["path"], follow_symlinks=False)
+        ]
     except OSError:
         return row | {"decision": "preserve", "reason": "manifest_unknown"}
     entry_id = new_id()
@@ -1763,19 +1770,25 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     recorded = {item["path"]: item for item in entry.intent["manifest"]}
     gone = recorded.keys() - {item["path"] for item in current["manifest"]}
     thinned = {path.rpartition("/")[0] or "." for path in gone}
+    # Older intents cannot prove that the last attribute was not removed.
+    prior = entry.intent.get("xattr_paths")
+    attributed = set(prior) if isinstance(prior, list) and all(isinstance(p, str) for p in prior) else None
     altered = False
     for item in current["manifest"]:
         late = item["ctime_ns"] / 1e9 > confirmed
         as_recorded = recorded.get(item["path"]) == {key: value for key, value in item.items() if key != "ctime_ns"}
         explained = item["path"] in thinned or "sha256" in item
-        if late and not (as_recorded and explained and not _has_xattrs(location / item["path"])):
+        if late and not (
+            as_recorded and explained and attributed is not None
+            and item["path"] not in attributed and not _has_xattrs(location / item["path"])
+        ):
             return "purge_recent_write"
         altered = altered or not as_recorded
     return "purge_manifest_changed" if altered else None
 
 
 def _has_xattrs(node: Path) -> bool:
-    """Whether ``node`` holds extended attributes, which no manifest records; unreadable counts as yes."""
+    """Whether ``node`` currently holds extended attributes; unreadable counts as yes."""
     try:
         return bool(top_level_contents(node, node.lstat())[1])
     except OSError:
@@ -2227,6 +2240,7 @@ def ledger_rows(
         shown = {"original_path": origin} | record
         if not manifest:
             shown.pop("manifest", None)
+            shown.pop("xattr_paths", None)
         selected.append(shown)
     return selected
 

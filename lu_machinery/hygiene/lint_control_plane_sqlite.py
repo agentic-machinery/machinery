@@ -276,7 +276,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--repo", type=Path, default=None, help="Repository to scan (default: the selected product checkout; example .)."
+        "--repo", type=Path, default=None,
+        help="Repository to scan (default: checkout at the working directory, otherwise the selected product checkout; example .).",
     )
     parser.add_argument(
         "paths",

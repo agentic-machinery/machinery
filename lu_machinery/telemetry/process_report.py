@@ -14,10 +14,9 @@ denominator, how many items in it are known, and its unknown share. ``None`` is 
 item never counts as a success. A metric with no recorded source is listed as a gap. The top bottleneck is the flow
 metric with the largest adverse relative change between the weeks, among metrics with enough known items in both.
 
-The telemetry log keeps whole UTC days for ``EventLogLimits.age_days`` (14): last week's start is older than that
-whenever the report runs after midnight, so each telemetry week states the share of its window the log still holds
-(``retained_share``). A telemetry change is then measured on matched windows (the part of last week the log holds and
-the same span of this week), never on unequal coverage. The durable ledgers cover both weeks.
+The telemetry log keeps ``EventLogLimits.age_days`` UTC dates including today. Each telemetry week states the
+share of its window within that age limit (``retained_share``). If last week starts before the cutoff, the report
+compares its remaining span with the same span of this week. The durable ledgers cover both weeks.
 Model-stats sources are read only for the trusted caller: they mix private repositories, so a public caller gets
 ``None`` with the reason ``trusted_scope_only`` for them.
 The text for a trusted caller with ledger inputs also includes the reviewer and pool anomaly scan
@@ -329,7 +328,7 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
 
     The log drops a scope's oldest days first, by age or size: ``reader.complete_from``. An earlier day is shown only
     if a run of it is still there, because its last event was written on a later day. ``complete`` is false for such a
-    day, for one since which the log lost events, and when a verified merge has no timestamp: the counts are minimums.
+    day, for one since which the log lost events, and when an opened PR lacks a merge time: the counts are minimums.
     """
     merged = {(event["repo"], event["pr"]): query._parse_ts(event["merged_at"])
               for event in read.all_events if event["event_type"] == emit.LANDING_EVENT}
@@ -364,7 +363,8 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
             landed = {pr: at for pr in opened
                       if (at := merged.get((event.get("repo"), pr)) or verified_times.get(pr)) is not None}
             verified_without_time = opened.intersection(event.get("delivery_prs") or ()).difference(landed)
-            if verified_without_time:
+            # A landing may have aged out before the settlement. Only a verified delivery still proves a merge.
+            if len(landed) < len(opened):
                 row["complete"] = False
             if landed and len(landed) == len(opened) and max(landed.values()) <= settled:
                 row["false_failures"] += 1

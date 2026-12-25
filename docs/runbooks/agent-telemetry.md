@@ -213,6 +213,23 @@ symlinked scope directory; the route answers `503 telemetry_unavailable`). Argum
 read, so malformed query arguments return 422 or exit 2. Requests that arrive during two active scans wait
 for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
+## Memory in admission snapshots
+
+The task record's `admission.worker_mem_reserve_basis` describes the incoming worker.
+`test_slot_mem_gib` and `test_slot_mem_basis` describe one test slot. A measured basis gives the percentile,
+sample count and window, even if the price equals the configured fallback. With lock accounting,
+`test_slot_mem_charge_bytes` gives the effective charge, which can stay higher while earlier locks survive.
+Missing or null fields provide no evidence of a charge. Older snapshots remain readable.
+
+## Test runs in task spans
+
+`lu.tools.tests.runs` counts commands with evidence of a test call, once per command. A zero exit from
+a simple `&&` chain establishes that the guarded runner was reached. A runner-specific summary can also
+confirm a single call. A failed chain alone does not distinguish a failed prerequisite from a failed test.
+An unconfirmed call contributes only to `lu.tools.tests.unparsed_runs`, with no runner name or test totals.
+This counter also includes confirmed runs with unreadable results, so it can exceed the run count.
+`lu.tools.commands_skipped` tracks parser size limits.
+
 ## Weekly process report
 
 The daily improvement loop's data pack (#1880, #1938):
@@ -253,17 +270,18 @@ The daily improvement loop's data pack (#1880, #1938):
   available and falls back to the verified time carried by the run's settlement event. `refused_starts` over
   `refused_jobs` shows how often callers submitted the same task again. The days start with the first one of which every scope still has
   a segment. An earlier day is shown only if one of its runs remains. The counts are minimums (`complete: false`) for
-  those earlier days, when the log lost events that day or later, or when a qualifying run's verified merge has no
-  timestamp in either retained event.
+  those earlier days, when the log lost events that day or later, or when a qualifying run opened a PR with no
+  retained merge time. Without verified delivery, a PR that never merged and one whose landing aged out look
+  identical. Neither supplies evidence for the merge counts.
   Not covered: a task that delivers only a reply, and one that only finished another task's pull request. Only the
   trusted caller gets them.
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
   model-stats ledgers, which mix private repositories, so only the trusted caller (`--scope all` or the local
   Monitor caller) gets them. Everyone else gets `null` with `trusted_scope_only`.
-- **Partial weeks.** The log keeps 14 whole UTC days, so last week's start has aged out whenever the report runs
-  after midnight. Each telemetry week states `retained_share` (the part of its window the log still holds). The
-  change of a telemetry metric is then measured on `matched_window`: the part of last week the log holds and the
-  same span of this week (`change.basis` is `matched_retained_window`, with the compared `values` and `known`).
+- **Partial weeks.** Both weeks fit within the 30 UTC dates the log retains. Each week's `retained_share`
+  measures how much of its window falls within the age limit. If the cutoff falls inside last week, the report
+  compares the retained part with the same span of this week using `matched_window`
+  (`change.basis` is `matched_retained_window`, with the compared `values` and `known`).
 - **Bottleneck.** The top bottleneck is the flow metric with the largest adverse change (`adverse_score`: the
   change in the bad direction over last week's value, or over a per-unit floor when last week is near zero), among
   metrics with at least `min_samples` known items in both compared windows. Data-quality and gap metrics are never
@@ -288,8 +306,9 @@ The end status alone does not say that. Each failed run falls in one group:
 | Undecided | A pull request that has not merged, a reply without a commit of its own, a coordinator turn whose children are unknown, or no retained public settlement event. | `by_work.undecided`, `work_type="undecided"`; never waste, never zero |
 | Lost | Everything else, by `waste_class`: `not_pushed`, `commits_missing` (on the second server), `landing_refused`, `stopped` (timeout, cancel, crash, rate limit), `other`. | `lost_by_cause`, `lu_tokens_waste` |
 
-The settlement events are kept for 14 days, so the 30-day and longer windows have more undecided runs. An undecided
-run moves to used when its pull request merges. `supplemental_review` stays a waste class of its own.
+The log keeps settlement events for up to 30 UTC dates including today. Runs whose settlement events have
+aged out stay undecided. An undecided run moves to used when its pull request merges.
+`supplemental_review` stays a waste class of its own.
 
 ### Improving from the report
 
@@ -335,10 +354,18 @@ ch. 15, *Postmortem Culture*):
 
 ## Bounds
 
-Reads go through `telemetry/reader.py`: retained window only (14 days, 64 MiB per scope, 4 KiB per record), no
-symlink followed. Window queries accept 1 to 336 hours; `deploy-check` accepts a deploy time within the last 168
-hours. Lists return up to 200 entries per response. `timeline_truncated` reports a shortened timeline, and the
-task listing supports additional pages. Defaults live in `QuerySettings`.
+The CLI and HTTP window queries accept **1 to 720 hours**. For example, use `errors --hours 720` or
+`GET /api/telemetry/v1/errors?hours=720`. The Monitor page still offers up to 14 days (336 hours).
+The 336-hour errors response is prepared in advance. A 720-hour request runs on demand.
+
+`deploy-check` accepts a deploy time within the last **360 hours**. It compares the time since deployment
+with an equally long interval immediately before deployment. Both intervals together fit within 720 hours.
+
+`telemetry/reader.py` reads only retained events and follows no symlinks. The log keeps up to 30 UTC dates
+including today, with limits of 192 MiB per scope and 4 KiB per record. The start of a rolling 720-hour
+window can precede the oldest retained date. The size limit can also shorten coverage.
+Lists return up to 200 entries per response. `timeline_truncated` reports a shortened timeline, and the
+task listing supports additional pages. Query defaults live in `QuerySettings` and log limits in `EventLogLimits`.
 
 ## Monitor UI (`/telemetry`)
 
