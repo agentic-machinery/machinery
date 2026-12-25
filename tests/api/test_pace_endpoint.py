@@ -1471,7 +1471,7 @@ def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, 
 def _stored(slot: str, at: datetime, used: float, anchor: datetime) -> dict[str, Any]:
     from lu_machinery.fleet import quota_history
 
-    return {"provider": "claude", "slot": slot, "window": "weekly", "observed_at": quota_history._utc(at.isoformat()),
+    return {"provider": quota_history.SLOT_PROVIDER[slot], "slot": slot, "window": "weekly", "observed_at": quota_history._utc(at.isoformat()),
             **quota_history._fields("known", None, at.isoformat(), used, anchor.isoformat())}
 
 
@@ -1586,6 +1586,40 @@ def test_no_number_is_forecast_before_an_hour_is_measured(tmp_path, monkeypatch)
     assert forecast["text"] == "used 2 %, no forecast: there is not yet an hour of readings since the last reset"
     assert (forecast["projected_left_pct"], forecast["runs_out_at"], row["projected_unused_pct"]) == (None, None, None)
     assert verdict["status"] == "cool" and verdict["runs_out_at"] is None
+
+
+@pytest.mark.parametrize(("stored", "used", "burn"), [
+    ((64.9, 64.9, 64.9), 64.8595, 0.0),  # stored rounded, read exact
+    ((0.78, 0.57, 0.58), 0.6, 0.0),  # the meter itself goes back a little
+    ((14.0, 16.0, 19.0), 20.0, 2.0),
+    ((14.0, 0.0, 3.0), 5.0, 2.5),  # a reset by hand still starts the measure
+])
+def test_a_small_step_back_of_the_meter_is_no_reset(tmp_path, monkeypatch, stored, used, burn):
+    """Defect class: an account read all night has "not yet an hour of readings", because a rounded stored reading is
+    above the exact live one, or because its readings are stored under another name than the account's."""
+    from lu_machinery.fleet import quota_history
+
+    now, reset = datetime(2026, 12, 25, 7, 0, tzinfo=UTC), datetime(2026, 12, 26, 12, 41, tzinfo=UTC)
+    path = tmp_path / "history" / "samples.jsonl"
+    monkeypatch.setenv(quota_history.FILE_ENV, str(path))
+    quota_history.append(path, [_stored("antigravity", now - timedelta(hours=hours), level, reset)
+                                for hours, level in zip((3, 2, 1), stored, strict=True)])
+    row = {"account": "AGY Gemini", "reading": {"status": "fresh", "read_at": _iso(now), "age_s": 0},
+           "weekly": {"status": "ok", "used_pct": round(used, 1), "used_pct_exact": used, "resets_at": _iso(reset)}}
+    pool = subscriptions.pool_statuses(
+        {"generated_at": _iso(now), "providers": [{"accounts": [row]}]}, plans={}, config=subscriptions.read_pace_config(), now=now,
+        readings=subscriptions.PaceReadings(subscriptions._quota_history))["agy:gemini"]
+    assert pool["unspent_headroom"]["burn_pct_per_hour"] == pytest.approx(burn)
+
+
+def test_a_recorded_reset_starts_the_measure_when_little_was_used_before_it():
+    """Defect class: a reset by hand soon after the weekly one falls by less than a point, and its record is ignored."""
+    now, anchor = _NOW, _NOW + timedelta(days=6)
+    readings = subscriptions.PaceReadings(lambda _pool: [
+        (used, anchor, now - timedelta(hours=hours)) for hours, used in ((5, 0.4), (4, 0.8), (2, 0.0), (1, 2.0))])
+    plan = subscriptions._parse_drain_plan({"window_resets_at": _iso(anchor), "reset_at": _iso(now - timedelta(hours=2))}, "claude:a")
+    verdict, _row = _reset_by_hand(now, 4.0, anchor, readings, plans={"claude:a": plan})
+    assert (verdict["window_start_source"], verdict["unspent_headroom"]["burn_pct_per_hour"]) == ("early_reset", pytest.approx(2.0))
 
 
 def test_a_first_reading_forecasts_nothing_from_the_whole_week():
