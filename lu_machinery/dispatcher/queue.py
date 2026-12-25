@@ -57,7 +57,7 @@ from lu_machinery.orchestration.task_record_store import task_state_lock
 TICKET_ENV = "LU_ADMISSION_TICKET"
 DIRECTORY = "admission-queue"
 OWNER_PRIORITY = "owner"
-MAX_OWNER_TASKS = 4
+MAX_OWNER_TASKS = 4  # not-a-parameter: fixed four-task fast-lane invariant from #3622 AC-03
 _PRIORITY_RANK = {OWNER_PRIORITY: 0, "review": 1, "ordinary": 2}
 # Additional non-worker seats permitted to grant ``--priority owner`` (e.g. add ``"family"`` once it uses dispatch).
 _EXTRA_OWNER_PRIORITY_SEATS: frozenset[str] = frozenset()
