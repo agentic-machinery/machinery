@@ -18,22 +18,24 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import stat
 import subprocess
 import unicodedata
-from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.api import opsec_scan
+from lu_machinery.api import opsec_scan, page_history
 from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_product_root
 from lu_machinery.config_layer import load_config_data
+from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
@@ -134,13 +136,6 @@ _ALLOWED_PROOF_KEYS: dict[str, frozenset[str]] = {
     }),
     "github_verdict": frozenset({"kind", "profile", "actor", "path"}),
 }
-
-# Markers that indicate a prompt contains private tutor material and must never be returned as text.
-_PRIVATE_PROMPT_MARKERS = (
-    "PRIVATE_TUTOR_PROMPT",
-    "private-tutor",
-    "tutor-prompt",
-)
 
 
 def valid_kind(value: object) -> str | None:
@@ -1218,19 +1213,12 @@ def _content_repo_keys(repo_root: Path, repos: Mapping[str, Any]) -> frozenset[s
     return frozenset(default_keys)
 
 
-def _prompt_looks_private(text: str, name: str = "") -> bool:
-    low_name = name.lower()
-    if "tutor" in low_name and "private" in low_name:
-        return True
-    return any(marker in text for marker in _PRIVATE_PROMPT_MARKERS)
-
-
 def _read_bounded_prompt(path: Path) -> str | None:
     raw = _read_regular_bytes(path, max_bytes=_MAX_PROMPT_CHARS * 4)
     if raw is None:
         return None
     text = raw.decode("utf-8", errors="replace")
-    if _prompt_looks_private(text, path.name):
+    if page_history.looks_private(text, path.name):
         return None
     if len(text) > _MAX_PROMPT_CHARS:
         return text[: _MAX_PROMPT_CHARS - 24] + "\n… [truncated in Monitor]"
@@ -1286,6 +1274,7 @@ def collect_task_and_verdict_index(
     fleet_repos: Mapping[str, Any] | None = None,
     out_private_active_pages: set[str] | None = None,
     out_private_active_paths: set[str] | None = None,
+    out_private_page_tasks: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Read local telemetry events and task records once per collector cycle (zero GitHub calls)."""
     clock = now or datetime.now(UTC)
@@ -1296,6 +1285,7 @@ def collect_task_and_verdict_index(
             fleet_repos = {}
     allowed_repos = content_repos if content_repos is not None else frozenset({"public"})
     tasks_by_key: dict[str, dict[str, Any]] = {}
+    earlier_runs: list[dict[str, Any]] = []  # settled runs of a task id that was started again
     verdicts_by_pr: dict[int, list[dict[str, Any]]] = {}
     verdicts_by_page: dict[str, list[dict[str, Any]]] = {}
 
@@ -1331,6 +1321,8 @@ def collect_task_and_verdict_index(
             page_label = telemetry_emit.page_reference(ev.get("page")) if hasattr(telemetry_emit, "page_reference") else None
             if page_label is None and isinstance(ev.get("page"), str) and parse_page_ref(ev.get("page")):
                 page_label = ev["page"].strip()
+            if tid in tasks_by_key and tasks_by_key[tid]["run_nonce"] != ev.get("run_nonce"):
+                earlier_runs.append(tasks_by_key[tid])
             tasks_by_key[tid] = {
                 "task_id": tid,
                 "run_nonce": ev.get("run_nonce"),
@@ -1352,6 +1344,8 @@ def collect_task_and_verdict_index(
                 "result_sha256": None,
                 "ticket": ev.get("ticket"),
                 "review_profile": rp if isinstance(rp, str) else None,
+                "prompt_name": None,
+                "head_sha": None,
             }
         elif etype == telemetry_emit.REVIEW_EVENT:
             pr = ev.get("pr")
@@ -1438,6 +1432,8 @@ def collect_task_and_verdict_index(
                         and rec_repo in allowed_repos
                     ):
                         out_private_active_paths.update(_extract_task_paths(rec))
+                if out_private_page_tasks is not None and parse_page_ref(rec.get("page")):
+                    out_private_page_tasks.append(rec)
                 tasks_by_key.pop(tid, None)
                 continue
             owned_paths = _extract_task_paths(rec)
@@ -1456,7 +1452,13 @@ def collect_task_and_verdict_index(
             prompt_candidate = tasks_dir / f"{tid}.prompt"
             prompt_path = prompt_candidate if prompt_candidate.is_file() and not prompt_candidate.is_symlink() else None
 
+            # A name only: the recorded path is the host's.
+            prompt_file = rec_opts.get("prompt_file")
+            prompt_name = Path(prompt_file).name if isinstance(prompt_file, str) else None
+
             existing = tasks_by_key.get(tid)
+            if existing is not None and rec.get("run_nonce") not in (None, existing["run_nonce"]):
+                earlier_runs.append(dict(existing))
             if existing is None:
                 tasks_by_key[tid] = {
                     "task_id": tid,
@@ -1479,6 +1481,8 @@ def collect_task_and_verdict_index(
                     "result_sha256": rec.get("result_sha256") if isinstance(rec.get("result_sha256"), str) else None,
                     "ticket": rec.get("ticket"),
                     "review_profile": rec_profile if isinstance(rec_profile, str) else None,
+                    "prompt_name": prompt_name,
+                    "head_sha": rec.get("head_sha"),
                 }
             else:
                 merged_prs = list(existing["prs"])
@@ -1491,6 +1495,8 @@ def collect_task_and_verdict_index(
                 existing["model"] = model or existing["model"]
                 existing["prompt_sha256"] = prompt_sha or existing["prompt_sha256"]
                 existing["prompt_path"] = prompt_path or existing["prompt_path"]
+                existing["prompt_name"] = prompt_name
+                existing["head_sha"] = rec.get("head_sha")
                 existing["result_sha256"] = (
                     rec.get("result_sha256") if isinstance(rec.get("result_sha256"), str) else existing["result_sha256"]
                 )
@@ -1519,7 +1525,9 @@ def collect_task_and_verdict_index(
                 if row.get("review_profile") is None:
                     row["review_profile"] = task_profiles.get(tid_val)
 
-    return list(tasks_by_key.values()), verdicts_by_pr, verdicts_by_page
+    # A task that turned out to be private left tasks_by_key: its earlier runs stay out as well.
+    runs = [*tasks_by_key.values(), *(run for run in earlier_runs if run["task_id"] in tasks_by_key)]
+    return runs, verdicts_by_pr, verdicts_by_page
 
 
 # --- Step proof evaluation ---------------------------------------------------------------------
@@ -2607,9 +2615,173 @@ def _match_tasks_to_page(
             "prompt_sha256": task.get("prompt_sha256"),
             "_prompt_path": task.get("prompt_path"),
             "result_sha256": task.get("result_sha256"),
+            "prompt_name": task.get("prompt_name"),
+            "head_sha": task.get("head_sha"),
         })
     matched.sort(key=lambda t: str(t.get("started_at") or t.get("finished_at") or ""), reverse=True)
     return matched
+
+
+# --- Permanent history (page_history.py) -------------------------------------------------------
+
+
+_MAX_SHOWN_MESSAGES = 100  # not-a-parameter: newest messages of one page in the call; the record keeps all
+_MAX_SHOWN_MESSAGE_CHARS = 2000  # not-a-parameter: message text truncation in the call; the record keeps more
+
+
+def _load_history(batch_state: Path, page_key: str) -> tuple[dict[str, Any], str | None]:
+    """The page's permanent record and why it could not be read: a damaged one is shown, never replaced."""
+    try:
+        return page_history.read(batch_state, page_key), None
+    except page_history.HistoryError as exc:
+        return {"page": page_key, "updated_at": None, "tasks": [], "verdicts": [], "fleet_messages": []}, exc.code
+
+
+def _recorded_tasks(record: Mapping[str, Any], live: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The record's public tasks that telemetry and the task store no longer show, in the shape of a live row."""
+    shown = {(task.get("task_id"), task.get("run_nonce")) for task in live}
+    fields = ("task_id", "run_nonce", "agent", "model", "effort", "mode", "repo", "status", "started_at", "finished_at",
+              "duration_s", "vendor_cost_usd", "match_kind", "matched_by", "prompt_sha256", "result_sha256",
+              "prompt_name", "head_sha")
+    return [
+        {**{name: row.get(name) for name in fields}, "prs": list(row.get("prs") or []),
+         "owned_paths": list(row.get("owned_paths") or []), "prompt_readable": False}
+        for row in reversed(record["tasks"])
+        if not row.get("private") and (row.get("task_id"), row.get("run_nonce")) not in shown
+    ]
+
+
+def _recorded_verdicts(record: Mapping[str, Any], live: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The record's verdicts that telemetry no longer holds, in the shape of a live row."""
+    def key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        return row.get("pr"), row.get("reviewed_sha"), row.get("task_id"), row.get("review_round")
+
+    shown = {key(row) for row in live}
+    return [
+        {**{name: row.get(name) for name in ("task_id", "repo", "pr", "reviewed_sha", "review_round", "verdict",
+                                             "review_profile")},
+         "ts": row.get("recorded_at"), "model": row.get("reviewer_model")}
+        for row in record["verdicts"] if key(row) not in shown
+    ]
+
+
+def _private_party(tasks_dir: Path, public_ids: set[str], repos: Mapping[str, Any]) -> Callable[[str], bool]:
+    """Whether a message's sender or recipient is a private task; one whose record cannot be read counts as private."""
+    from lu_machinery.dispatcher import store  # noqa: PLC0415  # lazy-ok: needed only when a message is new
+
+    answers: dict[str, bool] = {}
+
+    def private(name: str) -> bool:
+        if name in public_ids:
+            return False
+        if name not in answers:
+            try:
+                store.record_path(name)
+            except ValueError:
+                return False  # a seat's name that no task can have
+            try:
+                record = store.read(name, missing_ok=True, tasks_root=tasks_dir)
+                answers[name] = record is not None and _is_private_task(record, repos)
+            except (OSError, ValueError):
+                answers[name] = True
+        return answers[name]
+
+    return private
+
+
+def _update_histories(
+    ctx: MonitorContext,
+    pages: Mapping[str, dict[str, Any]],
+    histories: dict[str, tuple[dict[str, Any], str | None]],
+    rows: dict[str, dict[str, list[dict[str, Any]]]],
+    *,
+    all_tasks: Sequence[Mapping[str, Any]],
+    private_tasks: Sequence[Mapping[str, Any]],
+    verdicts_by_page: Mapping[str, Sequence[Mapping[str, Any]]],
+    fleet_repos: Mapping[str, Any],
+    now: datetime,
+) -> None:
+    """Complete each page's permanent record from what this refresh found and put its state on the page.
+
+    A page keeps showing what was found when its record cannot be read or written; ``history.state`` says so.
+    """
+    batch_state = ctx.roots.batch_state_dir
+    settled = telemetry_emit._terminal_statuses()
+    # A task or a review may name a page that no workflow lists: its record is kept all the same.
+    for page, verdicts in verdicts_by_page.items():
+        if page not in pages:
+            rows.setdefault(page, {})["verdicts"] = [page_history.verdict_row(verdict) for verdict in verdicts]
+    for task in all_tasks:
+        if (label := task.get("page")) and label not in pages and str(task.get("status")) in settled:
+            rows.setdefault(label, {}).setdefault("tasks", []).append(
+                page_history.task_row(task, match_kind="page_label", matched_by=label))
+    pages_of_task: dict[str, set[str]] = {}
+    for task in private_tasks:
+        name = task["page"].strip()
+        pages_of_task.setdefault(task["task_id"], set()).add(name)
+        if str(task.get("status")) in settled:
+            rows.setdefault(name, {}).setdefault("tasks", []).append(
+                page_history.task_row(task, match_kind="page_label", private=True))
+    for key in {*pages, *rows} - set(histories):
+        histories[key] = _load_history(batch_state, key)
+    for key, (record, _) in histories.items():
+        for row in (*record["tasks"], *(pages[key]["tasks"] if key in pages else rows[key].get("tasks", ()))):
+            if row.get("task_id"):
+                pages_of_task.setdefault(row["task_id"], set()).add(key)
+    messages_reason = None
+    try:
+        found = page_history.message_rows(
+            default_plane_root(repo_root=ctx.roots.state_root),
+            since=now - timedelta(days=telemetry_emit.DEFAULT_LIMITS.age_days),
+            pages=histories.keys(),
+            pages_of_task=pages_of_task,
+            known={key: {row.get("message_id") for row in record["fleet_messages"]}
+                   for key, (record, _) in histories.items()},
+            is_private=_private_party(ctx.roots.resolved_tasks_dir, {str(t["task_id"]) for t in all_tasks}, fleet_repos),
+        )
+    except page_history.HistoryError as exc:
+        found, messages_reason = {}, exc.code
+    except (OSError, RuntimeError, ValueError):  # no message store is configured here
+        found, messages_reason = {}, "messages_unreadable"
+    for key, (record, read_fault) in histories.items():
+        fault = read_fault
+        new = {**rows.get(key, {}), "fleet_messages": found.get(key, [])}
+        complete = page_history.merged(record, new)
+        if fault is None and complete != record:
+            try:
+                complete = page_history.add(batch_state, key, new, now=now)
+            except page_history.HistoryError as exc:
+                fault = exc.code
+        if fault is not None:
+            logging.getLogger(__name__).warning("page history of %s not read or written: %s", key, fault)
+        if key in pages:
+            pages[key]["history"] = _shown_history(complete, fault, messages_reason)
+
+
+def _shown_history(record: Mapping[str, Any], fault: str | None, messages_reason: str | None) -> dict[str, Any]:
+    """The record as the calls show it; its public tasks stand in the page's ``tasks``."""
+    messages = record["fleet_messages"]
+    shown = []
+    for row in reversed(messages[-_MAX_SHOWN_MESSAGES:]):
+        message = page_history.public_view(row)
+        text = message.get("text")
+        if isinstance(text, str):
+            if opsec_scan.scan_text(text):  # the scanner may know more now than when the text was stored
+                message.update(text=None, text_withheld="server_details")
+            elif len(text) > _MAX_SHOWN_MESSAGE_CHARS:
+                message.update(text=text[:_MAX_SHOWN_MESSAGE_CHARS], text_truncated=True)
+        shown.append(message)
+    return {
+        "state": "fault" if fault else "ok",
+        "reason": fault,
+        "updated_at": record.get("updated_at"),
+        "tasks_total": len(record["tasks"]),
+        "private_tasks": [page_history.public_view(row) for row in reversed(record["tasks"]) if row.get("private")],
+        "verdicts": list(reversed(record["verdicts"])),
+        "messages": shown,
+        "messages_total": len(messages),
+        "messages_reason": messages_reason,
+    }
 
 
 def _resolve_step_prompt(
@@ -2665,7 +2837,7 @@ def _resolve_step_prompt(
         }
     sha = _sha256_bytes(raw_bytes)
     text = raw_bytes.decode("utf-8", errors="replace")
-    if _prompt_looks_private(text, name or rel):
+    if page_history.looks_private(text, name or rel):
         return {
             "name": name or "Private prompt",
             "path": None,
@@ -3499,6 +3671,9 @@ def collect_page_life_snapshot(
     content_repos = _content_repo_keys(root, fleet_repos)
     private_active_pages: set[str] = set()
     private_active_paths: set[str] = set()
+    private_page_tasks: list[dict[str, Any]] = []
+    histories: dict[str, tuple[dict[str, Any], str | None]] = {}
+    history_rows: dict[str, dict[str, list[dict[str, Any]]]] = {}
     all_tasks, verdicts_by_pr, verdicts_by_page = collect_task_and_verdict_index(
         ctx,
         now=clock,
@@ -3506,6 +3681,7 @@ def collect_page_life_snapshot(
         fleet_repos=fleet_repos,
         out_private_active_pages=private_active_pages,
         out_private_active_paths=private_active_paths,
+        out_private_page_tasks=private_page_tasks,
     )
 
     # Load shared language-checks accepted words if present ({"words": {...}} or flat mapping).
@@ -3587,6 +3763,7 @@ def collect_page_life_snapshot(
                 if isinstance(pr_val, int):
                     tasks_by_pr_idx.setdefault(pr_val, []).append(task_item)
 
+    settled_statuses = telemetry_emit._terminal_statuses()
     kinds_summary: list[dict[str, Any]] = []
     pages_by_key: dict[str, dict[str, Any]] = {}
 
@@ -3738,16 +3915,16 @@ def collect_page_life_snapshot(
 
             page_prs = sorted(page_pr_set, reverse=True)
             candidate_tasks: list[dict[str, Any]] = []
-            seen_cand_tids: set[str] = set()
+            seen_cand_runs: set[tuple[Any, Any]] = set()
             for task_bucket in (
                 tasks_by_page_idx.get(page_key, []),
                 *(tasks_by_pr_idx.get(p_num, []) for p_num in page_pr_set),
                 tasks_with_paths,
             ):
                 for cand in task_bucket:
-                    ctid = cand["task_id"]
-                    if ctid not in seen_cand_tids:
-                        seen_cand_tids.add(ctid)
+                    run_key = (cand["task_id"], cand.get("run_nonce"))
+                    if run_key not in seen_cand_runs:
+                        seen_cand_runs.add(run_key)
                         candidate_tasks.append(cand)
             matched_tasks = _match_tasks_to_page(
                 candidate_tasks,
@@ -3764,8 +3941,10 @@ def collect_page_life_snapshot(
                 prompt_path = task.pop("_prompt_path", None)
                 psha = task.get("prompt_sha256")
                 readable = False
+                prompt_private = None
                 if isinstance(prompt_path, Path):
                     ptext = _read_bounded_prompt(prompt_path)
+                    prompt_private = ptext is None and _read_regular_bytes(prompt_path) is not None
                     if ptext is not None:
                         if not psha:
                             psha = _sha256_bytes(ptext.encode("utf-8"))
@@ -3776,6 +3955,15 @@ def collect_page_life_snapshot(
                         readable = psha in prompt_store
                 task["prompt_readable"] = readable
                 public_tasks.append(task)
+                if str(task.get("status")) in settled_statuses:
+                    history_rows.setdefault(page_key, {}).setdefault("tasks", []).append(page_history.task_row(
+                        task, match_kind=task["match_kind"], matched_by=task["matched_by"], prompt_private=prompt_private))
+            histories[page_key] = _load_history(ctx.roots.batch_state_dir, page_key)
+            record = histories[page_key][0]
+            public_tasks.extend(_recorded_tasks(record, public_tasks))
+            live_verdicts = [*verdicts_by_page.get(page_key, []), *(v for pr in page_prs for v in verdicts_by_pr.get(pr, []))]
+            history_rows.setdefault(page_key, {})["verdicts"] = [page_history.verdict_row(v) for v in live_verdicts]
+            recorded_verdicts = _recorded_verdicts(record, live_verdicts)
 
             # First pass: evaluate raw proof for every step.
             raw_evals: list[dict[str, Any]] = []
@@ -3829,7 +4017,7 @@ def collect_page_life_snapshot(
                         page_commit=page_commit,
                         page_key=page_key,
                         verdicts_by_pr=verdicts_by_pr,
-                        verdicts_by_page=verdicts_by_page,
+                        verdicts_by_page={page_key: [*verdicts_by_page.get(page_key, []), *recorded_verdicts]},
                         file_commits=file_commits,
                     )
                 else:
@@ -4332,7 +4520,7 @@ def collect_page_life_snapshot(
                 {
                     "number": pr_num,
                     "commits": page_commits_by_pr.get(pr_num, []),
-                    "verdicts": verdicts_by_pr.get(pr_num, []),
+                    "verdicts": [*verdicts_by_pr.get(pr_num, []), *(v for v in recorded_verdicts if v["pr"] == pr_num)],
                 }
                 for pr_num in page_prs
             ]
@@ -4411,6 +4599,11 @@ def collect_page_life_snapshot(
             },
         })
 
+    _update_histories(
+        ctx, pages_by_key, histories, history_rows,
+        all_tasks=all_tasks, private_tasks=private_page_tasks, verdicts_by_page=verdicts_by_page,
+        fleet_repos=fleet_repos, now=clock,
+    )
     return {
         "schema_version": SNAPSHOT_SCHEMA,
         "availability": "ok",
@@ -4511,6 +4704,7 @@ def project_list_response(
             "attention_steps": attention_steps,
             "waiting_for": page.get("waiting_for"),
             "last_updated": page.get("last_updated"),
+            "history": {name: (page.get("history") or {}).get(name) for name in ("state", "reason", "updated_at")},
             "steps": [
                 {
                     "id": s.get("id"),
@@ -4634,6 +4828,7 @@ def project_detail_response(
             "difference": None,
         }
     page_payload.setdefault("next_action", None)
+    page_payload.setdefault("history", None)
     page_payload.setdefault("plan_status", None)
     page_payload.setdefault("places", None)
     page_payload.setdefault("older_plan_steps", [])
