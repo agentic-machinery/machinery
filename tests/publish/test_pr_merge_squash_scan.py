@@ -237,7 +237,12 @@ def test_cto_pr_merge_enqueues_without_a_safe_mode_file(queue_publisher, monkeyp
 
 def test_cto_safe_mode_leaves_worker_landing_alone(queue_publisher, monkeypatch, tmp_path):
     """Defect class: safe mode stops a dispatched worker from landing its own PR."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
     _cto_safe_mode(monkeypatch, tmp_path, _SAFE_MODE)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "inbox"))
+    with AuthorityService(root=tmp_path / "inbox"):
+        pass
     monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-task")
     writes = []
     assert publisher.main(["pr-merge", "--repo", "unit/public", "--number", "1", "--match-head", HEAD],
@@ -433,3 +438,59 @@ def test_trivial_head_with_recorded_rejection_is_refused(low_review):
     # The same head with no record lands.
     comments.clear()
     assert admit() is None
+
+
+@pytest.mark.parametrize("state", ["unread", "claimed", "missing", "held"])
+def test_worker_cannot_land_with_pending_stop_or_unavailable_inbox(queue_publisher, monkeypatch, tmp_path, capsys, state):
+    """Incident #3535: a stop behind older mail and a hold added before landing must both prevent a write."""
+    from lu_machinery.fleet_comms import authority
+
+    task = "worker-task"
+    root = tmp_path / "plane"
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", task)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(root))
+    monkeypatch.setattr(authority, "_load_roster", lambda: (frozenset({task}), True))
+    if state != "missing":
+        with authority.AuthorityService(root=root) as service:
+            service.publish_message(sender="owner", recipients=(task,), body="Earlier letter")
+            stop = service.publish_message(sender="owner", recipients=(task,), kind="stop", body="Stop work")
+            if state == "claimed":
+                service.claim_next_delivery(task, task)
+    fields = {"labels": {"nodes": [{"name": "hold"}], "totalCount": 1, "pageInfo": {"hasNextPage": False}}}
+    writes = []
+    args = ["pr-merge", "--repo", "unit/public", "--number", "1", "--match-head", HEAD]
+    result = publisher.main(args, runner=enqueue_transport(writes, hold_fields=fields if state == "held" else None))
+    assert writes == [] and result == 2
+    assert ("STOP_STATUS_UNKNOWN" if state == "missing" else "deliveries receive") in capsys.readouterr().err
+    if state == "unread":
+        with authority.AuthorityService(root=root) as service:
+            lease = service.claim_next_delivery(task, task)
+            delivery_id = stop.delivery_ids[0]
+            service.read_delivery_body(delivery_id, worker_id=task, fence_token=lease.fence_token)
+            service.acknowledge_delivery(delivery_id, worker_id=task, fence_token=lease.fence_token)
+        assert publisher.main(args, runner=enqueue_transport(writes)) == 0 and len(writes) == 1
+
+
+def test_stop_arriving_during_readiness_prevents_the_final_enqueue(queue_publisher, monkeypatch, tmp_path, capsys):
+    """Slow preflight can outlive the worker's permission to land."""
+    from lu_machinery.fleet_comms import authority
+
+    task = "worker-task"
+    root = tmp_path / "inbox"
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", task)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(root))
+    monkeypatch.setattr(authority, "_load_roster", lambda: (frozenset({task}), True))
+    writes = []
+    transport = enqueue_transport(writes)
+    with authority.AuthorityService(root=root) as service:
+        def deliver_while_reading(args, **kwargs):
+            result = transport(args, **kwargs)
+            if "graphql" in args and "viewerMergeHeadlineText" in result.stdout and not writes:
+                service.publish_message(sender="owner", recipients=(task,), kind="stop", body="Stop landing",
+                                        idempotency_key="late")
+            return result
+
+        status = publisher.main(["pr-merge", "--repo", "unit/public", "--number", "1", "--match-head", HEAD],
+                                runner=deliver_while_reading)
+    assert not writes and status == 2
+    assert "deliveries receive --recipient worker-task" in capsys.readouterr().err

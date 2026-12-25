@@ -2764,6 +2764,10 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             if given_work and not published:
                 raise refuse("given_pr_differs")
         if held != tip and not published:
+            from lu_machinery.fleet_comms.authority import stop_refusal
+
+            if reason := stop_refusal(record["task_id"], landing=True):
+                raise refuse(reason)
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:

@@ -4859,20 +4859,6 @@
     {
       "path": "lu_machinery/fleet_comms/authority.py",
       "code": "S608",
-      "scope": "AuthorityService.claim_next_delivery",
-      "line_fingerprint": "a0ad74e89dc9c8952e8a3ebce0cc59ebd74c0cd001340373bfab2f4e67f34f52",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "S608",
-      "scope": "AuthorityService.claim_next_delivery",
-      "line_fingerprint": "a0ad74e89dc9c8952e8a3ebce0cc59ebd74c0cd001340373bfab2f4e67f34f52",
-      "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "S608",
       "scope": "AuthorityService.claim_next_job",
       "line_fingerprint": "4d5019eeffd1062f8768ec51dce297c35362923d5deb5f35cc9d1edca8e2940d",
       "occurrence": 0

@@ -420,6 +420,7 @@ def push_and_maybe_open_pr(
     milestone: str | None = None,
     linked_issues: Sequence[int] | None = None,
     expected_external: str | None = None,
+    task_id: str | None = None,
 ) -> list[str]:
     actions: list[str] = []
     try:
@@ -472,6 +473,10 @@ def push_and_maybe_open_pr(
                 )
                 if ownership.outside_owned(paths, ownership.effective_scope(record)):
                     raise ValueError("external push contains changes outside the assigned paths")
+        from lu_machinery.fleet_comms.authority import stop_refusal
+
+        if reason := stop_refusal(task_id, landing=True):
+            raise ValueError(reason)
         git(worktree, *credentials, "push", "--quiet", "--no-verify", "--porcelain",
             f"--force-with-lease={ref}:{remote}", push_url, f"{head}:{ref}", network=True)
         git(worktree, "update-ref", f"refs/remotes/origin/{branch}", head)
@@ -589,7 +594,7 @@ def settle_task(
                 title=pr_title,
                 body=pr_body,
                 milestone=pr_milestone,
-                linked_issues=_task_linked_issues(data),
+                linked_issues=_task_linked_issues(data), task_id=task_id,
             )
         )
         pr_url, pr_number = _find_pr(branch, worktree)

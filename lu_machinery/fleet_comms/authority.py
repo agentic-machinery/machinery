@@ -616,6 +616,7 @@ class AuthorityDeliveryLease:
     delivery: AuthorityDelivery
     body_artifact_id: str
     content_sha256: str
+    waiting: int = 0
 
     @property
     def fence_token(self) -> int:
@@ -729,6 +730,46 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
     except Exception:
         # Paths, SQL and message content never leave this read boundary.
         return {**unknown, "reason": "pending_delivery_store_unavailable"}
+
+
+def unread_stop(task: str) -> bool | None:
+    """Body-free authority probe. A missing store must never be created by a landing check."""
+    from lu_machinery.fleet_comms.paths import default_plane_root, local_plane_is_retired
+
+    try:
+        assert_component_supported(StoreId.FLEET_COMMS, "authority_service")
+        root = default_plane_root()
+        if local_plane_is_retired(root=root):
+            return None
+        with contextlib.closing(open_readonly(root / "comms.sqlite3", timeout=1.0)) as conn:
+            return conn.execute(
+                """SELECT 1 FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND m.kind = 'stop' AND d.state <> 'acknowledged' LIMIT 1""", (task,),
+            ).fetchone() is not None
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return None  # Storage diagnostics can disclose private paths.
+
+
+def stop_refusal(task: str | None = None, *, landing: bool = False) -> str | None:
+    """Check caller and originating worker, including automatic recording and settlement on their behalf."""
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+    from lu_machinery.fleet_comms import peer_relay
+
+    alias = os.environ.get(peer_relay.RELAY_ENV)
+    for recipient in dict.fromkeys((os.environ.get(TASK_ID_ENV), task)):
+        if not recipient:
+            continue
+        try:
+            stopped = (peer_relay.task_scope(alias, recipient, include_stop=True).get("unread_stop")
+                       if alias else unread_stop(recipient))
+        except (OSError, ValueError):
+            stopped = None
+        if stopped is True and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", recipient):
+            return ('STOP_UNREAD: read the order, then acknowledge it. Read with "$LU_PYTHON" -I -m '
+                    f'lu_machinery.fleet_comms deliveries receive --recipient {recipient} --worker-id {recipient}')
+        if stopped is True or (stopped is not False and landing):
+            return "STOP_STATUS_UNKNOWN: cannot verify the task inbox. Restore Fleet Comms before landing."
+    return None
 
 
 class AuthorityService:
@@ -1687,73 +1728,11 @@ class AuthorityService:
         resume_owned: bool = False,
         now: str | None = None,
     ) -> AuthorityDeliveryLease | None:
-        """Claim one recipient delivery, questions first; a stale worker cannot later acknowledge it.
-
-        The claim's reclaim pass requeues or dead-letters expired leases of
-        this recipient only, under this caller's ``max_attempts``: another
-        recipient's delivery keeps the budget its own consumer claims with
-        (#1832).
-
-        A Kimi recipient is refused before any write: Kimi is not a bridge
-        recipient. A stored delivery of a request pinned to a Kimi model
-        (legacy) is passed over unwritten (``_stored_kimi_delivery``).
-        Legacy supervisory requests on ordinary inboxes wait for their deadline.
-        """
-        (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
-        recipient_name = _nonempty(target.recipient, field="recipient")
-        supervisory_inbox = bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name))
-        worker = _nonempty(worker_id, field="worker_id")
-        if lease_seconds <= 0 or max_attempts <= 0:
-            raise AuthorityServiceError("lease_and_max_attempts_must_be_positive")
-        now_value = self._now_string(now)
-        lease_until = _iso(_parse_iso(now_value, field="now") + timedelta(seconds=lease_seconds))
-        with self._write_transaction():
-            self._reclaim_expired_deliveries_tx(
-                now_value, stale_leases=(recipient_name, max_attempts),
-            )
-            if resume_owned:
-                held = self._conn.execute(
-                    f"""SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
-                       WHERE d.recipient = ? AND d.state = 'running' AND d.lease_owner = ?
-                         AND {_SUPERVISORY_CLAIM_PREDICATE}
-                       ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
-                    (recipient_name, worker, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
-                ).fetchall()
-                for current in held:
-                    if not self._stored_kimi_delivery(current):
-                        message = self.get_message(str(current["message_id"]))
-                        return AuthorityDeliveryLease(
-                            delivery=self._delivery_from_row(current),
-                            body_artifact_id=message.body_artifact_id,
-                            content_sha256=message.content_sha256,
-                        )
-            candidates = self._conn.execute(
-                f"""SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
-                   WHERE d.recipient = ? AND d.state = 'queued'
-                     AND d.attempt_count < ?
-                     AND (d.deadline_at IS NULL OR d.deadline_at > ?)
-                     AND {_SUPERVISORY_CLAIM_PREDICATE}
-                   ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
-                (recipient_name, max_attempts, now_value, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
-            )
-            row = next((item for item in candidates if not self._stored_kimi_delivery(item)), None)
-            if row is None:
-                return None
-            self._lease_delivery_tx(row, worker, lease_until, now_value)
-            claimed = self._conn.execute(
-                """SELECT d.*, m.body_artifact_id, m.content_sha256
-                   FROM authority_deliveries d
-                   JOIN comms_messages m ON m.message_id = d.message_id
-                   WHERE d.delivery_id = ?""",
-                (str(row["delivery_id"]),),
-            ).fetchone()
-            if claimed is None or claimed["body_artifact_id"] is None:
-                raise AuthorityServiceError("delivery_message_missing")
-            return AuthorityDeliveryLease(
-                delivery=self._delivery_from_row(claimed),
-                body_artifact_id=str(claimed["body_artifact_id"]),
-                content_sha256=str(claimed["content_sha256"]),
-            )
+        """Use the batch ordering even when resuming one lease, so a held letter cannot hide a stop."""
+        return next(iter(self.claim_deliveries(
+            recipient, worker_id, lease_seconds=lease_seconds, max_attempts=max_attempts,
+            limit=1, resume_owned=resume_owned, now=now,
+        )), None)
 
     def claim_deliveries(
         self,
@@ -1763,13 +1742,14 @@ class AuthorityService:
         lease_seconds: int,
         max_attempts: int,
         limit: int | None = None,
+        resume_owned: bool = True,
         now: str | None = None,
     ) -> list[AuthorityDeliveryLease]:
         """Claim all waiting deliveries, or the first ``limit``, in one transaction, as ``claim_next_delivery`` does.
 
         Each delivery gets its own lease, fence token and attempt row. The worker's current
-        leases are returned too, before new mail, with their fence and expiry unchanged. A
-        question comes first: its sender gave it that kind, and no body is inspected.
+        leases can be resumed with their fence and expiry unchanged. Stops precede questions,
+        then ordinary mail. Ordering uses the sender-assigned kind without reading bodies.
         """
         (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
         recipient_name = _nonempty(target.recipient, field="recipient")
@@ -1786,25 +1766,23 @@ class AuthorityService:
             rows = self._conn.execute(
                 """SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
                    WHERE d.recipient = ? AND (? OR m.kind <> ?)
-                     AND ((d.state = 'running' AND d.lease_owner = ?)
-                          OR (d.state = 'queued' AND d.attempt_count < ?
+                     AND ((? AND d.state = 'running' AND d.lease_owner = ?)
+                          OR (d.state = 'queued' AND (m.kind = 'stop' OR d.attempt_count < ?)
                               AND (d.deadline_at IS NULL OR d.deadline_at > ?)))
-                   ORDER BY m.kind <> 'question', d.state <> 'running', d.created_at ASC, d.delivery_id ASC""",
+                   ORDER BY m.kind <> 'stop', m.kind <> 'question', d.state <> 'running', d.created_at ASC, d.delivery_id ASC""",
                 (recipient_name, bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name)), _SUPERVISORY_REQUEST_KIND,
-                 worker, max_attempts, now_value),
+                 resume_owned, worker, max_attempts, now_value),
             ).fetchall()
-            for row in rows:
-                if len(leases) == limit:
-                    break
-                if self._stored_kimi_delivery(row):
-                    continue
+            rows = [row for row in rows if not self._stored_kimi_delivery(row)]
+            selected = rows[:limit]
+            for row in selected:
                 if row["state"] == "queued":
                     self._lease_delivery_tx(row, worker, lease_until, now_value)
                 message = self.get_message(str(row["message_id"]))
                 leases.append(AuthorityDeliveryLease(
                     delivery=self.get_delivery(str(row["delivery_id"])),
                     body_artifact_id=message.body_artifact_id,
-                    content_sha256=message.content_sha256,
+                    content_sha256=message.content_sha256, waiting=len(rows) - len(selected),
                 ))
         return leases
 
@@ -1833,7 +1811,16 @@ class AuthorityService:
         row = self._require_delivery_tx(delivery_id)
         self._assert_current_delivery_lease(row, worker_id, fence_token, _iso())
         try:
-            return self.read_message_body(str(row["message_id"]))
+            body = self.read_message_body(str(row["message_id"]))
+            message = self.get_message(str(row["message_id"]))
+            if message.kind == "stop":
+                # A claim omits the body. Only its current fence can prove a successful read.
+                with self._write_transaction():
+                    self._assert_current_delivery_lease(self._require_delivery_tx(delivery_id), worker_id, fence_token, _iso())
+                    namespace, key = f"stop-read:{delivery_id}", str(fence_token)
+                    if self._marker(namespace, key) is None:
+                        self._insert_idempotency_tx(namespace, key, message.content_sha256, delivery_id)
+            return body
         except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
             with self._write_transaction():
                 reported = self._notify_coordinator_reply_failure_tx(
@@ -2012,7 +1999,10 @@ class AuthorityService:
                 )
                 return self._delivery_from_row(row)
             self._assert_current_delivery_lease(row, worker, fence_token, now_value)
-            if self.get_message(str(row["message_id"])).kind == _SUPERVISORY_REQUEST_KIND:
+            kind = self.get_message(str(row["message_id"])).kind
+            if kind == "stop" and (state != "acknowledged" or self._marker(f"stop-read:{did}", str(fence_token)) != did):
+                raise AuthorityServiceError("stop_read_required")
+            if kind == _SUPERVISORY_REQUEST_KIND:
                 if not _SUPERVISORY_RECIPIENT_RE.fullmatch(row["recipient"]):
                     raise AuthorityServiceError("supervisory_recipient_required")
                 consumed = self._conn.execute(
@@ -2914,7 +2904,7 @@ class AuthorityService:
             if self._stored_kimi_delivery(row):
                 continue
             delivery_id = str(row["delivery_id"])
-            terminal = int(row["attempt_count"]) >= max_attempts
+            terminal = row["kind"] != "stop" and int(row["attempt_count"]) >= max_attempts
             next_state = "dead_lettered" if terminal else "queued"
             self._conn.execute(
                 """UPDATE authority_deliveries
