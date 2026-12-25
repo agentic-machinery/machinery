@@ -12,10 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-25 to the product main commit of learn-ukrainian/learn-ukrainian.github.io#14552: the reviewer
-# tests of older product commits refuse Neon's review seats on the Gemini API credit (#3162). uv.lock is unchanged
-# since the adoption commit of release v0.1.148 (learn-ukrainian/learn-ukrainian.github.io#14510).
-commit c85eb87ddd9de80293a8203753f344b286019c8b
+# Pinned 2026-12-25 by release cut v0.1.150 (verified merged adoption commit for learn-ukrainian/learn-ukrainian.github.io#14560; uv.lock verified).
+commit 2564e2853048ad33166c36b2ced74b1bfa2217b6
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

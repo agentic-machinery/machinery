@@ -9,6 +9,21 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.150"></a>
+## [0.1.150] - 2026-12-25
+
+### Added
+
+- Let Neon review on the Gemini API credit ([#3493](https://github.com/agentic-machinery/machinery/pull/3493))
+- Add read-only daily recurring failure-cause counter (#3494) ([#3501](https://github.com/agentic-machinery/machinery/pull/3501))
+
+### Fixed
+
+- One forecast for each account, from the last real reset and the last hours ([#3498](https://github.com/agentic-machinery/machinery/pull/3498))
+- Keep unfinished files in recovery bundle and pass AGY activity observer (#3492) ([#3499](https://github.com/agentic-machinery/machinery/pull/3499))
+- A Codex worker can no longer use up the login's renewal ([#3489](https://github.com/agentic-machinery/machinery/pull/3489))
+- Find dispatch-review JSON receipt regardless of trailing lines (#3494) ([#3504](https://github.com/agentic-machinery/machinery/pull/3504))
+
 <a id="v0.1.149"></a>
 ## [0.1.149] - 2026-12-25
 
@@ -3667,7 +3682,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.149...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.150...HEAD
+[0.1.150]: https://github.com/agentic-machinery/machinery/compare/v0.1.149...v0.1.150
 [0.1.149]: https://github.com/agentic-machinery/machinery/compare/v0.1.148...v0.1.149
 [0.1.148]: https://github.com/agentic-machinery/machinery/compare/v0.1.147...v0.1.148
 [0.1.147]: https://github.com/agentic-machinery/machinery/compare/v0.1.146...v0.1.147
