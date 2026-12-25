@@ -160,6 +160,82 @@ def test_a_later_version_completes_a_row_and_never_makes_a_private_one_public(tm
     assert add(pr=7, finished_at="2026-12-25T10:09:00Z").keys() & {"agent", "model", "pr", "result_sha256"} == set()
 
 
+def _kept(ctx: MonitorContext) -> dict[str, Any]:
+    return page_history.read(ctx.roots.batch_state_dir, PAGE)
+
+
+def test_an_archived_review_keeps_its_profile_while_its_verdict_is_still_in_telemetry(
+    ctx: MonitorContext, tmp_path: Path,
+) -> None:
+    """Defect class: the review's task record is archived before its verdict leaves telemetry, and the poorer verdict
+    erases the profile from the page's record or is judged without it, so a proved step falls back."""
+    review = _record("review-dovbush", pr=14558, review_profile="ukrainian")
+    _telemetry(ctx, emit.settlement_event(review, now=NOW), emit.review_round_event(
+        review, pr=14558, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=NOW))
+    record = ctx.roots.resolved_tasks_dir / "review-dovbush.json"
+    _write_json(record, review)
+
+    def profiles() -> tuple[list[str], list[str]]:
+        page = _page(ctx, tmp_path)
+        return ([row.get("review_profile") for pull in page["pull_requests"] for row in pull["verdicts"]],
+                [row.get("review_profile") for row in _kept(ctx)["verdicts"]])
+
+    assert profiles() == (["ukrainian"], ["ukrainian"])
+    record.unlink()
+    assert profiles() == (["ukrainian"], ["ukrainian"])
+
+
+def test_a_second_run_of_a_task_takes_nothing_from_the_first(ctx: MonitorContext, tmp_path: Path) -> None:
+    """Defect class: a run whose settlement is not in telemetry is recorded for good with the agent, the cost and the
+    pull requests of an earlier run of the same task, or that failed run is named as the author of the page."""
+    path = "plans/bio-drafts/oleksa-dovbush/draft.md"
+    first = _record("write-dovbush", run_nonce="e" * 32, page=PAGE, status="failed", agent="claude",
+                    model="claude-opus-5-6", pr=11, duration_s=70)
+    _telemetry(ctx, {**emit.settlement_event(first, now=NOW), "vendor_cost_usd": 3.5})
+    _page(ctx, tmp_path)
+    _write_json(ctx.roots.resolved_tasks_dir / "write-dovbush.json", _record(
+        "write-dovbush", page=PAGE, owned_paths=[path], mode="workspace-write", finished_at="2026-12-25T10:30:00Z"))
+    page = _page(ctx, tmp_path)
+    runs = {row["run_nonce"]: row for row in _kept(ctx)["tasks"]}
+    assert runs["e" * 32]["vendor_cost_usd"] == 3.5 and len(runs) == 2
+    second = runs["d" * 32]
+    assert second["agent"] == "agy" and not {"vendor_cost_usd", "prs", "duration_s"} & second.keys()
+    assert [step["who"] for step in page["steps"] if path in str(step.get("proof"))] == [["gemini-4-neon-high"]]
+
+
+def test_a_failed_attempt_on_the_same_files_is_no_author(ctx: MonitorContext, tmp_path: Path) -> None:
+    """Defect class: the model of an attempt that failed is shown beside the one that wrote the page."""
+    path = "plans/bio-drafts/oleksa-dovbush/draft.md"
+    for nonce, fields in (("e" * 32, {"status": "failed", "agent": "codex", "model": "gpt-6.2-sol"}), ("d" * 32, {})):
+        _write_json(ctx.roots.resolved_tasks_dir / "write-dovbush.json", _record(
+            "write-dovbush", run_nonce=nonce, page=PAGE, owned_paths=[path], mode="workspace-write", **fields))
+        page = _page(ctx, tmp_path)
+    assert len(page["tasks"]) == 2
+    assert [step["who"] for step in page["steps"] if path in str(step.get("proof"))] == [["gemini-4-neon-high"]]
+
+
+def test_a_later_write_of_a_settled_task_keeps_its_pull_requests_and_granted_paths(
+    ctx: MonitorContext, tmp_path: Path,
+) -> None:
+    """Defect class: the dispatcher and the collector read different parts of one task record, so each write drops
+    what the other found: the pull requests the task opened and the paths granted to it later."""
+    slug = emit.load_fleet_repos()["public"].github
+    settled = _record("write-dovbush", page=PAGE, pr=5, opened_prs=[f"{slug}#7"], owned_paths=["plans/a.md"],
+                      owned_path_grants=[{"owned_paths": ["plans/b.md"]}])
+    path = store.record_path("write-dovbush")
+
+    def lists() -> tuple[list[int], list[str]]:
+        [row] = _kept(ctx)["tasks"]
+        return row["prs"], row["owned_paths"]
+
+    store.replace({**settled, "status": "running", "finished_at": None}, path)
+    store.replace(settled, path)
+    assert lists() == ([5, 7], ["plans/a.md", "plans/b.md"])
+    _page(ctx, tmp_path)
+    store.replace({**settled, "opened_prs": None, "owned_path_grants": None, "worktree_disposition": "removed"}, path)
+    assert lists() == ([5, 7], ["plans/a.md", "plans/b.md"])
+
+
 def test_a_damaged_record_is_shown_as_a_fault_and_never_overwritten(ctx: MonitorContext, tmp_path: Path) -> None:
     """Defect class: a record that cannot be read is replaced by a new one, so the page's past is lost silently."""
     path = ctx.roots.batch_state_dir / "page-history/bio/oleksa-dovbush.json"

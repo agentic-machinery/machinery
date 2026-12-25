@@ -103,9 +103,9 @@ def _when(value: object) -> str | None:
 
 def _relative_paths(value: object) -> list[str]:
     """The repository-relative paths of a list; an absolute path or one that leaves the repository is dropped."""
-    rows = value if isinstance(value, (list, tuple)) else []
-    return [raw for raw in dict.fromkeys(rows) if isinstance(raw, str) and raw and raw.isprintable()
-            and raw[0] not in "/~" and ".." not in PurePosixPath(raw).parts]
+    paths = [raw.strip() for raw in (value if isinstance(value, (list, tuple)) else []) if isinstance(raw, str)]
+    return [path for path in dict.fromkeys(paths) if path.isprintable() and path[:1] != "~" and "\\" not in path
+            and not {"", ".", ".."} & set(path.split("/"))]
 
 
 def looks_private(text: str, name: str = "") -> bool:
@@ -126,6 +126,30 @@ def clean_text(text: str) -> tuple[str | None, str | None]:
     return cleaned, None
 
 
+def task_prs(record: Mapping[str, Any]) -> list[int]:
+    """The pull requests a task record or event names: the one it was started for, those it opened or delivered.
+
+    An event names them by number, a record as ``owner/name#N``; one of another repository is left out.
+    """
+    scope = record.get("pr_scope")
+    named = [record.get("pr"), scope.get("number") if isinstance(scope, Mapping) else None]
+    for field in ("prs", "delivery_prs", "opened_prs"):
+        refs = record.get(field)
+        if isinstance(refs, list) and any(isinstance(ref, str) for ref in refs):
+            refs = emit._delivery_numbers(refs, record.get("repo"), None)
+        named += refs if isinstance(refs, list) else []
+    return list(dict.fromkeys(number for ref in named if (number := _count(ref)) is not None))
+
+
+def task_paths(record: Mapping[str, Any]) -> list[str]:
+    """The repository paths a task owns by its order, by a later grant or by its pull request's scope."""
+    grants, scope = record.get("owned_path_grants"), record.get("pr_scope")
+    lists = [record.get("owned_paths"), *(grant.get("owned_paths") for grant in (grants if isinstance(grants, list) else [])
+                                          if isinstance(grant, Mapping)),
+             scope.get("paths") if isinstance(scope, Mapping) else None]
+    return list(dict.fromkeys(path for paths in lists for path in _relative_paths(paths)))
+
+
 # --- Rows -----------------------------------------------------------------------------------------------------------
 
 
@@ -135,9 +159,7 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
     options = task.get("options")
     prompt_file = options.get("prompt_file") if isinstance(options, Mapping) else None
     prompt_name = PurePosixPath(prompt_file).name if isinstance(prompt_file, str) else task.get("prompt_name")
-    prs = task.get("prs")
-    numbers = [task.get("pr"), *(prs if isinstance(prs, list) else [])]
-    pulls = [number for number in dict.fromkeys(numbers) if _count(number)]
+    pulls = task_prs(task)
     return _visible({
         "task_id": _text(task.get("task_id"), _LABEL),
         "run_nonce": _text(task.get("run_nonce"), _LABEL),
@@ -154,7 +176,7 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "pr": pulls[0] if pulls else None,
         "prs": pulls,
         "head_sha": _text(task.get("head_sha"), _SHA),
-        "owned_paths": _relative_paths(task.get("owned_paths")),
+        "owned_paths": task_paths(task),
         "match_kind": match_kind,
         "matched_by": matched_by if isinstance(matched_by, str) else None,
         "prompt_name": _text(prompt_name, _FILE_NAME),
@@ -168,7 +190,7 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
 def verdict_row(verdict: Mapping[str, Any]) -> dict[str, Any]:
     """One recorded review verdict, from the collector's ``review.round`` row."""
     model = _text(verdict.get("model"), _LABEL)
-    return {
+    return _visible({
         "pr": _count(verdict.get("pr")),
         "reviewed_sha": _text(verdict.get("reviewed_sha"), _SHA),
         "task_id": _text(verdict.get("task_id"), _LABEL),
@@ -179,7 +201,7 @@ def verdict_row(verdict: Mapping[str, Any]) -> dict[str, Any]:
         "reviewer_family": _family(model),
         "review_profile": _text(verdict.get("review_profile"), _LABEL),
         "recorded_at": _when(verdict.get("ts")),
-    }
+    })
 
 
 def _family(model: str | None) -> str | None:
@@ -196,7 +218,7 @@ def _family(model: str | None) -> str | None:
         return None
 
 
-def _visible(row: dict[str, Any]) -> dict[str, Any]:
+def _visible(row: Mapping[str, Any]) -> dict[str, Any]:
     """The row without empty values and, when it is private, without all that describes the work."""
     return {name: value for name, value in row.items()
             if value is not None and value is not False and value != []
@@ -267,9 +289,15 @@ def _locked(directory: Path, wait_s: float) -> Iterator[None]:
 
 
 def _merge_row(old: Mapping[str, Any], new: Mapping[str, Any], time_field: str) -> dict[str, Any]:
-    """Both versions of one event: the later one decides, the other fills what it does not say."""
+    """Both versions of one event: the later one decides, the other fills what it does not say.
+
+    A source knows less as it ages (an archived task record, for one), so an empty value never erases a known one
+    and the lists are united, in one order whoever writes last.
+    """
     first, last = (old, new) if str(new.get(time_field) or "") >= str(old.get(time_field) or "") else (new, old)
-    return _visible({**first, **last})
+    row = {**_visible(first), **_visible(last)}
+    row.update({name: sorted({*first.get(name, ()), *last.get(name, ())}) for name in ("prs", "owned_paths") if name in row})
+    return _visible(row)
 
 
 def merged(document: Mapping[str, Any], rows: Mapping[str, Iterable[Mapping[str, Any]]]) -> dict[str, Any]:

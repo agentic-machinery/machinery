@@ -1225,47 +1225,6 @@ def _read_bounded_prompt(path: Path) -> str | None:
     return text
 
 
-def _extract_task_prs(record: Mapping[str, Any]) -> list[int]:
-    prs: list[int] = []
-    for key in ("pr",):
-        val = record.get(key)
-        if type(val) is int and val > 0 and val not in prs:
-            prs.append(val)
-    for key in ("delivery_prs", "opened_prs"):
-        vals = record.get(key)
-        if isinstance(vals, list):
-            for val in vals:
-                if type(val) is int and val > 0 and val not in prs:
-                    prs.append(val)
-    pr_scope = record.get("pr_scope")
-    if isinstance(pr_scope, dict):
-        num = pr_scope.get("number")
-        if type(num) is int and num > 0 and num not in prs:
-            prs.append(num)
-    return prs
-
-
-def _extract_task_paths(record: Mapping[str, Any]) -> list[str]:
-    paths: list[str] = []
-    for raw in record.get("owned_paths") or []:
-        clean = _safe_rel_path(raw)
-        if clean and clean not in paths:
-            paths.append(clean)
-    for grant in record.get("owned_path_grants") or []:
-        if isinstance(grant, dict):
-            for raw in grant.get("owned_paths") or []:
-                clean = _safe_rel_path(raw)
-                if clean and clean not in paths:
-                    paths.append(clean)
-    pr_scope = record.get("pr_scope")
-    if isinstance(pr_scope, dict):
-        for raw in pr_scope.get("paths") or []:
-            clean = _safe_rel_path(raw)
-            if clean and clean not in paths:
-                paths.append(clean)
-    return paths
-
-
 def collect_task_and_verdict_index(
     ctx: MonitorContext,
     *,
@@ -1317,7 +1276,7 @@ def collect_task_and_verdict_index(
             rp = ev.get("review_profile")
             if isinstance(rp, str) and rp:
                 task_profiles[tid] = rp
-            prs = _extract_task_prs(ev)
+            prs = page_history.task_prs(ev)
             page_label = telemetry_emit.page_reference(ev.get("page")) if hasattr(telemetry_emit, "page_reference") else None
             if page_label is None and isinstance(ev.get("page"), str) and parse_page_ref(ev.get("page")):
                 page_label = ev["page"].strip()
@@ -1431,13 +1390,13 @@ def collect_task_and_verdict_index(
                         and isinstance(rec_repo, str)
                         and rec_repo in allowed_repos
                     ):
-                        out_private_active_paths.update(_extract_task_paths(rec))
+                        out_private_active_paths.update(page_history.task_paths(rec))
                 if out_private_page_tasks is not None and parse_page_ref(rec.get("page")):
                     out_private_page_tasks.append(rec)
                 tasks_by_key.pop(tid, None)
                 continue
-            owned_paths = _extract_task_paths(rec)
-            prs = _extract_task_prs(rec)
+            owned_paths = page_history.task_paths(rec)
+            prs = page_history.task_prs(rec)
             page_val = rec.get("page")
             page_label = page_val.strip() if isinstance(page_val, str) and parse_page_ref(page_val) else None
             model = rec.get("resolved_model") or rec.get("model")
@@ -1458,7 +1417,8 @@ def collect_task_and_verdict_index(
 
             existing = tasks_by_key.get(tid)
             if existing is not None and rec.get("run_nonce") not in (None, existing["run_nonce"]):
-                earlier_runs.append(dict(existing))
+                earlier_runs.append(existing)
+                existing = None  # another run: nothing of the earlier one is true for it
             if existing is None:
                 tasks_by_key[tid] = {
                     "task_id": tid,
@@ -1502,15 +1462,11 @@ def collect_task_and_verdict_index(
                 )
                 if not existing.get("review_profile") and isinstance(rec_profile, str):
                     existing["review_profile"] = rec_profile
-                # Live task record overrides an older settled telemetry event when re-dispatched or active.
+                # A live task record without a run id overrides an older settled telemetry event when active.
                 rec_status = rec.get("status")
-                rec_nonce = rec.get("run_nonce")
-                if (
-                    (isinstance(rec_status, str) and rec_status in _ACTIVE_TASK_STATUSES)
-                    or (rec_nonce is not None and rec_nonce != existing.get("run_nonce"))
-                ):
+                if isinstance(rec_status, str) and rec_status in _ACTIVE_TASK_STATUSES:
                     existing["status"] = rec_status
-                    existing["run_nonce"] = rec_nonce
+                    existing["run_nonce"] = rec.get("run_nonce")
                     existing["started_at"] = (
                         rec.get("running_at") or rec.get("started_at") or rec.get("admitted_at") or existing["started_at"]
                     )
@@ -2637,32 +2593,32 @@ def _load_history(batch_state: Path, page_key: str) -> tuple[dict[str, Any], str
         return {"page": page_key, "updated_at": None, "tasks": [], "verdicts": [], "fleet_messages": []}, exc.code
 
 
-def _recorded_tasks(record: Mapping[str, Any], live: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The record's public tasks that telemetry and the task store no longer show, in the shape of a live row."""
-    shown = {(task.get("task_id"), task.get("run_nonce")) for task in live}
+def _recorded_tasks(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The record's public tasks, newest first, in the shape of a live row."""
     fields = ("task_id", "run_nonce", "agent", "model", "effort", "mode", "repo", "status", "started_at", "finished_at",
               "duration_s", "vendor_cost_usd", "match_kind", "matched_by", "prompt_sha256", "result_sha256",
               "prompt_name", "head_sha")
-    return [
-        {**{name: row.get(name) for name in fields}, "prs": list(row.get("prs") or []),
-         "owned_paths": list(row.get("owned_paths") or []), "prompt_readable": False}
-        for row in reversed(record["tasks"])
-        if not row.get("private") and (row.get("task_id"), row.get("run_nonce")) not in shown
-    ]
+    return [{**{name: row.get(name) for name in fields}, "prs": list(row.get("prs") or []),
+             "owned_paths": list(row.get("owned_paths") or []), "prompt_readable": False}
+            for row in reversed(record["tasks"]) if not row.get("private")]
 
 
-def _recorded_verdicts(record: Mapping[str, Any], live: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The record's verdicts that telemetry no longer holds, in the shape of a live row."""
-    def key(row: Mapping[str, Any]) -> tuple[Any, ...]:
-        return row.get("pr"), row.get("reviewed_sha"), row.get("task_id"), row.get("review_round")
+def _recorded_verdicts(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The record's verdicts in the shape of a live row."""
+    return [{**{name: row.get(name) for name in ("task_id", "repo", "pr", "reviewed_sha", "review_round", "verdict",
+                                                 "review_profile")},
+             "ts": row.get("recorded_at"), "model": row.get("reviewer_model")} for row in record["verdicts"]]
 
-    shown = {key(row) for row in live}
-    return [
-        {**{name: row.get(name) for name in ("task_id", "repo", "pr", "reviewed_sha", "review_round", "verdict",
-                                             "review_profile")},
-         "ts": row.get("recorded_at"), "model": row.get("reviewer_model")}
-        for row in record["verdicts"] if key(row) not in shown
-    ]
+
+def _with_recorded(live: Sequence[Mapping[str, Any]], recorded: Sequence[Mapping[str, Any]],
+                   key_fields: Sequence[str]) -> list[dict[str, Any]]:
+    """Each event once: the live rows, completed by what the record knows of them, then those only the record has."""
+    known = {tuple(row.get(name) for name in key_fields): row for row in recorded}
+    rows: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in live:
+        key = tuple(row.get(name) for name in key_fields)
+        rows[key] = {**row, **{name: value for name, value in known.get(key, {}).items() if row.get(name) in (None, [])}}
+    return [*rows.values(), *(dict(row) for key, row in known.items() if key not in rows)]
 
 
 def _private_party(tasks_dir: Path, public_ids: set[str], repos: Mapping[str, Any]) -> Callable[[str], bool]:
@@ -3960,10 +3916,11 @@ def collect_page_life_snapshot(
                         task, match_kind=task["match_kind"], matched_by=task["matched_by"], prompt_private=prompt_private))
             histories[page_key] = _load_history(ctx.roots.batch_state_dir, page_key)
             record = histories[page_key][0]
-            public_tasks.extend(_recorded_tasks(record, public_tasks))
+            public_tasks = _with_recorded(public_tasks, _recorded_tasks(record), ("task_id", "run_nonce"))
             live_verdicts = [*verdicts_by_page.get(page_key, []), *(v for pr in page_prs for v in verdicts_by_pr.get(pr, []))]
             history_rows.setdefault(page_key, {})["verdicts"] = [page_history.verdict_row(v) for v in live_verdicts]
-            recorded_verdicts = _recorded_verdicts(record, live_verdicts)
+            page_verdicts = _with_recorded(
+                live_verdicts, _recorded_verdicts(record), ("pr", "reviewed_sha", "task_id", "review_round"))
 
             # First pass: evaluate raw proof for every step.
             raw_evals: list[dict[str, Any]] = []
@@ -4016,8 +3973,8 @@ def collect_page_life_snapshot(
                         page_file_exists=page_file_exists,
                         page_commit=page_commit,
                         page_key=page_key,
-                        verdicts_by_pr=verdicts_by_pr,
-                        verdicts_by_page={page_key: [*verdicts_by_page.get(page_key, []), *recorded_verdicts]},
+                        verdicts_by_pr={},
+                        verdicts_by_page={page_key: page_verdicts},
                         file_commits=file_commits,
                     )
                 else:
@@ -4291,16 +4248,18 @@ def collect_page_life_snapshot(
 
                 # Finding 5: read-only tasks NEVER made a file; if writer is unknown, leave who=[] and say so.
                 who = list(ev.get("who") or [])
+                # A run that ended without success wrote nothing: an earlier attempt of the same task, for one.
+                writers = [t for t in step_tasks if t.get("status") == "done" or str(t.get("status")) not in settled_statuses]
                 if not who and pkind not in {"github_verdict", "owner_read", "live_check"}:
-                    for t in step_tasks:
+                    for t in writers:
                         m = t.get("model")
                         if isinstance(m, str) and m and m not in who:
                             who.append(m)
                 who_unknown = (status in {"done", "done under an older plan", "does not count", "outdated"}) and len(who) == 0
 
                 when = ev.get("when")
-                if not when and step_tasks:
-                    when = step_tasks[0].get("finished_at") or step_tasks[0].get("started_at")
+                if not when and writers:
+                    when = writers[0].get("finished_at") or writers[0].get("started_at")
                 if isinstance(when, str) and when:
                     step_dates.append(when)
 
@@ -4520,7 +4479,7 @@ def collect_page_life_snapshot(
                 {
                     "number": pr_num,
                     "commits": page_commits_by_pr.get(pr_num, []),
-                    "verdicts": [*verdicts_by_pr.get(pr_num, []), *(v for v in recorded_verdicts if v["pr"] == pr_num)],
+                    "verdicts": [verdict for verdict in page_verdicts if verdict["pr"] == pr_num],
                 }
                 for pr_num in page_prs
             ]
