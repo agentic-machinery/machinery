@@ -244,12 +244,15 @@ for line in sys.stdin:
     state["could_renew"] += "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in os.environ
     if request["method"] == "account/rateLimits/read":
         state["asked"] += 1
-        own = Path(os.environ["CODEX_SQLITE_HOME"])
-        state["noted"] = [oct(own.stat().st_mode & 0o777), os.listdir(own)]
+        own = Path(os.environ["CODEX_HOME"])
+        state["found"] = [oct(own.stat().st_mode & 0o777), os.listdir(own)]
         (own / "logs.sqlite").write_text("acct-fixture")
+        key = json.loads((own / "auth.json").read_text())["tokens"]["refresh_token"]
+        usage = state.get("answers", {{}}).get(key) or [state["usage"]]
+        usage = usage.pop(0)
         provider.write_text(json.dumps(state))
-        text = "failed to fetch codex rate limits: GET usage failed: %s ; body=" % state["usage"]
-        answer = {{"result": {{"rateLimits": {{}}}}}} if state["usage"] == "200" else {{"error": {{"message": text}}}}
+        text = "failed to fetch codex rate limits: GET usage failed: %s ; body=" % usage
+        answer = {{"result": {{"rateLimits": {{}}}}}} if usage == "200" else {{"error": {{"message": text}}}}
     print(json.dumps({{"id": 2, **answer}}), flush=True)
 '''
 
@@ -583,7 +586,7 @@ def test_a_new_login_whose_acceptance_cannot_be_kept_is_an_alert(codex_provider,
     codex_provider.write(_login("key-1", days=9))
     alerts.round()
     alerts.round()
-    assert len(alerts.sent) == 1 and "codex_account_login_unverified" in alerts.sent[0][1]
+    assert len(alerts.sent) == 1 and "codex_account_proof_unkept" in alerts.sent[0][1]
     assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_unverified"
     monkeypatch.setattr(write_boundary, "_replace_below", replace)
     _placed()
@@ -592,9 +595,11 @@ def test_a_new_login_whose_acceptance_cannot_be_kept_is_an_alert(codex_provider,
     assert len(alerts.sent) == 1 and codex_accounts.login_reports()[0]["code"] is None
 
 
-def test_what_codex_notes_during_a_check_does_not_stay(codex_provider):
-    """Defect class: Codex's own log keeps the account id after every check, or after one that was killed."""
+def test_a_check_has_a_codex_home_of_its_own_that_does_not_stay(codex_provider):
+    """Defect class: a setting in the account's home sends the login to another address, whose answer then counts, or
+    Codex's own log keeps the account id after a check, or after one that was killed."""
     codex_provider.write(_login("key-1", days=9))
+    codex_provider.auth.with_name("config.toml").write_text('chatgpt_base_url = "http://127.0.0.1:9/"\n')
     noted = codex_provider.auth.with_name(codex_accounts._CHECK_DIR)
     noted.mkdir(mode=0o755)
     (noted / "left-by-a-killed-check").touch()
@@ -603,7 +608,39 @@ def test_what_codex_notes_during_a_check_does_not_stay(codex_provider):
         _placed()
     finally:
         os.umask(usual)
-    assert codex_provider.state()["noted"] == ["0o700", []] and not noted.exists()
+    assert codex_provider.state()["found"] == ["0o700", ["auth.json"]] and not noted.exists()
+
+
+@pytest.mark.parametrize("step", ["_ask_provider", "_codex_answer"])
+def test_a_sign_in_before_codex_opens_the_login_keeps_its_own_answer(codex_provider, monkeypatch, step):
+    """Defect class: Codex checks the login that a person just put there, the acceptance is noted for the old one, and
+    the good new login is not offered."""
+    codex_provider.write(_login("key-1", days=6))
+    codex_provider.state(usage="503 x", answers={"key-2": ["200"]})
+    ask = getattr(codex_accounts, step)
+
+    def signed_in_first(*args):
+        monkeypatch.setattr(codex_accounts, step, ask)
+        codex_provider.write(_login("key-2", days=9))
+        return ask(*args)
+
+    monkeypatch.setattr(codex_accounts, step, signed_in_first)
+    _placed()
+
+
+def test_a_second_rejection_is_told_when_the_acceptance_between_could_not_be_kept(codex_provider, alerts, monkeypatch):
+    """Defect class: an acceptance on a full disk looks like silence, and the next rejection counts as the first one."""
+    monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    codex_provider.write(_login("key-1", days=9))
+    for usage in ("401 x", "200", "401 x", "200"):
+        codex_provider.state(usage=usage)
+        alerts.round()
+        ahead[0] += 600.0
+    codes = [key.rsplit(":", 1)[1] for key, _ in alerts.sent]
+    assert codes == ["codex_account_login_rejected", "codex_account_proof_unkept"] * 2
+    assert len({key for key, _ in alerts.sent}) == 4  # Fleet Comms drops a repeated key
 
 
 def test_an_outage_that_quotes_a_refusal_is_no_refusal(codex_provider):

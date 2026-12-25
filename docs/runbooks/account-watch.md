@@ -110,8 +110,9 @@ person signs in again on that server before the end that the sign-in page shows.
 
 - **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew. Main's
   Monitor does it about every ten minutes for its own logins and those of each placement server, one check at a time for
-  each login. The answer is kept in `.login-proof.json` beside the login and counts only for exactly that file. What
-  Codex itself notes during a check goes to `.login-check`, also there, and is removed right after it.
+  each login. The answer is kept in `.login-proof.json` beside the login and counts only for exactly that file. Codex
+  runs on a copy of the login in `.login-check`, also there, without the settings of that home. The folder is removed
+  right after the check.
 - **Placement.** A peer reads the kept answer and never waits for the provider. It stops reporting an account when its
   login has ended, is missing, or was rejected (401 or 403). A check without an answer (network, time limit) keeps the
   provider's last answer for that login, and the page shows "unknown". A new sign-in, or the first one after an update,
@@ -132,6 +133,7 @@ person signs in again on that server before the end that the sign-in page shows.
 | `codex_account_not_logged_in` | There is no login file | Sign in on that server |
 | `codex_account_login_unreadable` | The login file is damaged, or not private | Compare its owner and mode (`0600`), then sign in again |
 | `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing, or the disk is full | Fix the cause. Work still goes there if the provider's last answer accepted the login |
+| `codex_account_proof_unkept` | The provider accepts the login, but that cannot be written down, so no work goes there | Free the disk, or make the Codex home writable |
 | `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
 | `codex_account_server_silent` | Main gets no answer about the logins of that server | Check that the server is up and has the same release as main |
 

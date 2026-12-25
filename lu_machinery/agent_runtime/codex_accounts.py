@@ -65,7 +65,7 @@ _PROOF_TIMEOUT_S = 15.0  # not-a-parameter: the check takes about one second
 _ALERT_TIMEOUT_S = 60.0  # not-a-parameter: one local command
 _LOGIN_DEPTH = 64  # not-a-parameter: far above the three levels of a login or of an answer
 _PROOF_FILE = ".login-proof.json"
-_CHECK_DIR = ".login-check"  # what Codex itself writes down during a check, which can name the account
+_CHECK_DIR = ".login-check"  # a check's own Codex home, with a copy of the login and what Codex writes down there
 _SERVER_SILENT = "codex_account_server_silent"
 # The provider or the login itself says that nobody can work with it; any other code means "not proven".
 SIGNED_OUT_CODES = frozenset({
@@ -295,6 +295,7 @@ def _codex_program() -> tuple[str | None, str]:
 def _codex_answer(home: Path, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
     """The reply of Codex's own app server on ``home`` to one request, or ``None`` when it gave none in time.
 
+    Codex reads the settings in ``home``, so that is never the account's own (see ``_ask_provider``).
     Codex gets no way to renew the login. The reply of a refused request quotes the provider, so callers never pass its
     text on.
     """
@@ -303,13 +304,9 @@ def _codex_answer(home: Path, method: str, params: dict[str, Any]) -> dict[str, 
         return None
     env = {name: os.environ[name] for name in ("LANG", "LC_ALL") if os.environ.get(name)}
     env.update(PATH=path, HOME=str(Path.home()), CODEX_HOME=str(home), **NO_RENEWAL_ENV)
-    own_files = home / _CHECK_DIR
-    env["CODEX_SQLITE_HOME"] = str(own_files)
-    shutil.rmtree(own_files, ignore_errors=True)  # a killed check left it
     requests = ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "machinery", "version": "1"}}},
                 {"method": "initialized"}, {"id": 2, "method": method, "params": params})
     try:
-        own_files.mkdir(mode=0o700)
         # Fixed argv from a resolved CLI path, no shell, minimal environment.
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [codex, "app-server"], env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -344,8 +341,27 @@ def _codex_answer(home: Path, method: str, params: dict[str, Any]) -> dict[str, 
         for pipe in (proc.stdin, proc.stdout):
             with contextlib.suppress(OSError):
                 pipe.close()  # type: ignore[union-attr]
-        shutil.rmtree(own_files, ignore_errors=True)
     return None
+
+
+def _ask_provider(home: Path, login: bytes) -> str | None:
+    """What the provider says about exactly ``login``: a refusal code, or ``None`` when it accepts it.
+
+    Codex runs on a private home of its own that holds a copy of the login and nothing else. So a sign-in during the
+    check cannot change what is asked about, no setting of the account's home can send the login to another address, and
+    what Codex writes down, which can name the account, goes with that home.
+    """
+    own = home / _CHECK_DIR
+    shutil.rmtree(own, ignore_errors=True)  # a killed check left it
+    try:
+        own.mkdir(mode=0o700)
+        with os.fdopen(os.open(own / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
+            copy.write(login)
+        return _provider_refusal(_codex_answer(own, "account/rateLimits/read", {}))
+    except OSError:
+        return _provider_refusal(None)
+    finally:
+        shutil.rmtree(own, ignore_errors=True)
 
 
 def _login_end(login: bytes) -> float:
@@ -405,7 +421,7 @@ def _login_state(home: Path, max_age_s: float | None) -> _LoginState:
                 answer, kept = checked
                 problems = {code: since if kept else None for code, since in _answer_problems(answer).items()}
                 if not kept and answer["accepted"] and not (_kept_proof(home, version) or {}).get("accepted"):
-                    problems["codex_account_login_unverified"] = None  # placement reads the disk, and finds no proof there
+                    problems["codex_account_proof_unkept"] = None  # placement reads the disk, and finds no proof there
                 state = _LoginState(version, end, problems, answer["accepted"])
         found = _login_version(home)
         if found == version:
@@ -478,13 +494,13 @@ def _checked_answer(home: Path, version: list[int], not_before: float) -> tuple[
             fcntl.flock(lock, fcntl.LOCK_EX)
         except OSError:  # nobody can ask, which changes nothing about what the provider last said
             return {"accepted": None, "since": 0.0, **(_kept_proof(home, version) or {}), "silent_since": time.time()}, False
-        if _login_version(home) != version:
+        login = _login(home)
+        if _login_version(home) != version:  # so ``login`` is the content of ``version``
             return None
         last, now = _kept_proof(home, version), time.time()
         if last is not None and not_before < last["checked_at"] <= now:
             return last, True
-        refusal = _provider_refusal(_codex_answer(home, "account/rateLimits/read", {}))
-        return _keep_answer(lock, version, refusal, last, checked_at=now)
+        return _keep_answer(lock, version, _ask_provider(home, login), last, checked_at=now)
     finally:
         if lock is not None:
             os.close(lock)
@@ -581,7 +597,7 @@ def _login_report(label: str) -> list[dict[str, Any]]:
     rows = []
     for code, since in sorted(state.problems.items()):
         # The provider's word has a time, so that each time it breaks is told, and 0 when it could not be kept.
-        by_provider = code in ("codex_account_login_rejected", "codex_account_login_unverified")
+        by_provider = code in ("codex_account_login_rejected", "codex_account_login_unverified", "codex_account_proof_unkept")
         report = {**row, "code": code, "alert": True, "version": int(since or 0) if by_provider else state.version[1]}
         if since is not None and code == "codex_account_login_unverified":
             report["alert"] = time.time() - since >= _UNVERIFIED_ALERT_AFTER_S

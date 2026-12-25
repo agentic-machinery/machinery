@@ -3062,7 +3062,7 @@ _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
     "codex_account_binding_invalid", "codex_account_unbound", "codex_account_login_unverified",
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",
-    "codex_account_login_expired", "codex_account_login_rejected", "codex_account_login_unreadable",
+    "codex_account_login_expired", "codex_account_login_rejected", "codex_account_login_unreadable", "codex_account_proof_unkept",
 }
 _WINDOW_LABELS = frozenset({
     "Weekly", "Session", "Primary", "Secondary", "Tertiary", "primary", "secondary", "tertiary",
