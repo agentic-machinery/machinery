@@ -3172,7 +3172,7 @@ class Cut:
         if wheel_cache is None:
             self.run(base, env=self.scratch_env())
             return
-        offline_cmd: list[str | Path] = [*base[:9], "--no-index", "--find-links", wheel_cache, *base[9:]]
+        offline_cmd: list[str | Path] = [*base[:8], "--no-index", "--find-links", wheel_cache, *base[8:]]
         if self.run(offline_cmd, env=self.scratch_env(), check=False).returncode == 0:
             return
         self._pip_download_to_cache(python, requirements, wheel_cache)
@@ -3202,7 +3202,7 @@ class Cut:
             "--requirement", lock,
         ]
         if wheel_cache is not None:
-            offline_dl: list[str | Path] = [*dl_base[:9], "--no-index", "--find-links", wheel_cache, *dl_base[9:]]
+            offline_dl: list[str | Path] = [*dl_base[:8], "--no-index", "--find-links", wheel_cache, *dl_base[8:]]
             if self.run(offline_dl, env=self.scratch_env(), check=False).returncode != 0:
                 self._pip_download_to_cache(pip_python, lock, wheel_cache)
                 self.run(offline_dl, env=self.scratch_env())
@@ -4216,9 +4216,12 @@ class Cut:
     def _resolved_pre_cut_state_root(self) -> Path | None:
         if self.pre_cut_state_root is not None:
             return self.pre_cut_state_root
-        from lu_machinery.common.repo_root import configured_state_root
+        from lu_machinery.common.repo_root import StateRootError, configured_state_root
 
-        return configured_state_root()
+        try:
+            return configured_state_root()
+        except (StateRootError, OSError, ValueError):
+            return None
 
     def _align_product_to_pre_cut(self, product: Path, hint: Mapping[str, object]) -> bool:
         """Align ``product`` to the pre-cut proven commit if it is a recent first-parent main ancestor."""
@@ -5897,20 +5900,16 @@ def execute_pre_cut(
         if cut.uv is None:
             return
         warm_product = cut.work / "product-warm"
-        worktree_added = False
         try:
             lock = cut.wheelhouse(files, built)
             py = cut.install(lock, built)
             cut.node_provision(py)
-            cut.git(product, "worktree", "add", "--detach", "--quiet", str(warm_product), product_head)
-            worktree_added = True
+            cut.git(cut.work, "clone", "--quiet", "--shared", "--no-checkout", str(product), str(warm_product))
+            cut.git(warm_product, "checkout", "--quiet", "--detach", product_head)
             cut.prepare_local_adoption(warm_product)
         except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
             cut.say(f"pre-cut cache warm-up skipped: {exc}")
         finally:
-            if worktree_added:
-                with suppress(CutError, OSError):
-                    cut.git(product, "worktree", "remove", "--force", str(warm_product))
             shutil.rmtree(warm_product, ignore_errors=True)
 
     with ThreadPoolExecutor(max_workers=3) as pool:  # not-a-parameter: fixed 3-task parallel join (GitHub proof + canary + cache warm-up)
