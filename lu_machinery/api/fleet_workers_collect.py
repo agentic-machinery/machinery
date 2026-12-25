@@ -19,6 +19,7 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
+from lu_machinery.agent_runtime.adapters.codex_events import classify_provider_message
 from lu_machinery.api import config, delegate_router, git_hygiene_router, panel_values
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
@@ -777,35 +778,41 @@ def _placement_servers() -> tuple[str, ...] | None:
     return tuple(sorted(config.servers))
 
 
-_BRIEF_READ_BYTES = 64 * 1024  # not-a-parameter: read bound; a brief names its work at the top
+_BRIEF_READ_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, far above any brief
 _BRIEF_HEADER = re.compile(r"(?:[A-Z][\w -]{0,30}:(?:\s|$)|[#<>|`$-])")
 _CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
 _WORK_STATES = {"starting": "starting", "live": "working"}
 
 
 @lru_cache(maxsize=512)
-def _brief_title(path: Path, _stamp: tuple[int, int]) -> str | None:
-    """What one version of a stored brief calls its work: its first heading, else its first line that is no header."""
+def _brief_title(path: Path, _stamp: tuple[int, int], sha256: str) -> str | None:
+    """What the stored brief with this SHA-256 calls its work: its first heading, else its first line that is no header.
+
+    Another run of the same task id can already have its own brief there, which its own record alone may show.
+    """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            text = handle.read(_BRIEF_READ_BYTES).decode("utf-8", errors="replace")
+            brief = handle.read(_BRIEF_READ_BYTES)
     except OSError:
         return None
+    if hashlib.sha256(brief).hexdigest() != sha256:
+        return None
+    text = brief.decode("utf-8", errors="replace")
     lines = (line for line in map(str.strip, text.splitlines()) if line and not _BRIEF_HEADER.match(line))
-    return queue.brief_heading(text) or next(lines, None)
+    return queue.brief_heading(text) or next(lines, "")[:queue._TITLE_CHARS] or None
 
 
 def _work_title(path: Path, record: Mapping[str, Any]) -> str | None:
     if review_typed(dict(record)):
         number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
         return f"Review of pull request #{number}" if number.isdecimal() else "Review"
-    brief = path.with_suffix(".prompt")
+    brief, sha256 = path.with_suffix(".prompt"), record.get("prompt_sha256")
     try:
         info = brief.stat(follow_symlinks=False)
     except OSError:
         return None
-    return _brief_title(brief, (info.st_mtime_ns, info.st_size))
+    return _brief_title(brief, (info.st_mtime_ns, info.st_size), sha256) if isinstance(sha256, str) else None
 
 
 def _work_server(record: Mapping[str, Any]) -> str | None:
@@ -987,6 +994,7 @@ _NOT_STARTED = {
 _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
     (r"\[stderr_cause=auth\]|placement_agy_login_unavailable", "The account is not signed in"),
     (r"\[stderr_cause=rate_limit\]", "The account reached its limit"),
+    (r"^claude: .*(?:\b529\b|[Oo]verloaded)", "The provider was overloaded"),
     (r"\[stderr_cause=network\]", "The network failed"),
     (r"\[stderr_cause=permission\]|tool permission rejected", "It was not allowed to do something it needed"),
     (r"\[stderr_cause=process_terminated\]", "Its process was killed"),
@@ -1002,9 +1010,15 @@ _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
     (r"NOT_FOUND \(HTTP 404\)", "The provider did not find the model or the session"),
 ))
 _FAILED_WITH_STATUS = {
-    "timeout": "It ran out of time", "rate_limited": "The account reached its limit", "crashed": "Its process died",
+    "timeout": "It ran out of time", "crashed": "Its process died",
     "no_deliverable": "It ended without delivering its work", "needs_finalize": "It ended, but its result was never settled",
     "blocked": "It reported that it was blocked",
+    # The dispatcher settles a spent account and a full provider with this one status.
+    "rate_limited": "The provider turned it away: the account's limit or its own load, the record does not say which",
+}
+_CODEX_MESSAGES = {
+    "rate_limited": "The account reached its limit", "provider_overloaded": "The provider was overloaded",
+    "provider_auth": "The account is not signed in",
 }
 _PROVIDER_CODES: dict[str, str] = {
     ClaudeProviderRefusal.BILLING: "The account cannot pay for the work",
@@ -1016,8 +1030,11 @@ _PROVIDER_CODES: dict[str, str] = {
 def _failure_reason(record: Mapping[str, Any]) -> str:
     """Why a task failed, in words. A cause that its record does not name is called unknown, never guessed."""
     error = str(record.get("error") or "")
-    named = _PROVIDER_CODES.get(record.get("provider_terminal_error_code") or "") or next(
-        (words for pattern, words in _FAILED_BECAUSE if pattern.search(error)), None)
+    named = (
+        _PROVIDER_CODES.get(record.get("provider_terminal_error_code") or "")
+        or (_CODEX_MESSAGES.get(classify_provider_message(error.removeprefix("codex: "))) if error.startswith("codex: ") else None)
+        or next((words for pattern, words in _FAILED_BECAUSE if pattern.search(error)), None)
+    )
     refused = record.get("never_started_reason")
     if refused is not None:
         code = refusal_diagnostic(record)
@@ -1037,37 +1054,41 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
     """
     tasks_dir = delegate_router._tasks_dir(ctx)
     since = (datetime.now(UTC) - _ENDED_WINDOW).timestamp()
-    readable = os.access(tasks_dir, os.R_OK | os.X_OK)
-    records, complete = delegate_router.hot_records(tasks_dir, since) if readable else ([], False)
+    found, complete = delegate_router.hot_records(tasks_dir, since)
     finished: list[dict[str, Any]] = []
     causes: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     shown = _work_rows(ctx)
-    for path, record, changed in records:
+    for path, record, changed in found or ():
         status = record["status"]
         if status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
             continue
-        at = panel_values.parse_iso_datetime(record.get("finished_at"))
-        ended = at.timestamp() if at is not None else changed
-        if ended < since:
-            continue
         try:
+            ended = changed  # some supported records have no finish time
+            if (stamp := record.get("finished_at")) is not None:
+                if (at := panel_values.parse_iso_datetime(stamp)) is None:
+                    raise ValueError("finished_at")
+                ended = at.timestamp()
+            if ended < since:
+                continue
             row = {**shown(record, _work_title(path, record)), "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()}
             if status in {"done", "cancelled"}:
                 finished.append({**row, "stopped": status == "cancelled"})
             elif status in {"failed", *_FAILED_WITH_STATUS}:
-                accounts = (str(record.get(name) or "") for name in ("claude_account", "codex_account", "agy_account", "provider"))
+                accounts = [str(record.get(name) or "") for name in ("claude_account", "codex_account", "agy_account", "provider")]
                 reason = _failure_reason(record)
+                if not any(accounts) and "account" in reason:  # whose account it was is not known, so it may be another one
+                    accounts.append(path.name)
                 causes.setdefault((reason, str(record.get("agent") or ""), *accounts), []).append({**row, "reason": reason})
             else:
                 complete = False
-        except (TypeError, ValueError, AttributeError):  # a field of the wrong type costs this task, not the others
+        except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others
             complete = False
 
     def newest(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         return sorted(rows, key=lambda row: (row["ended_at"], row["task_id"] or ""), reverse=True)
 
     return {
-        "readable": readable, "complete": complete, "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
+        "readable": found is not None, "complete": complete, "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
         "other_servers": _other_servers(),
         "total": len(finished), "failed": sum(len(rows) for rows in causes.values()),
         "failures": newest({**newest(rows)[0], "count": len(rows)} for rows in causes.values()),

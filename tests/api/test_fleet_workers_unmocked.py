@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import sqlite3
@@ -497,7 +499,8 @@ def work_store(tmp_path: Path, monkeypatch):
         (tasks / f"{task_id}.json").write_text(json.dumps({
             "task_id": task_id, "schema_version": 2, "agent": "claude", "model": "claude-opus-5-6", "claude_account": "a",
             "status": "running", "pid": os.getpid(), "run_nonce": task_id, "repo": public, "server": "main",
-            "started_at": f"2026-12-25T00:{minute:02}:00+00:00", **fields,
+            "started_at": f"2026-12-25T00:{minute:02}:00+00:00",
+            "prompt_sha256": hashlib.sha256((brief or "").encode()).hexdigest(), **fields,
         }), encoding="utf-8")
         if brief is not None:
             (tasks / f"{task_id}.prompt").write_text(brief, encoding="utf-8")
@@ -581,8 +584,8 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
 
 @pytest.mark.parametrize("collector", [False, True])
 def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(work_store, collector: bool) -> None:
-    """Defect class: the same failure fills the list once per task, a cause is guessed or left out, two accounts share
-    one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
+    """Defect class: the same failure fills the list once per task, a cause is guessed or left out (a full provider told
+    as a spent account), two accounts, or two that no record names, share one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
     from lu_machinery.api import snapshot_collector
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
 
@@ -600,6 +603,14 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         error="route_eligibility: opencode_endpoint_balance_unknown: the estimate could not be read")
     end("odd", 6, "failed", error="claude: exited with status 1")
     end("late", 7, "timeout", error="process deadline exceeded")
+    full = {"claude_account": None, "codex_account": "sub", "agent": "codex"}
+    end("spent", 7.1, "rate_limited", error="codex: You've hit your usage limit. Try again later.", **full)
+    end("busy-codex", 7.2, "rate_limited", error="codex: Selected model is at capacity. Please try a different model.", **full)
+    end("busy-claude", 7.3, "rate_limited", error="claude: API Error: Repeated 529 Overloaded errors")
+    end("either", 7.4, "rate_limited", error="agy: quota or capacity limit (exhausted)", claude_account=None, agent="agy")
+    unnamed = {"claude_account": None, "never_started_reason": "route_eligibility", "error": "opencode_endpoint_balance_below_floor"}
+    end("poor-1", 7.5, "failed", **unnamed)
+    end("poor-2", 7.6, "failed", **unnamed)
     end("empty", 8, "no_deliverable")
     end("money", 9, "failed", error="claude: terminal error", provider_terminal_error_code="billing_error")
     end("good", 1, "done", "# Repair the queue\n")
@@ -615,7 +626,7 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
             work = workers_collect.ended_work(work_store.ctx)
     else:
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 3, 9, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 3, 15, ["host-peer"])
     assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
         ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False),
     ]
@@ -626,6 +637,12 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         ("no-balance", 1, "Did not start: the balance of the paid account could not be read"),
         ("odd", 1, "It stopped with an error; the cause is not known"),
         ("late", 1, "It ran out of time"),
+        ("spent", 1, "The account reached its limit"),
+        ("busy-codex", 1, "The provider was overloaded"),
+        ("busy-claude", 1, "The provider was overloaded"),
+        ("either", 1, "The provider turned it away: the account's limit or its own load, the record does not say which"),
+        ("poor-1", 1, "Did not start: the paid account has too little money or no access"),
+        ("poor-2", 1, "Did not start: the paid account has too little money or no access"),
         ("empty", 1, "It ended without delivering its work"),
         ("money", 1, "The account cannot pay for the work"),
     ]
@@ -641,12 +658,54 @@ def test_ended_work_says_what_it_could_not_read(work_store) -> None:
     assert workers_collect.ended_work(work_store.ctx)["complete"] is False
     (work_store.tasks / "later.json").unlink()
     work_store.add("failed", 1, status="failed")
-    for wrong in ({"repo": ["not", "text"]}, {"never_started_reason": ["not", "text"]}):  # beside a healthy one
+    for wrong in ({"repo": ["not", "text"]}, {"never_started_reason": ["not", "text"]}, {"finished_at": "yesterday"},
+                  {"finished_at": ["not", "text"]}, {"finished_at": "0001-01-01T00:00:00+14:00"}):  # beside a healthy one
         work_store.add("strange", 1, status="failed", **wrong)
         work = workers_collect.ended_work(work_store.ctx)
         assert (work["complete"], [row["task_id"] for row in work["failures"]]) == (False, ["failed"])
     missing = work_store.ctx.with_roots(batch_state_dir=work_store.tasks / "missing")
     assert workers_collect.ended_work(missing)["readable"] is False
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_a_task_store_that_cannot_be_listed_is_not_told_as_hours_without_a_failure(work_store, monkeypatch, collector: bool) -> None:
+    """Defect class: a directory that passes the permission check but cannot be listed gives the counts 0 and 0."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.orchestration import task_record_store
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EIO, "input/output error")
+
+    work_store.add("failed", 1, status="failed")
+    if collector:
+        batch = task_store_paths.CollectorTaskBatch(task_store_paths.CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+        monkeypatch.setattr(task_store_paths.CollectorTaskIndex, "_scan", unreadable)
+        with batch.use():
+            work = workers_collect.ended_work(work_store.ctx)
+    else:
+        monkeypatch.setattr(task_record_store.os, "scandir", unreadable)
+        work = workers_collect.ended_work(work_store.ctx)
+    assert work["readable"] is False
+
+
+def test_a_reused_task_id_does_not_lend_its_new_title_to_the_old_run(work_store) -> None:
+    """Defect class: a task id is used again for private work, and the page still holds the old public record and shows
+    the new brief's title with it."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    finished = datetime.now(UTC).isoformat()
+    work_store.add("again", 1, "# Repair the queue\n", status="crashed", finished_at=finished)
+    work_store.add("next", 1, "# Sort the shelves\n")
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use():
+        batch.directories()
+        assert workers_collect.ended_work(work_store.ctx)["failures"][0]["title"] == "Repair the queue"
+        for name in ("again", "next"):
+            (work_store.tasks / f"{name}.prompt").write_text("# Rotate the vault\n", encoding="utf-8")
+        ended, running = workers_collect.ended_work(work_store.ctx), workers_collect.running_work(work_store.ctx)
+    assert [(row["task_id"], row["title"]) for row in (*ended["failures"], *running["items"])] == [("again", None), ("next", None)]
 
 
 @pytest.mark.parametrize("ticket_gone", [True, False])

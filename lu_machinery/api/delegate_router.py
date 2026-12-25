@@ -784,8 +784,8 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
     return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs)}
 
 
-def hot_records(tasks_dir: Path, since: float) -> tuple[list[tuple[Path, dict[str, Any], float]], bool]:
-    """The task records that changed after ``since``, and whether all of them could be read.
+def hot_records(tasks_dir: Path, since: float) -> tuple[list[tuple[Path, dict[str, Any], float]] | None, bool]:
+    """The task records that changed after ``since``, or None without a listing, and whether all could be read.
 
     The collector's inventory is used where there is one. The archive takes no record of the last weeks.
     """
@@ -805,6 +805,8 @@ def hot_records(tasks_dir: Path, since: float) -> tuple[list[tuple[Path, dict[st
                 continue
             except (OSError, ValueError):
                 failures.append(path)
+    if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
+        return None, False
     recent = [(path, data, changed) for path, data, changed in found if changed >= since and data is not None]
     records = [(path, data, changed) for path, data, changed in recent if isinstance(data, dict) and isinstance(data.get("status"), str)]
     return records, not failures and len(records) == len(recent)

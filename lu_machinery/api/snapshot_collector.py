@@ -185,7 +185,7 @@ _TASK_FIELDS = (
     "delivery_prs", "delivery_merge_sha", "delivery_merged_at", "delivery_pr_merged_at",
     "worktree_branch", "publish_branch", "worktree_path",
     "repo", "repository", "repository_id", "ticket", "ticket_source_private", "data_class", "mode", "provider",
-    "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id",
+    "claude_account", "codex_account", "agy_account", "claude_account_source", "parent_task_id", "prompt_sha256",
     "parent_run_nonce", "parent_stream", "initiator", "owner", "deputy", "provider_session_id",
     "research_role", "requested_task_id", "never_started_reason", "refusal_reason", "provider_terminal_failure",
     "provider_terminal_status", "provider_terminal_error_code", "provider_terminal_error", "error", "stderr_excerpt",
