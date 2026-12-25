@@ -468,6 +468,40 @@ def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path
     assert sorted(logs["gw0"] + logs["gw1"]) == ["long-0", "long-1"] + ["quick"] * 9
 
 
+def test_long_tests_of_one_file_share_no_worker_across_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a worker gets two of a file's longest tests, one per dealing round, and outlasts the others."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
+    run = next(step["run"] for step in steps if step.get("name") == "pytest")
+    source = tmp_path / "machinery_ci_recorder_deal.py"
+    source.write_text(run.split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0], encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(source.stem, source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class Item:
+        def __init__(self, name: str, limit: int | None) -> None:
+            self.name, self.limit = name, limit
+
+        def get_closest_marker(self, _name: str) -> object:
+            return self.limit and SimpleNamespace(args=(self.limit,))
+
+    # As the scanner file has them: eight tests under one limit, the slow ones third, fourth and eighth.
+    # A shorter-limit neighbour before them must not shift the deal.
+    items = [Item("other", 300), *(Item(f"scan-{n}", 1800) for n in range(1, 9)), *(Item("quick", None) for _ in range(31))]
+    before = sorted(item.name for item in items)
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "4")
+    module.recorder.pytest_collection_modifyitems(SimpleNamespace(getini=lambda _name: "120"), items)
+
+    assert sorted(item.name for item in items) == before
+    blocks = [[item.name for item in items[start:start + 10]] for start in range(0, 40, 10)]  # xdist's first deal
+    slow = [[name for name in block if name in {"scan-3", "scan-4", "scan-8"}] for block in blocks]
+    assert max(map(len, slow)) == 1, slow
+
+
 def test_progress_recording_io_error_does_not_fail_pytest_outcomes(tmp_path: Path) -> None:
     """Defect class: an OSError opening or flushing progress.jsonl aborts pytest outcome hooks."""
     import errno
