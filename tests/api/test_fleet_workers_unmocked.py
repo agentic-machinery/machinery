@@ -6,7 +6,6 @@ import contextlib
 import contextvars
 import errno
 import fcntl
-import hashlib
 import json
 import os
 import sqlite3
@@ -484,8 +483,11 @@ def test_collect_delegate_workers_skips_unchanged_settled_records_and_invalidate
 
 @pytest.fixture
 def work_store(tmp_path: Path, monkeypatch):
-    """A task store beside one placement server, with ``add`` for a record and ``wait`` for a queued start."""
-    from lu_machinery.api import delegate_router, git_hygiene_router
+    """A task store beside one placement server, with ``add`` for a record and ``wait`` for a queued start.
+
+    ``issue`` is the title of the open issue on the task's card; ``card`` stores one alone.
+    """
+    from lu_machinery.api import delegate_router, git_hygiene_router, planning
     from lu_machinery.dispatcher import queue
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
@@ -498,16 +500,24 @@ def work_store(tmp_path: Path, monkeypatch):
     _placement_settings(tmp_path / "placement.json", ("host-peer",))
     monkeypatch.setenv(placement.SETTINGS_ENV, str(tmp_path / "placement.json"))
     public = next(key for key, repo in repos.items() if repo.authorized_visibility == "public")
+    issues: dict[tuple[str, int], planning.Issue] = {}
+    slugs = {key: repo.github.lower() for key, repo in repos.items()}
+    monkeypatch.setattr(planning, "stored_issues", lambda _ctx: (planning.IssueSnapshot(
+        public=frozenset({slugs[public]}), aliases={}, issues=issues, dependencies={}, unresolved=frozenset(),
+        repositories_read=1, key_by_slug={slug: key for key, slug in slugs.items()}), 0.0))
 
-    def add(task_id: str, minute: int, brief: str | None = None, **fields: object) -> None:
+    def card(issue: str, repo: str = public) -> str:
+        issues[(slugs[repo], len(issues) + 1)] = planning.Issue(issue, "")
+        return f"{slugs[repo]}#{len(issues)}"
+
+    def add(task_id: str, minute: int, issue: str | None = None, **fields: object) -> None:
         (tasks / f"{task_id}.json").write_text(json.dumps({
             "task_id": task_id, "schema_version": 2, "agent": "claude", "model": "claude-opus-5-6", "claude_account": "a",
             "status": "running", "pid": os.getpid(), "run_nonce": task_id, "repo": public, "server": "main",
             "started_at": f"2026-12-25T00:{minute:02}:00+00:00",
-            "prompt_sha256": hashlib.sha256((brief or "").encode()).hexdigest(), **fields,
+            "ticket": "none" if issue is None else card(issue, str(fields.get("repo", public))), **fields,
         }), encoding="utf-8")
-        if brief is not None:
-            (tasks / f"{task_id}.prompt").write_text(brief, encoding="utf-8")
+        (tasks / f"{task_id}.prompt").write_text("# How you work\n", encoding="utf-8")
 
     def wait(task_id: str, minute: int, /, **fields: object) -> None:
         (tasks / queue.DIRECTORY / f"{task_id}.json").write_text(json.dumps({
@@ -521,7 +531,7 @@ def work_store(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(queue, "_alive", lambda ticket: ticket["process_start"] is not None)
     hidden = next(key for key, repo in repos.items() if repo.authorized_visibility != "public")
     unconfirmed = next(key for key, repo in repos.items() if repo.authorized_visibility == "public" and key != public)
-    return SimpleNamespace(ctx=ctx, tasks=tasks, add=add, wait=wait, public=public, hidden=hidden, unconfirmed=unconfirmed)
+    return SimpleNamespace(ctx=ctx, tasks=tasks, add=add, wait=wait, card=card, public=public, hidden=hidden, unconfirmed=unconfirmed)
 
 
 def _peer_report(store, *workers: tuple[str, int]) -> None:
@@ -537,21 +547,23 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     account that no record names, or shows or stores a title that is private or not confirmed as public; a process that
     is gone counts as running."""
     long_id = "writer-" + "x" * 90
-    work_store.add(long_id, 1, "Card: none\n```\n# a shell comment\n```\n\n## Repair the queue\n\nMore words.\n")
-    work_store.add("reviewer", 9, "Rendered review text", parent_task_id=long_id, pr=77, server="host-peer")
-    work_store.add("second", 5, "Card: none\n\nFind the slow test. Then stop.\n", status="spawning", pid=None, server=None,
+    work_store.add(long_id, 1, "Repair the queue")
+    work_store.add("reviewer", 9, "The issue of its writer", parent_task_id=long_id, pr=77, server="host-peer")
+    work_store.add("second", 5, status="spawning", pid=None, server=None,
                    agent="codex", claude_account=None)
-    work_store.add("secret", 6, "# Rotate the vault\n", repo=work_store.hidden, agent="opencode", provider="openai-b", claude_account=None)
-    work_store.add("lost", 7, "# Lost work\n", pid=2**31 - 1)
-    work_store.add("marked", 18, "# Marked as private\n", ticket_source_private=True)
-    work_store.add("ended", 8, "# Ended work\n", status="done")
+    work_store.add("secret", 6, "Rotate the vault", repo=work_store.hidden, agent="opencode", provider="openai-b", claude_account=None)
+    work_store.add("lost", 7, "Lost work", pid=2**31 - 1)
+    work_store.add("marked", 18, "Marked as private", ticket_source_private=True)
+    work_store.add("ended", 8, "Ended work", status="done")
     work_store.wait("queued", 10, submitter=long_id)
     work_store.wait("queued-secret", 11, repo=work_store.hidden)
     work_store.wait("queued-lost", 12, process_start=None)
-    work_store.wait("queued-writer", 13, review=False, title="Sort the shelves")
-    work_store.wait("queued-old", 14, review=False)  # an older release wrote no title
-    work_store.wait("queued-odd", 15, review=False, title={"not": "a title"})
-    work_store.add("unconfirmed", 16, "# Not yet confirmed\n", repo=work_store.unconfirmed)
+    work_store.wait("queued-writer", 13, review=False, ticket=work_store.card("Sort the shelves"))
+    work_store.wait("queued-old", 14, review=False, title="Words of a brief")  # as an older release wrote it
+    work_store.wait("queued-odd", 15, review=False, ticket={"not": "a card"})
+    work_store.add("unconfirmed", 16, pr=78, repo=work_store.unconfirmed)
+    work_store.add("elsewhere", 19, ticket=work_store.card("Not yet confirmed", work_store.unconfirmed))
+    work_store.add("closed", 20, ticket=work_store.card("Closed since").partition("#")[0] + "#999")
     ended_id = "settled-" + "y" * 90
     work_store.add(ended_id, 17, status="done")
     _peer_report(work_store, ("reviewer", 60), ("ended", 60), ("peer-helper", 5), (workers_collect._short_id(ended_id), 60),
@@ -563,12 +575,12 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     assert stored is not None
     work = stored[0]
     assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, [])
-    assert (work["total"], work["waiting"], work["other_servers"]) == (7, 5, ["host-peer"])
+    assert (work["total"], work["waiting"], work["other_servers"]) == (9, 5, ["host-peer"])
     assert [(row["title"], row["private"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
         ("Repair the queue", False, "in_review", "main", 0),
         ("Review of pull request #77", False, "working", "host-peer", 1),
         ("Review", False, "waiting", None, 1),
-        ("Find the slow test. Then stop.", False, "starting", None, 0),
+        (None, False, "starting", None, 0),
         (None, True, "working", "main", 0),
         ("Lost work", False, "gone", "main", 0),
         (None, True, "waiting", None, 0),
@@ -578,6 +590,8 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
         (None, False, "waiting", None, 0),
         (None, False, "working", "main", 0),
         (None, True, "working", "main", 0),
+        (None, False, "working", "main", 0),
+        (None, False, "working", "main", 0),
         (None, None, "working", "host-peer", 0),
     ]
     rows = {row["task_id"]: row for row in work["items"]}
@@ -604,13 +618,13 @@ def test_ended_work_has_one_row_for_each_task_with_the_recorded_code(work_store,
     def end(task_id: str, hours: float, status: str, brief: str | None = None, **fields: object) -> None:
         work_store.add(task_id, 1, brief, status=status, finished_at=(now - timedelta(hours=hours)).isoformat(), **fields)
 
-    end("good", 1, "done", "# Repair the queue\n")
-    end("halted", 1.5, "cancelled", "# Sort the shelves\n")
-    end("secret", 1.7, "done", "# Rotate the vault\n", repo=work_store.hidden)
-    end("handed-over", 1.8, "no_deliverable", "# Lead the work\n", no_deliverable_reason="orchestrator_handoff: turn handed off",
+    end("good", 1, "done", "Repair the queue")
+    end("halted", 1.5, "cancelled", "Sort the shelves")
+    end("secret", 1.7, "done", "Rotate the vault", repo=work_store.hidden)
+    end("handed-over", 1.8, "no_deliverable", "Lead the work", no_deliverable_reason="orchestrator_handoff: turn handed off",
         orchestrator={"stream": "epic:1"}, orphaned_child_tasks=["busy"])
-    end("again", 2, "failed", "# Second try\n", error="claude: exited with status 1: vault_key")
-    end("again-old", 3, "failed", "# First try\n", error="claude: exited with status 1: vault_key")
+    end("again", 2, "failed", "Second try", error="claude: exited with status 1: vault_key")
+    end("again-old", 3, "failed", "First try", error="claude: exited with status 1: vault_key")
     end("refused", 4, "failed", never_started_reason="admission_capacity", refusal_reason="disk_pressure")
     end("not-eligible", 5, "failed", never_started_reason="route_eligibility", error="route_eligibility: vault_key")
     end("late", 6, "timeout", kill_reason="hard_timeout", error="vault_key")
@@ -622,7 +636,7 @@ def test_ended_work_has_one_row_for_each_task_with_the_recorded_code(work_store,
     end("damaged", 9.5, "failed", never_started_reason=["vault_key"])
     end("words", 10, "no_deliverable", no_deliverable_reason="Words of vault_key: more")
     end("yesterday", 30, "failed", error="old news")
-    work_store.add("busy", 1, "# Still at work\n")
+    work_store.add("busy", 1, "Still at work")
     receipt = {"schema": "a-receipt.v1", "task_id": "good", "status": "ran", "finished_at": now.isoformat()}
     (work_store.tasks / "good.sandbox.json").write_text(json.dumps(receipt), encoding="utf-8")  # no task
 
@@ -702,7 +716,7 @@ def test_ended_work_keeps_a_result_that_was_archived_a_moment_ago_and_counts_it_
 
     finished = datetime.now(UTC).isoformat()
     for name in ("moved", "moving"):
-        work_store.add(name, 1, f"# Work of {name}\n", status="failed", finished_at=finished, error=f"claude: {name}", claude_account=name)
+        work_store.add(name, 1, f"Work of {name}", status="failed", finished_at=finished, error=f"claude: {name}", claude_account=name)
     archive = work_store.tasks / "archive"
     archive.mkdir()
     (work_store.tasks / "moved.json").rename(archive / "moved.json")
@@ -847,25 +861,6 @@ def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None
     assert (work["total"], len(work["items"])) == (count, count)
 
 
-def test_a_reused_task_id_does_not_lend_its_new_title_to_the_old_run(work_store) -> None:
-    """Defect class: a task id is used again for private work, and the page still holds the old public record and shows
-    the new brief's title with it."""
-    from lu_machinery.api import snapshot_collector
-    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
-
-    finished = datetime.now(UTC).isoformat()
-    work_store.add("again", 1, "# Repair the queue\n", status="crashed", finished_at=finished)
-    work_store.add("next", 1, "# Sort the shelves\n")
-    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
-    with batch.use():
-        batch.directories()
-        assert workers_collect.ended_work(work_store.ctx)["items"][0]["title"] == "Repair the queue"
-        for name in ("again", "next"):
-            (work_store.tasks / f"{name}.prompt").write_text("# Rotate the vault\n", encoding="utf-8")
-        ended, running = workers_collect.ended_work(work_store.ctx), workers_collect.running_work(work_store.ctx)
-    assert [(row["task_id"], row["title"]) for row in (*ended["items"], *running["items"])] == [("again", None), ("next", None)]
-
-
 @pytest.mark.parametrize("ticket_gone", [True, False])
 def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(work_store, ticket_gone: bool) -> None:
     """Defect class: a start that gets its place after the collector pinned its inventory is in neither list, also while
@@ -879,7 +874,7 @@ def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(wor
     batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
     with batch.use():
         batch.directories()
-        work_store.add("next", 2, "# Started a moment ago\n")
+        work_store.add("next", 2, "Started a moment ago")
         if ticket_gone:
             (work_store.tasks / queue.DIRECTORY / "next.json").unlink()
         work = workers_collect.running_work(work_store.ctx)

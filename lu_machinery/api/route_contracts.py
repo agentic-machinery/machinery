@@ -652,8 +652,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "below the task that started it, what finished and failed in the past hours with the recorded code of a failure, blocked work, server-ranked limits running "
         "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
         "failures, disk and untrusted readings), and zero-decision lead selection.",
-        "Stored Monitor readings only: owner waits, the workers snapshot of the dispatch task store with the first heading "
-        "of each stored brief, coordinators, pull requests, planning blockers, subscription/credit "
+        "Stored Monitor readings only: owner waits, the workers snapshot of the dispatch task store with the stored title "
+        "of each task's open issue, coordinators, pull requests, planning blockers, subscription/credit "
         "limits, milestones history, cached journal, alerts, telemetry work-health log, and cached disk census.",
         "Local-only (shared body-read guard), Cache-Control: no-store, registered before the static catch-all. Reads "
         "stored observations only without starting collections, calling HTTP routes or calling providers. Every section "

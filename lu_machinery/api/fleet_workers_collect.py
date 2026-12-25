@@ -57,7 +57,7 @@ from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
-from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 from lu_machinery.telemetry import emit as telemetry_emit
@@ -776,43 +776,13 @@ def _placement_servers() -> tuple[str, ...] | None:
     return tuple(sorted(config.servers))
 
 
-_BRIEF_READ_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, far above any brief
-_BRIEF_HEADER = re.compile(r"(?:[A-Z][\w -]{0,30}:(?:\s|$)|[#<>|`$-])")
 _CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
 _WORK_STATES = {"starting": "starting", "live": "working"}
 
 
-@lru_cache(maxsize=512)
-def _brief_title(path: Path, _stamp: tuple[int, int], sha256: str) -> str | None:
-    """What the stored brief with this SHA-256 calls its work: its first heading, else its first line that is no header.
-
-    Another run of the same task id can already have its own brief there, which its own record alone may show.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as handle:
-            brief = handle.read(_BRIEF_READ_BYTES)
-    except OSError:
-        return None
-    if hashlib.sha256(brief).hexdigest() != sha256:
-        return None
-    text = brief.decode("utf-8", errors="replace")
-    lines = (line for line in map(str.strip, text.splitlines()) if line and not _BRIEF_HEADER.match(line))
-    return queue.brief_heading(text) or next(lines, "")[:queue._TITLE_CHARS] or None
-
-
-def _work_title(path: Path, record: Mapping[str, Any]) -> str | None:
-    if review_typed(dict(record)):
-        number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
-        return f"Review of pull request #{number}" if number.isdecimal() else "Review"
-    sha256 = record.get("prompt_sha256")
-    # The archive takes the record alone; its brief stays where it was.
-    brief = (path.parent.parent / path.name if path.parent.name == ARCHIVE_DIR_NAME else path).with_suffix(".prompt")
-    try:
-        info = brief.stat(follow_symlinks=False)
-    except OSError:
-        return None
-    return _brief_title(brief, (info.st_mtime_ns, info.st_size), sha256) if isinstance(sha256, str) else None
+def _review_title(record: Mapping[str, Any]) -> str:
+    number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
+    return f"Review of pull request #{number}" if number.isdecimal() else "Review"
 
 
 def _work_server(record: Mapping[str, Any]) -> str | None:
@@ -880,13 +850,31 @@ def _other_servers() -> list[str]:
     return [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()]
 
 
-def _work_rows(ctx: MonitorContext) -> Callable[[Mapping[str, Any], str | None], dict[str, Any]]:
-    """What a page may show of one task record: valid identifiers, its accounts, and its title when that is public."""
+def _work_rows(ctx: MonitorContext) -> Callable[..., dict[str, Any]]:
+    """What a page may show of one task record: valid identifiers, its accounts, and its title when that is public.
+
+    The title is that of the open issue on the task's card, never words of its brief. Without a stored one, or when
+    the issue belongs to another repository than the task, there is none, and the page shows the task's name.
+    """
+    from . import planning  # noqa: PLC0415  # lazy-ok: import cycle
+
     catalog = cache(delegate_router._fleet_catalog)
     projects = config.monitor_projects()
     confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+    stored = planning.stored_issues(ctx)
 
-    def row(record: Mapping[str, Any], title: str | None) -> dict[str, Any]:
+    def issue_title(card: object, repository: str | None) -> str | None:
+        slug, _, number = str(card).lower().partition("#")
+        if stored is None or not number.isdecimal():
+            return None
+        open_issues = stored[0]
+        slug = open_issues.aliases.get(slug, slug)
+        if slug not in open_issues.public or open_issues.key_by_slug.get(slug) != repository:
+            return None
+        issue = open_issues.issues.get((slug, int(number)))
+        return None if issue is None else issue.title
+
+    def row(record: Mapping[str, Any], *, review: bool) -> dict[str, Any]:
         claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
         if claimed in catalog():  # a queue ticket holds the registry key alone
             claimed = catalog()[claimed].local_name
@@ -894,6 +882,7 @@ def _work_rows(ctx: MonitorContext) -> Callable[[Mapping[str, Any], str | None],
         private = record_visibility(record, repos=catalog()) != PUBLIC
         # Only a public repository has a key here and its own name as the project; any other has a general label.
         repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"] and repo.authorized_visibility == "public"), None)
+        title = _review_title(record) if review else issue_title(record.get("ticket"), repository)
         # The registry calls the repository public; its title waits until GitHub's last reading does too.
         withheld = title is not None and not private and repository not in confirmed
         return {
@@ -913,7 +902,7 @@ def _work_rows(ctx: MonitorContext) -> Callable[[Mapping[str, Any], str | None],
 def running_work(ctx: MonitorContext) -> dict[str, Any]:
     """What every running, starting and queued task does, each one below the task that started it.
 
-    Titles are the briefs' own words, ``private`` marks work that no registered public repository covers and
+    ``private`` marks work that no registered public repository covers and
     ``repository`` is the registry key, so this view is for the local-only brief: the workers route is open to public
     readers and never serves it. ``total`` counts running and starting tasks, ``waiting`` the starts that still wait;
     a row whose process is gone is in neither.
@@ -935,8 +924,8 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     peers, unseen = _peer_work(ctx, datetime.now(UTC))
     shown = _work_rows(ctx)
 
-    def row(record: Mapping[str, Any], *, title: str | None, state: str) -> dict[str, Any]:
-        return {**shown(record, title), "state": state, "limits": [], "depth": 0, "server": _work_server(record)}
+    def row(record: Mapping[str, Any], *, review: bool, state: str) -> dict[str, Any]:
+        return {**shown(record, review=review), "state": state, "limits": [], "depth": 0, "server": _work_server(record)}
 
     items: dict[str, tuple[Any, dict[str, Any]]] = {}
     states = {
@@ -951,23 +940,22 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         task_id = str(record.get("task_id") or path.stem)
         state = "in_review" if states[path] == "working" and task_id in in_review else states[path]
         try:
-            items[task_id] = (record.get("parent_task_id"), row(record, title=_work_title(path, record), state=state))
+            items[task_id] = (record.get("parent_task_id"), row(record, review=review_typed(record), state=state))
         except (TypeError, ValueError, AttributeError):  # a field of the wrong type costs this row, not the others
             complete = False
     for peer in peers:  # a placed run is in both stores; one that main has settled may still be in the last report
         if peer["task_id"] not in items and not any(
             _short_id(path.stem) == peer["task_id"] for path in tasks_dir.glob(f"{peer['task_id'][:_ID_CHARS // 2]}*.json")
         ):
-            unknown = row({"agent": peer["agent"]}, title=None, state=peer["state"])
+            unknown = row({"agent": peer["agent"]}, review=False, state=peer["state"])
             items[peer["task_id"]] = (None, {**unknown, "private": None, **peer})
     total, waiting = sum(item["state"] != "gone" for _parent, item in items.values()), 0
     for start in queued:
         if start["task_id"] in items:
             continue
-        title = start.get("title")  # an older release wrote none
         try:
             item = row({**start, "started_at": start["queued_at"]}, state="waiting" if start["waiter_alive"] else "waiting_gone",
-                       title="Review" if start["review"] else title if isinstance(title, str) else None)
+                       review=start["review"] is True)
             item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
             item["server"] = item["server"] if start["server"] else None
         except (TypeError, ValueError, AttributeError, KeyError):
@@ -1008,7 +996,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     shown = _work_rows(ctx)
     seen: set[tuple[str, str]] = set()
-    for path, record, changed in found or ():
+    for _path, record, changed in found or ():
         status, run = record["status"], (str(record.get("task_id")), str(record.get("run_nonce")))
         if run in seen or status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
             continue
@@ -1031,7 +1019,7 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
                 result, code = "failed", _failure_code(record)
             else:
                 raise ValueError(status)
-            items.append({**shown(record, _work_title(path, record)), "result": result, "code": code,
+            items.append({**shown(record, review=review_typed(record)), "result": result, "code": code,
                           "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()})
         except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others
             complete = False

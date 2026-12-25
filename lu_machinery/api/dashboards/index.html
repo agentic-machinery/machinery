@@ -248,10 +248,11 @@ function waitReason(limits) {
 
 const queuedStart = item => item.state === "waiting" || item.state === "waiting_gone";
 
+// A task without a public title goes by its own name.
 function workName(item) {
-  const title = item.private ? "Private work" : item.title;
-  return title ? escapeHtml(title)
-    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "No title recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
+  const name = item.private ? "Private work" : item.title || (item.title_withheld ? null : item.task_id);
+  return name ? escapeHtml(name)
+    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "Name not recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
 }
 
 const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
