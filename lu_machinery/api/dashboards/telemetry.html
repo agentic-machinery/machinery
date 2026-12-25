@@ -1192,8 +1192,9 @@ function renderWorkTitle(row, variant) {
   const lbl = escapeHtml(link.label || sum);
   const d = row.drill || {};
   const task = d.requested_task_id || d.task_id;
-  const work = row.stage === "ci" && d.head_sha ? d.head_sha
-    : row.stage === "merge_group" && d.pr ? d.pr : task || d.run_id || row.ts;
+  // The server groups tasks and CI heads; every other row is one event.
+  const work = (row.stage === "run" || row.stage === "admission") && task ? task
+    : row.stage === "ci" && d.pr && d.head_sha ? d.head_sha : [d.run_id, d.run_attempt, row.ts];
   const key = JSON.stringify([variant, row.stage, work, variant === "unknown" ? row.ts : null]);
   const a = `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" data-detail-key="${escapeHtml(key)}">${lbl}</a>`;
   return row.work_summary && row.work_summary !== link.label && row.work_summary !== `issue ${link.label}`

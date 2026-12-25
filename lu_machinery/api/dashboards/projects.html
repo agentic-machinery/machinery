@@ -1553,17 +1553,17 @@ function renderProjectChips(latest, now = Date.now(), planningReading = null, mi
   const out = [];
 
   if (!plan.usable) {
-    out.push(chip("#top-blockers", "unknown", "blocked", "warn"));
+    out.push(chip("#top-blockers", "unknown", "blocked", "warn", "blocked"));
   } else {
     const blockedCount = plan.blockedList.length;
     if (planGap && blockedCount > 0) {
-      out.push(chip("#top-blockers", `${blockedCount}+`, `blocked (${[planScope, planGap].filter(Boolean).join(", ")})`, "bad"));
+      out.push(chip("#top-blockers", `${blockedCount}+`, `blocked (${[planScope, planGap].filter(Boolean).join(", ")})`, "bad", "blocked"));
     } else {
       out.push(countChip("#top-blockers", blockedCount, "blocked", planGap, "bad", planScope));
     }
     const readyCount = plan.readyList.length;
     if (planGap && readyCount > 0) {
-      out.push(chip("#ready-now", `${readyCount}+`, `ready (${[planScope, planGap].filter(Boolean).join(", ")})`, ""));
+      out.push(chip("#ready-now", `${readyCount}+`, `ready (${[planScope, planGap].filter(Boolean).join(", ")})`, "", "ready"));
     } else if (!planGap) {
       out.push(countChip("#ready-now", readyCount, "ready", null, "", planScope));
     }

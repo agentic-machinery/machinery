@@ -1191,7 +1191,7 @@ function makeDom() {
 
 
 def test_repeated_dashboard_links_need_distinct_focus_keys_on_refresh():
-    """Unkeyed links lose focus on redraw, or hand it to a new row with the same destination."""
+    """Unkeyed links, or keys that change with the reading, lose focus on redraw or hand it to another row."""
     from lu_machinery.common.repo_root import machinery_path
 
     harness = _MONITOR_DOM + r"""
@@ -1203,7 +1203,7 @@ const rows = [1, 2].map(id => ({id, link: url,
   links: [{url, label: "Issue"}, {url, label: "Context"}],
   issues: [{url, ref: "#5", repo: "ex/kd", number: 5, name: "Goal"}], evidence: [{url, text: "Proof"}],
   ref: "ex/kd#" + id, blocked_by: ["ex/kd#5"],
-  task_id: "job-" + id, ticket: "ex/kd#5", drill: {task_id: "job-" + id}, work_link: {url, label: "#5"}}));
+  task_id: "job-" + id, ticket: "ex/kd#5", stage: "run", drill: {task_id: "job-" + id}, work_link: {url, label: "#5"}}));
 const samples = {
   journal: () => [renderChips({journal: {availability: "available", total: 2, entries: rows}}, 1),
     rows.map(r => renderEntry(r, new Map(), false)).join("")],
@@ -1220,7 +1220,8 @@ const samples = {
     state.errorsDoc = {result: {failures: []}};
     state.capacityDoc = {result: {state: "unknown"}};
     return [health, renderChips(), rows.map(r => renderWorkRow(r) + renderRefusedRow(r)
-      + renderWorkRow({...r, stage: "ci", drill: {head_sha: r.task_id}})).join("")];
+      + renderWorkRow({...r, stage: "ci", drill: {pr: 5, head_sha: r.task_id}})
+      + renderWorkRow({...r, stage: "merge_group", drill: {pr: 5, task_id: "job", run_id: r.id, run_attempt: 1}})).join("")];
   },
   subscriptions: () => [subscriptionChips({providers: [{accounts: [{unspent_headroom: {status: "runs_out"}}]}]},
     {accounts: [{logged_in: false}]}).join("")],
@@ -1235,6 +1236,12 @@ const samples = {
   fleet: () => [renderChips({workers: {}, comms: {}, seats: {}})],
   "pull-requests": () => [prChips({status: "ok"}).join("")],
 };
+// The same links while their reading goes from complete to partial to unavailable.
+const plan = {usable: true, complete: true, status: "ok", coverage: {}, blockedList: rows, readyList: rows};
+const states = {
+  projects: () => [plan, {...plan, status: "partial"}, {usable: false, coverage: {}}]
+    .map(plan => renderProjectChips(null, 0, null, null, {plan})),
+};
 const lost = [];
 for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
   const script = fs.readFileSync(file, "utf8").split("<script>")[1].split("</script>")[0];
@@ -1245,9 +1252,19 @@ for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
     continue;
   }
   const definitions = script.split(/\n(?:const runner =|const PANELS =|bindTelemetryPage\(|startBrief\()/)[0];
-  const panels = new Function("Machinery", "rows", definitions + "\nreturn (" + sample + ")()")(Machinery, rows);
-  for (const html of panels) {
-    const paint = value => Machinery.replaceHtmlPreservingFocus(box, value);
+  const run = fn => new Function("Machinery", "rows", "plan", definitions + "\nreturn (" + fn + ")()")(Machinery, rows, plan);
+  const paint = value => Machinery.replaceHtmlPreservingFocus(box, value);
+  const [first, ...later] = states[file.slice(0, -5)] ? run(states[file.slice(0, -5)]) : [];
+  for (const html of later) {
+    paint(html);
+    for (const href of box.querySelectorAll("a").map(a => a.getAttribute("href"))) {
+      paint(first);
+      box.querySelectorAll("a").find(a => a.getAttribute("href") === href).focus();
+      paint(html);
+      if (doc.activeElement.getAttribute?.("href") !== href) lost.push(file + " " + href + " when its reading changed");
+    }
+  }
+  for (const html of run(sample)) {
     paint(html);
     const hrefs = box.querySelectorAll("a").map(a => a.getAttribute("href"));
     assert.ok(hrefs.length, file + " fixture rendered no links");
