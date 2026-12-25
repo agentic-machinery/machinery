@@ -296,12 +296,16 @@ def claude_budget(label: str | None, requested: str | None) -> float | None:
 
 def claude_launch(spec, invocation, *, pin_access: bool = False):
     """Serialize a labelled status check with renewal. Never weaken the guard to accept token changes."""
-    from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, load_claude_account_binding
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        SECOND_CLAUDE_ACCOUNT,
+        ClaudeAccountRefused,
+        load_claude_account_binding,
+    )
     from lu_machinery.agent_runtime.codex_accounts import _login_lock
 
     try:
-        if spec.agent == "claude" and spec.claude_account == "b":
-            binding = load_claude_account_binding("b")
+        if spec.agent == "claude" and spec.claude_account == SECOND_CLAUDE_ACCOUNT:
+            binding = load_claude_account_binding(SECOND_CLAUDE_ACCOUNT)
             with _login_lock(binding.config_dir):
                 return _claude_launch(spec, invocation, pin_access=pin_access)
         return _claude_launch(spec, invocation, pin_access=pin_access)

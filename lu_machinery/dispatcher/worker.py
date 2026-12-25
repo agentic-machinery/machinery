@@ -3217,8 +3217,10 @@ def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
 
 
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+
     admitted: Invocation
-    if spec.agent == "claude" and spec.mode == "workspace-write" and spec.claude_account in (None, "a", "b"):
+    if spec.agent == "claude" and spec.mode == "workspace-write" and spec.claude_account in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
         admitted = admission.claude_launch(spec, invocation, pin_access=True)
     else:
         admitted = admission.claude_launch(spec, invocation)
@@ -3847,10 +3849,12 @@ def _apply_placed_worktree_disposition(record: dict) -> None:
 
 def _claude_retry(spec: TaskSpec, parsed: ParsedResult, code: int, stdout: str, stderr: str) -> bool:
     """Only before the first work, on the same subscription. A guard refusal never ran Claude."""
-    if spec.agent != "claude" or spec.claude_account not in (None, "a", "b"):
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS, SECOND_CLAUDE_ACCOUNT
+
+    if spec.agent != "claude" or spec.claude_account not in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
         return False
     return (getattr(parsed, "retry_login", False) is True or (
-        code == CLAUDE_LAUNCH_GUARD_EXIT and not stdout and spec.claude_account == "b"
+        code == CLAUDE_LAUNCH_GUARD_EXIT and not stdout and spec.claude_account == SECOND_CLAUDE_ACCOUNT
         and stderr.splitlines()[-1:] == ["CLAUDE_ACCOUNT_REFUSED: claude_account_settings_changed"]
     ))
 

@@ -232,8 +232,12 @@ def _short_text(value: Any) -> str | None:
     return None
 
 
+def _claude_fields(label: str) -> dict[str, Any]:
+    return {"account": _CLAUDE_NAMES.get(label, f"Claude {label}"), "provider": "claude"}
+
+
 def _claude_row(label: str) -> dict[str, Any]:
-    row: dict[str, Any] = {"account": _CLAUDE_NAMES.get(label, f"Claude {label}"), "provider": "claude"}
+    row = _claude_fields(label)
     claude = _cli("claude")
     if claude is None:
         return {**row, "logged_in": None, "error": "claude_cli_not_found"}
@@ -284,7 +288,7 @@ def _login_row(login: Mapping[str, Any]) -> dict[str, Any]:
         return _codex_row(login)
     code = login["code"]
     works = code is None or (code.startswith("claude_account_renewal_") and login["ends_at"] is not None)
-    return {"account": _CLAUDE_NAMES[login["account"]], "provider": "claude",
+    return {**_claude_fields(login["account"]),
             "logged_in": True if works else False if code in _CLAUDE_SIGNED_OUT else None,
             "error": code, "expires_at": login["ends_at"], "expiry_reported": login["ends_at"] is not None}
 

@@ -73,7 +73,8 @@ CODEX_ACCOUNT_KEY = "codex_account"
 AGY_ACCOUNT_KEY = "agy_account"
 DEFAULT_CLAUDE_ACCOUNT = "a"
 # Subscription logins: the host's own (``a``) and a second consumer login.
-CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = ("a", "b")
+SECOND_CLAUDE_ACCOUNT = "b"
+CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = (DEFAULT_CLAUDE_ACCOUNT, SECOND_CLAUDE_ACCOUNT)
 # Anthropic API keys (C-2643): the bound directory's ``settings.json`` names
 # only an ``apiKeyHelper``, the run's one credential, billed to that key.
 CLAUDE_API_KEY_ACCOUNT_LABELS = ("kk", "szb")
@@ -126,7 +127,7 @@ _CLAUDE_BINDING_KEYS = frozenset({"config_dir", "account_uuid"})
 _CLAUDE_API_KEY_BUDGET_KEY = "max_budget_usd"
 _CLAUDE_API_KEY_SETTINGS_KEYS = frozenset({"apiKeyHelper"})
 _CLAUDE_ACCOUNT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_CLAUDE_BINDING_MAX_BYTES = 65536
+_CLAUDE_PRIVATE_RECORD_MAX_BYTES = 65536
 _CLAUDE_GLOBAL_CONFIG_MAX_BYTES = 16 * 1024 * 1024
 _CLAUDE_SETTINGS_MAX_BYTES = 1024 * 1024
 # What a labelled account's login directory may carry (#10619): an allowlist,
@@ -524,7 +525,7 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
     data = (
         None
         if path is None
-        else _read_private_json(path, limit=_CLAUDE_BINDING_MAX_BYTES, code="claude_account_binding")
+        else _read_private_json(path, limit=_CLAUDE_PRIVATE_RECORD_MAX_BYTES, code="claude_account_binding")
     )
     if data is None:
         raise ClaudeAccountRefused("claude_account_binding_missing")
@@ -968,8 +969,8 @@ def _claude_oauth_state(path: Path, *, dir_fd: int | None = None) -> tuple[str, 
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
             raise ReviewIsolationError("attempt_claude_auth_not_private")
-        raw = os.read(fd, 65537)
-        if len(raw) > 65536:
+        raw = os.read(fd, _CLAUDE_PRIVATE_RECORD_MAX_BYTES + 1)
+        if len(raw) > _CLAUDE_PRIVATE_RECORD_MAX_BYTES:
             raise ReviewIsolationError("attempt_claude_auth_oversized")
         oauth = json_depth.loads(raw, object_pairs_hook=_unique_json_keys, max_depth=512)["claudeAiOauth"]
         token, expires = oauth["accessToken"], oauth["expiresAt"]

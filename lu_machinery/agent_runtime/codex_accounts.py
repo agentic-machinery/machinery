@@ -834,7 +834,10 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
             or not isinstance(scopes, list) or not scopes
             or not all(isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9_:.-]+", s) for s in scopes)):
         raise ClaudeAccountRefused("claude_account_renewal_failed")
-    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    from lu_machinery.agent_runtime.env_sanitize import claude_credential_fingerprint
+
+    # Only the single-use key identifies a spent exchange, even when other fields change.
+    digest = claude_credential_fingerprint(key)
     last = _last_attempt(home)
     if last and last["key"] == digest:
         own = home / last["directory"]
@@ -873,12 +876,13 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
     _prove_claude_login(replacement, account)
     if _claude_owner(label, lock) != account:
         raise ClaudeAccountRefused("claude_account_renewal_refused")
-    data = _read_private_json(Path(_CLAUDE_FILE), dir_fd=lock, limit=65536, code="claude_account_credentials")
+    data = _read_private_json(Path(_CLAUDE_FILE), dir_fd=lock, limit=claude._CLAUDE_PRIVATE_RECORD_MAX_BYTES,
+                              code="claude_account_credentials")
     if not isinstance(data, dict) or data.get("claudeAiOauth") != current:
         raise ClaudeAccountRefused("claude_account_renewal_refused")
     data["claudeAiOauth"] = replacement
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-    if len(encoded) > 65536:
+    if len(encoded) > claude._CLAUDE_PRIVATE_RECORD_MAX_BYTES:
         raise ClaudeAccountRefused("claude_account_renewal_refused")
     _replace_below(lock, _CLAUDE_FILE, encoded)
     os.fsync(lock)
