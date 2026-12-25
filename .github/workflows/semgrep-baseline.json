@@ -1247,7 +1247,7 @@
   {
    "path": "lu_machinery/ci/pr_affected_tests.py",
    "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
-   "sha256": "f4536b8f2ef6037d54573d36c01ba911595e419b3d41446ed494993793d8bb2f"
+   "sha256": "16d9fccff03085e0d34eb7291c08c76cb34f2fbaf79a42369a3fc0616de8fef5"
   },
   {
    "path": "lu_machinery/common/github_client.py",
@@ -1837,7 +1837,7 @@
   {
    "path": "lu_machinery/ci/pr_affected_tests.py",
    "rule": "python.lang.security.audit.dangerous-subprocess-use-tainted-env-args",
-   "sha256": "508a8910626f8faf4e3c73b2935772245c437f7accebcabfe1343d8249090c4e"
+   "sha256": "b1e0aa8e013d74ab445bbbffabce8f356cdda26d814d66d75c323ce676efb692"
   },
   {
    "path": "lu_machinery/agent_runtime/adapters/cursor.py",
