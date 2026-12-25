@@ -600,7 +600,8 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
         if not isinstance(row, Mapping):
             continue
         name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
-        has_blocker = bool(blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
+        # What a coordinator reported before it ended blocks nobody any more.
+        has_blocker = bool(row.get("roster_state") == "assigned" and blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
         is_missing = row.get("state") == "missing"
         is_overdue = row.get("report_state") == "overdue"
         if row.get("attention") is not True and not has_blocker:

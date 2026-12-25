@@ -502,11 +502,14 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                 age_anchor = panel_values.parse_iso_datetime(turn.get("finished_at"))
             elif at is None:
                 age_anchor = panel_values.parse_iso_datetime(turn.get("started_at"))
-        overdue = bool(expected and state in {"running", "finished"} and age_anchor
+        overdue = bool(expected and state == "running" and age_anchor
                        and now - age_anchor >= timedelta(minutes=spec.get("silence_minutes", 60)))
         if state == "running" and report and re.match(r"^waiting\b", report["moving"], re.IGNORECASE):
             state = "waiting"
-        attention_reason = "supervisor_dead" if obs == "dead" else (("missing" if state == "missing" else "report_overdue" if overdue else None) if expected else None)
+        # A seat that ended or rests is over, not missing. Missing is the CTO, who always runs, and a turn whose record
+        # still says that it runs while its lease is gone.
+        lost = state == "missing" and (cto or status in _ACTIVE_STATES)
+        attention_reason = "supervisor_dead" if obs == "dead" else (("missing" if lost else "report_overdue" if overdue else None) if expected else None)
         coord_id, cur_key = ("cto" if anchor is None else anchor), ((turn["task_id"], turn["run_nonce"]) if turn else None)
         has_succ = bool(turn and stream and any((t.get("task_id"), t.get("run_nonce")) != cur_key and (panel_values.parse_iso_datetime(t.get("started_at")) or epoch_min) > (panel_values.parse_iso_datetime(turn.get("started_at")) or epoch_min) for t in turns_by_stream.get(stream, ()))) or lease.get("session_state") == "rolling"
         roster_state = "unreadable" if leases is None or tasks is None or state == "unknown" else "assigned" if state in {"running", "waiting"} else "succeeded_by" if has_succ else "ended" if (state == "finished" or turn is not None or lease.get("state") in {"released", "expired"}) else "resting"
@@ -556,7 +559,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
             "coordinator": panel_values.choice(lease.get("holder_agent"), panel_values.AGENTS) if live or turn else None,
             "model": panel_values.model(turn.get("resolved_model") or turn.get("observed_model") or turn.get("model")) if turn else session_model,
             "state": state,
-            "attention": expected and (state == "missing" or overdue),
+            "attention": attention_reason is not None,
             "milestone": {"name": spec["milestone"], "url": f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None} if "milestone" in spec else None,
             "task": report["moving"] if report and owner_view else None,
             "blocker": (report["stuck"] or "None reported") if report and owner_view else None,
