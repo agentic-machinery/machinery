@@ -744,7 +744,9 @@ def test_codex_exec_shell_keeps_the_dispatcher_task_binding(tmp_path, mode, conf
             key, _, raw = value.removeprefix("shell_environment_policy.").partition("=")
             policy[key] = tomllib.loads(f"value = {raw}")["value"]
     assert policy == {"inherit": "all", "ignore_default_excludes": False}
-    binding = {name: env[name] for name in env if name not in {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}}
+    # These are for Codex itself; its shell does not need them.
+    codex_only = {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "CODEX_REFRESH_TOKEN_URL_OVERRIDE"}
+    binding = {name: env[name] for name in env if name not in codex_only}
     assert {"LEARN_UKRAINIAN_DISPATCH_TASK_ID", "LU_TASK_SCRATCH", "LU_PRIMARY_REPO_ROOT"} <= binding.keys()
     assert binding["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] == "codex-binding"
     assert not [name for name in binding if re.search("KEY|SECRET|TOKEN", name, re.IGNORECASE)]
