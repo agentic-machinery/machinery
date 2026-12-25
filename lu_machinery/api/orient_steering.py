@@ -523,9 +523,11 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
 
 def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, str]], readers: Any) -> dict[str, Any]:
     """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
-    withheld = item["title_withheld"] or (item["title"] is not None and item["repository"] not in {key for key, _slug in confirmed})
-    # The store checks a shown title once more by its repository when it serves an older brief.
-    return {**item, "repository": item["repository"] if item["title"] is not None and not withheld else None,
+    public = item["repository"] in {key for key, _slug in confirmed}
+    withheld = item["title_withheld"] or (item["title"] is not None and not public)
+    # The store checks a shown repository once more when it serves an older brief. A private row has a general label.
+    return {**item, "repository": item["repository"] if public and not item["private"] else None,
+            "project": item["project"] if public or item["private"] else None,
             "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
 
 

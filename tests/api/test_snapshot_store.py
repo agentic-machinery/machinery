@@ -1077,10 +1077,11 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
     ({"machinery", "kubedojo-labs"}, 5, True, False),  # the next reading failed, so the collector took the decision back
     (None, 0, False, False),  # no decision yet
 ])
-def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirmed_public(
+def test_a_stored_brief_names_a_task_and_its_project_only_while_the_repository_is_confirmed_public(
     tmp_path: Path, confirmed: set[str] | None, decision_age: float, withdrawn: bool, shown: bool,
 ) -> None:
-    """Defect class: a stored brief shows the title of a task after GitHub's confirmation expired or was withdrawn."""
+    """Defect class: a stored brief shows the title or the project of a task after GitHub's confirmation expired or was
+    withdrawn."""
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     now = time.time()
@@ -1091,10 +1092,10 @@ def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirm
         writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
     if withdrawn:
         writer.publish_visibility(None)
-    item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery"}
+    item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery", "project": "Machinery"}
     brief = {
         "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
-        "ended": {"items": [item]},
+        "ended": {"items": [item, {**item, "title": None}]},
     }
     writer.write_snapshot(
         key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
@@ -1106,8 +1107,11 @@ def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirm
     assert response.status_code == 200 and response.json()["running"]["total"] == 1
     first, second = response.json()["running"]["items"]
     ended = response.json()["ended"]
-    for row in (first, *ended["items"]):
+    for row in (first, ended["items"][0]):
         assert (row["title"], row["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
+    for row in (first, *ended["items"]):
+        assert (row["repository"], row["project"]) == (("machinery", "Machinery") if shown else (None, None))
+    assert ended["items"][1]["title_withheld"] is False
     assert second["title_withheld"] is False
 
 

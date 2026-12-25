@@ -795,9 +795,9 @@ def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_sto
 
 @pytest.mark.parametrize("collector", [False, True])
 @pytest.mark.parametrize("step", ["_place", "_move_no_replace"])
-def test_a_failure_that_a_killed_archive_run_left_is_not_told_as_hours_without_one(work_store, monkeypatch, collector: bool, step: str) -> None:
+def test_a_failure_that_a_killed_archive_run_left_stays_in_the_list(work_store, monkeypatch, collector: bool, step: str) -> None:
     """Defect class: an archive run is killed in the middle of a move, or can put the record nowhere, its only copy
-    keeps a private name, and every later reading calls itself complete without that failure."""
+    keeps a private name, and every later reading misses that failure, or passes over a copy that it cannot read."""
     from lu_machinery.api import snapshot_collector
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
     from lu_machinery.orchestration import stale_task_records
@@ -825,7 +825,12 @@ def test_a_failure_that_a_killed_archive_run_left_is_not_told_as_hours_without_o
             if step == "_place":  # a killed process puts nothing back
                 patch.setattr(stale_task_records, "_unstage", killed)
             stale_task_records.archive_terminal(work_store.tasks, min_age_days=0, apply=True)
-        assert not list(work_store.tasks.rglob("*.json")) and reading()["complete"] is (name == "old")
+        assert not list(work_store.tasks.rglob("*.json"))
+        work = reading()
+        assert (work["complete"], [row["task_id"] for row in work["items"]]) == (True, ["failed"] if name == "failed" else [])
+    for left in (work_store.tasks / "archive").iterdir():
+        left.write_text('{"status": "fai', encoding="utf-8")
+    assert reading()["complete"] is False
 
 
 def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None:

@@ -43,7 +43,7 @@ from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.orchestration import dead_worker_state, dispatch_admission
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
-from lu_machinery.orchestration.task_record_store import iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import iter_task_record_stats, parse_task_record
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
@@ -828,8 +828,12 @@ def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tu
             return None, False
     if archive and moving:
         raise BlockingIOError(errno.EAGAIN, "a task record is being moved")
-    if archive:  # what a killed archive run left under a private name is not read, and not passed over
-        failures.extend(path for path, changed in stranded.items() if changed >= since)
+    for path, (name, changed) in stranded.items() if archive else ():  # what a killed archive run left, maybe the only copy
+        if changed >= since:
+            try:
+                found.append((path.with_name(name), parse_task_record(path.with_name(name), path.read_bytes(), display_unknown_schema=True), changed))
+            except (OSError, ValueError):
+                failures.append(path)
     if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
         return None, False
     recent = [(path, data, changed) for path, data, changed in found if changed >= since and data is not None]

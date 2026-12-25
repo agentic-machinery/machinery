@@ -71,7 +71,7 @@ class _Directory:
     failures: dict[Path, OSError] = field(default_factory=dict)
     paths: dict[str, Path] = field(default_factory=dict)  # file name to its key in ``files``
     moving: bool = False  # a record may be missing here: one was on its way into or out of the archive
-    stranded: dict[Path, float] = field(default_factory=dict)  # see ``TaskStoreListing``
+    stranded: dict[Path, tuple[str, float]] = field(default_factory=dict)  # see ``TaskStoreListing``
 
 
 @dataclass(slots=True)
@@ -79,7 +79,8 @@ class TaskStoreListing:
     directories: dict[Path, tuple[int, list[tuple[str, int]]]]  # its open descriptor, and name and inode of each record
     failures: dict[Path, OSError] = field(default_factory=dict)
     moving: bool = False  # a move was going on
-    stranded: dict[Path, float] = field(default_factory=dict)  # records under a private name, with their last change
+    # records under a private name, each with its real name and its last change
+    stranded: dict[Path, tuple[str, float]] = field(default_factory=dict)
 
 
 # The names that ``stale_task_records._stage`` and ``_unstage`` give a record. Without a move going on, such a file is
@@ -99,7 +100,7 @@ def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
     """
     from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES, ARCHIVE_DIR_NAME
 
-    private: list[str] = []
+    private: dict[str, str] = {}
 
     def names(fd: int) -> list[tuple[str, int]]:
         found = []
@@ -109,7 +110,7 @@ def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
                     if not entry.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES):
                         found.append((entry.name, entry.inode()))
                 elif (match := _STRANDED.fullmatch(entry.name)) and not (match[1] or match[2]).endswith(_DISPATCHER_SIDECAR_SUFFIXES):
-                    private.append(entry.name)
+                    private[entry.name] = match[1] or match[2]
         return sorted(found)
 
     flags, archive = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, root / ARCHIVE_DIR_NAME
@@ -132,9 +133,9 @@ def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
         except OSError as exc:
             listing.failures[archive] = exc.with_traceback(None)
         fcntl.flock(root_fd, fcntl.LOCK_UN)
-        for name in private:
+        for name, real in private.items():
             try:
-                listing.stranded[archive / name] = os.stat(name, dir_fd=archive_fd, follow_symlinks=False).st_mtime
+                listing.stranded[archive / name] = real, os.stat(name, dir_fd=archive_fd, follow_symlinks=False).st_mtime
             except FileNotFoundError:
                 listing.moving = True
         yield listing
