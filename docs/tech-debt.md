@@ -5,7 +5,7 @@
 | Day, 20:00 UTC | Tickets | Findings | Number | Finished with proof | Moved into another ticket | New since the start |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Start | 229 | 187 | **416** | 0 | 0 | 0 |
-| 25 December, so far | 208 | 187 | **395** | 12 | 9 | 0 |
+| 25 December, so far | 207 | 116 | **323** | 13 | 9 | 0 |
 
 - **What counts:** something we have that is wrong, half finished, doubled or unused. New lessons, pages and functions are planned work and do not count. On the start day 379 tickets were open in four repositories; 150 of them are planned work, stream roots or this card.
 - **The number can only go down.** The tickets and findings of the start day are fixed. Debt found later gets a line and is counted under "New since the start".
@@ -20,7 +20,7 @@
 
 | No. | Debt | Tickets | Cost today | Size, risk | Place | Who |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 1 | Finished work is recorded as failed, or its result is not taken over | [M3494](https://github.com/agentic-machinery/machinery/issues/3494) [M3325](https://github.com/agentic-machinery/machinery/issues/3325) [M3167](https://github.com/agentic-machinery/machinery/issues/3167) [M3362](https://github.com/agentic-machinery/machinery/issues/3362) [M2936](https://github.com/agentic-machinery/machinery/issues/2936) [M2948](https://github.com/agentic-machinery/machinery/issues/2948) | 122 results in 4 days, 11 on 25 Dec; 46 of 263 coordinator turns in 7 days recorded without a result; files of 9 of 91 placed runs not copied in 3 days | M, high | `lu_machinery/dispatcher/placement.py`, `lu_machinery/orchestration/orchestrator_control.py` | free |
+| 1 | Finished work is recorded as failed, or its result is not taken over | [M3494](https://github.com/agentic-machinery/machinery/issues/3494) [M3325](https://github.com/agentic-machinery/machinery/issues/3325) [M3167](https://github.com/agentic-machinery/machinery/issues/3167) [M3362](https://github.com/agentic-machinery/machinery/issues/3362) [M2936](https://github.com/agentic-machinery/machinery/issues/2936) [M2948](https://github.com/agentic-machinery/machinery/issues/2948) | 122 results in 4 days, 11 on 25 Dec; 46 of 263 coordinator turns in 7 days recorded without a result; files of 9 of 91 placed runs not copied in 3 days | M, high | `lu_machinery/dispatcher/placement.py`, `lu_machinery/orchestration/orchestrator_control.py` | cto-debtfiles ([M3362](https://github.com/agentic-machinery/machinery/issues/3362)); rest free |
 | 2 | A finished review or pull request cannot be taken over by the next worker | [M3414](https://github.com/agentic-machinery/machinery/issues/3414) [M2465](https://github.com/agentic-machinery/machinery/issues/2465) | one lost evening for four workers on 23 Dec | M, high | `lu_machinery/orchestration/pr_ownership.py`, `lu_machinery/fleet_comms/peer_relay.py` | free |
 | 3 | A release that is installed stops the pushes of running workers | [M3370](https://github.com/agentic-machinery/machinery/issues/3370) [M3481](https://github.com/agentic-machinery/machinery/issues/3481) | 5 of 14 running workers on 24 Dec; 8 releases in 4 days | S, high | `.githooks/pre_push_gate.py` | free |
 | 4 | Owner orders: two findings open before the next release | [M3024](https://github.com/agentic-machinery/machinery/issues/3024) | 599 of 790 open orders name no ticket | S, high | `lu_machinery/fleet_comms` | cto-debtorders |
@@ -28,12 +28,12 @@
 | 7 | History of AI, chapters 50 to 52 and 73: claims without support | [K4101](https://github.com/kube-dojo/kube-dojo.github.io/issues/4101) [K4102](https://github.com/kube-dojo/kube-dojo.github.io/issues/4102) | 3 confirmed errors, 15 unsettled claims public | M, low | chapter pages | free |
 | 8 | Accepted pages are still changed by review rounds | [L14216](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14216) [L14150](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14150) | five rework requests in one week before the rule | S, low | biography procedure | the page workflow ([M2805](https://github.com/agentic-machinery/machinery/issues/2805)) |
 | 9 | Search engines do not know our deeper pages | [L14131](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14131) | three pages to inspect on 27 Dec | S, low | search consoles | claude-cto, 27 Dec |
+| 10 | Starts are refused for lack of room, or workers die for lack of memory | [M3199](https://github.com/agentic-machinery/machinery/issues/3199) [M2996](https://github.com/agentic-machinery/machinery/issues/2996) [M2960](https://github.com/agentic-machinery/machinery/issues/2960) [M3093](https://github.com/agentic-machinery/machinery/issues/3093) [M2488](https://github.com/agentic-machinery/machinery/issues/2488) [M2984](https://github.com/agentic-machinery/machinery/issues/2984) [M3171](https://github.com/agentic-machinery/machinery/issues/3171) | 5,134 of 14,598 starts in 14 days found no free place; 67 on 24 Dec, 26 on 25 Dec. Workers also died for lack of memory: 24 Dec many, 25 Dec one | L, high | `lu_machinery/dispatcher/admission.py` | free; count again after three days |
 
 ## Comes back every day
 
 | No. | Debt | Tickets | Cost today | Size, risk | Place | Who |
 | ---: | --- | --- | --- | --- | --- | --- |
-| 10 | Starts are refused for lack of room and tried again | [M3199](https://github.com/agentic-machinery/machinery/issues/3199) [M2996](https://github.com/agentic-machinery/machinery/issues/2996) [M2960](https://github.com/agentic-machinery/machinery/issues/2960) [M3093](https://github.com/agentic-machinery/machinery/issues/3093) [M2488](https://github.com/agentic-machinery/machinery/issues/2488) [M2984](https://github.com/agentic-machinery/machinery/issues/2984) [M3171](https://github.com/agentic-machinery/machinery/issues/3171) | 1,292 in 4 days, 26 on 25 Dec, 9 of them on an occupied coordinator lock | L, high | `lu_machinery/dispatcher/admission.py` | free; count again after three days |
 | 11 | Reviews are ordered too early or with a missing answer | [M1966](https://github.com/agentic-machinery/machinery/issues/1966) [M1667](https://github.com/agentic-machinery/machinery/issues/1667) [M2772](https://github.com/agentic-machinery/machinery/issues/2772) | 247 refused in 4 days, 18 on 25 Dec; causes: an answer to the last findings is missing, or a check is red that also runs locally; 2.06 rounds per pull request, 49.6% pass the first | M, mid | `lu_machinery/dispatcher/checks.py`, `lu_machinery/dispatcher/review_attempt.py`, worker brief | free |
 | 12 | A browser test throws approved pull requests out of the queue | [M2044](https://github.com/agentic-machinery/machinery/issues/2044) [M3485](https://github.com/agentic-machinery/machinery/issues/3485) | 4 of the last 60 queue runs failed; 7.8% enter the queue twice | S, mid | `tests/ops/test_page_browser.py` | cto-debtbrowser |
 | 13 | Workers wait for paths that their order should have named | [M3322](https://github.com/agentic-machinery/machinery/issues/3322) | 391 grants by hand in 4 days, 0 by the rule; only 9 would fit it, so the orders name too few paths | S, mid | start of an order, `lu_machinery/config/path_grants.yaml` | claude-cto |
@@ -87,10 +87,10 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 
 | Repository | Findings | Where most of them are |
 | --- | ---: | --- |
-| M | 104 | Monitor pages, failure counts, review and release tools, runbooks |
+| M | 44 | Monitor pages, failure counts, review and release tools, runbooks |
 | I | 36 | described there |
-| L | 31 | page checks, source filters, reading state |
-| K | 16 | lab texts, page checks |
+| L | 24 | page checks, source filters, reading state |
+| K | 12 | lab texts, page checks |
 
 ## Finished or nearly finished: close with proof
 
@@ -107,4 +107,4 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 | A | I971 I973 I974 I975 I951 I1182 I695 I1649 I1650 I1660 I2141 I2189 I2278 I1637 I2217 I1790 I1800 I1937 I1725 I1558 I1559 I416 I778 |
 | B | I2344 I2275 I1763 I1960 I2069 I2148 I2149 I1562 I1563 I1564 I2138 I2139 I2046 I1866 |
 | C | I2306 I2357 I2157 I1652 I2292 I2354 I2293 I2194 I1930 I1858 I720 I2143 I2364 |
-| finished | I2392 I2386 I2313 I2277 I2266 I2060 I2035 I1794 I1639 |
+| finished | I2392 I2386 I2313 I2277 I2266 I2060 I2035 I1639 |
