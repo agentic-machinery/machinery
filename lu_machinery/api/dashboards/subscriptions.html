@@ -429,8 +429,10 @@ function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.
   }
   const covered = Array.isArray(pace?.accounts) ? {
     pools: new Set(pace.accounts.map(row => row.pool)),
-    creditIds: new Set((aiAccounts?.credit_pools || []).map(row => row.id)
-      .filter(id => id !== "openrouter:api_credit" && id !== "deepseek:api_credit")),
+    creditIds: new Set((aiAccounts?.credit_pools || [])
+      .filter(row => row.id === "gemini:a:api_credit" || row.id === "gemini:b:api_credit"
+        || pace.accounts.some(account => account.account === row.account))
+      .map(row => row.id)),
   } : null;
   const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
   const notes = [];

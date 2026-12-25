@@ -205,6 +205,59 @@ async function refresh() {
     )
 
 
+def test_brief_accounts_retry_age_and_missing_usage_preserve_sign_in():
+    """Defect class: the account retry is inert, the heading stops aging or missing usage hides a lost login."""
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + r"""
+globalThis.document = document;
+let click;
+document.addEventListener = (type, handler) => { if (type === 'click') click = handler; };
+document.getElementById("refresh-retry").addEventListener = () => {};
+globalThis.setInterval = () => 0;
+const now = Date.parse("2030-01-01T12:00:00Z");
+Date.now = () => now;
+globalThis.performance = {now: () => 0};
+const account = {pool: "codex:a", account: "Codex a", reading: {status:"unknown", age_s:null, read_at:null},
+  sign_in: {status:"signed_out", logged_in:false}};
+let reads = 0;
+let pace = {schema_version:"state-pace.v1", state:"unknown", age_s:null, bound_s:900, accounts:[account]};
+globalThis.fetch = async url => {
+  const isPace = url === "/api/state/pace/v1";
+  const failed = isPace && ++reads === 1;
+  const data = isPace ? pace : {schema_version:"monitor-brief.v1"};
+  return {ok:!failed, status:failed ? 503 : 200, text:async () => JSON.stringify(data),
+    headers:{get: name => ({"X-Snapshot-Age-S":isPace ? String(pace.age_s ?? "unknown") : "0",
+      "X-Snapshot-Stale-After-S":"900", "X-Snapshot-State":isPace && pace.age_s === null ? "unavailable" : "fresh"})[name]}};
+};
+"""
+        + _page_script("index.html", until="\nstartBrief();")
+        + r"""
+(async () => {
+  startBrief();
+  await tick();
+  const content = document.getElementById("brief-pace-content");
+  assert.match(content.innerHTML, /data-retry-panel="brief-pace"/);
+  click({target:{closest: selector => selector === "button[data-retry-panel]" ? {dataset:{retryPanel:"brief-pace"}} : null}});
+  await tick();
+  assert.equal(reads, 2);
+  assert.match(content.innerHTML, /NO READING/);
+  assert.match(content.innerHTML, /SIGNED OUT/);
+  assert.doesNotMatch(content.innerHTML, /STALE/);
+  pace = {...pace, state:"fresh", age_s:20, accounts:[{...account, used_pct:40, reading:{status:"fresh", age_s:20}}]};
+  await refreshBrief();
+  const heading = document.getElementById("brief-pace-age");
+  const earlier = heading.textContent;
+  globalThis.performance.now = () => 120000;
+  paintBrief(now + 120000);
+  assert.notEqual(heading.textContent, earlier);
+  assert.match(heading.textContent, /2 min old/);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+    )
+
+
 def test_home_hides_stale_subscription_quota_and_api_balances():
     """Stale or unverified readings must not render actionable quota, pace, reset or balance numbers."""
     subs_script = _page_script("subscriptions.html", until="\nconst PANELS = [")
@@ -1928,6 +1981,11 @@ const aiLimits = {
   },
 };
 const withLimitsHtml = show(mixedPace, aiLimits);
+const withoutAccount = show({...mixedPace, accounts: []}, {
+  credit_pools: [{id:"codex:b:api_credit", account:"Codex b", left:{value:12, age_s:30}}],
+  limits: {unknown:[{id:"codex:b:api_credit", account:"Codex b", window:"credit", category:"unknown", balance:12, unit:"USD"}]},
+});
+assert.match(withoutAccount, /Codex b[\s\S]*12 USD left/);
 const [beforeLimits, afterLimits = ''] = withLimitsHtml.split('id="limits-summary"');
 assert.match(beforeLimits, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*ends 2030-02-01/);
 assert.match(beforeLimits, /Google AI plan b[\s\S]*not measured[\s\S]*ends 2030-02-01/);

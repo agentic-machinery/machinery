@@ -1629,22 +1629,23 @@
       }
     }
 
+    function tickPanels(now = Date.now()) {
+      panels.filter(panel => panel.ok !== undefined).forEach(panel => {
+        paintPanelAge(panel, now);
+        if (typeof panel.onTick === "function") panel.onTick(panel, latest, updateChips, now);
+      });
+      if (singleAsOf) showRefreshStatus(now);
+    }
+
     function start() {
       bindEvents();
       refreshAll();
       setInterval(refreshAll, REFRESH_MS);
       // This clock advances even if a refresh stalls or the network disappears. It makes no requests.
-      setInterval(() => {
-        const now = Date.now();
-        panels.filter(panel => panel.ok !== undefined).forEach(panel => {
-          paintPanelAge(panel, now);
-          if (typeof panel.onTick === "function") panel.onTick(panel, latest, updateChips, now);
-        });
-        if (singleAsOf) showRefreshStatus(now);
-      }, 1000);
+      setInterval(tickPanels, 1000);
     }
 
-    return {panels, latest, loadPanel, retryPanel, refreshAll, start};
+    return {panels, latest, loadPanel, retryPanel, refreshAll, tickPanels, start};
   }
 
   // ---- Shared full account table (#3608): used by /machinery and /subscriptions ----
@@ -2369,7 +2370,8 @@
     const creditElapsed = panelAgeSeconds(creditReading, now);
     const section = {
       ...pace,
-      state: elapsed === null || elapsed > pace.bound_s ? "stale" : pace.state,
+      state: elapsed === null && pace.age_s === null && pace.state === "unknown" ? "unknown"
+        : elapsed === null || elapsed > pace.bound_s ? "stale" : pace.state,
       credit_pools: credits?.credit_pools,
     };
     const model = accountRowsFromBriefPace(section, reading, now, elapsed ?? 0, creditElapsed ?? Infinity);

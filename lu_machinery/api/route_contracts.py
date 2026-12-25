@@ -489,8 +489,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Subscription windows, routing verdicts and in-memory API balances are read fresh per request so they agree with "
         "Subscriptions; task-store credit spend scans use a bounded SWR cache and provider reports carry their observation age. "
         "Unreadable, stale or lower-bound figures stay unknown.",
-        ("subscriptions.html", "ai-accounts.html", "operators", "agents"),
-        "Single server-side limits ranking shared by Subscriptions and future home/agent consumers; complements /api/state/routing-budget.",
+        ("index.html", "subscriptions.html", "ai-accounts.html", "operators", "agents"),
+        "The brief and Budget use the prepaid credit pools in their account tables. Budget and AI Accounts use the limits ranking.",
         "medium if estimated remaining credit or delayed billing data is treated as a current provider balance",
         "use for ranked limits, account and credit checks",
         response_schema_version="ai-accounts.v1",
@@ -575,8 +575,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Local-only (shared body-read guard), Cache-Control: no-store. Read from existing reader caches only "
         "without starting probes or collections; missing or stale values stay explicit null/unknown, never zero. "
         "Observation age, bound and state are exposed in snapshot headers.",
-        ("index.html", "operators", "agents"),
-        "Compact pace view matching /api/state/routing-budget pool arithmetic; embedded in /api/monitor/brief/v1.",
+        ("index.html", "subscriptions.html", "operators", "agents"),
+        "The brief and Budget use this shared account projection. The brief API also includes a pace section.",
         "low; stale or unmeasured readings stay unknown and never fabricate zeros",
         "keep as the compact per-account pace endpoint",
         response_schema_version="state-pace.v1",
@@ -1124,7 +1124,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Daily Monitor brief: needs your answer, the agents working now, the tasks that finished and failed, blocked work, limits running out, 24h delivered work, and one-line "
         "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
         "tables.",
-        "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
+        "GET /api/monitor/brief/v1, /api/state/pace/v1 and /api/ai-accounts/v1 for the account table, "
+        "and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
         "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, "
         "/api/ops/v1/disk and /api/ops/v1/tool-readiness when opened or reporting a problem.",
         "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
@@ -1160,8 +1161,10 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "subscriptions.html",
         "/subscriptions",
-        "Subscriptions: server-ranked limits showing which allowance or credit runs out first, unspent headroom nearest reset first, separate routing admission state, and folded per-account weekly, 5-hour, credit, plan, sign-in and API details.",
-        "GET /api/state/routing-budget?include_subscriptions=true, /api/runtime/logins, and /api/ai-accounts/v1.",
+        "Subscriptions: the same open account table as the brief, with weekly and 5-hour windows, credit, plan and sign-in. "
+        "Other limits, pool usage and folded Cursor and API details follow it.",
+        "GET /api/state/pace/v1 and /api/ai-accounts/v1 for the table. GET /api/state/routing-budget?include_subscriptions=true "
+        "and /api/runtime/logins for the summary, diagnostics and details.",
         "HTTP reads every 30 seconds with a local one-second age clock; stale, lower-bound or unverified readings stay unknown with their reason.",
         ("humans", "operators"),
         "Primary limits view; /ai-accounts links here for subscription quota and keeps prepaid API credits.",

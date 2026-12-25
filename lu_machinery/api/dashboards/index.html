@@ -1203,6 +1203,7 @@ function paintSection(id, stateKey, html) {
 }
 
 function paintBrief(now = Date.now(), forceRender = false) {
+  accountRunner.tickPanels(now);
   if (!briefReading?.data) {
     if (pendingErrorHtml !== null) {
       for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, pendingErrorHtml);
@@ -1388,6 +1389,8 @@ function startBrief() {
       recordFoldDisclosureToggle(event);
     }, true);
     document.addEventListener("click", event => {
+      const retry = event.target?.closest?.("button[data-retry-panel]");
+      if (retry?.dataset?.retryPanel === accounts.id) void accountRunner.loadPanel(accounts);
       const link = event.target?.closest?.('a[href^="#"]');
       if (link) openFoldById(link.getAttribute("href").slice(1));
     });
@@ -1403,7 +1406,6 @@ function startBrief() {
   setInterval(() => {
     const now = Date.now();
     paintBrief(now);
-    accounts.onTick(accounts, accountRunner.latest, null, now);
     if (briefReading?.data) void refreshJournal24h(briefReading.data, briefReading, now);
     for (const key of Object.keys(FOLD_PANELS)) paintFoldAge(key, now);
   }, 1000);
