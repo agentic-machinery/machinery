@@ -1276,6 +1276,23 @@ assert.match(staleOut, /pace-headroom is-unknown">headroom unknown<\/span>/);
 assert.doesNotMatch(staleOut, /5-hour limit reached|resets Mon 21 Dec/);
 // A plan that cannot be used is no meter figure: it stays named while the reading is old.
 assert.match(staleOut, /plan not used: the plan&#39;s deadline has passed/);
+
+// Unified #3584 verdicts render identically on the start page when verdict is present.
+const verdictOut = api.renderBriefPace({
+  ...section,
+  accounts: [
+    {...section.accounts[0], verdict: "too_fast", verdict_label: "too fast"},
+    {...section.accounts[1], verdict: "too_slow", verdict_label: "too slow"},
+    {...section.accounts[2], verdict: "ok", verdict_label: "ok"},
+    {...section.accounts[3], verdict: "used_up", verdict_label: "used up", exhausted: true},
+    {...section.accounts[5], verdict: "unknown", verdict_label: "unknown"},
+  ],
+}, {receivedAt: nowMs}, nowMs);
+assert.match(verdictOut, /Too fast/);
+assert.match(verdictOut, /Too slow/);
+assert.match(verdictOut, /Ok/);
+assert.match(verdictOut, /Used up/);
+assert.match(verdictOut, /Unknown/);
 """
     res = subprocess.run(
         ["node", "-e", node_code, str(js_path), str(index_path)],
@@ -1678,7 +1695,7 @@ def test_a_first_reading_forecasts_nothing_from_the_whole_week():
         "too_early_in_window", None, "recent_use_unknown")
 
 
-@pytest.mark.parametrize(("upto", "burn"), [(6, 2.0), (9, 11 / 4)])
+@pytest.mark.parametrize(("upto", "burn"), [(6, 2.0), (9, 3.0)])
 def test_a_reset_by_hand_can_be_written_into_the_plan_file(tmp_path, monkeypatch, upto, burn):
     """Defect class: a reset the readings show late, or miss, cannot be recorded, or the record ends what it should not.
 

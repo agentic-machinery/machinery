@@ -55,9 +55,11 @@ the document and add a single commit trailer
 `Doc-Impact: <what changed and why it is enough>`, which the reviewer
 confirms. If behaviour stayed the same, use a single commit trailer such as
 `Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
-reason. A directory match warns. On a rename or split, move the mapping to
-the new files in the same change and update the document. Deleting a path
-while leaving its mapping behind fails.
+reason. A directory match warns. On a rename or split, move the mapping to the new files in the same change
+and update the document. When a mapped file is retired outright with no new
+place, remove its mapping and link a replacement decision or give a
+reviewer-confirmed `Doc-Impact: none (<reason>)` line. Deleting a path while
+leaving its mapping behind fails.
 
 List source directories with trailing slashes under `code_roots`. Each
 unmapped file directly under a root counts as one part. Deeper files count
@@ -74,16 +76,38 @@ needs a linked decision naming `deferrable:<path>`. Under `deferrals`, map
 the eligible path to `owner`, `reason` and `due` (an ISO date within seven
 days). Remove the entry when the document lands.
 
+## Delivering onboarding and runbooks with an order
+
+List optional `dispatch_injection` rules in `docs/knowledge/docs-as-code.yaml`
+so workspace-write tasks receive their role onboarding page and runbooks at
+task start without searching the repository. Each entry names `role`,
+`path_globs` (using the catalogue glob dialect), and an `onboarding` path
+and/or `runbooks` list. When any owned path of a non-orchestrator write task
+matches a rule, `lu_machinery.docs.order_docs.deliver` reads those files from
+the primary repository checkout (refusing missing files, symlinks, and
+oversized documents) and appends them to the task prompt. If a delivered page's
+YAML front matter declares `last_verified` and `review_in_days` whose review
+date has passed, the task still starts with a visible review-date note.
+
 ## Generating a step table
 
 For a workflow named guide, map `guide` to a list of Markdown documents
-under `tables`. Run the following command and paste its complete output,
-including the markers, into each listed document.
+under `tables`. Place the markers
+`<!-- BEGIN GENERATED: workflow-steps src="plans/workflow/guide.json" -->`
+and `<!-- END GENERATED: workflow-steps -->` in each listed document (a
+document may hold separate marked blocks for multiple workflows), then run:
 
 ```sh
-.venv/bin/python -m lu_machinery.docs.policy --table guide
+.venv/bin/python -m lu_machinery.docs.policy --table guide --write
+.venv/bin/python -m lu_machinery.docs.catalogue workflow-tables --write
 ```
 
-The phase column separates proof before publication from the later check
-of the live page. A changed or missing table fails. Keep required steps out
-of sections that describe optional or skipped work.
+Omit `--write` on `policy --table guide` to print the generated block to
+stdout, or run `catalogue check` to verify every declared table in Git's
+index against its local workflow JSON. Both `--write` and `catalogue
+workflow-tables` read `docs/knowledge/docs-as-code.yaml` and
+`plans/workflow/<kind>.json` from Git's index (stage workflow edits first).
+The phase column separates proof before publication from the later check of
+the live page; a post-publication step cannot reuse a pre-publication proof
+file. A changed or missing table fails. Keep required steps out of sections
+that describe optional or skipped work.

@@ -12,7 +12,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +21,7 @@ import pytest
 from lu_machinery.ci import pytest_dispatch_cap
 from lu_machinery.ci.pytest_dispatch_cap import DISPATCH_TASK_ENV
 from lu_machinery.common import test_slots
-from tests.wait_helpers import wait_for_line
+from tests.wait_helpers import wait_for_line, wait_until
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SAMPLE = """\
@@ -378,11 +377,13 @@ _STAMP = "import sys, time; open(sys.argv[1], 'w').write(f'{time.monotonic()}\\n
 
 
 def _wait_for_files(paths: list[Path], process: subprocess.Popen[str], seconds: float = 60) -> None:
-    deadline = time.monotonic() + seconds
-    while not all(path.exists() and path.read_text(encoding="utf-8").endswith("\n") for path in paths):
-        assert time.monotonic() < deadline, f"timed out waiting for {[path.name for path in paths]}"
+    def _ready() -> bool:
+        if all(path.exists() and path.read_text(encoding="utf-8").endswith("\n") for path in paths):
+            return True
         assert process.poll() is None or all(path.exists() for path in paths), "the controller ended early"
-        time.sleep(0.05)
+        return False
+
+    wait_until(_ready, timeout=seconds, interval=0.05, message=f"files {[path.name for path in paths]}")
 
 
 @pytest.mark.parametrize("hold", ["review-turn", "dispatch-hold"])
@@ -508,10 +509,12 @@ def test_a_worker_that_cannot_join_its_controllers_hold_runs_no_test(
             start_new_session=True,  # its own process group, so cleanup reaches the orphaned workers
         )
     try:
-        deadline = time.monotonic() + 60
-        while controller.poll() is None and len(_stamps(probe, "start")) < 2:
-            assert time.monotonic() < deadline, "the controller neither ran its tests nor ended"
-            time.sleep(0.05)
+        wait_until(
+            lambda: controller.poll() is not None or len(_stamps(probe, "start")) >= 2,
+            timeout=60,
+            interval=0.05,
+            message="the controller neither ran its tests nor ended",
+        )
         if issued is not None:
             issued.release()  # the issuing worker ends first; only the turn's runs keep the slots now
         with contextlib.suppress(ProcessLookupError):
@@ -530,10 +533,12 @@ def test_a_worker_that_cannot_join_its_controllers_hold_runs_no_test(
         assert replacement.returncode == 0, replacement.stdout + replacement.stderr
         admitted = float(stamp.read_text(encoding="utf-8"))
         started = _stamps(probe, "start")
-        deadline = time.monotonic() + 30
-        while set(_stamps(probe, "end")) != set(started):
-            assert time.monotonic() < deadline, "a worker never finished its test"
-            time.sleep(0.05)
+        wait_until(
+            lambda: set(_stamps(probe, "end")) == set(started),
+            timeout=30,
+            interval=0.05,
+            message="a worker never finished its test",
+        )
         ended = _stamps(probe, "end")
         output = log.read_text(encoding="utf-8")
         overlapped_by_replacement = sorted(worker for worker, end in ended.items() if admitted < end)

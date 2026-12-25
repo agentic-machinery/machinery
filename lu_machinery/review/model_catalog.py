@@ -1189,7 +1189,12 @@ def _load_model_catalog_uncached(path: Path = CATALOG_PATH, *, require_current: 
                     _CATALOG_CACHE[True] = (cache_key, validated)
             return validated
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        raw = (
+            yaml.load(text, Loader=yaml.CSafeLoader)
+            if getattr(yaml, "CSafeLoader", None) is not None
+            else yaml.safe_load(text)
+        )
     except OSError as exc:
         raise ModelCatalogError(f"cannot read model catalog {path}: {exc}") from exc
     except yaml.YAMLError as exc:
