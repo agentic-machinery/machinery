@@ -37,6 +37,15 @@ def _init_git_repo(repo_dir: Path) -> None:
     )
 
 
+def test_missing_cli_path_fails_instead_of_reporting_clean(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Defect class (#2977): a mistyped explicit path is silently ignored."""
+    missing = tmp_path / "test_missing.py"
+    assert main([str(missing)]) == 2
+    output = capsys.readouterr()
+    assert str(missing) in output.err
+    assert not output.out
+
+
 def test_peer_git_checkout_outside_product_root_resolves_git_toplevel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
