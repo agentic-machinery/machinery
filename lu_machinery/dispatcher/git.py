@@ -1593,9 +1593,27 @@ def _delivery_prs(record: dict, repo: str) -> list[int]:
     return sorted(numbers)
 
 
+def _commit_pull_candidates(repo: str, commit_sha: str, seen: set[int]) -> Iterator[int]:
+    # --slurp keeps every page on the client's conditional path: without it a page that is not
+    # a list is re-sent as a native gh read, which is never conditional.
+    listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{commit_sha}/pulls", missing_commit=True)
+    pages = json_depth.loads(listed or "[]", max_depth=512)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise ValueError("commit pull-request listing has unexpected shape")
+    for pr in (pr for page in pages for pr in page):
+        if not isinstance(pr, dict):
+            raise ValueError("commit pull-request row has unexpected shape")
+        candidate = pr.get("number")
+        if type(candidate) is not int or candidate <= 0:
+            raise ValueError("commit pull-request row has invalid number")
+        if candidate not in seen and _same_repo_pr(pr, repo):
+            seen.add(candidate)
+            yield candidate
+
+
 def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
     """Try recorded-branch candidates before exact-head association; neither is attribution by itself."""
-    seen = set()
+    seen: set[int] = set()
     for number in _delivery_prs(record, repo):
         seen.add(number)
         yield number
@@ -1604,22 +1622,19 @@ def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
     # merged PR can share that starting head. A branch candidate still needs a task trailer,
     # acceptance, or an unchanged exit head on the recorded publish branch.
     commits = record.get("commits_ahead")
+    queried_head: str | None = None
     if head and type(commits) is int and commits > 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
-        # --slurp keeps every page on the client's conditional path: without it a page that is not
-        # a list is re-sent as a native gh read, which is never conditional.
-        listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{head}/pulls", missing_commit=True)
-        pages = json_depth.loads(listed or "[]", max_depth=512)
-        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
-            raise ValueError("commit pull-request listing has unexpected shape")
-        for pr in (pr for page in pages for pr in page):
-            if not isinstance(pr, dict):
-                raise ValueError("commit pull-request row has unexpected shape")
-            candidate = pr.get("number")
-            if type(candidate) is not int or candidate <= 0:
-                raise ValueError("commit pull-request row has invalid number")
-            if candidate not in seen and _same_repo_pr(pr, repo):
-                seen.add(candidate)
-                yield candidate
+        queried_head = head
+        yield from _commit_pull_candidates(repo, head, seen)
+    merged_tip = record.get("placement_merged_tip")
+    start = record.get("worktree_start_sha", record.get("worktree_base_sha"))
+    if (
+        isinstance(merged_tip, str)
+        and merged_tip != start
+        and merged_tip != queried_head
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_tip)
+    ):
+        yield from _commit_pull_candidates(repo, merged_tip, seen)
 
 
 _DEFAULT_BRANCH = re.compile(r"ref: refs/heads/([^\r\n\t ]+)\tHEAD")
@@ -1710,6 +1725,14 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
         strong_delivery = False
         snapshot = record.get("head_sha")
         start = record.get("worktree_start_sha", record["worktree_base_sha"])
+        merged_tip = record.get("placement_merged_tip")
+        if (
+            (snapshot is None or snapshot == start)
+            and isinstance(merged_tip, str)
+            and merged_tip != start
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_tip)
+        ):
+            snapshot = merged_tip
         # A reset to an ancestor can have zero commits ahead while leaving unpublished work.
         snapshot_covered = snapshot is not None and snapshot == start
         branches = {record["worktree_branch"], record.get("publish_branch")} - {None}
@@ -1798,6 +1821,130 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
         # The refusal remains fail-closed, but a later investigation can distinguish an empty lookup
         # from an exception. Exception text can contain credentials or private paths, so keep only its type.
         record["merged_delivery_lookup"] = f"error:{type(exc).__name__}"
+        return None
+    return None
+
+
+def open_scoped_pr_delivery(record: dict) -> dict | None:
+    """Verify open ``--pr-scope`` PRs that carry this task's published ``X-Agent`` commits (#3167).
+
+    Only considers explicit positive-integer PR numbers granted in ``record['pr_scope']`` (never
+    ``'all'``), only when the task exited with a clean worktree at its start head and no unpushed
+    branch commits, and only when pre-start remote tips (``task_start_remote_refs`` or
+    ``ownership.given_prs``) establish a verified baseline. Fails closed for the whole delivery if
+    any scoped PR is not OPEN, is a fork, targets an unaccepted base, does not advertise its
+    ``headRefOid`` on the canonical remote, or has unattributed post-start commits. Walks every
+    commit above ``upstream``, ``start``, and the verified pre-start bases through
+    ``ownership.delivered_paths`` (whether or not a commit carries an ``X-Agent`` trailer) so
+    no post-start edit can escape ``owned_paths``.
+    """
+    from lu_machinery.dispatcher import ownership
+
+    if record.get("mode") != "workspace-write" or record.get("worktree_dirty_on_exit") is not False:
+        return None
+    raw_scope = record.get("pr_scope")
+    if not isinstance(raw_scope, list) or not raw_scope:
+        return None
+    scoped_numbers = sorted({
+        int(item) for item in raw_scope
+        if isinstance(item, str) and re.fullmatch(r"[1-9][0-9]{0,8}", item)
+    })
+    if not scoped_numbers:
+        return None
+    start = record.get("worktree_start_sha", record.get("worktree_base_sha"))
+    if (
+        not isinstance(start, str)
+        or not _OBJECT_NAME.fullmatch(start)
+        or record.get("head_sha") != start
+        or (record.get("commits_ahead") or 0) != 0
+    ):
+        return None
+    agent = record.get("agent")
+    task_id = record.get("task_id")
+    if not isinstance(agent, str) or not agent or not isinstance(task_id, str) or not task_id:
+        return None
+    raw_start_refs = record.get("task_start_remote_refs")
+    pre_start_tips: set[str] = {
+        sha for sha in (raw_start_refs if isinstance(raw_start_refs, list) else ())
+        if isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha)
+    }
+    if not pre_start_tips:
+        pre_start_tips.update(
+            head for head in ownership.inherited_heads(record)
+            if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
+        )
+    if not pre_start_tips:
+        return None
+    trailer_re = rf"^X-Agent:[[:space:]]+{re.escape(agent)}/{re.escape(task_id)}[[:space:]]*$"
+    try:
+        repo, base = _repo_and_base(record)
+        if repo is None:
+            return None
+        default_branch, default_tip = remote_default(record)
+        if not _OBJECT_NAME.fullmatch(default_tip):
+            return None
+
+        deliveries: list[dict[str, Any]] = []
+        paths: set[str] = set()
+        for number in scoped_numbers:
+            pr = json_depth.loads(_gh(
+                "pr", "view", str(number), "--repo", repo, "--json",
+                "state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            ), max_depth=512)  # not-a-parameter: JSON depth bound matching sibling gh parsers
+            if (
+                not isinstance(pr, dict)
+                or pr.get("state") != "OPEN"
+                or pr.get("isCrossRepository")
+                or not isinstance(pr.get("baseRefName"), str)
+                or pr["baseRefName"] not in (base, default_branch)
+            ):
+                return None
+            pr_head = pr.get("headRefOid")
+            head_ref = pr.get("headRefName")
+            if (
+                not isinstance(pr_head, str)
+                or not _OBJECT_NAME.fullmatch(pr_head)
+                or not isinstance(head_ref, str)
+                or not head_ref
+            ):
+                return None
+            advertised_tip, _ = _canonical_publication(record, f"refs/heads/{head_ref}", pr_head)
+            if advertised_tip != pr_head:
+                return None
+            with ownership_git(record, head=pr_head) as run:
+                shallow = ("--unshallow",) if run("rev-parse", "--is-shallow-repository") == "true" else ()
+                _ownership_fetch(run, record, *shallow, "--", "origin", default_tip, phase="scoped-upstream")
+                if run("rev-parse", "--is-shallow-repository") != "false":
+                    return None
+                upstream = run("rev-parse", "--verify", f"{default_tip}^{{commit}}")
+                if pr_head in pre_start_tips:
+                    continue
+                walked = set(run("rev-list", pr_head, "--not", upstream, start).split())
+                if not walked:
+                    continue
+                other_bases = sorted(pre_start_tips.intersection(walked))
+                new_commits = run("rev-list", pr_head, "--not", upstream, start, *other_bases).split()
+                if not new_commits:
+                    continue
+                attributed = run(
+                    "rev-list", "--extended-regexp", f"--grep={trailer_re}",
+                    pr_head, "--not", upstream, start, *other_bases,
+                ).split()
+                if not attributed:
+                    return None
+                paths.update(ownership.delivered_paths(
+                    run, pr_head, upstream, start,
+                    commits_expected=True, other_bases=other_bases, record=record,
+                ))
+            deliveries.append({"repo": repo, "number": number, "head_sha": pr_head, "branch": head_ref})
+        if deliveries:
+            return {
+                "repo": deliveries[0]["repo"],
+                "number": deliveries[0]["number"],
+                "pull_requests": deliveries,
+                "paths": sorted(paths - {""}),
+            }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
         return None
     return None
 

@@ -944,7 +944,34 @@ class Host:
         exported, staged = launch / "recovery", launch / "recovery.partial"
         if not _synced(exported):
             checkout = self.run_dir(h) / "checkout"
-            before = _read_doc(launch / "audit-before") or {}
+            audit_before = launch / "audit-before"
+            task_record = launch / "out" / ".task" / "task.json"
+            if not os.path.lexists(audit_before) and not os.path.lexists(task_record):
+                # Launch ended before the provider ever started (#3492 R2-F5): nothing was written.
+                manifest: dict[str, Any] = {
+                    "dirty": False,
+                    "untracked_only": False,
+                    "has_commits": False,
+                    "has_unfinished": False,
+                    "unbundled_count": 0,
+                    "bundle": None,
+                }
+                try:
+                    _remove_durable(staged)
+                    staged.mkdir(mode=0o700)
+                    placement_base._write_json(staged / placement.RECOVERY_META_BLOB, manifest, root=self.root)
+                    fd = os.open(staged / placement.RECOVERY_META_BLOB, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    placement_base._fsync_dir(staged)
+                    os.rename(staged, exported)
+                    placement_base._fsync_dir(launch)
+                except OSError:
+                    raise Refusal("placement_recovery_unwritable") from None
+                return exported
+            before = _read_doc(audit_before) or {}
             start = before.get("head")
             if not checkout.is_dir() or not isinstance(start, str) or not start:
                 raise Refusal("placement_recovery_failed")
