@@ -32,6 +32,11 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
+  <section class="brief-section wide" id="brief-running" aria-labelledby="brief-running-title">
+    <h2 id="brief-running-title">Working now <span class="age" id="brief-running-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
+    <p id="brief-running-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-running-content">Loading…</div>
+  </section>
   <section class="brief-section" id="brief-blocked" aria-labelledby="brief-blocked-title">
     <h2 id="brief-blocked-title">Blocked <span class="age" id="brief-blocked-age"></span> <a class="more" href="/projects">Projects →</a></h2>
     <p id="brief-blocked-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -106,7 +111,7 @@
 const {
   escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, relative, ageSpan, validPct, table, td, text, unknown, chip,
   clockUtc, displayAgent, poolDisplayLabel, ciLabel, fetchJson, snapshotClockStamp, panelFreshness, panelBoundSeconds,
-  plainHeadingAge, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError,
+  plainHeadingAge, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError, taskAccountPool,
 } = Machinery;
 
 const BRIEF_URL = "/api/monitor/brief/v1";
@@ -136,6 +141,9 @@ function safeHref(value) {
 
 function briefElapsedSeconds(reading, now = Date.now()) {
   if (!reading) return 0;
+  // The server may send an old brief again; only its header says how old it was then.
+  const servedS = Number(reading.ageHeader ?? 0);
+  if (!Number.isFinite(servedS)) return null;
   let elapsed = 0;
   if (typeof reading.receivedMono === "number") {
     if (!Number.isFinite(reading.receivedMono)) return null;
@@ -148,7 +156,7 @@ function briefElapsedSeconds(reading, now = Date.now()) {
   const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
     ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
   reading._heldElapsedS = held;
-  return held;
+  return Math.max(0, servedS) + held;
 }
 
 function sourceFreshness(section, elapsedS) {
@@ -201,6 +209,89 @@ function sectionMetaFooter(section, st, moreHtml = "") {
   const tagLabel = st.state === "fresh" ? "fresh" : st.state === "stale" ? "stale" : st.state === "partial" ? "partial" : "unknown";
   return `<div class="brief-foot"><span>${moreHtml}</span>`
     + `<span class="brief-meta"><span class="brief-tag ${tagCls}">${tagLabel}</span> ${src} · <span data-brief-age>${escapeHtml(age)}</span></span></div>`;
+}
+
+const WORK_STATES = {
+  working: {cls: "ok", label: "Working"},
+  in_review: {cls: "ok", label: "In review"},
+  starting: {cls: "", label: "Starting"},
+  waiting: {cls: "warn", label: "Waiting"},
+  waiting_gone: {cls: "bad", label: "Start gone"},
+  gone: {cls: "bad", label: "Process gone"},
+};
+const WAIT_REASONS = {
+  load: "the server is busy", load_above_aim: "the server is busy", load_unknown: "the server's load is unknown",
+  host_memory: "the server is short of memory", memory_pressure: "the server is short of memory",
+  memory_pressure_high: "the server is short of memory", below_memory_floor: "the server is short of memory",
+  pressure_unknown: "the server's memory is unknown", worker_memory_pool: "the workers' memory is used up",
+  does_not_fit: "it does not fit on the server now", write_workers: "all places for writers are taken",
+  test_slots: "all test places are taken", queue_order: "earlier starts go first",
+  subscription_pace: "its subscription is not due yet", subscription: "its subscription has no room",
+  allowance: "its subscription has no room", release_pause: "a release is running", disk: "the disk is full",
+};
+
+// An OpenCode run names the API endpoint it pays through; without one its account is not known.
+const ENDPOINT_ACCOUNTS = {
+  "openai-a": "OpenAI API a", "openai-b": "OpenAI API b", "gemini-a": "Gemini API a", "gemini-b": "Gemini API b",
+};
+
+function waitReason(limits) {
+  const reasons = (Array.isArray(limits) ? limits : [])
+    .map(code => Object.hasOwn(WAIT_REASONS, code) ? WAIT_REASONS[code] : String(code).replaceAll("_", " "));
+  return [...new Set(reasons)].join(", ") || "reason unknown";
+}
+
+const queuedStart = item => item.state === "waiting" || item.state === "waiting_gone";
+
+function runningRow(item, elapsedS) {
+  const state = Object.hasOwn(WORK_STATES, item.state) ? WORK_STATES[item.state] : {cls: "warn", label: "State unknown"};
+  const title = item.private ? "Private work" : item.title;
+  const name = title ? escapeHtml(title)
+    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "No title recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
+  const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
+  const age = typeof item.age_s === "number" && elapsedS !== null ? span(item.age_s + elapsedS) : null;
+  const waits = queuedStart(item);
+  const account = item.agent === "opencode" ? ENDPOINT_ACCOUNTS[item.endpoint] : taskAccountPool(item);
+  const facts = [
+    known(item.project, "project"), known(item.observed_model || item.model, "model"),
+    waits ? "account not recorded yet" : known(account, "account"),
+    waits && !item.server ? "any server" : known(item.server, "server"),
+  ];
+  const depth = Number.isInteger(item.depth) ? Math.min(Math.max(item.depth, 0), 3) : 0;
+  return `<li class="run-row" data-depth="${depth}" data-state="${escapeHtml(item.state)}">`
+    + `<span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
+    + `<span class="run-title">${depth ? '<span class="visually-hidden">Helper: </span>' : ""}${name}`
+    + (waits ? ` <span class="brief-who">(${escapeHtml(waitReason(item.limits))})</span>` : "") + "</span>"
+    + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
+    + `<span class="run-age">${age ? `${waits ? "waits " : ""}${escapeHtml(age)}` : '<span class="warn">time unknown</span>'}</span></li>`;
+}
+
+function renderBriefRunning(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  const items = Array.isArray(section?.items) ? section.items : [];
+  if (st.state === "unknown" || typeof section?.total !== "number") {
+    return `<p class="warn">Unknown who is working: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
+      + sectionMetaFooter(section, st);
+  }
+  const unseen = Array.isArray(section.unseen_servers) ? section.unseen_servers : [];
+  const missing = section.reason === "other_servers_own_tasks_unknown"
+    ? `tasks that ${unseen.join(" and ")} started itself are not known` : plainReason(st.reason) || "some task records could not be read";
+  const notes = st.state === "partial" ? `<p class="warn">Not complete: ${escapeHtml(missing)}.</p>` : "";
+  const others = Array.isArray(section.other_servers) ? section.other_servers : [];
+  const perServer = new Map();
+  for (const item of items) {
+    if (!queuedStart(item) && item.state !== "gone") perServer.set(item.server || "unknown server", (perServer.get(item.server || "unknown server") || 0) + 1);
+  }
+  const where = [...perServer].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, count]) => `${count} on ${name}`).join(", ");
+  const waiting = typeof section.waiting === "number" ? section.waiting : null;
+  const lead = st.state === "stale" ? '<span class="warn">Unknown who is working now. Last seen:</span> ' : st.state === "partial" ? "At least " : "";
+  const count = `<p class="run-count">${lead}<strong>${section.total}</strong> ${section.total === 1 ? "agent" : "agents"} running${where ? `: ${escapeHtml(where)}` : ""}`
+    + `${waiting ? ` · <strong>${waiting}</strong> waiting to start` : waiting === null ? ' · <span class="warn">queue unknown</span>' : ""}</p>`;
+  const elapsedS = briefElapsedSeconds(reading, now);
+  return notes + count
+    + (items.length ? `<ul class="run-list">${items.map(item => runningRow(item, elapsedS)).join("")}</ul>` : "")
+    + (others.length ? `<p class="brief-meta">${escapeHtml(others.join(" and "))} reports no more than the name, state and age of a task it started itself, and none that still waits there.</p>` : "")
+    + sectionMetaFooter(section, st);
 }
 
 function renderBriefBlocked(section, reading = null, now = Date.now()) {
@@ -1015,6 +1106,11 @@ function renderTools(check) {
 function renderChips(brief, reading = null, now = Date.now(), journalState = null) {
   if (!brief) return "";
   const out = [];
+  const run = brief.running?.total;
+  const runSt = reading ? briefSectionState(brief.running, reading, now).state : (brief.running?.state || "unknown");
+  if (typeof run === "number" && (runSt === "fresh" || runSt === "partial")) {
+    out.push(chip("#brief-running", run, runSt === "partial" ? "working, or more" : "working", ""));
+  }
   const blk = brief.blocked?.total;
   const blkSt = reading ? briefSectionState(brief.blocked, reading, now).state : (brief.blocked?.state || "fresh");
   if (typeof blk === "number" && blkSt !== "unknown") {
@@ -1223,7 +1319,7 @@ function feedOwnerWaits(brief, reading) {
 }
 
 const BRIEF_CONTENT_IDS = [
-  "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
+  "brief-running-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
   "brief-machinery-content", "repo-status-content",
 ];
 
@@ -1238,6 +1334,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
   const jState = currentJournalState();
   const deliveredData = mergeDeliveredWithJournal(brief.delivered, briefReading, now, jState);
   const sections = [
+    ["brief-running", brief.running, renderBriefRunning, null],
     ["brief-blocked", brief.blocked, renderBriefBlocked, null],
     ["brief-limits", brief.running_out, renderBriefLimits, null],
     ["brief-pace", brief.pace, renderBriefPace, null],
@@ -1343,7 +1440,7 @@ async function refreshBrief() {
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
-    for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
     if (retryBtn) retryBtn.hidden = true;
@@ -1372,7 +1469,7 @@ async function refreshBrief() {
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
     for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
-    for (const ageId of ["brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
+    for (const ageId of ["brief-running-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
       const ageEl = document.getElementById(ageId);
       if (ageEl) {
         ageEl.textContent = refused ? "Unavailable" : "Unknown";
@@ -1381,7 +1478,7 @@ async function refreshBrief() {
     }
     const chipsEl = document.getElementById("chips");
     if (chipsEl) chipsEl.innerHTML = "";
-    for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
     const statusEl = document.getElementById("last-refresh");
