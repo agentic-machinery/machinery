@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 from lu_machinery.common import git_credentials, test_slots
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
@@ -1818,6 +1819,31 @@ def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatc
     assert peer.call("test_slots")[0] == {"ok": False, "code": "test_slots_unavailable"}
 
 
+def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: a login's content or path leaves the peer, or a malformed reply reads as a good login."""
+    login = tmp_path / ".codex" / "auth.json"
+    login.parent.mkdir()
+    login.write_text(json.dumps({"tokens": {"access_token": "secret-value", "account_id": "secret-person"}}))
+    login.chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", "")
+    reply, _ = peer.call("codex_logins")
+    sub, other = reply["accounts"]
+    assert (sub["account"], sub["code"], type(sub["since"])) == ("sub", "codex_account_login_unreadable", int)
+    assert "secret" not in json.dumps(reply) and str(tmp_path) not in json.dumps(reply)
+
+    hands = SshHands.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
+    assert hands.codex_logins(timeout=1) == [sub, other]
+    for bad in ({"since": "1"}, {"since": True}, {"since": 10**11}, {"account": "someone"}, {"ends_at": "soon"}, {"code": "a b"}, {"path": "/x"}):
+        monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, bad=bad: (
+            {"ok": True, "accounts": [{**sub, **bad}]}, b""))
+        with pytest.raises(pl.HandsReplyLost):
+            hands.codex_logins(timeout=1)
+
+
 def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an SSH call without a liveness bound (#2884), or one that ignores the placement settings."""
     started: list[list[str]] = []
@@ -1831,6 +1857,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
         ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
         ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}), ("test_slots", (), {"timeout": 1}),
+        ("codex_logins", (), {"timeout": 1}),
     ]
     for settings, interval, count in (({}, 15, 3), ({"ssh_alive_interval_s": 7, "ssh_alive_count_max": 2}, 7, 2)):
         started.clear()
@@ -2081,6 +2108,8 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     peer.host = hs.Host(dataclasses.replace(peer.host.settings, repositories={
         ORIGIN: peer.primary, "https://example.invalid/org/gone.git": tmp_path / "gone"}), peer.host.settings_path)
     monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    # The provider's answer has its own tests; here every bound Codex home holds a usable login.
+    monkeypatch.setattr(codex_accounts, "require_usable_codex_login", codex_accounts.codex_account_home)
     hello = peer.host.hello()
     assert hello["repositories"] == [ORIGIN]
     assert hello["models"] == ["m-back", "m-new"]

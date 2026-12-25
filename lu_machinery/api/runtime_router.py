@@ -71,6 +71,7 @@ from .config import MonitorProjects, monitor_projects
 from .model_stats_rows import current_catalog_model_ids
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
+from .occupancy_sanitize import opaque_host_id
 from .opsec_sanitize import sanitize_document, sanitize_text
 from .panel_values import isoformat_z as _isoformat_z
 from .state_helpers import cache_get_stored, cache_read_swr, ctx_cache_scope, swr_route
@@ -3063,6 +3064,8 @@ _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",
     "codex_account_login_expired", "codex_account_login_rejected", "codex_account_login_unreadable",
+    "codex_account_renewal_failed", "codex_account_renewal_unknown", "codex_account_renewal_refused",
+    "codex_account_renewal_late", "codex_account_server_silent",
 }
 _WINDOW_LABELS = frozenset({
     "Weekly", "Session", "Primary", "Secondary", "Tertiary", "primary", "secondary", "tertiary",
@@ -3151,19 +3154,22 @@ def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | Non
 
 def _public_logins(raw: object, ends: object) -> dict[str, Any]:
     snapshot = panel_values.mapping(raw)
-    rows = []
+    rows: dict[str, list[dict[str, Any]]] = {"accounts": [], "servers": []}
     names = {"Claude a": "claude", "Claude b": "claude", "Codex a": "codex", "Codex b": "codex",
              "AGY": "agy", "Grok": "grok"}
-    for row in panel_values.rows(snapshot.get("accounts"), 8):
-        name = panel_values.choice(row.get("account"), names)
-        if name is None:
-            continue
-        rows.append({"account": name, "provider": names[name],
-                     **panel_values.scalars(row, flags=("logged_in", "expiry_reported"), times=("expires_at",)),
-                     "reason_code": panel_values.reason(row.get("error"), _LOGIN_REASON_CODES)})
+    for kind, limit in (("accounts", 8), ("servers", 32)):
+        for row in panel_values.rows(snapshot.get(kind), limit):
+            name, server = panel_values.choice(row.get("account"), names), str(row.get("server"))
+            if name is None:
+                continue
+            shown = {"server": server if opaque_host_id(server) else "another server"} if kind == "servers" else {}
+            rows[kind].append({
+                "account": name, "provider": names[name], **shown,
+                **panel_values.scalars(row, flags=("logged_in", "expiry_reported"), times=("expires_at",)),
+                "reason_code": panel_values.reason(row.get("error"), _LOGIN_REASON_CODES)})
     subscriptions_ends = panel_values.mapping(ends)
     return {"state": panel_values.choice(snapshot.get("state"), {"pending", "ok"}, "unknown"),
-            **panel_values.scalars(snapshot, times=("read_at",)), "accounts": rows,
+            **panel_values.scalars(snapshot, times=("read_at",)), **rows,
             "subscriptions": {"ends": {key: panel_values.scalars(panel_values.mapping(value),
                                                                           flags=("ended",), times=("ends_on",))
                                         for key, value in panel_values.mapping(subscriptions_ends.get("ends")).items()

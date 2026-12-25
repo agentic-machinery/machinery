@@ -124,11 +124,22 @@ nothing, and a stop timeout of at least six minutes.
   killed one left.
 - **Unknown outcome.** If the key was sent and no new login came back, the key may be spent. It is not sent again until
   the last day of the login, because a second use could end the login that still works.
-- **Exit code.** The command ends with 1, and so the unit fails, when a renewal failed or has an unknown outcome, when it
-  is a day late, or when a login has ended, is missing, damaged or refused. An outage alone is no error in the first day.
-  The output names each account with its end, the state of the login (`code`) and of the renewal (`renewal`).
+- **Exit code.** The command ends with 1, and so the unit fails, only for a fault that the alarm below cannot see: a
+  renewal that could not start. The output names each account with its end, the state of the login (`code`) and of the
+  renewal (`renewal`).
+- **One round.** About every ten minutes main's Monitor checks its own logins and then asks each placement server for the
+  state of its logins (`codex_logins`: labels, dates and codes). These answers feed the alarm, the page and the first line.
+- **Alarm.** `claude-cto` gets one message per account, server and problem, with the time it began: at once, or after 30
+  minutes when a check or a whole server gives no answer. A login that breaks again is a new message, and a message that
+  could not be sent is sent later. When nothing tells since when (a missing login, a silent server, a full disk), a
+  restart of the Monitor repeats the message. In legacy mode, which is for tests, the Monitor asks only when
+  `/api/runtime/logins` is read.
+- **Placement.** A server offers a Codex subscription only while its login has not ended and the provider accepted it
+  when it last answered. It reads the kept answer and never waits for the provider. An outage takes no account out. A new
+  sign-in is offered after the next check, so within ten minutes. An updated server needs its first check too: until then
+  it offers no Codex subscription.
 - **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew. Main's
-  Monitor does it about every ten minutes for main's own logins, and the command above for those of its server. Checks and
+  Monitor and the command above do it about every ten minutes. Checks and
   renewals of one login take turns. The answer is kept in `.login-proof.json` beside the login and counts only for exactly
   that file. Codex runs on a copy of the login in a new private folder `.login-check-*`, also there, without the settings
   of that home. The folder is removed right after the check.
@@ -136,7 +147,8 @@ nothing, and a stop timeout of at least six minutes.
   before it wrote its record, leaves its folder. It can be deleted by hand while the login works.
 - **Page.** A login is signed in only when the provider accepted it. An ended one, a missing one and one that the
   provider refused (401 or 403) are signed out. A check without an answer (network, time limit) is "unknown". Every
-  login shows the end that it names itself, also after that end.
+  login shows the end that it names itself, also after that end. When there are other servers, each has its own line. A
+  login that only a person can repair also leads the Monitor's brief.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -144,10 +156,13 @@ nothing, and a stop timeout of at least six minutes.
 | `codex_account_login_rejected` | The provider refuses the login | Sign in again |
 | `codex_account_not_logged_in` | There is no login file | Sign in |
 | `codex_account_login_unreadable` | The login file is damaged, or not private | Compare its owner and mode (`0600`), then sign in again |
-| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing, or the disk is full | Fix the cause |
+| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing. Or the disk is full, and an acceptance could not be kept | Fix the cause |
 | `codex_account_renewal_failed` | The renewal could not start, or its record or folder cannot be read | Check the disk and the rights of `.login-renewal.json` and the folder it names, then run the command again. If the record is damaged, sign in again and delete it |
 | `codex_account_renewal_unknown` | The key was sent and no new login came back | Sign in again before the login ends. Until then it still works |
 | `codex_account_renewal_refused` | The new login does not have the shape of the old one | It stays in the folder that `.login-renewal.json` names. Compare the field names, then sign in again |
+| `codex_account_renewal_late` | The login has less than six days left and was not renewed | Check the timer, run the command once |
+| `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
+| `codex_account_server_silent` | Main gets no answer about the logins of that server | Check that the server is up and has the same release as main |
 | `codex_account_renewal_busy` | The Codex of a killed renewal still runs | Nothing: the next run goes on |
 
 A new sign-in clears the state. Sign in under the login's lock, so that no renewal overlaps, and run the command above

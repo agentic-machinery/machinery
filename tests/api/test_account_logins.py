@@ -7,13 +7,14 @@ import sys
 import threading
 import time
 from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from lu_machinery.api import account_logins, runtime_router
+from lu_machinery.dispatcher import placement
 
 
 def _completed(stdout: bytes = b"", returncode: int = 0) -> tuple[int, bytes]:
@@ -101,12 +102,172 @@ def test_codex_row_follows_the_provider_and_shows_the_real_end(monkeypatch):
     end = "2030-01-02T03:04:05Z"
     for code, logged_in in ((None, True), ("codex_account_login_expired", False), ("codex_account_login_rejected", False),
                             ("codex_account_not_logged_in", False), ("codex_account_login_unverified", None),
-                            ("codex_account_unbound", None)):
-        monkeypatch.setattr(account_logins, "login_report", lambda label, code=code: [
-            {"account": label, "ends_at": end, "code": code}, {"account": label, "ends_at": end, "code": "a_lesser_problem"}])
-        shown = runtime_router._public_logins({"accounts": [account_logins._codex_row("b-sub")]}, {})["accounts"][0]
+                            ("codex_account_unbound", None), ("codex_account_renewal_unknown", True),
+                            ("codex_account_renewal_refused", True), ("codex_account_renewal_failed", True),
+                            ("codex_account_renewal_late", True)):
+        row = account_logins._codex_row({"account": "b-sub", "ends_at": end, "code": code})
+        shown = runtime_router._public_logins({"accounts": [row]}, {})["accounts"][0]
         assert shown == {"account": "Codex b", "provider": "codex", "logged_in": logged_in, "expires_at": end,
                          "expiry_reported": True, "reason_code": code}
+
+
+REJECTED, UNANSWERED = "codex_account_login_rejected", "codex_account_login_unverified"
+END = "2030-01-02T03:04:05Z"
+
+
+def _login(code=None, since=None, account="b-sub", ends_at=END):
+    return {"account": account, "ends_at": ends_at, "code": code, "since": since}
+
+
+@pytest.fixture
+def fleet(monkeypatch):
+    """Whole refreshes with invented answers: ``logins`` are main's by account, ``servers`` those of each server or
+    ``None``, ``sent`` what Fleet Comms took, ``run(minutes)`` a refresh that much later."""
+    state = SimpleNamespace(logins={"sub": [_login(account="sub")], "b-sub": [_login()]}, servers={}, sent=[], takes=True, now=1.8e9)
+
+    def answers(server, timeout):
+        if state.servers[server] is None:
+            raise placement.HandsUnreachable("peer")
+        return state.servers[server]
+
+    def publish(argv, **options):
+        if state.takes:
+            state.sent.append((argv[argv.index("--idempotency-key") + 1], options["input"]))
+        return SimpleNamespace(returncode=0 if state.takes else 1)
+
+    def run(minutes=10):
+        state.now += minutes * 60
+        account_logins._refresh()
+        return len(state.sent)
+
+    monkeypatch.setattr(account_logins, "login_report", lambda label: state.logins[label])
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": f"Claude {label}"})
+    monkeypatch.setattr(account_logins, "_native_row", lambda name, *_: {"account": name})
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(
+        servers=state.servers, hands=lambda server: SimpleNamespace(codex_logins=lambda *, timeout: answers(server, timeout))))
+    monkeypatch.setattr(account_logins, "subprocess", SimpleNamespace(run=publish, SubprocessError=OSError))
+    monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
+    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", [])):
+        monkeypatch.setattr(account_logins, name, empty)
+    state.run = run
+    state.shown = lambda: [(row["server"], row["account"], row["logged_in"], row.get("expires_at"), row["reason_code"])
+                           for row in runtime_router._public_logins(account_logins._snapshot, {})["servers"]]
+    return state
+
+
+def test_one_broken_login_is_one_message_that_names_account_and_server(fleet):
+    """Defect class: a broken login on main or on a server that cannot send stays silent, or floods the inbox."""
+    fleet.servers.update({"peer-w": [_login(account="sub"), _login()], "peer-x": [_login(account="sub"), _login(REJECTED, 7)]})
+    assert [fleet.run() for _ in range(2)] == [1, 1]
+    assert all(part in fleet.sent[0][1] for part in ("Codex b on server peer-x", REJECTED, END))
+    fleet.logins["sub"] = [_login("codex_account_login_expired", 8, "sub")]
+    assert [fleet.run() for _ in range(2)] == [2, 2] and "Codex a on server main" in fleet.sent[1][1]
+    account_logins._problems.clear()  # the Monitor starts again
+    fleet.run()
+    assert len({key for key, _ in fleet.sent}) == 2  # Fleet Comms takes a key once
+
+
+@pytest.mark.parametrize(("again", "sent"), [
+    ([_login(REJECTED, 9)], 2),  # it worked in between, and only the server saw that
+    ([_login(REJECTED, None)], 1),  # the answer could not be kept, so its time is unknown
+    ([_login("codex_account_login_expired", 7)], 2)])
+def test_another_break_is_another_message(fleet, again, sent):
+    """Defect class: the second break of a login is taken for the first one, or one break for two."""
+    fleet.servers["peer-x"] = [_login(REJECTED, 7)]
+    fleet.run()
+    fleet.servers["peer-x"] = again
+    assert fleet.run() == sent and len({key for key, _ in fleet.sent}) == sent
+
+
+def test_a_login_that_goes_missing_twice_is_two_messages(fleet):
+    """Defect class: without a file there is nothing that tells two losses apart, so the second one is silent."""
+    for losses in (1, 2):
+        fleet.logins["b-sub"] = [_login("codex_account_not_logged_in", ends_at=None)]
+        assert [fleet.run() for _ in range(2)] == [losses, losses]
+        fleet.logins["b-sub"] = [_login()]
+        fleet.run()
+    assert len({key for key, _ in fleet.sent}) == 2
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_only_a_long_outage_is_a_message(fleet, known):
+    """Defect class: a short outage of a check or of a server is an alarm, or a long one stays silent because its clock
+    starts again at every question."""
+    fleet.servers["peer-w"] = [_login()]
+    fleet.run()
+    for sent in (1, 2):
+        fleet.servers["peer-w"] = [_login(UNANSWERED, int(fleet.now) + 60 if known else None)]
+        assert [fleet.run(minutes) for minutes in (1, 28, 3, 20)] == [sent - 1, sent - 1, sent, sent]
+        fleet.servers["peer-w"] = [_login()]
+        fleet.run()
+    for sent in (3, 4):
+        fleet.servers["peer-w"] = None
+        assert [fleet.run(minutes) for minutes in (1, 28, 3, 20)] == [sent - 1, sent - 1, sent, sent]
+        assert "server peer-w" in fleet.sent[-1][1] and "codex_account_server_silent" in fleet.sent[-1][1]
+        fleet.servers["peer-w"] = [_login()]
+        fleet.run()
+    assert len({key for key, _ in fleet.sent}) == 4
+
+
+def test_a_silent_server_does_not_end_what_it_said_before(fleet):
+    """Defect class: a server without an answer looks repaired, so its broken login is told again after it is back."""
+    for answer in ([_login("codex_account_not_logged_in")], None, [_login("codex_account_not_logged_in")]):
+        fleet.servers["peer-w"] = answer
+        assert fleet.run() == 1
+
+
+def test_a_message_that_was_not_taken_is_sent_later(fleet):
+    """Defect class: one failed message, and nobody ever hears of the broken login, above all if it works again soon."""
+    fleet.takes, fleet.logins["b-sub"] = False, [_login(REJECTED, 7)]
+    fleet.run()
+    fleet.logins["b-sub"], fleet.takes = [_login()], True
+    assert [fleet.run() for _ in range(2)] == [1, 1] and REJECTED in fleet.sent[0][1]
+
+
+def test_a_missing_account_is_a_problem_only_where_it_was(fleet):
+    """Defect class: a server that never had an account raises an alarm and shows it, or one that lost it does neither."""
+    gone = [_login("codex_account_unbound", ends_at=None)]
+    fleet.servers.update({"peer-w": gone, "peer-x": [_login()]})
+    fleet.logins["b-sub"] = [_login("codex_account_binding_missing", ends_at=None)]
+    assert fleet.run() == 0 and [row[0] for row in fleet.shown()] == ["peer-x"]
+    fleet.servers["peer-x"] = gone
+    assert fleet.run() == 1 and "Codex b on server peer-x" in fleet.sent[0][1]
+    assert fleet.shown() == [("peer-x", "Codex b", None, None, "codex_account_unbound")]
+
+
+def test_the_page_shows_every_server_with_its_own_state(fleet):
+    """Defect class: the page shows main's login for every server, hides a server that went silent, lets a lesser problem
+    cover a graver one, or publishes an unsafe server name."""
+    assert account_logins.needed_sign_ins() is None  # nobody has asked yet
+    fleet.servers.update({"peer-w": [_login(account="sub"), _login(REJECTED, 7), _login(UNANSWERED, 8)],
+                          "10.0.0.7": [_login("codex_account_renewal_late", 7)]})
+    fleet.run()
+    assert fleet.shown() == [("peer-w", "Codex a", True, END, None), ("peer-w", "Codex b", False, END, REJECTED),
+                             ("another server", "Codex b", True, END, "codex_account_renewal_late")]
+    fleet.servers.update({"peer-w": None, "10.0.0.7": [_login()]})
+    fleet.run()
+    assert fleet.shown() == [("peer-w", name, None, None, "codex_account_server_silent") for name in ("Codex a", "Codex b")] + [
+        ("another server", "Codex b", True, END, None)]
+
+
+def test_only_what_a_person_repairs_is_a_needed_sign_in(fleet):
+    """Defect class: a repaired login stays on the Monitor's first line, or a fault that repairs itself gets there."""
+    needed = {REJECTED: 1, "codex_account_login_expired": 1, "codex_account_not_logged_in": 1, "codex_account_renewal_unknown": 1,
+              "codex_account_renewal_refused": 1, None: 0, UNANSWERED: 0, "codex_account_renewal_failed": 0,
+              "codex_account_renewal_late": 0}
+    for code, count in needed.items():
+        fleet.servers["peer-x"], fleet.logins["sub"] = [_login(code, 7)], [_login(code, 7, "sub")]
+        fleet.run()
+        asked_at, rows = account_logins.needed_sign_ins()
+        assert [(row["server"], row["account"]) for row in rows] == [("main", "Codex a"), ("peer-x", "Codex b")] * count
+        assert abs((datetime.now(UTC) - asked_at).total_seconds()) < 60
+
+
+def test_a_check_that_hangs_on_main_is_an_outage(fleet, monkeypatch):
+    """Defect class: a check that never ends leaves no row, and no row reads as no problem."""
+    monkeypatch.setattr(account_logins, "login_report", lambda label: (_ for _ in ()).throw(RuntimeError) if label == "sub" else [_login()])
+    fleet.run()
+    assert fleet.run(31) == 1 and "Codex a on server main" in fleet.sent[0][1] and UNANSWERED in fleet.sent[0][1]
 
 
 def test_probe_output_over_the_cap_is_unknown_and_not_kept(tmp_path, monkeypatch):
