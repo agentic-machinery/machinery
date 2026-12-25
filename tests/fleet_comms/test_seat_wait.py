@@ -426,6 +426,51 @@ def test_urgent_mail_wakes_during_15s_delay_and_next_wait_finishes_ack(
     assert _delivery_row(plane, routine.delivery_ids[0])["state"] == "acknowledged"
 
 
+def test_overlapping_seat_waits_neither_replay_nor_lose_worker_ends(isolated_env, monkeypatch):
+    """A stale unlocked scan must not claim the same endings twice or forget the next worker."""
+    plane, tasks, _ = isolated_env
+    for name in ("a", "b", "c"):
+        _write_task(tasks, f"cto-{name}", run_nonce=name * 32)
+    clock = FakeClock()
+    waits = []
+
+    def wait(timeout=0.0):
+        payload, ok = run_seat_wait(
+            recipient="claude-cto", timeout=timeout, watch_cto_tasks=True, root=plane, tasks_dir=tasks,
+            clock=clock.monotonic, sleep_fn=finish_workers, utc_now=clock.utc_now,
+        )
+        assert ok, payload
+        waits.append(payload)
+
+    def finish_workers(seconds):
+        clock.sleep(seconds)
+        _write_task(tasks, "cto-a", status="done", run_nonce="a" * 32)
+        _write_task(tasks, "cto-b", status="failed", run_nonce="b" * 32)
+        monkeypatch.setattr(seat_wait, "_read_strict_task_file", read_during_overlap)
+
+    read = seat_wait._read_strict_task_file
+
+    def read_during_overlap(path):
+        result = read(path)
+        # Complete a second wait after the first took its snapshot but before it commits.
+        monkeypatch.setattr(seat_wait, "_read_strict_task_file", read)
+        wait()
+        return result
+
+    wait(timeout=0.1)
+    assert [p["event"] for p in waits] == ["workers", "timeout"]
+    assert waits[0]["workers"] == [
+        {"task_id": "cto-a", "run_nonce": "a" * 32, "status": "done"},
+        {"task_id": "cto-b", "run_nonce": "b" * 32, "status": "failed"},
+    ]
+
+    _write_task(tasks, "cto-c", status="done", run_nonce="c" * 32)
+    wait()
+    assert waits[-1]["workers"] == [{"task_id": "cto-c", "run_nonce": "c" * 32, "status": "done"}]
+    wait()
+    assert waits[-1]["event"] == "timeout"
+
+
 def test_f1_worker_ending_between_two_waits_is_reported_on_next_wait(
     isolated_env: tuple[Path, Path, Path],
 ) -> None:

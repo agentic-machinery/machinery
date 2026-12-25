@@ -38,6 +38,7 @@ from lu_machinery.review.model_catalog import (
     cursor_pinned_models,
     effort_refusal,
     is_cursor_auto_selector,
+    load_current_model_catalog,
     load_model_catalog,
     mode_refusal,
     retired_model_refusal,
@@ -181,6 +182,33 @@ def _normalize_native_claude_alias(agent: str, model: str, catalog: dict[str, An
     return resolved
 
 
+def check_coordinator_model(agent: str, model: str) -> None:
+    """Authorize a new turn at stream entry, before the general workspace-write checks."""
+    catalog = load_current_model_catalog()
+    seat = catalog["orchestrator_seats"].get(agent, {}).get("model_id")
+    family = catalog["models"].get(seat, {}).get("family")
+    transport = "agy" if agent == "agy" else f"native_{agent}"
+    identity = canonical_model_id(_normalize_native_claude_alias(agent, model, catalog), catalog)
+    eligible = []
+    for name, spec in catalog["models"].items():
+        # Unlike automatic driver selection, explicit dispatch pins can use a fallback model.
+        if (spec["family"] != family or transport not in spec["transports"]
+                or spec["lifecycle"] not in {"active", "fallback"}):
+            continue
+        # AGY also certifies one launcher selector without granting its other variants the role.
+        has_role = "orchestration" in spec["roles"]
+        if not has_role and not (agent == "agy" and name == seat):
+            continue
+        selector = spec.get("routing_wire_ids", {}).get(transport, name)
+        if identity == name and (has_role or model in (name, selector)):
+            return
+        eligible.append(selector)
+    raise ValueError(
+        f"orchestrator_model_refused: {model!r} cannot coordinate for {agent}. "
+        f"Eligible models: {', '.join(sorted(eligible)) or 'none'}"
+    )
+
+
 _REPEATABLE_SELECTORS = frozenset({"subject_seat", "subject_family", "review_subject_seats", "review_subject_families"})
 
 
@@ -235,7 +263,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     if refusal := mode_refusal(identity, mode, catalog):
         raise ValueError(refusal)
     if not red_team_only:
-        # Review typing is the one dispatch role admission infers: every review flag, --risk,
+        # Coordinator roles are checked at turn entry. Infer review from every review flag, --risk,
         # --review-mode, --language-lane, the subject selectors and a review research role.
         # Provider re-checks read the task's str()-serialized options, where an unused repeatable
         # selector (--subject-seat, --subject-family) arrives as "[]"; that empty selector must not

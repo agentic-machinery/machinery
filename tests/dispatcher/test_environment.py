@@ -36,6 +36,7 @@ def test_overflow_epics_cannot_admit_a_second_driver_on_the_anchor_lane(tmp_path
     """Each lane has one lease key, even when its first epic is not the smallest."""
     from lu_machinery.dispatcher import cli, ownership
     from lu_machinery.orchestration.issue_stream_audit import load_registry
+    from lu_machinery.review.model_catalog import routing_model
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     for name in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "SESSION_SEAT", "SESSION_EPIC"):
@@ -43,7 +44,8 @@ def test_overflow_epics_cannot_admit_a_second_driver_on_the_anchor_lane(tmp_path
 
     def entry(stream):
         args = cli.build_parser().parse_args([
-            "dispatch", "--agent", "codex", "--model", "stub", "--mode", "orchestrator", "--stream", stream,
+            "dispatch", "--agent", "codex", "--model", routing_model("orchestrator_seats", "codex"),
+            "--mode", "orchestrator", "--stream", stream,
             "--initiator", "claude-cto", "--task-id", "turn-anchor", "--dry-run",
         ])
         return cli._orchestrator_entry(args, "codex", requested=True)
