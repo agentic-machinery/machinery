@@ -1450,7 +1450,7 @@ def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:
 
     Monitor's ``pools`` row is the one source for each account, and :func:`~lu_machinery.dispatcher.pool_pace.line` the
     one measure, as for work that waits on an account: a plan's deadline moves the line, and nothing holds a pool in its
-    last day. An unknown or old reading and a week that has reset have no line, so they never count as spent.
+    last day. An old snapshot and a week that has reset say nothing, not even about a plan's hold.
     """
     from lu_machinery.dispatcher import pool_pace
 
@@ -1459,14 +1459,21 @@ def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:
     row = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
     if snapshot is None or not isinstance(row, Mapping):
         return False
-    if credit_lane.plan_closed({"pool_pace": row}):
-        return True
     now, diagnostics = datetime.now(UTC), snapshot.get("diagnostics")
     fresh, _ = credit_lane.snapshot_freshness(diagnostics if isinstance(diagnostics, Mapping) else None)
-    if fresh != credit_lane.FRESH or row.get("stale") is not False or not pool_pace.is_current(snapshot, now):
+    reset = pool_pace._moment(row.get("weekly_resets_at"))
+    if fresh != credit_lane.FRESH or not pool_pace.is_current(snapshot, now) or (reset is not None and reset <= now):
         return False
-    line = pool_pace.line(row, now)
-    return line["starts_at"] is not None or line.get("used_pct", 0.0) >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
+    if credit_lane.plan_closed({"pool_pace": row}):
+        return True
+    used = pool_pace._used(row)
+    if row.get("stale") is not False or row.get("status") == "unknown" or used is None:
+        return False
+    if used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT:
+        return True
+    if reset is not None and row.get("window_started_at") is None:  # Monitor names no start on a host with one account
+        row = {**row, "window_started_at": (reset - timedelta(days=7)).isoformat()}
+    return pool_pace.line(row, now)["starts_at"] is not None
 
 
 def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverInputs) -> bool:
