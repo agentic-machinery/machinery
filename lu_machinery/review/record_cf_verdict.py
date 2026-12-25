@@ -4659,6 +4659,32 @@ def _published_cursor_grok_model(
     return model
 
 
+def _recover_blocking_publication(
+    task_root: Path, task_id: str, repository: str, number: int, reviewed: str, started: str, started_floor: datetime,
+) -> None:
+    """Repair the gap between a verified PR post and a failed local append, even after a fix push."""
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.common.github_client import GitHubRateLimited
+
+    target = resolve_payload_fleet_repo(repository, repos=load_fleet_repos())
+    adapter = GitHubAdapter(Path.cwd())
+    try:
+        login = adapter.identity()
+        comments = adapter.comments(target.active_github, number)
+    except (SweepError, GitHubRateLimited) as exc:
+        raise RecordError(f"blocking verdict lookup failed: {type(exc).__name__}") from exc
+    entries, _, _ = _pr_verdict_entries(
+        comments, login, repository=target.repo.github, number=number, selector=target.selector_receipt(),
+    )
+    for entry, run in entries:
+        if (run == started and entry["task_id"] == task_id and entry["head"] == reviewed
+                and entry["verdict"] in REJECTED
+                and (posted := model_stats_rows.timestamp(entry["published_at"])) is not None
+                and posted >= started_floor):
+            _write_ledger(model_stats_rows.record_publications, task_root.parent, [entry])
+            return
+
+
 def record_finding_outcome(
     task_id: str, *, pr_number: int, finding_id: str | None, label: str, evidence: str | None,
     finding_class: str | None = None,
@@ -4721,13 +4747,20 @@ def record_finding_outcome(
         allowed_finding_ids = set(required) if required is not None else (blocking or frozenset())
         if finding_id is not None and finding_id not in allowed_finding_ids:
             raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
-        published = [
-            entry for entry in model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
-            if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] in REJECTED
-            and same_repository(entry["repository"], repository)
-            and (pub_at := model_stats_rows.timestamp(entry["published_at"])) is not None
-            and pub_at >= started_floor
-        ]
+        def publications() -> list[dict[str, Any]]:
+            return [
+                entry for entry in model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
+                if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] in REJECTED
+                and same_repository(entry["repository"], repository)
+                and (pub_at := model_stats_rows.timestamp(entry["published_at"])) is not None
+                and pub_at >= started_floor
+            ]
+
+        published = publications()
+        if not published and required is not None:
+            # Only the recorder's pre-post requirement justifies a lookup. It never proves publication.
+            _recover_blocking_publication(task_root, task_id, repository, pr_number, reviewed, started, started_floor)
+            published = publications()
     except FleetRepoError as exc:
         raise RecordError(f"fleet repository registry unavailable: {exc}") from None
     except OSError as exc:
