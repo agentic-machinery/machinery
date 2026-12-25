@@ -238,6 +238,18 @@ def _fresh_sub_lane(
     return record
 
 
+def test_null_health_on_ineligible_lane_keeps_other_lane_ranked():
+    agents = {
+        "claude": {"eligible": False, "health": None},
+        "codex": _fresh_sub_lane(remaining_pct=92.0, hours_to_reset=156.0, burn_pct_per_hour=0.4),
+    }
+    report = capacity_pick.build_report({"agents": agents}, reset_reserve=unavailable_reserve(), now=_PACE_NOW)
+    picks = {row["lane"]: row for row in report["pick_order"]}
+    assert picks["claude"]["pick"] == "AVOID"
+    assert "ineligible" in picks["claude"]["notes"]
+    assert picks["codex"]["pick"] == 1
+
+
 def test_pace_order_24pct_35h_outranks_92pct_6_5d_at_equal_burn():
     """Defect class (#1120 AC-01): 24% left / 35 h must outrank 92% left / 6.5 d at equal burn and fit."""
     agents = {

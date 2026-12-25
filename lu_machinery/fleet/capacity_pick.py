@@ -480,12 +480,14 @@ def build_lane_rows(
             notes.append(f"health unknown ({facts.health_basis})")
         if avoid:
             notes.append("AVOID")
-            health_info = info.get("health") if isinstance(info.get("health"), dict) else {}
+            health_info = info.get("health")
+            if not isinstance(health_info, dict):
+                health_info = {}
             if health_info.get("healthy") is False:
                 last_error = str(health_info.get("last_error") or "").strip()
                 notes.append(f"unhealthy: {last_error}" if last_error else "unhealthy lane")
             if info.get("eligible") is False:
-                notes.append(str(info.get("health", {}).get("failure_code") or "ineligible"))
+                notes.append(str(health_info.get("failure_code") or "ineligible"))
             if info.get("login_state") == "NEED_LOGIN" or info.get("probe_state") == "NEED_LOGIN":
                 notes.append("NEED_LOGIN")
             if retired_target:

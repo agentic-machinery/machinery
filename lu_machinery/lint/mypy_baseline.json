@@ -1048,21 +1048,6 @@
       "message": "Incompatible return value type (got \"Connection\", expected \"None | SQLiteConnection\")"
     },
     {
-      "path": "lu_machinery/api/session_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_recent_handoff_paths\" has incompatible type \"None | Path\"; expected \"Path\""
-    },
-    {
-      "path": "lu_machinery/api/session_router.py",
-      "code": "arg-type",
-      "message": "Argument 2 to \"_read_session_file\" has incompatible type \"None | Path\"; expected \"Path | str\""
-    },
-    {
-      "path": "lu_machinery/api/session_router.py",
-      "code": "arg-type",
-      "message": "Argument 2 to \"_resolve_session_path\" has incompatible type \"None | Path\"; expected \"Path\""
-    },
-    {
       "path": "lu_machinery/api/state_helpers.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"T\""
@@ -1910,11 +1895,6 @@
     {
       "path": "lu_machinery/ci/pr_affected_tests.py",
       "code": "arg-type",
-      "message": "Argument 1 to \"isfinite\" has incompatible type \"Any | None\"; expected \"SupportsFloat | SupportsIndex\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_affected_tests.py",
-      "code": "arg-type",
       "message": "Argument 2 to \"next\" has incompatible type \"None\"; expected \"list[stmt]\""
     },
     {
@@ -1931,11 +1911,6 @@
       "path": "lu_machinery/ci/pr_affected_tests.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"float\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_affected_tests.py",
-      "code": "operator",
-      "message": "Unsupported operand types for > (\"int\" and \"None\")"
     },
     {
       "path": "lu_machinery/ci/pr_size_warning.py",
@@ -2931,16 +2906,6 @@
       "path": "lu_machinery/fleet/capacity_pick.py",
       "code": "dict-item",
       "message": "Unpacked dict entry 0 has incompatible type \"Any | None | dict[Any, Any]\"; expected \"SupportsKeysAndGetItem[Any, Any]\""
-    },
-    {
-      "path": "lu_machinery/fleet/capacity_pick.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
-    },
-    {
-      "path": "lu_machinery/fleet/capacity_pick.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
     },
     {
       "path": "lu_machinery/fleet/capacity_pick.py",
@@ -5198,11 +5163,6 @@
       "message": "Returning Any from function declared to return \"str\""
     },
     {
-      "path": "lu_machinery/orchestration/sources_watchdog.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"float\" has incompatible type \"Any | None\"; expected \"Buffer | SupportsFloat | SupportsIndex | str\""
-    },
-    {
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"bool\""
@@ -5839,11 +5799,6 @@
     },
     {
       "path": "lu_machinery/review/isolation.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"float\" has incompatible type \"Any | None | float\"; expected \"Buffer | SupportsFloat | SupportsIndex | str\""
-    },
-    {
-      "path": "lu_machinery/review/isolation.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Path | str\", variable has type \"str\")"
     },
@@ -5861,16 +5816,6 @@
       "path": "lu_machinery/review/isolation.py",
       "code": "index",
       "message": "Value of type \"None | dict[str, Any]\" is not indexable"
-    },
-    {
-      "path": "lu_machinery/review/isolation.py",
-      "code": "operator",
-      "message": "Unsupported operand types for > (\"float\" and \"None\")"
-    },
-    {
-      "path": "lu_machinery/review/isolation.py",
-      "code": "operator",
-      "message": "Unsupported operand types for > (\"float\" and \"None\")"
     },
     {
       "path": "lu_machinery/review/isolation.py",

@@ -205,8 +205,8 @@ def _recent_handoff_paths(project_root: Path) -> list[str]:
 
 
 def _assemble_session(
-    agent: str = DEFAULT_SESSION_AGENT,
-    project_root: Path | None = None,
+    agent: str,
+    project_root: Path,
 ) -> tuple[str, dict, str]:
     """Return (markdown, sections_dict, sha256_hex) for the session view."""
     root = project_root

@@ -657,6 +657,15 @@ def _selection_edges(targets: set[str], deleted: set[str], base: str) -> list[tu
     return edges
 
 
+def _valid_duration(value: object) -> bool:
+    if type(value) is not int and type(value) is not float:
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
 def _shard_selection_fits(selected: set[str], durations: dict[str, float], default: float) -> bool:
     """Whether `selected` fits in the PR shard cap, using the partition's own cost and assign."""
     from lu_machinery.ci.split_tests import assign
@@ -664,7 +673,7 @@ def _shard_selection_fits(selected: set[str], durations: dict[str, float], defau
     budget = SAFE_SECONDS + EXTRA_DEPENDENCY_SECONDS
     available = budget - PR_SHARD_SETUP_SECONDS
     costs = {path: durations.get(path, default) for path in selected}
-    if any(type(value) not in {int, float} or not math.isfinite(value) or value < 0 for value in costs.values()):
+    if any(not _valid_duration(value) for value in costs.values()):
         return False
     files = sorted(path for path in selected if "::" not in path or guard_file(path) not in selected)
     if any(costs[path] > available for path in files):
@@ -912,7 +921,7 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
     unknown = [p for p in selected if p not in durations and "::" not in p]
     for p in selected:
         value = durations.get(p)
-        if p not in unknown and "::" not in p and (type(value) not in {int, float} or not math.isfinite(value) or value < 0):
+        if p not in unknown and "::" not in p and not _valid_duration(value):
             raise ValueError("invalid recorded duration")
     # An unrecorded file (e.g. new in this PR) is costed conservatively at the
     # 95th percentile of recorded durations, so an unrecorded file does not
@@ -920,7 +929,7 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
     # 95% of test files finish in under ~53 s (mean ~14 s, median ~1.05 s).
     # A small PR with 1-2 new tests still runs under the safe budget; heavier
     # unrecorded sets defer to merge-group CI under the safe-budget rule.
-    recorded = [v for v in durations.values() if type(v) in {int, float} and math.isfinite(v) and v >= 0]
+    recorded = [v for v in durations.values() if _valid_duration(v)]
     default = (
         statistics.quantiles(recorded, n=20)[18]
         if len(recorded) >= 2
@@ -985,7 +994,7 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
     unknown += [p for p in dependencies if p not in durations]
     for p in dependencies:
         value = durations.get(p, default)
-        if type(value) not in {int, float} or not math.isfinite(value) or value < 0:
+        if not _valid_duration(value):
             raise ValueError("invalid recorded duration")
     budget = 60 + sum(cost(p, run) for p in run)
     fill_limit = min(budget + (CAP_SECONDS - budget) * FILL_SHARE, SAFE_SECONDS)
@@ -1099,7 +1108,7 @@ def partition_pr_tests(
     available = budget - PR_SHARD_SETUP_SECONDS
     selected = set(record["run_files"]) | executed | mandatory
     costs = {path: durations.get(path, default) for path in selected}
-    if any(type(value) not in {int, float} or not math.isfinite(value) or value < 0 for value in costs.values()):
+    if any(not _valid_duration(value) for value in costs.values()):
         raise ValueError("invalid recorded PR shard duration")
     oversized = {
         path: durations[path] for path in selected | set(record["deferred_files"])
