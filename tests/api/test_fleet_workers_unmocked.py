@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import errno
+import fcntl
+import hashlib
 import json
 import os
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -497,7 +503,8 @@ def work_store(tmp_path: Path, monkeypatch):
         (tasks / f"{task_id}.json").write_text(json.dumps({
             "task_id": task_id, "schema_version": 2, "agent": "claude", "model": "claude-opus-5-6", "claude_account": "a",
             "status": "running", "pid": os.getpid(), "run_nonce": task_id, "repo": public, "server": "main",
-            "started_at": f"2026-12-25T00:{minute:02}:00+00:00", **fields,
+            "started_at": f"2026-12-25T00:{minute:02}:00+00:00",
+            "prompt_sha256": hashlib.sha256((brief or "").encode()).hexdigest(), **fields,
         }), encoding="utf-8")
         if brief is not None:
             (tasks / f"{task_id}.prompt").write_text(brief, encoding="utf-8")
@@ -550,7 +557,7 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
                  (workers_collect._short_id(long_id), 60))
 
     with _snapshot_client(work_store.ctx) as running:
-        stored = fleet_workers_router.stored_running_work(work_store.ctx)
+        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.RUNNING_WORK)
         public_text = running.get("/api/fleet/workers/v1").text
     assert stored is not None
     work = stored[0]
@@ -577,6 +584,276 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     assert (rows["second"]["codex_account"], rows["secret"]["endpoint"]) == (None, "openai-b")
     for title in ("Repair the queue", "Rotate the vault", "Lost work"):
         assert title not in public_text
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_ended_work_has_one_row_for_each_task_with_the_recorded_code(work_store, collector: bool) -> None:
+    """Defect class: a failure is missing or shown without the code that the dispatcher recorded, the text of an error
+    (a file name, a program's words) is shown, an old, running or private task is told as a fresh result, or a stop on
+    request or a hand-over counts as a failure."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    now = datetime.now(UTC)
+
+    def end(task_id: str, hours: float, status: str, brief: str | None = None, **fields: object) -> None:
+        work_store.add(task_id, 1, brief, status=status, finished_at=(now - timedelta(hours=hours)).isoformat(), **fields)
+
+    end("good", 1, "done", "# Repair the queue\n")
+    end("halted", 1.5, "cancelled", "# Sort the shelves\n")
+    end("secret", 1.7, "done", "# Rotate the vault\n", repo=work_store.hidden)
+    end("handed-over", 1.8, "no_deliverable", "# Lead the work\n", no_deliverable_reason="orchestrator_handoff: turn handed off",
+        orchestrator={"stream": "epic:1"}, orphaned_child_tasks=["busy"])
+    end("again", 2, "failed", "# Second try\n", error="claude: exited with status 1: vault_key")
+    end("again-old", 3, "failed", "# First try\n", error="claude: exited with status 1: vault_key")
+    end("refused", 4, "failed", never_started_reason="admission_capacity", refusal_reason="disk_pressure")
+    end("not-eligible", 5, "failed", never_started_reason="route_eligibility", error="route_eligibility: vault_key")
+    end("late", 6, "timeout", kill_reason="hard_timeout", error="vault_key")
+    end("no-start", 6.2, "failed", timeout_code="startup_gate_timeout", error="vault_key")
+    end("late-other", 6.5, "timeout", error="vault_key")
+    end("outside", 7, "no_deliverable", no_deliverable_reason="outside_owned_paths: docs/vault_key.md")
+    end("not-landed", 8, "failed", error="placement_landing_refused: vault_key")
+    end("spent", 9, "rate_limited", error="codex: vault_key")
+    end("damaged", 9.5, "failed", never_started_reason=["vault_key"])
+    end("words", 10, "no_deliverable", no_deliverable_reason="Words of vault_key: more")
+    end("yesterday", 30, "failed", error="old news")
+    work_store.add("busy", 1, "# Still at work\n")
+    receipt = {"schema": "a-receipt.v1", "task_id": "good", "status": "ran", "finished_at": now.isoformat()}
+    (work_store.tasks / "good.sandbox.json").write_text(json.dumps(receipt), encoding="utf-8")  # no task
+
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use() if collector else contextlib.nullcontext():
+        work = workers_collect.ended_work(work_store.ctx)
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 12, ["host-peer"])
+    assert [(row["task_id"], row["title"], row["result"], row["code"]) for row in work["items"]] == [
+        ("good", "Repair the queue", "finished", None),
+        ("halted", "Sort the shelves", "stopped", None),
+        ("secret", None, "finished", None),
+        ("handed-over", "Lead the work", "finished", None),
+        ("again", "Second try", "failed", "other"),
+        ("again-old", "First try", "failed", "other"),
+        ("refused", None, "failed", "disk_pressure"),
+        ("not-eligible", None, "failed", "route_eligibility"),
+        ("late", None, "failed", "process_deadline_timeout"),
+        ("no-start", None, "failed", "startup_gate_timeout"),
+        ("late-other", None, "failed", "timeout"),
+        ("outside", None, "failed", "outside_owned_paths"),
+        ("not-landed", None, "failed", "placement_landing_refused"),
+        ("spent", None, "failed", "rate_limited"),
+        ("damaged", None, "failed", "other"),
+        ("words", None, "failed", "no_deliverable"),
+    ]
+    assert work["items"][2]["private"] is True and "vault" not in json.dumps(work)
+
+
+def test_ended_work_says_what_it_could_not_read(work_store) -> None:
+    """Defect class: a damaged or foreign record, or an unreadable store, passes for hours without a failure."""
+    assert workers_collect.ended_work(work_store.ctx)["complete"] is True
+    work_store.add("later", 1, status="a_status_of_a_newer_release")
+    assert workers_collect.ended_work(work_store.ctx)["complete"] is False
+    (work_store.tasks / "later.json").write_text('{"status": "fai', encoding="utf-8")
+    assert workers_collect.ended_work(work_store.ctx)["complete"] is False
+    (work_store.tasks / "later.json").unlink()
+    work_store.add("failed", 1, status="failed")
+    now = datetime.now(UTC).isoformat()
+    for wrong in ({"repo": ["not", "text"]}, {"finished_at": "yesterday"},
+                  {"finished_at": 20261225}, {"finished_at": now[:10]},
+                  {"finished_at": ["not", "text"]}, {"finished_at": "0001-01-01T00:00:00+14:00"}):  # beside a healthy one
+        work_store.add("strange", 1, status="failed", **wrong)
+        work = workers_collect.ended_work(work_store.ctx)
+        assert (work["complete"], [row["task_id"] for row in work["items"]]) == (False, ["failed"])
+    missing = work_store.ctx.with_roots(batch_state_dir=work_store.tasks / "missing")
+    assert workers_collect.ended_work(missing)["readable"] is False
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_a_task_store_that_cannot_be_listed_is_not_told_as_hours_without_a_failure(work_store, monkeypatch, collector: bool) -> None:
+    """Defect class: a directory that passes the permission check but cannot be listed gives the counts 0 and 0."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.orchestration import task_record_store
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EIO, "input/output error")
+
+    work_store.add("failed", 1, status="failed")
+    if collector:
+        batch = task_store_paths.CollectorTaskBatch(task_store_paths.CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+        monkeypatch.setattr(task_store_paths.CollectorTaskIndex, "_scan", unreadable)
+        with batch.use():
+            work = workers_collect.ended_work(work_store.ctx)
+    else:
+        monkeypatch.setattr(task_record_store.os, "scandir", unreadable)
+        work = workers_collect.ended_work(work_store.ctx)
+    assert work["readable"] is False
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_ended_work_keeps_a_result_that_was_archived_a_moment_ago_and_counts_it_once(work_store, collector: bool) -> None:
+    """Defect class: archiving a record takes a fresh failure off the page and out of its count, or takes its title, or
+    counts it twice while it is in both directories."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    finished = datetime.now(UTC).isoformat()
+    for name in ("moved", "moving"):
+        work_store.add(name, 1, f"# Work of {name}\n", status="failed", finished_at=finished, error=f"claude: {name}", claude_account=name)
+    archive = work_store.tasks / "archive"
+    archive.mkdir()
+    (work_store.tasks / "moved.json").rename(archive / "moved.json")
+    os.link(work_store.tasks / "moving.json", archive / "moving.json")
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use() if collector else contextlib.nullcontext():
+        work = workers_collect.ended_work(work_store.ctx)
+    assert (work["complete"], work["failed"], sorted(row["title"] for row in work["items"])) == (True, 2, ["Work of moved", "Work of moving"])
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_store, monkeypatch, collector: bool) -> None:
+    """Defect class: a reading in the middle of the move, when the record has only the archiver's private name, or one
+    whose listing it left before it was read (its name gone, or taken by a retry), tells hours without a failure and
+    calls itself new; the reading waits for the archiver, or keeps it waiting while it reads the records."""
+    from lu_machinery.api import delegate_router, snapshot_collector
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import stale_task_records
+
+    index = task_store_paths.CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
+    snapshot = fleet_workers_router.workers_snapshot(work_store.ctx)
+
+    def reading() -> dict | None:
+        with task_store_paths.CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
+            snapshot.refresh()
+        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.ENDED_WORK)
+        return None if stored is None else stored[0]
+
+    def archive() -> None:
+        assert stale_task_records.archive_terminal(work_store.tasks, min_age_days=0, apply=True)["actions"] == {"archived": 1}
+
+    def fail(name: str) -> None:
+        work_store.add(name, 1, status="failed", finished_at=datetime.now(UTC).isoformat(), claude_account=name)
+
+    during: list[dict | None] = []
+    place = stale_task_records._place
+
+    def place_while_read(*args: object) -> Path:
+        during.append(reading())
+        return place(*args)
+
+    fail("first")
+    with monkeypatch.context() as patch:
+        patch.setattr(stale_task_records, "_place", place_while_read)
+        archive()
+        before = reading()
+        fail("second")
+        archive()
+    after = reading()
+    assert before is not None and after is not None
+    assert (during, before["failed"], after["failed"]) == ([None, before], 1, 2)
+
+    # What another process does between the listing and the first read. It gets the archive lock at once.
+    owner = task_store_paths if collector else delegate_router
+    listed_task_store = task_store_paths.listed_task_store
+
+    def reading_while(change: Callable[[], object]) -> dict | None:
+        @contextmanager
+        def listed(root: Path):
+            with listed_task_store(root) as listing:
+                anchor = os.open(root, os.O_RDONLY)
+                try:
+                    fcntl.flock(anchor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise AssertionError("the reading holds the archive lock while it reads records") from None
+                finally:
+                    os.close(anchor)
+                contextvars.Context().run(change)  # without this reading's inventory
+                yield listing
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "listed_task_store", listed)
+            return reading()
+
+    def retry() -> None:
+        store.archive_superseded(work_store.tasks / "third.json")
+        work_store.add("third", 1, run_nonce="third-again")
+
+    def rewrite() -> None:
+        (work_store.tasks / "third.new").write_bytes((work_store.tasks / "third.json").read_bytes())
+        (work_store.tasks / "third.new").replace(work_store.tasks / "third.json")
+
+    fail("second-b")
+    assert reading_while(archive) == after
+    fail("third")
+    before = reading()
+    assert before is not None and (before["complete"], before["failed"]) == (True, 4)
+    assert reading_while(retry) == before
+    latest = reading()
+    assert latest is not None and (latest["complete"], latest["failed"]) == (True, 4)
+    if collector:  # a running task writes its record again and again; that holds nothing back
+        assert reading_while(rewrite) != latest
+
+
+@pytest.mark.parametrize("collector", [False, True])
+@pytest.mark.parametrize("step", ["_place", "_move_no_replace"])
+def test_a_failure_that_a_killed_archive_run_left_is_not_told_as_hours_without_one(work_store, monkeypatch, collector: bool, step: str) -> None:
+    """Defect class: an archive run is killed in the middle of a move, or can put the record nowhere, its only copy
+    keeps a private name, and every later reading calls itself complete without that failure."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.orchestration import stale_task_records
+
+    def killed(*_args: object) -> Path:
+        raise SystemExit
+
+    def taken(staged: Path, dest: Path) -> None:
+        if ".unplaced-" not in dest.name:
+            raise FileExistsError(dest)
+        staged.rename(dest)
+
+    index = CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
+
+    def reading() -> dict:
+        with CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
+            return workers_collect.ended_work(work_store.ctx)
+
+    for name, hours in (("old", 30), ("failed", 1)):
+        ended = datetime.now(UTC) - timedelta(hours=hours)
+        work_store.add(name, 1, status="failed", finished_at=ended.isoformat())
+        os.utime(work_store.tasks / f"{name}.json", (ended.timestamp(),) * 2)
+        with monkeypatch.context() as patch, contextlib.suppress(SystemExit):
+            patch.setattr(stale_task_records, step, killed if step == "_place" else taken)
+            if step == "_place":  # a killed process puts nothing back
+                patch.setattr(stale_task_records, "_unstage", killed)
+            stale_task_records.archive_terminal(work_store.tasks, min_age_days=0, apply=True)
+        assert not list(work_store.tasks.rglob("*.json")) and reading()["complete"] is (name == "old")
+
+
+def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None:
+    """Defect class: a busy day has more finished tasks than the list holds, and the rest cannot be looked up."""
+    count = workers_collect.delegate_router.RECENT_FINISHED_LIMIT + 5
+    for number in range(count):
+        work_store.add(f"done-{number}", 1, status="done", finished_at=datetime.now(UTC).isoformat())
+    work = workers_collect.ended_work(work_store.ctx)
+    assert (work["total"], len(work["items"])) == (count, count)
+
+
+def test_a_reused_task_id_does_not_lend_its_new_title_to_the_old_run(work_store) -> None:
+    """Defect class: a task id is used again for private work, and the page still holds the old public record and shows
+    the new brief's title with it."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    finished = datetime.now(UTC).isoformat()
+    work_store.add("again", 1, "# Repair the queue\n", status="crashed", finished_at=finished)
+    work_store.add("next", 1, "# Sort the shelves\n")
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use():
+        batch.directories()
+        assert workers_collect.ended_work(work_store.ctx)["items"][0]["title"] == "Repair the queue"
+        for name in ("again", "next"):
+            (work_store.tasks / f"{name}.prompt").write_text("# Rotate the vault\n", encoding="utf-8")
+        ended, running = workers_collect.ended_work(work_store.ctx), workers_collect.running_work(work_store.ctx)
+    assert [(row["task_id"], row["title"]) for row in (*ended["items"], *running["items"])] == [("again", None), ("next", None)]
 
 
 @pytest.mark.parametrize("ticket_gone", [True, False])

@@ -57,10 +57,17 @@ from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
-from lu_machinery.orchestration.task_record_store import iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
-from lu_machinery.telemetry.emit import PUBLIC, UNKNOWN_HOST_ID, record_server, record_visibility, run_host_id
+from lu_machinery.telemetry import emit as telemetry_emit
+from lu_machinery.telemetry.emit import (
+    PUBLIC,
+    UNKNOWN_HOST_ID,
+    record_server,
+    record_visibility,
+    run_host_id,
+)
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
 PLACEMENT_SETTINGS_UNREADABLE = "placement_settings_unreadable"
@@ -769,35 +776,43 @@ def _placement_servers() -> tuple[str, ...] | None:
     return tuple(sorted(config.servers))
 
 
-_BRIEF_READ_BYTES = 64 * 1024  # not-a-parameter: read bound; a brief names its work at the top
+_BRIEF_READ_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, far above any brief
 _BRIEF_HEADER = re.compile(r"(?:[A-Z][\w -]{0,30}:(?:\s|$)|[#<>|`$-])")
 _CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
 _WORK_STATES = {"starting": "starting", "live": "working"}
 
 
 @lru_cache(maxsize=512)
-def _brief_title(path: Path, _stamp: tuple[int, int]) -> str | None:
-    """What one version of a stored brief calls its work: its first heading, else its first line that is no header."""
+def _brief_title(path: Path, _stamp: tuple[int, int], sha256: str) -> str | None:
+    """What the stored brief with this SHA-256 calls its work: its first heading, else its first line that is no header.
+
+    Another run of the same task id can already have its own brief there, which its own record alone may show.
+    """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            text = handle.read(_BRIEF_READ_BYTES).decode("utf-8", errors="replace")
+            brief = handle.read(_BRIEF_READ_BYTES)
     except OSError:
         return None
+    if hashlib.sha256(brief).hexdigest() != sha256:
+        return None
+    text = brief.decode("utf-8", errors="replace")
     lines = (line for line in map(str.strip, text.splitlines()) if line and not _BRIEF_HEADER.match(line))
-    return queue.brief_heading(text) or next(lines, None)
+    return queue.brief_heading(text) or next(lines, "")[:queue._TITLE_CHARS] or None
 
 
 def _work_title(path: Path, record: Mapping[str, Any]) -> str | None:
     if review_typed(dict(record)):
         number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
         return f"Review of pull request #{number}" if number.isdecimal() else "Review"
-    brief = path.with_suffix(".prompt")
+    sha256 = record.get("prompt_sha256")
+    # The archive takes the record alone; its brief stays where it was.
+    brief = (path.parent.parent / path.name if path.parent.name == ARCHIVE_DIR_NAME else path).with_suffix(".prompt")
     try:
         info = brief.stat(follow_symlinks=False)
     except OSError:
         return None
-    return _brief_title(brief, (info.st_mtime_ns, info.st_size))
+    return _brief_title(brief, (info.st_mtime_ns, info.st_size), sha256) if isinstance(sha256, str) else None
 
 
 def _work_server(record: Mapping[str, Any]) -> str | None:
@@ -861,6 +876,39 @@ def _peer_work(ctx: MonitorContext, now: datetime) -> tuple[list[dict[str, Any]]
     return rows, unseen
 
 
+def _other_servers() -> list[str]:
+    return [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()]
+
+
+def _work_rows(ctx: MonitorContext) -> Callable[[Mapping[str, Any], str | None], dict[str, Any]]:
+    """What a page may show of one task record: valid identifiers, its accounts, and its title when that is public."""
+    catalog = cache(delegate_router._fleet_catalog)
+    projects = config.monitor_projects()
+    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+
+    def row(record: Mapping[str, Any], title: str | None) -> dict[str, Any]:
+        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
+        if claimed in catalog():  # a queue ticket holds the registry key alone
+            claimed = catalog()[claimed].local_name
+        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
+        private = record_visibility(record, repos=catalog()) != PUBLIC
+        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
+        # The registry calls the repository public; its title waits until GitHub's last reading does too.
+        withheld = title is not None and not private and repository not in confirmed
+        return {
+            **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
+                                             "claude_account", "agy_account")},
+            # The panel names the default account where the record names none.
+            "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
+            "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
+            "repository": repository, "title": None if private or withheld else title, "title_withheld": withheld,
+            "private": private,
+            "started_at": panel_values.timestamp(record.get("started_at")),
+        }
+
+    return row
+
+
 def running_work(ctx: MonitorContext) -> dict[str, Any]:
     """What every running, starting and queued task does, each one below the task that started it.
 
@@ -884,29 +932,10 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         scan = Context().run(delegate_router._active_snapshot_tasks, ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
     peers, unseen = _peer_work(ctx, datetime.now(UTC))
-    catalog = cache(delegate_router._fleet_catalog)
-    projects = config.monitor_projects()
-    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+    shown = _work_rows(ctx)
 
     def row(record: Mapping[str, Any], *, title: str | None, state: str) -> dict[str, Any]:
-        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
-        if claimed in catalog():  # a queue ticket holds the registry key alone
-            claimed = catalog()[claimed].local_name
-        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
-        private = record_visibility(record, repos=catalog()) != PUBLIC
-        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
-        # The registry calls the repository public; its title waits until GitHub's last reading does too.
-        withheld = title is not None and not private and repository not in confirmed
-        return {
-            **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
-                                             "claude_account", "agy_account")},
-            # The panel names the default account where the record names none.
-            "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
-            "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
-            "repository": repository, "title": None if private or withheld else title, "title_withheld": withheld,
-            "private": private, "state": state, "limits": [], "depth": 0,
-            "server": _work_server(record), "started_at": panel_values.timestamp(record.get("started_at")),
-        }
+        return {**shown(record, title), "state": state, "limits": [], "depth": 0, "server": _work_server(record)}
 
     items: dict[str, tuple[Any, dict[str, Any]]] = {}
     states = {
@@ -948,8 +977,68 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     return {
         "readable": active is not None, "complete": complete,
         "queue_readable": queue_readable, "unseen_servers": unseen, "total": total,
-        "other_servers": [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()],
+        "other_servers": _other_servers(),
         "waiting": waiting, "items": _below_their_starter(items),
+    }
+
+
+_ENDED_WINDOW = timedelta(hours=12)  # not-a-parameter: what the page calls the past hours
+_FAILED = ("failed", "timeout", "blocked", "crashed", "no_deliverable", "needs_finalize", "rate_limited")
+_FAILURE_CODES = ("refusal_reason", "never_started_reason", "timeout_code", "settle_cause")  # the most exact one first
+
+
+def _failure_code(record: Mapping[str, Any]) -> str:
+    """The code that the dispatcher recorded for a failure, as its event log publishes it, else the status it settled
+    with. A task that says no more than that it failed is ``other``. The text of an error is never shown."""
+    event = telemetry_emit.settlement_event(record)
+    return next((str(event[name]) for name in _FAILURE_CODES if event.get(name)), "other" if record["status"] == "failed" else record["status"])
+
+
+def ended_work(ctx: MonitorContext) -> dict[str, Any]:
+    """What ended in the past hours, the latest first: one row for each finished, stopped or failed task.
+
+    Like :func:`running_work` this is for the local-only brief. A stop on request is no failure, and neither is a
+    coordinator's turn that handed over, which settles without a deliverable.
+    While a record is on its way into the archive this raises ``BlockingIOError``: the last reading stays the best one.
+    """
+    tasks_dir, read_at = delegate_router._tasks_dir(ctx), datetime.now(UTC)
+    since = (read_at - _ENDED_WINDOW).timestamp()
+    found, complete = delegate_router.records_since(tasks_dir, since, archive=True)
+    items: list[dict[str, Any]] = []
+    shown = _work_rows(ctx)
+    seen: set[tuple[str, str]] = set()
+    for path, record, changed in found or ():
+        status, run = record["status"], (str(record.get("task_id")), str(record.get("run_nonce")))
+        if run in seen or status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
+            continue
+        seen.add(run)  # a record on its way into the archive is in both directories
+        try:
+            ended = changed  # some supported records have no finish time
+            if (stamp := record.get("finished_at")) is not None:
+                at = panel_values.parse_iso_datetime(stamp) if isinstance(stamp, str) and "T" in stamp else None
+                if at is None:  # a date alone would make a finish at midnight
+                    raise ValueError("finished_at")
+                ended = at.timestamp()
+            if ended < since:
+                continue
+            handed_over = status == "no_deliverable" and str(record.get("no_deliverable_reason")).partition(":")[0] == "orchestrator_handoff"
+            if status == "done" or handed_over:
+                result, code = "finished", None
+            elif status == "cancelled":
+                result, code = "stopped", None
+            elif status in _FAILED:
+                result, code = "failed", _failure_code(record)
+            else:
+                raise ValueError(status)
+            items.append({**shown(record, _work_title(path, record)), "result": result, "code": code,
+                          "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()})
+        except (TypeError, ValueError, AttributeError, OverflowError):  # a damaged field costs this task, not the others
+            complete = False
+    failed = sum(item["result"] == "failed" for item in items)
+    return {
+        "readable": found is not None, "complete": complete, "read_at": read_at.isoformat(), "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
+        "other_servers": _other_servers(), "total": len(items) - failed, "failed": failed,
+        "items": sorted(items, key=lambda item: (item["ended_at"], item["task_id"] or ""), reverse=True),
     }
 
 
