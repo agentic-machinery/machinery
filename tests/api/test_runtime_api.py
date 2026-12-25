@@ -2102,3 +2102,26 @@ def test_recent_accounting_projections_preserve_legacy_aggregates(tmp_path, monk
         "requested_selector": None, "observed_model": None,
         "identity_state": "unknown", "observed_model_source": None, "observed_model_provenance": None,
     }
+
+
+def test_agents_name_the_model_of_their_newest_task_and_leave_out_a_closed_agent(tmp_path: Path) -> None:
+    """Defect class: the list knows no last model because dispatched tasks write no usage record, takes the model of an
+    older task or of one that never started, or still offers an agent that is closed for the fleet."""
+    now = datetime.now(UTC)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for name, agent, hours, fields in (
+        ("old", "claude", 9, {"model": "claude-sonnet-5-6"}),
+        ("new", "claude", 2, {"model": "opus", "observed_model": "claude-opus-5-6"}),
+        ("refused", "claude", 1, {"model": "claude-haiku-5-5", "never_started_reason": "capacity"}),
+        ("task", "codex", 5, {"model": "gpt-6.2-sol"}),
+        ("agy", "agy", 1, {"model": "a model nobody knows"}),
+    ):
+        started = (now - timedelta(hours=hours)).isoformat()
+        (tasks / f"{name}.json").write_text(json.dumps({"task_id": name, "agent": agent, "status": "done", "started_at": started, **fields}))
+    _write_usage_file(tmp_path / "api_usage" / f"usage_codex-ask_{now:%Y-%m-%d}.jsonl", [
+        {"ts": (now - timedelta(minutes=1)).isoformat(), "agent": "codex", "entrypoint": "ask", "model": "gpt-6-luna", "outcome": "ok", "duration_s": 1.0},
+    ])
+    agents = {agent["name"]: agent["last_used_model"] for agent in runtime_router.list_runtime_agents(_ctx_with_batch_state_dir(tmp_path))}
+    assert (agents["claude"], agents["codex"], agents["agy"]) == ("claude-opus-5-6", "gpt-6-luna", None)
+    assert "cursor" in agents and "grok" not in agents
