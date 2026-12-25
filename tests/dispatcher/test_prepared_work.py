@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from lu_machinery.api import state_router
 from lu_machinery.dispatcher import checks, cli, host_admission, prepared_work, queue, store, worker
 from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 from tests.dispatcher.conftest import CURRENT_SOL
@@ -121,12 +122,14 @@ def _pool_row(
         },
     }
     if computed_burn is not None:
-        row["burn_3h_pct_per_hour"] = computed_burn
+        row["unspent_headroom"] = {"status": "ok", "burn_pct_per_hour": computed_burn}
     return row
 
 
 def _budget(pools: dict[str, dict[str, Any]], *, generated_at: datetime = NOW) -> dict[str, Any]:
-    return {"generated_at": generated_at.isoformat().replace("+00:00", "Z"), "pools": pools}
+    """The budget as Monitor serves it: a field that its projection leaves out is not there for the dispatcher either."""
+    return state_router._public_routing_budget(
+        {"generated_at": generated_at.isoformat().replace("+00:00", "Z"), "pools": pools})
 
 
 @pytest.fixture
@@ -508,20 +511,28 @@ def test_prepared_gemini_work_moves_to_the_review_account_once_the_first_is_empt
     allowance is lost because prepared work still waits for an empty Gemini a."""
     _hand_in(task_id="neon", agent="agy", model="gemini-4-neon-high", mode="read-only", job_kind="advice")
 
-    def released(used_a: float, used_b: float) -> list[str]:
-        rows = {
+    def gemini(used_a: float, used_b: float) -> dict[str, Any]:
+        return _budget({
             "agy:gemini": _pool_row("agy:gemini", used=used_a, status="near_cap" if used_a >= 99.0 else "cool",
                                     projected_expire_pct=0.0, reset_hours=60.0),
             "agy:gemini:b": _pool_row("agy:gemini:b", used=used_b, status="near_cap" if used_b >= 99.0 else "cool",
                                       reserved_for_reviews=True),
-        }
-        report = prepared_work.sweep(budget=_budget(rows), config=ENABLED_CFG, now_fn=lambda: NOW,
-                                     notify_fn=prepared_env.notify, dry_run=True)
+        })
+
+    def released(used_a: float, used_b: float, *, dry_run: bool = True) -> list[str]:
+        report = prepared_work.sweep(budget=gemini(used_a, used_b), config=ENABLED_CFG, now_fn=lambda: NOW,
+                                     notify_fn=prepared_env.notify, dry_run=dry_run)
         return [row["pool"] for row in report["released"]]
 
     assert released(40.0, 20.0) == []  # a has room and nothing of it expires: b stays for reviews
     assert released(100.0, 20.0) == ["agy:gemini:b"]
     assert released(100.0, 100.0) == []  # never on an API key: only a review resolver offers that credit
+
+    # A released start that still waits checks again: it gives b back when a can take the work after all.
+    assert released(100.0, 20.0, dry_run=False) == ["agy:gemini:b"]
+    ticket = queue.tickets(prepared_env.tasks)[0]
+    assert prepared_work.waiter_should_continue(ticket, budget=gemini(100.0, 20.0), config=ENABLED_CFG, now=NOW) is True
+    assert prepared_work.waiter_should_continue(ticket, budget=gemini(40.0, 20.0), config=ENABLED_CFG, now=NOW) is False
 
 
 def test_sweep_rechecks_snapshot_age_before_each_release_and_obeys_account_watch_enabled(prepared_env):
@@ -833,7 +844,7 @@ def test_refreshed_too_slow_snapshot_and_hard_timeout_field_keep_charging_runnin
             "codex:b", verdict="too_slow", used=90.0, reset_hours=60.0,
             projected_expire_pct=9.0, full_speed=False, in_flight=len(running),
         )
-        assert row["burn_3h_pct_per_hour"] > 0.0
+        assert row["unspent_headroom"]["burn_pct_per_hour"] > 0.0
         snap = _budget({"codex:b": row}, generated_at=t)
         rep = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda t=t: t, notify_fn=prepared_env.notify)
         for rel in rep["released"]:
