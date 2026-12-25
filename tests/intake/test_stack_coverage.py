@@ -77,6 +77,19 @@ def test_coverage_guard_fails_on_newly_added_unmapped_pin_tool_or_role(tmp_path:
     assert {"agy", "ruff", "fail2ban"} <= mapped_names
 
 
+def test_watch_config_and_inventory_cannot_disagree_on_new_or_invalid_feeds(tmp_path: Path) -> None:
+    config = tmp_path / "lu_machinery" / "config"
+    config.mkdir(parents=True)
+    (config / "stack_pins.yaml").write_text(
+        "pins:\n"
+        "  - name: test-tool\n    release_watch: {github: example/tool}\n"
+        "  - name: codex\n    release_watch: {github: invalid}\n"
+    )
+    good, bad = stack_inventory.extract_stack_pins(tmp_path)
+    assert good.mapped and good.feed == "cli-watch:test-tool"
+    assert not bad.mapped
+
+
 def test_coverage_extracts_dpkg_and_package_lock_when_enabled(tmp_path: Path) -> None:
     """Defect class: OS dpkg packages or npm lockfile entries omitted from programmatic full-stack coverage report."""
     repo = tmp_path / "site"

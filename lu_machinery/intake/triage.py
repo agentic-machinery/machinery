@@ -319,7 +319,8 @@ def triage_items(
 
     for item in items:
         stats["triaged"] += 1
-        if no_llm:
+        # Version differences and added feeds do not consume additional model calls.
+        if no_llm or item.event_key.startswith("cli-drift:") or (isinstance(item, ReleaseItem) and not item.classify):
             verdicts[item.event_key] = deterministic_triage(item)
             continue
         try:
