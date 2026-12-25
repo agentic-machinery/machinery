@@ -682,6 +682,7 @@ tests/test_merged_delivery.py
 tests/test_record_cf_verdict.py
 tests/test_release_advance.py
 tests/test_release_cut.py
+tests/test_release_proofs.py
 tests/test_repo_root.py
 tests/test_session_supervisor.py
 tests/test_agent_github_identity.py
