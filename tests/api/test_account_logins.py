@@ -159,7 +159,7 @@ def fleet(monkeypatch):
         servers=state.servers, hands=lambda server: SimpleNamespace(logins=lambda *, timeout: answers(server, timeout))))
     monkeypatch.setattr(account_logins, "subprocess", SimpleNamespace(run=publish, SubprocessError=OSError))
     monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
-    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", [])):
+    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", []), ("_told_ends", set())):
         monkeypatch.setattr(account_logins, name, empty)
     state.run = run
     state.shown = lambda: [(row["server"], row["account"], row["logged_in"], row.get("expires_at"), row["reason_code"])
@@ -592,6 +592,75 @@ def test_an_answer_after_the_limit_counts_for_nothing_while_others_are_still_wai
     monkeypatch.setattr(account_logins, "claude_login_report", late)
     rows = {row["account"]: row["code"] for row in account_logins._probe_all(account_logins._LOGIN_NAMES)}
     assert late_done.is_set() and rows["a"] == "probe_timeout" and rows["b-sub"] is None
+
+
+def _end_in(fleet, hours):
+    return datetime.fromtimestamp(fleet.now + hours * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize(("server", "account", "name"), [
+    ("main", "b-sub", "Codex b"), ("peer-x", "b-sub", "Codex b"), ("peer-x", "a", "Claude a")])
+def test_a_known_end_is_told_a_day_and_two_hours_before(fleet, server, account, name):
+    """Defect class (#2942): a sign-in ends overnight and nobody was told, or a reminder comes at every refresh or again
+    after a restart of the Monitor."""
+    end, row = _end_in(fleet, 30), None
+    row = [_login(account=account, ends_at=end)]
+    fleet.servers["peer-x"] = row if server == "peer-x" else []
+    if server == "main":
+        fleet.logins[account] = row
+    hours_left, told = 30.0, {}
+    while hours_left > 0.5:
+        before = len(fleet.sent)
+        fleet.run(30)
+        hours_left -= 0.5
+        if len(fleet.sent) > before:
+            told[hours_left] = fleet.sent[-1][1]
+    assert list(told) == [24.0, 2.0]
+    assert all(f"{name} on server {server}" in text and end in text for text in told.values())
+    account_logins._told_ends.clear()  # the Monitor starts again
+    fleet.run(1)
+    assert len(fleet.sent) == 3 and len({key for key, _ in fleet.sent}) == 2  # Fleet Comms takes a key once
+
+
+def test_a_renewed_sign_in_is_not_announced_any_more(fleet):
+    """Defect class: the message for two hours comes although the login was renewed, also when it waited for Fleet Comms."""
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 24))]
+    assert fleet.run() == 1
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 240))]
+    assert fleet.run(23 * 60) == 1
+    fleet.logins["b-sub"], fleet.takes = [_login(ends_at=_end_in(fleet, 2))], False
+    fleet.run()
+    fleet.takes = True
+    assert fleet.run() == 2  # made again while it is true
+    fleet.logins["b-sub"], fleet.takes = [_login(ends_at=_end_in(fleet, 2))], False
+    fleet.run()
+    fleet.logins["b-sub"], fleet.takes = [_login(ends_at=_end_in(fleet, 240))], True
+    assert fleet.run() == 2
+
+
+def test_claudes_eight_hours_are_told_only_when_the_timer_did_not_renew_them(fleet, monkeypatch):
+    """Defect class: every Claude access, which a timer renews within its eight hours, is announced as an ending sign-in,
+    or nobody hears that its renewal failed and it ends soon."""
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"logged_in": True, "expires_at": _end_in(fleet, 500)})
+    fleet.logins["b"] = [_login(account="b", ends_at=_end_in(fleet, 1.5))]  # the report names the access
+    assert fleet.run() == 0
+    late = _login("claude_account_renewal_late", 7, "b", _end_in(fleet, 5))
+    fleet.logins["b"] = [late]
+    assert [fleet.run(), fleet.run()] == [1, 1] and "claude_account_renewal_late" in fleet.sent[0][1]
+    assert fleet.run(3 * 60) == 2 and "in less than 2 hours" in fleet.sent[1][1]
+    fleet.logins["b"] = [_login("claude_account_policy_cache_present", None, "b", _end_in(fleet, 1.5))]
+    assert [fleet.run(), fleet.run()] == [3, 3]  # another fault: the alarm is enough, the access may well be renewed
+
+
+def test_a_broken_or_silent_login_gets_no_reminder(fleet):
+    """Defect class: a login that is signed out already is announced as one that works until its end, or a server that
+    does not answer is judged by an end it named long ago."""
+    fleet.servers["peer-x"] = [_login(REJECTED, 7, ends_at=_end_in(fleet, 23)), _login(UNANSWERED, ends_at=_end_in(fleet, 23))]
+    assert fleet.run() == 1 and REJECTED in fleet.sent[0][1]
+    fleet.servers["peer-x"] = [_login(ends_at=_end_in(fleet, 24.1))]
+    assert fleet.run(1) == 1
+    fleet.servers["peer-x"] = None
+    assert fleet.run(20) == 1
 
 
 def test_a_check_that_hangs_on_main_is_an_outage(fleet, monkeypatch):

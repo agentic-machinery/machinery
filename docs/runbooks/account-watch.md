@@ -197,6 +197,10 @@ nothing, and a stop timeout of at least eight minutes.
   login does. A login that breaks again is a new message, and a message that could not be sent is sent later. When
   nothing tells since when (a missing login, a silent server, a full disk), a restart of the Monitor repeats the message.
   In legacy mode, which is for tests, the Monitor asks only when `/api/runtime/logins` is read.
+- **Before the end.** `claude-cto` also gets one message when a known end is 24 hours away and one at 2 hours, for each
+  account and server. A renewal in between names another end, so then nothing more comes. A login that the timer renews
+  gets there only when the renewal did not happen. The eight-hour access of Claude is announced only at 2 hours, and only
+  when its renewal has a problem. AGY and Grok tell no end, so for them only the alarm exists.
 - **Placement.** A server offers a Codex subscription only while its login has not ended and the provider accepted it
   when it last answered. It reads the kept answer and never waits for the provider. An outage takes no account out. A new
   sign-in is offered after the next check, so within ten minutes. An updated server needs its first check too: until then
