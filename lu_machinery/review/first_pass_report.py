@@ -258,6 +258,68 @@ def _tally_blocking_findings(
             note(row_reviewer, "unknown")
 
 
+def delivered_findings(inputs: FirstPassInputs, merged: Mapping[tuple[str, int], datetime],
+                       until: datetime) -> Counter[str]:
+    """Published findings on the week's deliveries. A round is a distinct reviewed head.
+
+    Count structured findings including nonblocking ones. Only a run-bound requirement identifies
+    an individual finding for precision. A verdict label or a changed file cannot stand in for one.
+    """
+    rows = {str(r["task_id"]): r for r in inputs.rows[0] if r.get("role") == "review"}
+    starts: dict[tuple[str, int | str, int, str], list[datetime]] = defaultdict(list)
+    for task, identity, number, head, started in inputs.outcome_requirements:
+        starts[task, identity, number, head].append(started)
+    by_pr: dict[tuple[str, int], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
+    for entries in inputs.publications.values():
+        for pub in entries:
+            repo = inputs.repo_keys.get(pub["repository"].lower())
+            if repo is None:
+                continue
+            pr = (repo, pub["pr"])
+            at = msr.timestamp(pub["published_at"])
+            if pr in merged and at is not None and at <= merged[pr]:
+                by_pr[pr].append((at, pub))
+
+    counts: Counter[str] = Counter()
+    for pr in merged:
+        ordered = sorted(by_pr[pr], key=lambda pair: (pair[0], pair[1]["task_id"], pair[1]["verdict"]))
+        seen: set[tuple[str, str]] = set()
+        missing = missing_later = not ordered
+        later = 0
+        for at, pub in ordered:
+            task, identity, number, head, verdict = msr.publication_key(pub)
+            if (task, head) in seen:
+                continue
+            seen.add((task, head))
+            is_later = head != ordered[0][1]["head"]
+            row = _match_row(pub, rows, pr[0])
+            priorities = ((row or {}).get("review") or {}).get("priorities")
+            run = max((s for s in starts[task, identity, number, head]
+                       if s.replace(microsecond=0) <= at), default=None)
+            ids = (inputs.outcome_requirements[task, identity, number, head, run]
+                   if verdict in REJECTED and run is not None else ())
+            if priorities is None and not ids:
+                missing = True
+                missing_later |= is_later
+                continue
+            total = max(len(ids), sum((priorities or {}).values()))
+            counts["findings"] += total
+            if is_later:
+                later += total
+            if run is None:
+                continue
+            for fid in ids:
+                key = (task, identity, number, fid, head, run)
+                label = inputs.labels.get(key)
+                if label and at <= label[2] < until and inputs.contests.get(key, until) >= until:
+                    counts[_label_bucket(label[1], contested=False)] += 1
+        counts["prs_without_counts"] += missing
+        counts["known_prs"] += bool(later) or not missing_later
+        counts["later_prs"] += bool(later)
+        counts["later_findings"] += later
+    return counts
+
+
 def _recurring_finding_classes(
     entries: Sequence[Mapping[str, Any]],
     *,

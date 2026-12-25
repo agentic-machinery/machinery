@@ -2279,9 +2279,7 @@ def main(argv: list[str] | None = None) -> int:
         epilog='Examples:\n'
                f'  .venv/bin/python -m {_self_module()} "ULP 1-02"\n'
                f'  .venv/bin/python -m {_self_module()} "vesum database" --json\n'
-               f'  .venv/bin/python -m {_self_module()} "teacher deck" --family practice-specs --limit 5\n'
-               f'  .venv/bin/python -m {_self_module()} "is gpt-6-astra still current"\n'
-               f'  .venv/bin/python -m {_self_module()} "where is resolve-reviewer implemented"\n'
+               f'  .venv/bin/python -m {_self_module()} --file src/main.py --json\n'
                'Outputs: ranked hits on stdout (path, line, excerpt, family, status, replacement, query hint) and '
                'the search coverage; writes nothing and keeps no index.\n'
                'Exit codes: 0 at least one hit; 1 no hit in a complete search; 2 invalid arguments (a limit or budget '
@@ -2291,7 +2289,9 @@ def main(argv: list[str] | None = None) -> int:
                'typed error (JSON with --json), never a traceback.\n'
                'Related: #9412; GET /api/knowledge/find (same search); docs/README.md; '
                f'docs/knowledge/catalogue.yaml; {_sibling_path("catalogue.py")}.')
-    parser.add_argument('query', help='Words or a phrase to look for, e.g. "ULP 1-02" or "teacher deck rebuild"; '
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument('--file', help='Show mapped documents and active decisions at HEAD for a path, e.g. src/main.py.')
+    choice.add_argument('query', nargs='?', help='Words or a phrase to look for, e.g. "ULP 1-02" or "teacher deck rebuild"; '
                                       f'non-printable characters become spaces, at most {MAX_QUERY_CHARS} characters.')
     parser.add_argument('--limit', default=str(DEFAULT_LIMIT),
                         help=f'Maximum hits to return, 1..{MAX_LIMIT}, written as ASCII digits only (0-9): no '
@@ -2308,6 +2308,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--json', action='store_true', help='Print the full result as JSON (default: text).')
     args = parser.parse_args(argv)
     try:
+        if args.file is not None:
+            from lu_machinery.docs import policy
+
+            try:
+                hit = policy.lookup(policy.Tree.resolve(args.repo, "HEAD"), args.file)
+            except ValueError as exc:
+                return _fail(args.json, 'invalid_request', 'policy', str(exc), 2)
+            if args.json:
+                print(json.dumps(hit))
+            else:
+                for doc in hit['documents']:
+                    print(doc['match'], cat.shown(doc['path']))
+                for row in hit['decisions']:
+                    print(row['id'], cat.shown(row['title']))
+            return 0 if hit['documents'] or hit['decisions'] else 1
         result = find(args.query, limit_from_text(args.limit), family=args.family, repo=args.repo,
                       budget_seconds=_cli_budget(args.budget))
     except FindError as exc:
