@@ -784,12 +784,12 @@ function renderGoalProgress(goal) {
     const ageLabel = plainAge(goal.ageS);
     const prefix = ageLabel ? `Last known (${ageLabel})` : "Last known (stale)";
     if (total === 0) {
-      return `<div class="goal-progress-row"><span class="goal-count-text warn">${escapeHtml(`${prefix}: No issues yet.`)}</span></div>`;
+      return `<div class="goal-progress-row"><span class="goal-count-text warn" data-card-age>${escapeHtml(`${prefix}: No issues yet.`)}</span></div>`;
     }
     const summary = `${prefix}: ${goal.rawClosed} of ${plural(total, "issue", "issues")} closed.`;
     return `<div class="goal-progress-row">`
-      + `<progress class="goal-progress is-stale" value="${goal.rawClosed}" max="${total}" aria-label="${escapeHtml(`${goal.titlePlain}: ${summary}`)}"></progress>`
-      + `<span class="goal-count-text warn">${escapeHtml(summary)}</span>`
+      + `<progress class="goal-progress is-stale" data-card-age value="${goal.rawClosed}" max="${total}" aria-label="${escapeHtml(`${goal.titlePlain}: ${summary}`)}"></progress>`
+      + `<span class="goal-count-text warn" data-card-age>${escapeHtml(summary)}</span>`
       + `</div>`;
   }
   return '<div class="goal-progress-row"><span class="goal-count-text warn">Progress unavailable.</span></div>';
@@ -968,7 +968,7 @@ function renderProjectActivity(project, history, histFresh) {
 
   if (rowStale) {
     const ageLabel = plainAge(histFresh.ageS);
-    out.push(`<p class="warn">Stale history${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""} — past the freshness window or UTC day changed; current counts above stay usable.</p>`);
+    out.push(`<p class="warn" data-card-age>Stale history${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""} — past the freshness window or UTC day changed; current counts above stay usable.</p>`);
   } else if (isIncomplete) {
     const why = row.reason ? String(row.reason).replaceAll("_", " ") : "incomplete";
     out.push(`<p class="warn">Incomplete repository coverage (${escapeHtml(why)}) — history paging stopped early; current counts above stay usable.</p>`);
@@ -1040,7 +1040,7 @@ function renderDeliveredLine(project, history, histFresh) {
   const rowStale = histFresh.stale || Boolean(row.stale);
   if (rowStale) {
     const ageLabel = plainAge(histFresh.ageS);
-    return `<span class="warn">Stale history${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""}</span>`;
+    return `<span class="warn" data-card-age>Stale history${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""}</span>`;
   }
   if (row.status === "partial") {
     const why = row.reason ? ` (${String(row.reason).replaceAll("_", " ")})` : "";
@@ -1153,7 +1153,7 @@ function renderProjectCard(project, plan, history, histFresh, titleMap, metadata
   if (project.isPrivate) badges.push('<span class="ms-badge muted">Private · counts only</span>');
   if (project.expired) {
     const ageLabel = plainAge(project.ageS);
-    badges.push(`<span class="ms-badge warn">Stale${ageLabel ? ` · ${escapeHtml(ageLabel)}` : ""}</span>`);
+    badges.push(`<span class="ms-badge warn" data-card-age>Stale${ageLabel ? ` · ${escapeHtml(ageLabel)}` : ""}</span>`);
   }
   if (!project.readable) {
     badges.push('<span class="ms-badge warn">Unavailable</span>');
@@ -1648,6 +1648,32 @@ function replaceHtmlPreservingDetails(container, html) {
   restoreOpenDetails(container, openKeys);
 }
 
+// Compare the detached render, never the live card with its user-opened details.
+// Stale progress keeps its numeric value and max in the comparison.
+function cardSnapshot(card) {
+  const html = card.innerHTML;
+  const labels = [...card.querySelectorAll("[data-card-age]")].map(el => {
+    if (el.hasAttribute("aria-label")) {
+      const label = el.getAttribute("aria-label");
+      el.setAttribute("aria-label", "");
+      return label;
+    }
+    const label = el.textContent;
+    el.textContent = "";
+    return label;
+  });
+  return {html, labels, key: card.outerHTML};
+}
+
+function updateCardAges(card, labels) {
+  if (!labels.length) return;
+  card.querySelectorAll("[data-card-age]").forEach((el, i) => {
+    if (el.hasAttribute("aria-label")) {
+      if (el.getAttribute("aria-label") !== labels[i]) el.setAttribute("aria-label", labels[i]);
+    } else if (el.textContent !== labels[i]) el.textContent = labels[i];
+  });
+}
+
 function patchProjectsLive(container, html) {
   if (!container || lastWrittenHtml.get(container) === html) return;
   if (typeof document === "object" && document && typeof document.createElement === "function"
@@ -1663,19 +1689,23 @@ function patchProjectsLive(container, html) {
       && container.querySelectorAll(".project-cards").length === tmp.querySelectorAll(".project-cards").length) {
       writeHtml(liveBanner, nextBanner.innerHTML);
       liveCards.forEach((liveCard, i) => {
-        const nextCard = nextCards[i], raw = nextCard.outerHTML;
-        if (lastCardHtml.get(liveCard) === raw) return;
+        const nextCard = nextCards[i];
+        const {html, labels, key} = cardSnapshot(nextCard);
+        if (lastCardHtml.get(liveCard) === key) {
+          updateCardAges(liveCard, labels);
+          return;
+        }
         const openKeys = collectOpenDetails(liveCard);
         liveCard.className = nextCard.className;
-        Machinery.replaceHtmlPreservingFocus(liveCard, nextCard.innerHTML);
+        Machinery.replaceHtmlPreservingFocus(liveCard, html);
         restoreOpenDetails(liveCard, openKeys);
-        lastCardHtml.set(liveCard, raw);
+        lastCardHtml.set(liveCard, key);
       });
       lastWrittenHtml.set(container, html);
       return;
     }
     replaceHtmlPreservingDetails(container, html);
-    [...container.querySelectorAll(".project-card[id]")].forEach((c, i) => { if (nextCards[i]) lastCardHtml.set(c, nextCards[i].outerHTML); });
+    [...container.querySelectorAll(".project-card[id]")].forEach((c, i) => { if (nextCards[i]) lastCardHtml.set(c, cardSnapshot(nextCards[i]).key); });
     return;
   }
   replaceHtmlPreservingDetails(container, html);

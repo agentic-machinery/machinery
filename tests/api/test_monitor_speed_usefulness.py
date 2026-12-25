@@ -52,6 +52,21 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 """
 
 
+@pytest.mark.parametrize("url", ["/subscriptions", "/telemetry"])
+def test_monitor_destination_heading_and_browser_title_match_its_menu_link(url):
+    html = TestClient(app).get(url).text
+    _node(
+        _machinery_js_prelude()
+        + f"const html = {json.dumps(html)}, url = {json.dumps(url)};\n"
+        + r"""
+const assert = require("node:assert/strict");
+const link = Machinery.TOPBAR_GROUPS.flatMap(group => group.pages).find(page => page.url === url);
+assert.equal(html.match(/<h1[^>]*>([^<]+)/)[1], link.label);
+assert.equal(html.match(/<title>([^<]+)/)[1].split(" — ")[0], link.label);
+"""
+    )
+
+
 def test_home_panels_paint_independently_and_a_failed_panel_clears_old_data():
     _node(
         _DOM

@@ -2006,6 +2006,10 @@ def pool_status(
             # The schedule spends what the window started with (all of it, or what an early reset left).
             expected = min(100.0, base_used + (100.0 - base_used) * elapsed_s / target_window_s)
             result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
+            if early and target < reset:
+                # The weekly display needs the same starting balance as the routing schedule.
+                weekly_s = (reset - start).total_seconds()
+                result["weekly_expected_used_pct"] = round(base_used + (100.0 - base_used) * elapsed_s / weekly_s, 1)
         if burn_now is None and (readings is not None or (early and elapsed_s < _EARLY_RESET_SETTLE_S)):
             # The dispatcher may rank by this burn, but it forecasts no run-out yet.
             result.update(pace_reason="too_early_in_window", runs_out_at=None, runs_out_in_s=None)
