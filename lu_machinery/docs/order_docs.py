@@ -12,6 +12,7 @@ import os
 import re
 import stat
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
@@ -26,15 +27,22 @@ _RULE_KEYS = frozenset({"role", "path_globs", "onboarding", "runbooks"})
 _WILDCARD_CHARS = frozenset("*?")
 
 
+@dataclass(frozen=True)
+class InjectionRule:
+    role: str
+    path_globs: tuple[str, ...]
+    onboarding: str | None
+    runbooks: tuple[str, ...]
+
+
 def _require(condition: object, message: str) -> None:
     if not condition:
         raise ValueError(message)
 
 
 def _repo_rel_path(value: object, source: str) -> str:
-    _require(isinstance(value, str) and value.isprintable() and not catalogue.CONTROL_CHARS.search(value),
-             f"Use a printable path in {source}.")
-    assert isinstance(value, str)
+    if not isinstance(value, str) or not value.isprintable() or catalogue.CONTROL_CHARS.search(value):
+        raise ValueError(f"Use a printable path in {source}.")
     _require(
         value not in ("", ".")
         and not value.startswith("/")
@@ -47,52 +55,59 @@ def _repo_rel_path(value: object, source: str) -> str:
     return value
 
 
-def validate_rules(raw: object, source: str = SETTINGS) -> list[dict[str, object]]:
-    """Validate optional ``dispatch_injection`` entries from ``docs-as-code.yaml``."""
+def _parse_rules(raw: object, source: str = SETTINGS) -> list[InjectionRule]:
     if raw is None:
         return []
-    _require(isinstance(raw, list) and len(raw) <= MAX_RULES,
-             f"Supply dispatch_injection as a list of at most {MAX_RULES} rules in {source}.")
-    assert isinstance(raw, list)
-    rules: list[dict[str, object]] = []
+    if not isinstance(raw, list) or len(raw) > MAX_RULES:
+        raise ValueError(f"Supply dispatch_injection as a list of at most {MAX_RULES} rules in {source}.")
+    rules: list[InjectionRule] = []
     for index, entry in enumerate(raw):
-        _require(isinstance(entry, dict), f"Supply dispatch_injection[{index}] as a mapping in {source}.")
-        assert isinstance(entry, dict)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Supply dispatch_injection[{index}] as a mapping in {source}.")
         unknown = set(entry) - _RULE_KEYS
         _require(not unknown, f"Remove unsupported dispatch_injection field(s) {sorted(unknown)} in {source}.")
         role = entry.get("role")
-        _require(isinstance(role, str) and bool(role.strip()) and role.isprintable()
-                 and not catalogue.CONTROL_CHARS.search(role),
-                 f"Set a printable role name on dispatch_injection[{index}] in {source}.")
-        assert isinstance(role, str)
+        if (
+            not isinstance(role, str)
+            or not role.strip()
+            or not role.isprintable()
+            or catalogue.CONTROL_CHARS.search(role)
+        ):
+            raise ValueError(f"Set a printable role name on dispatch_injection[{index}] in {source}.")
         raw_globs = entry.get("path_globs")
-        _require(isinstance(raw_globs, list) and bool(raw_globs),
-                 f"Supply a non-empty path_globs list on dispatch_injection[{index}] in {source}.")
-        assert isinstance(raw_globs, list)
+        if not isinstance(raw_globs, list) or not raw_globs:
+            raise ValueError(f"Supply a non-empty path_globs list on dispatch_injection[{index}] in {source}.")
         globs: list[str] = []
         for pattern in raw_globs:
-            if (error := catalogue.glob_error(pattern)) is not None:
-                raise ValueError(f"Fix dispatch_injection[{index}] glob {pattern!r} in {source}: {error}.")
-            assert isinstance(pattern, str)
+            if not isinstance(pattern, str) or (error := catalogue.glob_error(pattern)) is not None:
+                detail = "a glob must be a non-empty string" if not isinstance(pattern, str) else error
+                raise ValueError(f"Fix dispatch_injection[{index}] glob {pattern!r} in {source}: {detail}.")
             catalogue.glob_regex(pattern)
             globs.append(pattern)
         onboarding = entry.get("onboarding")
         if onboarding is not None:
             onboarding = _repo_rel_path(onboarding, source)
         raw_runbooks = entry.get("runbooks", [])
-        _require(isinstance(raw_runbooks, list),
-                 f"Supply runbooks as a list on dispatch_injection[{index}] in {source}.")
-        assert isinstance(raw_runbooks, list)
-        runbooks = [_repo_rel_path(item, source) for item in raw_runbooks]
+        if not isinstance(raw_runbooks, list):
+            raise ValueError(f"Supply runbooks as a list on dispatch_injection[{index}] in {source}.")
+        runbooks = tuple(_repo_rel_path(item, source) for item in raw_runbooks)
         _require(onboarding is not None or bool(runbooks),
                  f"Name an onboarding page or runbook on dispatch_injection[{index}] in {source}.")
-        rules.append({
-            "role": role.strip(),
-            "path_globs": globs,
-            "onboarding": onboarding,
-            "runbooks": runbooks,
-        })
+        rules.append(InjectionRule(role=role.strip(), path_globs=tuple(globs), onboarding=onboarding, runbooks=runbooks))
     return rules
+
+
+def validate_rules(raw: object, source: str = SETTINGS) -> list[dict[str, object]]:
+    """Validate optional ``dispatch_injection`` entries from ``docs-as-code.yaml``."""
+    return [
+        {
+            "role": rule.role,
+            "path_globs": list(rule.path_globs),
+            "onboarding": rule.onboarding,
+            "runbooks": list(rule.runbooks),
+        }
+        for rule in _parse_rules(raw, source)
+    ]
 
 
 def _safe_file(repo_root: Path, rel: str, *, allow_missing: bool = False) -> Path | None:
@@ -234,32 +249,25 @@ def deliver(
     raw_rules = config.get("dispatch_injection")
     if raw_rules is None:
         return prompt
-    rules = validate_rules(raw_rules, SETTINGS)
+    rules = _parse_rules(raw_rules, SETTINGS)
 
     matched_roles: list[str] = []
     docs_to_deliver: list[tuple[str, str]] = []
     seen_paths: set[str] = set()
     for rule in rules:
-        globs = rule["path_globs"]
-        assert isinstance(globs, list)
-        compiled = [(g, catalogue.glob_regex(g)) for g in globs]
+        compiled = [(g, catalogue.glob_regex(g)) for g in rule.path_globs]
         if not any(
             _owned_matches_glob(repo_root, owned, glob, regex)
             for owned in owned_paths
             for glob, regex in compiled
         ):
             continue
-        role = rule["role"]
-        assert isinstance(role, str)
-        if role not in matched_roles:
-            matched_roles.append(role)
-        onboarding = rule["onboarding"]
-        if isinstance(onboarding, str) and onboarding not in seen_paths:
-            seen_paths.add(onboarding)
-            docs_to_deliver.append(("Onboarding", onboarding))
-        runbooks = rule["runbooks"]
-        assert isinstance(runbooks, list)
-        for runbook in runbooks:
+        if rule.role not in matched_roles:
+            matched_roles.append(rule.role)
+        if rule.onboarding is not None and rule.onboarding not in seen_paths:
+            seen_paths.add(rule.onboarding)
+            docs_to_deliver.append(("Onboarding", rule.onboarding))
+        for runbook in rule.runbooks:
             if runbook not in seen_paths:
                 seen_paths.add(runbook)
                 docs_to_deliver.append(("Runbook", runbook))
@@ -273,7 +281,8 @@ def deliver(
     sections: list[str] = []
     for label, rel in docs_to_deliver:
         doc_path = _safe_file(repo_root, rel)
-        assert doc_path is not None
+        if doc_path is None:
+            raise ValueError(f"Restore missing order document {rel!r}.")
         raw = _read_bounded(doc_path, rel, max_bytes=MAX_DOC_BYTES)
         total_bytes += len(raw)
         _require(total_bytes <= MAX_TOTAL_BYTES,
