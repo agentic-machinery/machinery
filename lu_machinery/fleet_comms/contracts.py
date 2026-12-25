@@ -11,9 +11,14 @@ from typing import TYPE_CHECKING, Any
 
 from lu_machinery import contracts as _implementation
 
-if not TYPE_CHECKING:
-    # The forwarding is a runtime fact, as the ``sys.modules`` alias it replaces was, so
-    # the type checker keeps the view of this module it had then.
+if TYPE_CHECKING:
+    from lu_machinery.contracts import AssistantSegment as AssistantSegment
+    from lu_machinery.contracts import CompletionState as CompletionState
+    from lu_machinery.contracts import ResponseEnvelope as ResponseEnvelope
+    from lu_machinery.contracts import new_id as new_id
+else:
+    # Forward attributes dynamically at runtime so patching the implementation module
+    # stays visible through this compatibility shim.
 
     def __getattr__(name: str) -> Any:
         return getattr(_implementation, name)

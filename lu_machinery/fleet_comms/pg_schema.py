@@ -11,9 +11,19 @@ from typing import TYPE_CHECKING, Any
 
 from lu_machinery import pg_schema as _implementation
 
-if not TYPE_CHECKING:
-    # The forwarding is a runtime fact, as the ``sys.modules`` alias it replaces was, so
-    # the type checker keeps the view of this module it had then.
+if TYPE_CHECKING:
+    from lu_machinery.pg_schema import MIGRATIONS as MIGRATIONS
+    from lu_machinery.pg_schema import PG_BLOB_TABLE as PG_BLOB_TABLE
+    from lu_machinery.pg_schema import PG_MIGRATION_TABLE as PG_MIGRATION_TABLE
+    from lu_machinery.pg_schema import PG_SCHEMA_MIGRATION_LOCK_KEY as PG_SCHEMA_MIGRATION_LOCK_KEY
+    from lu_machinery.pg_schema import PG_SCHEMA_STATEMENTS as PG_SCHEMA_STATEMENTS
+    from lu_machinery.pg_schema import PgMigration as PgMigration
+    from lu_machinery.pg_schema import PgSchemaError as PgSchemaError
+    from lu_machinery.pg_schema import apply_pg_schema as apply_pg_schema
+    from lu_machinery.pg_schema import verify_pg_schema as verify_pg_schema
+else:
+    # Forward attributes dynamically at runtime so patching the implementation module
+    # stays visible through this compatibility shim.
 
     def __getattr__(name: str) -> Any:
         return getattr(_implementation, name)
