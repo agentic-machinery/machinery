@@ -22,8 +22,10 @@ may add rows only until ``origin/main`` names it.
 Pass ``--project-config`` (optionally with a path) to run against the checked
 repository's own Ruff configuration (``.ruff.toml``, ``ruff.toml``, or
 ``[tool.ruff]`` in ``pyproject.toml``) instead of the built-in machinery rule
-profiles and local rules. With ``--project-config``, ``--root`` defaults to the
-current working directory and ``--targets`` defaults to ``.``.
+profiles and local rules. The single resolved config applies to all targets
+(nested Ruff configs are not read), auto-fix is disabled, and the config must
+run without Ruff stderr warnings. With ``--project-config``, ``--root`` defaults
+to the current working directory and ``--targets`` defaults to ``.``.
 
 Examples:
   .venv/bin/python -m lu_machinery.lint.ruff_ratchet
@@ -346,6 +348,8 @@ def ruff_command(
             str(ruff_bin),
             "check",
             "--no-cache",
+            "--no-fix",
+            "--no-fix-only",
             "--config",
             str(config_path),
             "--output-format",
@@ -459,6 +463,12 @@ def _parse_ruff_json(
             continue
         if not isinstance(filename, str) or not filename:
             fatal.append(f"ruff diagnostic {code} missing filename")
+            continue
+        if item.get("cell") is not None or filename.endswith(".ipynb"):
+            fatal.append(
+                f"{filename}: notebook (.ipynb) diagnostics are not supported by ruff_ratchet; "
+                "exclude *.ipynb in your Ruff config or pass --targets"
+            )
             continue
         if not isinstance(location, dict):
             fatal.append(f"{filename}: ruff diagnostic {code} missing location")
@@ -725,10 +735,10 @@ def write_baseline(
         raise
 
 
-def _format_stale(item: RuffFinding) -> str:
+def _format_stale(item: RuffFinding, *, prune_command: str = _PRUNE_COMMAND) -> str:
     return (
         f"{item.path}: stale baseline {item.code} in {item.scope} occurrence {item.occurrence} "
-        f"({item.line_fingerprint}); run {_PRUNE_COMMAND}"
+        f"({item.line_fingerprint}); run {prune_command}"
     )
 
 
@@ -739,7 +749,12 @@ def _version_mismatch_message(baseline: Path, recorded: str, version: str) -> st
     )
 
 
-def compare(current: Iterable[RuffFinding], baseline: Iterable[RuffFinding]) -> list[str]:
+def compare(
+    current: Iterable[RuffFinding],
+    baseline: Iterable[RuffFinding],
+    *,
+    prune_command: str = _PRUNE_COMMAND,
+) -> list[str]:
     """A census site absent from the baseline is new; a baseline row absent from census is stale."""
 
     current_set = set(current)
@@ -749,7 +764,7 @@ def compare(current: Iterable[RuffFinding], baseline: Iterable[RuffFinding]) -> 
         + (f": {LOCAL_RULES[item.code]}" if item.code in LOCAL_RULES else "")
         for item in sorted(current_set - baseline_set)
     ]
-    violations.extend(_format_stale(item) for item in sorted(baseline_set - current_set))
+    violations.extend(_format_stale(item, prune_command=prune_command) for item in sorted(baseline_set - current_set))
     return violations
 
 
@@ -886,7 +901,8 @@ def evaluate(
     if fatal:
         return fatal
     baseline_scope = [entry for entry in entries if _in_scope(entry.path, resolved_targets)] if targets else entries
-    violations = compare(current, baseline_scope)
+    prune_hint = "the same command with --write-baseline" if config_path is not None else _PRUNE_COMMAND
+    violations = compare(current, baseline_scope, prune_command=prune_hint)
     if unnamed := sorted(active_local_rules - frozen):
         violations.append(f"{baseline}: local_rules must name {', '.join(unnamed)}; run {_PRUNE_COMMAND}")
     violations.extend(shrink_violations(root, baseline, entries, local_rules=active_local_rules))
@@ -1034,7 +1050,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=(
             "Use the checked repository's own Ruff configuration instead of the built-in rules "
             "(discovers .ruff.toml, ruff.toml, or [tool.ruff] in pyproject.toml under --root, "
-            "or uses PATH when given)."
+            "or uses PATH when given; applies that single config to all targets without reading "
+            "nested Ruff configs, disables auto-fix, and requires zero Ruff stderr warnings)."
         ),
     )
     parser.add_argument(

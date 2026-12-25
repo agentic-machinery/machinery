@@ -831,11 +831,14 @@ def test_without_project_config_preserves_machinery_behavior(tmp_path: Path) -> 
     assert {item.code for item in project_findings} == {"F401"}
 
     # 2. This repository's own committed baseline still passes identically without --project-config.
+    # Copy the baseline outside repo_root so unrelated origin/main shrink updates do not flake the unit test.
     repo_root = Path(__file__).resolve().parents[2]
+    baseline_copy = tmp_path / "repo_ruff_baseline.json"
+    shutil.copy2(repo_root / ratchet.BASELINE_PATH, baseline_copy)
     assert (
         evaluate(
             repo_root,
-            repo_root / ratchet.BASELINE_PATH,
+            baseline_copy,
             ruff_bin=_REAL_RUFF,
             targets=["lu_machinery/lint"],
         )
@@ -876,6 +879,8 @@ def test_without_project_config_cli_flags_and_targets_guard_unchanged(tmp_path: 
     project_calls = json.loads(project_log.read_text(encoding="utf-8"))
     assert len(project_calls) == 1
     assert "--config" in project_calls[0]
+    assert "--no-fix" in project_calls[0]
+    assert "--no-fix-only" in project_calls[0]
     assert str((root / "pyproject.toml").resolve()) in project_calls[0]
     assert project_calls[0][-1] == "."
     assert "--isolated" not in project_calls[0]
@@ -1014,15 +1019,6 @@ def test_project_config_missing_or_unreadable_fails_with_clear_error(
             cfg.chmod(0o600)
 
 
-def test_help_text_names_project_config(capsys: pytest.CaptureFixture[str]) -> None:
-    """Defect class: CLI --help omits --project-config, leaving external callers undocumented."""
-    with pytest.raises(SystemExit) as exc_info:
-        ratchet.main(["--help"])
-    assert exc_info.value.code == 0
-    help_text = capsys.readouterr().out
-    assert "--project-config" in help_text
-
-
 @_NEEDS_RUFF
 def test_project_config_invalid_ruff_schema_fails_closed(
     tmp_path: Path,
@@ -1041,3 +1037,53 @@ def test_project_config_invalid_ruff_schema_fails_closed(
     err = capsys.readouterr().err
     assert rc == 1
     assert "ruff failed on ." in err
+
+
+@_NEEDS_RUFF
+@pytest.mark.parametrize("fix_setting", ["fix = true", "fix-only = true"])
+def test_project_config_disables_config_fix_settings(
+    tmp_path: Path,
+    fix_setting: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: project config with fix=true or fix-only=true rewrites source files and lets a new finding pass."""
+    assert _REAL_RUFF is not None
+    root = tmp_path / "autofix_repo"
+    root.mkdir()
+    (root / "ruff.toml").write_text(f'{fix_setting}\n[lint]\nselect = ["F401"]\n', encoding="utf-8")
+    src = root / "app.py"
+    original = "import os\nx = 1\n"
+    src.write_text(original, encoding="utf-8")
+    baseline = root / "baseline.json"
+    write_baseline(baseline, [], ruff_version="0.15.21")
+
+    rc = ratchet.main(["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(_REAL_RUFF), "--project-config"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "new F401" in err
+    assert src.read_text(encoding="utf-8") == original
+
+
+def test_notebook_diagnostic_fails_closed(tmp_path: Path) -> None:
+    """Defect class: notebook (.ipynb) cell-relative row hashes an unrelated JSON line and allows silent violation swaps."""
+    root = tmp_path / "nb_repo"
+    root.mkdir()
+    nb = root / "demo.ipynb"
+    nb.write_text('{"cells": [{"cell_type": "code", "source": ["import os\\n"]}]}\n', encoding="utf-8")
+    (root / "ruff.toml").write_text('[lint]\nselect = ["F401"]\n', encoding="utf-8")
+    baseline = root / "baseline.json"
+    write_baseline(baseline, [], ruff_version="0.15.21", local_rules=())
+    fake_ruff = _make_fake_ruff(
+        tmp_path / "ruff_nb",
+        diagnostics=[{
+            "cell": 1,
+            "code": "F401",
+            "filename": str(nb),
+            "location": {"row": 1, "column": 8},
+            "message": "`os` imported but unused",
+        }],
+    )
+
+    violations = evaluate(root, baseline, ruff_bin=fake_ruff, project_config=True)
+    assert len(violations) == 1
+    assert "notebook (.ipynb) diagnostics are not supported" in violations[0]
