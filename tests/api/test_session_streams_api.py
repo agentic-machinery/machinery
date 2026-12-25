@@ -140,6 +140,7 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
     (None, "active", True, None, "unknown", False),
     (None, "active", False, None, "unknown", False),
     (None, "released", False, None, "missing", False),
+    ("unreadable", "released", False, None, "unknown", False),
 ])
 @pytest.mark.parametrize("policy", [True, False])
 def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
@@ -147,7 +148,7 @@ def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
 ):
     """Defect class: a turn that ended is called missing or late, or a silent turn, or one whose lease is gone while its
     record says that it runs, disappears among healthy rows, also on a stream without a reporting policy, or a lease
-    that is still held without a readable turn passes for a seat at rest."""
+    that is still held without a readable turn, or a released one whose turn cannot be read, passes for a seat at rest."""
     now = datetime.now(UTC)
     current_time = now + (timedelta(minutes=20) if fresh else -timedelta(hours=2))
     turn = {"task_id": "turn", "run_nonce": "nonce", "status": status,
@@ -165,7 +166,13 @@ def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
     monkeypatch.setattr(coordinators, "_store",
                         lambda ctx: SimpleNamespace(list_remote_projections=lambda: [lease, legacy]))
     monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:2"})
-    monkeypatch.setattr(coordinators, "_turn_for_lease", lambda ctx, stream, lease: turn if status is not None else None)
+
+    def turn_for_lease(ctx, stream, lease):
+        if status == "unreadable":
+            raise coordinators.task_store.TaskRecordError("TASK_RECORD_UNREADABLE")
+        return turn if status is not None else None
+
+    monkeypatch.setattr(coordinators, "_turn_for_lease", turn_for_lease)
     monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: ({}, [], False))
     monkeypatch.setattr(coordinators, "_coordinator_tasks", lambda ctx: ({"turn": turn}, 0.0))
     monkeypatch.setattr(coordinators, "_last_report", lambda ctx, turn, now: (report_at, None))
@@ -253,6 +260,18 @@ def test_a_turn_that_just_ended_is_not_told_as_lost_from_an_older_reading(monkey
 
     monkeypatch.setattr(coordinators.task_store, "read", unreadable)
     assert coordinators._turn_for_lease(ctx, "epic:1", lease) == old  # still told, not dropped
+
+
+def test_a_turn_whose_record_cannot_be_read_is_not_taken_for_one_without_a_record(tmp_path):
+    """Defect class: a damaged or unreadable record of a turn looks like no record, so its seat is told as ended."""
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.resolved_tasks_dir
+    tasks.mkdir(parents=True, exist_ok=True)
+    lease = {"state": "released", "holder_task_id": "turn", "holder_instance_id": "nonce"}
+    assert coordinators._turn_for_lease(ctx, "epic:1", lease) is None
+    (tasks / "turn.json").write_text('{"task_id": "turn", "run_no', encoding="utf-8")
+    with pytest.raises(coordinators.task_store.TaskRecordError, match="TASK_RECORD_DAMAGED"):
+        coordinators._turn_for_lease(ctx, "epic:1", lease)
 
 
 def test_coordinator_report_uses_latest_valid_status_for_same_turn(monkeypatch, tmp_path):

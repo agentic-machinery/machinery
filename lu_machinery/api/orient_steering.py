@@ -529,11 +529,21 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
             "age_s": lead["age_s"] if lead else None, "bound_s": lead["bound_s"] if lead else None, "state": state, "reason": reason}
 
 
+def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, str]], readers: Any) -> dict[str, Any]:
+    """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
+    public = item["repository"] in {key for key, _slug in confirmed}
+    withheld = item["title_withheld"] or (item["title"] is not None and not public)
+    # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
+    return {**item, "repository": item["repository"] if public else None,
+            "project": item["project"] if public or item["repository"] is None else None,
+            "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
+
+
 def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
     """Who works on what: running, starting and queued tasks, helpers below their starter."""
     bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
     empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "other_servers": [], "items": []}
-    stored = readers.workers.stored_running_work(ctx)
+    stored = readers.workers.stored_work(ctx, readers.workers.RUNNING_WORK)
     if stored is None:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_not_read_yet"), **empty}
     work, age = stored
@@ -541,20 +551,32 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
     reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"]
               else "other_servers_own_tasks_unknown" if work["unseen_servers"] else None)
-    public = {key for key, _slug in confirmed}
     items = []
     for item in work["items"]:
         started = _stamp(item["started_at"])
         since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
-        # Checked again: an old snapshot may outlive GitHub's last confirmation.
-        withheld = item["title_withheld"] or (item["title"] is not None and item["repository"] not in public)
-        # The store checks a shown title once more by its repository when it serves an older brief.
-        items.append({**item, "repository": item["repository"] if item["title"] is not None and not withheld else None,
-                      "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld,
+        items.append({**_confirmed_title(item, confirmed, readers),
                       "age_s": round(since) if since is not None and since >= 0 else None})
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
     return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None,
             "unseen_servers": work["unseen_servers"], "other_servers": work["other_servers"], "items": items}
+
+
+def _brief_ended(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
+    """What finished and what failed in the past hours, one row for each task."""
+    bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
+    stored = readers.workers.stored_work(ctx, readers.workers.ENDED_WORK)
+    if stored is None or not stored[0]["readable"]:
+        reason = "task_store_not_read_yet" if stored is None else "task_store_unreadable"
+        return {**_brief_src("task_store", None, bound, now, reason=reason), **_NOTHING_ENDED}
+    work = stored[0]
+    state, gap = (None, None) if work["complete"] else ("partial", "some_task_records_unreadable")
+    meta = _brief_src("task_store", work["read_at"], bound, now, state=state, reason=gap)
+    return {**meta, **{name: work[name] for name in ("window_hours", "other_servers", "total", "failed")},
+            "items": [_confirmed_title(item, confirmed, readers) for item in work["items"]]}
+
+
+_NOTHING_ENDED: dict[str, Any] = {"window_hours": None, "other_servers": [], "total": None, "failed": None, "items": []}
 
 
 def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
@@ -971,6 +993,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
             if isinstance(r.get("url"), str) and (m := re.match(r"^https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)$", r["url"])):
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
     running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "other_servers": [], "items": []})
+    ended = safe("task_store", lambda: _brief_ended(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), **_NOTHING_ENDED})
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
     pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
@@ -1027,7 +1050,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     machinery = {**_combine_brief(mach_sources), "ok": mach_ok, "alerts": alerts, "failures": failures, "disk": disk, "untrusted_readings": untrusted}
     return {"schema_version": BRIEF_SCHEMA, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "lead": _brief_lead(needs, blocked, limits, delivered, machinery), "projects": monitor.catalog(),
-            "running": running, "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
+            "running": running, "ended": ended, "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
             "machinery": machinery, "repo_status": {**pr_meta, **repo_status}}
 
 

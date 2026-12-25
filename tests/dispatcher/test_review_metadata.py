@@ -301,9 +301,8 @@ SOL = ("sol", CURRENT_SOL)
         (("claude/cto-not-a-model",), ("--review-mode", "red_team", "--review-author-model", "claude-opus-5-5"),
          SOL, "AUTHOR_UNRESOLVED"),
         ((), ("--review-mode", "red_team"), SOL, "has no commits"),
-        # A review subject or a reviewed --branch types a read-only review (F10).
+        # A review subject types a read-only review (F10).
         ((f"codex/{CURRENT_SOL}",), ("--subject-seat", "claude"), SOL, "['openai']"),
-        ((f"codex/{CURRENT_SOL}",), ("--branch", "review/target"), SOL, "['openai']"),
     ],
 )
 @pytest.mark.usefixtures("neon_code_review_on")
@@ -400,9 +399,70 @@ def test_the_recorded_review_base_is_the_target_of_the_brief(
         *(f"Review target: {commits[name]}..{head}" for name in targets),
         *(f"Matched against `{commits[name]}..{head}`; checklist" for name in ranges),
     ])
-    record = dispatch("--mode", "read-only", "--branch", "review/target", "--prompt", brief,
+    record = dispatch("--mode", "read-only", "--branch", "review/target", "--review-profile", "code", "--prompt", brief,
                       agent="agy", model="gemini-4-neon-high")
     assert record.get("review_base_sha") == (commits["base"] if recorded else None)
+
+
+@pytest.mark.parametrize(
+    "extra_flags",
+    [
+        (),
+        ("--language-lane", "ukrainian"),
+        ("--research-role", "reviewer"),
+    ],
+)
+def test_plain_read_only_branch_reading_skips_independence_and_cannot_record_verdict(
+    dispatch, monkeypatch, tmp_path, extra_flags,
+):
+    """Defect class (#3494): plain read-only --branch readings without review settings are refused as same-family formal reviews, and removing the check must never allow them to record a verdict."""
+    repo, origin = tmp_path / "repo", tmp_path / "origin.git"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="T",
+               GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def run(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env,
+                              timeout=30).stdout.strip()
+
+    repo.mkdir()
+    run("init", "-q", "--initial-branch=main")
+    run("commit", "-q", "--allow-empty", "-m", "base")
+    run("clone", "-q", "--bare", str(repo), str(origin))
+    run("remote", "add", "origin", str(origin))
+    run("fetch", "-q", "origin")
+    run("commit", "-q", "--allow-empty", "-m", f"work\n\nX-Agent: codex/{CURRENT_SOL}")
+    head = run("rev-parse", "HEAD")
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "codex/read", head))
+    monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+
+    record = dispatch(
+        "--mode", "read-only", "--branch", "review/target", *extra_flags,
+        agent=SOL[0], model=SOL[1],
+    )
+    assert record["model"] == CURRENT_SOL
+    assert record["review_branch"] == "review/target"
+
+    # Whatever branch it names and even with a valid APPROVED reply, the verdict recorder refuses it.
+    tasks_root = tmp_path / "tasks"
+    result_path = Path(record["result_file"])
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(
+        json.dumps({
+            "schema_version": "code-review-findings.v1",
+            "overall": {"correctness": "correct", "confidence": 0.9, "review_complete": True, "explanation": "ok"},
+            "findings": [],
+        }),
+        encoding="utf-8",
+    )
+    settled = {**record, "status": "done", "resolved_model": CURRENT_SOL, "resolved_model_known": True}
+    store.replace(settled)
+    assert not cf.is_pr_review_dispatch(settled)
+    with pytest.raises(cf.RecordError, match=cf.NOT_A_PR_REVIEW_DISPATCH):
+        cf.record(settled["task_id"], pr_number=42, task_root=tasks_root, lock_root=tmp_path / "locks")
 
 
 @pytest.mark.parametrize("flags", [("--language-lane", "ukrainian"), ("--risk", "low"), ("--review-profile", "ukrainian")])

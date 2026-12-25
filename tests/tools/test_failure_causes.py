@@ -266,3 +266,110 @@ def test_failure_cause_returns_key_and_label_for_monitor_reuse() -> None:
         "status": "crashed",
         "returncode_reason": "dispatch_died_after_admission",
     }) == ("crashed", "Crashed")
+
+
+def test_placement_terminal_codes_count_as_transfer_lost_even_on_crashed_or_bare_errors() -> None:
+    """Defect class (#3501 F1): terminal placement_* codes drop out of placement_transfer_lost or land in crashed."""
+    assert failure_causes.classify_failure_cause({
+        "status": "crashed",
+        "error": "placement_landing_unknown",
+    }) == ("placement_transfer_lost", "landing_unknown")
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "error": "placement_stop_refused",
+    }) == ("placement_transfer_lost", "placement_stop_refused")
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "error": "placement_artifacts_invalid",
+    }) == ("placement_transfer_lost", "import_artifacts_invalid")
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "error": "placement_publish_refused:head_moved",
+    }) == ("placement_transfer_lost", "publish_refused")
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "error": "orphaned_child_tasks: child-1; placement_landing_refused:publication_unverifiable",
+    }) == ("placement_transfer_lost", "landing_publication_unverifiable")
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "never_started_reason": "route_eligibility",
+        "error": "placement_route_refused",
+    }) == (None, None)
+
+
+def test_read_only_missing_final_message_and_orchestrator_blocked_are_excluded_from_nothing_pushed() -> None:
+    """Defect class (#3501 F2): read-only or orchestrator no_deliverable runs inflate nothing_pushed."""
+    assert failure_causes.classify_failure_cause({
+        "status": "no_deliverable",
+        "mode": "read-only",
+        "no_deliverable_reason": "missing_final_message",
+        "error": "codex: missing completion or final text",
+    }) == (None, None)
+    assert failure_causes.classify_failure_cause({
+        "status": "no_deliverable",
+        "mode": "workspace-write",
+        "no_deliverable_reason": "missing_final_message:empty",
+        "error": "agy: missing final text",
+    }) == (None, None)
+    assert failure_causes.classify_failure_cause({
+        "status": "no_deliverable",
+        "mode": "workspace-write",
+        "error": "orchestrator_blocked: waiting on CTO",
+    }) == (None, None)
+    assert failure_causes.classify_failure_cause({
+        "status": "no_deliverable",
+        "mode": "workspace-write",
+        "error": "orphaned_child_tasks: child-1; orchestrator_blocked: waiting on CTO",
+    }) == (None, None)
+
+
+def test_pr_scope_false_failure_metric_excludes_real_no_deliverable_failures() -> None:
+    """Defect class (#3501 F3): work_done_recorded_failed counts real pr_scope failures like outside_owned_paths."""
+    assert failure_causes.is_work_done_recorded_failed({
+        "status": "no_deliverable",
+        "pr_scope": ["14532"],
+        "error": "no_commits_or_unknown",
+    }) is True
+    assert failure_causes.is_work_done_recorded_failed({
+        "status": "no_deliverable",
+        "pr_scope": ["14532"],
+        "error": "outside_owned_paths: docs/other.md",
+    }) is False
+    assert failure_causes.is_work_done_recorded_failed({
+        "status": "no_deliverable",
+        "pr_scope": ["all"],
+        "error": "worktree_dirty_or_unknown",
+    }) is False
+
+
+def test_overflow_days_exits_one_with_error_and_generic_crashes_mark_named_cause_false(
+    tmp_path: Path, capsys,
+) -> None:
+    """Defect class (#3501 F4, F5): huge --days raises unhandled OverflowError and generic crash fallbacks report named_cause=True."""
+    rc = failure_causes.main(["--tasks-dir", str(tmp_path), "--days", "99999999"])
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
+
+    _write_record(
+        tmp_path,
+        "t-crash-generic-provider",
+        status="crashed",
+        error="provider exited unsuccessfully",
+        finished_at="2026-12-24T10:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-crash-generic-supervisor",
+        status="crashed",
+        error="supervisor exited without a result",
+        finished_at="2026-12-24T10:05:00+00:00",
+    )
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-24",
+        end_date="2026-12-24",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+    )
+    crash_reasons = {item["reason"]: item for item in report["reasons"]["crashed"]}
+    assert crash_reasons["provider_exited_unsuccessfully"]["named_cause"] is False
+    assert crash_reasons["supervisor_exited_without_result"]["named_cause"] is False
