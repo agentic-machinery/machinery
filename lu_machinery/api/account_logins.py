@@ -140,7 +140,7 @@ _SILENT = {_NOT_CHECKED, _SERVER_SILENT, "claude_account_identity_unavailable", 
            "unreadable_status", "claude_cli_not_found", "agy_cli_not_found", "grok_cli_not_found"}
 # One unanswered question can be a short outage: this is how long it must last before it is an alarm.
 _SILENCE_S = 1800.0  # not-a-parameter: three refreshes in a row
-_EARLY_HOURS = (2, 24)  # not-a-parameter: the two times of #2942 at which a known end is told
+_EARLY_HOURS = (2, 24)  # not-a-parameter: the two times before a known end that #2942 asks for
 
 _lock = threading.Lock()
 _snapshot: dict[str, Any] | None = None
@@ -589,7 +589,7 @@ def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]]) -> None:
                 continue  # the login is broken already and the alarm says so
             left = datetime.fromisoformat(row["ends_at"]).timestamp() - now
             hours = next((hours for hours in _EARLY_HOURS if 0 < left <= hours * 3600), None)
-            if hours is None or (hours == 24 and claude and row["code"] is not None):
+            if hours is None or (hours == _EARLY_HOURS[-1] and claude and row["code"] is not None):
                 continue
             key = (server, row["account"], row["ends_at"], hours)
             section = "Claude" if claude else "Codex"
