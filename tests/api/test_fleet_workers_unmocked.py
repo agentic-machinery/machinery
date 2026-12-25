@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -585,7 +586,7 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
 @pytest.mark.parametrize("collector", [False, True])
 def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(work_store, collector: bool) -> None:
     """Defect class: the same failure fills the list once per task, a cause is guessed or left out (a full provider told
-    as a spent account), two accounts, or two that no record names, share one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
+    as a spent account, a word in a program's output taken for a code), two accounts, or two that no record names, share one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
     from lu_machinery.api import snapshot_collector
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
 
@@ -601,14 +602,15 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
     end("refused", 5, "failed", never_started_reason="admission_capacity", refusal_reason="disk_pressure")
     end("no-balance", 5.5, "failed", never_started_reason="route_eligibility",
         error="route_eligibility: opencode_endpoint_balance_unknown: the estimate could not be read")
-    end("odd", 6, "failed", error="claude: exited with status 1")
-    end("late", 7, "timeout", error="process deadline exceeded")
     full = {"claude_account": None, "codex_account": "sub", "agent": "codex"}
+    end("odd", 6, "failed", error="claude: exited with status 1")
+    end("noisy", 6.5, "failed", error="codex: exited with status 1: placement_x supervisor [stderr_cause=auth] rate_limit", **full)
+    end("late", 7, "timeout", error="process deadline exceeded")
     end("spent", 7.1, "rate_limited", error="codex: You've hit your usage limit. Try again later.", **full)
     end("busy-codex", 7.2, "rate_limited", error="codex: Selected model is at capacity. Please try a different model.", **full)
     end("busy-claude", 7.3, "rate_limited", error="claude: API Error: Repeated 529 Overloaded errors")
     end("either", 7.4, "rate_limited", error="agy: quota or capacity limit (exhausted)", claude_account=None, agent="agy")
-    unnamed = {"claude_account": None, "never_started_reason": "route_eligibility", "error": "opencode_endpoint_balance_below_floor"}
+    unnamed = {"claude_account": None, "never_started_reason": "route_eligibility", "error": "route_eligibility: opencode_endpoint_below_floor: the estimate is 1 USD"}
     end("poor-1", 7.5, "failed", **unnamed)
     end("poor-2", 7.6, "failed", **unnamed)
     end("empty", 8, "no_deliverable")
@@ -626,23 +628,24 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
             work = workers_collect.ended_work(work_store.ctx)
     else:
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 3, 15, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 3, 16, ["host-peer"])
     assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
         ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False),
     ]
     assert [(row["task_id"], row["count"], row["reason"]) for row in work["failures"]] == [
         ("auth-new", 2, "The account is not signed in"),
         ("auth-other", 1, "The account is not signed in"),
-        ("refused", 1, "Did not start: no capacity was free (disk pressure)"),
+        ("refused", 1, "Did not start: the server could not take it then (disk pressure)"),
         ("no-balance", 1, "Did not start: the balance of the paid account could not be read"),
         ("odd", 1, "It stopped with an error; the cause is not known"),
-        ("late", 1, "It ran out of time"),
-        ("spent", 1, "The account reached its limit"),
+        ("noisy", 1, "It stopped with an error; the cause is not known"),
+        ("late", 1, "It hit a time limit"),
+        ("spent", 1, "The account reached its limit or has no credit"),
         ("busy-codex", 1, "The provider was overloaded"),
         ("busy-claude", 1, "The provider was overloaded"),
         ("either", 1, "The provider turned it away: the account's limit or its own load, the record does not say which"),
-        ("poor-1", 1, "Did not start: the paid account has too little money or no access"),
-        ("poor-2", 1, "Did not start: the paid account has too little money or no access"),
+        ("poor-1", 1, "Did not start: the paid account has too little money left"),
+        ("poor-2", 1, "Did not start: the paid account has too little money left"),
         ("empty", 1, "It ended without delivering its work"),
         ("money", 1, "The account cannot pay for the work"),
     ]
@@ -658,7 +661,9 @@ def test_ended_work_says_what_it_could_not_read(work_store) -> None:
     assert workers_collect.ended_work(work_store.ctx)["complete"] is False
     (work_store.tasks / "later.json").unlink()
     work_store.add("failed", 1, status="failed")
+    now = datetime.now(UTC).isoformat()
     for wrong in ({"repo": ["not", "text"]}, {"never_started_reason": ["not", "text"]}, {"finished_at": "yesterday"},
+                  {"finished_at": 20261225}, {"finished_at": now[:10]},
                   {"finished_at": ["not", "text"]}, {"finished_at": "0001-01-01T00:00:00+14:00"}):  # beside a healthy one
         work_store.add("strange", 1, status="failed", **wrong)
         work = workers_collect.ended_work(work_store.ctx)
@@ -687,6 +692,26 @@ def test_a_task_store_that_cannot_be_listed_is_not_told_as_hours_without_a_failu
         monkeypatch.setattr(task_record_store.os, "scandir", unreadable)
         work = workers_collect.ended_work(work_store.ctx)
     assert work["readable"] is False
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_ended_work_keeps_a_result_that_was_archived_a_moment_ago_and_counts_it_once(work_store, collector: bool) -> None:
+    """Defect class: archiving a record takes a fresh failure off the page and out of its count, or takes its title, or
+    counts it twice while it is in both directories."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    finished = datetime.now(UTC).isoformat()
+    for name in ("moved", "moving"):
+        work_store.add(name, 1, f"# Work of {name}\n", status="failed", finished_at=finished, error=f"claude: {name}", claude_account=name)
+    archive = work_store.tasks / "archive"
+    archive.mkdir()
+    (work_store.tasks / "moved.json").rename(archive / "moved.json")
+    os.link(work_store.tasks / "moving.json", archive / "moving.json")
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use() if collector else contextlib.nullcontext():
+        work = workers_collect.ended_work(work_store.ctx)
+    assert (work["complete"], work["failed"], sorted(row["title"] for row in work["failures"])) == (True, 2, ["Work of moved", "Work of moving"])
 
 
 def test_a_reused_task_id_does_not_lend_its_new_title_to_the_old_run(work_store) -> None:

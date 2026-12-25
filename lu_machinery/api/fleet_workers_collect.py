@@ -59,7 +59,7 @@ from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
-from lu_machinery.orchestration.task_record_store import iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 from lu_machinery.telemetry.emit import (
@@ -807,7 +807,9 @@ def _work_title(path: Path, record: Mapping[str, Any]) -> str | None:
     if review_typed(dict(record)):
         number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
         return f"Review of pull request #{number}" if number.isdecimal() else "Review"
-    brief, sha256 = path.with_suffix(".prompt"), record.get("prompt_sha256")
+    sha256 = record.get("prompt_sha256")
+    # The archive takes the record alone; its brief stays where it was.
+    brief = (path.parent.parent / path.name if path.parent.name == ARCHIVE_DIR_NAME else path).with_suffix(".prompt")
     try:
         info = brief.stat(follow_symlinks=False)
     except OSError:
@@ -983,41 +985,47 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
 
 
 _ENDED_WINDOW = timedelta(hours=12)  # not-a-parameter: what the page calls the past hours
+# Each phrase is true for everything that its class or code covers: a class says which check refused, not why.
 _NOT_STARTED = {
-    StartRefusal.ACCOUNT: "its account could not be used", StartRefusal.BOUNDARY: "its safety boundary was not in place",
-    StartRefusal.CAPACITY: "no capacity was free", StartRefusal.ELIGIBILITY: "this model may not do this work",
-    StartRefusal.HEADROOM: "its account had too little left", StartRefusal.PLACEMENT: "no server could take it",
-    StartRefusal.SETUP: "its setup failed", StartRefusal.REVIEW_SETUP: "the review could not be set up",
-    StartRefusal.MODEL_UNAVAILABLE: "the model was not available",
+    StartRefusal.ACCOUNT: "its account could not be used", StartRefusal.BOUNDARY: "a safety check refused it",
+    StartRefusal.CAPACITY: "the server could not take it then", StartRefusal.ELIGIBILITY: "a check before the start refused it",
+    StartRefusal.HEADROOM: "the allowance of its account did not permit it",
+    StartRefusal.PLACEMENT: "it could not be started on a server", StartRefusal.SETUP: "its setup failed",
+    StartRefusal.REVIEW_SETUP: "the review could not be set up", StartRefusal.MODEL_UNAVAILABLE: "the model was not available",
 }
-# The first match names the cause. The texts are the ones the dispatcher and its providers settle a record with.
+_CODEX_CAUSE = r"^codex: exited with status -?\d+: (?:\[stderr excerpt withheld[^\]]*\] )?\[stderr_cause="
+_CODE = r"^(?:[a-z_]+: )?"  # a refusal puts its class before the code
+# The dispatcher's and its providers' own codes, only where they stand in an error. Behind them can come the output of
+# a program, whose words name no cause. The first match counts.
 _FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
-    (r"\[stderr_cause=auth\]|placement_agy_login_unavailable", "The account is not signed in"),
-    (r"\[stderr_cause=rate_limit\]", "The account reached its limit"),
+    (_CODEX_CAUSE + r"auth\]", "The account is not signed in"),
+    (_CODEX_CAUSE + r"rate_limit\]", "The account reached its limit"),
+    (_CODEX_CAUSE + r"network\]", "The network failed"),
+    (_CODEX_CAUSE + r"permission\]", "It was not allowed to do something it needed"),
+    (_CODEX_CAUSE + r"process_terminated\]", "Its process was killed"),
     (r"^claude: .*(?:\b529\b|[Oo]verloaded)", "The provider was overloaded"),
-    (r"\[stderr_cause=network\]", "The network failed"),
-    (r"\[stderr_cause=permission\]|tool permission rejected", "It was not allowed to do something it needed"),
-    (r"\[stderr_cause=process_terminated\]", "Its process was killed"),
-    (r"opencode_endpoint_balance_unknown", "The balance of the paid account could not be read"),
-    (r"opencode_endpoint_(?:balance_below_floor|no_access)", "The paid account has too little money or no access"),
-    (r"provider_policy_refusal", "The provider refused the request under its policy"),
-    (r"scope RuntimeMaxSec exceeded|process deadline exceeded", "It ran out of time"),
-    (r"review_structured_reply_invalid", "The reviewer's answer was not in the required form"),
-    (r"placement_landing_refused", "Its result could not be brought back: the branch had moved or was refused"),
-    (r"placement_import_refused", "Its result could not be brought back from its server"),
-    (r"placement_\w+", "Its server could not run it"),
-    (r"supervisor|worker_spawn_failed|worker_memory_cap_unverified", "Its process never started or was lost"),
-    (r"NOT_FOUND \(HTTP 404\)", "The provider did not find the model or the session"),
+    (r"^agy: NOT_FOUND \(HTTP 404\)", "The provider did not find what was asked for"),
+    (_CODE + r"placement_agy_login_unavailable\b", "The account is not signed in"),
+    (_CODE + r"opencode_endpoint_balance_unknown\b", "The balance of the paid account could not be read"),
+    (_CODE + r"opencode_endpoint_below_floor\b", "The paid account has too little money left"),
+    (_CODE + r"opencode_endpoint_no_access\b", "The paid account gave no access"),
+    (r"^opencode tool permission rejected", "It was not allowed to do something it needed"),
+    (_CODE + r"provider_policy_refusal\b", "The provider refused the request under its policy"),
+    (_CODE + r"review_structured_reply_invalid\b", "The reviewer's answer was not in the required form"),
+    (_CODE + r"placement_(?:landing|import)_refused\b", "Its result could not be brought back from its server"),
+    (_CODE + r"placement_\w+", "Running it on its server failed"),
+    (r"^spawn never produced a supervisor|^supervisor launch failed", "Its process could not be started"),
+    (_CODE + r"worker_(?:spawn_failed|memory_cap_unverified)\b", "Its process could not be started"),
 ))
 _FAILED_WITH_STATUS = {
-    "timeout": "It ran out of time", "crashed": "Its process died",
+    "timeout": "It hit a time limit", "crashed": "It crashed",
     "no_deliverable": "It ended without delivering its work", "needs_finalize": "It ended, but its result was never settled",
     "blocked": "It reported that it was blocked",
     # The dispatcher settles a spent account and a full provider with this one status.
     "rate_limited": "The provider turned it away: the account's limit or its own load, the record does not say which",
 }
 _CODEX_MESSAGES = {
-    "rate_limited": "The account reached its limit", "provider_overloaded": "The provider was overloaded",
+    "rate_limited": "The account reached its limit or has no credit", "provider_overloaded": "The provider was overloaded",
     "provider_auth": "The account is not signed in",
 }
 _PROVIDER_CODES: dict[str, str] = {
@@ -1039,7 +1047,7 @@ def _failure_reason(record: Mapping[str, Any]) -> str:
     if refused is not None:
         code = refusal_diagnostic(record)
         detail = f" ({code.value.replace('_', ' ')})" if code is not None else ""
-        words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "the reason is not known")
+        words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "the cause is not known")
         return f"Did not start: {words}{detail}"
     if named:
         return named
@@ -1054,18 +1062,21 @@ def ended_work(ctx: MonitorContext) -> dict[str, Any]:
     """
     tasks_dir = delegate_router._tasks_dir(ctx)
     since = (datetime.now(UTC) - _ENDED_WINDOW).timestamp()
-    found, complete = delegate_router.hot_records(tasks_dir, since)
+    found, complete = delegate_router.records_since(tasks_dir, since, archive=True)
     finished: list[dict[str, Any]] = []
     causes: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     shown = _work_rows(ctx)
+    seen: set[tuple[str, str]] = set()
     for path, record, changed in found or ():
-        status = record["status"]
-        if status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
+        status, run = record["status"], (str(record.get("task_id")), str(record.get("run_nonce")))
+        if run in seen or status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
             continue
+        seen.add(run)  # a record on its way into the archive is in both directories
         try:
             ended = changed  # some supported records have no finish time
             if (stamp := record.get("finished_at")) is not None:
-                if (at := panel_values.parse_iso_datetime(stamp)) is None:
+                at = panel_values.parse_iso_datetime(stamp) if isinstance(stamp, str) and "T" in stamp else None
+                if at is None:  # a date alone would make a finish at midnight
                     raise ValueError("finished_at")
                 ended = at.timestamp()
             if ended < since:

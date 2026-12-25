@@ -784,19 +784,20 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
     return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs)}
 
 
-def hot_records(tasks_dir: Path, since: float) -> tuple[list[tuple[Path, dict[str, Any], float]] | None, bool]:
+def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tuple[list[tuple[Path, dict[str, Any], float]] | None, bool]:
     """The task records that changed after ``since``, or None without a listing, and whether all could be read.
 
-    The collector's inventory is used where there is one. The archive takes no record of the last weeks.
+    The collector's inventory is used where there is one. Archiving keeps the time of a record's last change.
     """
     found: list[tuple[Path, Any, float]] = []
     failures: list[Path] = []
     if (batch := collector_task_batch(tasks_dir)) is not None:
-        listing = batch.directories()[tasks_dir]
-        failures.extend(listing.failures)
-        found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
+        for directory in (tasks_dir, tasks_dir / TASK_ARCHIVE_DIR_NAME) if archive else (tasks_dir,):
+            listing = batch.directories()[directory]
+            failures.extend(listing.failures)
+            found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
     else:
-        for path, listed in iter_task_record_stats(tasks_dir, include_archive=False, on_error=lambda path, _e: failures.append(path)):
+        for path, listed in iter_task_record_stats(tasks_dir, include_archive=archive, on_error=lambda path, _e: failures.append(path)):
             try:
                 changed = (listed or path.stat()).st_mtime
                 if changed >= since:
