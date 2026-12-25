@@ -351,6 +351,7 @@ class ProjectStateReport(BaseModel):
     services: list[dict[str, Any]] = Field(max_length=MAX_REPORT_SERVICES)
     collected_at: str
     workers: list[dict[str, Any]] | None = None
+    running_work: dict[str, Any] | None = None  # for the local-only brief, which checks each row; no public view has it
     lane_usage: list[dict[str, Any]] | None = Field(None, max_length=MAX_REPORT_LANE_USAGE)
 
 

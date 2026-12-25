@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 WORKER_KINDS = frozenset({"driver", "delegate", "job", "service"})
 WORKER_STATES = frozenset({"live", "starting", "zombie", "needs_attention"})
@@ -88,3 +88,33 @@ class WorkerRow(BaseModel):
 
 def worker_row_dict(row: WorkerRow) -> dict[str, object]:
     return row.model_dump(mode="json")
+
+
+_ReportText = Annotated[str, StringConstraints(max_length=200)]  # not-a-parameter: far above any name in a row
+
+
+class PeerWork(BaseModel):
+    """One task in another server's report of its own store (``own_work``). A field of a newer release is ignored."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")]
+    parent: _ReportText | None
+    review: bool
+    state: Literal["starting", "working", "gone", "waiting", "waiting_gone"]
+    task_id: _ReportText | None
+    agent: _ReportText | None
+    model: _ReportText | None
+    observed_model: _ReportText | None
+    project: _ReportText | None
+    claude_account: _ReportText | None
+    codex_account: _ReportText | None
+    agy_account: _ReportText | None
+    endpoint: _ReportText | None
+    repository: _ReportText | None
+    title: Annotated[str, StringConstraints(pattern=r"^Review( of pull request #[0-9]{1,10})?$")] | None
+    card: _ReportText | None
+    private: bool
+    started_at: _ReportText | None
+    limits: list[Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,64}$")]]
+    server: _ReportText | None

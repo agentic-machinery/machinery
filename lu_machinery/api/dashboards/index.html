@@ -289,7 +289,6 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
   const missing = section.reason === "other_servers_own_tasks_unknown"
     ? `tasks that ${unseen.join(" and ")} started itself are not known` : plainReason(st.reason) || "some task records could not be read";
   const notes = st.state === "partial" ? `<p class="warn">Not complete: ${escapeHtml(missing)}.</p>` : "";
-  const others = Array.isArray(section.other_servers) ? section.other_servers : [];
   const perServer = new Map();
   for (const item of items) {
     if (!queuedStart(item) && item.state !== "gone") perServer.set(item.server || "unknown server", (perServer.get(item.server || "unknown server") || 0) + 1);
@@ -300,9 +299,10 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
   const count = `<p class="run-count">${lead}<strong>${section.total}</strong> ${section.total === 1 ? "agent" : "agents"} running${where ? `: ${escapeHtml(where)}` : ""}`
     + `${waiting ? ` · <strong>${waiting}</strong> waiting to start` : waiting === null ? ' · <span class="warn">queue unknown</span>' : ""}</p>`;
   const elapsedS = briefElapsedSeconds(reading, now);
+  const reports = Array.isArray(section.server_reports) ? section.server_reports : [];
   return notes + count
     + (items.length ? `<ul class="run-list">${items.map(item => runningRow(item, elapsedS)).join("")}</ul>` : "")
-    + (others.length ? `<p class="brief-meta">${escapeHtml(others.join(" and "))} reports no more than the name, state and age of a task it started itself, and none that still waits there.</p>` : "")
+    + reports.map(report => `<p class="brief-meta">What ${escapeHtml(report.server)} started itself is as it reported ${elapsedS !== null ? `${escapeHtml(span(report.age_s + elapsedS))} ago` : "at an unknown time"}.</p>`).join("")
     + sectionMetaFooter(section, st);
 }
 
