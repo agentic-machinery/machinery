@@ -1184,13 +1184,22 @@ function renderProjectLabel(project) {
   return `<span class="work-project"${accent}>${escapeHtml(project?.name || "Project unknown")}</span>${note}`;
 }
 
-function renderWorkTitle(row) {
+function renderWorkTitle(row, variant) {
   const sum = escapeHtml(row.work_summary || "Recorded task");
   const link = row.work_link;
   const safeUrl = typeof link?.url === "string" && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/.test(link.url) ? link.url : null;
   if (!safeUrl) return `<span class="work-summary">${sum}</span>`;
   const lbl = escapeHtml(link.label || sum);
-  const a = `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener">${lbl}</a>`;
+  const d = row.drill || {};
+  const task = d.requested_task_id || d.task_id;
+  // As the server groups them: a task or a CI head in each list, else one run attempt, which is in one list only
+  // and can be reported again with a new time or outcome.
+  const grouped = variant !== "unknown";
+  const work = grouped && (row.stage === "run" || row.stage === "admission") && task ? [variant, task]
+    : grouped && row.stage === "ci" && d.pr && d.head_sha ? [variant, d.head_sha]
+    : row.stage === "ci" || (d.run_id && d.run_attempt) ? [d.head_sha, d.run_id, d.run_attempt] : [variant, row.ts];
+  const key = JSON.stringify([row.stage, ...work]);
+  const a = `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" data-detail-key="${escapeHtml(key)}">${lbl}</a>`;
   return row.work_summary && row.work_summary !== link.label && row.work_summary !== `issue ${link.label}`
     ? `<span class="work-summary">${sum}</span> ${a}`
     : `<span class="work-summary">${a}</span>`;
@@ -1207,7 +1216,7 @@ function renderWorkRow(row, options = {}, nowMs = Date.now()) {
   const recovery = variant === "recovered" && row.recovery_plain
     ? `<div><span class="work-fact-label">Recovery:</span><span class="ok">${escapeHtml(row.recovery_plain)}</span>${row.recovered_at ? ` (${liveTimeHtml(row.recovered_at, nowMs)})` : ""}</div>` : "";
   const nextHtml = row.next_check ? `<span><b>Next check:</b> ${escapeHtml(row.next_check)}</span>` : "<span></span>";
-  return `<li class="work-row ${tone}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}${renderWorkTitle(row)}${badge}${attempts}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
+  return `<li class="work-row ${tone}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}${renderWorkTitle(row, variant)}${badge}${attempts}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
     + `<div class="work-facts"><div><span class="work-fact-label">Seen:</span><span>${escapeHtml(row.symptom || "Outcome unavailable")}</span></div>`
     + `<div><span class="work-fact-label">Cause:</span><span class="${row.cause_known ? "" : "muted"}">${escapeHtml(row.cause_plain || "Cause unknown")}</span></div>`
     + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(row.owner || "Owner not recorded")}</span></div>${recovery}</div>`
@@ -1221,7 +1230,7 @@ function renderRefusedRow(row, nowMs = Date.now()) {
     ? row.reasons_plain.map(r => (r.count > 1 ? `${r.label} (${r.count})` : r.label)).join("; ")
     : (row.cause_plain || "Start check refused the task");
   const nextHtml = row.next_check ? `<span><b>Next check:</b> ${escapeHtml(row.next_check)}</span>` : "<span></span>";
-  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}${renderWorkTitle(row)}${started}${tries}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
+  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}${renderWorkTitle(row, "refused")}${started}${tries}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
     + `<div class="work-facts"><div><span class="work-fact-label">Why not started:</span><span>${escapeHtml(reasons)}</span></div>`
     + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(row.owner || "Owner not recorded")}</span></div>`
     + (row.started_later && row.started_later_at ? `<div><span class="work-fact-label">Started later:</span><span>${liveTimeHtml(row.started_later_at, nowMs)}</span></div>` : "")
@@ -1801,19 +1810,19 @@ function renderChips(nowMs = Date.now()) {
     else if (typeof mon.failed_work_total === "number") chips.push(chip("#failed-work", formatWindowCount(mon.failed_work_total, errCov), "failed work", mon.failed_work_total ? "bad" : (errCov.partial ? "warn" : "")));
     if (typeof mon.refused_tasks_total === "number" && !errCov.missing) chips.push(chip("#refused-starts", formatWindowCount(mon.refused_tasks_total, errCov), "not started", mon.refused_tasks_total ? "warn" : ""));
     const token = liveTokenState(mon.token_freshness, nowMs);
-    if (token.state !== "fresh") chips.push(chip("#reporting-faults", token.state, "token data", "warn"));
+    if (token.state !== "fresh") chips.push(chip("#reporting-faults", token.state, "token data", "warn", "token-data"));
   } else {
     const totalTasks = state.tasksDoc?.result?.total_tasks;
     if (typeof totalTasks === "number") chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
     const tf = totalFailureCount(state.errorsDoc?.result);
-    if (errCov.missing) chips.push(chip("#errors", "unknown", "failures", "warn"));
-    else if (typeof tf === "number") chips.push(chip("#errors", formatWindowCount(tf, errCov), `failure${tf === 1 ? "" : "s"}`, tf ? "bad" : (errCov.partial ? "warn" : "")));
+    if (errCov.missing) chips.push(chip("#errors", "unknown", "failures", "warn", "failures"));
+    else if (typeof tf === "number") chips.push(chip("#errors", formatWindowCount(tf, errCov), `failure${tf === 1 ? "" : "s"}`, tf ? "bad" : (errCov.partial ? "warn" : ""), "failures"));
     const capRes = state.capacityDoc?.result;
-    if (capRes?.state === "unknown") chips.push(chip("#errors", "unknown", "constraints", "warn"));
-    else if (typeof capRes?.constraint_recorded === "number") chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : ""));
+    if (capRes?.state === "unknown") chips.push(chip("#errors", "unknown", "constraints", "warn", "capacity"));
+    else if (typeof capRes?.constraint_recorded === "number") chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : "", "capacity"));
   }
   if ([state.tasksDoc, state.errorsDoc, state.traceDoc].some(d => d?.denominators?.log_complete === false)) {
-    chips.push(chip("#reporting-faults", "!", "log incomplete", "warn"));
+    chips.push(chip("#reporting-faults", "!", "log incomplete", "warn", "log"));
   }
   return chips.join("");
 }
