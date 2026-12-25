@@ -197,7 +197,7 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     recurring causes. Precedence is deterministic so no task is counted in two primary rows.
     """
     status = record.get("status")
-    if status not in TERMINAL or status == "done":
+    if not isinstance(status, str) or status not in TERMINAL or status == "done":
         return None, None
     nsr = str(record.get("never_started_reason") or "")
     error = str(record.get("error") or "")
@@ -304,7 +304,8 @@ def count_failure_causes(
     reason_counts: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
 
     for record in iter_strict_task_inventory(root, include_archive=include_archive, not_before=not_before):
-        if record.get("status") not in TERMINAL:
+        status = record.get("status")
+        if not isinstance(status, str) or status not in TERMINAL:
             continue
         day = _record_day(record)
         if day is None or day not in day_set:

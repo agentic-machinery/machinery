@@ -245,7 +245,8 @@ def test_cli_json_and_markdown_modes_and_nonzero_on_error(tmp_path: Path, capsys
 
 
 def test_failure_cause_returns_key_and_label_for_monitor_reuse() -> None:
-    """Fails if per-record failure_cause() disagrees with CAUSE_ROWS labels or classifies done/active records."""
+    """Fails if per-record failure_cause() disagrees with CAUSE_ROWS labels, crashes on non-string status, or classifies done/active records."""
+    assert failure_causes.failure_cause({"status": ["failed"], "error": "placement_unreachable"}) == (None, None)
     assert failure_causes.failure_cause({"status": "done", "error": "placement_unreachable"}) == (None, None)
     assert failure_causes.failure_cause({"status": "running", "error": "placement_unreachable"}) == (None, None)
     assert failure_causes.failure_cause({
