@@ -1143,3 +1143,120 @@ def test_monitor_schedule_refuses_an_unusable_row(tmp_path: Path, override: str,
     with pytest.raises(ConfigOverrideError) as exc:
         load_config("monitor_schedule.yaml", override_dir=directory)
     assert exc.value.key_path == field
+
+
+def _assert_same_value_and_types(left: object, right: object, path: str = "<root>") -> None:
+    assert type(left) is type(right), f"type mismatch at {path}: {type(left).__name__} != {type(right).__name__}"
+    if isinstance(left, dict) and isinstance(right, dict):
+        assert list(left.keys()) == list(right.keys()), f"key mismatch at {path}"
+        for key in left:
+            _assert_same_value_and_types(left[key], right[key], f"{path}.{key}")
+    elif isinstance(left, list) and isinstance(right, list):
+        assert len(left) == len(right), f"length mismatch at {path}"
+        for idx, (a, b) in enumerate(zip(left, right, strict=True)):
+            _assert_same_value_and_types(a, b, f"{path}[{idx}]")
+    else:
+        assert left == right, f"value mismatch at {path}: {left!r} != {right!r}"
+
+
+def test_strict_yaml_loader_prefers_c_loader_and_falls_back_to_python_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: config_layer stays on pure-Python SafeLoader when CSafeLoader is present,
+    or fails to fall back to SafeLoader when CSafeLoader is absent."""
+    import yaml
+
+    from lu_machinery.config_layer.loader import _get_strict_yaml_loader, read_runtime_yaml
+
+    assert hasattr(yaml, "CSafeLoader"), "test environment must provide libyaml CSafeLoader"
+    c_strict = _get_strict_yaml_loader()
+    assert issubclass(c_strict, yaml.CSafeLoader)
+
+    external = tmp_path / "external.yaml"
+    external.write_text("alpha: 1\nbeta:\n  - true\n  - text\n", encoding="utf-8")
+    c_external = read_runtime_yaml(external)
+
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    py_strict = _get_strict_yaml_loader()
+    assert issubclass(py_strict, yaml.SafeLoader)
+    assert py_strict is not c_strict
+    assert read_runtime_yaml(external) == c_external
+
+
+def test_all_packaged_yaml_settings_parse_identically_with_c_and_python_loaders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: CSafeLoader and SafeLoader diverge in parsed values or scalar types
+    on any packaged YAML settings file."""
+    import yaml
+
+    from lu_machinery.config_layer.loader import _get_strict_yaml_loader, _parse_structured
+
+    assert hasattr(yaml, "CSafeLoader"), "test environment must provide libyaml CSafeLoader"
+    cfg_dir = machinery_path("config")
+    yaml_paths = sorted(p for p in cfg_dir.iterdir() if p.is_file() and p.suffix.lower() in {".yaml", ".yml"})
+    assert len(yaml_paths) >= 30
+
+    assert issubclass(_get_strict_yaml_loader(), yaml.CSafeLoader)
+    c_parsed = {path.name: _parse_structured(path.read_bytes(), path) for path in yaml_paths}
+
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    assert issubclass(_get_strict_yaml_loader(), yaml.SafeLoader)
+    for path in yaml_paths:
+        py_data = _parse_structured(path.read_bytes(), path)
+        _assert_same_value_and_types(c_parsed[path.name], py_data, path.name)
+
+
+@pytest.mark.parametrize(
+    ("filename", "body", "expected_key"),
+    [
+        ("pool_pace.yaml", "subscription_pools:\n  'claude:a':\n    deplete_within_hours: 999\n", "subscription_pools.claude:a.deplete_within_hours"),
+        ("review_budget_policy.yaml", "repositories:\n  example/repo:\n    review_rounds: true\n    basis: 'bool for int'\n", "repositories.example/repo.review_rounds"),
+        ("review_budget_policy.yaml", "repositories:\n  example/repo:\n    review_rounds: 9\n    basis: 'exceeds max 5'\n", "repositories.example/repo.review_rounds"),
+        ("credit_lanes.yaml", "unknown_typo_key: 123\n", "unknown_typo_key"),
+        ("credit_lanes.yaml", "near_cap_remaining_pct: .nan\n", "near_cap_remaining_pct"),
+        ("pool_pace.yaml", "merge_mode: invalid_mode\n", "merge_mode"),
+        ("pool_pace.yaml", "subscription_pools:\n  'claude:a':\n    window_hours: 168\n    window_hours: 100\n", "line:4"),
+        ("pool_pace.yaml", "base: &b\n  window_hours: 168\nsubscription_pools:\n  <<: *b\n  window_hours: 100\n", "line:5"),
+        ("pool_pace.yaml", "- not-a-mapping\n", "<root>"),
+        ("model_catalog.yaml", "reviewed_on: 2026-11-31\n", "line:1"),
+        ("model_catalog.yaml", "reviewed_on: [2026-11-31]\n", "line:1"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: !!int invalid}\n", "line:1"),
+        ("pool_pace.yaml", "a: [1, 2\n", "line:2"),
+        ("pool_pace.yaml", "a:\n\t- b\n", "line:2"),
+        ("pool_pace.yaml", "!!python/object/apply:os.system ['true']\n", "line:1"),
+        ("pool_pace.yaml", "---\na: 1\n---\nb: 2\n", "line:3"),
+        ("pool_pace.yaml", "{[1, 2]: a}\n", "<root>"),
+        ("pool_pace.yaml", "1: not-a-string-key\n", "1"),
+        ("pool_pace.yaml", "[" * 35 + "1" + "]" * 35 + "\n", "[0]" * 33),
+    ],
+)
+def test_c_and_python_yaml_loaders_refuse_same_malformed_inputs_with_same_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    body: str,
+    expected_key: str,
+) -> None:
+    """Defect class: CSafeLoader silently accepts duplicate keys, bad scalars, or malformed YAML
+    that SafeLoader refuses, or drops the error code, file path, or line/key location."""
+    import yaml
+
+    from lu_machinery.config_layer.loader import _get_strict_yaml_loader
+
+    assert hasattr(yaml, "CSafeLoader"), "test environment must provide libyaml CSafeLoader"
+    override_dir = _make_override_dir(tmp_path)
+    override_file = _write_override(override_dir, filename, body)
+
+    assert issubclass(_get_strict_yaml_loader(), yaml.CSafeLoader)
+    with pytest.raises(ConfigOverrideError) as c_exc:
+        load_config(filename, override_dir=override_dir)
+
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    assert issubclass(_get_strict_yaml_loader(), yaml.SafeLoader)
+    with pytest.raises(ConfigOverrideError) as py_exc:
+        load_config(filename, override_dir=override_dir)
+
+    assert c_exc.value.code == py_exc.value.code
+    assert c_exc.value.file_path == py_exc.value.file_path == str(override_file)
+    assert c_exc.value.key_path == py_exc.value.key_path == expected_key
