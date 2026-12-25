@@ -9,7 +9,9 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -472,3 +474,170 @@ def test_collect_delegate_workers_skips_unchanged_settled_records_and_invalidate
     workers = fleet_workers_collect.collect_delegate_workers(tasks)
     assert [(w.row.id, w.row.state) for w in workers] == [("done-unicode", "starting")]
     assert reads == [str(settled)]
+
+
+@pytest.fixture
+def work_store(tmp_path: Path, monkeypatch):
+    """A task store beside one placement server, with ``add`` for a record and ``wait`` for a queued start."""
+    from lu_machinery.api import delegate_router, git_hygiene_router
+    from lu_machinery.dispatcher import queue
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    repos = load_fleet_repos()
+    monkeypatch.setattr(delegate_router, "_fleet_catalog", lambda: repos)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({(public, "own/name")}))
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    (tasks / queue.DIRECTORY).mkdir(parents=True)
+    _placement_settings(tmp_path / "placement.json", ("host-peer",))
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(tmp_path / "placement.json"))
+    public = next(key for key, repo in repos.items() if repo.authorized_visibility == "public")
+
+    def add(task_id: str, minute: int, brief: str | None = None, **fields: object) -> None:
+        (tasks / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "schema_version": 2, "agent": "claude", "model": "claude-opus-5-6", "claude_account": "a",
+            "status": "running", "pid": os.getpid(), "run_nonce": task_id, "repo": public, "server": "main",
+            "started_at": f"2026-12-25T00:{minute:02}:00+00:00", **fields,
+        }), encoding="utf-8")
+        if brief is not None:
+            (tasks / f"{task_id}.prompt").write_text(brief, encoding="utf-8")
+
+    def wait(task_id: str, minute: int, /, **fields: object) -> None:
+        (tasks / queue.DIRECTORY / f"{task_id}.json").write_text(json.dumps({
+            "file": f"{task_id}.json", "task_id": task_id, "run_nonce": task_id, "agent": "codex", "model": "gpt-6.2-sol",
+            "mode": "read-only", "repo": public, "server": None, "submitter": None, "brief_sha256": "0",
+            "queued_at": f"2026-12-25T00:{minute:02}:00+00:00", "limits": ["host_memory"], "waits_for": ["host_memory"],
+            "tries": 1, "cancelling": False, "review": True, "write": False, "servers": ["main"], "holds_back": True,
+            "pid": os.getpid(), "process_start": "1", **fields,
+        }), encoding="utf-8")
+
+    monkeypatch.setattr(queue, "_alive", lambda ticket: ticket["process_start"] is not None)
+    hidden = next(key for key, repo in repos.items() if repo.authorized_visibility != "public")
+    unconfirmed = next(key for key, repo in repos.items() if repo.authorized_visibility == "public" and key != public)
+    return SimpleNamespace(ctx=ctx, tasks=tasks, add=add, wait=wait, public=public, hidden=hidden, unconfirmed=unconfirmed)
+
+
+def _peer_report(store, *workers: tuple[str, int]) -> None:
+    upsert_report({
+        "host_id": "host-peer", "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "workers": [{"kind": "delegate", "agent": "codex", "id": name, "state": "live", "age_s": age} for name, age in workers],
+    }, store=store.ctx.stores.report_store)
+
+
+def test_running_work_names_every_active_record_below_its_starter(work_store) -> None:
+    """Defect class: a running task is missing from the list or its count (an id too long for a worker row, a helper,
+    a queued start, a helper that the other server started itself), has no plain title, is given a server or an
+    account that no record names, or shows or stores a title that is private or not confirmed as public; a process that
+    is gone counts as running."""
+    long_id = "writer-" + "x" * 90
+    work_store.add(long_id, 1, "Card: none\n```\n# a shell comment\n```\n\n## Repair the queue\n\nMore words.\n")
+    work_store.add("reviewer", 9, "Rendered review text", parent_task_id=long_id, pr=77, server="host-peer")
+    work_store.add("second", 5, "Card: none\n\nFind the slow test. Then stop.\n", status="spawning", pid=None, server=None,
+                   agent="codex", claude_account=None)
+    work_store.add("secret", 6, "# Rotate the vault\n", repo=work_store.hidden, agent="opencode", provider="openai-b", claude_account=None)
+    work_store.add("lost", 7, "# Lost work\n", pid=2**31 - 1)
+    work_store.add("ended", 8, "# Ended work\n", status="done")
+    work_store.wait("queued", 10, submitter=long_id)
+    work_store.wait("queued-secret", 11, repo=work_store.hidden)
+    work_store.wait("queued-lost", 12, process_start=None)
+    work_store.wait("queued-writer", 13, review=False, title="Sort the shelves")
+    work_store.wait("queued-old", 14, review=False)  # an older release wrote no title
+    work_store.wait("queued-odd", 15, review=False, title={"not": "a title"})
+    work_store.add("unconfirmed", 16, "# Not yet confirmed\n", repo=work_store.unconfirmed)
+    ended_id = "settled-" + "y" * 90
+    work_store.add(ended_id, 17, status="done")
+    _peer_report(work_store, ("reviewer", 60), ("ended", 60), ("peer-helper", 5), (workers_collect._short_id(ended_id), 60),
+                 (workers_collect._short_id(long_id), 60))
+
+    with _snapshot_client(work_store.ctx) as running:
+        stored = fleet_workers_router.stored_running_work(work_store.ctx)
+        public_text = running.get("/api/fleet/workers/v1").text
+    assert stored is not None
+    work = stored[0]
+    assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, [])
+    assert (work["total"], work["waiting"], work["other_servers"]) == (6, 5, ["host-peer"])
+    assert [(row["title"], row["private"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
+        ("Repair the queue", False, "in_review", "main", 0),
+        ("Review of pull request #77", False, "working", "host-peer", 1),
+        ("Review", False, "waiting", None, 1),
+        ("Find the slow test. Then stop.", False, "starting", None, 0),
+        (None, True, "working", "main", 0),
+        ("Lost work", False, "gone", "main", 0),
+        (None, True, "waiting", None, 0),
+        ("Review", False, "waiting_gone", None, 0),
+        ("Sort the shelves", False, "waiting", None, 0),
+        (None, False, "waiting", None, 0),
+        (None, False, "waiting", None, 0),
+        (None, False, "working", "main", 0),
+        (None, None, "working", "host-peer", 0),
+    ]
+    rows = {row["task_id"]: row for row in work["items"]}
+    assert rows["queued"]["limits"] == ["host_memory"] and rows["queued"]["project"] is not None
+    assert [name for name, row in rows.items() if row["title_withheld"]] == ["unconfirmed"]
+    assert (rows["second"]["codex_account"], rows["secret"]["endpoint"]) == (None, "openai-b")
+    for title in ("Repair the queue", "Rotate the vault", "Lost work"):
+        assert title not in public_text
+
+
+@pytest.mark.parametrize("ticket_gone", [True, False])
+def test_running_work_sees_a_start_that_left_the_queue_after_the_pinned_scan(work_store, ticket_gone: bool) -> None:
+    """Defect class: a start that gets its place after the collector pinned its inventory is in neither list, also while
+    its ticket still lies in an unchanged queue."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.dispatcher import queue
+
+    work_store.wait("next", 1)
+    os.utime(work_store.tasks / queue.DIRECTORY, (1, 1))
+    batch = CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task))
+    with batch.use():
+        batch.directories()
+        work_store.add("next", 2, "# Started a moment ago\n")
+        if ticket_gone:
+            (work_store.tasks / queue.DIRECTORY / "next.json").unlink()
+        work = workers_collect.running_work(work_store.ctx)
+    assert (work["total"], work["waiting"], [row["title"] for row in work["items"]]) == (1, 0, ["Started a moment ago"])
+
+
+def test_running_work_says_what_it_could_not_read(work_store) -> None:
+    """Defect class: a damaged record or ticket, or a server that reports nothing, passes for a complete idle reading."""
+    from lu_machinery.dispatcher import queue
+
+    first = workers_collect.running_work(work_store.ctx)
+    assert (first["complete"], first["queue_readable"], first["unseen_servers"]) == (True, True, ["host-peer"])
+    assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks) == []
+    assert workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks / "missing") is None
+    for name in ("a", "b"):  # names that dispatch accepts and that differ only behind the width of a row
+        work_store.add("writer-" + "x" * 90 + name, 1)
+    reported = {row["id"] for row in workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks)}
+    assert len(reported) == 2 and all(name.startswith("writer-xxx") for name in reported)
+    assert workers_collect._build_workers_payload(tasks_dir=work_store.tasks)["counts"]["skipped"] == 2  # the public route's contract
+    (work_store.tasks / "damaged.json").write_text('{"task_id": "damaged", "status": "runn', encoding="utf-8")
+    for _again in range(2):  # a second look at the same damaged file still says so
+        assert workers_collect.running_work(work_store.ctx)["complete"] is False
+    (work_store.tasks / "damaged.json").unlink()
+    work_store.add("odd", 2, repo=["not", "text"])
+    odd = workers_collect.running_work(work_store.ctx)
+    assert (odd["complete"], odd["total"]) == (False, 2)
+    work_store.wait("healthy", 3)
+    for wrong in ({"task_id": ["not", "text"]}, {"repo": ["not", "text"]}, {"limits": [None]}):
+        work_store.wait("strange", 4, **wrong)
+        odd = workers_collect.running_work(work_store.ctx)
+        assert (odd["queue_readable"], odd["waiting"]) == (False, 1)
+    work_store.wait("strange", 4, queued_at=["not", "a time"])
+    assert workers_collect.running_work(work_store.ctx)["waiting"] == 2
+    work_store.wait("strange", 4)
+    (work_store.tasks / "strange.json").write_text("{", encoding="utf-8")
+    odd = workers_collect.running_work(work_store.ctx)
+    assert (odd["queue_readable"], odd["waiting"]) == (False, 1)
+    (work_store.tasks / "strange.json").unlink()
+    (work_store.tasks / queue.DIRECTORY / "strange.json").unlink()
+    (work_store.tasks / queue.DIRECTORY / "damaged.json").write_text("{", encoding="utf-8")
+    assert workers_collect.running_work(work_store.ctx)["queue_readable"] is False
+
+
+def test_running_work_keeps_tasks_that_name_each_other_as_starter() -> None:
+    """Defect class: two records that name each other as their starter both vanish from the list."""
+    row = {"started_at": "2026-12-25T00:00:00Z"}
+    ordered = workers_collect._below_their_starter({"a": ("b", {**row, "task_id": "a"}), "b": ("a", {**row, "task_id": "b"})})
+    assert sorted(item["task_id"] for item in ordered) == ["a", "b"]

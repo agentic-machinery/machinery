@@ -6,27 +6,31 @@ import copy
 import errno
 import hashlib
 import os
+import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
+from contextvars import Context
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from functools import lru_cache
+from datetime import UTC, datetime, timedelta
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.api import delegate_router
+from lu_machinery.api import config, delegate_router, git_hygiene_router, panel_values
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
     _EPIC_RE,
+    _ID_CHARS,
     _ID_RE,
     WorkerRow,
     worker_row_dict,
 )
 from lu_machinery.api.fleet_workers_sanitize import validate_worker_row_dict
+from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.api.occupancy import DEFAULT_HOST_IDS, parse_host_id_map
 from lu_machinery.api.occupancy_local import (
     DEFAULT_MARKER_TTL_S,
@@ -45,7 +49,9 @@ from lu_machinery.api.product_contribution import atlas_provider
 from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
 from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES, collector_task_batch
 from lu_machinery.control_plane import storage
-from lu_machinery.dispatcher import placement
+from lu_machinery.dispatcher import placement, queue
+from lu_machinery.dispatcher.admission import review_typed
+from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
@@ -54,7 +60,7 @@ from lu_machinery.orchestration.dispatch_admission import (
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
-from lu_machinery.telemetry.emit import UNKNOWN_HOST_ID, run_host_id
+from lu_machinery.telemetry.emit import PUBLIC, UNKNOWN_HOST_ID, record_server, record_visibility, run_host_id
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
 PLACEMENT_SETTINGS_UNREADABLE = "placement_settings_unreadable"
@@ -157,6 +163,14 @@ def _epic_token(value: Any) -> str | None:
     if text.isdigit():
         text = f"epic:{text}"
     return text if _EPIC_RE.fullmatch(text) else None
+
+
+def _short_id(task_id: str) -> str:
+    """A task id as a worker row can hold it: one that is too long keeps its start and gets a digest."""
+    if len(task_id) <= _ID_CHARS or not _ID_RE.fullmatch(task_id[:_ID_CHARS]):
+        return task_id
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:12]
+    return f"{task_id[:_ID_CHARS - len(digest) - 1]}-{digest}"
 
 
 def _worker_id_token(value: Any, *, tally: SkipTally | None = None) -> str | None:
@@ -284,7 +298,9 @@ def collect_delegate_workers(
     now: datetime | None = None,
     tally: SkipTally | None = None,
     on_error: Callable[[Path, OSError], None] | None = None,
+    shorten_ids: bool = False,
 ) -> list[CollectedWorker]:
+    """The live workers of one task store. An id too long for a row is skipped and counted, or shortened."""
     clock = now or datetime.now(UTC)
     rows: list[CollectedWorker] = []
     batch = collector_task_batch(tasks_dir)
@@ -353,7 +369,8 @@ def collect_delegate_workers(
         mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
         if mapped is None:
             continue
-        task_id = _worker_id_token(task.get("task_id") or entry.stem, tally=tally)
+        name = str(task.get("task_id") or entry.stem)
+        task_id = _worker_id_token(_short_id(name) if shorten_ids else name, tally=tally)
         agent = _agent_token(task.get("agent"))
         if task_id is None or agent is None:
             continue
@@ -711,9 +728,13 @@ def collect_local_workers_for_reporter(
     *,
     tasks_dir: Path | None = None,
     now: datetime | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     clock = now or datetime.now(UTC)
-    workers = collect_delegate_workers(tasks_dir or delegate_router._tasks_dir(), now=clock)
+    store = tasks_dir or delegate_router._tasks_dir()
+    failures: list[OSError] = []
+    workers = collect_delegate_workers(store, now=clock, on_error=lambda _path, error: failures.append(error), shorten_ids=True)
+    if not os.access(store, os.R_OK | os.X_OK) or any(not isinstance(error, FileNotFoundError) for error in failures):
+        return None  # reported as unknown: no rows would read as an idle server
     return [worker_row_dict(item.row) for item in workers[:200]]
 
 
@@ -746,6 +767,212 @@ def _placement_servers() -> tuple[str, ...] | None:
     except placement.PlacementError:
         return None
     return tuple(sorted(config.servers))
+
+
+_BRIEF_READ_BYTES = 64 * 1024  # not-a-parameter: read bound; a brief names its work at the top
+_BRIEF_HEADER = re.compile(r"(?:[A-Z][\w -]{0,30}:(?:\s|$)|[#<>|`$-])")
+_CLOCK_SLACK_S = 1.0  # not-a-parameter: a file system stamps a change a little before the clock says so
+_WORK_STATES = {"starting": "starting", "live": "working"}
+
+
+@lru_cache(maxsize=512)
+def _brief_title(path: Path, _stamp: tuple[int, int]) -> str | None:
+    """What one version of a stored brief calls its work: its first heading, else its first line that is no header."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            text = handle.read(_BRIEF_READ_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = (line for line in map(str.strip, text.splitlines()) if line and not _BRIEF_HEADER.match(line))
+    return queue.brief_heading(text) or next(lines, None)
+
+
+def _work_title(path: Path, record: Mapping[str, Any]) -> str | None:
+    if review_typed(dict(record)):
+        number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
+        return f"Review of pull request #{number}" if number.isdecimal() else "Review"
+    brief = path.with_suffix(".prompt")
+    try:
+        info = brief.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    return _brief_title(brief, (info.st_mtime_ns, info.st_size))
+
+
+def _work_server(record: Mapping[str, Any]) -> str | None:
+    """The server a task runs on by its publishable name, or None when its record does not say."""
+    server = record_server(record)
+    return server if server == placement.MAIN or (server is not None and _publishable_placement_id(server)) else None
+
+
+def _changed_at(directory: Path) -> float:
+    try:
+        return directory.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str], bool]:
+    """The starts that wait, those whose task record already speaks for them, and whether every ticket could be read.
+
+    Each ticket is read by itself, so a damaged one, or one with a damaged task record, costs no other its row.
+    """
+    waiting: list[dict[str, Any]] = []
+    answered: set[str] = set()
+    readable = True
+    try:
+        paths = [tasks_dir / queue.DIRECTORY / name for name in os.listdir(tasks_dir / queue.DIRECTORY) if name.endswith(".json")]
+    except OSError as error:  # without the directory nothing ever waited here
+        return [], set(), isinstance(error, FileNotFoundError)
+    for path in paths:
+        try:
+            ticket = queue._load(path)
+            if ticket is None:
+                readable = readable and not path.exists()  # one that is gone started or ended meanwhile
+            elif queue._answered(queue._own_record(ticket, tasks_dir)):
+                answered.add(ticket["task_id"])
+            else:
+                waiting.append({**ticket, "waiter_alive": queue._alive(ticket)})
+        except (OSError, ValueError, KeyError, TypeError):
+            readable = False
+    return waiting, answered, readable
+
+
+def _peer_work(ctx: MonitorContext, now: datetime) -> tuple[list[dict[str, Any]], list[str]]:
+    """The tasks that the placement servers started themselves, as they report them, and the servers with no fresh report.
+
+    Such a helper has its record on that server alone; the report names neither title, model nor account.
+    """
+    servers = _placement_servers()
+    rows: list[dict[str, Any]] = []
+    unseen: list[str] = [] if servers is not None else ["the other servers"]
+    for server in servers or ():
+        name = server if _publishable_placement_id(server) else "another server"
+        age_s, status, workers = _reported_workers(server, now_mono=time.monotonic(), report_store=ctx.stores.report_store)
+        if age_s is None or status != "reported" or freshness_from_age(age_s) != "fresh":
+            unseen.append(name)
+            continue
+        rows.extend({
+            "task_id": worker.row.id, "agent": worker.row.agent, "server": name,
+            "state": _WORK_STATES.get(worker.row.state, "gone"),
+            "started_at": (now - timedelta(seconds=worker.row.age_s + age_s)).isoformat(),
+        } for worker in workers if worker.row.kind == "delegate")
+    return rows, unseen
+
+
+def running_work(ctx: MonitorContext) -> dict[str, Any]:
+    """What every running, starting and queued task does, each one below the task that started it.
+
+    Titles are the briefs' own words, ``private`` marks work that no registered public repository covers and
+    ``repository`` is the registry key, so this view is for the local-only brief: the workers route is open to public
+    readers and never serves it. ``total`` counts running and starting tasks, ``waiting`` the starts that still wait;
+    a row whose process is gone is in neither.
+    """
+    tasks_dir = delegate_router._tasks_dir(ctx)
+    # The queue first, then the records: a start that leaves the queue in between is then in the records, never in
+    # neither. The collector's inventory is older than this read when another job pinned it, so a queue that changed
+    # since then, or a start whose record it lacks, needs the records as they are now, read outside that inventory.
+    queued, answered, queue_readable = _queued_starts(tasks_dir)
+    batch = collector_task_batch(tasks_dir)
+    pinned_at = batch.started_at if batch is not None else None
+    scan = delegate_router._active_snapshot_tasks(ctx)
+    if pinned_at is not None and (
+        _changed_at(tasks_dir / queue.DIRECTORY) >= pinned_at - _CLOCK_SLACK_S
+        or answered - {str(record.get("task_id")) for _path, record in scan["active_records"] or ()}
+    ):
+        scan = Context().run(delegate_router._active_snapshot_tasks, ctx)
+    active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
+    peers, unseen = _peer_work(ctx, datetime.now(UTC))
+    catalog = cache(delegate_router._fleet_catalog)
+    projects = config.monitor_projects()
+    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+
+    def row(record: Mapping[str, Any], *, title: str | None, state: str) -> dict[str, Any]:
+        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
+        if claimed in catalog():  # a queue ticket holds the registry key alone
+            claimed = catalog()[claimed].local_name
+        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
+        private = record_visibility(record, repos=catalog()) != PUBLIC
+        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
+        # The registry calls the repository public; its title waits until GitHub's last reading does too.
+        withheld = title is not None and not private and repository not in confirmed
+        return {
+            **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
+                                             "claude_account", "agy_account")},
+            # The panel names the default account where the record names none.
+            "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
+            "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
+            "repository": repository, "title": None if private or withheld else title, "title_withheld": withheld,
+            "private": private, "state": state, "limits": [], "depth": 0,
+            "server": _work_server(record), "started_at": panel_values.timestamp(record.get("started_at")),
+        }
+
+    items: dict[str, tuple[Any, dict[str, Any]]] = {}
+    states = {
+        path: _WORK_STATES.get(_delegate_state(record["status"], alive=_derived_task_status(record)[1], pid=record.get("pid")) or "", "gone")
+        for path, record in active or ()
+    }
+    in_review = {
+        str(record.get("parent_task_id")) for path, record in active or () if states[path] != "gone" and review_typed(record)
+    }
+    complete = not scan["coordinator_incomplete"]
+    for path, record in active or ():
+        task_id = str(record.get("task_id") or path.stem)
+        state = "in_review" if states[path] == "working" and task_id in in_review else states[path]
+        try:
+            items[task_id] = (record.get("parent_task_id"), row(record, title=_work_title(path, record), state=state))
+        except (TypeError, ValueError, AttributeError):  # a field of the wrong type costs this row, not the others
+            complete = False
+    for peer in peers:  # a placed run is in both stores; one that main has settled may still be in the last report
+        if peer["task_id"] not in items and not any(
+            _short_id(path.stem) == peer["task_id"] for path in tasks_dir.glob(f"{peer['task_id'][:_ID_CHARS // 2]}*.json")
+        ):
+            unknown = row({"agent": peer["agent"]}, title=None, state=peer["state"])
+            items[peer["task_id"]] = (None, {**unknown, "private": None, **peer})
+    total, waiting = sum(item["state"] != "gone" for _parent, item in items.values()), 0
+    for start in queued:
+        if start["task_id"] in items:
+            continue
+        title = start.get("title")  # an older release wrote none
+        try:
+            item = row({**start, "started_at": start["queued_at"]}, state="waiting" if start["waiter_alive"] else "waiting_gone",
+                       title="Review" if start["review"] else title if isinstance(title, str) else None)
+            item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
+            item["server"] = item["server"] if start["server"] else None
+        except (TypeError, ValueError, AttributeError, KeyError):
+            queue_readable = False
+            continue
+        waiting += start["waiter_alive"]
+        items[start["task_id"]] = (start.get("submitter"), item)
+    return {
+        "readable": active is not None, "complete": complete,
+        "queue_readable": queue_readable, "unseen_servers": unseen, "total": total,
+        "other_servers": [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()],
+        "waiting": waiting, "items": _below_their_starter(items),
+    }
+
+
+def _below_their_starter(items: Mapping[str, tuple[Any, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Rows longest-running first, helpers right after the task that started them; ``depth`` counts the steps down."""
+    children: dict[str | None, list[str]] = {}
+    for task_id in sorted(items, key=lambda name: (items[name][1]["started_at"] or "", name)):
+        parent = items[task_id][0]
+        children.setdefault(parent if isinstance(parent, str) and parent in items and parent != task_id else None, []).append(task_id)
+    ordered: dict[str, dict[str, Any]] = {}
+
+    def place(task_id: str, depth: int) -> None:
+        if task_id in ordered:
+            return
+        ordered[task_id] = {**items[task_id][1], "depth": depth}
+        for child in children.get(task_id, ()):
+            place(child, depth + 1)
+
+    for task_id in children.get(None, ()):
+        place(task_id, 0)
+    for task_id in items:  # records that name each other as parents hang below no first task
+        place(task_id, 0)
+    return list(ordered.values())
 
 
 def _build_workers_payload(

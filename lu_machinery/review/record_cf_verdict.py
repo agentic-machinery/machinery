@@ -4783,11 +4783,11 @@ def _require_prior_outcomes(
     if not earlier:
         return
     try:
-        requirements, verdict_labels = model_stats_rows.read_verdict_outcomes(task_root.parent)
+        requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
         tracked = {
-            key: requirements[key]
+            key: finding_ids
             for entry, started in earlier
-            if (key := model_stats_rows.verdict_outcome_key(entry, started)) in requirements
+            if (finding_ids := requirements.get(key := model_stats_rows.verdict_outcome_key(entry, started)))
         }
         if not tracked:
             return
@@ -4795,17 +4795,22 @@ def _require_prior_outcomes(
     except (FleetRepoError, OSError) as exc:
         raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
     missing = []
+    commands = []
     for (task, repo, pr, reviewed, started), finding_ids in tracked.items():
-        if finding_ids:
-            remaining = [fid for fid in finding_ids if (task, repo, pr, fid, reviewed, started) not in finding_labels]
-            if remaining:
-                missing.append(f"{task} ({reviewed[:12]}): {', '.join(remaining)}")
-        elif (task, repo, pr, reviewed, started) not in verdict_labels:
-            missing.append(f"{task} ({reviewed[:12]}): verdict")
+        remaining = [fid for fid in finding_ids if (task, repo, pr, fid, reviewed, started) not in finding_labels]
+        if remaining:
+            missing.append(f"{task} ({reviewed[:12]}): {', '.join(remaining)}")
+            for fid in remaining:
+                commands.append(
+                    f"{RECORDER_COMMAND} finding-outcome --task-id {task} --pr {number} "
+                    f"--finding {fid} --label fixed"
+                )
     if missing:
         raise RecordError(
             "REVIEW_OUTCOME_REQUIRED: " + "; ".join(missing)
-            + f". Record the missing labels with {RECORDER_COMMAND} finding-outcome --task-id <id> --pr {number}."
+            + ". Run for each missing finding (or use --label wrong|invented|no_live_trigger|out_of_scope|duplicate "
+            + "--evidence '<one line>'): "
+            + "; ".join(commands)
         )
 
 
@@ -6089,9 +6094,27 @@ def record(
     return result
 
 
+def _require_ci_not_red(repository: str, number: int, head_sha: str) -> None:
+    """Refuse budget-check when required checks are already red on this head (#3494)."""
+    from lu_machinery.dispatcher import checks
+
+    try:
+        checks.check_review_required_checks(repository, number, head_sha)
+    except checks.RefusalError as exc:
+        message = str(exc)
+        if exc.refusal_reason == checks.RefusalReason.REVIEW_CI_FAILED:
+            marker = "has failed required checks: "
+            if marker in message:
+                names = message.split(marker, 1)[1].split(";", 1)[0].strip()
+                raise RecordError(f"CI is red: {names}, fix first") from None
+            raise RecordError("CI is red, fix first") from None
+        raise RecordError(message) from None
+
+
 def budget_check(
     repository: str, number: int, *, task_root: Path | None = None, head: str | None = None,
     review_profile: str | None = None, review_mode: str | None = None, next_round: bool = False,
+    check_ci: bool = True,
 ) -> dict[str, Any]:
     """The recorder's round decision for a verdict at the PR's current head, before any review runs.
 
@@ -6152,6 +6175,8 @@ def budget_check(
         _require_prior_outcomes(
             task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
         )
+        if check_ci:
+            _require_ci_not_red(github.active, number, sha)
     return {"pr": number, "head": sha, "admitted": True, **receipt}
 
 
@@ -6210,7 +6235,7 @@ def dispatch_budget_check(
             number = _open_pr_number(repository, branch)
         if number is not None:
             return budget_check(repository, number, task_root=task_root, head=head,
-                                review_profile=review_profile, review_mode=review_mode)
+                                review_profile=review_profile, review_mode=review_mode, check_ci=False)
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         pr_view = None
@@ -6227,15 +6252,15 @@ def dispatch_budget_check(
             repo = repository_identity(repository)
         except (FleetRepoError, OSError) as exc:
             raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
-        if any(repo_id == repo and pr == number and reviewed != head
-               for _, repo_id, pr, reviewed, _ in requirements):
-            return budget_check(repository, number, task_root=task_root, head=head)
+        if any(finding_ids and repo_id == repo and pr == number and reviewed != head
+               for (_, repo_id, pr, reviewed, _), finding_ids in requirements.items()):
+            return budget_check(repository, number, task_root=task_root, head=head, check_ci=False)
     if not records:
         # With no recorded or reserved review rounds, the first round fits every declared budget.
         return None
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
-        return budget_check(repository, number, task_root=task_root, head=head)
+        return budget_check(repository, number, task_root=task_root, head=head, check_ci=False)
     budget = repository_review_rounds(repository)
     heads = dispatched_rounds(runs=runs, comments=(), login="")
     # Only the full check reads the CTO extension when the default or repository cap is reached.
@@ -6251,7 +6276,7 @@ def dispatch_budget_check(
             f"REVIEW_BUDGET_EXHAUSTED: branch {branch} has {len(heads)} charged or reserved heads and no open PR; "
             f"its budget is {budget} rounds; {roles}; budget end is never approval, escalate instead"
         )
-    return budget_check(repository, number, task_root=task_root, head=head)
+    return budget_check(repository, number, task_root=task_root, head=head, check_ci=False)
 
 
 RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'
@@ -6265,14 +6290,15 @@ RECORDER_EXAMPLES = (
 def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="record_cf_verdict.py budget-check",
-        description="Ask the verdict recorder whether a review round at the PR's current head would be admitted.\n"
+        description="Ask the verdict recorder whether a review round at the PR's current head would be admitted,\n"
+        "including round budget, prior finding outcomes, and required CI checks.\n"
         "Run it before dispatching a reviewer; it reads only and writes no receipt.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} budget-check "
         "--repository owner/name --pr 42\n"
         "Outputs: JSON on stdout: admitted, the budget, unrecorded_rounds (counted heads without a published verdict)\n"
         "  and any review extension, exemption, or repair-round receipt.\n"
-        "Exit codes: 0: admitted; 1: refused (the reason names what to escalate); 2: primary bootstrap refused.\n"
+        "Exit codes: 0: admitted; 1: refused (the reason names what to fix or escalate); 2: primary bootstrap refused.\n"
         "Related: agents_extensions/shared/skills/review-loop/references/policy.md",
     )
     parser.add_argument("--repository", required=True, help="GitHub owner/name of the PR")

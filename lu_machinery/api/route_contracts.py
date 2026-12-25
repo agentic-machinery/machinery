@@ -648,14 +648,17 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/monitor/brief/v1",
         "exact",
         "http",
-        "Daily Monitor brief for the home page and agents: needs your answer, blocked work, server-ranked limits running "
+        "Daily Monitor brief for the home page and agents: needs your answer, every running, starting and queued task "
+        "below the task that started it, blocked work, server-ranked limits running "
         "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
         "failures, disk and untrusted readings), and zero-decision lead selection.",
-        "Stored Monitor readings only: owner waits, coordinators, pull requests, planning blockers, subscription/credit "
+        "Stored Monitor readings only: owner waits, the workers snapshot of the dispatch task store with the first heading "
+        "of each stored brief, coordinators, pull requests, planning blockers, subscription/credit "
         "limits, milestones history, cached journal, alerts, telemetry work-health log, and cached disk census.",
         "Local-only (shared body-read guard), Cache-Control: no-store, registered before the static catch-all. Reads "
         "stored observations only without starting collections, calling HTTP routes or calling providers. Every section "
-        "carries source, observation time, age, bound, state and reason; private repositories appear as counts only.",
+        "carries source, observation time, age, bound, state and reason; private repositories appear as counts only, and "
+        "a running task of theirs without its title.",
         ("index.html", "operators", "agents"),
         "Public-safe daily brief sharing stored readers with /api/orient?view=steering without changing orient or steering.",
         "low; missing, stale or refused sources stay typed unknown and never hide healthy sections",
@@ -1040,7 +1043,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Daily Monitor brief: needs your answer, blocked work, limits running out, 24h delivered work, and one-line "
+        "Daily Monitor brief: needs your answer, the agents working now, blocked work, limits running out, 24h delivered work, and one-line "
         "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
         "tables.",
         "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "

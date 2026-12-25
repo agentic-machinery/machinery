@@ -1061,6 +1061,45 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
         assert public.get("/api/session-streams/v1/coordinators?view=details").status_code == 403
 
 
+@pytest.mark.usefixtures("public_registry")
+@pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
+    ({"machinery", "kubedojo-labs"}, 5, False, True),
+    ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public
+    ({"machinery", "kubedojo-labs"}, VISIBILITY_FRESHNESS_BOUND_S + 1, False, False),  # nobody confirmed it since
+    ({"machinery", "kubedojo-labs"}, 5, True, False),  # the next reading failed, so the collector took the decision back
+    (None, 0, False, False),  # no decision yet
+])
+def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirmed_public(
+    tmp_path: Path, confirmed: set[str] | None, decision_age: float, withdrawn: bool, shown: bool,
+) -> None:
+    """Defect class: a stored brief shows the title of a task after GitHub's confirmation expired or was withdrawn."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    now = time.time()
+    registry = snapshot_store.registry_public_pairs()
+    assert registry is not None
+    if confirmed is not None:
+        pairs = frozenset(pair for pair in registry if pair[0] in confirmed)
+        writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
+    if withdrawn:
+        writer.publish_visibility(None)
+    item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery"}
+    brief = {
+        "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
+    }
+    writer.write_snapshot(
+        key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
+        collected_at=now, stale_after_s=180.0,
+    )
+    writer.close()
+    with _snapshot_client(ctx) as client:
+        response = client.get("/api/monitor/brief/v1")
+    assert response.status_code == 200 and response.json()["running"]["total"] == 1
+    first, second = response.json()["running"]["items"]
+    assert (first["title"], first["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
+    assert second["title_withheld"] is False
+
+
 # Invented values: every setting of monitor_schedule.yaml outside the snapshot rows and lesson_report.
 _INVENTED_SCHEDULE: dict[str, dict[str, Any]] = {
     "visibility": {"stale_after_s": 201, "future_skew_s": 3},
