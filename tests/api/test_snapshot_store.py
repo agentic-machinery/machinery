@@ -362,6 +362,34 @@ def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_pat
             "too_early_in_window" if reason == "recent_use_unknown" else "stale_reading")
 
 
+def test_the_subscriptions_route_gives_the_answer_that_the_pages_show(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: the web process builds its own answer without the collector's readings, and tells ``no_monitor_reading``
+    for accounts whose numbers the page shows; or one account without a reading is hidden behind a fresh heading."""
+    from types import SimpleNamespace
+
+    ctx, url = fixture_context(tmp_path), "/api/runtime/subscriptions"
+    now = time.time()
+    stamp = datetime.fromtimestamp(now - 5, tz=UTC).isoformat()
+    accounts = [{"account": "Claude a", "reading": {"status": "fresh", "read_at": stamp, "age_s": 5}, "weekly": {"used_pct": 20.0}},
+                {"account": "Claude b", "reading": {"status": "unknown"}, "plan": {"ended": True}}]
+    budget = {"subscriptions": {"catalog_models": None, "providers": [{"provider": "claude", "accounts": accounts}]}}
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    monkeypatch.setattr(snapshot_store, "time", SimpleNamespace(time=lambda: now))
+    with _snapshot_client(ctx) as client:
+        assert (client.get(url).status_code, client.get(url).json()) == (503, {"detail": "routing budget warming"})
+        states = []
+        for ended in (True, False):
+            accounts[1]["plan"]["ended"] = ended
+            writer.write_snapshot(key="routing-budget:dispatch:subs", status_code=200, content_type="application/json",
+                                  body=json.dumps(budget).encode(), collected_at=now, stale_after_s=ROUTING_BUDGET_MAX_AGE_S)
+            alone = client.get(url)
+            assert alone.json() == client.get("/api/state/routing-budget?include_subscriptions=true").json()["subscriptions"]
+            assert alone.json()["providers"][0]["accounts"][0]["weekly"] == {"used_pct": 20.0}
+            states.append((alone.headers["X-Snapshot-State"], alone.headers["X-Snapshot-Source"]))
+    writer.close()
+    assert states == [("fresh", "store"), ("stale", "store")]
+
+
 def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:
     """Defect class: custom limit on /api/delegate/tasks bypassing snapshot store or returning wrong count."""
     ctx = fixture_context(tmp_path)

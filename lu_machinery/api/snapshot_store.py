@@ -952,6 +952,9 @@ _AUDIENCE_PATHS = frozenset({
     "/api/delegate/active", "/api/delegate/recent", "/api/delegate/tasks", "/api/fleet/model-stats",
 })
 _COORDINATOR_DETAIL_PREFIX = "/api/session-streams/v1/coordinators/"
+# Served as the ``subscriptions`` section of the stored routing budget: only the collector's process holds the
+# readings that need a sign-in (Claude, AGY b), and the pages read that section.
+_SUBSCRIPTIONS_PATH = "/api/runtime/subscriptions"
 _COORDINATOR_ID_RE = re.compile(r"^(?:cto|epic:[1-9][0-9]*)$")
 
 
@@ -1147,7 +1150,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
 
 SNAPSHOT_SPECS: tuple[SnapshotSpec, ...] = _build_snapshot_specs()
 SNAPSHOT_SPECS_BY_KEY: Mapping[str, SnapshotSpec] = {spec.key: spec for spec in SNAPSHOT_SPECS}
-SNAPSHOTTED_PATHS: frozenset[str] = frozenset(spec.path for spec in SNAPSHOT_SPECS)
+SNAPSHOTTED_PATHS: frozenset[str] = frozenset({_SUBSCRIPTIONS_PATH, *(spec.path for spec in SNAPSHOT_SPECS)})
 
 # Prometheus heavy-collector exposition snapshots (merged with live in-process HTTP + process metrics).
 METRICS_PUBLIC_KEY = "metrics:public"
@@ -1192,6 +1195,8 @@ def resolve_request_snapshot(
     if path.startswith(_COORDINATOR_DETAIL_PREFIX):
         coord_id = path.removeprefix(_COORDINATOR_DETAIL_PREFIX)
         return None if _normalized_query(request) or not _COORDINATOR_ID_RE.fullmatch(coord_id) else (SNAPSHOT_SPECS_BY_KEY["coordinators:details:trusted"], {"coordinator_detail_id": coord_id})
+    if path == _SUBSCRIPTIONS_PATH:
+        return None if _normalized_query(request) else (SNAPSHOT_SPECS_BY_KEY["routing-budget:dispatch:subs"], {"section": "subscriptions"})
     if path not in SNAPSHOTTED_PATHS:
         return None
     params = _normalized_query(request)
@@ -2006,6 +2011,18 @@ def build_snapshot_response(
         body, etag, force_stale = (raw := json.dumps(detail, separators=(",", ":")).encode("utf-8")), compute_etag(raw), False
     else:
         body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {}, current)
+        if isinstance(name := (options or {}).get("section"), str):
+            section = (_load_json_dict(body) or {}).get(name)
+            if not isinstance(section, dict):
+                return build_warming_response(spec)
+            body = json.dumps(section, separators=(",", ":")).encode("utf-8")
+            etag = compute_etag(body)
+            # One account without a fresh reading makes the whole answer stale, never empty.
+            force_stale = force_stale or any(
+                panel_values.mapping(account.get("reading")).get("status") != "fresh"
+                for provider in panel_values.rows(section.get("providers"), 16)
+                for account in panel_values.rows(provider.get("accounts"), 16)
+                if not panel_values.mapping(account.get("plan")).get("ended"))
     freshness = panel_values.snapshot_headers(
         None if record.unavailable else age_s,
         record.stale_after_s,
@@ -2133,7 +2150,7 @@ class SnapshotServeMiddleware:
             await self.app(scope, receive, send)
             return
         spec, options = matched
-        scope["route"] = _SnapshotRouteLabel("/api/session-streams/v1/coordinators/{coordinator_id}" if "coordinator_detail_id" in options else spec.path)
+        scope["route"] = _SnapshotRouteLabel("/api/session-streams/v1/coordinators/{coordinator_id}" if "coordinator_detail_id" in options else request.url.path if "section" in options else spec.path)
         if spec.scope == "local_only" or options.get("local_refresh"):
             refusal = self._local_refusal_response(request)
             if refusal is not None:
