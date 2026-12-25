@@ -1373,7 +1373,7 @@ def rows_path(batch_state_dir: Path) -> Path:
 SETTLEMENT_LOCK_WAIT_S = 5.0
 _LOCK_POLL_S = 0.05
 # Rows a backfill writes per hold of the lock: it re-reads each one's sidecar there, and other writers wait.
-_BACKFILL_BATCH = 64
+_BACKFILL_BATCH = 64  # not-a-parameter: bounds one hold of the lock, the same on every host
 _NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
 
 
