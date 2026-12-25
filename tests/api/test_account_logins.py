@@ -241,7 +241,10 @@ def test_the_page_shows_every_server_with_its_own_state(fleet):
     assert account_logins.needed_sign_ins() is None  # nobody has asked yet
     fleet.servers.update({"peer-w": [_login(account="sub"), _login(REJECTED, 7), _login(UNANSWERED, 8)],
                           "10.0.0.7": [_login("codex_account_renewal_late", 7)]})
+    fleet.logins["sub"] = [_login(REJECTED, 7, "sub"), _login(UNANSWERED, 8, "sub")]
     fleet.run()
+    [main] = [row for row in account_logins._snapshot["accounts"] if row["account"] == "Codex a"]
+    assert (main["logged_in"], main["error"]) == (False, REJECTED)
     assert fleet.shown() == [("peer-w", "Codex a", True, END, None), ("peer-w", "Codex b", False, END, REJECTED),
                              ("another server", "Codex b", True, END, "codex_account_renewal_late")]
     fleet.servers.update({"peer-w": None, "10.0.0.7": [_login()]})
