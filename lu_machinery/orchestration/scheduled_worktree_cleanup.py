@@ -78,8 +78,12 @@ from lu_machinery.orchestration.fleet_repos import (
     same_repository,
 )
 from lu_machinery.orchestration.pool_headroom import _read_limit
-from lu_machinery.orchestration.task_record_store import iter_task_records, task_archive_lock
-from lu_machinery.orchestration.task_record_store import read_listed_task_record as read_task_record
+from lu_machinery.orchestration.task_record_store import (
+    TaskIndexRow,
+    TaskInventory,
+    iter_indexed_task_records,
+    task_archive_lock,
+)
 from lu_machinery.orchestration.tmp_leak_sweep import sweep_tmp_leaks
 from lu_machinery.review.isolation import sweep_review_temp_orphans
 
@@ -774,64 +778,105 @@ def _inspect_terminal_git(worktree: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def _dispatch_folders(dispatch: Path) -> set[Path] | None:
+    """An incomplete listing cannot exclude any tree. Probe paths individually instead."""
+    folders: set[Path] = set()
+    try:
+        for agent in dispatch.iterdir():
+            if not stat.S_ISDIR(agent.lstat().st_mode):
+                return None  # do not enumerate through an agent symlink
+            folders.update(agent.iterdir())
+    except OSError:
+        return None
+    return folders
+
+
+def _rescue_filter(root: Path) -> Callable[[TaskIndexRow], bool]:
+    """Join dispatch folders to indexed paths, including borrowers with a different task ID."""
+    dispatch = root / ".worktrees" / "dispatch"
+    folders = _dispatch_folders(dispatch)
+
+    def match(row: TaskIndexRow) -> bool:
+        if not row.worktree_path:
+            return False
+        path = root / row.worktree_path
+        if folders is not None and path.parent.parent == dispatch and ".." not in path.parts:
+            return path in folders
+        # Older layouts, explicit paths and symlink aliases need the original containment check.
+        try:
+            if ".." in path.parts:
+                path = path.resolve()  # a missing intermediate name may cancel out
+            path.stat()
+            return path.resolve().is_relative_to(root)
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return True  # let inspection report the error
+
+    return match
+
+
 def report_terminal_worktrees(repo_root: Path) -> dict[str, Any]:
     """Inventory old terminal work without preserving or changing the worktrees."""
     rows: list[dict[str, Any]] = []
     root = repo_root.resolve()
     tasks_dir = state_paths.tasks_dir(worktree_git.control_plane_root(root))
     now = datetime.now(UTC)
-    with task_archive_lock(tasks_dir):
-        for path in iter_task_records(tasks_dir, include_archive=True):
-            row = {"task_id": path.stem, "action": "error"}
-            try:
-                record = read_task_record(path)
-                if record is None:
-                    continue
-                if not isinstance(record, dict):
-                    raise ValueError("invalid task record")
-                if record.get("status") not in worktree_git._TERMINAL_DISPATCH_STATUSES:
-                    continue
-                raw_path = record.get("worktree_path")
-                if raw_path is None:
-                    continue
-                if not isinstance(raw_path, str):
-                    raise ValueError("invalid worktree path")
-                worktree = (root / raw_path).resolve()
-                if not worktree.is_relative_to(root):
-                    continue
-                try:
-                    worktree.stat()
-                except FileNotFoundError:
-                    continue
-                finished = datetime.fromisoformat(str(record.get("finished_at")).replace("Z", "+00:00"))
-                age_seconds = (now - finished).total_seconds()
-                if age_seconds < 6 * 3600:
-                    continue
-                row["task_id"] = record.get("task_id") or path.stem
-                row["worktree_path"] = worktree.relative_to(root).as_posix()
-                hold = retention_hold_disposition(record, tasks_root=tasks_dir)
-                if hold is not None:
-                    if hold["worktree_disposition_reason"] == "task_record_damaged":
-                        raise ValueError(hold["worktree_disposition_detail"])
-                    continue
 
-                dirty = len(
-                    _inspect_terminal_git(worktree, "status", "--porcelain=v1", "--untracked-files=all").splitlines()
+    def damaged(path: Path, exc: OSError | ValueError) -> None:
+        rows.append({"task_id": path.stem, "action": "error",
+                     "error": f"terminal worktree inspection failed ({type(exc).__name__})"})
+
+    for path, record in iter_indexed_task_records(
+        tasks_dir, include_archive=True, strict=False, match_index=_rescue_filter(root),
+        inventory=TaskInventory(damaged),
+    ):
+        row = {"task_id": path.stem, "action": "error"}
+        try:
+            if record.get("status") not in worktree_git._TERMINAL_DISPATCH_STATUSES:
+                continue
+            raw_path = record.get("worktree_path")
+            if raw_path is None:
+                continue
+            if not isinstance(raw_path, str):
+                raise ValueError("invalid worktree path")
+            worktree = (root / raw_path).resolve()
+            if not worktree.is_relative_to(root):
+                continue
+            try:
+                worktree.stat()
+            except FileNotFoundError:
+                continue
+            finished = datetime.fromisoformat(str(record.get("finished_at")).replace("Z", "+00:00"))
+            age_seconds = (now - finished).total_seconds()
+            if age_seconds < 6 * 3600:
+                continue
+            row["task_id"] = record.get("task_id") or path.stem
+            row["worktree_path"] = worktree.relative_to(root).as_posix()
+            with task_archive_lock(tasks_dir):
+                hold = retention_hold_disposition(record, tasks_root=tasks_dir)
+            if hold is not None:
+                if hold["worktree_disposition_reason"] == "task_record_damaged":
+                    raise ValueError(hold["worktree_disposition_detail"])
+                continue
+
+            dirty = len(
+                _inspect_terminal_git(worktree, "status", "--porcelain=v1", "--untracked-files=all").splitlines()
+            )
+            # F3 follow-up: a squash-merged branch can count as unpushed until its remote ref is gone.
+            unpushed = int(_inspect_terminal_git(worktree, "rev-list", "--count", "HEAD", "--not", "--remotes=origin"))
+            if dirty or unpushed:
+                row.update(
+                    action="report",
+                    branch=_inspect_terminal_git(worktree, "rev-parse", "--abbrev-ref", "HEAD"),
+                    dirty=dirty,
+                    unpushed=unpushed,
+                    age_seconds=int(age_seconds),
                 )
-                # F3 follow-up: a squash-merged branch can count as unpushed until its remote ref is gone.
-                unpushed = int(_inspect_terminal_git(worktree, "rev-list", "--count", "HEAD", "--not", "--remotes=origin"))
-                if dirty or unpushed:
-                    row.update(
-                        action="report",
-                        branch=_inspect_terminal_git(worktree, "rev-parse", "--abbrev-ref", "HEAD"),
-                        dirty=dirty,
-                        unpushed=unpushed,
-                        age_seconds=int(age_seconds),
-                    )
-                    rows.append(row)
-            except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
-                row["error"] = f"terminal worktree inspection failed ({type(exc).__name__})"
                 rows.append(row)
+        except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
+            row["error"] = f"terminal worktree inspection failed ({type(exc).__name__})"
+            rows.append(row)
     return {"summary": {"candidate": sum(row["action"] == "report" for row in rows)}, "tasks": rows}
 
 
@@ -1221,33 +1266,25 @@ def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, 
     except Exception as exc:  # one failed record must not hide the others' state
         complete, error = False, f"settlement retry failed ({type(exc).__name__})"
     github.degraded()
-    records: list[dict[str, Any]] = []
     unreadable: list[str] = []
-    # The hot record set iter_task_records yields, read here so that a directory or record that
-    # cannot be listed or read marks the scan incomplete instead of disappearing from it.
-    try:
-        with task_archive_lock(root):
-            with os.scandir(root) as entries:
-                names = sorted(entry.name for entry in entries if entry.name.endswith(".json"))
-            for name in names:
-                try:
-                    record = read_task_record(root / name)
-                    if record is None:
-                        continue
-                except IsADirectoryError:
-                    continue
-                except (OSError, ValueError):
-                    complete = False
-                    unreadable.append(name)
-                    continue
-                if isinstance(record, dict):  # a JSON value that is not an object is no task record
-                    records.append(record)
-    except OSError:
-        complete = False
-        unreadable.append(root.name)
     trees: list[dict[str, Any]] = []
-    # The same record set settlement reads (dispatch v2); legacy records name trees it never settles.
-    for record in records:
+
+    def damaged(path: Path, _exc: OSError | ValueError) -> None:
+        nonlocal complete
+        complete = False
+        unreadable.append(path.name)
+
+    def listing_error(path: Path, exc: OSError) -> None:
+        if path == root or not path.is_dir():  # the previous hot scan ignored directories ending in .json
+            damaged(path, exc)
+
+    # Keep the complete hot JSON inventory, including sidecars. As in settlement, a
+    # relative path here is relative to the process, not to an individual repository.
+    for _, record in iter_indexed_task_records(
+        root, include_archive=False, strict=False, inventory=TaskInventory(damaged, include_sidecars=True),
+        match_index=lambda row: bool(row.worktree_path) and os.path.isdir(row.worktree_path),
+        on_error=listing_error,
+    ):
         path = record.get("worktree_path")
         if (record.get("schema_version") != 2 or not worker._finished(record)
                 or (record.get("options") or {}).get("cwd")
