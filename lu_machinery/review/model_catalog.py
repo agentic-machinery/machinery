@@ -33,7 +33,6 @@ _LOG = logging.getLogger(__name__)
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "config" / "model_catalog.yaml"
 PROJECT_ROOT = CATALOG_PATH.parents[2]
 CATALOG_SCHEMA_VERSIONS = {"legacy": "model-catalog.v1", "routing": "model-catalog.v1.1"}
-EXPECTED_SCHEMA_VERSION = CATALOG_SCHEMA_VERSIONS["legacy"]
 SUPPORTED_SCHEMA_VERSIONS = frozenset(CATALOG_SCHEMA_VERSIONS.values())
 VALID_LIFECYCLES = frozenset({"active", "fallback", "hold", "retired"})
 VALID_RISKS = frozenset({"low", "medium", "high", "critical"})
@@ -1426,16 +1425,6 @@ class AdvisoryRolePolicy:
     @property
     def advisor_models(self) -> frozenset[str]:
         return frozenset(model for models in self.advisors.values() for model in models)
-
-    def advisor_outside(self, author_family: str) -> str | None:
-        """The designated advisor for a proposal from ``author_family``: the one holder outside it.
-
-        None unless the author's family holds the role and exactly one model
-        outside it does (operator-expectations item 12: a proposal from any
-        other author needs both advisors; two candidates are no designation).
-        """
-        others = [model for family, models in self.advisors.items() if family != author_family for model in models]
-        return others[0] if len(others) == 1 and author_family in self.advisors else None
 
 
 def advisory_role_policy(role: str, catalog: dict[str, Any] | None = None) -> AdvisoryRolePolicy:

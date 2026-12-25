@@ -1224,17 +1224,6 @@ def _refuse_pr_head_movement(result: dict, *, pr_number: int, resolved_sha: str)
     )
 
 
-def _review_target_kwargs(args) -> dict[str, str | int | None]:
-    """Pass an explicit branch target only to a review ask."""
-    branch = getattr(args, "branch", None)
-    pr_number = getattr(args, "pr", None)
-    if branch is None and pr_number is None:
-        return {}
-    if not getattr(args, "review", False):
-        raise SystemExit("--branch/--pr require --review")
-    return {"review_branch": branch, "review_pr_number": pr_number}
-
-
 def _handle_acp_compat(args, target: str) -> None:
     """Route a legacy ask command through the single ACP compatibility shim."""
     # The rules core first: before a PR head is resolved, a review is

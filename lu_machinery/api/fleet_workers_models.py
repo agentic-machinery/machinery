@@ -7,10 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-WORKER_KINDS = frozenset({"driver", "delegate", "job", "service"})
-WORKER_STATES = frozenset({"live", "starting", "zombie", "needs_attention"})
 SEAT_MODELS = frozenset({"single", "multi"})
-WORKER_SOURCES = frozenset({"driver", "delegate", "job", "marker", "project_state"})
 MAX_WORKERS_PER_REPORT = 200
 
 _AGENT_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")

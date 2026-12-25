@@ -22,17 +22,6 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines as split_jsonl_lines
 from lu_machinery.fleet_comms.contracts import AssistantSegment, CompletionState, ResponseEnvelope
 
-PRIMARY_ADAPTERS = frozenset({"codex", "claude", "agy"})
-REMAINING_ADAPTERS = frozenset(
-    {
-        "grok",
-        "grok-build",
-        "kimi",
-        "cursor",
-        "opencode",
-    }
-)
-
 _LENGTH_REASONS = frozenset(
     {
         "length",

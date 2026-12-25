@@ -133,12 +133,6 @@ def _agy_state_roots(agy_account: object) -> tuple[Path, Path] | None:
         return None
 
 
-def _agy_state_dir(agy_account: object) -> Path | None:
-    """Resolve the AGY state directory (``<home>/.gemini/antigravity-cli``) for ``agy_account``."""
-    roots = _agy_state_roots(agy_account)
-    return roots[1] if roots is not None else None
-
-
 def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> ContextOccupancy:
     """The turn's current context size from its own native session, or a named unknown.
 

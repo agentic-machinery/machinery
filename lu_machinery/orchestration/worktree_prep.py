@@ -38,10 +38,6 @@ from typing import Any
 from lu_machinery.common.acp_runtime_lock import owner_alive, process_start_time
 from lu_machinery.common.git_context import sanitized_git_env
 
-# The lock reason git writes while ``git worktree add`` is still checking out
-# and removes once the add finishes. Dispatch runs the add in the C locale, so
-# git does not translate it.
-INITIALIZING_LOCK_REASON = "initializing"
 ORPHANED_PREP_REASON = "dispatch_died_during_worktree_prep"
 # ``needs_attention`` kind of a registered worktree a stopped add left behind.
 LEFTOVER_KIND = "initializing_leftover"
