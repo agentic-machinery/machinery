@@ -589,6 +589,8 @@ def cleanup(
         "clock_utc": now.isoformat(),
     }
     try:
+        if now.tzinfo != UTC:
+            raise Unknown("clock must be UTC")
         initial, heads = read_evidence(api, allow_private=allow_private)
         validate_source(api, initial)
         report["source_sha"] = initial.revision

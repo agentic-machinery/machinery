@@ -560,6 +560,7 @@ def _response(payload, status=200, **headers):
 
 @pytest.mark.parametrize(("size", "requests"), [(149, 9), (300, 14)])
 def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkeypatch, size, requests):
+    """Defect class: discovery spends O(branches) per-branch API calls and exhausts budget on large inventories."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     branches = [_branch("main", HEAD, True)]
@@ -576,6 +577,7 @@ def test_discovery_does_not_spend_per_branch_calls_on_old_unmatched_heads(monkey
 
 
 def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
+    """Defect class: statically excluded branches spend per-branch REST calls or GraphQL batch slots."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     names = ["salvage/a", "claude/cto-opus56-seatX", "locked", "keep", "topic", "base", "gh-readonly-queue/q"]
@@ -590,6 +592,7 @@ def test_exclusions_cost_no_individual_reads_or_batch_slots(monkeypatch):
 
 
 def test_discovery_cannot_authorize_moved_head_or_closed_pr_that_no_longer_matches(monkeypatch):
+    """Defect class: cached batch discovery authorizes deletion after head SHA or closed PR evidence changes."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     key = "pulls?state=closed&head=agentic-machinery%3Astale"
@@ -640,6 +643,7 @@ def _wire_http(monkeypatch, api, mutate, remaining=1000):
 
 @pytest.mark.parametrize("fault", ["errors", "alias", "repository", "head", "date", "cut", "duplicate", "missing-fork"])
 def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, fault):
+    """Defect class: incomplete, contradictory, or truncated GraphQL batch proceeds to deletion instead of failing closed."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.pages_by_endpoint["branches"][0].append(_branch("other"))
@@ -674,6 +678,7 @@ def test_partial_or_contradictory_batch_stops_before_any_deletion(monkeypatch, f
 
 
 def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monkeypatch, capsys):
+    """Defect class: budget exhaustion during removals fails the run or drops deferred candidates instead of resuming next day."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.pages_by_endpoint["branches"][0].append(_branch("second"))
@@ -701,6 +706,7 @@ def test_budget_pause_preserves_deferred_candidate_and_rechecks_it_next_day(monk
 
 
 def test_reused_name_requires_all_pages_and_retains_fork_collision_at_age_boundary(monkeypatch):
+    """Defect class: reused branch names miss closed PRs on later pages, accept fork collisions, or delete below 48h."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.objects[f"git/commits/{OLD}"]["committer"]["date"] = "2026-12-23T12:00:00Z"
@@ -728,6 +734,7 @@ def test_reused_name_requires_all_pages_and_retains_fork_collision_at_age_bounda
 
 
 def test_extra_final_pr_page_cannot_overrun_budget_or_authorize_partial_match(monkeypatch):
+    """Defect class: multi-page final closed-PR check overruns the request reserve or deletes on partial pagination."""
     _wire_source_env(monkeypatch)
     api = StubAPI()
     api.pages_by_endpoint["pulls?state=closed&head=agentic-machinery%3Astale"] = [
@@ -740,3 +747,13 @@ def test_extra_final_pr_page_cannot_overrun_budget_or_authorize_partial_match(mo
     report = m.cleanup(client, NOW, require_closed_pr=True)
     assert not report["failures"] and report["deferred"] == 1
     assert len(calls) == 15 and "state=closed" in calls[-1]
+
+
+def test_non_utc_clock_fails_closed_when_all_branches_excluded(monkeypatch):
+    """Defect class: skipping excluded branches bypasses UTC clock validation when no pending branches remain."""
+    _wire_source_env(monkeypatch)
+    api = StubAPI()
+    api.pages_by_endpoint["branches"] = [[_branch("main", HEAD, True)]]
+    report = m.cleanup(api, NOW.replace(tzinfo=None))
+    assert report["deleted"] == []
+    assert report["failures"] == [{"reason": "clock must be UTC"}]
