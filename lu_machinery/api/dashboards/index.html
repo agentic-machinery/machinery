@@ -323,16 +323,17 @@ function renderBriefEnded(section, reading = null, now = Date.now()) {
       + sectionMetaFooter(section, st);
   }
   const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
-  const partial = st.state === "partial" ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
-  const list = rows => {
+  const short = section.state === "partial" || section.reason === "some_task_records_unreadable";  // an old reading stays incomplete
+  const partial = short ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
+  const list = (rows, key) => {
     const [first, rest] = [rows.slice(0, MAX_BRIEF_ITEMS), rows.slice(MAX_BRIEF_ITEMS)];
     return (first.length ? `<ul class="run-list">${first.map(endedRow).join("")}</ul>` : "")
-      + (rest.length ? `<details><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
+      + (rest.length ? `<details class="brief-subfold" data-subfold-key="${key}"${subfoldOpenAttr(key)}><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
   };
-  const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${st.state === "partial" ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
-    + `<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
+  const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${short ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
+    + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
   const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
-  return stale + partial + count + list(section.failures) + list(section.items)
+  return stale + partial + count + list(section.failures, "ended-failures") + list(section.items, "ended-items")
     + elsewhere + sectionMetaFooter(section, st);
 }
 
@@ -1225,9 +1226,9 @@ function announceOnce(id, message) {
   el.textContent = message;
 }
 
-function canUpdateNode(el) {
+function canUpdateNode(el, focusKept = false) {
   if (!el || typeof document !== "object" || !document) return false;
-  if (el.contains && document.activeElement && el.contains(document.activeElement)) return false;
+  if (!focusKept && el.contains && document.activeElement && el.contains(document.activeElement)) return false;
   const sel = document.getSelection?.();
   if (sel?.rangeCount && !sel.isCollapsed && sel.getRangeAt(0)?.intersectsNode?.(el)) return false;
   return true;
@@ -1236,9 +1237,12 @@ function canUpdateNode(el) {
 function setHtmlStable(id, html) {
   if (lastRenderedHtml.get(id) === html) return;
   const el = document.getElementById(id);
-  if (!el || !canUpdateNode(el)) return;
+  // Focus on the line of a fold stays there for as long as nobody moves it: update around it and give it back.
+  const held = document.activeElement?.tagName === "SUMMARY" && el?.contains?.(document.activeElement) ? document.activeElement.parentElement?.dataset?.subfoldKey : null;
+  if (!el || !canUpdateNode(el, Boolean(held))) return;
   el.innerHTML = html;
   lastRenderedHtml.set(id, html);
+  if (held) el.querySelector(`details[data-subfold-key="${held}"] > summary`)?.focus({preventScroll: true});
 }
 
 function syncFoldDisclosure(key, hasProblem) {
@@ -1373,8 +1377,9 @@ function paintBrief(now = Date.now(), forceRender = false) {
       ? `${st.state}|${paceRowMask}`
       : st.state;
     if (forceRender || prevState !== stateKey || !lastRenderedHtml.has(`${id}-content`)) {
-      lastSectionStates.set(id, stateKey);
-      setHtmlStable(`${id}-content`, extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now));
+      const html = extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now);
+      setHtmlStable(`${id}-content`, html);
+      if (lastRenderedHtml.get(`${id}-content`) === html) lastSectionStates.set(id, stateKey);  // else try again at the next paint
     } else {
       const spanEl = document.querySelector?.(`#${id}-content [data-brief-age]`);
       if (spanEl) {
