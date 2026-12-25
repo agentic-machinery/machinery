@@ -22,6 +22,7 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer.loader import ConfigOverrideError
 from lu_machinery.config_layer.schemas import validate_config
+from lu_machinery.dispatcher import pool_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.telemetry import cost_report
 from tests.helpers import current_sol
@@ -776,6 +777,7 @@ def test_an_early_reset_ends_the_drain_deadline() -> None:
 
     after = _claude_a(start, 0.0, anchor, plan, readings)
     assert (after["target_reason"], after["target_source"], after["spend_allowed"]) == ("reset", "model", True)
+    assert (before["drain_deadline_at"], after["drain_deadline_at"]) == ("2026-12-24T17:15:00Z", None)
     assert after["required_burn_pct_per_hour"] == pytest.approx(100 / 84)
     # It stays ended while the new allowance is used, and past the old deadline.
     for hours, used in ((2, 12.0), (12, 20.0)):
@@ -794,6 +796,69 @@ def test_an_early_reset_ends_the_drain_deadline() -> None:
     assert (closed["status"], closed["pace_reason"]) == ("near_cap", "conserve")
     reserved = _claude_a(now, 90.0, anchor, {**plan, "cto_reserve_pct": 15}, readings)
     assert (reserved["status"], reserved["pace_reason"]) == ("near_cap", "cto_reserve")
+
+
+def _served_pools(monkeypatch, tmp_path, now: datetime, accounts: dict[str, dict[str, object]], plan=None) -> dict[str, dict]:
+    """The pool rows that Monitor serves the dispatcher for Claude accounts ``a`` and ``b``; ``plan`` drains account a."""
+    rows = [{"account": f"Claude {label}", **row} for label, row in accounts.items()]
+    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings())
+    monkeypatch.delenv(subscriptions.DRAIN_PLAN_ENV, raising=False)
+    if plan is not None:
+        path = tmp_path / "drain.json"
+        path.write_text(json.dumps({"claude:a": {"window_resets_at": accounts["a"]["weekly"]["resets_at"], **plan}}))
+        monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
+    pools = state_router._pool_view(state_router._pool_pace(now, tmp_path / "tasks"), None, now=now)
+    return state_router._public_routing_budget({"pools": pools})["pools"]
+
+
+@pytest.mark.parametrize(("deadline_h", "plan", "line_pct"), [
+    (84, {}, 50.0), (60, {}, 70.0), (30, {}, 100.0), (None, {"cto_reserve_pct": 15}, 25.0), (None, None, 25.0),
+], ids=["deadline at the pool's own target", "other deadline", "deadline has passed", "only a reserve", "no plan"])
+def test_only_a_drain_deadline_ends_the_even_line_before_the_reset(monkeypatch, tmp_path, deadline_h, plan, line_pct) -> None:
+    """Defect class: a deadline that equals the pool's own target or has passed reads as none, or a reserve reads as one.
+
+    Then ordinary work waits against the operator's order to drain, or runs ahead without one.
+    """
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)  # 42 hours into the week
+    if deadline_h is not None:
+        plan = {"deadline": (now + timedelta(hours=deadline_h - 42)).isoformat()}
+    pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, 40.0, reset_hours=126)}, plan)
+    even = pool_pace.line(pools["claude:a"], now)
+    assert (even["line_pct"], even["starts_at"] is None) == (line_pct, deadline_h is not None)
+
+
+@pytest.mark.parametrize(("used", "held"), [(94.96, False), (95.04, True)])
+def test_the_last_day_is_judged_by_the_unrounded_reading(monkeypatch, tmp_path, used, held) -> None:
+    """Defect class: 5.04% left is shown as 5%, and the account is held through its last day although that share is lost."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    row = _deficit_row(now, used, reset_hours=23)
+    row["weekly"].update(used_pct=95.0, left_pct=5.0)
+    pools = _served_pools(monkeypatch, tmp_path, now, {"a": row})
+    assert pools["claude:a"]["used_pct"] == 95.0
+    assert (pool_pace.line(pools["claude:a"], now)["starts_at"] is not None) == held
+
+
+@pytest.mark.parametrize("reset_known", [True, False])  # some meters name the next reset only after the first use
+def test_new_work_moves_to_an_account_that_was_just_reset(monkeypatch, tmp_path, reset_known) -> None:
+    """Defect class: a just reset account has no measured burn, so new work waits on its twin, which is ahead of its line."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+
+    def choose(used_a: float, reading_b: str = "fresh") -> dict[str, object]:
+        twin = _deficit_row(now, 0.0, reset_hours=168)
+        twin.update(pace=subscriptions._unknown("too_early_in_window"), reading={**twin["reading"], "status": reading_b})
+        if not reset_known:
+            twin["weekly"]["resets_at"] = None
+        pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, used_a, reset_hours=126), "b": twin})
+        assert pools["claude:b"]["pace_deficit_pct_per_hour"] is None
+        return pool_pace.choose("claude", "a", {"generated_at": now.isoformat(), "pools": pools}, lambda _label: None, now=now)
+
+    record = choose(40.0)  # account a is at 40%, its line at 25%
+    assert (record["chosen"], record["source"], record["reason"]) == ("b", "pace", "default_ahead_of_line")
+    # Unknown pace stays no preference while the default takes work itself, and an old reading proves no room.
+    for kept in (choose(24.0), choose(40.0, "stale")):
+        assert (kept["chosen"], kept["reason"]) == ("a", "pace_unknown:b")
 
 
 @pytest.mark.parametrize("hours", [2, 12])  # before and after the old deadline

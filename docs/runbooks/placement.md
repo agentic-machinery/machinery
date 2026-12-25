@@ -355,7 +355,7 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 - **What waits:** a refusal for load (a peer's: `load_above_aim`), host memory, memory pressure, the worker memory pool,
   the write-worker cap or test slots, also when a subscription limit is hit at the same time, and a pinned peer without
   room. Also a start that only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch
-  interval, or the cap on that subscription's live writers.
+  interval, the cap on that subscription's live writers, or an account ahead of its even line (next section).
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and their relayed dispatches,
@@ -378,8 +378,41 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   for the review can follow it, and the review starts only while that run is live (`queued_review_writer_ended`).
 - **Cancelling:** `cancel` works until the start is over. While a try is preparing the worktree it shows
   `"cancelling": true`; the start then ends before a worker runs. The same job can be submitted again once it ended.
+- **Order on one subscription:** a helper, a review or an override passes the starts that wait there for the even line,
+  not those that wait for the launch interval or the cap.
 - **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is
   queued: cancel that one first. `--no-queue` keeps the order; `--force-admission` passes it.
+
+### Waiting for the account's even line
+
+New work keeps every subscription account to its pace (operator order 2026-12-24). The even line spreads the week's
+allowance evenly from the account's last real reset to its next one. While an account has used more than one point above
+that line, a new write or reading task on it waits in the queue. It starts by itself once the line has caught up. An
+unpinned task goes to an account that is not ahead of its line, if the seat has one.
+
+| Not held | Why |
+| --- | --- |
+| A review | A landing needs it. |
+| A helper: a task that a running task dispatches | The running task needs it. |
+| An orchestrator turn | A turn cannot queue; it would be refused. |
+| `--pace-override "<reason>"` | The reason is in the task record as `pace_override`. Every other limit still applies. |
+| An account in its last 24 hours with more than 5 % left | What is left is lost at the reset. |
+| An account that spends down bought credits (`spend_down`) | It has no weekly pace. |
+
+New work that an orchestrator turn dispatches is held too, and still starts if the turn has ended meanwhile. From a turn
+on another server, or behind the AGY broker, it cannot queue: the refusal (`ahead_of_line`) names the wait in
+`retry_after_s`, a day at most, and the turn asks again then. `turn-dispatch` also takes `--pace-override`.
+
+A valid drain plan's `deadline` ends the line instead of the reset; once it has passed, the line holds nobody on that
+account until the reset. An account whose line cannot be computed holds nobody. The queue then shows the reason, for
+example `stale_reading`, or `no_window` for a pool without a reset model in `pool_pace.yaml` (AGY's Claude and GPT
+pools, Cursor).
+
+`dispatch status` shows `line` while a start is queued: the account (`meter`), `used_pct`, `line_pct` and `starts_at`. The
+time holds if nothing more is spent meanwhile. The Fleet page shows the same. Such a start looks again every five
+minutes. To start a waiting job now, cancel it and dispatch it again with `--pace-override`.
+
+### Behind the queue
 
 One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
 under the task store holds neither the brief nor any environment value. The process pauses

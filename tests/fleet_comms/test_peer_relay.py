@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1090,6 +1091,7 @@ def test_coordinator_turn_dispatch_idempotent_across_ssh_drops_and_lock_free(tas
     ({"task_card": "/etc/passwd"}, "relay_dispatch_path_forbidden"),
     ({"repo": "/tmp/evil-repo"}, "relay_dispatch_path_forbidden"),
     ({"base": "--force-admission"}, "relay_dispatch_path_forbidden"),
+    ({"pace_override": " "}, "relay_request_invalid"),
 ])
 def test_coordinator_turn_dispatch_forbids_unsafe_args(tasks, tmp_path, mutation, expected_error):
     """Defect class: relayed turn-dispatch admits admission bypasses, nested orchestrators, raw host
@@ -1165,6 +1167,50 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
     assert (code8, json.loads(out8)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
     assert launched == 3
     assert _dir_snapshot(tasks_root) == before
+
+
+def test_a_relayed_child_ahead_of_the_line_gets_its_wait_and_can_be_overridden(tasks, tmp_path, monkeypatch):
+    """Defect class: a turn on another server cannot learn when its child may start, or cannot pass on the order to start it now."""
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import host_admission
+    from lu_machinery.dispatcher.store import RefusalReason
+
+    _write_coordinator(tasks)
+    given = []
+
+    def fake_dispatch_main(argv, *, initialize_process=False, refusal_out=None):
+        args = dispatcher_cli.build_parser().parse_args(argv)
+        given.append(getattr(args, "pace_override", None))
+        if given[-1] is None:
+            opens = datetime.now(UTC) + timedelta(hours=3)
+            refusal_out.append(dispatcher_cli._classify_dispatch_exception(host_admission.Refused(
+                "refused", 3, refusal_reason=RefusalReason.SUBSCRIPTION_CAPACITY,
+                admission_record={"meter_defer": "ahead_of_line", "meter_line": {"starts_at": opens.isoformat()}})))
+            return 3
+        tasks(args.task_id, status="running", server=None, run_nonce="1" * 32,
+              parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE)
+        print(args.task_id, "1" * 32, sep="\n")
+        return 0
+
+    monkeypatch.setattr(dispatcher_cli, "main", fake_dispatch_main)
+    sent = []
+
+    def forward(verb, fields, body, **_kwargs):
+        sent.append(json.dumps({"verb": verb, "task": COORD_TASK, "nonce": COORD_NONCE, **fields}))
+        return EXIT_OK
+
+    monkeypatch.setattr(peer_relay, "coordinator_forward", forward)
+    command = ["coordinator-relay", "turn-dispatch", "--idempotency-key", "job", "--agent", "codex",
+               "--model", "gpt-6.2-sol", "--mode", "read-only", "--prompt", "fixture"]
+    assert main(command) == main([*command, "--pace-override", "operator order"]) == EXIT_OK
+
+    code, out, _ = serve(sent[0], b"fixture")
+    refused = json.loads(out)
+    assert (code, refused["error"], refused["defer"]) == (EXIT_ERROR, "subscription_capacity", "ahead_of_line")
+    assert refused["retry_after_s"] == pytest.approx(3 * 3600, abs=60)
+    code, out, _ = serve(sent[1], b"fixture")
+    assert (code, json.loads(out)["run_nonce"]) == (EXIT_OK, "1" * 32)
+    assert given == [None, "operator order"]
 
 
 @pytest.mark.usefixtures("plane")

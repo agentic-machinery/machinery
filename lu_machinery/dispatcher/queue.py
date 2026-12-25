@@ -11,8 +11,10 @@ capacity. Placement and every admission check run again on each try.
 Order is reviews first, then oldest first, among the tickets that wait for the same capacity on the same server. A
 start gets its place when it joins the queue, so a new one is behind every ticket of its priority. A ticket held back
 by something else too (a subscription, a release hold) keeps its place but holds back nobody. One that waits only for
-its turn on a subscription (the launch interval, the cap on its writers) goes before later ones on that subscription
-and holds back no other. The last order check and the publication of the start are one step under the queue lock.
+its turn on a subscription (the launch interval, the cap on its writers, an account ahead of its even line) goes before
+later ones on that subscription and holds back no other. A start the line does not hold (a helper, a review, an
+override) passes the ones it does hold. The last order check and the publication of the start are one step under the
+queue lock.
 
 A try can end at any check, so it replaces only what it learned. ``limits`` is where the last try ended. The order uses
 ``waits_for``, the limits last seen at the checks a try did reach, and ``unfit``, the commit each peer refused to run.
@@ -54,10 +56,12 @@ DIRECTORY = "admission-queue"
 # The limits another job's end can clear. One of them queues a start, unless a hard limit also stops it.
 _HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "write_workers", "test_slots",
                           "queue_order"})
-# A start waits for its turn on one subscription too: ``meter`` in its ticket names that subscription. A few seconds
-# or another job's end clear these two of its limits, and nothing here clears the others, or a cap of zero.
+# A start waits for its turn on one subscription too: ``meter`` in its ticket names that subscription. A few seconds,
+# another job's end or time alone (the even line catches up) clear these of its limits, and nothing here clears the
+# others, or a cap of zero.
 _PACE = "subscription_pace"
-_PACE_DEFERS = ("cap", "cadence")
+# The line moves about half a point an hour, so a start that waits for it looks again only this often.
+_LINE_PAUSE_S = 300.0  # not-a-parameter: only spares the host repeated checks during a wait of hours
 # No other job's end clears these. ``host_reading``: the host's state cannot be read, so nobody knows that it is full.
 _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
 _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_high", "load_above_aim"})
@@ -75,7 +79,7 @@ _SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_me
 # The options that do not say what runs: names, reasons and how to start. A repeat that differs in one of these joins the
 # first start; in any other option, also one added later, it is another job. ``bind`` adds account and brief as resolved.
 _NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initiator", "account_reason", "model_reason",
-                          "force_admission", "no_queue", "dry_run", "print_advisory_binding",
+                          "force_admission", "no_queue", "pace_override", "dry_run", "print_advisory_binding",
                           "claude_account", "codex_account", "agy_account"})
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
@@ -105,10 +109,23 @@ class Queued(Exception):
             return os.EX_TEMPFAIL
         task_id = self.ticket["task_id"]
         print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {view(self.ticket)['position']} "
-              f"(limit hit: {', '.join(self.ticket['limits'])}); {task_id} starts by itself when capacity frees; "
+              f"(limit hit: {', '.join(self.ticket['limits'])}){_line_text(self.ticket)}; {task_id} starts by itself when "
+              f"capacity frees; "
               f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
         return 0
+
+
+def _held_by_line(ticket: Ticket) -> bool:
+    return bool((ticket.get("line") or {}).get("starts_at"))  # a ticket from before the line has none
+
+
+def _line_text(ticket: Ticket) -> str:
+    line = ticket.get("line") or {}
+    if _held_by_line(ticket):
+        return (f"; {line['meter']} is {line['used_pct']:g}% used, its even line is at {line['line_pct']:g}% and catches up "
+                f"at {line['starts_at']}; --pace-override REASON starts now")
+    return f"; the even line of {line['meter']} is unknown: {line['unknown']}" if line.get("unknown") else ""
 
 
 def directory() -> Path:
@@ -181,9 +198,13 @@ def _ahead(ticket: Ticket, servers: Iterable[str], tasks: Path | None = None) ->
 
 
 def _ahead_on_meter(ticket: Ticket, meter: str | None, tasks: Path | None = None) -> list[Ticket]:
-    """The earlier tickets that wait only for their turn on the subscription this one would use."""
+    """The earlier tickets that wait only for their turn on the subscription this one would use.
+
+    A start that the even line does not hold passes those that wait for the line, and no others.
+    """
     return [] if meter is None else _earlier(
-        ticket, lambda other: bool(other.get("holds_turn")) and other.get("meter") == meter, tasks)
+        ticket, lambda other: bool(other.get("holds_turn")) and other.get("meter") == meter
+        and (ticket.get("keeps_line", True) or not _held_by_line(other)), tasks)
 
 
 def _earlier(ticket: Ticket, blocks: Callable[[Ticket], bool], tasks: Path | None = None) -> list[Ticket]:
@@ -211,7 +232,7 @@ def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
         "position": (len(_ahead(ticket, ticket["servers"], tasks))
                      + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1),
-        "writer_run": ticket.get("writer_run"),
+        "writer_run": ticket.get("writer_run"), "line": ticket.get("line"),
     }
 
 
@@ -355,7 +376,9 @@ def _limits(exc: BaseException) -> list[str]:
     if isinstance(exc, placement.PlacementError):  # only this one ends in a code; another's detail may be a path
         return [str(exc).rpartition(": ")[2] if exc.code == "placement_server_ineligible" else exc.code]
     record = getattr(exc, "admission_record", None) or {}
-    paced = record.get("meter_defer") in _PACE_DEFERS and record.get("meter_effective_cap") != 0
+    # The line opens by itself. The other two concern writers, for whom a cap of zero never opens.
+    paced = record.get("meter_defer") == "ahead_of_line" or (
+        record.get("meter_defer") in ("cap", "cadence") and record.get("meter_effective_cap") != 0)
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]
 
 
@@ -406,6 +429,7 @@ class Submission:
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
         self.passes_line = False  # forced, or the queue is off
+        self.overrides_pace = False
         self.asked = placement.MAIN  # the server the first placement of this try chose
         self.decides = False  # past the early checks, which read no subscription
         # Removed here, so no worker or nested dispatch inherits it.
@@ -414,6 +438,16 @@ class Submission:
             self.ticket = _load(directory() / name, run_nonce)
             if self.ticket is None:
                 raise ValueError(_GONE)
+
+    @property
+    def turn(self) -> str | None:
+        """The run of the orchestrator turn that queued this start while it was live. The start outlives the turn."""
+        return None if self.ticket is None else self.ticket.get("turn")
+
+    def ordered_by(self, linkage: Mapping[str, Any]) -> None:
+        """Keep the live turn that dispatches this start, for the tries that come after the turn has ended."""
+        if self.ticket is None and self.request is not None and linkage.get("parent_stream") is not None:
+            self.request["turn"] = linkage["parent_run_nonce"]
 
     @property
     def run_nonce(self) -> str | None:
@@ -441,6 +475,7 @@ class Submission:
 
         self.brief = brief
         # ``no_queue`` is absent unless given.
+        self.overrides_pace = getattr(args, "pace_override", None) is not None  # absent unless given
         self.at_once = args.force_admission is not None or getattr(args, "no_queue", False) or not enabled()
         brief_sha256 = store.digest(brief)
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
@@ -476,7 +511,7 @@ class Submission:
             if ticket["file"] == request["file"]:
                 if ticket["cancelling"]:
                     raise Conflict(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
-                if self.at_once:
+                if self.at_once or (self.overrides_pace and _held_by_line(ticket)):
                     raise Conflict(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
@@ -533,10 +568,11 @@ class Submission:
     def skips_early_checks(self) -> bool:
         return self.ticket is not None and _needs_later_checks(self.ticket)
 
-    def confirmed(self, decision: placement.Decision | None, head: str | None) -> None:
+    def confirmed(self, decision: placement.Decision | None, head: str | None, *, keeps_line: bool = True) -> None:
         """Before the first check that reads the subscription; by now the chosen peer has checked the exact commit."""
         if self.request is None:
             return
+        self.request["keeps_line"] = keeps_line
         unfit = {name: refused for name, refused in self.request["unfit"].items() if refused == head}
         if decision is not None and self.asked != placement.MAIN and (
                 code := decision.refused.get(self.asked)) not in _NO_ANSWER:
@@ -574,12 +610,14 @@ class Submission:
                 refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
 
     @contextlib.contextmanager
-    def publishing(self, target: str, meter: str | None = None) -> Iterator[None]:
+    def publishing(self, target: str, meter: str | None = None, line: Mapping[str, Any] | None = None) -> Iterator[None]:
         """Around the publication of the start: no job may queue, join or be cancelled between check and start.
 
         ``meter``: the subscription whose pace the full check applied to it. None for a start that has no such limit.
+        ``line``: that check's reading of the even line, which let it through; what an earlier try read is over.
         """
         request = cast("Ticket", self.request)
+        request["line"] = line
         if request["waits_for"] != [_PACE]:  # which is a start's place on its subscription until it has started
             request["waits_for"] = sorted((_FREED_BY_JOBS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
         with _locked():
@@ -623,8 +661,12 @@ class Submission:
             known = seen | (known & {_PACING} if self.decides else known)
         waits_for = sorted(known)
         meter = before.get("meter")
+        record = getattr(exc, "admission_record", None) or {}
         if _PACE in limits:
-            meter = (getattr(exc, "admission_record", None) or {}).get("meter")
+            meter = record.get("meter")
+        line = before.get("line")
+        if "meter_line" in record:  # the full check looked
+            line = None if record["meter_line"] is None else {"meter": record["meter"], **record["meter_line"]}
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
         # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
         learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
@@ -636,7 +678,7 @@ class Submission:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
                                          "holds_back": holds_back, "holds_turn": holds_turn, "meter": meter,
-                                         "for_turn": limits == [_PACE]})
+                                         "for_turn": limits == [_PACE], "line": line})
             except Conflict:
                 raise
             except (OSError, RuntimeError, ValueError) as failure:
@@ -646,7 +688,8 @@ class Submission:
         with _locked():
             if (held := _held(self.ticket)) is not None:
                 _save({**held, "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
-                       "holds_turn": holds_turn, "meter": meter, "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
+                       "holds_turn": holds_turn, "meter": meter, "line": line,
+                       "keeps_line": before.get("keeps_line", True), "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
@@ -703,9 +746,10 @@ def _attempt(payload: Mapping[str, Any], brief: bytes, own: str) -> subprocess.C
     )
 
 
-def _pause() -> None:
+def _pause(ticket: Ticket | None = None) -> None:
     # No start may follow another sooner, and no try can learn more than a new pressure sample tells.
-    time.sleep(max(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S, config.DISPATCH_MEMORY_PSI_MAX_AGE_S))
+    pause = max(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S, config.DISPATCH_MEMORY_PSI_MAX_AGE_S)
+    time.sleep(max(pause, _LINE_PAUSE_S) if ticket is not None and _held_by_line(ticket) else pause)
 
 
 def main(argv: Sequence[str]) -> int:
@@ -715,7 +759,7 @@ def main(argv: Sequence[str]) -> int:
     brief = base64.b64decode(payload["brief"])
     error = "queued dispatch ended without an answer"
     while True:
-        _pause()
+        _pause(_load(directory() / name, run_nonce))
         if (ticket := _load(directory() / name, run_nonce)) is None:
             return 0
         if ticket["cancelling"]:

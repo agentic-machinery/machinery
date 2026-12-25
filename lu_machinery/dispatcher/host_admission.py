@@ -124,13 +124,13 @@ def _monitor_json(read) -> tuple[Mapping | None, str | None]:
     return data, None
 
 
-def _meter_budget(spec, *, placed=False, shared=False):
+def _meter_budget(spec, *, placed=False, shared=False, keeps_line=False):
     """Read the routing budget outside the admission lock for a metered worker.
 
     ``shared`` takes the short-lived answer dispatch processes share, for a verdict that is checked again.
 
     A local read-only worker reads it only on a ``READ_ONLY_CONSERVE_METERS`` meter, whose pool's
-    drain-plan closure holds it (#2439).
+    drain-plan closure holds it (#2439), or as ordinary work (``keeps_line``), which waits for its account's line.
     """
     if spec is None:
         return None, None, None
@@ -139,7 +139,7 @@ def _meter_budget(spec, *, placed=False, shared=False):
         agy_account=getattr(spec, "agy_account", None),
     )
     if meter is None or not (
-        placed or spec.mode in legacy.WRITE_CAPABLE_MODES or meter in legacy.READ_ONLY_CONSERVE_METERS
+        placed or keeps_line or spec.mode in legacy.WRITE_CAPABLE_MODES or meter in legacy.READ_ONLY_CONSERVE_METERS
     ):
         return None, None, None
     from lu_machinery.dispatcher import pool_selector
@@ -174,6 +174,7 @@ def evaluate(
     agent=None,
     model=None,
     placed=False,
+    keeps_line=False,
     record_shadow=True,
     update_write_limit=False,
 ):
@@ -196,7 +197,7 @@ def evaluate(
                 record_liveness=lambda record: worker_liveness(record, pid_alive=legacy.process_alive),
                 on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
                 meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
-                agent=agent, model=model, placed=placed, record_shadow=record_shadow,
+                agent=agent, model=model, placed=placed, keeps_line=keeps_line, record_shadow=record_shadow,
                 update_write_limit=update_write_limit,
             )
     except legacy.AdmissionLockTimeout as exc:
@@ -310,27 +311,28 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
         report(decision)
 
 
-def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False, intake=False):
+def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False, intake=False,
+          keeps_line=False):
     """The first check. ``reserve`` decides an admitted start again, on Monitor's own answer.
 
     Nothing checks a refusal or a dry run again, so neither rests on the answer dispatch processes share.
     """
     shared = not dry_run
     try:
-        meter, budget, budget_error = _meter_budget(spec, placed=placed, shared=shared)
+        meter, budget, budget_error = _meter_budget(spec, placed=placed, shared=shared, keeps_line=keeps_line)
         resolved_agent = spec.agent if spec is not None else None
         resolved_model = (
             _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
         )
         gates = {"disk_guard": disk_guard, "orchestrator": orchestrator is not None, "agent": resolved_agent,
-                 "model": resolved_model, "placed": placed}
+                 "model": resolved_model, "placed": placed, "keeps_line": keeps_line}
         decision = evaluate(
             mode, sweep=not dry_run, meter=meter, budget=budget, budget_error=budget_error,
             # A dry run is report-only: it records no peaks or shadow state (#2311).
             record_shadow=not dry_run, update_write_limit=not dry_run, **gates,
         )
         if shared and decision.meter_refused:
-            meter, budget, budget_error = _meter_budget(spec, placed=placed)
+            meter, budget, budget_error = _meter_budget(spec, placed=placed, keeps_line=keeps_line)
             decision = evaluate(mode, sweep=False, meter=meter, budget=budget, budget_error=budget_error,
                                 record_shadow=False, **gates)
     except ValueError as exc:
@@ -1228,7 +1230,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
-            gate=None, on_published=None, write_scope=None):
+            gate=None, on_published=None, write_scope=None, keeps_line=False):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1242,7 +1244,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     refused before any of its processes started (``launch["refused_before_start"]``) when this run's record reads
     back as that failed, pid-less launch holding this lease (C-6991). Otherwise only the turn's settlement does. ``linkage`` (the parent fields of a task dispatched from inside another run) is in the hold
     before anything spawns. ``gate`` (``queue.Submission.publishing``) is held, outermost, only while the hold is
-    decided and published. ``on_published`` gets the hold right after that, before anything else can wait (#3320).
+    decided and published. ``keeps_line``: ordinary new work, which an account ahead of its even line does not take
+    (``pool_pace.line``). ``on_published`` gets the hold right after that, before anything else can wait (#3320).
     """
     from lu_machinery.orchestration import task_record_store
 
@@ -1253,7 +1256,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     hold = turn_lease = None
     yielded = False
     placed = placement_decision is not None and placement_decision.server != placement.MAIN
-    meter, budget, budget_error = _meter_budget(spec, placed=placed)
+    meter, budget, budget_error = _meter_budget(spec, placed=placed, keeps_line=keeps_line)
     try:
         if orchestrator is not None:
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
@@ -1283,6 +1286,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     agent=resolved_agent,
                     model=resolved_model,
                     placed=placed,
+                    keeps_line=keeps_line,
                 )
                 locked_eval = current
                 if allows(current, force_reason):

@@ -25,7 +25,7 @@ import pytest
 from lu_machinery import config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import admission as dispatcher_admission
-from lu_machinery.dispatcher import host_admission, pool_selector, queue
+from lu_machinery.dispatcher import host_admission, pool_pace, pool_selector, queue
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import worktree_prep
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -519,6 +519,97 @@ def test_conserve_plan_holds_every_grok_and_cursor_dispatch(tmp_path, probe, mon
         assert served is None and codex.meter is None and not any("conserve" in f for f in codex.failures)
     else:
         assert codex.meter is not None and codex.meter.defer == adm.MeterDefer.CONSERVE
+
+
+def _line_budget(now, *, meter="codex:b", used=40.0, elapsed_h=42.0, generated=None, **row):
+    """Monitor's row of a week that began ``elapsed_h`` hours ago; 42 hours in, its even line is at 25%."""
+    start = now - timedelta(hours=elapsed_h)
+    return {"generated_at": (generated or now).isoformat(), "pools": {meter: {
+        "status": "cool", "used_pct": used, "window_started_at": start.isoformat(),
+        "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset", **row}}}
+
+
+@pytest.mark.parametrize(("mode", "placed"), [("workspace-write", False), ("read-only", False), ("workspace-write", True),
+                                               ("read-only", True)])
+def test_ordinary_work_waits_until_the_even_line_of_its_account_catches_up(tmp_path, probe, mode, placed):
+    """Defect class: new writing or reading work keeps starting on an account that is already ahead of its even line."""
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    def decide(used, *, at=now, keeps_line=True):
+        return adm.evaluate(mode, tmp_path / "tasks", thresholds=_LIMITS, now=at, meter="codex:b", placed=placed,
+                            meter_budget={**_line_budget(now, used=used), "generated_at": at.isoformat()},
+                            keeps_line=keeps_line)
+
+    held = decide(40.0)
+    opens = now + timedelta(hours=(40 - 1 - 25) * 1.68)  # one point of the week is 1.68 hours
+    assert not held.admitted and held.limits_hit == ("subscription",)
+    record = held.to_record()
+    assert (record["meter_defer"], record["meter_line"]["used_pct"], record["meter_line"]["line_pct"]) == ("ahead_of_line", 40.0, 25.0)
+    assert datetime.fromisoformat(record["meter_line"]["starts_at"]) == opens.replace(microsecond=0)
+    assert "even line at 25%" in held.refusal_line() and "--pace-override" in held.refusal_line()
+    # It opens by itself at that moment, one point of slack is no wait, and other work is not held.
+    assert decide(40.0, at=opens + timedelta(seconds=1)).admitted
+    assert decide(26.0).admitted and not decide(26.5).admitted
+    assert decide(40.0, keeps_line=False).admitted
+
+
+@pytest.mark.parametrize(("row", "expected"), [
+    ({"used": 40.0, "elapsed_h": 145.0}, None),  # behind its line
+    ({"used": 94.0, "elapsed_h": 145.0}, None),  # its last day: what is left is lost at the reset
+    ({"used": 96.0, "elapsed_h": 145.0}, 95 * 1.68),  # the last day, but nothing is left to spend down
+    ({"used": 93.0, "elapsed_h": 140.0}, 144.0),  # the last day begins before the line catches up
+    ({"used": 30.0, "elapsed_h": 42.0, "spend_down": True}, None),  # spends bought credits
+    # An operator's plan to finish by a deadline: 42 of 84 hours are over, so 40% is behind it.
+    ({"used": 40.0, "elapsed_h": 42.0, "deadline_h": 84.0}, None),
+    ({"used": 60.0, "elapsed_h": 42.0, "deadline_h": 84.0}, 59 * 0.84),
+], ids=["behind", "last day", "last day, used up", "last day comes first", "credits", "behind its plan", "ahead of its plan"])
+def test_the_even_line_keeps_the_standing_orders(row, expected):
+    """Defect class: the wait lasts into the last day, holds a pool that spends credits, or defeats a drain plan's deadline.
+
+    ``expected``: the hour of the window in which ordinary work starts again; None when it may start now.
+    """
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    start = now - timedelta(hours=row["elapsed_h"])
+    fields = dict(row)
+    if (deadline_h := fields.pop("deadline_h", None)) is not None:
+        fields["drain_deadline_at"] = (start + timedelta(hours=deadline_h)).isoformat()
+    starts_at = pool_pace.line(_line_budget(now, **fields)["pools"]["codex:b"], now)["starts_at"]
+    assert (None if starts_at is None else (datetime.fromisoformat(starts_at) - start).total_seconds() / 3600) == (
+        None if expected is None else pytest.approx(expected, abs=0.001))
+
+
+def test_a_missing_or_old_reading_holds_nobody_and_names_its_reason(tmp_path, probe):
+    """Defect class: a Monitor or meter outage stops all work, or starts it without a word why the line was not kept."""
+    now = datetime.now(UTC)
+    stale = {"status": "unknown", "pace_reason": "stale_reading", "used": None}
+    for budget, reason in (
+        (None, "budget_unreadable"), (_line_budget(now, generated=now - timedelta(hours=1)), "budget_stale"),
+        (_line_budget(now, **stale), "stale_reading"), (_line_budget(now, window_started_at=None), "no_window"),
+        ({"generated_at": now.isoformat(), "pools": {}}, "no_reading"),
+    ):
+        for mode in ("workspace-write", "read-only"):
+            decision = adm.evaluate(mode, tmp_path / "tasks", thresholds=_LIMITS, now=now, meter="codex:b",
+                                    meter_budget=budget, keeps_line=True)
+            assert decision.admitted, (reason, mode)
+            assert decision.to_record()["meter_line"] == {"unknown": reason, "starts_at": None}
+
+
+def test_a_reader_reads_its_account_only_as_ordinary_work(monkeypatch, tmp_path, probe):
+    """Defect class: the full check of a reading task never reads the budget, so the line cannot hold it."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setattr(adm, "load_thresholds", lambda *_a, **_k: _LIMITS)
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: _line_budget(datetime.now(UTC)))
+    spec = SimpleNamespace(mode="read-only", agent="codex", model="gpt-6.2-sol", claude_account=None, codex_account="b-sub")
+    assert host_admission.check(spec.mode, dry_run=True, disk_guard=False, spec=spec).admitted
+    with pytest.raises(host_admission.Refused) as held:
+        host_admission.check(spec.mode, dry_run=True, disk_guard=False, spec=spec, keeps_line=True)
+    assert held.value.admission_record["meter_defer"] == "ahead_of_line"
+    # The reservation decides again on its own reading: the account may have run ahead since the first check.
+    decision = adm.evaluate("read-only", tmp_path / "tasks", thresholds=_LIMITS)
+    with pytest.raises(host_admission.Refused) as late, host_admission.reserve(
+            "late", "read-only", decision, agent="codex", disk_guard=lambda: False, spec=spec, keeps_line=True):
+        pytest.fail("a start ahead of the line got its slot")
+    assert late.value.admission_record["meter_defer"] == "ahead_of_line"
 
 
 def test_stale_lane_does_not_disable_another_meters_quota_deferral(tmp_path, probe):
