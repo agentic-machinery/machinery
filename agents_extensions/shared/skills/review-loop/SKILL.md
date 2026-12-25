@@ -98,17 +98,17 @@ Before each round and after each wait, drain the inbox for a
    the fixes clearly grow the change, [stop and ask](references/policy.md#4-convergence). A decline needs
    file:line or test evidence and never clears a blocking verdict.
 
-   After step 7 recorded a blocking verdict, label each blocking finding before the next round; without
-   blocking IDs, run it once with no `--finding`:
+   Once step 7 records a blocking verdict, label each blocking finding ID before the next round.
+   If there are no blocking IDs, skip this command:
 
    ```bash
    "$PY" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \
      --finding F2 --label wrong --evidence '<one line that shows it>'
    ```
 
-   With `--label fixed`, add `--finding-class <slug>` from the
-   [class list](../../../../docs/runbooks/review-to-lint.md#canonical-slug-list-and-wave-2-candidates), or a new
-   slug: a class seen in two PRs becomes a lint rule.
+   With `--label fixed`, add `--finding-class <slug>` only with `--finding` and outside the peer relay. Choose a
+   [listed class](../../../../docs/runbooks/review-to-lint.md#canonical-slug-list-and-wave-2-candidates) or a new slug.
+   A class seen in two PRs becomes a lint rule.
 
    Labels: `fixed`, `wrong` (the code was right), `invented` (it cites what does not exist),
    `no_live_trigger` (a named guard, caller or setting prevents it), `out_of_scope`, `duplicate`. All but
@@ -126,7 +126,7 @@ Before each round and after each wait, drain the inbox for a
    "$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"
    ```
 
-   If `publication_marker` starts with `failed:`, run the import command it gives before anything else. Mark
+   If `publication_marker` starts with `failed:` for a review of record, run its import command first. Mark
    [carried findings](references/policy.md#recording-the-verdict) in the ledger. An accepted P0 or P1 on an
    approved PR means [hold it](../full-send/references/delivery.md#hold-a-pr) at once.
 
