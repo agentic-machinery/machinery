@@ -24,6 +24,7 @@ import ast
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -42,8 +43,8 @@ import threading
 import time
 import tomllib
 import zipfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import ExitStack, suppress
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -2543,8 +2544,14 @@ class Cut:
     github_proof_shards: int = release_proofs.DEFAULT_SHARDS
     github_startup_timeout_s: float = release_proofs.STARTUP_TIMEOUT_S
     github_workflow_ref: str = "main"
+    pre_cut_state_root: Path | None = None
+    proof_run_id: int | None = None
+    proof_max_age_s: float = release_proofs.DEFAULT_PROOF_MAX_AGE_S
+    reuse_pre_cut: bool = True
+    skip_canary_preflight: bool = False
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
+    _log_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
         default=None, init=False,
     )
@@ -2557,8 +2564,18 @@ class Cut:
         print(line, flush=True)
 
     def _append_cut_log(self, line: str) -> None:
-        with (self.work / "cut.log").open("a", encoding="utf-8") as handle:
+        with self._log_lock, (self.work / "cut.log").open("a", encoding="utf-8") as handle:
             handle.write(line if line.endswith("\n") else line + "\n")
+
+    @contextmanager
+    def _cut_log_buffer(self) -> Iterator[io.StringIO]:
+        buf = io.StringIO()
+        try:
+            yield buf
+        finally:
+            text = buf.getvalue()
+            if text:
+                self._append_cut_log(text)
 
     def _sleep(self, seconds: float) -> None:
         # Bounded retry backoff between slot-wait attempts (capped at slot_wait_backoff_cap_s).
@@ -2575,7 +2592,7 @@ class Cut:
     ) -> subprocess.CompletedProcess[str]:
         command = [str(part) for part in argv]
         child_env = dict(env) if env is not None else self.env()
-        with (self.work / "cut.log").open("a", encoding="utf-8") as handle:
+        with self._cut_log_buffer() as handle:
             handle.write(f"$ {shlex.join(command)}\n")
             # An argv list built in this module from fixed verbs and checked values; no shell runs.
             if kill_group:
@@ -2946,7 +2963,14 @@ class Cut:
             self.carried_yanked_changelog = ()
         self.version = decision.version
         proceeds = decision.action == "cut" or (self.dry_run and decision.action == "refuse")
-        if proceeds:
+        if proceeds and self.skip_canary_preflight:
+            self.say("contract canary: skipped by --skip-canary")
+        elif proceeds and self.reuse_pre_cut and self._pre_cut_canary_ready():
+            self.say(
+                f"contract canary: verified pre-cut receipts already present for {self.head[:12]}; "
+                "candidate wheel will re-verify before skipping live routes"
+            )
+        elif proceeds:
             # A dry run and a cut refuse alike, before any build or publish.
             from lu_machinery.fleet import credit_lane
 
@@ -3577,6 +3601,27 @@ class Cut:
                 raise CutError(f"candidate wheel missing before GitHub proof: {wheel}")
             wheel_sha = sha256(wheel)
             product_head = self.git(product, "rev-parse", "HEAD")
+            preferred_run_id = self.proof_run_id
+            if self.reuse_pre_cut and preferred_run_id is None:
+                state_dir = self._resolved_pre_cut_state_root()
+                hint = (
+                    release_proofs.read_pre_cut_record(
+                        self.head, state_root=state_dir, max_age_s=self.proof_max_age_s,
+                    )
+                    if state_dir is not None and _SHA40.fullmatch(self.head)
+                    else None
+                )
+                if (
+                    hint is not None
+                    and hint.get("wheel_sha256") == wheel_sha
+                    and hint.get("baseline_tag") == f"v{self.baseline}"
+                    and self._align_product_to_pre_cut(product, hint)
+                ):
+                    product_head = self.git(product, "rev-parse", "HEAD")
+                    selected, imports, reads = _runnable_product_tests(product, targets, shipped)
+                    raw_run_id = hint.get("github_run_id")
+                    if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool) and raw_run_id > 0:
+                        preferred_run_id = raw_run_id
             try:
                 proof = release_proofs.run_github_product_tests(
                     repository=self.machinery_repo,
@@ -3589,6 +3634,9 @@ class Cut:
                     workflow_ref=self.github_workflow_ref,
                     shards=self.github_proof_shards,
                     startup_timeout_s=self.github_startup_timeout_s,
+                    reuse_existing=self.reuse_pre_cut,
+                    preferred_run_id=preferred_run_id,
+                    max_age_s=self.proof_max_age_s,
                     say=self.say,
                 )
             except release_proofs.GitHubProofFailure as exc:
@@ -3960,6 +4008,140 @@ class Cut:
                     failure = "product runtime sandbox could not start" if result.stderr.startswith("bwrap:") else f"{name} failed"
                     raise CutError(f"{failure} (exit {result.returncode}); see cut.log")
                 self.say(f"{name} passed with the candidate wheel")
+
+    def _resolved_pre_cut_state_root(self) -> Path | None:
+        if self.pre_cut_state_root is not None:
+            return self.pre_cut_state_root
+        from lu_machinery.common.repo_root import configured_state_root
+
+        return configured_state_root()
+
+    def _align_product_to_pre_cut(self, product: Path, hint: Mapping[str, object]) -> bool:
+        """Align ``product`` to the pre-cut proven commit if it is a recent first-parent main ancestor."""
+        proven = hint.get("product_commit")
+        if not isinstance(proven, str) or not _SHA40.fullmatch(proven):
+            return False
+        current = self.git(product, "rev-parse", "HEAD")
+        if current == proven:
+            return True
+        try:
+            self.git(product, "fetch", "--quiet", "--depth", "50", "--no-tags", "origin", "main", timeout=120)
+            first_parents = self.git(product, "rev-list", "--first-parent", "HEAD").splitlines()
+            if proven not in first_parents:
+                return False
+            changed_locks = self.git(product, "diff", "--name-only", f"{proven}..{current}", "--", "pyproject.toml", "uv.lock")
+            if changed_locks.strip():
+                self.say(
+                    f"pre-cut product commit {proven[:12]} skipped: pyproject.toml/uv.lock changed on product main"
+                )
+                return False
+            self.git(product, "checkout", "--quiet", "--detach", proven)
+            if self.git(product, "rev-parse", "HEAD") != proven:
+                return False
+        except CutError:
+            return False
+        self.say(f"product checkout aligned to verified pre-cut commit {proven[:12]}")
+        return True
+
+    def _canary_receipt_lines_if_fresh(
+        self,
+        *,
+        max_age_s: float | None = None,
+        now: dt.datetime | None = None,
+    ) -> list[str] | None:
+        """Read verified route receipts for ``self.head`` and verify every backing task is fresh."""
+        from lu_machinery.dispatcher import store as task_store
+        from lu_machinery.review import contract_canary
+
+        if not _SHA40.fullmatch(self.head):
+            return None
+        bound_s = self.proof_max_age_s if max_age_s is None else float(max_age_s)
+        ref_now = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
+        state_root = self._resolved_pre_cut_state_root()
+        try:
+            routes = contract_canary.required_routes()
+            root_dir = contract_canary.receipt_root(state_root)
+        except (contract_canary.CanaryError, OSError, ValueError, KeyError, RuntimeError):
+            return None
+        lines: list[str] = []
+        for route in routes:
+            receipt_file = root_dir / self.head / f"{route}.json"
+            try:
+                receipt = json_depth.loads(receipt_file.read_text(encoding="utf-8"), max_depth=128)
+            except (OSError, ValueError):
+                return None
+            if not isinstance(receipt, dict) or receipt.get("head") != self.head or receipt.get("route") != route:
+                return None
+            task_id = receipt.get("task_id")
+            if not isinstance(task_id, str) or not task_id:
+                return None
+            try:
+                task = task_store.read(task_id)
+            except (OSError, ValueError, KeyError, RuntimeError):
+                return None
+            if not isinstance(task, Mapping):
+                return None
+            ts_raw = (
+                task.get("finished_at")
+                or task.get("completed_at")
+                or task.get("updated_at")
+                or task.get("started_at")
+            )
+            recorded_at = release_proofs._parse_iso_utc(ts_raw)
+            if recorded_at is None:
+                try:
+                    recorded_at = dt.datetime.fromtimestamp(receipt_file.stat().st_mtime, tz=dt.UTC)
+                except OSError:
+                    return None
+            age_s = (ref_now - recorded_at).total_seconds()
+            if age_s > bound_s or age_s < -release_proofs._DISPATCH_CLOCK_SKEW_S:
+                return None
+            lines.append(f"{route}: PASS (pre-cut {task_id})")
+        return lines
+
+    def _pre_cut_canary_ready(self) -> bool:
+        """Advisory preflight check: whether existing canary receipts already pass verification for ``self.head``."""
+        from lu_machinery.review import contract_canary
+
+        if not _SHA40.fullmatch(self.head):
+            return False
+        state_root = self._resolved_pre_cut_state_root()
+        try:
+            detail = contract_canary.refusal(
+                ["lu_machinery/review/contract_canary.py"], self.head, root=state_root,
+            )
+        except (contract_canary.CanaryError, OSError, ValueError, KeyError, RuntimeError):
+            return False
+        if detail is not None:
+            return False
+        return self._canary_receipt_lines_if_fresh() is not None
+
+    def verify_pre_cut_canary(
+        self,
+        python: Path,
+        *,
+        max_age_s: float | None = None,
+        now: dt.datetime | None = None,
+    ) -> list[str] | None:
+        """Verify pre-cut canary receipts using the installed candidate wheel's own gate and catalog."""
+        if not _SHA40.fullmatch(self.head) or not python.is_file():
+            return None
+        from lu_machinery.review.contract_canary import canary_environment
+
+        env = self.env()
+        child_env = canary_environment(env) or env
+        result = self.run(
+            [
+                python, "-I", "-B", "-m", "lu_machinery.review.contract_canary",
+                "check", "--head", self.head, "lu_machinery/review/contract_canary.py",
+            ],
+            env=child_env,
+            timeout=60,
+            check=False,
+        )
+        if result.returncode != 0 or result.stdout.strip() != "ok":
+            return None
+        return self._canary_receipt_lines_if_fresh(max_age_s=max_age_s, now=now)
 
     def contract_canary(self) -> subprocess.CompletedProcess[str]:
         """The candidate's canary orchestration and sealed candidate receipt gate."""
@@ -5219,8 +5401,11 @@ def execute(cut: Cut) -> int:
     product = cut.work / "product"
     # Before the tag: a failing product test the release changes, a failing Node or packaged-resource check and
     # any contract canary outcome but a pass each publish nothing and consume no version.
-    affected = cut.affected_product_tests(python, product, files["wheel"])
+    # Reuse verified pre-cut canary receipts when present; otherwise start the canary immediately so it runs
+    # in parallel with affected_product_tests and the local Node/resource checks.
+    pre_cut_canary = None if (cut.dry_run or not cut.reuse_pre_cut) else cut.verify_pre_cut_canary(python)
     canary: dict[str, subprocess.CompletedProcess[str] | BaseException] = {}
+    thread: threading.Thread | None = None
 
     def run_canary() -> None:
         try:
@@ -5228,23 +5413,30 @@ def execute(cut: Cut) -> int:
         except BaseException as exc:  # reported after the local checks join
             canary["result"] = exc
 
-    thread = threading.Thread(target=run_canary, name="contract-canary")
-    thread.start()
+    if pre_cut_canary is None:
+        thread = threading.Thread(target=run_canary, name="contract-canary")
+        thread.start()
     try:
+        affected = cut.affected_product_tests(python, product, files["wheel"])
         info = cut.node_provision(python)
         cut.node_refusals(python.parent.parent, info)
         cut.node_isolation(python, info)
         cut.resources(python)
     finally:
-        thread.join()
+        if thread is not None:
+            thread.join()
     cut.step = "contract canary"
-    outcome = canary["result"]
-    if isinstance(outcome, BaseException):
-        raise CutError(f"contract canary did not run: {outcome}")
-    table = [line for line in outcome.stdout.splitlines() if re.match(r"^[a-z]+: (PASS|FAIL)", line)]
-    if outcome.returncode:
-        raise CutError("contract canary failed: " + "; ".join(table or outcome.stderr.strip().splitlines()[-5:]))
-    cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
+    if pre_cut_canary is not None:
+        table = pre_cut_canary
+        cut.say(f"contract canary: reused verified pre-cut receipts for {cut.head[:12]}: " + "; ".join(table))
+    else:
+        outcome = canary["result"]
+        if isinstance(outcome, BaseException):
+            raise CutError(f"contract canary did not run: {outcome}")
+        table = [line for line in outcome.stdout.splitlines() if re.match(r"^[a-z]+: (PASS|FAIL)", line)]
+        if outcome.returncode:
+            raise CutError("contract canary failed: " + "; ".join(table or outcome.stderr.strip().splitlines()[-5:]))
+        cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
     # Before the tag, in the equivalent local adoption tree (candidate snapshot + adopted manifest) with a fresh
     # disposable overlay under work/tmp: collection, product key tests and Verify Agent Deployment. Live cuts and
     # dry runs execute the same pre-tag sequence.
@@ -5324,6 +5516,129 @@ def execute(cut: Cut) -> int:
     return 0
 
 
+def execute_pre_cut(
+    cut: Cut,
+    *,
+    skip_github: bool = False,
+    skip_canary: bool = False,
+    if_runtime_changes: bool = False,
+) -> int:
+    """Run GitHub product-test proofs and the 3-route contract canary before a cut begins.
+
+    Builds the deterministic candidate wheel, computes the exact affected product test selection,
+    runs the GitHub proof and contract canary in parallel (reusing already-verified receipts),
+    and stores a private local hint pointing at the verified run. Never tags, publishes, or opens
+    any pull request.
+    """
+    decision, _titles, built = cut.preflight()
+    cut.built = built
+    cut.say(f"pre-cut preflight: {decision.action}: {decision.reason}")
+    if decision.action == "skip":
+        return 0
+    if if_runtime_changes and not cut.dry_run:
+        changed_paths = non_bump_changed_paths(cut.work / "machinery", f"v{cut.baseline}", cut.head)
+        if not runtime_affecting_paths(changed_paths):
+            cut.say(f"pre-cut skip: no runtime-affecting change since v{cut.baseline}")
+            return 0
+    if decision.action == "refuse" and not cut.dry_run:
+        raise CutError(decision.reason)
+
+    files = cut.build(built)
+    wheel = files["wheel"]
+    wheel_sha = sha256(wheel)
+    product = cut.work / "product"
+    product_head = cut.git(product, "rev-parse", "HEAD")
+    targets, shipped = cut.release_targets(wheel)
+    selected, imports, reads = _runnable_product_tests(product, targets, shipped) if targets else ([], 0, 0)
+    cut.say(
+        f"pre-cut target: commit {cut.head[:12]}, wheel {wheel_sha[:12]}, product {product_head[:12]}, "
+        f"{len(selected)} affected test file(s) (imports={imports}, reads={reads})"
+    )
+
+    state_root = cut._resolved_pre_cut_state_root()
+    hint_path = (
+        release_proofs.pre_cut_record_path(cut.head, state_root=state_root)
+        if state_root is not None and _SHA40.fullmatch(cut.head)
+        else None
+    )
+
+    def _save_hint(**fields: object) -> None:
+        if hint_path is None or cut.dry_run:
+            return
+        payload: dict[str, object] = {
+            "schema": release_proofs.PRE_CUT_PROOF_SCHEMA,
+            "commit_sha": cut.head,
+            "baseline_tag": f"v{cut.baseline}",
+            "product_commit": product_head,
+            "wheel_sha256": wheel_sha,
+            "updated_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            **fields,
+        }
+        release_proofs.write_pre_cut_record(hint_path, payload)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run_github() -> release_proofs.GitHubProofResult | None:
+        if skip_github or cut.dry_run or not selected:
+            return None
+        return release_proofs.run_github_product_tests(
+            repository=cut.machinery_repo, commit_sha=cut.head, baseline_tag=f"v{cut.baseline}",
+            product_commit=product_head, wheel_sha256=wheel_sha, expected_files=selected,
+            work_dir=cut.work, workflow_ref=cut.github_workflow_ref, shards=cut.github_proof_shards,
+            startup_timeout_s=cut.github_startup_timeout_s, reuse_existing=cut.reuse_pre_cut,
+            preferred_run_id=cut.proof_run_id, max_age_s=cut.proof_max_age_s,
+            on_run_started=lambda rid, nonce: _save_hint(
+                github_run_id=rid, github_proof_nonce=nonce, github_status="dispatched", canary_verified=False,
+            ),
+            say=cut.say,
+        )
+
+    def run_canary() -> subprocess.CompletedProcess[str] | str | None:
+        if skip_canary:
+            return None
+        if not cut.dry_run and cut.reuse_pre_cut and cut._pre_cut_canary_ready():
+            return "reused"
+        return cut.contract_canary()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        gh_fut = pool.submit(run_github)
+        canary_fut = pool.submit(run_canary)
+        try:
+            gh_outcome = gh_fut.result()
+        except (release_proofs.GitHubProofFailure, release_proofs.GitHubProofFallback, CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise CutError(f"pre-cut GitHub proof failed: {exc}") from exc
+        try:
+            canary_outcome = canary_fut.result()
+        except (CutError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            raise CutError(f"pre-cut contract canary did not run: {exc}") from exc
+
+    canary_ok = False
+    if canary_outcome == "reused":
+        canary_ok = True
+        cut.say(f"pre-cut contract canary: reused verified receipts for {cut.head[:12]}")
+    elif isinstance(canary_outcome, subprocess.CompletedProcess):
+        table = [line for line in canary_outcome.stdout.splitlines() if re.match(r"^[a-z]+: (PASS|FAIL)", line)]
+        if canary_outcome.returncode:
+            raise CutError("pre-cut contract canary failed: " + "; ".join(table or canary_outcome.stderr.strip().splitlines()[-5:]))
+        canary_ok = not cut.dry_run
+        cut.say("pre-cut contract canary: " + ("; ".join(table) if table else "dry-run plan printed"))
+
+    if isinstance(gh_outcome, release_proofs.GitHubProofResult):
+        _save_hint(
+            github_run_id=gh_outcome.run_id, github_proof_nonce=gh_outcome.proof_nonce,
+            github_status="verified", snapshot_sha256=gh_outcome.snapshot_sha256,
+            passed_cases=gh_outcome.passed_cases, runner_minutes=gh_outcome.runner_minutes,
+            canary_verified=canary_ok,
+        )
+        cut.say(f"pre-cut GitHub proof verified: {gh_outcome.summary()}")
+    elif not skip_github and not cut.dry_run and not selected:
+        _save_hint(github_run_id=None, github_proof_nonce="", github_status="no_tests", passed_cases=0, runner_minutes=0, canary_verified=canary_ok)
+        cut.say("pre-cut: no affected product tests selected")
+
+    cut.say(f"pre-cut complete for {cut.head[:12]} in {int(time.monotonic() - cut.started)}s")
+    return 0
+
+
 def _locked_run(args: argparse.Namespace) -> int:
     from lu_machinery.dispatcher.git import resolve_repo
 
@@ -5333,10 +5648,12 @@ def _locked_run(args: argparse.Namespace) -> int:
             ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
             check=True, capture_output=True, text=True, env=sanitized_git_env(),
         ).stdout.strip()
-        lock_path = Path(common) / "release-cut.lock"
+        is_pre_cut = getattr(args, "command", "") == "pre-cut"
+        lock_name = "release-pre-cut.lock" if is_pre_cut else "release-cut.lock"
+        lock_path = Path(common) / lock_name
         lock = lock_path.open("a")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"release cut refused: cannot acquire release-cut.lock: {exc}", file=sys.stderr)
+        print(f"release cut refused: cannot acquire lock: {exc}", file=sys.stderr)
         return 1
     with lock:
         try:
@@ -5344,6 +5661,16 @@ def _locked_run(args: argparse.Namespace) -> int:
         except OSError as exc:
             print(f"release cut refused: cannot acquire {lock_path}: {exc}", file=sys.stderr)
             return 1
+        if is_pre_cut:
+            # Never contend with an active live cut; exit cleanly when release-cut.lock is held.
+            cut_lock_path = Path(common) / "release-cut.lock"
+            with cut_lock_path.open("a") as cut_lock:
+                try:
+                    fcntl.flock(cut_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    print("pre-cut skipped: a live release cut holds release-cut.lock", file=sys.stderr)
+                    return 0
+                fcntl.flock(cut_lock, fcntl.LOCK_UN)
         return _run(args)
 
 
@@ -5399,6 +5726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         epilog="Examples:\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut cut --x-agent {_X_AGENT_EXAMPLE}\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut cut --dry-run --x-agent {_X_AGENT_EXAMPLE}\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut pre-cut --if-runtime-changes\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut post-release --x-agent {_X_AGENT_EXAMPLE}\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut advance\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
@@ -5443,6 +5771,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                                  help="Where to run affected product tests: auto (GitHub with 60s local fallback), github (no fallback), or local")
             command.add_argument("--github-shards", type=_github_shards_value, default=release_proofs.DEFAULT_SHARDS,
                                  help=f"Parallel shards for GitHub release-proof.yml (1..{release_proofs.MAX_SHARDS}, default: {release_proofs.DEFAULT_SHARDS})")
+            command.add_argument("--proof-run-id", type=_adopt_pr_value, default=None,
+                                 help="Optional pre-cut GitHub Actions release-proof run ID to verify and reuse")
+            command.add_argument("--no-reuse-pre-cut", action="store_true",
+                                 help="Ignore existing pre-cut GitHub proofs and canary receipts; run both fresh")
         elif name == "post-release":
             command.add_argument(
                 "--product-commit",
@@ -5456,6 +5788,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 default=None,
                 help="Optional merged product adoption PR number recorded in the product-consumer.pin provenance comment",
             )
+    pre_cut_text = (
+        "Pre-run the GitHub product-test proof and 3-route contract canary on green main HEAD before a cut begins"
+    )
+    pre_cut = sub.add_parser("pre-cut", help=pre_cut_text, description=pre_cut_text)
+    pre_cut.add_argument("--work", type=Path,
+                         help="Empty caller-managed directory (default: managed scratch under the state root)")
+    pre_cut.add_argument("--machinery-remote", help="Machinery Git remote (default: its GitHub URL)")
+    pre_cut.add_argument("--product-remote", help="Product Git remote or local path (default: its GitHub URL)")
+    pre_cut.add_argument("--no-alert", action="store_true", help="Print instead of alerting claude-cto")
+    pre_cut.add_argument("--dry-run", action="store_true",
+                         help="Verify preflight, build wheel, select tests and print canary plan without launching live proofs")
+    pre_cut.add_argument("--if-runtime-changes", action="store_true",
+                         help="Skip cleanly when no runtime-affecting path changed since the last full release")
+    pre_cut.add_argument("--skip-github", action="store_true", help="Skip GitHub release-proof dispatch/verification")
+    pre_cut.add_argument("--skip-canary", action="store_true", help="Skip the 3-route contract canary")
+    pre_cut.add_argument("--github-shards", type=_github_shards_value, default=release_proofs.DEFAULT_SHARDS,
+                         help=f"Parallel shards for GitHub release-proof.yml (1..{release_proofs.MAX_SHARDS}, default: {release_proofs.DEFAULT_SHARDS})")
+    pre_cut.add_argument("--proof-run-id", type=_adopt_pr_value, default=None,
+                         help="Optional existing GitHub release-proof run ID to verify")
     text = "Run the cut's consumer test collection step alone, against a given product checkout (CI Gate)"
     collect = sub.add_parser("consumer-collection", help=text, description=text)
     collect.add_argument("--python", type=Path, required=True,
@@ -5874,8 +6225,13 @@ def _run(args: argparse.Namespace) -> int:
     from lu_machinery.dispatcher.git import resolve_repo
 
     dry_run = getattr(args, "dry_run", False)
-    if not dry_run and os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
-        print("cut and post-release run on the host, outside a dispatched worker; use cut --dry-run here",
+    skip_canary = getattr(args, "skip_canary", False)
+    if (
+        not dry_run
+        and not (args.command == "pre-cut" and skip_canary)
+        and os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")
+    ):
+        print("cut, post-release, and live pre-cut canary run on the host, outside a dispatched worker; use --dry-run here",
               file=sys.stderr)
         return 2
 
@@ -5926,7 +6282,8 @@ def _run(args: argparse.Namespace) -> int:
                   machinery_remote=machinery_override or f"https://github.com/{machinery_repo}.git",
                   product_remote=product_override or f"https://github.com/{product_repo}.git",
                   machinery_repo=machinery_repo, product_repo=product_repo, host_python=host_python,
-                  runtime_python=runtime_python, primary=primary_root(), alert=not args.no_alert, x_agent=args.x_agent,
+                  runtime_python=runtime_python, primary=primary_root(), alert=not args.no_alert,
+                  x_agent=getattr(args, "x_agent", "") or "",
                   adopt_pr=getattr(args, "adopt_pr", None),
                   product_commit=getattr(args, "product_commit", None),
                   machinery_milestone=machinery_milestone, product_milestone=product_milestone,
@@ -5935,7 +6292,10 @@ def _run(args: argparse.Namespace) -> int:
                   now=getattr(args, "now", None),
                   windows=getattr(args, "windows_utc", SCHEDULED_RELEASE_WINDOWS_UTC),
                   product_tests_mode=getattr(args, "product_tests", "auto"),
-                  github_proof_shards=getattr(args, "github_shards", release_proofs.DEFAULT_SHARDS))
+                  github_proof_shards=getattr(args, "github_shards", release_proofs.DEFAULT_SHARDS),
+                  proof_run_id=getattr(args, "proof_run_id", None),
+                  reuse_pre_cut=not bool(getattr(args, "no_reuse_pre_cut", False)),
+                  skip_canary_preflight=bool(args.command == "pre-cut" and skip_canary))
         cut.say(f"work directory {work}")
         name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
         if name and email:
@@ -5946,16 +6306,32 @@ def _run(args: argparse.Namespace) -> int:
             cut.say(line)
             with (work / "cut.log").open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
-        return _finish_cut(cut, args.command, scratch)
+        return _finish_cut(cut, args.command, scratch, args=args)
 
 
-def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None) -> int:
+def _finish_cut(
+    cut: Cut,
+    command: str,
+    scratch: task_scratch.TaskScratch | None,
+    *,
+    args: argparse.Namespace | None = None,
+) -> int:
     work = cut.work
     # One alert key per attempt: a redelivery of this attempt's alert deduplicates, while a later attempt
     # failing at the same head and step still reports (cut097: idempotency_key_reused_with_different_payload).
     attempt = secrets.token_hex(6)
     try:
-        result = open_post_release(cut) if command == "post-release" else execute(cut)
+        if command == "post-release":
+            result = open_post_release(cut)
+        elif command == "pre-cut":
+            result = execute_pre_cut(
+                cut,
+                skip_github=bool(getattr(args, "skip_github", False)),
+                skip_canary=bool(getattr(args, "skip_canary", False)),
+                if_runtime_changes=bool(getattr(args, "if_runtime_changes", False)),
+            )
+        else:
+            result = execute(cut)
     except CutDeferredError as exc:
         failed_step = cut.step
         cause = f"{failed_step}: {exc}"

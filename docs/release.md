@@ -350,12 +350,28 @@ CLI checks the trailer against each destination repository during argument
 parsing.
 
 ```bash
+"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut pre-cut --if-runtime-changes
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut --scheduled --x-agent claude/claude-opus-5-5
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut --dry-run --x-agent claude/claude-opus-5-5
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut post-release --x-agent claude/claude-opus-5-5 \
   [--product-commit <40-hex> --adopt-pr <number>]
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42
 ```
+
+`pre-cut` runs on green `main` HEAD before a cut begins (holding its own
+`release-pre-cut.lock` and yielding immediately when `release-cut.lock` is
+held). It builds the deterministic candidate wheel, dispatches or verifies
+`.github/workflows/release-proof.yml` and runs the 3-route review-contract
+canary in parallel, writing a private local hint under
+`batch_state/release-pre-cut/<head>.json`. When `cut` runs, it never trusts the
+local hint as proof: it verifies the GitHub proof receipt live against GitHub
+API metadata and host-computed `(commit_sha, baseline_tag, product_commit,
+wheel_sha256, selected_files)` with attempt-1 and freshness bounds (aligning to
+the proven first-parent `product_commit` only when `pyproject.toml` and
+`uv.lock` are unchanged), and re-verifies pre-cut canary receipts through the
+installed candidate wheel's `contract_canary check`. Pass `--no-reuse-pre-cut`
+to run both fresh; without pre-cut receipts, `cut` starts the contract canary
+immediately alongside the GitHub proof and local checks.
 
 `cut --scheduled` enforces the 04:00 / 17:00 UTC batched window (or the
 windows named by `--windows-utc HH:MM[,HH:MM]`; `release_cut advance` passes

@@ -6,7 +6,9 @@ import datetime as dt
 import hashlib
 import json
 import os
+import stat
 import subprocess
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -1043,3 +1045,434 @@ def test_cut_build_passes_commit_epoch_source_date_epoch_for_reproducible_wheels
     assert captured_env.get("SOURCE_DATE_EPOCH") == "1798224068"
     assert captured_env.get("PYTHONHASHSEED") == "0"
     assert hashlib.sha256(files["wheel"].read_bytes()).hexdigest() in files["sums"].read_text(encoding="utf-8")
+
+
+def test_pre_cut_github_proof_reused_without_dispatch_and_attaches_in_progress(tmp_path: Path) -> None:
+    """Defect class: cut dispatches a duplicate GitHub proof instead of reusing a fresh pre-cut proof or attaching to one in flight."""
+    files = ["tests/test_a.py", "tests/test_b.py"]
+    plan = _make_plan(tmp_path, files, shards=2)
+    receipt, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=_passing_shard_receipts(tmp_path, plan),
+        repository=REPO, run_id=9501, run_attempt=1, run_head_sha=COMMIT_SHA,
+    )
+    assert ok is True
+    dispatches: list[list[str]] = []
+    now = dt.datetime(2026, 12, 25, 21, 0, 0, tzinfo=dt.UTC)
+
+    def fake_gh_completed(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            dispatches.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"] and "workflows/release-proof.yml/runs" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "workflow_runs": [{
+                    "id": 9501, "event": "workflow_dispatch", "head_branch": "main",
+                    "path": release_proofs.PROOF_WORKFLOW_PATH, "head_sha": COMMIT_SHA,
+                    "run_attempt": 1, "status": "completed", "conclusion": "success",
+                    "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                    "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/9501",
+                    "created_at": "2026-12-25T20:40:00Z",
+                }]
+            }), "")
+        if cmd[:3] == ["gh", "run", "download"]:
+            out_dir = Path(cmd[cmd.index("--dir") + 1])
+            (out_dir / "release-proof-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "url": "https://github.com/agentic-machinery/machinery/actions/runs/9501",
+                "jobs": [{"name": "prepare", "startedAt": "2026-12-25T20:40:05Z", "completedAt": "2026-12-25T20:40:45Z"}],
+            }), "")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    reused = release_proofs.run_github_product_tests(
+        repository=REPO, commit_sha=COMMIT_SHA, baseline_tag=BASELINE, product_commit=PRODUCT_SHA,
+        wheel_sha256=WHEEL_SHA, expected_files=files, work_dir=tmp_path / "reuse",
+        reuse_existing=True, run_gh=fake_gh_completed, utc_now=lambda: now,
+    )
+    assert dispatches == []
+    assert reused.reused is True
+    assert reused.run_id == 9501
+    assert reused.passed_cases == 2
+    assert "pre-cut reused" in reused.summary()
+
+    # In-progress pre-cut run: attach and wait without dispatching a duplicate.
+    receipt2, ok2 = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=_passing_shard_receipts(tmp_path, plan),
+        repository=REPO, run_id=9502, run_attempt=1, run_head_sha=COMMIT_SHA,
+    )
+    assert ok2 is True
+    view_calls = [0]
+
+    def fake_gh_in_progress(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            dispatches.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "workflow_runs": [{
+                    "id": 9502, "event": "workflow_dispatch", "head_branch": "main",
+                    "path": release_proofs.PROOF_WORKFLOW_PATH, "head_sha": COMMIT_SHA,
+                    "run_attempt": 1, "status": "in_progress", "conclusion": "",
+                    "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                    "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/9502",
+                    "created_at": "2026-12-25T20:58:00Z",
+                }]
+            }), "")
+        if cmd[:3] == ["gh", "run", "view"]:
+            view_calls[0] += 1
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "status": "completed", "conclusion": "success", "event": "workflow_dispatch",
+                "attempt": 1, "headSha": COMMIT_SHA, "jobs": [],
+            }), "")
+        if cmd[:3] == ["gh", "run", "download"]:
+            out_dir = Path(cmd[cmd.index("--dir") + 1])
+            (out_dir / "release-proof-receipt.json").write_text(json.dumps(receipt2), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    attached = release_proofs.run_github_product_tests(
+        repository=REPO, commit_sha=COMMIT_SHA, baseline_tag=BASELINE, product_commit=PRODUCT_SHA,
+        wheel_sha256=WHEEL_SHA, expected_files=files, work_dir=tmp_path / "attach",
+        reuse_existing=True, run_gh=fake_gh_in_progress, utc_now=lambda: now,
+    )
+    assert dispatches == []
+    assert view_calls[0] == 1
+    assert attached.run_id == 9502
+    assert attached.reused is True
+
+
+def test_planted_fault_missing_red_late_and_foreign_pre_cut_proofs_stop_or_fallback(tmp_path: Path) -> None:
+    """Defect class (AC-05 / #3593): missing, red, late/stale, rerun, or foreign pre-cut GitHub proof passes or silently falls back."""
+    files = ["tests/test_a.py"]
+    plan = _make_plan(tmp_path, files, shards=1)
+    good_receipt, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=_passing_shard_receipts(tmp_path, plan),
+        repository=REPO, run_id=9601, run_attempt=1, run_head_sha=COMMIT_SHA,
+    )
+    assert ok is True
+    now = dt.datetime(2026, 12, 25, 21, 0, 0, tzinfo=dt.UTC)
+
+    def _run_lookup(run_row: dict[str, Any] | None, receipt_payload: dict[str, Any] | None, *, preferred: int | None = None, require: bool = False):
+        def fake_gh(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+            cmd = list(argv)
+            if cmd[:2] == ["gh", "api"] and "/actions/runs/" in cmd[2]:
+                if run_row is None:
+                    return subprocess.CompletedProcess(cmd, 1, "", "404 Not Found")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(run_row), "")
+            if cmd[:2] == ["gh", "api"] and "workflows/release-proof.yml/runs" in cmd[2]:
+                rows = [run_row] if run_row is not None else []
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": rows}), "")
+            if cmd[:3] == ["gh", "run", "download"]:
+                if receipt_payload is None:
+                    return subprocess.CompletedProcess(cmd, 1, "", "artifact not found")
+                out_dir = Path(cmd[cmd.index("--dir") + 1])
+                (out_dir / "release-proof-receipt.json").write_text(json.dumps(receipt_payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:3] == ["gh", "run", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"jobs": []}), "")
+            raise AssertionError(f"unexpected gh call: {cmd}")
+
+        return release_proofs.find_or_verify_existing_github_proof(
+            repository=REPO, commit_sha=COMMIT_SHA, baseline_tag=BASELINE, product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA, expected_files=files, work_dir=tmp_path / f"case-{preferred}-{require}",
+            preferred_run_id=preferred, require_existing=require, max_age_s=3600.0,
+            run_gh=fake_gh, utc_now=lambda: now,
+        )
+
+    base_row = {
+        "id": 9601, "event": "workflow_dispatch", "head_branch": "main",
+        "path": release_proofs.PROOF_WORKFLOW_PATH, "head_sha": COMMIT_SHA,
+        "run_attempt": 1, "status": "completed", "conclusion": "success",
+        "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+        "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/9601",
+        "created_at": "2026-12-25T20:30:00Z",
+    }
+
+    # 1. Missing proof: require_existing stops with missing_proof; discovery returns (None, None).
+    assert _run_lookup(None, None, require=False) == (None, None)
+    with pytest.raises(release_proofs.GitHubProofFailure) as missing_exc:
+        _run_lookup(None, None, require=True)
+    assert missing_exc.value.reason == "missing_proof"
+
+    # 2. Red proof (failed test receipt OR failed workflow without receipt) MUST stop immediately.
+    red_receipt = {**good_receipt, "ok": False, "failed": 1, "failed_nodes": ["tests/test_a.py::test_broken"], "failure_reason": "shard 1 failed"}
+    with pytest.raises(release_proofs.GitHubProofFailure) as red_exc:
+        _run_lookup({**base_row, "conclusion": "failure"}, red_receipt)
+    assert red_exc.value.reason == "proof_failed"
+    assert red_exc.value.failed_nodes == ("tests/test_a.py::test_broken",)
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as red_no_rec:
+        _run_lookup({**base_row, "conclusion": "failure"}, None)
+    assert red_no_rec.value.reason == "red_proof_no_receipt"
+
+    # 3. Late/stale proof (> max_age_s): explicit require_existing stops with proof_stale; discovery ignores it.
+    stale_row = {**base_row, "created_at": "2026-12-25T10:00:00Z"}
+    assert _run_lookup(stale_row, good_receipt, require=False) == (None, None)
+    with pytest.raises(release_proofs.GitHubProofFailure) as stale_exc:
+        _run_lookup(stale_row, good_receipt, preferred=9601, require=True)
+    assert stale_exc.value.reason == "proof_stale"
+
+    # 4. Foreign proofs: wrong branch, wrong workflow path, mismatched wheel SHA-256, rerun attempt=2, missing receipt.
+    with pytest.raises(release_proofs.GitHubProofFailure) as foreign_branch:
+        _run_lookup({**base_row, "head_branch": "feature/evil"}, good_receipt, preferred=9601, require=True)
+    assert foreign_branch.value.reason == "foreign_proof"
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as foreign_wf:
+        _run_lookup({**base_row, "path": ".github/workflows/other.yml"}, good_receipt, preferred=9601, require=True)
+    assert foreign_wf.value.reason == "foreign_proof"
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as foreign_wheel:
+        _run_lookup(base_row, {**good_receipt, "wheel_sha256": ALT_WHEEL_SHA})
+    assert foreign_wheel.value.reason == "wheel_sha256_mismatch"
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as rerun_exc:
+        _run_lookup({**base_row, "run_attempt": 2}, {**good_receipt, "run_attempt": 2})
+    assert rerun_exc.value.reason == "wrong_attempt"
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as no_receipt_exc:
+        _run_lookup(base_row, None)
+    assert no_receipt_exc.value.reason == "missing_receipt"
+
+
+def test_pre_cut_hint_record_is_private_fail_closed_and_aligns_first_parent_product_commit(tmp_path: Path) -> None:
+    """Defect class: world-readable, symlinked, or stale local hint is trusted, or foreign/lock-diverged product_commit is checked out."""
+    state = tmp_path / "state"
+    now = dt.datetime(2026, 12, 25, 21, 0, 0, tzinfo=dt.UTC)
+    hint_path = release_proofs.pre_cut_record_path(COMMIT_SHA, state_root=state)
+    release_proofs.write_pre_cut_record(hint_path, {
+        "schema": release_proofs.PRE_CUT_PROOF_SCHEMA,
+        "commit_sha": COMMIT_SHA, "baseline_tag": BASELINE, "product_commit": PRODUCT_SHA,
+        "wheel_sha256": WHEEL_SHA, "github_run_id": 9701, "updated_at": "2026-12-25T20:55:00Z",
+    })
+    assert stat.S_IMODE(hint_path.stat().st_mode) == 0o600
+    loaded = release_proofs.read_pre_cut_record(COMMIT_SHA, state_root=state, max_age_s=600.0, utc_now=lambda: now)
+    assert loaded is not None and loaded["github_run_id"] == 9701
+
+    # Planted fault: stale hint is rejected.
+    assert release_proofs.read_pre_cut_record(COMMIT_SHA, state_root=state, max_age_s=60.0, utc_now=lambda: now) is None
+    # Planted fault: group/world-readable hint is rejected.
+    hint_path.chmod(0o644)
+    assert release_proofs.read_pre_cut_record(COMMIT_SHA, state_root=state, max_age_s=600.0, utc_now=lambda: now) is None
+    # Planted fault: symlinked hint is rejected via O_NOFOLLOW.
+    real_target = tmp_path / "outside.json"
+    real_target.write_text(hint_path.read_text(encoding="utf-8"), encoding="utf-8")
+    real_target.chmod(0o600)
+    hint_path.unlink()
+    hint_path.symlink_to(real_target)
+    assert release_proofs.read_pre_cut_record(COMMIT_SHA, state_root=state, max_age_s=600.0, utc_now=lambda: now) is None
+
+    # Product alignment: accepts first-parent ancestor when pyproject.toml/uv.lock are unchanged,
+    # refuses when uv.lock changed or commit is foreign.
+    remote = tmp_path / "product-remote"
+    remote.mkdir()
+    subprocess.run(["git", "init", "--quiet", "-b", "main", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.email", "test@example.invalid"], check=True)
+    (remote / "pyproject.toml").write_text('[project]\nname = "p"\n', encoding="utf-8")
+    (remote / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (remote / "note.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(remote), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "c1"], check=True)
+    c1 = subprocess.check_output(["git", "-C", str(remote), "rev-parse", "HEAD"], text=True).strip()
+    (remote / "note.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(remote), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "c2"], check=True)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    product = work / "product"
+    subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", "main", remote.as_uri(), str(product)], check=True)
+    cut = release_cut.Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote=remote.as_uri(),
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test", head=COMMIT_SHA,
+    )
+    # Foreign SHA is refused.
+    assert cut._align_product_to_pre_cut(product, {"product_commit": "e" * 40}) is False
+    # Recent first-parent ancestor with unchanged pyproject.toml/uv.lock is aligned.
+    assert cut._align_product_to_pre_cut(product, {"product_commit": c1}) is True
+    assert subprocess.check_output(["git", "-C", str(product), "rev-parse", "HEAD"], text=True).strip() == c1
+
+    # Commit that modifies uv.lock stops alignment to c1.
+    (remote / "uv.lock").write_text("version = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(remote), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "c3-lock"], check=True)
+    product2 = work / "product2"
+    subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", "main", remote.as_uri(), str(product2)], check=True)
+    assert cut._align_product_to_pre_cut(product2, {"product_commit": c1}) is False
+
+
+def test_execute_reuses_verified_pre_cut_canary_and_starts_live_canary_parallel_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: execute re-runs live canary despite valid pre-cut receipts, or serializes live canary after affected_product_tests."""
+    def _setup_cut(label: str) -> tuple[release_cut.Cut, Path]:
+        work = tmp_path / label
+        for name in ("dist", "wheelhouse", "product"):
+            (work / name).mkdir(parents=True)
+        sums, lock = work / "dist/SHA256SUMS", work / "wheelhouse/consumer.lock"
+        sums.write_text("checksums\n", encoding="utf-8")
+        lock.write_text("consumer lock\n", encoding="utf-8")
+        cut = release_cut.Cut(
+            work=work, dry_run=False, machinery_remote="", product_remote="",
+            machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+            host_python=tmp_path / "python", primary=tmp_path, alert=False,
+            x_agent="agy/test", head=COMMIT_SHA,
+        )
+        cut.review_outcomes["adopt"] = release_cut.ReleasePrReviewOutcome(
+            repository=cut.product_repo, fleet_repo="public", pr=1, kind="adopt",
+            branch="release/lu-machinery-0.1.153", head=COMMIT_SHA, base="main", tier="high", risk="high",
+            review_profile="infra", decision_owner="claude-cto", custody_status="recorded",
+            review_status="dispatched", task_id="t1", run_nonce="n1",
+            reviewer_agent="claude", reviewer_model="claude-opus-5-6", reviewer_family="anthropic",
+        )
+        decision = release_cut.Decision("cut", "ok", "0.1.153")
+        monkeypatch.setattr(cut, "preflight", lambda: (decision, ["feat: x (#1)"], "0.1.153"))
+        monkeypatch.setattr(cut, "report_release_milestones", lambda **_k: None)
+        monkeypatch.setattr(cut, "build", lambda *_: {"sums": sums, "wheel": work / "dist/w.whl"})
+        monkeypatch.setattr(cut, "wheelhouse", lambda *_: lock)
+        monkeypatch.setattr(cut, "install", lambda *_: work / "accept/bin/python")
+        monkeypatch.setattr(cut, "node_provision", lambda *_: {
+            "prefix": str(work / "accept/node"), "node": "node", "npm": "npm", "node_version": "22", "npm_version": "10",
+        })
+        for step in ("node_refusals", "node_isolation", "resources", "prepare_local_adoption",
+                     "_reset_product_checkout", "publish", "open_adopt_pr", "alert_cto", "remove_rebuildable_scratch"):
+            monkeypatch.setattr(cut, step, lambda *_a, **_k: None)
+        monkeypatch.setattr(cut, "consumer_collection", lambda *_a, **_k: "10 collected")
+        return cut, work
+
+    # Case 1: valid pre-cut canary receipts skip live contract_canary() completely and appear in Acceptance notes.
+    cut1, _ = _setup_cut("reused")
+    promoted_notes: list[str] = []
+    monkeypatch.setattr(cut1, "promote", promoted_notes.append)
+    monkeypatch.setattr(cut1, "affected_product_tests", lambda *_: "2 file(s), 10 case(s) passed")
+    monkeypatch.setattr(cut1, "verify_pre_cut_canary", lambda *_: ["agy: PASS (pre-cut t-agy)", "claude: PASS (pre-cut t-claude)", "codex: PASS (pre-cut t-codex)"])
+    monkeypatch.setattr(cut1, "contract_canary", lambda: pytest.fail("live contract_canary must not run when pre-cut receipts are verified"))
+    assert release_cut.execute(cut1) == 0
+    assert "agy: PASS (pre-cut t-agy)" in promoted_notes[0]
+
+    # Case 2: without pre-cut receipts, live contract_canary starts in parallel with affected_product_tests.
+    cut2, _ = _setup_cut("parallel")
+    monkeypatch.setattr(cut2, "promote", lambda _notes: None)
+    monkeypatch.setattr(cut2, "verify_pre_cut_canary", lambda *_: None)
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def parallel_affected(*_args):
+        barrier.wait()
+        return "2 file(s), 10 case(s) passed"
+
+    def parallel_canary():
+        barrier.wait()
+        return subprocess.CompletedProcess([], 0, "agy: PASS\nclaude: PASS\ncodex: PASS\n", "")
+
+    monkeypatch.setattr(cut2, "affected_product_tests", parallel_affected)
+    monkeypatch.setattr(cut2, "contract_canary", parallel_canary)
+    assert release_cut.execute(cut2) == 0
+
+
+def test_execute_pre_cut_runs_github_proof_and_canary_in_parallel_and_records_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: release_cut pre-cut serializes GitHub proof and contract canary or fails to write a private pre-cut hint."""
+    work = tmp_path / "work"
+    (work / "product").mkdir(parents=True)
+    (work / "dist").mkdir(parents=True)
+    wheel = work / "dist/lu_machinery-0.1.153-py3-none-any.whl"
+    wheel.write_bytes(b"deterministic-wheel")
+    wheel_sha = hashlib.sha256(b"deterministic-wheel").hexdigest()
+    state_root = tmp_path / "state"
+
+    cut = release_cut.Cut(
+        work=work, dry_run=False, machinery_remote="https://github.com/agentic-machinery/machinery.git",
+        product_remote="https://github.com/learn-ukrainian/learn-ukrainian.github.io.git",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="",
+        head=COMMIT_SHA, baseline="0.1.151", pre_cut_state_root=state_root,
+    )
+    monkeypatch.setattr(cut, "preflight", lambda: (release_cut.Decision("cut", "ok", "0.1.153"), ["feat: a (#1)"], "0.1.153"))
+    monkeypatch.setattr(cut, "build", lambda *_: {"wheel": wheel})
+    monkeypatch.setattr(cut, "git", lambda *_a, **_k: PRODUCT_SHA)
+    monkeypatch.setattr(cut, "release_targets", lambda *_: ({"lu_machinery/release_cut.py"}, {"lu_machinery/release_cut.py": b""}))
+    monkeypatch.setattr(release_cut, "_runnable_product_tests", lambda *_a: (["tests/test_a.py"], 1, 0))
+    monkeypatch.setattr(cut, "_pre_cut_canary_ready", lambda: False)
+
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def fake_gh_proof(**kwargs):
+        if kwargs.get("on_run_started"):
+            kwargs["on_run_started"](9801, NONCE)
+        barrier.wait()
+        return release_proofs.GitHubProofResult(
+            run_id=9801, run_url="https://github.com/agentic-machinery/machinery/actions/runs/9801",
+            shards=4, selected_files=("tests/test_a.py",), passed_cases=42, skipped_cases=0,
+            wall_seconds=12.0, runner_minutes=4, wheel_sha256=wheel_sha, commit_sha=COMMIT_SHA,
+            product_commit=PRODUCT_SHA, baseline_tag=BASELINE, proof_nonce=NONCE, snapshot_sha256="e" * 64,
+        )
+
+    def fake_canary():
+        barrier.wait()
+        return subprocess.CompletedProcess([], 0, "agy: PASS\nclaude: PASS\ncodex: PASS\n", "")
+
+    monkeypatch.setattr(release_proofs, "run_github_product_tests", fake_gh_proof)
+    monkeypatch.setattr(cut, "contract_canary", fake_canary)
+    assert release_cut.execute_pre_cut(cut) == 0
+
+    hint = release_proofs.read_pre_cut_record(COMMIT_SHA, state_root=state_root)
+    assert hint is not None
+    assert hint["github_run_id"] == 9801
+    assert hint["github_status"] == "verified"
+    assert hint["wheel_sha256"] == wheel_sha
+    assert hint["product_commit"] == PRODUCT_SHA
+    assert hint["canary_verified"] is True
+
+
+def test_verify_pre_cut_canary_rejects_tampered_and_stale_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: Cut.verify_pre_cut_canary accepts a tampered, failing-check, or stale pre-cut canary receipt."""
+    from lu_machinery.dispatcher import store as task_store
+    from lu_machinery.review import contract_canary
+
+    work = tmp_path / "work"
+    work.mkdir()
+    state = tmp_path / "state"
+    fake_py = tmp_path / "accept-python"
+    fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+
+    receipt_dir = contract_canary.receipt_root(state) / COMMIT_SHA
+    receipt_dir.mkdir(parents=True)
+    for route in ("agy", "claude", "codex"):
+        (receipt_dir / f"{route}.json").write_text(
+            json.dumps({"head": COMMIT_SHA, "route": route, "task_id": f"canary-{route}"}),
+            encoding="utf-8",
+        )
+
+    now = dt.datetime(2026, 12, 25, 21, 0, 0, tzinfo=dt.UTC)
+    task_times = {"canary-agy": "2026-12-25T20:50:00Z", "canary-claude": "2026-12-25T20:50:00Z", "canary-codex": "2026-12-25T20:50:00Z"}
+    monkeypatch.setattr(contract_canary, "required_routes", lambda: ("agy", "claude", "codex"))
+    monkeypatch.setattr(task_store, "read", lambda tid: {"task_id": tid, "finished_at": task_times[tid]})
+
+    cut = release_cut.Cut(
+        work=work, dry_run=False, machinery_remote="", product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=fake_py, primary=tmp_path, alert=False, x_agent="agy/test",
+        head=COMMIT_SHA, pre_cut_state_root=state, proof_max_age_s=3600.0,
+    )
+
+    # 1. Valid candidate check + fresh tasks -> accepted with exact route task IDs.
+    monkeypatch.setattr(cut, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "ok\n", ""))
+    lines = cut.verify_pre_cut_canary(fake_py, now=now)
+    assert lines == ["agy: PASS (pre-cut canary-agy)", "claude: PASS (pre-cut canary-claude)", "codex: PASS (pre-cut canary-codex)"]
+
+    # 2. Planted fault: candidate contract_canary check refuses (tampered receipt / missing route) -> None.
+    monkeypatch.setattr(cut, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 1, "needs-contract-canary: unverifiable\n", ""))
+    assert cut.verify_pre_cut_canary(fake_py, now=now) is None
+
+    # 3. Planted fault: one route's backing task is stale (> proof_max_age_s) -> None.
+    monkeypatch.setattr(cut, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "ok\n", ""))
+    task_times["canary-codex"] = "2026-12-25T10:00:00Z"
+    assert cut.verify_pre_cut_canary(fake_py, now=now) is None
