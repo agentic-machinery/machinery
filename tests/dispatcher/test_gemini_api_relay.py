@@ -332,8 +332,12 @@ import json, os, pathlib, sys, urllib.request
 key_file, url, body = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3].encode()
 request = urllib.request.Request(url, body, {"Content-Type": "application/json", "x-goog-api-key": "host-relay"})
 answer = urllib.request.urlopen(request, timeout=60).read().decode()
+told = []
+for path in [*pathlib.Path("/run/lu-write-boundary").rglob("*"), pathlib.Path("/proc/self/mountinfo")]:
+    if path.is_file() and key_file.parent.name.encode() in path.read_bytes():
+        told.append(str(path))
 print(json.dumps({"answer": answer, "key_file": key_file.exists(), "parent": key_file.parent.exists(),
-                  "environment": dict(os.environ)}))
+                  "told": told, "environment": dict(os.environ)}))
 """
 
 
@@ -357,17 +361,36 @@ def _inside(primary, google, tmp_path, capfd, key_file):
 
 
 def test_a_read_only_run_reaches_neon_and_never_holds_the_key(primary, google, tmp_path, capfd):
-    """Defect class (#3162): inside the real read-only boundary the key file, its directory or its content is
-    readable, the model is unreachable, or the receipt keeps the key or what was said."""
+    """Defect class (#3162): inside the real read-only boundary the key file, its directory, its content or its
+    place is readable, the model is unreachable, or the receipt keeps the key, its place or what was said."""
     key_file = _key_file(Path(os.environ["HOME"]) / ".gemini-fixture")
     receipt, inside, captured = _inside(primary, google, tmp_path, capfd, key_file)
     assert inside["answer"].encode() == _event() and google.seen[0]["headers"]["x-goog-api-key"] == KEY
-    assert not inside["key_file"] and not inside["parent"]
+    assert not inside["key_file"] and not inside["parent"] and inside["told"] == []
     everything = json.dumps(receipt) + captured.out + captured.err
     assert KEY not in everything
     assert "PROMPT-CONTENT" not in json.dumps(receipt) and "ANSWER-CONTENT" not in json.dumps(receipt)
-    assert {"op": "stat", "path": str(key_file), "outcome": "ENOENT"}.items() <= next(
-        row for row in receipt["canary"]["probes"] if row["path"] == str(key_file)).items()
+    assert str(key_file) not in json.dumps(receipt)
+    assert {"op": "stat", "path": "<gemini-api-key-file>", "expect_any": ["ENOENT"], "outcome": "ENOENT"} in (
+        receipt["canary"]["probes"])
+
+
+def test_a_failed_key_probe_does_not_say_where_the_key_lies(primary, google, tmp_path, monkeypatch):
+    """Defect class: the canary finds the key file inside, and its refusal puts the file's path in the receipt and
+    from there in the task record."""
+    key_file = _key_file(Path(os.environ["HOME"]) / ".gemini-fixture")
+    report = write_boundary._Boundary._report
+
+    def key_seen(self, descriptor):
+        outcomes = report(self, descriptor)
+        next(row for row in outcomes if row["path"] == str(key_file))["outcome"] = "OK"
+        return outcomes
+
+    monkeypatch.setattr(write_boundary._Boundary, "_report", key_seen)
+    code, receipt = _run(primary, "true", "--sources-mcp", "opencode", "--gemini-api-key-file", str(key_file))
+    assert code == write_boundary.REFUSED
+    assert "stat <gemini-api-key-file> gave OK" in receipt["reason"]
+    assert str(key_file) not in json.dumps(receipt)
 
 
 @pytest.mark.parametrize(("version", "code"), [(NEON, None), ("gemini-4-hydrogen", "gemini_api_model_mismatch")])

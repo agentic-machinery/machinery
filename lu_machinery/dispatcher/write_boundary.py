@@ -238,6 +238,7 @@ MAX_TREE_LISTING_BYTES = 16 * 1024 * 1024
 # Cursor gives a workspace's own ``.cursor/mcp.json`` precedence over HOME's for a server of the same name, and the
 # product's names ``sources`` at a loopback URL the boundary refuses, so Cursor's relay entry has a name of its own.
 _CURSOR_SOURCES_SERVER = "sources-relay"
+_GEMINI_KEY_LABEL = "<gemini-api-key-file>"
 # A read-only Cursor run's permission profile (``providers.cursor.read_only_cli_config``): Cursor reads per-command
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
@@ -2709,10 +2710,14 @@ class _Boundary:
         init = None
         try:
             outcomes = self._report(report_read)
+            (boundary / "plan.json").unlink()  # the run must not read which private paths were probed
             failed = [probe for probe in outcomes or [] if probe.get("outcome") not in probe.get("expect_any", [])]
             passed = (isinstance(outcomes, list) and len(outcomes) == len(probes) and not failed and all(
                 {key: probe.get(key) for key in planned} == planned for probe, planned in zip(outcomes, probes,
                                                                                               strict=True)))
+            for probe in outcomes or []:
+                if self.args.gemini_api_key_file is not None and probe.get("path") == self.args.gemini_api_key_file:
+                    probe["path"] = _GEMINI_KEY_LABEL  # the receipt and a refusal never say where the key lies
             self.receipt["canary"].update(probes=outcomes, passed=passed)
             if not passed:
                 raise Refused("the write boundary canary failed: " + ", ".join(
@@ -3174,7 +3179,6 @@ class _Boundary:
             seen.add(path)
         if self.args.gemini_api_key_file is not None:  # the host relay's key is proved absent inside
             if not _hidden(Path(self.args.gemini_api_key_file), masks, restores):
-                # Refused here, not by the canary, whose message would put the key's place in the task record.
                 raise Refused("the Gemini API key file lies where the run's view would show it")
             probes.append({"op": "stat", "path": self.args.gemini_api_key_file, "expect_any": ["ENOENT"]})
         for path in others:
