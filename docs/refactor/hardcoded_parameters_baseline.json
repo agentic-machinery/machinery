@@ -2463,6 +2463,12 @@
    "interval_timeout": 1,
    "limit": 2
   },
+  "packaging/systemd/learn-ukrainian-account-watch.service": {
+   "interval_timeout": 1
+  },
+  "packaging/systemd/learn-ukrainian-account-watch.timer": {
+   "interval_timeout": 2
+  },
   "packaging/systemd/learn-ukrainian-api.service": {
    "host_port": 2,
    "interval_timeout": 2

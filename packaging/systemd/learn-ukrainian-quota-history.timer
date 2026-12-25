@@ -1,5 +1,5 @@
 [Unit]
-Description=Learn Ukrainian quota-history and account-watch timer (every 10 minutes)
+Description=Learn Ukrainian quota-history timer (every 10 minutes)
 
 [Timer]
 OnCalendar=*:0/10

@@ -3,7 +3,7 @@
 One store, no new service: each prepared job is one private (``0600``) ``<key>.prepared`` file
 inside ``<tasks_dir>/admission-queue/``, invisible to ``queue.tickets()`` (``*.json``) and older
 waiters. ``sweep()`` runs at hand-in and via ``python -m lu_machinery.dispatcher.prepared_work sweep``
-(the ten-minute quota-history timer connects in PR 2), checking the single shared account verdict
+(the account-watch timer runs it every ten minutes), checking the single shared account verdict
 (:mod:`lu_machinery.dispatcher.pool_pace`) and the four overshoot/safety limits before releasing
 matching jobs into ordinary ``queue.py`` tickets launched by the existing detached waiter.
 """
@@ -1046,7 +1046,7 @@ def sweep(
     """Reconcile prepared jobs and release all eligible ones into existing queue waiters.
 
     Runs at hand-in and via ``python -m lu_machinery.dispatcher.prepared_work sweep`` (the
-    ten-minute quota-history timer connects in PR 2). Re-checks snapshot freshness and the four
+    account-watch timer runs it every ten minutes). Re-checks snapshot freshness and the four
     overshoot limits before every release, subtracting estimated burn of running and
     just-released jobs across consecutive and concurrent sweeps instead of using 1-per-pool or
     2-per-tick caps.

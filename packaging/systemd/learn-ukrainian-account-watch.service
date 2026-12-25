@@ -1,0 +1,22 @@
+[Unit]
+Description=Learn Ukrainian account watch (starts prepared work, warns the CTO about account use)
+# Both timers fire at the same minute: read the sample that was just collected.
+After=learn-ukrainian-api.service learn-ukrainian-quota-history.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO_ROOT@
+Environment=PYTHONUNBUFFERED=1
+Environment=LANG=C.UTF-8
+Environment=LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=@REPO_ROOT@
+Environment=LU_PRODUCT_ROOT=@REPO_ROOT@
+# These commands start workers through the dispatcher (systemd-run and worker sandboxes), so no NoNewPrivileges or
+# RestrictAddressFamilies here. That is why this is not a step of the quota-history unit, which keeps both.
+# -I keeps the working directory and the user's packages off Python's import path.
+ExecStart=@REPO_ROOT@/.venv/bin/python -I -m lu_machinery.fleet.account_watch tick
+# Work handed in with `dispatch --when expiring`. If either command fails, the unit fails.
+ExecStart=@REPO_ROOT@/.venv/bin/python -I -m lu_machinery.dispatcher.prepared_work sweep
+# For each command. The watch gives itself five minutes for its launches and notices.
+TimeoutStartSec=8min
+Nice=15
+IOSchedulingClass=idle

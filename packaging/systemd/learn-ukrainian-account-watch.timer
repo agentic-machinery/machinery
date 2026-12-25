@@ -1,0 +1,11 @@
+[Unit]
+Description=Learn Ukrainian account-watch timer (every 10 minutes)
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=1min
+Persistent=true
+Unit=learn-ukrainian-account-watch.service
+
+[Install]
+WantedBy=timers.target

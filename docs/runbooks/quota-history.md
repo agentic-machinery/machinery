@@ -1,7 +1,7 @@
 # Quota history
 
 An every-ten-minute, privacy-safe record of the weekly allowance for the ten quota slots (and the AGY Claude/GPT
-five-hour windows for both AGY accounts), and a reader that reports where the observed used-percentage dropped or the reported reset timestamp moved, with the weekday. The same timer runs [Account Watch](account-watch.md) after each sample.
+five-hour windows for both AGY accounts), and a reader that reports where the observed used-percentage dropped or the reported reset timestamp moved, with the weekday. [Account Watch](account-watch.md) reads the samples; it has a timer of its own, because it starts workers and this unit may not.
 
 Tracking: #11144 (stream #10844).
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Learn Ukrainian sanitized weekly-quota sample and account watch (cached readings only)
+Description=Learn Ukrainian sanitized weekly-quota sample (observed history, no provider call)
 After=learn-ukrainian-api.service
 
 [Service]
@@ -8,12 +8,9 @@ WorkingDirectory=@REPO_ROOT@
 Environment=PYTHONUNBUFFERED=1
 Environment=LANG=C.UTF-8
 ExecStart=@REPO_ROOT@/.venv/bin/python -m lu_machinery.fleet.quota_history collect
-# Account watch may start two prepared readers or writers through the dispatcher.
-# Its five-minute budget includes launch attempts and notices. Leave time for collection
-# and durable receipts before the next ten-minute tick. Dispatch uses systemd-run and
-# worker sandboxes, so NoNewPrivileges and RestrictAddressFamilies are omitted here.
-# A watch failure does not fail history collection.
-ExecStartPost=-@REPO_ROOT@/.venv/bin/python -m lu_machinery.fleet.account_watch tick
-TimeoutStartSec=8min
+TimeoutStartSec=2min
 Nice=15
 IOSchedulingClass=idle
+NoNewPrivileges=yes
+# The Monitor is loopback-only; the collector needs no other socket family.
+RestrictAddressFamilies=AF_UNIX AF_INET
