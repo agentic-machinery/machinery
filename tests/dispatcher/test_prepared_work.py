@@ -635,7 +635,7 @@ def test_consecutive_sweeps_subtract_prior_unobserved_releases_and_claimed_scope
             "schema_version": 2, "task_id": "prep-seq-0", "run_nonce": first_nonce, "status": "running",
             "server": "main", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
             "pid": os.getpid(), "provider_started_at": _utc_str(NOW + timedelta(seconds=10)),
-            "started_at": _utc_str(NOW + timedelta(seconds=5)), "hard_timeout_s": 7200,
+            "started_at": _utc_str(NOW + timedelta(seconds=5)), "hard_timeout": 7200,
             "account_choice": {"chosen": "b-sub", "source": "explicit", "reason": "prepared expiring codex:b"},
         },
         exclusive=True,
@@ -792,3 +792,98 @@ def test_held_prepared_job_expires_past_deadline_without_overwriting_uncertain_r
     rec = store.read("prep-held-exp")
     assert rec["status"] == "failed" and rec["usage"] == {"input_tokens": 10}
     assert any("deadline" in body and "prep-held-exp" in body for _rcpt, body, _k in prepared_env.notices)
+
+
+def test_refreshed_too_slow_snapshot_and_hard_timeout_field_keep_charging_running_prepared_work(prepared_env):
+    """Defect class (F2 & F8): refreshed too_slow snapshot forgets running prepared burn, or hard_timeout fallback overcharges."""
+    running: list[dict[str, Any]] = []
+    released_total: list[str] = []
+    for idx in range(5):
+        t = NOW + timedelta(seconds=60 * idx)
+        _hand_in(
+            task_id=f"prep-ref-{idx}",
+            brief=f"Card: #3584\n\nRefreshed snap job {idx}.\n".encode(),
+            owned_paths=[f"lu_machinery/dispatcher/ref_{idx}.py"],
+            max_duration_s=7200,
+            now=t,
+        )
+        # Fresh snapshot generated AFTER earlier jobs started, with positive burn and accurate in_flight.
+        row = _pool_row(
+            "codex:b", verdict="too_slow", used=90.0, reset_hours=60.0,
+            projected_expire_pct=9.0, full_speed=False, in_flight=len(running),
+        )
+        assert row["burn_3h_pct_per_hour"] > 0.0
+        snap = _budget({"codex:b": row}, generated_at=t)
+        rep = prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda t=t: t, notify_fn=prepared_env.notify)
+        for rel in rep["released"]:
+            released_total.append(rel["task_id"])
+            rec = {
+                "schema_version": 2, "task_id": rel["task_id"], "run_nonce": rel["run_nonce"], "status": "running",
+                "server": "main", "agent": "codex", "model": CURRENT_SOL, "mode": "workspace-write",
+                "pid": os.getpid(), "provider_started_at": _utc_str(t + timedelta(seconds=5)),
+                "started_at": _utc_str(t + timedelta(seconds=5)), "hard_timeout": 7200,
+                "account_choice": {"chosen": "b-sub", "source": "explicit", "reason": "prepared expiring codex:b"},
+            }
+            store._write(store.record_path(rel["task_id"]), rec, exclusive=True)
+            running.append(rec)
+    assert released_total == ["prep-ref-0"]
+
+    # F8: a 1-hour running prepared job (hard_timeout=3600 -> 2%, NOT 4h fallback 8%) leaves 3% of the 5% cap,
+    # allowing one more 1-hour (2%) job to release on a refreshed snapshot.
+    running[0]["hard_timeout"] = 3600
+    store.replace(running[0])
+    # Cancel the 2h leftovers so only our 1h job is ready.
+    for item in prepared_work.list_prepared():
+        prepared_work.cancel_prepared(item["task_id"])
+    t_next = NOW + timedelta(minutes=6)
+    _hand_in(
+        task_id="prep-1h-second",
+        brief=b"Card: #3584\n\nSecond 1h job.\n",
+        owned_paths=["lu_machinery/dispatcher/second_1h.py"],
+        max_duration_s=3600,
+        now=t_next,
+    )
+    snap_1h = _budget({
+        "codex:b": _pool_row(
+            "codex:b", verdict="too_slow", used=90.0, reset_hours=60.0,
+            projected_expire_pct=9.0, full_speed=False, in_flight=1,
+        ),
+    }, generated_at=t_next)
+    rep_1h = prepared_work.sweep(budget=snap_1h, config=ENABLED_CFG, now_fn=lambda: t_next, notify_fn=prepared_env.notify)
+    assert [r["task_id"] for r in rep_1h["released"]] == ["prep-1h-second"]
+
+
+def test_concurrent_interleaved_sweeps_never_double_release_budget_or_overlapping_paths(prepared_env):
+    """Defect class (F2 concurrent): a second sweep running during budget_fn causes both sweeps to release conflicting work."""
+    _hand_in(
+        task_id="prep-conc-0",
+        brief=b"Card: #3584\n\nConcurrent 0.\n",
+        owned_paths=["lu_machinery/dispatcher/conc.py"],
+        max_duration_s=7200,
+    )
+    _hand_in(
+        task_id="prep-conc-1",
+        brief=b"Card: #3584\n\nConcurrent 1.\n",
+        owned_paths=["lu_machinery/dispatcher/conc.py"],
+        max_duration_s=7200,
+    )
+    snap = _budget({
+        "codex:b": _pool_row("codex:b", verdict="too_slow", used=90.0, reset_hours=60.0, projected_expire_pct=9.0, full_speed=False),
+    }, generated_at=NOW)
+    inner_reports: list[dict[str, Any]] = []
+
+    def interleaved_budget() -> dict[str, Any]:
+        if not inner_reports:
+            # Simulate sweep A completing while sweep B is reading the budget outside queue._locked().
+            inner_reports.append(
+                prepared_work.sweep(budget=snap, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify)
+            )
+        return snap
+
+    outer_report = prepared_work.sweep(
+        budget_fn=interleaved_budget, config=ENABLED_CFG, now_fn=lambda: NOW, notify_fn=prepared_env.notify,
+    )
+    assert len(inner_reports) == 1
+    assert [r["task_id"] for r in inner_reports[0]["released"]] == ["prep-conc-0"]
+    assert outer_report["released"] == []
+    assert len(queue.tickets()) == 1

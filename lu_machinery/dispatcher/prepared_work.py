@@ -520,6 +520,7 @@ def pool_expiring_budget(
     config: Mapping[str, Any] | None,
     released_count: int = 0,
     released_pct: float = 0.0,
+    observed_prepared_count: int = 0,
 ) -> dict[str, Any] | None:
     """Return remaining expiring headroom for ``pool_id`` under the 4 overshoot/safety limits, or None.
 
@@ -598,7 +599,8 @@ def pool_expiring_budget(
         # recent measured burn has not reflected them yet.
         expiring_cap = spendable_above_keep if projected_expire is None else min(spendable_above_keep, projected_expire)
         burn_now = _number(verdict.get("burn_pct_per_hour")) or 0.0
-        unmeasured_in_flight = in_flight * per_worker if burn_now <= 0.0 else 0.0
+        non_prepared_in_flight = max(0, in_flight - max(0, observed_prepared_count))
+        unmeasured_in_flight = non_prepared_in_flight * per_worker if burn_now <= 0.0 else 0.0
         available_pct = expiring_cap - released_pct - unmeasured_in_flight
     if available_pct <= 0.0:
         return None
@@ -946,49 +948,67 @@ def _rank_pool(info: Mapping[str, Any]) -> tuple[int, float, float, str]:
     )
 
 
-def _seed_unobserved_releases(
-    active_items: Sequence[Mapping[str, Any]],
-    started_items: Sequence[Mapping[str, Any]],
+def _collect_live_releases_locked(
     snap_generated_at: datetime | None,
-) -> tuple[dict[str, int], dict[str, float], list[tuple[str, list[str]]]]:
-    """Seed burn and write scopes from active/just-started prepared work not yet reflected in ``snap``."""
+    *,
+    exclude_file: str | None = None,
+) -> tuple[dict[str, int], dict[str, float], dict[str, int], list[tuple[str, list[str]]]]:
+    """Collect active/running prepared burn and write scopes under ``queue._locked()``.
+
+    - ``released_pct`` always charges every active prepared waiter and every running prepared task
+      until it ends, regardless of snapshot ``generated_at`` (so refreshed ``too_slow`` snapshots
+      with positive burn never forget running prepared work).
+    - ``released_count`` counts only waiters/starts not yet reflected in snapshot ``in_flight``,
+      avoiding double-counting ``(in_flight + released_count)`` in the final-day window.
+    - ``observed_prepared_count`` counts running prepared tasks already reflected in snapshot
+      ``in_flight`` so ``unmeasured_in_flight`` does not double-charge them when ``burn_now == 0``.
+    """
     released_count: dict[str, int] = {}
     released_pct: dict[str, float] = {}
+    observed_prepared: dict[str, int] = {}
     claimed_scopes: list[tuple[str, list[str]]] = []
     counted_ids: set[str] = set()
 
-    def _add_burn(pool_id: str, est_pct: float, task_id: str) -> None:
+    def _charge(pool_id: str, est_pct: float, task_id: str, *, in_snapshot: bool) -> None:
         if task_id in counted_ids:
             return
         counted_ids.add(task_id)
-        released_count[pool_id] = released_count.get(pool_id, 0) + 1
         released_pct[pool_id] = released_pct.get(pool_id, 0.0) + max(0.0, est_pct)
+        if in_snapshot:
+            observed_prepared[pool_id] = observed_prepared.get(pool_id, 0) + 1
+        else:
+            released_count[pool_id] = released_count.get(pool_id, 0) + 1
 
-    for item in active_items:
-        current_id = str(item.get("current_task_id") or item["task_id"])
-        pool_id = item.get("released_pool")
-        est_pct = _number(item.get("released_est_pct"))
-        released_at = _moment(item.get("released_at"))
-        has_record = store.read(current_id, str(item["run_nonce"]), missing_ok=True) is not None
-        # Waiters with no active record are never in snapshot in_flight; active records started on/after
-        # snap_generated_at are also absent from the cached snapshot.
-        unobserved = (not has_record) or snap_generated_at is None or released_at is None or released_at >= snap_generated_at
-        if isinstance(pool_id, str) and est_pct is not None and unobserved:
-            _add_burn(pool_id, est_pct, current_id)
-        paths, _ = scope.with_generated_outputs(list(item.get("owned_paths") or ()), item["repo"])
+    for other in list_prepared():
+        if exclude_file is not None and other.get("file") == exclude_file:
+            continue
+        current_id = str(other.get("current_task_id") or other["task_id"])
+        rec = store.read(current_id, str(other["run_nonce"]), missing_ok=True)
+        rec_status = rec.get("status") if isinstance(rec, Mapping) else None
+        rec_active = isinstance(rec_status, str) and rec_status in store.ACTIVE
+        waiter_alive = False
+        active_file = other.get("active_ticket_file")
+        if isinstance(active_file, str):
+            active_ticket = queue._load(queue.directory() / active_file, str(other["run_nonce"]))
+            waiter_alive = active_ticket is not None and queue._alive(active_ticket)
+        if not waiter_alive and not rec_active:
+            continue
+        pool_id = other.get("released_pool")
+        est_pct = _number(other.get("released_est_pct"))
+        released_at = _moment(other.get("released_at"))
+        in_snapshot = (
+            rec is not None
+            and snap_generated_at is not None
+            and released_at is not None
+            and released_at < snap_generated_at
+        )
+        if isinstance(pool_id, str) and est_pct is not None:
+            _charge(pool_id, est_pct, current_id, in_snapshot=in_snapshot)
+        paths, _ = scope.with_generated_outputs(list(other.get("owned_paths") or ()), other["repo"])
         if paths:
-            claimed_scopes.append((str(item["repo"]), paths))
+            claimed_scopes.append((str(other["repo"]), paths))
 
-    for item in started_items:
-        current_id = str(item.get("current_task_id") or item["task_id"])
-        pool_id = item.get("released_pool")
-        est_pct = _number(item.get("released_est_pct"))
-        released_at = _moment(item.get("released_at"))
-        if (isinstance(pool_id, str) and est_pct is not None
-                and (snap_generated_at is None or released_at is None or released_at >= snap_generated_at)):
-            _add_burn(pool_id, est_pct, current_id)
-
-    # Also include active tasks launched by an earlier sweep whose .prepared was already removed on start.
+    # Also include active prepared tasks whose .prepared file was already removed on provider_started_at.
     prefix = "prepared expiring "
     with contextlib.suppress(OSError, ValueError):
         for rec in store.list_tasks(statuses=frozenset(store.ACTIVE)):
@@ -999,15 +1019,18 @@ def _seed_unobserved_releases(
             pool_id = reason[len(prefix):].strip()
             if not pool_id:
                 continue
-            started_at = _moment(rec.get("provider_started_at") or rec.get("started_at"))
-            if snap_generated_at is not None and started_at is not None and started_at < snap_generated_at:
-                continue
             tid = str(rec.get("task_id") or "")
-            dur = _number(rec.get("hard_timeout_s")) or float(account_watch.MAX_DURATION_S)
+            started_at = _moment(rec.get("provider_started_at") or rec.get("started_at"))
+            in_snapshot = (
+                snap_generated_at is not None
+                and started_at is not None
+                and started_at < snap_generated_at
+            )
+            dur = _number(rec.get("hard_timeout")) or float(account_watch.MAX_DURATION_S)
             per_worker = _CODEX_BURN_RATE if pool_id.startswith("codex") else _DEFAULT_BURN_RATE
-            _add_burn(pool_id, (dur / 3600.0) * per_worker, tid)
+            _charge(pool_id, (dur / 3600.0) * per_worker, tid, in_snapshot=in_snapshot)
 
-    return released_count, released_pct, claimed_scopes
+    return released_count, released_pct, observed_prepared, claimed_scopes
 
 
 def sweep(
@@ -1024,7 +1047,8 @@ def sweep(
     Runs at hand-in and via ``python -m lu_machinery.dispatcher.prepared_work sweep`` (the
     ten-minute quota-history timer connects in PR 2). Re-checks snapshot freshness and the four
     overshoot limits before every release, subtracting estimated burn of running and
-    just-released jobs across consecutive sweeps instead of using 1-per-pool or 2-per-tick caps.
+    just-released jobs across consecutive and concurrent sweeps instead of using 1-per-pool or
+    2-per-tick caps.
     """
     from lu_machinery.dispatcher import checks
 
@@ -1041,8 +1065,6 @@ def sweep(
     }
 
     ready_files: list[str] = []
-    active_items: list[dict[str, Any]] = []
-    started_items: list[dict[str, Any]] = []
     with queue._locked():
         now = clock().astimezone(UTC)
         for item in list_prepared():
@@ -1050,19 +1072,14 @@ def sweep(
             if outcome == "ready":
                 ready_files.append(str(item["file"]))
             else:
-                if outcome == "active":
-                    active_items.append(dict(item))
-                elif outcome == "started":
-                    started_items.append(dict(item))
                 report["reconciled"].append({"task_id": item["task_id"], "outcome": outcome})
 
     if not report["enabled"] or not ready_files:
         return report
 
-    released_count: dict[str, int] = {}
-    released_pct: dict[str, float] = {}
-    claimed_scopes: list[tuple[str, list[str]]] = []
-    seeded_for_snap: str | None = None
+    dry_count: dict[str, int] = {}
+    dry_pct: dict[str, float] = {}
+    dry_scopes: list[tuple[str, list[str]]] = []
 
     for filename in ready_files:
         now = clock().astimezone(UTC)
@@ -1074,13 +1091,7 @@ def sweep(
             report["skipped"].append({"file": filename, "reason": "budget_unavailable_or_stale"})
             break
 
-        snap_tag = str(snap.get("generated_at") or "") if isinstance(snap, Mapping) else ""
-        if seeded_for_snap is None:
-            snap_gen = _moment(snap.get("generated_at")) if isinstance(snap, Mapping) else None
-            released_count, released_pct, claimed_scopes = _seed_unobserved_releases(
-                active_items, started_items, snap_gen,
-            )
-            seeded_for_snap = snap_tag
+        snap_gen = _moment(snap.get("generated_at")) if isinstance(snap, Mapping) else None
 
         with queue._locked():
             loaded = _load_prepared(_prepared_path(filename))
@@ -1099,6 +1110,18 @@ def sweep(
                 _unlink_prepared(item)
                 report["reconciled"].append({"task_id": item["task_id"], "outcome": "permanent_refusal"})
                 continue
+
+            # Rebuild live burn and scope seeds under the queue lock before every release so
+            # concurrent sweeps and refreshed snapshots never miss already-released work.
+            released_count, released_pct, observed_prepared, claimed_scopes = _collect_live_releases_locked(
+                snap_gen, exclude_file=filename,
+            )
+            if dry_run:
+                for pool_k, cnt in dry_count.items():
+                    released_count[pool_k] = released_count.get(pool_k, 0) + cnt
+                for pool_k, pct in dry_pct.items():
+                    released_pct[pool_k] = released_pct.get(pool_k, 0.0) + pct
+                claimed_scopes = [*claimed_scopes, *dry_scopes]
 
             paths, _ = scope.with_generated_outputs(list(item.get("owned_paths") or ()), item["repo"])
             live_overlap = (
@@ -1121,6 +1144,7 @@ def sweep(
                     pool_id, row, verdict, now=now, config=cfg,
                     released_count=released_count.get(pool_id, 0),
                     released_pct=released_pct.get(pool_id, 0.0),
+                    observed_prepared_count=observed_prepared.get(pool_id, 0),
                 )
                 if pbudget is None:
                     continue
@@ -1141,6 +1165,10 @@ def sweep(
                     "est_use_pct": round(est_use, 3),
                     "dry_run": True,
                 })
+                dry_count[pool_id] = dry_count.get(pool_id, 0) + 1
+                dry_pct[pool_id] = dry_pct.get(pool_id, 0.0) + est_use
+                if paths:
+                    dry_scopes.append((str(item["repo"]), paths))
             else:
                 ticket = _release_to_waiter_locked(item, pool_id, brief, now=now, est_use_pct=est_use)
                 report["released"].append({
@@ -1149,10 +1177,6 @@ def sweep(
                     "pool": pool_id,
                     "est_use_pct": round(est_use, 3),
                 })
-            released_count[pool_id] = released_count.get(pool_id, 0) + 1
-            released_pct[pool_id] = released_pct.get(pool_id, 0.0) + est_use
-            if paths:
-                claimed_scopes.append((str(item["repo"]), paths))
 
     return report
 
