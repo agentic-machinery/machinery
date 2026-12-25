@@ -103,8 +103,10 @@ def pool_kind(pool_id: str | None, row: Mapping[str, Any] | None = None) -> str 
         return parts[0]
     if isinstance(row, Mapping):
         route = row.get("route")
-        if isinstance(route, Mapping) and isinstance(route.get("agent"), str) and route["agent"]:
-            return route["agent"]
+        if isinstance(route, Mapping):
+            agent = route.get("agent")
+            if isinstance(agent, str) and agent:
+                return agent
     return pool_id if isinstance(pool_id, str) and pool_id else None
 
 
