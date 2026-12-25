@@ -1308,13 +1308,17 @@ def test_settlement_merge_times_only_identify_verified_prs_in_its_repository() -
     assert "delivery_merges" not in emit_mod.settlement_event({**record, "delivery_prs": [verified, foreign]}, repos=REPOS)
 
 
-def test_evicted_landing_marks_retained_settlement_day_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("verified", [True, False], ids=["verified", "opener-only"])
+def test_evicted_landing_marks_retained_settlement_day_incomplete(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool) -> None:
     """Defect class: evicting a landing makes a legacy settlement's false-failure count look exact."""
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     merged, settled = THIS_WEEK - timedelta(days=1), THIS_WEEK
     record = {"task_id": "legacy", "run_nonce": "n1", "status": "timeout", "mode": "workspace-write", "repo": "pub",
-              "opened_prs": ["example-org/pub#601"], "delivery_prs": ["example-org/pub#601"]}
+              "opened_prs": ["example-org/pub#601"]}
+    if verified:
+        record["delivery_prs"] = record["opened_prs"]
 
     def landing(pr: int, at: datetime) -> dict[str, Any]:
         return emit_mod.pr_landed_event(repo="pub", visibility="public", pr=pr, head_sha=f"{pr:040x}",
@@ -1334,7 +1338,8 @@ def test_evicted_landing_marks_retained_settlement_day_incomplete(tmp_path: Path
                                  disk=fixtures._ample_disk) == "written"
     assert not (public / f"{merged:%Y-%m-%d}.jsonl").exists()
     after = settlement_day()
-    assert (after["not_done"], after["complete"], after["false_failures"], after["merged_part_or_later"]) == (1, False, 0, 1)
+    assert (after["not_done"], after["complete"], after["false_failures"], after["merged_part_or_later"]) == (
+        1, False, 0, int(verified))
 
 
 def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

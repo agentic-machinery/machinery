@@ -213,6 +213,23 @@ symlinked scope directory; the route answers `503 telemetry_unavailable`). Argum
 read, so malformed query arguments return 422 or exit 2. Requests that arrive during two active scans wait
 for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
+## Memory in admission snapshots
+
+The task record's `admission.worker_mem_reserve_basis` describes the incoming worker.
+`test_slot_mem_gib` and `test_slot_mem_basis` describe one test slot. A measured basis gives the percentile,
+sample count and window, even if the price equals the configured fallback. With lock accounting,
+`test_slot_mem_charge_bytes` gives the effective charge, which can stay higher while earlier locks survive.
+Missing or null fields provide no evidence of a charge. Older snapshots remain readable.
+
+## Test runs in task spans
+
+`lu.tools.tests.runs` counts commands with evidence of a test call, once per command. A zero exit from
+a simple `&&` chain establishes that the guarded runner was reached. A runner-specific summary can also
+confirm a single call. A failed chain alone does not distinguish a failed prerequisite from a failed test.
+An unconfirmed call contributes only to `lu.tools.tests.unparsed_runs`, with no runner name or test totals.
+This counter also includes confirmed runs with unreadable results, so it can exceed the run count.
+`lu.tools.commands_skipped` tracks parser size limits.
+
 ## Weekly process report
 
 The daily improvement loop's data pack (#1880, #1938):
@@ -253,8 +270,9 @@ The daily improvement loop's data pack (#1880, #1938):
   available and falls back to the verified time carried by the run's settlement event. `refused_starts` over
   `refused_jobs` shows how often callers submitted the same task again. The days start with the first one of which every scope still has
   a segment. An earlier day is shown only if one of its runs remains. The counts are minimums (`complete: false`) for
-  those earlier days, when the log lost events that day or later, or when a qualifying run's verified merge has no
-  timestamp in either retained event.
+  those earlier days, when the log lost events that day or later, or when a qualifying run opened a PR with no
+  retained merge time. Without verified delivery, a PR that never merged and one whose landing aged out look
+  identical. Neither supplies evidence for the merge counts.
   Not covered: a task that delivers only a reply, and one that only finished another task's pull request. Only the
   trusted caller gets them.
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
