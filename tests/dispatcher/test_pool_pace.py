@@ -439,3 +439,40 @@ def test_cli_choose_account_offers_review_reserved_agy_b_only_to_reviews(monkeyp
     review = cli.choose_account(review_args, "agy")
     assert review is not None and review["chosen"] == "b"
     assert review_args.agy_account == "b"
+
+
+def _claude_a_dec25(*, burn: float | None, **fields: Any) -> dict[str, Any]:
+    """Claude a on the evening of 25 December: 31 % used 22 hours after an early reset, so its even line is at 27 %."""
+    return {
+        "route": {"agent": "claude", "account": "a"}, "status": "cool", "stale": False, "target_model": "fixed_anchor",
+        "used_pct": 31.0, "used_pct_exact": 31.0, "burn_3h_pct_per_hour": burn, "pace_deficit_pct_per_hour": 0.5,
+        "window_started_at": "2026-12-24T21:48:00Z", "weekly_resets_at": "2026-12-28T07:00:00Z",
+        "meter_read_at": "2026-12-25T20:00:00Z", **fields,
+    }
+
+
+def test_an_account_that_would_expire_is_not_held_by_its_even_line() -> None:
+    """Defect class (#3584): the dispatcher holds every start for an account ahead of its line although a large share
+    would expire: on 25 December Claude a waited until 22:09 UTC while 29 % would have been lost at the reset."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    now = datetime(2026, 12, 25, 20, 0, tzinfo=UTC)
+
+    def held(row: dict[str, Any]) -> tuple[str | None, bool, str | None]:
+        """What admission, the verdict that pages show, and the account choice each say about the line."""
+        budget = {"generated_at": _iso(now), "pools": {"claude:a": row}}
+        verdict = pool_pace.pool_verdicts(budget["pools"], now)["claude:a"]
+        chosen = pool_pace.choose("claude", "a", budget, lambda _label: None, now=now)["candidates"]["a"]
+        assert verdict["line_starts_at"] == chosen["starts_at"]
+        return (dispatch_admission._meter_line("claude:a", budget, now)["starts_at"], verdict["held_by_line"],
+                chosen["starts_at"])
+
+    slow = _claude_a_dec25(burn=40.0 / 59.0)  # 69 % is left for 59 hours
+    assert pool_pace.account_verdict(slow, now)["projected_expire_pct"] == 29.0
+    assert held(slow) == (None, False, None)
+    # The line still holds an account that uses its share, and one whose recent use nobody measured or read lately.
+    until = "2026-12-25T22:09:36Z"
+    assert held(_claude_a_dec25(burn=69.0 / 59.0)) == (until, True, until)
+    assert held(_claude_a_dec25(burn=None)) == (until, True, until)
+    old = _claude_a_dec25(burn=40.0 / 59.0, meter_read_at="2026-12-25T19:00:00Z")
+    assert pool_pace.line(old, now)["starts_at"] == until

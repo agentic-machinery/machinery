@@ -503,6 +503,27 @@ def test_sweep_releases_multiple_jobs_per_pool_and_stops_before_overshoot_with_f
     assert prepared_work.pool_expiring_budget("codex:a", row_cred, row_cred["account_verdict"], now=NOW, config=ENABLED_CFG) is None
 
 
+def test_prepared_gemini_work_moves_to_the_review_account_once_the_first_is_empty(prepared_env):
+    """Defect class (#3584): Gemini b, kept for reviews, takes ordinary work while Gemini a has room, or its expiring
+    allowance is lost because prepared work still waits for an empty Gemini a."""
+    _hand_in(task_id="neon", agent="agy", model="gemini-4-neon-high", mode="read-only", job_kind="advice")
+
+    def released(used_a: float, used_b: float) -> list[str]:
+        rows = {
+            "agy:gemini": _pool_row("agy:gemini", used=used_a, status="near_cap" if used_a >= 99.0 else "cool",
+                                    projected_expire_pct=0.0, reset_hours=60.0),
+            "agy:gemini:b": _pool_row("agy:gemini:b", used=used_b, status="near_cap" if used_b >= 99.0 else "cool",
+                                      reserved_for_reviews=True),
+        }
+        report = prepared_work.sweep(budget=_budget(rows), config=ENABLED_CFG, now_fn=lambda: NOW,
+                                     notify_fn=prepared_env.notify, dry_run=True)
+        return [row["pool"] for row in report["released"]]
+
+    assert released(40.0, 20.0) == []  # a has room and nothing of it expires: b stays for reviews
+    assert released(100.0, 20.0) == ["agy:gemini:b"]
+    assert released(100.0, 100.0) == []  # never on an API key: only a review resolver offers that credit
+
+
 def test_sweep_rechecks_snapshot_age_before_each_release_and_obeys_account_watch_enabled(prepared_env):
     """Defect class (Points 4 & 8): stale snapshot mid-sweep still launches work, or account_watch.enabled=false is ignored."""
     with pytest.raises(ValueError, match="prepared_work_disabled"):

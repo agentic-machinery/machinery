@@ -526,7 +526,8 @@ def pool_expiring_budget(
 
     Enforces:
       1. Shared verdict must be ``too_slow`` or ``full_speed`` (never ``unknown``, ``used_up``, ``too_fast``).
-      2. Never drains ``reserved_for_reviews`` pools, ``conserve``/``cto_reserve`` pools, or unapproved ``spend_down`` credits.
+      2. Never drains ``conserve``/``cto_reserve`` pools or unapproved ``spend_down`` credits, and a
+         ``reserved_for_reviews`` pool only while no other account of its kind is usable.
       3. 20-minute stop window, 5-hour session < 85%, in-flight + just-released coverage subtraction, and reset fit.
     """
     if pool_id not in account_watch.POOL_ACCOUNT_FLAGS:
@@ -536,8 +537,8 @@ def pool_expiring_budget(
     pace_reason = row.get("pace_reason")
     if row.get("spend_allowed") is False or (isinstance(pace_reason, str) and pace_reason in _UNUSABLE_PACE_REASONS):
         return None
-    if _is_review_reserved(pool_id, row, verdict):
-        return None
+    if _is_review_reserved(pool_id, row, verdict) and verdict.get("has_fallback") is True:
+        return None  # kept for reviews while another account of its kind can take the work, as in pool_pace.choose()
     if row.get("spend_down") is True:
         allowed, _ = account_watch.credit_pool_auto_drain_allowed(pool_id, config)
         if not allowed:
