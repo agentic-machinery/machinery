@@ -924,3 +924,90 @@ def test_account_used_pct_with_view_compatible_with_two_arg_routing_budget_monke
     reader_agy = mp.account_used_pct(HOST_ACCOUNT, view=agy_snapshot)
     assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_agy) is None
     assert "MODEL_HEADROOM:" in (mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_agy) or "")
+
+
+def test_transient_not_probed_revalidation_does_not_refuse_claude_start(monkeypatch) -> None:
+    """Defect class (#3170): a warm routing-budget read after a routine login/credential rewrite
+    temporarily returns ``status='unknown', reason_code='not_probed'`` while Monitor revalidates
+    in the background, refusing a valid Claude start with MODEL_HEADROOM_USAGE_UNKNOWN."""
+    import io
+    import types
+
+    policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 87}]}
+    clock = {"t": 0.0}
+
+    def fake_sleep(seconds: float) -> None:
+        clock["t"] += seconds
+
+    monkeypatch.setattr(mp, "time", types.SimpleNamespace(monotonic=lambda: clock["t"], sleep=fake_sleep))
+    monkeypatch.setattr(mp, "_monitor_wait_spent_at", None)
+
+    def _unknown_row(reason_code: str) -> dict:
+        window = {"left_pct": None, "resets_at": None, "pace": None, "pace_delta_pct": None, "leftover_pct": None}
+        return {
+            "session5h": dict(window),
+            "weekly": dict(window),
+            "updated": None,
+            "age_s": None,
+            "stale": False,
+            "status": "unknown",
+            "reason_code": reason_code,
+        }
+
+    # 1. Transient not_probed -> revalidated ok: start is admitted.
+    responses = iter([
+        _accounts_payload(_unknown_row("not_probed")),
+        _accounts_payload(_account(80.0)),
+    ])
+    calls = {"n": 0}
+
+    def serve_seq(*_a, **_k):
+        calls["n"] += 1
+        return io.StringIO(json.dumps(next(responses)))
+
+    monkeypatch.setattr(mp.urllib.request, "urlopen", serve_seq)
+    assert (
+        mp.refusal_reason("claude-sonnet-5-6", policy=policy, now=NOW, used_pct=mp.account_used_pct(account("b")))
+        is None
+    )
+    assert calls["n"] == 2
+
+    # 2. Persistent not_probed (genuinely unprobed): still refuses after bounded wait (AC-04).
+    clock["t"] = 0.0
+    calls["n"] = 0
+    monkeypatch.setattr(
+        mp.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (calls.__setitem__("n", calls["n"] + 1), io.StringIO(json.dumps(_accounts_payload(_unknown_row("not_probed")))))[1],
+    )
+    reason = mp.refusal_reason("claude-sonnet-5-6", policy=policy, now=NOW, used_pct=mp.account_used_pct(account("b")))
+    assert reason == "MODEL_HEADROOM_USAGE_UNKNOWN: claude-sonnet-5-6 has no fresh plan usage reading"
+    assert calls["n"] >= 2
+
+    # 3. Revalidation settles to a real refusal code: stops immediately and refuses (AC-04).
+    clock["t"] = 0.0
+    calls["n"] = 0
+    refused_seq = iter([
+        _accounts_payload(_unknown_row("not_probed")),
+        _accounts_payload(_unknown_row("claude_account_unverified")),
+    ])
+    monkeypatch.setattr(
+        mp.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (calls.__setitem__("n", calls["n"] + 1), io.StringIO(json.dumps(next(refused_seq))))[1],
+    )
+    reason = mp.refusal_reason("claude-sonnet-5-6", policy=policy, now=NOW, used_pct=mp.account_used_pct(account("b")))
+    assert reason == "MODEL_HEADROOM_USAGE_UNKNOWN: claude-sonnet-5-6 has no fresh plan usage reading"
+    assert calls["n"] == 2
+
+    # 4. Stale/expired reading: never retries and still refuses (AC-04).
+    clock["t"] = 0.0
+    calls["n"] = 0
+    monkeypatch.setattr(
+        mp.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: (calls.__setitem__("n", calls["n"] + 1), io.StringIO(json.dumps(_accounts_payload(_account(80.0, status="stale")))))[1],
+    )
+    reason = mp.refusal_reason("claude-sonnet-5-6", policy=policy, now=NOW, used_pct=mp.account_used_pct(account("b")))
+    assert reason == "MODEL_HEADROOM_USAGE_UNKNOWN: claude-sonnet-5-6 has no fresh plan usage reading"
+    assert calls["n"] == 1

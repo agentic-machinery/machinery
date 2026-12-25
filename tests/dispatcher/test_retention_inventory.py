@@ -14,9 +14,9 @@ import os
 import shutil
 import signal
 import subprocess
-import time
 from lu_machinery.dispatcher import worker
 from tests.dispatcher.conftest import await_file as await_file, in_process_repo as in_process_repo, local_branches as local_branches, run_git as run_git
+from tests.wait_helpers import wait_until
 
 def test_clear_invalid_retention_hold_removes_disposition(tmp_path, monkeypatch, capsys):
     """A cleared malformed hold must not leave a non-retry invalid disposition."""
@@ -497,28 +497,36 @@ def test_crash_recovery_keeps_worktree_while_the_orphaned_provider_runs(sandbox)
     provider = int(await_file(sandbox.tasks / f"{task[0]}.started"))
     # The provider can write its marker before Popen returns and the supervisor records its group; a
     # supervisor killed before that record leaves liveness unknown, which this test does not cover.
-    deadline = time.monotonic() + 10
-    while "provider_pgid" not in (record := json.loads((sandbox.tasks / f"{task[0]}.json").read_text())):
-        assert time.monotonic() < deadline, "supervisor never recorded its provider"
-        time.sleep(0.02)
+    record_file = sandbox.tasks / f"{task[0]}.json"
+    wait_until(
+        lambda: "provider_pgid" in json.loads(record_file.read_text()),
+        timeout=10,
+        interval=0.02,
+        message="supervisor never recorded its provider",
+    )
+    record = json.loads(record_file.read_text())
     os.kill(record["pid"], signal.SIGKILL)
-    deadline = time.monotonic() + 10
-    while worker._identity(record["pid"]) == record["process_start"]:
-        assert time.monotonic() < deadline, "supervisor survived SIGKILL"
-        time.sleep(0.02)
+    wait_until(
+        lambda: worker._identity(record["pid"]) != record["process_start"],
+        timeout=10,
+        interval=0.02,
+        message="supervisor survived SIGKILL",
+    )
     sandbox.sweep()
-    crashed = json.loads((sandbox.tasks / f"{task[0]}.json").read_text())
+    crashed = json.loads(record_file.read_text())
     assert crashed["status"] == "crashed"
     assert (crashed["worktree_disposition"], crashed["worktree_disposition_reason"]) == (
         "retained", "provider_processes_alive")
     assert Path(record["worktree_path"]).is_dir()
     os.killpg(provider, signal.SIGKILL)
-    deadline = time.monotonic() + 10
-    while worker._provider_alive(crashed):
-        assert time.monotonic() < deadline, "provider survived SIGKILL"
-        time.sleep(0.02)
+    wait_until(
+        lambda: not worker._provider_alive(crashed),
+        timeout=10,
+        interval=0.02,
+        message="provider survived SIGKILL",
+    )
     sandbox.sweep()
-    settled = json.loads((sandbox.tasks / f"{task[0]}.json").read_text())
+    settled = json.loads(record_file.read_text())
     assert (settled["worktree_disposition"], settled["worktree_disposition_reason"]) == ("removed", "clean")
     assert not Path(record["worktree_path"]).exists()
 
@@ -542,19 +550,23 @@ def test_settlement_keeps_a_worktree_that_a_live_task_borrowed(sandbox, borrower
         # The provider writes its marker before the supervisor records its group. Killing in that
         # window leaves liveness unknown, and the sweep keeps a borrowed tree until the group is
         # proven gone (_provider_alive is False, not merely falsy).
-        deadline = time.monotonic() + 10
-        while "provider_pgid" not in (
-            supervisor := json.loads((sandbox.tasks / f"{borrower[0]}.json").read_text())
-        ):
-            assert time.monotonic() < deadline, "supervisor never recorded its provider"
-            time.sleep(0.02)
+        borrower_file = sandbox.tasks / f"{borrower[0]}.json"
+        wait_until(
+            lambda: "provider_pgid" in json.loads(borrower_file.read_text()),
+            timeout=10,
+            interval=0.02,
+            message="supervisor never recorded its provider",
+        )
+        supervisor = json.loads(borrower_file.read_text())
         os.kill(supervisor["pid"], signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while worker._identity(supervisor["pid"]) == supervisor["process_start"]:
-            assert time.monotonic() < deadline, "supervisor survived SIGKILL"
-            time.sleep(0.02)
+        wait_until(
+            lambda: worker._identity(supervisor["pid"]) != supervisor["process_start"],
+            timeout=10,
+            interval=0.02,
+            message="supervisor survived SIGKILL",
+        )
         sandbox.sweep()  # scheduled recovery records the borrower as crashed
-        assert json.loads((sandbox.tasks / f"{borrower[0]}.json").read_text())["status"] == "crashed"
+        assert json.loads(borrower_file.read_text())["status"] == "crashed"
     (sandbox.tasks / f"{owner[0]}.release").touch()
     record = sandbox.settle(owner)
     assert (record["worktree_disposition"], record["worktree_disposition_reason"]) == (
@@ -562,10 +574,12 @@ def test_settlement_keeps_a_worktree_that_a_live_task_borrowed(sandbox, borrower
     assert tree.is_dir()
     if borrower_state == "crashed":
         os.killpg(provider, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while worker._provider_alive(json.loads((sandbox.tasks / f"{borrower[0]}.json").read_text())) is not False:
-            assert time.monotonic() < deadline, "provider survived SIGKILL"
-            time.sleep(0.02)
+        wait_until(
+            lambda: worker._provider_alive(json.loads((sandbox.tasks / f"{borrower[0]}.json").read_text())) is False,
+            timeout=10,
+            interval=0.02,
+            message="provider survived SIGKILL",
+        )
     else:
         (sandbox.tasks / f"{borrower[0]}.release").touch()
         assert sandbox.settle(borrower)["worktree_disposition_reason"] == "borrowed_worktree"

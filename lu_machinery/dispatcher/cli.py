@@ -864,8 +864,11 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
         budget = None
     gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
+    from lu_machinery.orchestration.dispatch_admission import is_read_only_review
+
     record = pool_pace.choose(
-        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated))
+        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated),
+        for_review=is_read_only_review(gated))
     record["default_source"] = default_source
     if record["source"] == "pace":
         if agent == "claude":
@@ -1277,6 +1280,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     for output in generated:
         print(f"dispatcher: owned paths include {output}; a commit gate regenerates it from the owned paths",
               file=sys.stderr)
+    from lu_machinery.docs import order_docs
+
+    raw_prompt = prompt
+    prompt = order_docs.deliver(repo, args.mode, args.owned_path, prompt, orchestrator=orchestrator is not None)
     excluded = git.sparse_excludes(args.sparse_include, [*args.owned_path, *args.research_owned_path])
     if args.print_advisory_binding:
         print(checks.advisory_binding(args, prompt)[2])
@@ -1350,7 +1357,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             branch=args.branch,
             expected_head=expected_head,
             prompt_file=args.prompt_file,
-            prompt_bytes=prompt,
+            prompt_bytes=raw_prompt,
             cwd=args.cwd,
             pinned_head=args.pinned_head,
             repo_key=info.get("key"),

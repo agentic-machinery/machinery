@@ -67,36 +67,8 @@
     {
       "path": "tests/api/test_delegate_api.py",
       "kind": "sleep",
-      "scope": "test_active_snapshot_never_collects_on_requests.failing_collection_still_closes",
-      "fingerprint": "8266f0295d2dc07dcb7d645ab37da68a38b87e0ab05c4b54b2cc15c29723575f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_delegate_api.py",
-      "kind": "sleep",
-      "scope": "test_periodic_snapshot_refreshes_only_while_read.scenario",
-      "fingerprint": "42515b21ba17de138b2f18f01b08a208f91c160d45a6e9a7d58464fdfd922276",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_delegate_api.py",
-      "kind": "sleep",
       "scope": "test_periodic_snapshot_refreshes_only_while_read.scenario",
       "fingerprint": "e6ba0cb800a0c9101b990df69ca70cb409e0522ac2bd809906eb75c76709b73c",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_delegate_api.py",
-      "kind": "timer-poll",
-      "scope": "_snapshot_client",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_delegate_api.py",
-      "kind": "timer-poll",
-      "scope": "test_periodic_snapshot_refreshes_only_while_read.until",
-      "fingerprint": "8266f0295d2dc07dcb7d645ab37da68a38b87e0ab05c4b54b2cc15c29723575f",
       "occurrence": 0
     },
     {
@@ -138,55 +110,6 @@
       "path": "tests/api/test_release_snapshot.py",
       "kind": "timer-poll",
       "scope": "test_product_release_serves_product_from_snapshot_and_machinery_from_install",
-      "fingerprint": "53cdb121e64c5147f8cd9fbed11dc6df103232abfbaa06f95dee129102710fde",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_routing_budget_endpoint.py",
-      "kind": "timer-poll",
-      "scope": "test_task_directory_aba_during_compute_refreshes_without_marking_source_stale.settle_refresh",
-      "fingerprint": "8266f0295d2dc07dcb7d645ab37da68a38b87e0ab05c4b54b2cc15c29723575f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_routing_budget_endpoint.py",
-      "kind": "timer-poll",
-      "scope": "test_task_rewrite_serves_warm_snapshot_while_recompute_is_blocked.scenario",
-      "fingerprint": "8266f0295d2dc07dcb7d645ab37da68a38b87e0ab05c4b54b2cc15c29723575f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/ci/test_pytest_test_slots.py",
-      "kind": "timer-poll",
-      "scope": "_wait_for_files",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/ci/test_pytest_test_slots.py",
-      "kind": "timer-poll",
-      "scope": "test_a_worker_that_cannot_join_its_controllers_hold_runs_no_test",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/ci/test_pytest_test_slots.py",
-      "kind": "timer-poll",
-      "scope": "test_a_worker_that_cannot_join_its_controllers_hold_runs_no_test",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 1
-    },
-    {
-      "path": "tests/ci/test_test_env_sh.py",
-      "kind": "timer-poll",
-      "scope": "test_marker_is_never_visible_while_its_write_is_in_flight",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/ci/test_test_env_sh.py",
-      "kind": "timer-poll",
-      "scope": "test_marker_is_never_visible_while_its_write_is_in_flight",
       "fingerprint": "53cdb121e64c5147f8cd9fbed11dc6df103232abfbaa06f95dee129102710fde",
       "occurrence": 0
     },
@@ -324,48 +247,6 @@
       "occurrence": 1
     },
     {
-      "path": "tests/dispatcher/test_retention_inventory.py",
-      "kind": "timer-poll",
-      "scope": "test_crash_recovery_keeps_worktree_while_the_orphaned_provider_runs",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/dispatcher/test_retention_inventory.py",
-      "kind": "timer-poll",
-      "scope": "test_crash_recovery_keeps_worktree_while_the_orphaned_provider_runs",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 1
-    },
-    {
-      "path": "tests/dispatcher/test_retention_inventory.py",
-      "kind": "timer-poll",
-      "scope": "test_crash_recovery_keeps_worktree_while_the_orphaned_provider_runs",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 2
-    },
-    {
-      "path": "tests/dispatcher/test_retention_inventory.py",
-      "kind": "timer-poll",
-      "scope": "test_settlement_keeps_a_worktree_that_a_live_task_borrowed",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/dispatcher/test_retention_inventory.py",
-      "kind": "timer-poll",
-      "scope": "test_settlement_keeps_a_worktree_that_a_live_task_borrowed",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 1
-    },
-    {
-      "path": "tests/dispatcher/test_retention_inventory.py",
-      "kind": "timer-poll",
-      "scope": "test_settlement_keeps_a_worktree_that_a_live_task_borrowed",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 2
-    },
-    {
       "path": "tests/epics_monitor_stub.py",
       "kind": "timer-poll",
       "scope": "epics_monitor_stub",
@@ -394,27 +275,6 @@
       "occurrence": 0
     },
     {
-      "path": "tests/lib/test_launcher_contract.py",
-      "kind": "timer-poll",
-      "scope": "_wait_for_launcher_readiness",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/lib/test_launcher_contract.py",
-      "kind": "timer-poll",
-      "scope": "test_launcher_death_stops_renewal_with_live_provider",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/lib/test_launcher_contract.py",
-      "kind": "timer-poll",
-      "scope": "test_restarted_watcher_retains_same_delivery_until_successor_cli_recovers",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
       "path": "tests/orchestration/task_family/test_rollover.py",
       "kind": "timer-poll",
       "scope": "test_advisory_lock_blocks_a_second_process_until_release",
@@ -440,27 +300,6 @@
       "kind": "timer-poll",
       "scope": "_wait_for_runtime",
       "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_dispatch_isolation.py",
-      "kind": "timer-poll",
-      "scope": "_scope_is_gone",
-      "fingerprint": "53cdb121e64c5147f8cd9fbed11dc6df103232abfbaa06f95dee129102710fde",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_dispatch_isolation.py",
-      "kind": "timer-poll",
-      "scope": "_wait_for_child_ready",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_dispatch_isolation.py",
-      "kind": "timer-poll",
-      "scope": "test_worker_image_at_timeout_is_kept",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
       "occurrence": 0
     },
     {
