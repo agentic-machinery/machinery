@@ -1403,6 +1403,67 @@ def test_preflight_refuses_when_canary_routes_cannot_be_admitted(tmp_path, monke
             ) in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("cause", "code"), [
+    ("load", release_cut.EXIT_NOT_ADMITTED), ("pool", release_cut.EXIT_NOT_ADMITTED),
+    ("memory pressure", release_cut.EXIT_NOT_ADMITTED), ("hold", release_cut.EXIT_NOT_ADMITTED),
+    ("unreadable load", 1), ("unreadable hold", 1), ("pause", 1), ("allowance", 1), ("load, cleanup fails", 1),
+    ("pool too small", 1), ("pool of the exact size", release_cut.EXIT_NOT_ADMITTED),
+])
+def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_path, monkeypatch, capsys, cause, code):
+    """Defect class (#3191): a refusal that passes by itself reads as a failure, one that needs a person as a wait,
+    or a refused try leaves its work directory, a hold or a tag behind and still asks for another try."""
+    from lu_machinery import release_advance
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    budget = _cursor_budget(stale=cause != "allowance")
+    cut = _canary_candidate(tmp_path, monkeypatch, budget)
+    cut.dry_run = False
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
+    hold = admission.release_hold_path(tasks)
+    if "load" in cause:
+        load = None if cause == "unreadable load" else 13.05
+        monkeypatch.setattr(admission, "probe_host", lambda: admission.HostProbe(
+            mem_available_bytes=64 * 1024**3, load1=load, cpu_count=8, proc_available=True))
+    elif cause == "memory pressure":
+        calm = admission.probe_memory_pressure()
+        monkeypatch.setattr(admission, "probe_memory_pressure", lambda: replace(calm, avg10=99.0, avg60=99.0))
+    elif cause.startswith("pool"):
+        # The canary's 1.1 GiB is booked in whole bytes, a fraction below 1.1 * 1024**3.
+        monkeypatch.setenv(admission.ENV_WORKER_MEM_RESERVE_MATRIX_GIB, '{"cursor:read-only": 1.1}')
+        used, high = {"pool": (24, 24), "pool too small": (0, 0.25), "pool of the exact size": (0.5, 1.1)}[cause]
+        pool = tmp_path / "lu.slice"
+        pool.mkdir()
+        for name, gib in (("memory.current", used), ("memory.high", high), ("memory.max", 26)):
+            (pool / name).write_text(f"{int(gib * 1024**3)}\n", encoding="ascii")
+        (pool / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
+        monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    elif cause == "hold":
+        admission.write_release_hold(tasks, nonce="a" * 32, head="b" * 40, expires_at=time.time() + 600, window_s=900)
+    elif cause == "unreadable hold":
+        hold.write_text("{", encoding="utf-8")
+    elif cause == "pause":
+        monkeypatch.setattr(admission, "release_pause_refusal", lambda _tasks: "release_pause_active: paused")
+    held_before = hold.read_bytes() if hold.exists() else None
+    scratch = task_scratch.allocate("lu-release-cut", root=tmp_path / "state")
+    cut.work = scratch.payload_dir
+    if cause == "load, cleanup fails":
+        monkeypatch.setattr(scratch, "remove", lambda: (_ for _ in ()).throw(task_scratch.TaskScratchError("mounts unread")))
+
+    assert release_cut._finish_cut(cut, "cut", scratch) == code
+    scratch.preserve()
+    if cause == "load, cleanup fails":  # the driver names what a person has to repair
+        stopped = subprocess.CompletedProcess([], code, capsys.readouterr().out, "")
+        assert "mounts unread" in release_advance._cut_failure(stopped)
+    assert scratch.path.exists() is (code == 1)  # a failure keeps its evidence
+    assert (hold.read_bytes() if hold.exists() else None) == held_before
+    tags = subprocess.run(["git", "-C", cut.machinery_remote, "tag", "--list"], check=True, capture_output=True, text=True,
+                          timeout=30)
+    assert not cut.tag_pushed and tags.stdout.split() == ["v0.1.21"]
+
+
 def test_consumer_collection_names_the_candidate_interpreter(monkeypatch, tmp_path):
     """Defect class: collection inherits the caller's LEARN_UKRAINIAN_PYTHON; unset, 43 product modules fail to import."""
     monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)

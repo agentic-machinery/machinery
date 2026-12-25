@@ -38,7 +38,7 @@ from lu_machinery.agent_identity import RETIRED_AGENT_ALIASES
 from lu_machinery.agent_runtime import registry as agent_registry
 from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
 from lu_machinery.agent_runtime.adapters.acpx import ACPX_SUPPORTED_PARTICIPANTS
-from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
+from lu_machinery.agent_runtime.agy_accounts import AGY_LOGIN_CODES, agy_accounts_configured
 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_REFUSAL_CODES
 from lu_machinery.agent_runtime.codex_accounts import (
     DEFAULT_CODEX_ACCOUNT,
@@ -3097,11 +3097,11 @@ _SUBSCRIPTION_REASONS = frozenset({
     "usage_cache_invalid", "usage_cache_unreadable", "usage_cache_not_configured",
     "provider_error", subscriptions.GROK_USAGE_HTTP_503, "expired", "not_probed", "too_early_in_window",
 })
-_LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
+_LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | AGY_LOGIN_CODES | {
     code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES
 } | {
     "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found",
-    "agy_cli_not_found", "grok_cli_not_found",
+    "agy_cli_not_found", "grok_cli_not_found", "grok_not_logged_in", "grok_unbound", "reading_too_old",
     "codex_account_binding_invalid", "codex_account_unbound", "codex_account_login_unverified",
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",
@@ -3199,7 +3199,7 @@ def _public_logins(raw: object, ends: object) -> dict[str, Any]:
     snapshot = panel_values.mapping(raw)
     rows: dict[str, list[dict[str, Any]]] = {"accounts": [], "servers": []}
     names = {"Claude a": "claude", "Claude b": "claude", "Codex a": "codex", "Codex b": "codex",
-             "AGY": "agy", "Grok": "grok"}
+             "AGY": "agy", "AGY b": "agy", "Grok": "grok"}
     for kind, limit in (("accounts", 8), ("servers", 32)):
         for row in panel_values.rows(snapshot.get(kind), limit):
             name, server = panel_values.choice(row.get("account"), names), str(row.get("server"))
@@ -3212,7 +3212,7 @@ def _public_logins(raw: object, ends: object) -> dict[str, Any]:
                 "reason_code": panel_values.reason(row.get("error"), _LOGIN_REASON_CODES)})
     subscriptions_ends = panel_values.mapping(ends)
     return {"state": panel_values.choice(snapshot.get("state"), {"pending", "ok"}, "unknown"),
-            **panel_values.scalars(snapshot, times=("read_at",)), **rows,
+            **panel_values.scalars(snapshot, times=("read_at", "servers_read_at")), **rows,
             "subscriptions": {"ends": {key: panel_values.scalars(panel_values.mapping(value),
                                                                           flags=("ended",), times=("ends_on",))
                                         for key, value in panel_values.mapping(subscriptions_ends.get("ends")).items()

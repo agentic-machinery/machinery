@@ -50,7 +50,15 @@ from lu_machinery.dispatcher.placement import (
 )
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_LOGIN_ROWS_MAX = 8  # not-a-parameter: a login has at most two problems at a time
+_LOGIN_ROWS_MAX = 8  # not-a-parameter: two Codex logins with at most two problems each, two of Claude and two of AGY
+# What a server's own sign-in probe (``api.account_logins``) says when the provider's CLI gave no answer.
+_PROBE_CODES = frozenset({"probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found", "agy_cli_not_found"})
+# Every code that ``codex_accounts`` can give, beside those of an unreadable binding file. A reply with any other code is
+# lost as a whole.
+_CODEX_LOGIN_CODES = frozenset(f"codex_account_{reason}" for reason in (
+    "ambient_conflict", "binding_shared", "default_not_subscription", "home_not_private", "home_unavailable",
+    "login_changed", "login_expired", "login_rejected", "login_unreadable", "login_unverified", "not_logged_in",
+    "renewal_busy", "renewal_failed", "renewal_late", "renewal_refused", "renewal_unknown", "unbound", "unknown"))
 _REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
@@ -117,6 +125,7 @@ def _positive(value: object, name: str, *, whole: bool) -> Any:
 
 def _is_login_row(row: object) -> bool:
     """Whether ``row`` has the form of ``codex_accounts.login_report``. Main shows and sends what is in it."""
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS, AGY_LOGIN_CODES
     from lu_machinery.agent_runtime.attempt_boundary import (
         CLAUDE_ACCOUNT_REFUSAL_CODES,
         CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
@@ -131,12 +140,16 @@ def _is_login_row(row: object) -> bool:
     except ValueError:
         return False
     if row["account"] in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
-        if code is not None and (not isinstance(code, str) or code not in CLAUDE_ACCOUNT_REFUSAL_CODES):
-            return False
-    elif row["account"] not in CODEX_SUBSCRIPTION_ACCOUNTS:
+        codes = CLAUDE_ACCOUNT_REFUSAL_CODES | _PROBE_CODES
+    elif row["account"] in [f"agy:{label}" for label in AGY_ACCOUNT_LABELS]:
+        codes = AGY_LOGIN_CODES | _PROBE_CODES
+    elif row["account"] in CODEX_SUBSCRIPTION_ACCOUNTS:
+        codes = _CODEX_LOGIN_CODES | {code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES
+                                      if code.startswith("claude_account_binding_")}
+    else:
         return False
     return (dated
-            and (code is None or (isinstance(code, str) and _CODE.fullmatch(code) is not None))
+            and (code is None or (isinstance(code, str) and code in codes))
             and (since is None or (type(since) is int and 0 <= since < 10**11)))
 
 
@@ -294,13 +307,28 @@ class SshHands:
             raise HandsReplyLost("test_slots")
         return cast(Mapping[str, int], counts)
 
-    def codex_logins(self, *, timeout: float) -> list[dict[str, Any]]:
-        """The peer's ``codex_accounts.login_report`` rows: labels, dates and codes. An older peer refuses the request."""
-        reply, _ = self._call("codex_logins", timeout=timeout)
+    def logins(self, *, timeout: float) -> list[dict[str, Any]]:
+        """The peer's sign-ins (``account_logins.placed_logins``): labels, dates and codes.
+
+        An older peer refuses the question and is asked the one it knows, about Codex and Claude only. There a Claude
+        row names the end of the eight-hour access, which the peer's timer renews, and not that of the sign-in.
+        """
+        from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+
+        try:
+            return self._login_rows("logins", timeout)
+        except HandsRefused as exc:
+            if exc.code != "verb_unknown":
+                raise
+        return [{**row, "ends_at": None} if row["account"] in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS and row["code"] is None else row
+                for row in self._login_rows("codex_logins", timeout)]
+
+    def _login_rows(self, verb: str, timeout: float) -> list[dict[str, Any]]:
+        reply, _ = self._call(verb, timeout=timeout)
         rows = reply.get("accounts")
         if (set(reply) != {"ok", "accounts"} or not isinstance(rows, list) or len(rows) > _LOGIN_ROWS_MAX
                 or not all(_is_login_row(row) for row in rows)):
-            raise HandsReplyLost("codex_logins")
+            raise HandsReplyLost(verb)
         return rows
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:

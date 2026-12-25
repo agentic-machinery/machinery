@@ -878,18 +878,25 @@
     ["AGY Claude/GPT", "AGY"],
     ["Gemini account a (Gemini)", "AGY"],
     ["Gemini account a (Claude/GPT)", "AGY"],
+    ["AGY b Gemini", "AGY b"],
+    ["AGY b Claude/GPT", "AGY b"],
+    ["Gemini account b (Gemini)", "AGY b"],
+    ["Gemini account b (Claude/GPT)", "AGY b"],
     ["Grok bot", "Grok"],
   ]);
+
+  const signInAccount = account => SIGN_IN_ACCOUNTS.get(account) ?? account;
 
   // A login can end after the snapshot was taken.
   const signInEnded = row => (toDate(row.expires_at)?.getTime() ?? Infinity) <= Date.now();
 
   function signInCell(account, logins) {
-    const loginAccount = SIGN_IN_ACCOUNTS.get(account) ?? account;
+    const loginAccount = signInAccount(account);
     if (!logins) return text("unknown", "muted");
     if (logins.state === "pending") return text("checking…", "muted");
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
-    if (!row) return text("no sign-in reader", "muted");
+    const others = (Array.isArray(logins.servers) ? logins.servers : []).filter(item => item.account === loginAccount);
+    if (!row && !others.length) return text("no sign-in reader", "muted");
     const line = (login, start) => {
       const why = login.reason_code ? ` (${String(login.reason_code).replaceAll("_", " ")})` : "";
       if (signInEnded(login)) return [`${start}SIGNED OUT · ended ${relative(login.expires_at)}`, "bad"];
@@ -899,9 +906,8 @@
       const daysLeft = expires ? (expires.getTime() - Date.now()) / 86400000 : Infinity;
       return [`${start}signed in${why}${ends}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok"];
     };
-    const others = (Array.isArray(logins.servers) ? logins.servers : []).filter(item => item.account === loginAccount);
     if (!others.length) return text(...line(row, ""));
-    return td([line(row, "main · "), ...others.map(item => line(item, `${item.server} · `))]
+    return td([...(row ? [line(row, "main · ")] : []), ...others.map(item => line(item, `${item.server} · `))]
       .map(([value, cls]) => `<div class="${cls}">${escapeHtml(value)}</div>`).join(""));
   }
 
@@ -1726,6 +1732,7 @@
     poolDisplayLabel,
     taskAccountPool,
     readingCell,
+    signInAccount,
     signInCell,
     liveAccounts,
     summarizeSubscriptions,

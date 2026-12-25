@@ -4107,10 +4107,9 @@ def _compute_pace_headroom(
     return headroom_pp_per_h, 0
 
 
-def _cached_public_logins() -> dict[str, Any]:
-    """Read the last cached sign-in snapshot without starting a CLI probe."""
-    with account_logins._lock:
-        snapshot = account_logins._snapshot
+def _cached_public_logins(now: datetime) -> dict[str, Any]:
+    """Read the last cached sign-in snapshot as it counts at ``now``, without starting a CLI probe."""
+    snapshot = account_logins.cached_snapshot(now)
     raw: dict[str, Any] = (
         {"state": "pending", "accounts": [], "read_at": None}
         if snapshot is None
@@ -4597,7 +4596,7 @@ def build_pace_snapshot(
         if pool_states is None
         else pool_states
     )
-    public_logins = _cached_public_logins() if logins is None else panel_values.mapping(logins)
+    public_logins = _cached_public_logins(current_time) if logins is None else panel_values.mapping(logins)
     logins_state = str(public_logins.get("state") or "unknown")
     login_by_account = {
         str(item["account"]): item

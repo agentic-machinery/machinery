@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
@@ -4408,6 +4408,20 @@ def verdict_receipt_of(
         return None
 
 
+# Each try waits ``SETTLEMENT_LOCK_WAIT_S``: a writer of an older release can hold the lock for longer than one.
+_ROWS_LOCK_TRIES = 3
+
+
+def _write_ledger(write: Callable[..., int], batch_state: Path, entries: Sequence[Mapping[str, Any]]) -> int:
+    """Write to a model-stats ledger, again while its lock is busy: a try that timed out wrote nothing."""
+    from lu_machinery.api import model_stats_rows
+
+    for _ in range(_ROWS_LOCK_TRIES - 1):
+        with suppress(TimeoutError):
+            return write(batch_state, entries, wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S)
+    return write(batch_state, entries, wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S)
+
+
 def _store_publication(
     task_root: Path, *, repository: str, number: int, comment: Mapping[str, Any],
     fleet_repo_selector: Mapping[str, Any] | None = None,
@@ -4429,11 +4443,9 @@ def _store_publication(
                     repository, number, comment, fleet_repo_selector=fleet_repo_selector,
                 )
                 if receipt is not None:
-                    model_stats_rows.record_verdict_receipts(
-                        task_root.parent, [receipt], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
-                    )
+                    _write_ledger(model_stats_rows.record_verdict_receipts, task_root.parent, [receipt])
             return f"not stored: {reason}"
-        model_stats_rows.record_publications(task_root.parent, [entry], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S)
+        _write_ledger(model_stats_rows.record_publications, task_root.parent, [entry])
     except Exception as exc:  # the verdict is already published; name the failure, never raise past it
         return f"failed: {type(exc).__name__}; store it with: {_recovery_command(repository, number)}"
     return "stored"
@@ -4904,11 +4916,10 @@ def _store_contests(task_root: Path, task_id: str, reply: str, *,
         if not matched:
             return f"not stored: unmatched: {', '.join(unmatched)}"
         moment = datetime.now(UTC).isoformat()
-        model_stats_rows.record_finding_outcomes(task_root.parent, [model_stats_rows.finding_outcome(
+        _write_ledger(model_stats_rows.record_finding_outcomes, task_root.parent, [model_stats_rows.finding_outcome(
             kind="contest", task_id=target["task_id"], repository=target["repository"], pr=target["pr"],
             finding_id=finding_id, head=target["head"], started_at=target_started, contested_by=task_id,
-            recorded_at=moment) for finding_id in matched],
-            wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S)
+            recorded_at=moment) for finding_id in matched])
     except Exception as exc:  # the verdict is already published; name the failure, never raise past it
         return f"failed: {type(exc).__name__}"
     return (f"stored against {target['task_id']}: {', '.join(matched)}"
@@ -5061,9 +5072,7 @@ def _store_resolutions(
                 ))
             evaluated.append((target["task_id"], target_keys))
         if entries:
-            model_stats_rows.record_finding_outcomes(
-                task_root.parent, entries, wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
-            )
+            _write_ledger(model_stats_rows.record_finding_outcomes, task_root.parent, entries)
         after = model_stats_rows.read_finding_resolutions(task_root.parent)[0] if evaluated else {}
         stored_parts: list[str] = []
         existing_parts: list[str] = []
@@ -6001,10 +6010,15 @@ def record(
                         finding_ids=required_finding_ids,
                         reviewer_model=None if req_model == "unknown" else req_model,
                     )
-                    model_stats_rows.record_finding_outcomes(
-                        task_root.parent, [requirement], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
-                    )
-            except (FleetRepoError, OSError, TimeoutError, ValueError) as exc:
+                    _write_ledger(model_stats_rows.record_finding_outcomes, task_root.parent, [requirement])
+            except TimeoutError:  # raised only while storing, so no verdict comment exists yet
+                raise RecordError(
+                    "REVIEW_OUTCOME_UNAVAILABLE: TimeoutError: another task kept the statistics files locked; nothing "
+                    f"was posted. Try again: {RECORDER_COMMAND} --task-id {task_id} --pr {number}"
+                    + (" --review-mode red_team --red-team-prompt <the review's prompt file>"
+                       if review_mode == "red_team" else "")
+                ) from None
+            except (FleetRepoError, OSError, ValueError) as exc:
                 if existing is None:
                     raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
         if existing is None:
