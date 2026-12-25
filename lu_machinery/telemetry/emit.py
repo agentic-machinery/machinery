@@ -568,10 +568,10 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
                     "review_author_span_id")),
     CI_EVENT: (("repo", "pr", "pr_head_sha", "ci_binding", "conclusion", "ownership"),
                ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links",
-                "head_sha", "ticket", "binding", "binding_reason")),
+                "head_sha", "ticket", "page", "binding", "binding_reason")),
     MERGE_GROUP_EVENT: (("repo", "ci_binding", "conclusion", "attribution", "receipt_state"),
                         ("tested_sha", "run_id", "run_attempt", "blamed_pr", "failed_jobs", "receipts", "span_links",
-                         "head_sha", "pr", "ticket", "binding", "binding_reason")),
+                         "head_sha", "pr", "ticket", "page", "binding", "binding_reason")),
     LANDING_EVENT: (("repo", "pr", "head_sha", "merged_at", "timeline_state", "ci_state"),
                     ("queue_stays", "ci_attempts")),
 }
@@ -1508,7 +1508,8 @@ def _eligible_owners(owners: Sequence[Mapping[str, Any]], pr: int, head_sha: str
                 and isinstance(owner.get("head_sha"), str) and owner["head_sha"] == head_sha):
             continue  # a malformed identifier (7.0, true) is no owner, never an equal one
         trace = trace_of(owner) if visibility != PUBLIC else public_trace_of(owner, repos)
-        eligible.append({"trace": trace, "ticket": ticket_reference(owner.get("ticket"))})
+        eligible.append({"trace": trace, "ticket": ticket_reference(owner.get("ticket")),
+                         "page": page_reference(owner.get("page"))})
     return eligible if visibility != PUBLIC else [item for item in eligible if item["trace"] is not None]
 
 
@@ -1538,7 +1539,8 @@ def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, ru
     alone, else ``by_head_sha``; anything else is ``unbound`` with its ``binding_reason``. Success and failure are
     published only for ``ci_binding`` ``exact``; otherwise only a cancellation or ``pending`` stays visible, else
     ``unknown`` or ``missing``. One eligible owner of this exact head binds the event to its span; several (an ownership transfer)
-    are span links instead; none is ``unknown``. ``ticket`` is the one ticket every eligible owner names, else null.
+    are span links instead; none is ``unknown``. ``ticket`` and ``page`` are the one ticket and the one content page
+    every eligible owner names, else null.
     """
     event: dict[str, Any] = {
         "schema": EVENT_SCHEMA_V2, "event_type": CI_EVENT, "ts": _now_ts(now), "visibility": visibility,
@@ -1574,14 +1576,14 @@ def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, ru
         event.update(ownership="transferred", span_links=links[:MAX_GROUP_LINKS])
     else:
         event["ownership"] = "unknown"
-    event["ticket"] = _one_ticket(owned)
+    event.update(ticket=_one_named(owned, "ticket"), page=_one_named(owned, "page"))
     return event
 
 
-def _one_ticket(owned: Sequence[Mapping[str, Any]]) -> str | None:
-    """The ticket all eligible owners name, when they name exactly one (an unticketed owner adds nothing)."""
-    tickets = {item["ticket"] for item in owned if item.get("ticket") is not None}
-    return next(iter(tickets)) if len(tickets) == 1 else None
+def _one_named(owned: Sequence[Mapping[str, Any]], name: str) -> str | None:
+    """The ticket or page all eligible owners name, when they name exactly one (an owner without one adds nothing)."""
+    values = {item[name] for item in owned if item.get(name) is not None}
+    return next(iter(values)) if len(values) == 1 else None
 
 
 def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], jobs: object, jobs_attempt: int | None,
@@ -1598,8 +1600,8 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
     ``ci_result_event``'s rule: success and failure only with the attempt's bound jobs.
 
     ``pr`` and ``head_sha`` are the PR whose merge-queue ref the run tested and that PR's head, as the caller observed
-    them; they bind the event (``binding: "exact"``, ``pr`` as a one-item list, ``ticket`` from that head's eligible
-    owners). Without a valid pair the event is ``unbound`` (``candidate_pr_unknown``). They bind the event to a PR,
+    them; they bind the event (``binding: "exact"``, ``pr`` as a one-item list, ``ticket`` and ``page`` from that
+    head's eligible owners). Without a valid pair the event is ``unbound`` (``candidate_pr_unknown``). They bind the event to a PR,
     never membership: ``receipts`` alone prove which PRs a candidate held.
     """
     event: dict[str, Any] = {
@@ -1637,10 +1639,12 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
     else:
         event.update(attribution="candidate_only", blamed_pr=None)
     if isinstance(pr, int) and _int_in(pr, 1, 2**31 - 1) and isinstance(head_sha, str) and _field_ok("head_sha", head_sha):
+        owned = _eligible_owners(owners, pr, head_sha, visibility, repos)
         event.update(pr=[pr], head_sha=head_sha, binding="exact", binding_reason=None,
-                     ticket=_one_ticket(_eligible_owners(owners, pr, head_sha, visibility, repos)))
+                     ticket=_one_named(owned, "ticket"), page=_one_named(owned, "page"))
     else:
-        event.update(pr=None, head_sha=None, binding="unbound", binding_reason="candidate_pr_unknown", ticket=None)
+        event.update(pr=None, head_sha=None, binding="unbound", binding_reason="candidate_pr_unknown", ticket=None,
+                     page=None)
     return event
 
 

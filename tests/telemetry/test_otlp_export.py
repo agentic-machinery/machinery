@@ -580,3 +580,14 @@ def test_duplicate_ci_event_is_not_exported_again(batch_state: Path, receiver: _
     assert emit_mod.emit_v2(event, batch_state, unique_key=emit_mod.CI_RESULT_KEY) == "duplicate"
     assert [span["name"] for span in receiver.spans] == ["ci.result"]
     assert receiver.spans[0]["traceId"] == TRACE
+
+
+def test_task_review_and_merge_spans_can_be_found_by_their_page(tmp_path: Path) -> None:
+    """Defect class: a search for a page finds its task's trace but not the review or the merge, or none of them."""
+    page = "bio/oleksa-dovbush"
+    event = {"ts": NOW.isoformat(), "repo": "pub", "trace_id": TRACE, "span_id": SPAN, "page": page}
+    spans = [otlp.task_spans(_record(tmp_path, page=page))[0],
+             *(otlp.event_spans({**event, "event_type": kind})[0]
+               for kind in ("review.round", "ci.result", "merge_group.result"))]
+    assert [(span["name"], _attrs(span)["lu.page"]) for span in spans] == [
+        ("task", page), ("review.verdict", page), ("ci.result", page), ("merge_group.result", page)]

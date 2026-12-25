@@ -1826,3 +1826,20 @@ def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, 
     else:
         assert record["status"] == "no_deliverable"
         assert record["error"] == "no_commits_or_unknown"
+
+
+def test_a_review_takes_the_page_of_the_change_it_reads_but_keeps_its_own(tmp_path, monkeypatch):
+    """Defect class: a review of a page's change cannot be found by the page, a private author's page makes a public
+    review record, or the author's page replaces the one the review was started for."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    (tmp_path / "tasks").mkdir()
+
+    def labels(own_page=None, **fields):
+        record = {"schema_version": 2, "task_id": "author", "run_nonce": "n", "repo": "public", **fields}
+        (tmp_path / "tasks" / "author.json").write_text(json.dumps(record))
+        return cli._review_labels("author", "public", own_page)
+
+    page = {"page": "bio/oleksa-dovbush"}
+    assert labels(**page) == {**page, "ticket_source_private": False}
+    assert labels(**page, data_class="private") == {**page, "ticket_source_private": True}
+    assert labels("hist/kyiv", **page) == labels(**page, repo="machinery") == labels() == {}

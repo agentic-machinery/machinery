@@ -739,3 +739,23 @@ def test_ci_event_binds_by_head_sha_or_records_unbound_reason() -> None:
     assert emit_mod.validate_event({**bound, "pr": 5}) == "bad_pr"
     assert emit_mod.validate_event({**bound, "binding_reason": "no_run"}) == "bad_binding_reason"
     assert emit_mod.validate_event({**unbound, "binding_reason": None}) == "bad_binding_reason"
+
+
+def test_ci_and_merge_events_name_the_page_only_when_their_owners_agree() -> None:
+    """Defect class: a merge cannot be found by its page, or a head two pages share is filed under one of them."""
+    head = "a" * 40
+    run = {"id": 7, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "success"}
+    owner = {"task_id": "author-1", "repo": "pub", "pr": 5, "head_sha": head, "trace_id": "c" * 32,
+             "span_id": "d" * 16, "page": "bio/oleksa-dovbush"}
+
+    def pages(*owners: dict) -> set[str | None]:
+        common = {"repo": "pub", "visibility": "public", "owners": owners, "now": NOW, "repos": REPOS, "jobs": None,
+                  "jobs_attempt": None}
+        events = [emit_mod.ci_result_event(pr=5, pr_head_sha=head, runs=[run], tested_sha=None, **common),
+                  emit_mod.merge_group_event(run=run, receipt=None, pr=5, head_sha=head, **common)]
+        assert [emit_mod.validate_event(event) for event in events] == [None, None]
+        return {event["page"] for event in events}
+
+    assert pages(owner) == pages(owner, {**owner, "page": None}) == {"bio/oleksa-dovbush"}
+    assert pages(owner, {**owner, "page": "hist/kyiv"}) == pages(owner | {"pr": 6}) == {None}
+    assert pages(owner | {"data_class": "private"}) == {None}

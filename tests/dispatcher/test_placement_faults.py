@@ -2824,3 +2824,19 @@ def test_a_server_without_the_tasks_model_or_account_is_never_chosen(
     with pytest.raises(pl.PlacementError) as refused:
         decide("host-peer")
     assert str(refused.value) == f"placement_server_ineligible: host-peer: {refusal}"
+
+
+def test_the_final_message_of_a_placed_read_only_worker_carries_its_page(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a reading done on the second server cannot be found by the page it read."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / f"{TASK}.json").write_text(json.dumps({"task_id": TASK, "page": "bio/oleksa-dovbush"}))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "plane"))
+    with AuthorityService(root=tmp_path / "plane") as service:
+        service.create_channel("cto")
+    message_id = pl.FleetPublisher().publish("key-1", "cto", TASK, "claude-cto", "the reading")
+    with AuthorityService(root=tmp_path / "plane") as service:
+        assert service.get_message(message_id).provenance["Page"] == "bio/oleksa-dovbush"

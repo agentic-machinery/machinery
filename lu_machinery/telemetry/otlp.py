@@ -62,7 +62,7 @@ _FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "action_re
 _RECORD_ATTRIBUTES = (
     ("task_id", "lu.task_id"), ("run_nonce", "lu.run_nonce"), ("status", "lu.status"), ("agent", "lu.agent"),
     ("model", "lu.model"), ("effort", "lu.effort"), ("mode", "lu.mode"), ("repo", "lu.repo"),
-    ("ticket", "lu.ticket"), ("pr", "lu.pr"), ("research_task_family", "lu.research.task_family"),
+    ("ticket", "lu.ticket"), ("page", "lu.page"), ("pr", "lu.pr"), ("research_task_family", "lu.research.task_family"),
     ("research_role", "lu.research.role"), ("research_track", "lu.research.track"),
     ("parent_task_id", "lu.parent_task_id"), ("head_sha", "lu.head_sha"), ("delivery_merge_sha", "lu.merge_sha"),
     ("returncode", "lu.returncode"), ("settle_cause", "lu.settle_cause"), ("never_started_reason",
@@ -383,7 +383,8 @@ def event_spans(event: Mapping[str, Any]) -> list[dict[str, Any]]:
         identity: tuple[object, ...] = (event.get("task_id"), event.get("run_nonce"), event.get("review_round"))
         attributes = {"lu.task_id": event.get("task_id"), "lu.repo": event.get("repo"), "lu.pr": event.get("pr"),
                       "lu.review.round": event.get("review_round"), "lu.review.verdict": event.get("verdict"),
-                      "lu.review.reviewed_sha": event.get("reviewed_sha"), "lu.ticket": event.get("ticket")}
+                      "lu.review.reviewed_sha": event.get("reviewed_sha"), "lu.ticket": event.get("ticket"),
+                      "lu.page": event.get("page")}
         error = None
     else:
         name = kind
@@ -394,7 +395,8 @@ def event_spans(event: Mapping[str, Any]) -> list[dict[str, Any]]:
                       else None, "lu.ci.run_id": event.get("run_id"), "lu.ci.run_attempt": event.get("run_attempt"),
                       "lu.ci.conclusion": event.get("conclusion"), "lu.ci.binding": event.get("ci_binding"),
                       "lu.ci.tested_sha": event.get("tested_sha"),
-                      "lu.ci.failed_jobs": [str(job) for job in failed], "lu.ticket": event.get("ticket")}
+                      "lu.ci.failed_jobs": [str(job) for job in failed], "lu.ticket": event.get("ticket"),
+                      "lu.page": event.get("page")}
         error = f"conclusion={event.get('conclusion')}" if event.get("conclusion") in _FAILED_CONCLUSIONS else None
     owners = _owners(event)
     links = [{"trace_id": trace, "span_id": span} for trace, span in owners]
