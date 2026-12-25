@@ -436,9 +436,12 @@ def test_cut_affected_product_tests_uses_github_and_never_falls_back_on_test_fai
         cut.affected_product_tests(Path("/usr/bin/python3"), product, wheel)
     assert sandbox_called[0] is False
 
-    # Case 2: GitHub slow/unavailable fallback in auto mode falls back cleanly to local sandbox.
+    # Case 2: GitHub slow/unavailable fallback in auto mode falls back cleanly to local sandbox
+    # and records one plain sentence in cut.log and in the returned acceptance summary.
     def slow_github(**_kwargs):
-        raise release_proofs.GitHubProofFallback("GitHub stayed queued past 60s", reason="startup_slow", run_id=502)
+        raise release_proofs.GitHubProofFallback(
+            "GitHub stayed queued past 60s", reason="startup_slow", run_id=502, waited_s=60.0
+        )
 
     monkeypatch.setattr(release_proofs, "run_github_product_tests", slow_github)
     monkeypatch.setattr(cut, "_consumer_interpreter", lambda py, *_a, **_kw: py)
@@ -452,7 +455,9 @@ def test_cut_affected_product_tests_uses_github_and_never_falls_back_on_test_fai
     monkeypatch.setattr(cut, "_sandboxed", local_sandbox)
     summary = cut.affected_product_tests(Path("/usr/bin/python3"), product, wheel)
     assert sandbox_called[0] is True
-    assert summary == "1 file(s), 1 case(s) passed with the candidate"
+    expected_sentence = "GitHub product tests fell back to our server after 60s (startup_slow); ran locally instead."
+    assert summary == f"1 file(s), 1 case(s) passed with the candidate ({expected_sentence})"
+    assert expected_sentence in (work / "cut.log").read_text(encoding="utf-8")
 
     # Case 3: explicit --product-tests=github refuses fallback when GitHub is unavailable.
     cut.product_tests_mode = "github"
@@ -483,6 +488,22 @@ def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check()
     assert "actual_sha256" in text and "EXPECTED_SHA256" in text
     assert "retention-days: 1" in text
     assert "persist-credentials: false" in text
+    assert "refs/heads/main" in text
+
+
+def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path) -> None:
+    """Defect class: release-proof.yml is dispatched from a feature branch instead of main or the released commit."""
+    with pytest.raises(ValueError, match="workflow_ref must be 'main' or the released commit"):
+        release_proofs.run_github_product_tests(
+            repository=REPO,
+            commit_sha=COMMIT_SHA,
+            baseline_tag=BASELINE,
+            product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA,
+            expected_files=["tests/test_a.py"],
+            work_dir=tmp_path,
+            workflow_ref="feature/untrusted",
+        )
 
 
 def test_cut_build_passes_commit_epoch_source_date_epoch_for_reproducible_wheels(

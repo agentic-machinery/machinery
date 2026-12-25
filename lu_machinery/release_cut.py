@@ -3551,6 +3551,7 @@ class Cut:
                  f"({reads}) {len(targets)} changed wheel file(s) since v{self.baseline}")
         if not selected:
             return f"no product test imports or reads the {len(targets)} changed wheel file(s)"
+        fallback_note = ""
         use_github = self.product_tests_mode == "github" or (
             self.product_tests_mode == "auto"
             and release_proofs.is_github_remote(self.machinery_remote)
@@ -3582,7 +3583,13 @@ class Cut:
                     raise CutError(
                         f"product tests on GitHub unavailable ({exc}); --product-tests=github disables local fallback"
                     ) from exc
-                self.say(f"product tests on GitHub unavailable ({exc}); falling back to local sandboxed run")
+                waited = f" after {exc.waited_s:g}s" if exc.waited_s > 0 else ""
+                fallback_note = (
+                    f"GitHub product tests fell back to our server{waited} ({exc.reason}); "
+                    "ran locally instead."
+                )
+                self.say(fallback_note)
+                self._append_cut_log(fallback_note)
             else:
                 summary = proof.summary()
                 self.say(f"product tests the release changes: {summary}")
@@ -3632,6 +3639,8 @@ class Cut:
             raise CutError(f"{failure} (exit {result.returncode}, {len(cases)} case(s) reported, no failing node); "
                            "see cut.log")
         summary = f"{len(selected)} file(s), {len(cases)} case(s) passed with the candidate"
+        if fallback_note:
+            summary = f"{summary} ({fallback_note})"
         self.say(f"product tests the release changes: {summary}")
         return summary
 

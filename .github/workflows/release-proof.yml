@@ -62,6 +62,7 @@ jobs:
       - name: Validate dispatch inputs
         id: validate
         env:
+          WORKFLOW_REF: ${{ github.ref }}
           COMMIT_SHA: ${{ inputs.commit_sha }}
           BASELINE_TAG: ${{ inputs.baseline_tag }}
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
@@ -71,6 +72,10 @@ jobs:
         run: |
           set -euo pipefail
           printf 'started=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+          if [ "$WORKFLOW_REF" != "refs/heads/main" ]; then
+            echo "::error::release-proof.yml must run from refs/heads/main, got ${WORKFLOW_REF}"
+            exit 1
+          fi
           if ! [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::commit_sha must be a 40-char lowercase hex SHA"
             exit 1

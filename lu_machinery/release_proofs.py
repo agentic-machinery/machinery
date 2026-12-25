@@ -65,10 +65,11 @@ _INFRA_CONCLUSIONS = frozenset({"cancelled", "timed_out", "startup_failure", "st
 class GitHubProofFallback(Exception):
     """GitHub could not start or complete the proof due to availability or queue delay; caller may fall back."""
 
-    def __init__(self, message: str, *, reason: str, run_id: int | None = None) -> None:
+    def __init__(self, message: str, *, reason: str, run_id: int | None = None, waited_s: float = 0.0) -> None:
         super().__init__(message)
         self.reason = reason
         self.run_id = run_id
+        self.waited_s = waited_s
 
 
 class GitHubProofFailure(Exception):
@@ -612,10 +613,14 @@ def _find_matching_run(
     *,
     proof_nonce: str,
     dispatched_at: dt.datetime,
+    expected_branch: str = "main",
 ) -> Mapping[str, object] | None:
     cutoff = dispatched_at - dt.timedelta(seconds=_DISPATCH_CLOCK_SKEW_S)
     for run in runs:
         if run.get("event") != "workflow_dispatch":
+            continue
+        head_branch = run.get("head_branch") or run.get("headBranch")
+        if head_branch is not None and head_branch != expected_branch:
             continue
         title = str(run.get("display_title") or run.get("displayTitle") or "")
         if proof_nonce not in title:
@@ -681,6 +686,8 @@ def run_github_product_tests(
     _require_pattern(baseline_tag, _TAG, "baseline_tag")
     _require_pattern(product_commit, _HEX40, "product_commit")
     _require_pattern(wheel_sha256, _HEX64, "wheel_sha256")
+    if workflow_ref not in ("main", commit_sha):
+        raise ValueError(f"workflow_ref must be 'main' or the released commit {commit_sha}, got {workflow_ref!r}")
     effective_shards = max(1, min(int(shards), MAX_SHARDS, max(1, len(expected_files))))
     proof_nonce = _require_pattern(nonce_factory(), _NONCE, "proof_nonce")
     log = say or (lambda _msg: None)
@@ -704,12 +711,14 @@ def run_github_product_tests(
         raise GitHubProofFallback(
             f"could not dispatch {PROOF_WORKFLOW_FILE} on GitHub ({type(exc).__name__}: {exc})",
             reason="dispatch_error",
+            waited_s=round(max(0.0, monotonic() - started_wall), 1),
         ) from exc
     if dispatched.returncode != 0:
         detail = (dispatched.stderr or dispatched.stdout).strip().splitlines()[-1:] or ["unknown error"]
         raise GitHubProofFallback(
             f"GitHub refused workflow_dispatch for {PROOF_WORKFLOW_FILE} (exit {dispatched.returncode}): {detail[0]}",
             reason="dispatch_refused",
+            waited_s=round(max(0.0, monotonic() - started_wall), 1),
         )
     log(
         f"product tests on GitHub: dispatched {PROOF_WORKFLOW_FILE} "
@@ -742,6 +751,7 @@ def run_github_product_tests(
                     f"GitHub Actions API unreachable during startup window ({type(exc).__name__})",
                     reason="api_unreachable",
                     run_id=run_id,
+                    waited_s=round(max(0.0, monotonic() - started_wall), 1),
                 ) from exc
             sleep(min(poll_interval_s, max(0.0, start_deadline - monotonic())))
             continue
@@ -767,16 +777,19 @@ def run_github_product_tests(
 
         now_m = monotonic()
         if now_m >= start_deadline:
+            waited_s = round(max(0.0, now_m - started_wall), 1)
             if run_id is not None:
                 _cancel_best_effort(run_id)
                 raise GitHubProofFallback(
                     f"GitHub run {run_id} stayed {run_status!r} past the {startup_timeout_s:g}s startup budget",
                     reason="startup_slow",
                     run_id=run_id,
+                    waited_s=waited_s,
                 )
             raise GitHubProofFallback(
                 f"GitHub did not register dispatched run (nonce {proof_nonce[:8]}) within {startup_timeout_s:g}s",
                 reason="run_not_created",
+                waited_s=waited_s,
             )
         sleep(min(poll_interval_s, max(0.0, start_deadline - now_m)))
 
