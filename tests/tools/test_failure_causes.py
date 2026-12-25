@@ -1,0 +1,268 @@
+"""Behavior and contract tests for lu_machinery.tools.failure_causes (#3494)."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lu_machinery.tools import failure_causes
+
+
+def _write_record(directory: Path, task_id: str, **fields: Any) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {
+        "schema_version": 2,
+        "task_id": task_id,
+        "agent": "claude",
+        "mode": "workspace-write",
+        "status": "done",
+        "started_at": "2026-12-23T10:00:00+00:00",
+        "finished_at": "2026-12-23T10:05:00+00:00",
+    }
+    record.update(fields)
+    path = directory / f"{task_id}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def test_counts_each_recurring_cause_without_double_counting_and_includes_archive(tmp_path: Path) -> None:
+    """Fails if tasks are double-counted across buckets, archive records are dropped, or active tasks are counted."""
+    archive = tmp_path / "archive"
+    _write_record(tmp_path, "t-done", status="done", finished_at="2026-12-23T01:00:00+00:00")
+    _write_record(tmp_path, "t-running", status="running", finished_at=None, started_at="2026-12-23T02:00:00+00:00")
+    _write_record(
+        archive,
+        "t-cap",
+        status="failed",
+        never_started_reason="admission_capacity",
+        error="admission_capacity: placement_server_ineligible: host-peer: quarantined",
+        finished_at="2026-12-23T03:00:00+00:00",
+    )
+    _write_record(
+        archive,
+        "t-report",
+        status="failed",
+        error="changes_report_missing_or_invalid",
+        finished_at="2026-12-23T04:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-rev-ci",
+        status="failed",
+        never_started_reason="review_setup_refusal",
+        error="review_setup_refusal: REVIEW_REQUIRED_CHECK_FAILED: repo#1 head abc has failed required checks: Ruff",
+        pr=1,
+        finished_at="2026-12-24T05:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-rev-adv",
+        status="failed",
+        never_started_reason="review_setup_refusal",
+        error="review_setup_refusal: review independence: reviewer family openai is not outside the branch's author families ['anthropic', 'openai']",
+        pr=None,
+        finished_at="2026-12-24T06:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-rev-gh",
+        status="failed",
+        never_started_reason="review_setup_refusal",
+        error='review_setup_refusal: review admission: {"error": "github_rate_limited"}',
+        pr=2,
+        finished_at="2026-12-24T06:30:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-pl-missing",
+        status="no_deliverable",
+        error="placement_commits_missing",
+        finished_at="2026-12-24T07:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-pl-pub",
+        status="failed",
+        error="placement_landing_refused:publication_unverifiable",
+        delivery_merge_sha="a" * 40,
+        finished_at="2026-12-24T08:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-pr-scope",
+        status="no_deliverable",
+        error="no_commits_or_unknown",
+        pr_scope=["14532", "14533"],
+        finished_at="2026-12-24T09:00:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-crash-settle",
+        status="crashed",
+        error="supervisor exited without a result",
+        settling_at="2026-12-24T10:00:00+00:00",
+        finished_at="2026-12-24T10:30:00+00:00",
+    )
+    _write_record(
+        tmp_path,
+        "t-crash-unnamed",
+        status="crashed",
+        error=None,
+        finished_at="2026-12-24T11:00:00+00:00",
+    )
+
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-23",
+        end_date="2026-12-24",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 25, 2, 0, tzinfo=UTC),
+    )
+
+    by_key = {row["key"]: row for row in report["rows"]}
+    assert report["days"] == ["2026-12-23", "2026-12-24"]
+    # Running task excluded; all 11 terminal records counted (3 on Dec 23, 8 on Dec 24).
+    assert report["all_ended"]["counts"] == {"2026-12-23": 3, "2026-12-24": 8}
+    # admission_capacity with placement text counts ONLY in start_refused_no_room.
+    assert by_key["start_refused_no_room"]["counts"] == {"2026-12-23": 1, "2026-12-24": 0}
+    assert by_key["report_form_wrong"]["counts"] == {"2026-12-23": 1, "2026-12-24": 0}
+    assert by_key["review_refused"]["counts"] == {"2026-12-23": 0, "2026-12-24": 3}
+    # placement_commits_missing counts ONLY in placement_transfer_lost, NOT nothing_pushed.
+    assert by_key["placement_transfer_lost"]["counts"] == {"2026-12-23": 0, "2026-12-24": 2}
+    assert by_key["nothing_pushed"]["counts"] == {"2026-12-23": 0, "2026-12-24": 1}
+    assert by_key["crashed"]["counts"] == {"2026-12-23": 0, "2026-12-24": 2}
+    # False-failure tracker captures report_form_wrong, failed+delivery_merge_sha, and pr_scope no_deliverable.
+    assert report["work_done_recorded_failed"]["counts"] == {"2026-12-23": 1, "2026-12-24": 2}
+
+    rev_reasons = {item["reason"]: item for item in report["reasons"]["review_refused"]}
+    assert rev_reasons["review_required_check_failed"]["preventable"] is True
+    assert rev_reasons["same_family_branch_advisory"]["preventable"] is True
+    assert rev_reasons["github_transient"]["preventable"] is False
+
+    crash_reasons = {item["reason"]: item for item in report["reasons"]["crashed"]}
+    assert crash_reasons["supervisor_exited_during_settlement"]["named_cause"] is True
+    assert crash_reasons["unnamed_crash"]["named_cause"] is False
+
+
+def test_fails_closed_on_corrupt_task_record_and_creates_no_files(tmp_path: Path) -> None:
+    """Fails if corrupt task JSON is silently skipped or if counting creates files in the task store."""
+    _write_record(tmp_path, "t-good", finished_at="2026-12-24T01:00:00+00:00")
+    before = sorted(p.name for p in tmp_path.iterdir())
+
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-24", end_date="2026-12-24", tasks_root=tmp_path,
+    )
+    assert report["all_ended"]["total"] == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+    (tmp_path / "t-broken.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable task record"):
+        failure_causes.count_failure_causes(
+            start_date="2026-12-24", end_date="2026-12-24", tasks_root=tmp_path,
+        )
+
+
+def test_synthetic_future_date_range_does_not_skip_fresh_records(tmp_path: Path) -> None:
+    """Fails if the mtime/ctime cutoff skips newly written records when querying a future UTC range."""
+    _write_record(
+        tmp_path,
+        "t-future",
+        status="crashed",
+        returncode_reason="dispatch_died_after_admission",
+        error=None,
+        finished_at="2099-01-05T12:00:00+00:00",
+    )
+    report = failure_causes.count_failure_causes(
+        start_date="2099-01-05",
+        end_date="2099-01-05",
+        tasks_root=tmp_path,
+        now=datetime(2099, 1, 5, 18, 0, tzinfo=UTC),
+    )
+    by_key = {row["key"]: row for row in report["rows"]}
+    assert by_key["crashed"]["total"] == 1
+    assert report["reasons"]["crashed"][0]["reason"] == "dispatch_died_after_admission"
+    assert report["reasons"]["crashed"][0]["named_cause"] is True
+
+
+def test_skips_old_archived_records_outside_window_and_rejects_inverted_range(tmp_path: Path) -> None:
+    """Fails if inverted date ranges succeed or if records outside the window leak into totals."""
+    archive = tmp_path / "archive"
+    old_path = _write_record(archive, "t-old", status="crashed", finished_at="2026-12-10T10:00:00+00:00")
+    old_ts = datetime(2026, 12, 10, 10, 0, tzinfo=UTC).timestamp()
+    os.utime(old_path, (old_ts, old_ts))
+    _write_record(tmp_path, "t-in", status="done", finished_at="2026-12-24T10:00:00+00:00")
+
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-23",
+        end_date="2026-12-24",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+    )
+    assert report["all_ended"]["total"] == 1
+    assert all(row["total"] == 0 for row in report["rows"])
+
+    with pytest.raises(ValueError, match="after end date"):
+        failure_causes.count_failure_causes(start_date="2026-12-25", end_date="2026-12-24", tasks_root=tmp_path)
+
+
+def test_cli_json_and_markdown_modes_and_nonzero_on_error(tmp_path: Path, capsys) -> None:
+    """Fails if the CLI exits 0 on invalid dates or emits JSON that disagrees with count_failure_causes."""
+    _write_record(
+        tmp_path,
+        "t-rev",
+        status="failed",
+        never_started_reason="review_setup_refusal",
+        error="review_setup_refusal: review dispatch refused: REVIEW_OUTCOME_REQUIRED: rv1 (abc): verdict",
+        pr=42,
+        finished_at="2026-12-24T12:00:00+00:00",
+    )
+
+    rc = failure_causes.main([
+        "--tasks-dir", str(tmp_path), "--from", "2026-12-24", "--to", "2026-12-24", "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "failure-causes.v1"
+    assert payload["reasons"]["review_refused"][0]["reason"] == "review_outcome_required_verdict"
+
+    rc_md = failure_causes.main([
+        "--tasks-dir", str(tmp_path), "--from", "2026-12-24", "--to", "2026-12-24", "--breakdown",
+    ])
+    assert rc_md == 0
+    out_md = capsys.readouterr().out
+    assert "| Review refused before it starts | 1 | 1 |" in out_md
+    assert "| review_outcome_required_verdict | 1 | 1 |" in out_md
+
+    rc_bad = failure_causes.main([
+        "--tasks-dir", str(tmp_path), "--from", "2026-12-25", "--to", "2026-12-24",
+    ])
+    assert rc_bad == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_failure_cause_returns_key_and_label_for_monitor_reuse() -> None:
+    """Fails if per-record failure_cause() disagrees with CAUSE_ROWS labels, crashes on non-string status, or classifies done/active records."""
+    assert failure_causes.failure_cause({"status": ["failed"], "error": "placement_unreachable"}) == (None, None)
+    assert failure_causes.failure_cause({"status": "done", "error": "placement_unreachable"}) == (None, None)
+    assert failure_causes.failure_cause({"status": "running", "error": "placement_unreachable"}) == (None, None)
+    assert failure_causes.failure_cause({
+        "status": "failed",
+        "never_started_reason": "review_setup_refusal",
+        "error": "review_setup_refusal: REVIEW_REQUIRED_CHECK_FAILED: x",
+    }) == ("review_refused", "Review refused before it starts")
+    assert failure_causes.failure_cause({
+        "status": "failed",
+        "error": "claude: exited with status 2: strict mode?hands_serve: placement_artifacts_invalid",
+    }) == ("placement_transfer_lost", "Result not taken over from another server")
+    assert failure_causes.classify_failure_cause({
+        "status": "failed",
+        "error": "claude: exited with status 2: strict mode?hands_serve: placement_artifacts_invalid",
+    }) == ("placement_transfer_lost", "import_artifacts_invalid")
+    assert failure_causes.failure_cause({
+        "status": "crashed",
+        "returncode_reason": "dispatch_died_after_admission",
+    }) == ("crashed", "Crashed")
