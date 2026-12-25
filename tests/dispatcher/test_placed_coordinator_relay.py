@@ -487,6 +487,7 @@ def test_placed_coordinator_full_review_loop_resolves_checks_budget_records_and_
         "turn-review-resolve",
         "turn-review-budget",
         "turn-dispatch",
+        "scope",  # The recorder checks the caller's stop status before forwarding the verdict.
         "turn-review-record",
         "turn-review-finding",
     ]
