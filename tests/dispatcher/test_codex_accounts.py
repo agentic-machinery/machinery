@@ -442,6 +442,18 @@ def test_a_saved_renewal_survives_a_read_error(codex_provider, days, name):
     assert codex_provider.saved()["tokens"]["refresh_token"] == "key-2" and codex_provider.state()["used"] == ["key-1"]
 
 
+@pytest.mark.parametrize("group", ["", "0", "1", "-1", "word", "9" * 30])
+def test_a_damaged_record_stops_the_renewal_and_keeps_what_was_saved(codex_provider, group):
+    """Defect class: a damaged process number asks about our own processes, or ends the run with a traceback."""
+    codex_provider.write(_login("key-1", days=6))
+    left = codex_provider.auth.parent / codex_accounts._RENEWAL_DIR
+    left.mkdir(mode=0o700)
+    (left / "auth.json").write_text(json.dumps(_login("key-2", days=10)))
+    (left / "attempt").write_text(f"{hashlib.sha256(codex_provider.auth.read_bytes()).hexdigest()} {group}")
+    assert _refusal(lambda: codex_accounts.renew_codex_login("sub")) == "codex_account_renewal_failed"
+    assert (left / "auth.json").exists() and codex_provider.state()["used"] == []
+
+
 def test_a_sign_in_during_a_renewal_wins(codex_provider, monkeypatch):
     """Defect class: the renewal of the old login replaces the one a person has just made, at once or at the next run."""
     codex_provider.write(_login("key-1", days=6))

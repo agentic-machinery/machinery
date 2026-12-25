@@ -420,6 +420,8 @@ def _left_renewal(staging: Path, current: bytes) -> tuple[bool, bytes | None]:
     try:
         digest, group = (staging / _ATTEMPT_FILE).read_text(encoding="ascii").split()
         leader = int(group)
+        if leader <= 1:
+            raise ValueError("no process group of ours")
     except FileNotFoundError:
         return False, None
     except (OSError, ValueError):
@@ -428,6 +430,8 @@ def _left_renewal(staging: Path, current: bytes) -> tuple[bool, bytes | None]:
         os.killpg(leader, 0)
     except (ProcessLookupError, PermissionError):
         pass  # it ended; another user may have its number now (one of our own only delays the next try)
+    except OverflowError:
+        raise CodexAccountRefused("codex_account_renewal_failed") from None
     else:
         raise CodexAccountRefused("codex_account_renewal_busy")
     if digest != hashlib.sha256(current).hexdigest():
@@ -464,10 +468,10 @@ def renew_codex_login(label: object, environ: Mapping[str, str] | None = None) -
 
     Codex renews a copy in ``_RENEWAL_DIR``. The result replaces ``auth.json`` by rename, and only when it is the same
     login with newer tokens and nobody changed ``auth.json`` meanwhile. Before the key is sent, ``_ATTEMPT_FILE`` names
-    the login it belongs to and the Codex that gets it. So the next run saves what an interrupted one left for that login, and drops what was
-    left for another. A key that was sent without a new login coming back may be spent, and a second use could end the
-    login that still works: it is sent again only in the last day. The provider must have answered a check just before,
-    so an outage does not put the key at risk.
+    the login it belongs to and the Codex that gets it. So the next run saves what an interrupted one left for that
+    login, and drops what was left for another. A key that was sent without a new login coming back may be spent, and a
+    second use could end the login that still works: it is sent again only in the last day. The provider must have
+    answered a check just before, so an outage does not put the key at risk.
     """
     from lu_machinery.dispatcher.write_boundary import _replace_below
 
