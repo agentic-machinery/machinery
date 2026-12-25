@@ -35,8 +35,6 @@ if _IMPORT_ROOT not in sys.path:
     sys.path.insert(0, _IMPORT_ROOT)
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
-
-PLAN_DIR_REL = state_paths.FLEET_COMMS_RETENTION_REL
 from lu_machinery.common.repo_root import MachineryConfigError, product_root, state_root
 from lu_machinery.hygiene.lane_disk_retention import (
     scan_dispatch_worktrees,

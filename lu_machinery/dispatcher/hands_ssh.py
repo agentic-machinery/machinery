@@ -117,6 +117,10 @@ def _positive(value: object, name: str, *, whole: bool) -> Any:
 
 def _is_login_row(row: object) -> bool:
     """Whether ``row`` has the form of ``codex_accounts.login_report``. Main shows and sends what is in it."""
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        CLAUDE_ACCOUNT_REFUSAL_CODES,
+        CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
+    )
     from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
 
     if not isinstance(row, dict) or set(row) != {"account", "ends_at", "code", "since"}:
@@ -126,7 +130,12 @@ def _is_login_row(row: object) -> bool:
         dated = end is None or (isinstance(end, str) and datetime.fromisoformat(end).strftime("%Y-%m-%dT%H:%M:%SZ") == end)
     except ValueError:
         return False
-    return (dated and row["account"] in CODEX_SUBSCRIPTION_ACCOUNTS
+    if row["account"] in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
+        if code is not None and (not isinstance(code, str) or code not in CLAUDE_ACCOUNT_REFUSAL_CODES):
+            return False
+    elif row["account"] not in CODEX_SUBSCRIPTION_ACCOUNTS:
+        return False
+    return (dated
             and (code is None or (isinstance(code, str) and _CODE.fullmatch(code) is not None))
             and (since is None or (type(since) is int and 0 <= since < 10**11)))
 

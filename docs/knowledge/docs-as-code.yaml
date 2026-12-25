@@ -1,6 +1,8 @@
 version: 1
+code_roots: [lu_machinery/]
 mappings:
   lu_machinery/docs/policy.py: [docs/knowledge/docs-as-code.md]
+  lu_machinery/docs/find.py: [docs/knowledge/docs-as-code.md]
   lu_machinery/docs/: [docs/knowledge/docs-as-code.md]
 tables: {}
 exclusions: []

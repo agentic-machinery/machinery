@@ -33,17 +33,6 @@ OPAQUE_CATEGORIES = frozenset({
 # #2897 Rule 5: never accepted as a known bug.
 NON_ACCEPTABLE_CATEGORIES = frozenset({"learner", "security", "lost-data"})
 
-# Neon condition 2: external email must always stay strictly opaque for these categories.
-# Slice 1 uses opaque payloads for ALL external notifications by default (AC-05 / Astra C5).
-STRICT_OPAQUE_CATEGORIES = frozenset({
-    "security",
-    "backup",
-    "auth",
-    "certificate",
-    "availability",
-    "capacity",
-})
-
 # Slice-1 hard blocklist: these signal IDs or handler targets may never run in `act` mode.
 SLICE1_FORBIDDEN_ACT_SIGNALS = frozenset({"review-verdict-unrecorded"})
 SLICE1_FORBIDDEN_ACT_PREFIXES = (
@@ -72,14 +61,6 @@ LEDGER_EVENTS = frozenset({
     "ambiguous",
     "circuit_tripped",
     "circuit_reset",
-})
-
-PROBLEM_EVENTS = frozenset({
-    "opened",
-    "triaged",
-    "linked_signal",
-    "closed",
-    "reopened",
 })
 
 PROBLEM_GAP_CLASSES = frozenset({

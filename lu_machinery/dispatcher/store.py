@@ -22,17 +22,19 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import validate_plain_branch_name
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.safe_open import safe_open_below
-from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.common.task_store_paths import collector_task_batch, tasks_dir
 from lu_machinery.dispatcher.types import ReviewAttempt, StartRefusal
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     NonFiniteRecordValue,
     OversizedTaskRecord,
     TaskIdentityMismatch,
+    TaskIndexRow,
     archived_task_record_path,
     bounded_record_json,
     candidate_task_record_names,
     is_identical_copy,
+    iter_indexed_task_records,
     iter_task_records,
     locate_task_record,  # noqa: F401 - re-exported: dispatcher.checks reads store.locate_task_record
     misnamed_record_refusal,
@@ -910,7 +912,7 @@ def record_admission_refusal(
     trace: dict | None = None,
     observation: dict | None = None,
 ) -> None:
-    """Record the refusal without consuming the requested id or losing an attributed worktree.
+    """Keep the announced run or an attributed worktree findable without consuming a retryable id.
 
     Both paths carry the attempt's trace identity: the dispatch's own (``trace``), else its hold's, else a new one.
     The dispatch context may also carry its observed request time and verified review-author link.
@@ -958,11 +960,12 @@ def record_admission_refusal(
                           worktree_reserved_at=current.get("worktree_reserved_at"))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
-            if worktree_may_exist(current.get("worktree_path")):
-                current.update(record, task_id=task_id, run_nonce=hold["run_nonce"], repo=current["repo"])
-                _write(path, current)  # Its worktree can still need cleanup under the original id.
+            announced = trace is not None and trace.get("announced_run_nonce") == hold["run_nonce"]
+            if announced or worktree_may_exist(current.get("worktree_path")):
+                current.update(record, task_id=task_id, run_nonce=hold["run_nonce"], repo=current.get("repo", record["repo"]))
+                _write(path, current)
                 return
-    # With no tree, reserve() releases its hold as before. The refused attempt has its own id.
+    # Other callers without a tree release the hold. The refused attempt has its own id.
     _write(record_path(refusal_id), record, exclusive=True)
 
 
@@ -2042,49 +2045,54 @@ def abort_relayed_dispatch(
         return None
 
 
-def list_tasks(
+def iter_tasks(
     status: str | None = None,
-    include_archive=False,
+    include_archive: bool = False,
     *,
-    strict=False,
+    strict: bool = False,
     active_only: bool = False,
     statuses: frozenset[str] | None = None,
     match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
     match_record: Callable[[dict], bool] | None = None,
+    match_index: Callable[[TaskIndexRow], bool] | None = None,
     not_before: float | None = None,
-) -> list[dict]:
-    """Apply match_record after parsing, never as a shortcut around strict validation.
+) -> Iterator[dict]:
+    """Stream matching task records without holding the whole store in memory.
 
-    With ``not_before``, a full scan does not open a file last written before it (``written_before``).
+    When ``status``, ``statuses`` or ``match_index`` is given, settled non-active regular files
+    whose stat signature matches the sorted index are filtered without opening their payloads.
+    Missing, stale, corrupt, non-regular, symlinked, active, foreign, misnamed or damaged files
+    always validate from disk. ``match_record`` always runs on parsed records.
     """
     def matches(record: dict) -> bool:
-        return (status is None or record.get("status") == status) and (match_record is None or match_record(record))
+        rec_status = record.get("status")
+        if status is not None and rec_status != status:
+            return False
+        if statuses is not None and rec_status not in statuses:
+            return False
+        return match_record is None or match_record(record)
 
     root = tasks_dir()
     if active_only and not include_archive and not strict:
         from lu_machinery.orchestration.dispatch_admission import iter_active_records
 
-        active_records = []
         for path, active_record in iter_active_records(root):
             if "task_id" not in active_record:
                 continue
             if matches(active_record):
                 active_record["result_file"] = relocated_result_file(path, active_record.get("result_file"))
-                active_records.append(active_record)
-        return active_records
-    if statuses is not None and not strict and statuses <= {"failed", "rate_limited"}:
+                yield active_record
+        return
+    if statuses is not None and not strict and statuses <= {"failed", "rate_limited"} and match_metadata is not None:
         from lu_machinery.orchestration.dispatch_admission import iter_terminal_status_records
 
-        matched_records = []
         for path, matched_record in iter_terminal_status_records(
             root, statuses=statuses, include_archive=bool(include_archive), match_metadata=match_metadata,
         ):
             if matches(matched_record):
                 matched_record["result_file"] = relocated_result_file(path, matched_record.get("result_file"))
-                matched_records.append(matched_record)
-        return matched_records
-    records = []
-    relocated = set()
+                yield matched_record
+        return
 
     def refuse_unlisted(path: Path, exc: OSError) -> None:
         # A strict scan that could not list a directory or type an entry has not seen every record.
@@ -2100,6 +2108,27 @@ def list_tasks(
                 refuse_unlisted(root / ARCHIVE_DIR_NAME, exc)
             except OSError:
                 pass  # the scan reports it
+        use_indexed = (
+            (status is not None or statuses is not None or match_index is not None)
+            and collector_task_batch(root) is None
+        )
+        if use_indexed:
+            for path, record in iter_indexed_task_records(
+                root,
+                include_archive=bool(include_archive),
+                strict=bool(strict),
+                status=status,
+                statuses=statuses,
+                match_index=match_index,
+                not_before=not_before,
+                on_error=refuse_unlisted if strict else None,
+                parse_record=parse_task_record,
+            ):
+                if matches(record):
+                    record["result_file"] = relocated_result_file(path, record.get("result_file"))
+                    yield record
+            return
+        relocated = set()
         for listed in iter_task_records(root, include_archive=include_archive,
                                         on_error=refuse_unlisted if strict else None, report_non_regular=strict):
             if listed in relocated or written_before(listed, not_before):
@@ -2110,12 +2139,12 @@ def list_tasks(
                     relocated.add(path)
                     if not include_archive:
                         continue
-                record = parse_task_record(path, raw)
-                if record is None or "task_id" not in record:
+                parsed = parse_task_record(path, raw)
+                if parsed is None or "task_id" not in parsed:
                     continue
-                if matches(record):
-                    record["result_file"] = relocated_result_file(path, record.get("result_file"))
-                    records.append(record)
+                if matches(parsed):
+                    parsed["result_file"] = relocated_result_file(path, parsed.get("result_file"))
+                    yield parsed
             except TaskIdentityMismatch as exc:
                 # An exact copy of the named record is no run of its own; any other misnamed file refuses.
                 if strict and not is_identical_copy(exc):
@@ -2126,4 +2155,32 @@ def list_tasks(
             except (OSError, ValueError):
                 if strict:
                     raise ValueError(f"unreadable task record {listed}; review attempt reuse cannot be excluded") from None
-    return records
+
+
+def list_tasks(
+    status: str | None = None,
+    include_archive=False,
+    *,
+    strict=False,
+    active_only: bool = False,
+    statuses: frozenset[str] | None = None,
+    match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
+    match_record: Callable[[dict], bool] | None = None,
+    match_index: Callable[[TaskIndexRow], bool] | None = None,
+    not_before: float | None = None,
+) -> list[dict]:
+    """Apply match_record after parsing, never as a shortcut around strict validation.
+
+    With ``not_before``, a full scan does not open a file last written before it (``written_before``).
+    """
+    return list(iter_tasks(
+        status=status,
+        include_archive=include_archive,
+        strict=strict,
+        active_only=active_only,
+        statuses=statuses,
+        match_metadata=match_metadata,
+        match_record=match_record,
+        match_index=match_index,
+        not_before=not_before,
+    ))

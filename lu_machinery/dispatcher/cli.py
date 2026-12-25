@@ -944,7 +944,7 @@ def _announce(task_id: str, run_nonce: str) -> None:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
-def _dispatch(args, submission: Submission | None = None, *, worklist: dict | None = None) -> int:
+def _dispatch(args, submission: Submission | None = None, *, worklist: dict | None = None, detached: bool = False) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
     # through the TRACEPARENT it inherited; an invalid one refuses (TRACETEL-1128 Slice 3).
@@ -2077,6 +2077,11 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
+        if detached and orchestrator is None and not args.cwd and hold is not None:
+            # The caller may have only the two announced lines. Keep a setup refusal findable
+            # if creation failed before the tree existed. A refused attachment to somebody
+            # else's tree keeps its separate refusal record. Never persist this hint.
+            refusal_context["announced_run_nonce"] = hold["run_nonce"]
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
@@ -2638,7 +2643,7 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
 
 def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
-    writer_run: str | None = None,
+    writer_run: str | None = None, detached: bool = False,
 ) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
 
@@ -2649,6 +2654,31 @@ def main(
     args = parser.parse_args(words)
     if hasattr(args, "rules") and not any(word.partition("=")[0] == "--rules" for word in words):
         parser.error("spell --rules short explicitly")
+    if args.command == "list":
+        import subprocess
+
+        from lu_machinery.dispatcher import store
+
+        try:
+            # Active records can transition to crashed during observation, so status queries include them too.
+            statuses = (frozenset({args.status}) | store.ACTIVE) if args.status is not None else None
+            rows = (
+                row
+                for record in store.iter_tasks(include_archive=args.all, statuses=statuses)
+                if (row := _observe_listed(record)) is not None
+                and (args.status is None or row.get("status") == args.status)
+            )
+            _print_listed(rows)
+            return 0
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, ValueError):
+                message = str(exc).splitlines()[0]
+            elif isinstance(exc, subprocess.CalledProcessError):
+                message = _failed_operation(exc)
+            else:
+                message = type(exc).__name__
+            print(f"dispatcher: {message}", file=sys.stderr)
+            return 2
     # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
     import json
     import subprocess
@@ -2718,6 +2748,11 @@ def main(
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
+            # Only the executable owns the caller's streams. A queued retry already runs under
+            # its detached waiter. Relays call main(argv) in their own host process.
+            if (initialize_process and argv is None and not detached and queue.TICKET_ENV not in os.environ
+                    and not args.dry_run and not args.print_advisory_binding):
+                return queue.first_attempt(words, read_stdin=(args.prompt, args.prompt_file) in (("-", None), (None, "-")))
             if initialize_process:
                 _initialize_process_roots()
             from lu_machinery.agent_runtime.agy_accounts import pin_accounts_override
@@ -2727,20 +2762,21 @@ def main(
             # Any other in-process caller gets the refusal at once and retries by its own rules.
             submission = (queue.submission(words, writer_run)
                           if (refusal_out is None or writer_run is not None) and initialize_process else None)
+            dispatch = functools.partial(_dispatch, detached=True) if detached else _dispatch
             if vars(args).pop("worklist_start", False):
                 # Exit codes alone cannot distinguish a refusal from losing the worker's reply.
                 progress: dict = {}
                 try:
                     with submission.trying() if submission is not None else contextlib.nullcontext():
-                        return _dispatch(args, submission, worklist=progress)
+                        return dispatch(args, submission, worklist=progress)
                 except (OSError, ValueError, subprocess.SubprocessError, RateLimitedError):
                     if not progress and args.task_id:
                         print(f"worklist_refused {args.task_id}", flush=True)
                     raise
             if submission is None:
-                return _dispatch(args)
+                return dispatch(args)
             with submission.trying():
-                return _dispatch(args, submission)
+                return dispatch(args, submission)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
             return 0
@@ -2797,10 +2833,6 @@ def main(
         code = 0
         if args.command == "worktrees":
             result = _worktrees(args.repo, args.all)
-        elif args.command == "list":
-            result = [_observe_listed(record) for record in store.list_tasks(include_archive=args.all)]
-            if args.status is not None:
-                result = [record for record in result if record.get("status") == args.status]
         elif args.command == "wait":
             if (not math.isfinite(args.timeout) or not math.isfinite(args.poll_interval)
                     or not math.isfinite(args.keepalive_interval)
@@ -2859,6 +2891,50 @@ def main(
         return 2
 
 
+def _print_listed(records) -> None:
+    """Stream observed task records as an indented JSON array without holding them all in memory."""
+    import json
+
+    first = True
+    for record in records:
+        chunk = json.dumps(record, indent=2, allow_nan=False)
+        indented = "\n".join(f"  {line}" for line in chunk.splitlines())
+        if first:
+            sys.stdout.write("[\n")
+            first = False
+        else:
+            sys.stdout.write(",\n")
+        sys.stdout.write(indented)
+    sys.stdout.write("[]\n" if first else "\n]\n")
+
+
+def _proc_identity(pid: object) -> str | None:
+    """Match ``worker._identity`` with stdlib reads so ``dispatch list`` skips importing ``worker`` when idle."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return None if fields[0] == "Z" else f"{boot}:{fields[19]}"
+    except (OSError, IndexError):
+        return None
+
+
+def _needs_observe(record: dict, active_statuses: set[str]) -> bool:
+    """Whether ``worker._observe`` can mutate ``record`` (expired spawn, dead supervisor or pending verdict)."""
+    verdict = record.get("verdict_record")
+    if (isinstance(verdict, dict)
+            and (verdict.get("state") == "pending" or verdict.get("told") is None)
+            and not (verdict.get("state") == "pending" and "text" in verdict)):
+        return True
+    if record.get("schema_version") != 2 or record.get("status") not in active_statuses:
+        return False
+    pid = record.get("pid")
+    if pid is None:
+        return record.get("status") == "spawning" or bool(record.get("admission_hold"))
+    return _proc_identity(pid) != record.get("process_start")
+
+
 def _observe_listed(record: dict) -> dict:
     """One row of ``dispatch list``: the record as ``worker._observe`` leaves it, as strict JSON (#1440).
 
@@ -2869,17 +2945,22 @@ def _observe_listed(record: dict) -> dict:
     stays valid JSON for strict readers; stderr names the first such field, and the record on disk is
     unchanged.
     """
-    import copy
-
-    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.task_record_store import NonFiniteRecordValue
 
     task_id = record.get("task_id")
-    try:
-        row = worker._observe(copy.deepcopy(record))
-    except NonFiniteRecordValue as exc:
-        print(f"dispatcher: task record {task_id} not healed: {exc.code}", file=sys.stderr)
-        row = copy.deepcopy(record)
+    if "lu_machinery.dispatcher.worker" in sys.modules or _needs_observe(record, store.ACTIVE):
+        import copy
+
+        from lu_machinery.dispatcher import worker
+
+        try:
+            row = worker._observe(copy.deepcopy(record))
+        except NonFiniteRecordValue as exc:
+            print(f"dispatcher: task record {task_id} not healed: {exc.code}", file=sys.stderr)
+            row = copy.deepcopy(record)
+    else:
+        row = record
     cleared = store.clear_non_finite_fields(row)
     if cleared is not None:
         print(f"dispatcher: task record {task_id} listed with non-finite fields as null: {cleared}", file=sys.stderr)

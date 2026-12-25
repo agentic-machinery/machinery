@@ -1403,13 +1403,14 @@ class PaceReadings:
         self, pool: str, used: float, reset: datetime, read_at: datetime, window: timedelta,
         recorded: datetime | None = None,
     ) -> tuple[datetime, str, float | None]:
-        """A fixed-anchor window's start, its source (:data:`WINDOW_START_SOURCES`) and its baseline.
+        """A window's start, its source (:data:`WINDOW_START_SOURCES`) and its baseline.
 
-        The anchor's window, or a later early reset seen on the meter. A window this process
-        did not watch from its start keeps the anchor's start as ``anchor_fallback``. The baseline
-        is the used percent the meter showed at an early reset (``None`` otherwise): use since
-        that reset is the rise above it, never the level itself. ``recorded`` is an early reset the
-        operator wrote down (a plan's ``reset_at``), for one the readings did not show or showed late.
+        The anchor's window, or a later early reset seen on the meter (whether or not the reset
+        date moved). A window this process did not watch from its start keeps the anchor's start
+        as ``anchor_fallback``. The baseline is the used percent the meter showed at an early
+        reset (``None`` otherwise): use since that reset is the rise above it, never the level
+        itself. ``recorded`` is an early reset the operator wrote down (a plan's ``reset_at``),
+        for one the readings did not show or showed late.
         """
         derived = reset - window
         started, first_seen = self.observe(pool, used, reset, read_at)
@@ -1460,6 +1461,7 @@ class PaceReadings:
 
     def _observe(
         self, pool: str, used: float, reset: datetime, read_at: datetime,
+        *, window: timedelta = timedelta(minutes=_WEEKLY_MINUTES),
     ) -> tuple[tuple[datetime, float] | None, datetime]:
         """Take one reading of the pool's window: its early reset, if one was seen, and its first read."""
         last = self._windows.get(pool)
@@ -1475,6 +1477,12 @@ class PaceReadings:
             resets = last[3]
             if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
                 resets = (*resets, (read_at, used))
+        elif (last is not None and read_at > last[2] and last[2] < last[1]
+              and used <= last[0] - _EARLY_RESET_DROP_PCT
+              and last[2] > reset - window + timedelta(seconds=_RESET_JITTER_S)
+              and abs(((reset - window) - last[1]).total_seconds()) > _RESET_JITTER_S):
+            # Usage dropped back toward zero while the reset date also shifted by less than a full window.
+            resets = ((read_at, used),)
         if last is None or read_at >= last[2]:
             self._windows[pool] = (used, reset, read_at, resets, first_seen)
         # The last one up to this reading: a kept reading may be judged after a later reset was seen.
@@ -1836,16 +1844,26 @@ def pool_status(
     window_start = model_target = start_source = reset_used = burn_now = None
     seen = used is not None and read_at is not None and reading.get("status") in ("fresh", "stale")
     recorded = _recorded_reset(plans, pool, reset)
-    if model is not None and reset is not None and reset > now:
-        window = timedelta(hours=model["window_hours"])
-        # A rolling window's meter reports every reset itself; only a fixed anchor can hide one.
-        window_start, start_source = reset - window, "meter" if model["reset_model"] == "rolling" else "anchor_fallback"
-        if (model["reset_model"] == "fixed_anchor" and readings is not None and pool is not None
-                and seen and used is not None and read_at is not None):
-            window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window, recorded)
-        model_target = _model_target(model, reset, window_start, now)
+    observed = False
+    if reset is not None and reset > now:
+        window = (timedelta(hours=model["window_hours"]) if model is not None
+                  else timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES))
+        if model is not None:
+            window_start = reset - window
+            start_source = "meter" if model["reset_model"] == "rolling" else "anchor_fallback"
+        if readings is not None and pool is not None and seen and used is not None and read_at is not None:
+            # Any pool — fixed anchor, rolling or unmodeled — can reset to zero without moving its reset date.
+            observed_start, observed_source, observed_used = readings.window_start(
+                pool, used, reset, read_at, window, recorded,
+            )
+            observed = True
+            if observed_source == "early_reset" or (model is not None and model["reset_model"] == "fixed_anchor"):
+                window_start, start_source, reset_used = observed_start, observed_source, observed_used
+        if model is not None and window_start is not None:
+            model_target = _model_target(model, reset, window_start, now)
     if readings is not None and pool is not None and seen and reset is not None and used is not None and read_at is not None:
-        readings.observe(pool, used, reset, read_at)
+        if not observed:
+            readings.observe(pool, used, reset, read_at)
         burn_now = readings.recent_burn(pool, used, reset, read_at, window_start if window_start == recorded else None)
     target, target_reason, conserve, reserve, drain_deadline = _pool_target(
         pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
@@ -1891,8 +1909,26 @@ def pool_status(
     )
     if not row:
         result["pace_reason"] = "no_account_row"
-    if reading.get("status") == "fresh" and pace.get("status") == "ok" and not targeted:
-        result.update(target_used_pct=pace.get("expected_used_pct"), headroom_pct=pace.get("headroom_pct"))
+    if reading.get("status") == "fresh":
+        if not targeted:
+            if pace.get("status") == "ok":
+                result.update(target_used_pct=pace.get("expected_used_pct"), headroom_pct=pace.get("headroom_pct"))
+        elif (reset is not None and target is not None and target > now
+              and used is not None and read_at is not None and read_at < target
+              and (early or burn_now is not None or pace.get("status") == "ok")):
+            meter_start = reset - timedelta(minutes=weekly.get("window_minutes") or _WEEKLY_MINUTES)
+            start = window_start if window_start is not None else meter_start
+            base_used = reset_used if early and reset_used is not None else 0.0
+            elapsed_s = (read_at - start).total_seconds()
+            target_window_s = (target - start).total_seconds()
+            if elapsed_s >= 0 and target_window_s > 0:
+                # The schedule spends what the window started with (all of it, or what an early reset left).
+                expected = min(100.0, base_used + (100.0 - base_used) * elapsed_s / target_window_s)
+                result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
+                if early and target < reset:
+                    # The weekly display needs the same starting balance as the routing schedule.
+                    weekly_s = (reset - start).total_seconds()
+                    result["weekly_expected_used_pct"] = round(base_used + (100.0 - base_used) * elapsed_s / weekly_s, 1)
     if spend_down:
         if reading.get("status") != "fresh":
             return result
@@ -2001,15 +2037,6 @@ def pool_status(
     if targeted:
         start = window_start if window_start is not None else meter_start
         elapsed_s = (read_at - start).total_seconds()
-        target_window_s = (target - start).total_seconds()
-        if target_window_s > 0:
-            # The schedule spends what the window started with (all of it, or what an early reset left).
-            expected = min(100.0, base_used + (100.0 - base_used) * elapsed_s / target_window_s)
-            result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
-            if early and target < reset:
-                # The weekly display needs the same starting balance as the routing schedule.
-                weekly_s = (reset - start).total_seconds()
-                result["weekly_expected_used_pct"] = round(base_used + (100.0 - base_used) * elapsed_s / weekly_s, 1)
         if burn_now is None and (readings is not None or (early and elapsed_s < _EARLY_RESET_SETTLE_S)):
             # The dispatcher may rank by this burn, but it forecasts no run-out yet.
             result.update(pace_reason="too_early_in_window", runs_out_at=None, runs_out_in_s=None)

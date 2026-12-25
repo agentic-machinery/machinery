@@ -74,6 +74,7 @@ class Transport:
                 }}), "")
             return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"repository": {"pullRequest": {
                 "id": "PR_node", "headRefOid": HEAD, "isMergeQueueEnabled": True, "isInMergeQueue": self.is_in_merge_queue,
+                "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "A change", "viewerMergeBodyText": "A change",
             }}}}), "")
         if argv[1:4] == ["api", "--method", "GET"]:

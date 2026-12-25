@@ -25,7 +25,6 @@ from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.contracts import new_id
 from lu_machinery.fleet_comms.migrations import apply_migrations
 
-ReservationStatus = Literal["reserved", "running", "complete", "failed", "expired", "cancelled"]
 RouteMode = Literal["auto", "explicit"]
 TerminalStatus = Literal["complete", "failed", "cancelled"]
 

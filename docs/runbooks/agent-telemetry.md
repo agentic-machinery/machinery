@@ -259,10 +259,33 @@ The daily improvement loop's data pack (#1880, #1938):
   worker outcomes (done, no_deliverable, failed, timeout and the other terminal statuses). Each metric's
   `definition` names its source and what counts as unknown (for `lead_time_p50_s`, the delivering run's
   `delivery_prs`, falling back to a unique `workspace-write` `opened_prs` run when the task settled before
-  merge). Rework after merge (no recorded source) is listed under `gaps`; `merge_queue_ejections` was removed
+  merge). The `gaps` map remains available for readers of earlier reports. `merge_queue_ejections` was removed
   with a recorded reason under `removed_metrics` because `merge_queue_reentry_rate` covers merge-queue stability
   with a complete `pr.landed` queue-timeline denominator and includes `failed_merge_group_attempts` in its
   detail. A missing ledger or event log is a withheld metric with a reason, never an empty week.
+- **Review quality (#1966).** Read these four unranked measures beside first-pass approval. Each reports
+  `detail.numerator`, the total denominator and the unknown share. The rate divides by known items only.
+  All four need the trusted all-server view and use distinct `pr.landed` deliveries by repository and PR.
+  - `later_round_findings` counts merged PRs with findings on a head after the first published review.
+    `detail.findings` counts those findings, including nonblocking findings recorded on approvals.
+    A repeat publication of the same review on the same head counts once. A missing review history or
+    missing later counts leave the PR unknown unless a later finding is already known.
+  - `confirmed_real_share` counts fixed findings among those with a checked real or refuted label by
+    the end of the week. A label must match the published task, repository, PR, finding, head and run.
+    Contested, dismissed and unlabelled findings remain unknown. A verdict label or a changed file
+    cannot establish an individual finding. The denominator uses structured priority counts or the
+    recorded finding IDs where those counts are absent. `detail.prs_without_counts` gives the number
+    of PRs with missing review counts, whose missing findings cannot be enumerated.
+  - `rework_after_merge` and `revert_after_merge` count PRs separately for repairs and reverts. Each
+    weekly cohort contains merges whose 14 days of observation end in that week. The report reads
+    local first-parent `origin/main` history once per delivering repository. It counts a named PR in
+    a fix or revert title, an explicit link such as `Fixes PR #42` or `Reverts PR #42`, a fix naming
+    `finding <review-task>:<finding-id>` from a published review, or a Git revert naming the merge SHA.
+    Multiple hits of one kind count once. These links indicate follow-up work. They cannot establish
+    defect causality or capture unnamed repairs. A missing merge or a tip short of the deadline leaves
+    a delivery unknown unless there is a positive link. `detail.recent` shows hits so far for PRs
+    merged in the report week itself. Other recent deliveries remain unknown. The report withholds
+    week-over-week change when retention cuts into either cohort.
 - **Daily counts (#3325).** For each of the last 7 completed UTC days the log still holds, `daily_outcomes` has the
   false failures and the refused starts. A false failure is a write run that settled other than `done` or `cancelled`
   although every pull request it opened had merged by then. `merged_part_or_later` counts the runs of which only some
@@ -323,11 +346,9 @@ ch. 15, *Postmortem Culture*):
   denominator, or `/7` for merges per day) paired with merge-queue re-entry
   (`merge_queue_reentry_rate`); first-pass review approval (`first_pass_approval_rate`) paired
   with review rounds (`review_rounds_per_merged_pr`); and worker done rate (`worker_done_rate`)
-  paired with `lead_time_p50_s` or `ci_failure_rate`. `rework_after_merge` remains in `gaps` (no
-  recorded source), `merge_queue_ejections` was removed in favour of `merge_queue_reentry_rate`
-  (recorded under `removed_metrics`), and recovery time (time-to-restore) is not yet a report
-  series, so none of those is a target or counter-metric until a recorded source and denominator
-  exist.
+  paired with `lead_time_p50_s` or `ci_failure_rate`. Check later findings, confirmed-real share,
+  repairs and reverts before interpreting higher first-pass approval as improvement. Recovery time
+  (time-to-restore) still lacks a recorded denominator.
 - **Daily check:** Every day read the rolling 7-day process report and 24-hour errors/capacity,
   check every open improvement item (`IMP-` in CTO driver state) against its baseline, target,
   direction and counter-metric (reached: close with evidence; moving or inconclusive: keep with a

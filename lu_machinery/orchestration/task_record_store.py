@@ -23,6 +23,7 @@ from __future__ import annotations
 import atexit
 import errno
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -30,8 +31,11 @@ import os
 import re
 import stat
 import threading
+import time
+import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +107,9 @@ _DISPATCHER_SIDECAR_SUFFIXES = (
     ".artifacts",  # dispatcher/worker.py cache directory
     ".evidence",  # dispatcher/worker.py cache directory
 )
+
+
+_JSON_SIDECAR_SUFFIXES = tuple(s for s in _DISPATCHER_SIDECAR_SUFFIXES if s.endswith(".json"))
 
 
 def _is_dispatcher_sidecar(path: Path) -> bool:
@@ -385,8 +392,8 @@ def read_regular_bytes(path: Path) -> bytes:
     return _read_regular(path)
 
 
-def _read_regular(path: Path, identity: os.stat_result | None = None) -> bytes:
-    """``read_regular_bytes``; with ``identity``, an opened file that is not that same file raises ``FileNotFoundError``."""
+def _read_regular_with_stat(path: Path, identity: os.stat_result | None = None) -> tuple[bytes, os.stat_result]:
+    """``read_regular_bytes`` paired with the opened descriptor's ``fstat``."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         opened = os.fstat(descriptor)
@@ -399,7 +406,12 @@ def _read_regular(path: Path, identity: os.stat_result | None = None) -> bytes:
             chunks.append(chunk)
     finally:
         os.close(descriptor)
-    return b"".join(chunks)
+    return b"".join(chunks), opened
+
+
+def _read_regular(path: Path, identity: os.stat_result | None = None) -> bytes:
+    """``read_regular_bytes``; with ``identity``, an opened file that is not that same file raises ``FileNotFoundError``."""
+    return _read_regular_with_stat(path, identity)[0]
 
 
 def written_before(path: Path, cutoff: float | None) -> bool:
@@ -480,6 +492,504 @@ def read_task_record_bytes(path: Path, *, tasks_dir: Path) -> tuple[Path, bytes]
             raise
         with task_archive_lock(tasks_dir):
             return counterpart, _read_regular(counterpart, observed)
+
+
+def read_task_record_bytes_with_stat(
+    path: Path, *, tasks_dir: Path, observed: os.stat_result | None = None,
+) -> tuple[Path, bytes, os.stat_result]:
+    """Follow the observed file across an archive move and return its path, bytes and opened ``fstat``."""
+    if observed is None:
+        observed = path.stat()
+    try:
+        raw, opened = _read_regular_with_stat(path)
+        return path, raw, opened
+    except FileNotFoundError:
+        archive = tasks_dir / ARCHIVE_DIR_NAME
+        if path.parent == tasks_dir:
+            counterpart = archive / path.name
+        elif path.parent == archive:
+            counterpart = tasks_dir / path.name
+        else:
+            raise
+        with task_archive_lock(tasks_dir):
+            raw, opened = _read_regular_with_stat(counterpart, observed)
+            return counterpart, raw, opened
+
+
+_TASK_INDEX_HEADER = "# task-index-v1"
+_TASK_INDEX_DIR_NAME = "dispatcher-cache"
+_TASK_INDEX_SETTLE_S = 2.0  # not-a-parameter: filesystem timestamp settle guard matching dispatch_admission
+_TASK_INDEX_MIN_FILES = 64  # not-a-parameter: internal directory-size threshold for maintaining the index file
+_TASK_INDEX_BAD_CHARS = ("\t", "\n", "\r", "\x00")
+_TASK_INDEX_ACTIVE = frozenset({"spawning", "running"})
+_TASK_INDEX_OPTIONAL_STR_FIELDS = (
+    "mode",
+    "repo",
+    "repository",
+    "repository_id",
+    "worktree_branch",
+    "publish_branch",
+    "pinned_head",
+    "started_at",
+    "finished_at",
+    "agent",
+    "worktree_path",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskIndexRow:
+    """Stat-validated metadata for one settled, non-active regular task record."""
+
+    name: str
+    status: str
+    task_id: str
+    pr: int | None
+    mode: str
+    repo: str
+    repository: str
+    repository_id: str
+    worktree_branch: str
+    publish_branch: str
+    pinned_head: str
+    started_at: str
+    finished_at: str
+    agent: str
+    worktree_path: str
+
+
+def _stat_sig(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
+
+
+def _task_index_path(tasks_dir: Path, *, is_archive: bool) -> Path:
+    """Stat-validated sorted index outside ``tasks_dir`` (never a ``*.json`` record)."""
+    digest = hashlib.sha256(str(tasks_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    scope = "archive" if is_archive else "hot"
+    return tasks_dir.parent / _TASK_INDEX_DIR_NAME / f"task-index-v1-{scope}-{digest}.tsv"
+
+
+def _has_bad_index_char(value: str) -> bool:
+    return any(bad in value for bad in _TASK_INDEX_BAD_CHARS)
+
+
+def _encode_task_index_row(name: str, stat_sig: str, record: dict[str, Any]) -> str | None:
+    """Encode a verified settled non-active task record; return None to keep a file uncached."""
+    status = record.get("status")
+    task_id = record.get("task_id")
+    if (not isinstance(status, str) or not status or status in _TASK_INDEX_ACTIVE
+            or not isinstance(task_id, str) or not task_id
+            or _has_bad_index_char(name) or _has_bad_index_char(status) or _has_bad_index_char(task_id)):
+        return None
+    verdict = record.get("verdict_record")
+    if isinstance(verdict, dict) and (verdict.get("state") == "pending" or verdict.get("told") is None):
+        return None
+    pr = record.get("pr")
+    if pr is not None and type(pr) is not int:
+        return None
+    values = [name, stat_sig, status, task_id, "" if pr is None else str(pr)]
+    for key in _TASK_INDEX_OPTIONAL_STR_FIELDS:
+        raw = record.get(key)
+        if raw is None:
+            values.append("")
+        elif isinstance(raw, str) and raw and not _has_bad_index_char(raw):
+            values.append(raw)
+        else:
+            return None
+    return "\t".join(values) + "\n"
+
+
+def _decode_task_index_rest(name: str, status: str, rest: str) -> TaskIndexRow | None:
+    parts = rest.rstrip("\n").split("\t")
+    if len(parts) != 13:
+        return None
+    pr_text = parts[1]
+    if pr_text:
+        try:
+            pr: int | None = int(pr_text)
+        except ValueError:
+            return None
+    else:
+        pr = None
+    return TaskIndexRow(
+        name=name,
+        status=status,
+        task_id=parts[0],
+        pr=pr,
+        mode=parts[2],
+        repo=parts[3],
+        repository=parts[4],
+        repository_id=parts[5],
+        worktree_branch=parts[6],
+        publish_branch=parts[7],
+        pinned_head=parts[8],
+        started_at=parts[9],
+        finished_at=parts[10],
+        agent=parts[11],
+        worktree_path=parts[12],
+    )
+
+
+def _open_index_reader(path: Path) -> Any | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        stream = os.fdopen(fd, "r", encoding="utf-8", buffering=1 << 16)
+    except OSError:
+        with suppress(OSError):
+            os.close(fd)
+        return None
+    try:
+        if stream.readline() != _TASK_INDEX_HEADER + "\n":
+            stream.close()
+            return None
+    except (OSError, UnicodeDecodeError):
+        stream.close()
+        return None
+    return stream
+
+
+def _open_index_tmp(path: Path) -> tuple[Path, Any] | tuple[None, None]:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None, None
+    try:
+        stream = os.fdopen(fd, "w", encoding="utf-8", buffering=1 << 16)
+        stream.write(_TASK_INDEX_HEADER + "\n")
+    except OSError:
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            os.unlink(tmp)
+        return None, None
+    return tmp, stream
+
+
+def _merge_write_task_index(path: Path, updates: dict[str, str | None]) -> None:
+    """Stream-merge ``updates`` into the sorted on-disk index; best-effort, never fails a scan."""
+    tmp, writer = _open_index_tmp(path)
+    if tmp is None or writer is None:
+        return
+    reader = _open_index_reader(path)
+    if reader is None:
+        writer.close()
+        with suppress(OSError):
+            os.unlink(tmp)
+        return
+    pending = sorted(updates.items())
+    idx = 0
+    total = len(pending)
+    try:
+        with reader, writer:
+            for line in reader:
+                old_name = line.partition("\t")[0]
+                while idx < total and pending[idx][0] < old_name:
+                    new_line = pending[idx][1]
+                    if new_line is not None:
+                        writer.write(new_line)
+                    idx += 1
+                if idx < total and pending[idx][0] == old_name:
+                    new_line = pending[idx][1]
+                    if new_line is not None:
+                        writer.write(new_line)
+                    idx += 1
+                else:
+                    writer.write(line)
+            while idx < total:
+                new_line = pending[idx][1]
+                if new_line is not None:
+                    writer.write(new_line)
+                idx += 1
+        os.replace(tmp, path)
+    except (OSError, UnicodeDecodeError):
+        with suppress(OSError):
+            os.unlink(tmp)
+
+
+class _IndexCursor:
+    """Streaming cursor over one sorted task-index TSV file."""
+
+    __slots__ = ("_stream", "corrupt", "line", "name", "prev", "rest", "sig", "status")
+
+    def __init__(self, stream: Any | None) -> None:
+        self._stream = stream
+        self.corrupt = False
+        self.prev = ""
+        self.line = self.name = self.sig = self.status = self.rest = ""
+        if stream is not None:
+            self.advance()
+
+    def advance(self) -> None:
+        if self._stream is None:
+            self.line = self.name = self.sig = self.status = self.rest = ""
+            return
+        try:
+            raw_line = self._stream.readline()
+        except (OSError, UnicodeDecodeError):
+            self._fail()
+            return
+        if not raw_line:
+            self.line = self.name = self.sig = self.status = self.rest = ""
+            return
+        parts = raw_line.split("\t", 3)
+        if len(parts) != 4 or not parts[0] or (self.prev and parts[0] <= self.prev):
+            self._fail()
+            return
+        self.prev = parts[0]
+        self.line = raw_line
+        self.name, self.sig, self.status, self.rest = parts
+
+    def skip_before(self, target: str, updates: dict[str, str | None] | None) -> None:
+        while self.name and self.name < target:
+            if updates is not None:
+                updates[self.name] = None
+            self.advance()
+
+    def _fail(self) -> None:
+        self.corrupt = True
+        self.close()
+
+    def close(self) -> None:
+        if self._stream is not None:
+            with suppress(OSError):
+                self._stream.close()
+            self._stream = None
+        self.line = self.name = self.sig = self.status = self.rest = ""
+
+
+def iter_indexed_task_records(
+    tasks_dir: Path,
+    *,
+    include_archive: bool,
+    strict: bool,
+    status: str | None = None,
+    statuses: frozenset[str] | None = None,
+    match_index: Callable[[TaskIndexRow], bool] | None = None,
+    not_before: float | None = None,
+    on_error: Callable[[Path, OSError], None] | None = None,
+    parse_record: Callable[[Path, bytes], dict[str, Any] | None] = parse_task_record,
+) -> Generator[tuple[Path, dict[str, Any]]]:
+    """Stream task records matching index filters via a stat-validated sorted merge-join.
+
+    Every entry in each scanned directory is enumerated and ``lstat``ed on every call. An
+    indexed regular file is skipped only when its full ``(dev, ino, ctime_ns, mtime_ns, size)``
+    matches the sorted index, it predates the settle guard, and the index filter excludes it.
+    Missing, stale, corrupt, non-regular, symlinked, active, foreign, misnamed, or damaged
+    entries always read and validate from disk.
+    """
+    global _SCAN_DEPTH
+    with _FOREIGN_LOCK:
+        _SCAN_DEPTH += 1
+    relocated: set[Path] = set()
+    now_s = time.time()
+    now_ns = time.time_ns()
+    settle_cutoff = now_s - _TASK_INDEX_SETTLE_S
+    directories = [(tasks_dir, False)]
+    if include_archive:
+        directories.append((tasks_dir / ARCHIVE_DIR_NAME, True))
+    is_reg = stat.S_ISREG
+    is_lnk = stat.S_ISLNK
+    stat_fn = os.stat
+    try:
+        for directory, is_archive in directories:
+            try:
+                with os.scandir(directory) as entries:
+                    names = [
+                        name
+                        for entry in entries
+                        if (name := entry.name)[-5:] == ".json" and not name.endswith(_JSON_SIDECAR_SUFFIXES)
+                    ]
+                names.sort()
+            except OSError as exc:
+                if on_error is not None and not (is_archive and isinstance(exc, FileNotFoundError)):
+                    on_error(directory, exc)
+                continue
+            try:
+                dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            except OSError as exc:
+                if on_error is not None and not (is_archive and isinstance(exc, FileNotFoundError)):
+                    on_error(directory, exc)
+                continue
+            use_index = len(names) >= _TASK_INDEX_MIN_FILES
+            can_write = use_index and not_before is None
+            index_path = _task_index_path(tasks_dir, is_archive=is_archive) if use_index else None
+            reader = _open_index_reader(index_path) if index_path is not None else None
+            had_valid_index = reader is not None
+            cursor = _IndexCursor(reader)
+            cold_tmp: Path | None = None
+            cold_writer: Any | None = None
+            cold_rows = 0
+            if can_write and not had_valid_index and index_path is not None:
+                cold_tmp, cold_writer = _open_index_tmp(index_path)
+            updates: dict[str, str | None] = {}
+            write_updates = updates if can_write else None
+            completed = False
+            try:
+                for name in names:
+                    if relocated and (directory / name) in relocated:
+                        continue
+                    try:
+                        st = stat_fn(name, dir_fd=dfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        cursor.skip_before(name, write_updates)
+                        if cursor.name == name:
+                            if can_write:
+                                updates[name] = None
+                            cursor.advance()
+                        continue
+                    except OSError as exc:
+                        if on_error is not None:
+                            on_error(directory / name, exc)
+                        continue
+                    mode = st.st_mode
+                    is_symlink = is_lnk(mode)
+                    if is_symlink:
+                        listed = directory / name
+                        try:
+                            target_st = stat_fn(name, dir_fd=dfd, follow_symlinks=True)
+                        except FileNotFoundError:
+                            if on_error is not None:
+                                on_error(listed, OSError(errno.EINVAL, "not a regular file", str(listed)))
+                            continue
+                        except OSError as exc:
+                            if on_error is not None:
+                                on_error(listed, exc)
+                            continue
+                        if not is_reg(target_st.st_mode):
+                            if on_error is not None:
+                                on_error(listed, OSError(errno.EINVAL, "not a regular file", str(listed)))
+                            continue
+                        observed_st = target_st
+                    elif not is_reg(mode):
+                        if on_error is not None:
+                            listed = directory / name
+                            on_error(listed, OSError(errno.EINVAL, "not a regular file", str(listed)))
+                        continue
+                    else:
+                        observed_st = st
+
+                    if not_before is not None and not is_symlink:
+                        written = st.st_mtime if is_archive else st.st_ctime
+                        if written < not_before:
+                            continue
+
+                    old_line: str | None = None
+                    sig = ""
+                    if use_index and not is_symlink:
+                        cursor.skip_before(name, write_updates)
+                        sig = f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
+                        if cursor.name == name:
+                            old_line = cursor.line
+                            matched_sig = (
+                                cursor.sig == sig
+                                and cursor.status not in _TASK_INDEX_ACTIVE
+                                and st.st_mtime < settle_cutoff
+                                and st.st_ctime_ns <= now_ns
+                            )
+                            hit_status = cursor.status
+                            hit_rest = cursor.rest
+                            cursor.advance()
+                            if matched_sig:
+                                if status is not None and hit_status != status:
+                                    continue
+                                if statuses is not None and hit_status not in statuses:
+                                    continue
+                                if match_index is not None:
+                                    row = _decode_task_index_rest(name, hit_status, hit_rest)
+                                    if row is not None and not match_index(row):
+                                        continue
+
+                    listed = directory / name
+                    try:
+                        path, raw, opened_st = read_task_record_bytes_with_stat(
+                            listed, tasks_dir=tasks_dir, observed=observed_st,
+                        )
+                        if path != listed:
+                            relocated.add(path)
+                            if not include_archive:
+                                continue
+                        record = parse_record(path, raw)
+                        if record is None or "task_id" not in record:
+                            if can_write and old_line is not None:
+                                updates[name] = None
+                            continue
+                    except TaskIdentityMismatch as exc:
+                        if can_write and old_line is not None:
+                            updates[name] = None
+                        if strict and not is_identical_copy(exc):
+                            raise ValueError(
+                                f"unreadable task record {exc.path}; review attempt reuse cannot be excluded; "
+                                f"{misnamed_record_refusal(exc.path)}"
+                            ) from None
+                        continue
+                    except (OSError, ValueError):
+                        if can_write and old_line is not None:
+                            updates[name] = None
+                        if strict:
+                            raise ValueError(
+                                f"unreadable task record {listed}; review attempt reuse cannot be excluded"
+                            ) from None
+                        continue
+
+                    if (can_write and not is_symlink and path == listed
+                            and is_reg(opened_st.st_mode)
+                            and opened_st.st_mtime < settle_cutoff
+                            and opened_st.st_ctime_ns <= now_ns
+                            and _stat_sig(opened_st) == sig):
+                        encoded = _encode_task_index_row(name, sig, record)
+                        if had_valid_index:
+                            if encoded != old_line:
+                                updates[name] = encoded
+                        elif cold_writer is not None and encoded is not None:
+                            try:
+                                cold_writer.write(encoded)
+                                cold_rows += 1
+                            except OSError:
+                                with suppress(OSError):
+                                    cold_writer.close()
+                                cold_writer = None
+                    elif can_write and old_line is not None:
+                        updates[name] = None
+
+                    yield path, record
+                completed = True
+            finally:
+                os.close(dfd)
+                if completed:
+                    while cursor.name:
+                        if can_write:
+                            updates[cursor.name] = None
+                        cursor.advance()
+                cursor.close()
+                if cold_writer is not None:
+                    try:
+                        cold_writer.close()
+                        if completed and cold_rows > 0 and index_path is not None and cold_tmp is not None:
+                            os.replace(cold_tmp, index_path)
+                            cold_tmp = None
+                    except OSError:
+                        pass
+                if cold_tmp is not None:
+                    with suppress(OSError):
+                        os.unlink(cold_tmp)
+                if completed and can_write and had_valid_index and index_path is not None:
+                    if cursor.corrupt:
+                        with suppress(OSError):
+                            os.unlink(index_path)
+                    elif updates:
+                        _merge_write_task_index(index_path, updates)
+    finally:
+        with _FOREIGN_LOCK:
+            _SCAN_DEPTH -= 1
+        _flush_foreign_reports()
 
 
 def read_listed_task_record(path: Path, *, tasks_dir: Path | None = None) -> dict[str, Any] | None:

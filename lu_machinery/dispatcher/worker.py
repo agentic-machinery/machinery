@@ -3171,10 +3171,11 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     run, and with the new task's ID the host binding refuses the view (#3193), so on a bound host they end at this
     boundary. Without a binding the view is this process's task store too, so the supervisor keeps it.
     """
+    from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
     from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
-    env = canonical_host_roots({name: value for name, value in os.environ.items()
+    env = canonical_host_roots({name: value for name, value in without_parent_claude_login(os.environ).items()
                                 if name not in (emit.TRACEPARENT_ENV, "PYTHONPATH", "BASH_ENV", "LU_COMMAND_SHELL")})
     if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
         for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
@@ -3217,7 +3218,13 @@ def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
 
 
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
-    admitted: Invocation = admission.claude_launch(spec, invocation)
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+
+    admitted: Invocation
+    if spec.agent == "claude" and spec.mode == "workspace-write" and spec.claude_account in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
+        admitted = admission.claude_launch(spec, invocation, pin_access=True)
+    else:
+        admitted = admission.claude_launch(spec, invocation)
     if spec.agent == "claude" and spec.claude_account not in (None, "a"):
         from lu_machinery.agent_runtime.attempt_boundary import claude_account_auth_receipt
 
@@ -3841,20 +3848,24 @@ def _apply_placed_worktree_disposition(record: dict) -> None:
         record["worktree_disposition_reason"] = "unknown"
 
 
+def _claude_retry(spec: TaskSpec, parsed: ParsedResult, code: int, stdout: str, stderr: str) -> bool:
+    """Only before the first work, on the same subscription. A guard refusal never ran Claude."""
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS, SECOND_CLAUDE_ACCOUNT
+
+    if spec.agent != "claude" or spec.claude_account not in (None, *CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS):
+        return False
+    return (getattr(parsed, "retry_login", False) is True or (
+        code == CLAUDE_LAUNCH_GUARD_EXIT and not stdout and spec.claude_account == SECOND_CLAUDE_ACCOUNT
+        and stderr.splitlines()[-1:] == ["CLAUDE_ACCOUNT_REFUSED: claude_account_settings_changed"]
+    ))
+
+
 def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict,
                             child: placement.RemoteChild, stdout: Path, stderr: Path, schema) -> None:
     n = child.n
     output = run.imported_output(n, "stdout") or b""
     errors = run.imported_output(n, "stderr") or b""
     final = run.imported_output(n, "final")
-    if spec.mode == "read-only" and spec.agent == "claude" and providers.is_ukrainian_content_task(spec.options):
-        # The recorder replays the relay capture, including results too large for Claude's own stream.
-        capture = run.imported_output(n, placement.SOURCES_BLOB)
-        sources = run.read()["launches"][str(n)]["boundary"].get("sources")
-        if capture is None or not isinstance(sources, dict) or store.digest(capture) != sources.get("capture_sha256"):
-            raise placement.PlacementImportRefused("sources_capture_mismatch")
-        destination = write_boundary.sources_capture_path(spec.final_file.parent, spec.task_id, record["run_nonce"])
-        agy_sandbox._write_private(destination, capture)
     stdout.write_bytes(output)
     code = child.returncode
     assert code is not None
@@ -3881,7 +3892,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         record["step_usage"] = list(parsed.step_usage)
 
     def failure(message: str | None) -> str | None:
-        if not tail or (message and tail in message):
+        if not tail or (message and tail in message) or hasattr(parsed, "retry_login"):
             return message
         # These exact diagnostics drive timeout telemetry. Stderr remains available in the log.
         if message == f"grok: {PROVIDER_RETRY_DEADLINE_TIMEOUT}":
@@ -3920,6 +3931,18 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if placed_peak_bytes is not None:
         record["worker_memory_peak_bytes"] = placed_peak_bytes
 
+    if (spec.agent == "claude" and n == 1 and not placed_oom_kill and not final
+            and _claude_retry(spec, parsed, code, output.decode(errors="replace"), error_text)):
+        record["claude_login_retry"] = True
+        return
+    if spec.mode == "read-only" and spec.agent == "claude" and providers.is_ukrainian_content_task(spec.options):
+        # The recorder replays the relay capture, including results too large for Claude's own stream.
+        capture = run.imported_output(n, placement.SOURCES_BLOB)
+        sources = run.read()["launches"][str(n)]["boundary"].get("sources")
+        if capture is None or not isinstance(sources, dict) or store.digest(capture) != sources.get("capture_sha256"):
+            raise placement.PlacementImportRefused("sources_capture_mismatch")
+        destination = write_boundary.sources_capture_path(spec.final_file.parent, spec.task_id, record["run_nonce"])
+        agy_sandbox._write_private(destination, capture)
     if code == 124:
         if placed_oom_kill > 0:
             _apply_oom_attribution(
@@ -4104,22 +4127,36 @@ def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, reco
             if cancelled():
                 raise _Cancelled()
 
-        unit = placement.unit_name(run.read()["h"], remote.n)
-        # The peer observes its own initial response and silence. Main only sees output at the seal barrier.
-        context_check = None
-        context_interval = 15.0
-        if "orchestrator" in record:
-            from lu_machinery.orchestration import coordinator_handoff
+        started, remaining = time.monotonic(), hard_timeout
+        while remote is not None:
+            unit = placement.unit_name(run.read()["h"], remote.n)
+            # The peer observes its own initial response and silence. Main only sees output at the seal barrier.
+            context_check = None
+            context_interval = 15.0
+            if "orchestrator" in record:
+                from lu_machinery.orchestration import coordinator_handoff
 
-            context_check = partial(_turn_context_check, spec.task_id, record["run_nonce"], [unit], None)
-            context_interval = coordinator_handoff.WATCHDOG_CONTEXT_CHECK_INTERVAL_S
-        communicate(remote, Invocation([unit], None, {}, None), stdout, hard_timeout, 0, 0, checkpoint=checkpoint,
-                    on_context_check=context_check, context_check_interval_s=context_interval)
-        if cancelled() or run.cancel_marked():
-            if not run.cancel_marked():
-                run.cancel(record["run_nonce"])
-            return
-        _settle_placed_provider(run, spec, record, remote, stdout, stderr, schema)
+                context_check = partial(_turn_context_check, spec.task_id, record["run_nonce"], [unit], None)
+                context_interval = coordinator_handoff.WATCHDOG_CONTEXT_CHECK_INTERVAL_S
+            communicate(remote, Invocation([unit], None, {}, None), stdout, remaining, 0, 0, checkpoint=checkpoint,
+                        on_context_check=context_check, context_check_interval_s=context_interval)
+            if cancelled() or run.cancel_marked():
+                if not run.cancel_marked():
+                    run.cancel(record["run_nonce"])
+                return
+            _settle_placed_provider(run, spec, record, remote, stdout, stderr, schema)
+            if remote.n != 1 or not record.get("claude_login_retry"):
+                return
+            # Import verified the first launch's seal and boundary. Start a distinct numbered launch
+            # on this peer so it rebuilds admission and gets a new projection of the current login.
+            if hard_timeout > 0:
+                remaining = hard_timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    run.abandon("timeout", "placed provider deadline exceeded")
+                    return
+            checkpoint()
+            store.replace(record, path, require_existing=True)
+            remote = run.start(2, placement.inputs_digest(blobs))
     except (placement.HandsUnreachable, placement.HandsReplyLost):
         placement.quarantine(path.parent, run.hands.server)
         run.fail("placement_unreachable")
@@ -4346,7 +4383,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     stdout_path, stderr_path = store.name_stream_logs(record, path)
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
-        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))):
+        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))) or _client_cancel_marked():
             cancel_requested = True  # only ever set: a signal may set it during the look
         checkpoint()
         try:
@@ -4466,6 +4503,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         record["runtime_input_sha256"] = hashlib.sha256(invocation.stdin or b"").hexdigest()
         pending_conversation = None
         pending_correction = None
+        login_retry = False
         correction_launches = 0
         locked = None
         continuations = 0
@@ -4521,12 +4559,27 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
 
         while True:
             correcting = pending_correction is not None
-            if pending_conversation or correcting:
+            if login_retry:
+                try:
+                    invocation = _admit_invocation(spec, _build_invocation(spec), record)
+                    if spec.mode == "read-only" and (refusal := providers.read_only_refusal(spec.agent, invocation.env)):
+                        status, error = "failed", refusal
+                        return
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    status, error = "failed", str(exc) if isinstance(exc, ValueError) and str(exc).startswith(
+                        "CLAUDE_ACCOUNT_REFUSED:") else _provider_setup_refused(exc)
+                    return
+            elif pending_conversation or correcting:
                 try:
                     if pending_conversation:
                         invocation = _build_invocation(spec, conversation=pending_conversation)
                     else:
                         invocation = _build_invocation(spec, launch_prompt=pending_correction)
+                        if spec.agent == "claude":
+                            invocation = _admit_invocation(spec, invocation, record)
+                            if spec.mode == "read-only" and (refusal := providers.read_only_refusal(spec.agent, invocation.env)):
+                                status, error = "failed", refusal
+                                return
                         pending_correction = None
                 except CodexAccountRefused as exc:
                     status, error = "failed", str(exc)
@@ -4538,14 +4591,17 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # spends what remains of that same deadline, and a spent deadline does not
             # become the unlimited timeout a zero means.
             launch_hard = hard_timeout
-            if (pending_conversation or correcting) and hard_timeout > 0:
+            if (pending_conversation or correcting or login_retry) and hard_timeout > 0:
                 launch_hard = max(0.0, hard_timeout - (time.monotonic() - started))
                 if launch_hard <= 0 and parsed is not None:
+                    if login_retry:
+                        status, error = "timeout", parsed.error or "Claude login retry deadline exceeded"
+                        return
                     if pending_conversation:
                         parsed = _agy_unfinished(parsed)
                     text = parsed.text
                     break
-            if (pending_conversation or correcting) and (record.get("admission") or {}).get("pacing"):
+            if (pending_conversation or correcting or login_retry) and (record.get("admission") or {}).get("pacing"):
                 from lu_machinery.dispatcher.host_admission import pace_decision
 
                 retry = pace_decision(spec, record, review=admission.review_typed(record), retry=True)
@@ -4563,7 +4619,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     home = invocation.env.get("CODEX_HOME") or default_codex_home(invocation.env)
                     rollout_home = (spec.worktree / home).resolve()
             with tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("wb") as out, stderr_path.open(
-                "wb" if pending_conversation else "ab"
+                "wb" if pending_conversation or login_retry else "ab"
             ) as err:
                 stdin.write(invocation.stdin or b"")
                 stdin.seek(0)
@@ -4687,6 +4743,16 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if observe_agy_model_request is not None:
                 parse_options["observe_model_request"] = observe_agy_model_request
             parsed = provider.parse(stdout, stderr, exit_code, final_text, **parse_options)
+            if (not record.get("claude_login_retry") and not correction_launches and not lingered and not final_text
+                    and _claude_retry(spec, parsed, exit_code, stdout, stderr)):
+                if _in_boundary(spec):
+                    _, refusal = write_boundary.verify(path, spec.task_id, spec.mode)
+                    if refusal:
+                        status, error = "failed", refusal
+                        return
+                record["claude_login_retry"] = login_retry = True
+                continue
+            login_retry = False
             _record_provider_findings(record, parsed)
             text, usage, step_usage, sources_calls = (
                 parsed.text, parsed.usage, parsed.step_usage, parsed.sources_mcp_call_count,
@@ -5370,20 +5436,32 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
         time.sleep(max(0.0, sleep_s))
 
 
-def _mark_client_cancel(task_id: str, run_nonce: str) -> None:
-    """Persist an explicit per-run client-cancellation marker before signalling SIGTERM."""
+def _mark_client_cancel(task_id: str, run_nonce: str) -> dict | None:
+    """Mark the run before signalling and return its state at the mark, serialized with PID publication."""
     path = store.record_path(task_id)
     with store.task_state_lock(path):
         current = store.read(task_id, run_nonce, missing_ok=True)
         if isinstance(current, dict) and current.get("status") in store.ACTIVE:
             current[store.CLIENT_CANCEL_NONCE_KEY] = run_nonce
             store.replace(current, path, require_existing=True)
+        return current
 
 
 def cancel(task_id: str, nonce: str | None = None) -> dict:
+    from lu_machinery.orchestration.dispatch_admission import is_admission_hold_record
+
     record = _observe(store.read(task_id, nonce))
     if record.get("schema_version") != 2:
         raise ValueError("legacy task cancellation belongs to its original supervisor")
+    if record["status"] in store.ACTIVE and is_admission_hold_record(record):
+        # Serialize with PID publication. The store carries this mark across both the prompt
+        # and supervisor writes. Never signal the dispatcher, which still owns setup and cleanup.
+        current = _mark_client_cancel(task_id, record["run_nonce"])
+        if current is None:
+            raise ValueError("task not found")
+        if is_admission_hold_record(current):
+            return current
+        record = current
     if record["status"] in store.ACTIVE:
         if _placed_server(record):
             path = store.record_path(task_id)

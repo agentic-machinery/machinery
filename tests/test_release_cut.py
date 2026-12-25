@@ -7644,3 +7644,205 @@ def test_a_wheel_that_stops_running_workers_stops_the_cut(tmp_path):
         cut.resources(candidate)
     assert calls[-1][0] == str(candidate) and "-I" in calls[-1]
     assert cut.step == "release switch"
+
+
+def test_scratch_env_strips_agent_shims_so_product_git_push_succeeds_from_agent_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3066): scratch_env inherits agent shim directories on PATH so product tests fail local git pushes under an empty scratch HOME."""
+    work = tmp_path / "work"
+    (work / "home").mkdir(parents=True)
+    (work / "tmp").mkdir(parents=True)
+
+    agent_shims = tmp_path / "lu_machinery" / "agent_runtime" / "shims"
+    product_shims = tmp_path / "scripts" / "agent_runtime" / "shims"
+    npm_shims = tmp_path / "lu_machinery" / "dispatcher" / "npm_shims"
+    linked_shims = tmp_path / "linked-shims"
+    tools_bin = tmp_path / "tools" / "bin"
+    for directory in (agent_shims, product_shims, npm_shims, tools_bin):
+        directory.mkdir(parents=True)
+    linked_shims.symlink_to(agent_shims)
+
+    guard_git = agent_shims / "git"
+    guard_git.write_text(
+        "#!/bin/sh\n"
+        "echo 'private matcher or rules unavailable/incompatible; write refused' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    guard_git.chmod(0o755)
+    guard_npm = npm_shims / "npm"
+    guard_npm.write_text("#!/bin/sh\necho 'npm shim refused' >&2\nexit 1\n", encoding="utf-8")
+    guard_npm.chmod(0o755)
+
+    # Prepare the throwaway repo with the real git before placing the failing shim on PATH.
+    seed = tmp_path / "throwaway-seed"
+    _init_repo(seed)
+    bare = tmp_path / "throwaway.git"
+    clone = tmp_path / "throwaway-clone"
+    _bare_checkout(seed, bare, clone)
+    _git(
+        clone,
+        "-c", "user.name=Release Cut",
+        "-c", "user.email=release-cut@example.invalid",
+        "-c", "core.hooksPath=/dev/null",
+        "commit", "--quiet", "--allow-empty", "-m", "probe",
+    )
+    expected_head = _git(clone, "rev-parse", "HEAD")
+
+    real_git_dir = str(Path(git_module.GIT_BINARY).resolve().parent)
+    caller_path = os.pathsep.join([
+        str(agent_shims),
+        str(npm_shims),
+        str(product_shims),
+        str(linked_shims),
+        str(tools_bin),
+        "",
+        real_git_dir,
+        "/usr/bin",
+        "/bin",
+    ])
+    monkeypatch.setenv("PATH", caller_path)
+
+    cut = Cut(
+        work=work, dry_run=True, machinery_remote="unused", product_remote="unused",
+        machinery_repo=REPO, product_repo="example/product", host_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+
+    scratch = cut.scratch_env()
+    scratch_entries = scratch["PATH"].split(os.pathsep)
+    for forbidden in (str(agent_shims), str(npm_shims), str(product_shims), str(linked_shims), ""):
+        assert forbidden not in scratch_entries
+    assert scratch_entries[:2] == [str(tools_bin), real_git_dir]
+
+    # End-to-end proof: local throwaway repo push (as in learn-ukrainian's remote_branch_cleanup tests)
+    # succeeds under scratch_env (real git), while the same push under cut.env() hits the agent shim guard.
+    pushed_scratch = subprocess.run(
+        ["git", "-C", str(clone), "push", "origin", "HEAD:refs/heads/probe-scratch"],
+        env=scratch, capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert pushed_scratch.returncode == 0, pushed_scratch.stderr
+    pushed_ref = subprocess.run(
+        [git_module.GIT_BINARY, "-C", str(bare), "rev-parse", "refs/heads/probe-scratch"],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+    assert pushed_ref == expected_head
+
+    pushed_caller = subprocess.run(
+        ["git", "-C", str(clone), "push", "origin", "HEAD:refs/heads/probe-caller"],
+        env=cut.env(), capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert pushed_caller.returncode == 1
+    assert "private matcher or rules unavailable/incompatible; write refused" in pushed_caller.stderr
+
+    # Fallback when PATH holds only shim directories or is unset.
+    monkeypatch.setenv("PATH", os.pathsep.join([str(agent_shims), str(npm_shims)]))
+    assert cut.scratch_env()["PATH"] == "/usr/bin:/bin"
+    monkeypatch.delenv("PATH", raising=False)
+    assert cut.scratch_env()["PATH"] == "/usr/bin:/bin"
+
+
+def test_publishing_commands_keep_agent_shims_on_path_when_scratch_env_strips_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3066): stripping shims globally removes agent publication guards from tag push, release publish, PR creation, promotion, or review comments."""
+    work = tmp_path / "work"
+    (work / "home").mkdir(parents=True)
+    (work / "tmp").mkdir(parents=True)
+    (work / "published").mkdir(parents=True)
+
+    agent_shims = tmp_path / "lu_machinery" / "agent_runtime" / "shims"
+    npm_shims = tmp_path / "lu_machinery" / "dispatcher" / "npm_shims"
+    agent_shims.mkdir(parents=True)
+    npm_shims.mkdir(parents=True)
+    real_git_dir = str(Path(git_module.GIT_BINARY).resolve().parent)
+    caller_path = os.pathsep.join([str(agent_shims), str(npm_shims), real_git_dir, "/usr/bin", "/bin"])
+    monkeypatch.setenv("PATH", caller_path)
+
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote=str(tmp_path / "machinery.git"),
+        product_remote=str(tmp_path / "product.git"), machinery_repo=REPO,
+        product_repo="learn-ukrainian/learn-ukrainian", host_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="claude/claude-opus-5-6",
+        version="0.1.152", previous="0.1.151", baseline="0.1.151", head=HEAD,
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+    )
+    cut.publisher_python = Path(sys.executable)
+
+    # 1. Direct env(), publisher_invocation() (installed and source), and review comment/verdict module invocations keep both shims.
+    for env_dict in (
+        cut.env(),
+        cut.publisher_invocation("release-create")[1],
+        cut.publisher_invocation("pr-create")[1],
+        cut.publisher_invocation("pr-comment")[1],
+        cut._module_invocation("lu_machinery.review.record_cf_verdict")[1],
+    ):
+        entries = env_dict["PATH"].split(os.pathsep)
+        assert entries[:2] == [str(agent_shims), str(npm_shims)]
+
+    cut.publisher_python = None
+    assert cut.publisher_invocation("pr-create")[1]["PATH"].split(os.pathsep)[:2] == [str(agent_shims), str(npm_shims)]
+    cut.publisher_python = Path(sys.executable)
+
+    # 2. Live cut.publish() and cut.promote() hand subprocess.run an env whose PATH still starts with the agent shims.
+    dist = work / "dist"
+    dist.mkdir()
+    wheel = dist / "lu_machinery-0.1.152-py3-none-any.whl"
+    sdist = dist / "lu_machinery-0.1.152.tar.gz"
+    wheel.write_bytes(b"wheel")
+    sdist.write_bytes(b"sdist")
+    sums = dist / "SHA256SUMS"
+    sums.write_text(f"{release_cut.sha256(wheel)}  {wheel.name}\n{release_cut.sha256(sdist)}  {sdist.name}\n", encoding="utf-8")
+    files = {"wheel": wheel, "sdist": sdist, "sums": sums}
+    cut.adopt_pr = 42
+
+    seen_publish_paths: list[tuple[list[str], str]] = []
+
+    def fake_subprocess_run(command, *, cwd=None, env=None, **kwargs):
+        argv = [str(part) for part in command]
+        seen_publish_paths.append((argv, (env or {}).get("PATH", "")))
+        if argv[:3] == ["gh", "release", "download"]:
+            dest = Path(argv[argv.index("-D") + 1])
+            dest.mkdir(parents=True, exist_ok=True)
+            for path in files.values():
+                shutil.copy2(path, dest / path.name)
+        elif argv[:2] == ["gh", "api"] and argv[-1] == ".tag_name":
+            return subprocess.CompletedProcess(argv, 0, "v0.1.152\n", "")
+        elif "lu_machinery.publish" in argv and "pr-create" in argv:
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/learn-ukrainian/learn-ukrainian/pull/42\n", "")
+        elif argv[:1] == ["git"] and "rev-parse" in argv:
+            return subprocess.CompletedProcess(argv, 0, f"{HEAD}\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(cut, "_dispatch_cut_pr_review", lambda **_k: None)
+    monkeypatch.setattr(cut, "update_adopt_inputs", lambda _p: None)
+    monkeypatch.setattr(cut, "release_duplicate_conflicts", lambda *_a: [])
+    monkeypatch.setattr(cut, "_record_cut_pr_custody", lambda **_k: None)
+
+    cut.publish(files, "### Fixed\n\n- Keep clean test PATH\n")
+    product = work / "product"
+    product.mkdir()
+    cut.open_adopt_pr(product, prepared_snapshot=None)
+    cut.promote("### Fixed\n\n- Keep clean test PATH\n")
+
+    publish_verbs = [
+        ("git-tag", lambda argv: argv[0] == "git" and "tag" in argv),
+        ("git-push-tag", lambda argv: argv[0] == "git" and "push" in argv and "refs/tags/v0.1.152" in argv),
+        ("release-create", lambda argv: "lu_machinery.publish" in argv and "release-create" in argv),
+        ("git-push-adopt", lambda argv: argv[0] == "git" and "push" in argv and "HEAD:refs/heads/release/lu-machinery-0.1.152" in argv),
+        ("pr-create", lambda argv: "lu_machinery.publish" in argv and "pr-create" in argv),
+        ("release-edit", lambda argv: "lu_machinery.publish" in argv and "release-edit" in argv),
+        ("pr-ready", lambda argv: "lu_machinery.publish" in argv and "pr-ready" in argv),
+    ]
+    for label, matcher in publish_verbs:
+        matched = [path for argv, path in seen_publish_paths if matcher(argv)]
+        assert matched, f"expected {label} invocation"
+        for path in matched:
+            assert path.split(os.pathsep)[:2] == [str(agent_shims), str(npm_shims)], label
+
+    # 3. Contrast: scratch_env() invoked under the exact same PATH strips both shim directories.
+    scratch_entries = cut.scratch_env()["PATH"].split(os.pathsep)
+    assert str(agent_shims) not in scratch_entries
+    assert str(npm_shims) not in scratch_entries

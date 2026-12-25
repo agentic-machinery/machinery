@@ -573,3 +573,340 @@ def test_foreign_filename_cannot_inject_log_lines(tmp_path, caplog):
     notes = [record for record in caplog.records[before:] if "NON_RECORD_FILE" in record.getMessage()]
     assert len(notes) == 1
     assert notes[0].getMessage().startswith("NON_RECORD_FILE: 1 non-record file, 1 unexpected; examples: ")
+
+
+def test_indexed_queries_match_full_scan_on_30k_records_with_damage_misnames_and_moves(tmp_path, monkeypatch):
+    """Defect class: stat-validated task-store index disagrees with a full scan on 30,000 records,
+    conceals damaged or misnamed files, or mishandles mid-read archive moves."""
+    from lu_machinery.dispatcher import store as dispatch_store
+    from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    tasks = tmp_path / "tasks"
+    archive = tasks / "archive"
+    archive.mkdir(parents=True)
+    monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks)
+
+    repo = "agentic-machinery/machinery"
+    head_oid = "a" * 40
+    old_ts = (1700000000, 1700000000)
+
+    special: dict[int, dict[str, object]] = {
+        0: {"status": "running", "pid": os.getpid(), "started_at": "2026-12-25T16:00:00Z"},
+        1: {"status": "spawning", "pid": None, "started_at": "2026-12-25T16:00:00Z"},
+        2: {"status": "waiting", "finished_at": None},
+        3: {"status": "failed", "finished_at": "2026-10-10T00:05:00Z"},
+        4: {"status": "crashed", "finished_at": "2026-10-10T00:05:00Z"},
+        5: {"status": "rate_limited", "finished_at": "2026-10-10T00:05:00Z"},
+        6: {"status": "timeout", "finished_at": "2026-10-10T00:05:00Z"},
+        7: {"status": "cancelled", "finished_at": "2026-10-10T00:05:00Z"},
+        8: {"status": "no_deliverable", "finished_at": "2026-10-10T00:05:00Z"},
+        9: {"status": "failed", "pr": 42, "pinned_head": head_oid, "mode": "read-only"},
+        10: {"status": "done", "worktree_branch": "codex/open-pr", "publish_branch": "codex/open-pr"},
+    }
+    # Fast direct JSON generation for 30,000 small records covering all statuses.
+    common_tail = (
+        ',"schema_version":2,"agent":"codex","mode":"workspace-write","repo":"machinery",'
+        f'"repository":"{repo}","repository_id":"{repo}","run_nonce":"{"1" * 32}",'
+        '"started_at":"2026-10-10T00:00:00Z","finished_at":"2026-10-10T00:05:00Z"}'
+    )
+    for i in range(30000):
+        name = f"task-{i:05}"
+        path = tasks / f"{name}.json"
+        if i in special:
+            row = {
+                "task_id": name,
+                "schema_version": 2,
+                "agent": "codex",
+                "mode": "workspace-write",
+                "repo": "machinery",
+                "repository": repo,
+                "repository_id": repo,
+                "worktree_branch": f"codex/{name}",
+                "run_nonce": "1" * 32,
+                "started_at": "2026-10-10T00:00:00Z",
+                "finished_at": "2026-10-10T00:05:00Z",
+                **special[i],
+            }
+            path.write_text(json.dumps(row), encoding="utf-8")
+        else:
+            path.write_text(
+                f'{{"task_id":"{name}","status":"done","worktree_branch":"codex/{name}"{common_tail}',
+                encoding="utf-8",
+            )
+        os.utime(path, old_ts)
+
+    # Add an earlier superseded run of the open-PR branch writer, a foreign file,
+    # an exact misnamed v2 copy, and an archived failed record.
+    superseded = tasks / "task-00010.20261001T000000Z.archived.json"
+    superseded.write_text(
+        json.dumps({
+            "task_id": "task-00010", "status": "failed", "schema_version": 2, "agent": "codex",
+            "mode": "workspace-write", "repo": "machinery", "repository": repo, "repository_id": repo,
+            "worktree_branch": "codex/earlier-branch", "run_nonce": "2" * 32,
+            "started_at": "2026-10-01T00:00:00Z", "finished_at": "2026-10-01T00:05:00Z",
+            "fallback_survivors": {"42": "unknown"},
+        }),
+        encoding="utf-8",
+    )
+    os.utime(superseded, old_ts)
+    (tasks / "foreign-sidecar.json").write_text("[]", encoding="utf-8")
+    os.utime(tasks / "foreign-sidecar.json", old_ts)
+    copy_path = tasks / "copy-of-task-00010.json"
+    copy_path.write_bytes((tasks / "task-00010.json").read_bytes())
+    os.utime(copy_path, old_ts)
+    archived_failed = archive / "archived-fail.json"
+    archived_failed.write_text(
+        json.dumps({
+            "task_id": "archived-fail", "status": "failed", "schema_version": 2, "agent": "codex",
+            "mode": "workspace-write", "repo": "machinery", "repository": repo, "repository_id": repo,
+            "worktree_branch": "codex/archived-fail", "run_nonce": "3" * 32,
+            "started_at": "2026-09-01T00:00:00Z", "finished_at": "2026-09-01T00:05:00Z",
+        }),
+        encoding="utf-8",
+    )
+    os.utime(archived_failed, old_ts)
+
+    def full_scan(include_archive: bool = False) -> list[dict]:
+        return dispatch_store.list_tasks(include_archive=include_archive, strict=True)
+
+    baseline_hot = full_scan(include_archive=False)
+    baseline_all = full_scan(include_archive=True)
+
+    # Cold pass builds the sorted index; warm passes use it.
+    assert [r["task_id"] for r in dispatch_store.list_tasks(status="waiting")] == ["task-00002"]
+    assert store._task_index_path(tasks, is_archive=False).is_file()
+
+    opened: list[Path] = []
+    real_read = store._read_regular_with_stat
+
+    def counting_read(path: Path, identity=None):
+        opened.append(path)
+        return real_read(path, identity)
+
+    monkeypatch.setattr(store, "_read_regular_with_stat", counting_read)
+
+    # Status queries match full scan while opening only matching/uncached files.
+    for target_status in ("running", "spawning", "waiting", "failed", "crashed", "rate_limited"):
+        opened.clear()
+        got = dispatch_store.list_tasks(status=target_status)
+        want = [r for r in baseline_hot if r.get("status") == target_status]
+        assert got == want
+        assert len(opened) < 25
+
+    got_arch_failed = dispatch_store.list_tasks(include_archive=True, status="failed")
+    want_arch_failed = [r for r in baseline_all if r.get("status") == "failed"]
+    assert got_arch_failed == want_arch_failed
+
+    # Strict ownership queries match full-scan answers on the warm index.
+    repos = load_fleet_repos()
+    open_prs = {repo: [{"number": 42, "headRefName": "codex/open-pr", "headRefOid": head_oid, "isCrossRepository": False}]}
+    opened.clear()
+    owner_rows = pr_ownership._owner_records(open_prs, repos, {})
+    assert len(opened) < 25
+    assert {r["task_id"] for r in owner_rows} == {"task-00000", "task-00001", "task-00010"}
+
+    pr_payload = {"headRefName": "codex/open-pr", "headRefOid": head_oid, "commits": []}
+    opened.clear()
+    transfer_rows = pr_ownership._transfer_records(pr_ownership._empty(), repo, 42, pr_payload, "task-00000")
+    assert len(opened) < 35
+    assert sorted((r["task_id"], r["run_nonce"]) for r in transfer_rows) == sorted([
+        ("task-00000", "1" * 32),
+        ("task-00001", "1" * 32),
+        ("task-00009", "1" * 32),
+        ("task-00010", "1" * 32),
+        ("task-00010", "2" * 32),
+    ])
+
+    # Mid-read archive move: moving a hot record into archive right before open is followed cleanly.
+    moving_hot = tasks / "task-00003.json"
+    moving_arch = archive / "task-00003.json"
+    moved_once = False
+
+    def move_on_read(path: Path, identity=None):
+        nonlocal moved_once
+        if not moved_once and path == moving_hot:
+            moved_once = True
+            moving_hot.rename(moving_arch)
+        return real_read(path, identity)
+
+    monkeypatch.setattr(store, "_read_regular_with_stat", move_on_read)
+    moved_all = dispatch_store.list_tasks(include_archive=True, status="failed")
+    assert [r["task_id"] for r in moved_all].count("task-00003") == 1
+    assert moving_arch.is_file() and not moving_hot.exists()
+    moving_arch.rename(moving_hot)
+    os.utime(moving_hot, old_ts)
+    monkeypatch.setattr(store, "_read_regular_with_stat", real_read)
+
+    # Damage on an already-indexed record must be detected immediately by strict callers.
+    victim = tasks / "task-00500.json"
+    saved_victim = victim.read_bytes()
+    victim.write_text("{truncated", encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable task record"):
+        pr_ownership._live_candidates()
+    assert [r["task_id"] for r in dispatch_store.list_tasks(status="waiting")] == ["task-00002"]
+    victim.write_bytes(saved_victim)
+    os.utime(victim, old_ts)
+
+    # Editing the named sibling invalidates the misnamed copy; strict callers must refuse.
+    named = tasks / "task-00010.json"
+    saved_named = named.read_bytes()
+    edited = json.loads(saved_named)
+    edited["status"] = "failed"
+    named.write_text(json.dumps(edited), encoding="utf-8")
+    with pytest.raises(ValueError, match="misnamed file"):
+        pr_ownership._live_candidates()
+    named.write_bytes(saved_named)
+    os.utime(named, old_ts)
+
+    # Corrupting the index file itself falls back cleanly to disk reads without losing records.
+    idx_path = store._task_index_path(tasks, is_archive=False)
+    idx_path.write_text("# task-index-v1\nzzz.json\tbad\tdone\tz\n000.json\tbad\tdone\ta\n", encoding="utf-8")
+    assert [r["task_id"] for r in dispatch_store.list_tasks(status="waiting")] == ["task-00002"]
+    assert {r["task_id"] for r in pr_ownership._live_candidates()} == {"task-00000", "task-00001"}
+
+
+def test_dispatch_list_streams_one_record_at_a_time_and_heals_active_status_queries(tmp_path, monkeypatch, capsys):
+    """Defect class: full dispatch list retains every parsed record in memory, breaks JSON shape,
+    or status-filtered list misses active-to-crashed healing or non-finite sanitization."""
+    import weakref
+
+    from lu_machinery.dispatcher import cli, store as dispatch_store
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "_TASK_INDEX_MIN_FILES", 4)
+    old_ts = (1700000000, 1700000000)
+
+    for i in range(12):
+        path = tasks / f"done-{i:02}.json"
+        path.write_text(json.dumps({
+            "schema_version": 2, "task_id": f"done-{i:02}", "status": "done",
+            "run_nonce": f"{i:032d}", "started_at": "2026-10-10T00:00:00Z",
+        }), encoding="utf-8")
+        os.utime(path, old_ts)
+    waiting_path = tasks / "wait-01.json"
+    waiting_path.write_text(json.dumps({
+        "schema_version": 2, "task_id": "wait-01", "status": "waiting",
+        "run_nonce": "a" * 32, "started_at": "2026-10-10T00:00:00Z",
+    }), encoding="utf-8")
+    os.utime(waiting_path, old_ts)
+    expired_spawn = tasks / "expired-spawn.json"
+    expired_spawn.write_text(json.dumps({
+        "schema_version": 2, "task_id": "expired-spawn", "status": "spawning",
+        "pid": None, "run_nonce": "b" * 32, "started_at": "2026-01-01T00:00:00Z",
+    }), encoding="utf-8")
+    nan_path = tasks / "nan-done.json"
+    nan_path.write_text(
+        '{"schema_version":2,"task_id":"nan-done","status":"done","run_nonce":"' + "c" * 32 + '","usage":{"x":NaN}}',
+        encoding="utf-8",
+    )
+    os.utime(nan_path, old_ts)
+
+    # Status query for crashed must still observe and heal an expired spawning record.
+    assert cli.main(["list", "--status", "crashed"]) == 0
+    crashed_out = capsys.readouterr().out
+    crashed_rows = json.loads(crashed_out)
+    assert [r["task_id"] for r in crashed_rows] == ["expired-spawn"]
+    assert crashed_rows[0]["returncode_reason"] == "spawn_process_missing"
+    assert crashed_out == json.dumps(crashed_rows, indent=2) + "\n"
+
+    # Empty status query outputs exact "[]\n".
+    assert cli.main(["list", "--status", "timeout"]) == 0
+    assert capsys.readouterr().out == "[]\n"
+
+    # Full list streams without retaining all parsed or observed records simultaneously and sanitizes NaN.
+    class TrackedDict(dict):
+        pass
+
+    retained: weakref.WeakValueDictionary[str, TrackedDict] = weakref.WeakValueDictionary()
+    real_observe = cli._observe_listed
+
+    def tracking_observe(record: dict) -> dict:
+        observed = TrackedDict(real_observe(record))
+        retained[str(observed.get("task_id"))] = observed
+        assert len(retained) <= 2
+        return observed
+
+    monkeypatch.setattr(cli, "_observe_listed", tracking_observe)
+    assert cli.main(["list"]) == 0
+    captured = capsys.readouterr()
+    all_rows = json.loads(captured.out, parse_constant=pytest.fail)
+    assert len(all_rows) == 15
+    assert captured.out == json.dumps(all_rows, indent=2) + "\n"
+    by_id = {r["task_id"]: r for r in all_rows}
+    assert by_id["nan-done"]["usage"] is None
+    assert "non-finite fields as null" in captured.err
+
+
+def test_task_index_handles_symlinks_non_regular_entries_pending_verdicts_and_readonly_cache(tmp_path, monkeypatch):
+    """Defect class: index caches pending verdicts or symlinks, hides non-regular entries from strict
+    scans, prunes entries under not_before, or breaks on an unwritable cache directory."""
+    from lu_machinery.dispatcher import store as dispatch_store
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(store, "_TASK_INDEX_MIN_FILES", 2)
+    old_ts = (1700000000, 1700000000)
+
+    for i in range(4):
+        path = tasks / f"t-{i}.json"
+        path.write_text(json.dumps({
+            "schema_version": 2, "task_id": f"t-{i}", "status": "done",
+            "run_nonce": f"{i:032d}", "started_at": "2026-10-10T00:00:00Z",
+        }), encoding="utf-8")
+        os.utime(path, old_ts)
+    # Pending verdict_record must remain uncached so observation/settlement sees it.
+    pending_path = tasks / "t-pending.json"
+    pending_path.write_text(json.dumps({
+        "schema_version": 2, "task_id": "t-pending", "status": "done",
+        "run_nonce": "d" * 32, "started_at": "2026-10-10T00:00:00Z",
+        "verdict_record": {"state": "pending"},
+    }), encoding="utf-8")
+    os.utime(pending_path, old_ts)
+
+    assert [r["task_id"] for r in dispatch_store.list_tasks(status="waiting")] == []
+    idx_path = store._task_index_path(tasks, is_archive=False)
+    idx_text = idx_path.read_text(encoding="utf-8")
+    assert "t-0.json" in idx_text
+    assert "t-pending.json" not in idx_text
+
+    # not_before scan must not prune older entries from the index.
+    assert dispatch_store.list_tasks(status="waiting", not_before=1800000000.0) == []
+    assert "t-0.json" in idx_path.read_text(encoding="utf-8")
+
+    # Symlinked valid record is never cached and still returned; dangling symlink and dir fail strict scans.
+    target_outside = tmp_path / "outside.json"
+    target_outside.write_text(json.dumps({
+        "schema_version": 2, "task_id": "linked", "status": "waiting",
+        "run_nonce": "e" * 32, "started_at": "2026-10-10T00:00:00Z",
+    }), encoding="utf-8")
+    os.utime(target_outside, old_ts)
+    linked = tasks / "linked.json"
+    linked.symlink_to(target_outside)
+    assert [r["task_id"] for r in dispatch_store.list_tasks(status="waiting", strict=True)] == ["linked"]
+    assert "linked.json" not in idx_path.read_text(encoding="utf-8")
+    linked.unlink()
+
+    dangling = tasks / "dangling.json"
+    dangling.symlink_to(tmp_path / "nowhere.json")
+    with pytest.raises(ValueError, match="unreadable task record"):
+        dispatch_store.list_tasks(status="waiting", strict=True)
+    dangling.unlink()
+    bad_dir = tasks / "dir.json"
+    bad_dir.mkdir()
+    with pytest.raises(ValueError, match="unreadable task record"):
+        dispatch_store.list_tasks(status="waiting", strict=True)
+    bad_dir.rmdir()
+
+    # Unwritable cache path must not fail a scan.
+    idx_path.unlink()
+    cache_blocker = tasks.parent / store._TASK_INDEX_DIR_NAME
+    if cache_blocker.is_dir():
+        cache_blocker.rmdir()
+    cache_blocker.write_text("not a dir", encoding="utf-8")
+    assert [r["task_id"] for r in dispatch_store.list_tasks(status="done")] == [
+        "t-0", "t-1", "t-2", "t-3", "t-pending",
+    ]

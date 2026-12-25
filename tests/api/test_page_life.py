@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1458,3 +1459,1050 @@ def test_r2_f10_and_f11_directory_url_inputs_and_title_regex_edge_cases(tmp_path
     assert inputs_by_path["/a1/lesson-01/"]["exists"] is True
     assert any(err["file"] == "overflow.json" and "invalid_title_regex" in err["error"] for err in snap["workflow_errors"])
     assert any(err["file"] == "badinp.json" and "step_s1_invalid_inputs" in err["error"] for err in snap["workflow_errors"])
+
+
+def _a1_workflow() -> dict[str, Any]:
+    # learn-ukrainian #14576 at c75edcbe, omitting prompts, inputs, rollout and redo metadata.
+    workflow: dict[str, Any] = json.loads((Path(__file__).parents[1] / "fixtures/page_life/a1.json").read_text())
+    return workflow
+
+
+def test_legacy_audio_cannot_credit_sound_or_hide_lesson_and_lives(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    lesson = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("export const lesson = { title: 'Hello!' };")
+    plan = repo / "plans/a1-course/lessons/lesson-01/plan.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("# Plan")
+    _write_json(plan.with_name("receipt.json"), {
+        "ukrainian": {"sha256": "a" * 64, "russianisms": []},
+        "sound": {"old.mp3": {"text": "Hello", "heard": "Hello", "listened": True}},
+    })
+    _git_commit_all(repo, "Lesson with the previous sound format")
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["workflow_errors"] == []
+    listing = page_life.project_list_response(snap)
+    assert listing["total_pages"] == 3
+    page = next(p for p in listing["pages"] if p["kind"] == "a1")
+    assert page["published"] and (page["done_count"], page["total_steps"]) == (3, 11)
+    assert [s["id"] for s in page["steps"] if s["status"] == "done"] == ["plan", "write", "auto_checks"]
+    assert page["steps"][3]["status"] == "outdated"
+    assert {"owner_read", "live_check"} <= set(page["missing_steps"])
+
+
+def test_unknown_proof_cannot_remove_other_steps_or_follow_its_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"].insert(1, {
+        "id": "future", "title": "Future", "proof": {"kind": "future_check", "paths": 7, "new": True},
+    })
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    listing = page_life.project_list_response(snap, missing="future")
+    assert listing["total_pages"] == 2
+    for page in listing["pages"]:
+        detail = page_life.project_detail_response(snap, kind="bio", slug=page["slug"])
+        assert detail is not None
+        for row in (page, detail["page"]):
+            steps = {s["id"]: s for s in row["steps"]}
+            assert steps["future"]["status"] == "unknown"
+            assert "future_check" in steps["future"]["reason"]
+            assert steps["sources"]["status"] == "done"
+
+
+@pytest.mark.parametrize("auto_time", [False, True])
+def test_a1_evidence_is_bound_to_page_time_and_every_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auto_time: bool,
+) -> None:
+    """No later file commit, valid sibling recording or other page can rescue a stale receipt."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    tasks = ctx.roots.resolved_tasks_dir
+    review = {
+        "task_id": "read-a1", "run_nonce": "a" * 32, "agent": "codex", "status": "done",
+        "model": "gpt-6.2-sol", "mode": "read-only", "repo": "public", "pr": 14527, "review_profile": "ukrainian",
+    }
+    _write_json(tasks / "read-a1.json", review)
+    events = ctx.roots.batch_state_dir / "telemetry/events/public"
+    events.mkdir(parents=True, exist_ok=True)
+    verdict = telemetry_emit.review_round_event(review, pr=14527, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=now)
+    (events / "2026-12-25.jsonl").write_text(json.dumps(verdict) + "\n")
+
+    def at(hour: int) -> str:
+        return f"2026-12-25T{hour:02}:00:00Z"
+
+    # The lesson lands after the checks. The live receipt lands after publication.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at(14))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at(14))
+    teacher = {"page": "a1/lesson-01", "fingerprint": "sha256-b64:" + "A" * 43, "model": "gemini-4-neon",
+               "date": "2026-12-25", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": at(10),
+               "step_timestamps": {"teacher_repairs": at(11), "teacher_reread": at(11), "publish": at(14)}}
+    owner = {"page": teacher["page"], "fingerprint": "0" * 64, "recorded_at": at(13), "approved_by": "owner", "source": "#123"}
+    live = {"page": teacher["page"], "fingerprint": teacher["fingerprint"], "checked_at": at(15),
+            "url": "https://example.org/a1/lesson-01/"}
+    fact = {"word": "a", "said": "a", "instead": "", "by": 0, "away": 0.1, "vowels": [], "stress": []}
+    receipt = {"ukrainian": {"sha256": "a" * 64}, "recorded_at": at(8), "sound_recorded_at": at(9),
+               "sound": {"one.mp3": fact, "two.mp3": dict(fact)}}
+    folder = repo / "plans/a1-course/lessons/lesson-01"
+    reads = repo / "plans/teacher-reads"
+    _write_json(folder / "receipt.json", receipt)
+    (folder / "plan.md").write_text("# Plan")
+    lesson = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("export const lesson = { title: 'Hello!' };")
+    _write_json(reads / "a1/lesson-01.json", teacher)
+    _write_json(reads / "owner-reads/a1/lesson-01.json", owner)
+    if not auto_time:
+        receipt.pop("recorded_at")
+        _write_json(folder / "receipt.json", receipt)
+    _git_commit_all(repo, "Lesson and receipts (#14527)")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at(16))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at(16))
+    _write_json(reads / "live-checks/a1/lesson-01.json", live)
+    _git_commit_all(repo, "Live receipt")
+
+    def steps() -> dict[str, Any]:
+        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
+        assert not snap["workflow_errors"]
+        return {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
+
+    valid = steps()
+    assert {s["id"]: s["reason"] for s in valid.values() if s["status"] != "done"} == {}
+    assert valid["owner_read"]["who"] == ["owner"]
+    assert valid["live_check"]["when"] == at(15)
+    if not auto_time:
+        return
+    cases: list[tuple[str, Path, dict[str, Any], list[dict[str, Any]]]] = [
+        ("live_check", reads / "live-checks/a1/lesson-01.json", live, [
+            {"url": "http://example.org"}, {"checked_at": at(14)}, {"checked_at": at(13)}, {"page": "a1/lesson-02"},
+            {"fingerprint": "f" * 64}, {"checked_at": "2026-12-25"},
+        ]),
+        ("owner_read", reads / "owner-reads/a1/lesson-01.json", owner, [
+            {"approved_by": "codex"}, {"source": "yes"}, {"recorded_at": at(11)}, {"fingerprint": "f" * 64},
+        ]),
+        ("teacher_read", reads / "a1/lesson-01.json", teacher, [{"recorded_at": at(8)}]),
+        ("sound", folder / "receipt.json", receipt, [
+            {"sound_recorded_at": at(7)}, {"sound": {}},
+            *[{"sound": {"one.mp3": fact, "two.mp3": {**fact, **bad}}}
+              for bad in ({"by": True}, {"said": ""}, {"instead": None}, {"stress": None}, {"listener": "transcript"})],
+        ]),
+    ]
+    for sid, path, original, faults in cases:
+        for fault in faults:
+            _write_json(path, {**original, **fault})
+            changed = steps()
+            assert changed[sid]["status"] == "outdated", (sid, fault)
+            assert changed["live_check"]["status"] != "done"
+        _write_json(path, original)
+    # The old teacher record cannot backdate a replacement word with unchanged learner text.
+    _write_json(reads / "a1/lesson-01.json", {**teacher, "step_timestamps": {"sound": at(9), "publish": at(14)}})
+    _write_json(folder / "receipt.json", {**receipt, "sound_recorded_at": at(17)})
+    replaced = steps()
+    assert replaced["sound"]["when"] == at(17)
+    assert [sid for sid, s in replaced.items() if s["status"] == "done"] == ["plan", "write", "auto_checks", "sound"]
+    assert replaced["teacher_read"]["status"] == "outdated"
+    _write_json(reads / "a1/lesson-01.json", teacher)
+    for key in fact:
+        broken = {k: v for k, v in fact.items() if k != key}
+        _write_json(folder / "receipt.json", {**receipt, "sound": {"one.mp3": fact, "two.mp3": broken}})
+        assert steps()["sound"]["status"] == "outdated", key
+
+
+def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    live = wf["steps"][-1]
+    live["id"] = "post_publication"  # Step IDs belong to the content workflow.
+    live["proof"] = {"kind": "file", "path": "plans/teacher-reads/a1/{slug}.json"}
+    wf["steps"] = [wf["steps"][4], wf["steps"][-2], live]
+    for step in wf["steps"][:2]:
+        step["needs"] = []
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    _write_json(repo / "plans/teacher-reads/a1/lesson-01.json", {"page": "a1/lesson-01"})
+    page = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    page.parent.mkdir(parents=True)
+    page.write_text("export const lesson = { title: 'Hello!' };")
+    _git_commit_all(repo, "Lesson with an ordinary teacher record")
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert [s["status"] for s in snap["pages"]["a1/lesson-01"]["steps"]] == ["missing", "done", "missing"]
+
+
+def test_a1_unit_is_looked_up_per_lesson_for_proof_and_input_without_guessing(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    source = "plans/a1-course/sources/unit-{unit}.md"
+    wf["steps"][0]["inputs"] = [source]
+    wf["steps"].insert(0, {"id": "sources", "title": "Sources", "proof": {"kind": "file", "path": source}})
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    course = repo / "plans/a1-course"
+    (course / "sources").mkdir(parents=True)
+    (course / "lessons.tsv").write_text("lesson\tunit\ttitle\n1\t2\tFirst\n2\t3\tSecond\n3\t1\tA\n3\t2\tB\n")
+    for number in ("01", "02", "03", "04"):
+        plan = course / "lessons" / f"lesson-{number}" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("Plan")
+    pack = course / "sources/unit-02.md"
+    pack.write_text("Shared sources")
+    commit = _git_commit_all(repo, "Add unit pack and plans")
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["workflow_errors"] == []
+    first, plan_step = snap["pages"]["a1/lesson-01"]["steps"][:2]
+    assert first["status"] == "done"
+    assert first["proof"]["path"] == plan_step["inputs"][0]["path"] == pack.relative_to(repo).as_posix()
+    assert first["proof"]["commit"] == commit
+    assert snap["pages"]["a1/lesson-02"]["steps"][0]["status"] == "missing"
+    for number in ("03", "04"):
+        step = snap["pages"][f"a1/lesson-{number}"]["steps"][0]
+        assert step["status"] == "unknown" and "unit" in step["reason"] and step["proof"] is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"proof": {"kind": "file", "path": "plans/{future}.md"}},
+    {"proof": {"kind": "file", "paths": ["p/{unit}.json", "plans/bio-drafts/{slug}/draft.md"]}},
+    {"proof": {"kind": "file", "path": "plans/bio-drafts/{slug}/draft.md", "future_condition": True}},
+    {"inputs": ["plans/{future}.md"]},
+])
+def test_unreadable_step_spec_cannot_hide_pages_or_credit_partial_proofs(tmp_path: Path, extra: dict[str, Any]) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"][1].update(extra)
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    listing = page_life.project_list_response(snap, missing="draft")
+    assert listing["total_pages"] == 2
+    for row in listing["pages"]:
+        detail = page_life.project_detail_response(snap, kind="bio", slug=row["slug"])
+        assert detail is not None
+        for page in (row, detail["page"]):
+            sources, draft = page["steps"][:2]
+            assert sources["status"] == "done"
+            assert draft["status"] == "unknown" and draft["reason"].startswith("step_draft_")
+        assert detail["page"]["steps"][1]["proof"] is None
+
+
+def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: Path) -> None:
+    """Defect class: steps omit planned/actual/difference/next_action, misclassify decision gates, or allow duplicate starts."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = {
+        "schema": "page-workflow.v1",
+        "kind": "a1",
+        "title": "A1 lessons",
+        "version": "v1",
+        "url_template": "/a1/{slug}/",
+        "future_top_level_field": {"keep": True},
+        "exceptions": [
+            {
+                "page": "a1/lesson-01",
+                "step": "edit",
+                "name": "owner",
+                "reason": "Pilot lesson edited directly by author",
+                "date": "2026-12-25",
+            },
+        ],
+        "pages": {
+            "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+            "title_field": "title",
+            "published_field": None,
+            "discovery": ["plans/a1-course/lessons/{slug}/plan.md", "site/src/data/a1/lessons/{slug}/lesson.ts"],
+            "future_pages_field": True,
+        },
+        "steps": [
+            {
+                "id": "plan",
+                "title": "Lesson plan",
+                "who": "course-planner",
+                "required_for_publish": True,
+                "needs": [],
+                "prompt": {"path": "docs/plan-prompt.md", "name": "Plan prompt", "private": False},
+                "inputs": ["plans/a1-course/lessons.tsv"],
+                "proof": {"kind": "file", "path": "plans/a1-course/lessons/{slug}/plan.md"},
+                "future_step_field": 42,
+            },
+            {
+                "id": "edit",
+                "title": "Editorial pass",
+                "who": "editor",
+                "required_for_publish": True,
+                "needs": ["plan"],
+                "proof": {"kind": "file", "path": "plans/a1-course/lessons/{slug}/edit-notes.md"},
+            },
+            {
+                "id": "write",
+                "title": "Write lesson page",
+                "redo": {"role": "writer", "invalidates": ["owner_read", "publish"]},
+                "required_for_publish": True,
+                "needs": ["edit"],
+                "inputs": ["plans/a1-course/lessons/{slug}/plan.md"],
+                "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"},
+            },
+            {
+                "id": "owner_read",
+                "title": "Owner reads",
+                "required_for_publish": True,
+                "needs": ["write"],
+                "proof": {"kind": "owner_read", "path": "plans/teacher-reads/owner-reads/a1/{slug}.json"},
+            },
+            {
+                "id": "publish",
+                "title": "Publish lesson",
+                "who": "publisher",
+                "required_for_publish": True,
+                "needs": ["owner_read"],
+                "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"},
+            },
+        ],
+    }
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs/plan-prompt.md").write_text("Plan every lesson clearly.\n", encoding="utf-8")
+    (repo / "plans/a1-course").mkdir(parents=True)
+    (repo / "plans/a1-course/lessons.tsv").write_text("lesson\tunit\ttitle\n1\t1\tHello!\n", encoding="utf-8")
+    (repo / "plans/a1-course/lessons/lesson-01").mkdir(parents=True)
+    (repo / "plans/a1-course/lessons/lesson-01/plan.md").write_text("# Plan 1\n", encoding="utf-8")
+    _git_commit_all(repo, "docs(a1): lesson 1 plan")
+
+    ctx = fixture_context(tmp_path)
+    snap1 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    snap2 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    assert snap1["workflow_errors"] == []
+
+    detail1 = page_life.project_detail_response(snap1, kind="a1", slug="lesson-01")
+    detail2 = page_life.project_detail_response(snap2, kind="a1", slug="lesson-01")
+    assert detail1 is not None and detail2 is not None
+    page = detail1["page"]
+    steps = {s["id"]: s for s in page["steps"]}
+
+    # Planned vs actual side by side on completed step.
+    assert steps["plan"]["planned"]["title"] == "Lesson plan"
+    assert steps["plan"]["planned"]["who"] == "course-planner"
+    assert steps["plan"]["planned"]["prompt"]["name"] == "Plan prompt"
+    assert steps["plan"]["planned"]["inputs"][0]["path"] == "plans/a1-course/lessons.tsv"
+    assert steps["plan"]["actual"]["state"] == "done"
+    assert steps["plan"]["actual"]["proof"]["path"] == "plans/a1-course/lessons/lesson-01/plan.md"
+    assert steps["plan"]["actual"]["plan_version"]["label"] == "version not recorded"
+    assert steps["plan"]["difference"].endswith(".")
+    assert steps["plan"]["next_action"] is None
+
+    # Accepted exception is part of wanted state, unblocks write, and is NOT counted in done_with_proof.
+    assert steps["edit"]["status"] == "accepted_without_step"
+    assert steps["edit"]["planned"]["exception"] == {
+        "name": "owner",
+        "reason": "Pilot lesson edited directly by author",
+        "date": "2026-12-25",
+    }
+    assert steps["edit"]["next_action"] is None
+
+    # Next step (write) starts by itself; identical call produces identical id + difference_key.
+    assert steps["write"]["status"] == "next"
+    assert steps["write"]["planned"]["who"] == "writer"
+    act1 = steps["write"]["next_action"]
+    act2 = detail2["page"]["steps"][2]["next_action"]
+    assert act1 is not None and act2 is not None
+    assert act1["id"] == act2["id"] == "run:a1/lesson-01:write"
+    assert act1["difference_key"] == act2["difference_key"]
+    assert act1["starts_by_itself"] is True
+    assert act1["needs_decision"] is False
+    assert act1["in_progress"] is False
+
+    # Page summary shows planned N, done_with_proof M (excluding exception), and next action.
+    assert page["summary"]["planned"] == 5
+    assert page["summary"]["done_with_proof"] == 1
+    assert page["summary"]["accepted_exceptions"] == 1
+    assert page["summary"]["next"]["id"] == "run:a1/lesson-01:write"
+
+    # List endpoint returns the same summary without leaking prompt bodies.
+    listing = page_life.project_list_response(snap1)
+    assert listing["pages"][0]["summary"]["planned"] == 5
+    assert listing["pages"][0]["summary"]["done_with_proof"] == 1
+    assert listing["pages"][0]["summary"]["next"]["id"] == "run:a1/lesson-01:write"
+
+    # Active in-flight task (running, spawning, re-dispatched over settled telemetry, or private) prevents duplicate start.
+    tasks_dir = ctx.roots.resolved_tasks_dir
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    pub_dir = ctx.roots.batch_state_dir / "telemetry/events/public"
+    pub_dir.mkdir(parents=True, exist_ok=True)
+    now_dt = datetime(2026, 12, 25, 11, 0, 0, tzinfo=UTC)
+
+    # 1. Spawning task blocks duplicate start.
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "a" * 32,
+            "status": "spawning",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+            "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
+        },
+    )
+    snap_spawning = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    act_spawning = snap_spawning["pages"]["a1/lesson-01"]["summary"]["next"]
+    assert act_spawning["in_progress"] is True
+    assert act_spawning["active_task_id"] == "write-l1-active"
+    assert act_spawning["starts_by_itself"] is False
+
+    # 2. Re-dispatched task (same task_id has an older failed settlement event AND a superseded archived.json)
+    # still reflects the live running task rather than being overwritten by archived history (F6).
+    old_failed = telemetry_emit.settlement_event(
+        {"task_id": "write-l1-active", "run_nonce": "0" * 32, "status": "failed", "repo": "public", "page": "a1/lesson-01"},
+        now=now_dt,
+    )
+    (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(old_failed) + "\n", encoding="utf-8")
+    archived_path = tasks_dir / "write-l1-active.20261224T100000123456Z.archived.json"
+    _write_json(
+        archived_path,
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "0" * 32,
+            "status": "failed",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "b" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+            "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
+        },
+    )
+    # Ensure archived file has older mtime (so it is visited after the live file, matching production order).
+    os.utime(archived_path, (1_700_000_000, 1_700_000_000))
+    snap_running = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    act_running = snap_running["pages"]["a1/lesson-01"]["summary"]["next"]
+    assert act_running["in_progress"] is True
+    assert act_running["active_task_id"] == "write-l1-active"
+    assert act_running["starts_by_itself"] is False
+
+    # Reverse F6 case: an archived running record must not keep a page in progress after live task settles.
+    archived_running = tasks_dir / "write-l1-active.20261224T110000123456Z.archived.json"
+    _write_json(
+        archived_running,
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "9" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "b" * 32,
+            "status": "failed",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    snap_settled = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    assert snap_settled["pages"]["a1/lesson-01"]["summary"]["next"]["in_progress"] is False
+    archived_path.unlink()
+    archived_running.unlink()
+
+    # F7: needs_finalize also counts as in-progress.
+    _write_json(
+        tasks_dir / "write-l1-active.json",
+        {
+            "task_id": "write-l1-active",
+            "run_nonce": "d" * 32,
+            "status": "needs_finalize",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "page": "a1/lesson-01",
+        },
+    )
+    assert page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)["pages"]["a1/lesson-01"]["summary"]["next"]["in_progress"] is True
+
+    # 3. Private active task blocks duplicate start anonymously without exposing task metadata or ID;
+    # a private task in an unrelated repo matching only a relative path does not block (F9).
+    (tasks_dir / "write-l1-active.json").unlink()
+    (pub_dir / "2026-12-25.jsonl").unlink()
+    _write_json(
+        tasks_dir / "private-other-repo.json",
+        {
+            "task_id": "private-other-repo",
+            "run_nonce": "e" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "private-other",
+            "owned_paths": ["site/src/data/a1/lessons/lesson-01/lesson.ts"],
+        },
+    )
+    assert page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)["pages"]["a1/lesson-01"]["summary"]["next"]["in_progress"] is False
+    (tasks_dir / "private-other-repo.json").unlink()
+    _write_json(
+        tasks_dir / "private-l1-active.json",
+        {
+            "task_id": "private-l1-active",
+            "run_nonce": "c" * 32,
+            "status": "running",
+            "agent": "claude",
+            "model": "claude-opus-5-6",
+            "repo": "public",
+            "options": {"data_class": "private-code"},
+            "page": "a1/lesson-01",
+        },
+    )
+    snap_priv = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now_dt)
+    act_priv = snap_priv["pages"]["a1/lesson-01"]["summary"]["next"]
+    assert act_priv["in_progress"] is True
+    assert act_priv["active_task_id"] is None
+    assert act_priv["starts_by_itself"] is False
+    assert "private-l1-active" not in json.dumps(snap_priv)
+
+    # Once write is completed, owner_read needs a decision (never starts by itself).
+    (tasks_dir / "private-l1-active.json").unlink()
+    lesson_ts = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson_ts.parent.mkdir(parents=True)
+    lesson_ts.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _git_commit_all(repo, "feat(a1): write lesson 1")
+    snap_owner = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    owner_next = snap_owner["pages"]["a1/lesson-01"]["summary"]["next"]
+    assert owner_next["step_id"] == "owner_read"
+    assert owner_next["needs_decision"] is True
+    assert owner_next["starts_by_itself"] is False
+    assert owner_next["decision_reason"] == "owner_approval"
+
+
+def test_plan_version_changed_workflow_marks_only_invalidated_steps_and_never_guesses(tmp_path: Path) -> None:
+    """Defect class: changed workflow/prompt/inputs fails to flag invalidated steps, wrongly flags valid ones, or guesses missing fingerprints."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    prompt_file = repo / "docs/check-prompt.md"
+    prompt_file.parent.mkdir(parents=True)
+    prompt_file.write_text("Check every claim carefully v1.\n", encoding="utf-8")
+    input_file = repo / "plans/bio-drafts/test-hero/draft.md"
+    input_file.parent.mkdir(parents=True)
+    input_file.write_text("# Draft v1\n", encoding="utf-8")
+
+    wf_path = repo / "plans/workflow/bio.json"
+    wf = {
+        "schema": "page-workflow.v1",
+        "kind": "bio",
+        "title": "Lives",
+        "version": "1",
+        "url_template": "/bio/{slug}/",
+        "pages": {
+            "page_file": "site/src/data/bio/entries/{slug}/entry.json",
+            "title_field": "title",
+            "published_field": "published",
+            "discovery": ["site/src/data/bio/entries/{slug}/entry.json"],
+        },
+        "steps": [
+            {
+                "id": "draft",
+                "title": "Draft without fingerprint",
+                "old_proofs_valid": False,
+                "needs": [],
+                "proof": {"kind": "file", "path": "plans/bio-drafts/{slug}/draft.md"},
+            },
+            {
+                "id": "source_check",
+                "title": "Source check (invalidated on plan change)",
+                "old_proofs_valid": False,
+                "needs": ["draft"],
+                "prompt": {"path": "docs/check-prompt.md", "name": "Source prompt", "private": False},
+                "inputs": ["plans/bio-drafts/{slug}/draft.md"],
+                "proof": {"kind": "source_check", "path": "site/src/data/source-checks/bio/{slug}.json", "min_checkers": 1},
+            },
+            {
+                "id": "language_check",
+                "title": "Dictionary check (old proofs stay valid)",
+                "old_proofs_valid": True,
+                "needs": ["source_check"],
+                "inputs": ["plans/bio-drafts/{slug}/draft.md"],
+                "proof": {"kind": "language_check", "path": "site/src/data/language-checks/bio/{slug}.json"},
+            },
+            {
+                "id": "prompt_only_check",
+                "title": "Prompt-bound check",
+                "old_proofs_valid": False,
+                "needs": ["draft"],
+                "prompt": {"path": "docs/check-prompt.md", "name": "Source prompt", "private": False},
+                "inputs": ["plans/bio-drafts/{slug}/draft.md"],
+                "proof": {"kind": "json_field", "path": "plans/bio-drafts/{slug}/prompt-check.json", "field": "ok", "equals": True},
+            },
+        ],
+    }
+    _write_json(wf_path, wf)
+    wf_v1_sha = hashlib.sha256(wf_path.read_bytes()).hexdigest()
+    prompt_v1_sha = hashlib.sha256(prompt_file.read_bytes()).hexdigest()
+    input_v1_sha = hashlib.sha256(input_file.read_bytes()).hexdigest()
+
+    _write_json(repo / "site/src/data/bio/entries/test-hero/entry.json", {"title": "Тест", "published": True})
+    _write_json(
+        repo / "site/src/data/source-checks/bio/test-hero.json",
+        {
+            "workflow_sha256": wf_v1_sha,
+            "workflow_version": "1",
+            "prompt_sha256": prompt_v1_sha,
+            "inputs_sha256": {"plans/bio-drafts/test-hero/draft.md": input_v1_sha},
+            "checks": [{"date": "2026-12-25", "checker": "gpt-6.2-sol", "wrote": [], "read": 10, "of": 10, "faults": []}],
+        },
+    )
+    _write_json(
+        repo / "site/src/data/language-checks/bio/test-hero.json",
+        {
+            "workflow_sha256": wf_v1_sha,
+            "workflow_version": "1",
+            "sha256": "a" * 64,
+            "not in VESUM": {},
+            "stress": {},
+        },
+    )
+    _write_json(
+        repo / "plans/bio-drafts/test-hero/prompt-check.json",
+        {
+            "ok": True,
+            "prompt_sha256": prompt_v1_sha,
+            "inputs_sha256": {"plans/bio-drafts/test-hero/draft.md": input_v1_sha},
+        },
+    )
+    _git_commit_all(repo, "feat(bio): v1 proofs")
+
+    ctx = fixture_context(tmp_path)
+    snap_v1 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    v1_steps = {s["id"]: s for s in snap_v1["pages"]["bio/test-hero"]["steps"]}
+    assert v1_steps["draft"]["status"] == "done"
+    assert v1_steps["draft"]["actual"]["plan_version"]["label"] == "version not recorded"
+    assert v1_steps["source_check"]["status"] == "done"
+    assert v1_steps["source_check"]["actual"]["plan_version"]["status"] == "current"
+    assert v1_steps["language_check"]["status"] == "done"
+    assert v1_steps["language_check"]["actual"]["plan_version"]["status"] == "current"
+    assert v1_steps["prompt_only_check"]["status"] == "done"
+    assert v1_steps["prompt_only_check"]["actual"]["plan_version"]["status"] == "current"
+
+    # Change the workflow file (v2): ONLY source_check (old_proofs_valid=False with workflow_sha256) becomes invalid!
+    wf["version"] = "2"
+    _write_json(wf_path, wf)
+    snap_v2 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    page_v2 = snap_v2["pages"]["bio/test-hero"]
+    v2_steps = {s["id"]: s for s in page_v2["steps"]}
+
+    assert v2_steps["source_check"]["status"] == "done under an older plan"
+    assert v2_steps["source_check"]["actual"]["plan_version"]["label"] == "done under an older plan"
+    assert v2_steps["source_check"]["next_action"] is not None
+    assert page_v2["older_plan_invalid_steps"] == ["source_check"]
+
+    # language_check has old_proofs_valid=True: stays done, names older version "1", and is NOT turned into too_early!
+    assert v2_steps["language_check"]["status"] == "done"
+    assert v2_steps["language_check"]["actual"]["plan_version"]["status"] == "older_plan_valid"
+    assert v2_steps["language_check"]["actual"]["plan_version"]["older_version"] == "1"
+    assert "1" in v2_steps["language_check"]["actual"]["plan_version"]["label"]
+    assert v2_steps["language_check"]["next_action"] is None
+
+    # draft has no fingerprint: still "version not recorded", never guessed!
+    assert v2_steps["draft"]["status"] == "done"
+    assert v2_steps["draft"]["actual"]["plan_version"]["label"] == "version not recorded"
+
+    # prompt_only_check recorded only prompt + inputs (unchanged): stays current!
+    assert v2_steps["prompt_only_check"]["status"] == "done"
+    assert v2_steps["prompt_only_check"]["actual"]["plan_version"]["status"] == "current"
+
+    # Now change the prompt file: prompt_only_check becomes "done under an older plan" with "prompt" in changed_fields.
+    prompt_file.write_text("Check every claim carefully v2.\n", encoding="utf-8")
+    snap_v3 = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    v3_steps = {s["id"]: s for s in snap_v3["pages"]["bio/test-hero"]["steps"]}
+    assert v3_steps["prompt_only_check"]["status"] == "done under an older plan"
+    assert "prompt" in v3_steps["prompt_only_check"]["actual"]["plan_version"]["changed_fields"]
+
+    # F2: teacher_read tutor_sha256 only compares against a private tutor prompt, and packet plan_sha256 is never compared against plan.md.
+    tr_repo = tmp_path / "tr-content"
+    _init_git_repo(tr_repo)
+    tutor_sha = "3" * 64
+    packet_sha = "9" * 64
+    (tr_repo / "scripts/review").mkdir(parents=True)
+    (tr_repo / "scripts/review/teacher_read.py").write_text("# disposition script\n", encoding="utf-8")
+    (tr_repo / "plans/a1-course/lessons/lesson-01").mkdir(parents=True)
+    (tr_repo / "plans/a1-course/lessons/lesson-01/plan.md").write_text("# Raw plan file\n", encoding="utf-8")
+    _write_json(
+        tr_repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_field": "title",
+                "published_field": None,
+                "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+            },
+            "steps": [
+                {
+                    "id": "teacher_read",
+                    "title": "Teacher reading",
+                    "old_proofs_valid": False,
+                    "needs": [],
+                    "prompt": {"name": "tutor", "sha256": tutor_sha, "private": True},
+                    "inputs": ["plans/a1-course/lessons/{slug}/plan.md"],
+                    "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json"},
+                },
+                {
+                    "id": "teacher_repairs",
+                    "title": "Teacher repairs",
+                    "old_proofs_valid": False,
+                    "needs": ["teacher_read"],
+                    "prompt": {"name": "Disposition script", "path": "scripts/review/teacher_read.py", "private": False},
+                    "inputs": ["plans/teacher-reads/a1/{slug}.json"],
+                    "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json", "require_settled": True},
+                },
+            ],
+        },
+    )
+    lesson_p = tr_repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson_p.parent.mkdir(parents=True)
+    lesson_p.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _write_json(
+        tr_repo / "plans/teacher-reads/a1/lesson-01.json",
+        {
+            "page": "a1/lesson-01",
+            "model": "gemini-4-neon",
+            "date": "2026-12-25",
+            "tutor_sha256": tutor_sha,
+            "prompt_sha256": "8" * 64,  # F8: private-prompt step prefers tutor_sha256 over generic prompt_sha256
+            "plan_sha256": packet_sha,
+            "fingerprint": "sha256-b64:" + "A" * 43,
+            "could_count": 0,
+            "must": [],
+        },
+    )
+    _git_commit_all(tr_repo, "feat(a1): teacher read with tutor_sha256 and packet plan_sha256")
+    tr_snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "tr-ctx"), repo_root=tr_repo)
+    tr_steps = {s["id"]: s for s in tr_snap["pages"]["a1/lesson-01"]["steps"]}
+    assert tr_steps["teacher_read"]["status"] == "done"
+    assert tr_steps["teacher_read"]["actual"]["plan_version"]["status"] == "current"
+    assert tr_steps["teacher_repairs"]["status"] == "done under an older plan"
+    assert tr_steps["teacher_repairs"]["actual"]["plan_version"]["changed_fields"] == ["prompt"]
+    # Without generic prompt_sha256, public-script teacher_repairs never compares tutor_sha256 and says version not recorded.
+    _write_json(
+        tr_repo / "plans/teacher-reads/a1/lesson-01.json",
+        {
+            "page": "a1/lesson-01",
+            "model": "gemini-4-neon",
+            "date": "2026-12-25",
+            "tutor_sha256": tutor_sha,
+            "plan_sha256": packet_sha,
+            "fingerprint": "sha256-b64:" + "A" * 43,
+            "could_count": 0,
+            "must": [],
+        },
+    )
+    _git_commit_all(tr_repo, "feat(a1): teacher read without generic prompt_sha256")
+    tr_snap2 = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "tr-ctx2"), repo_root=tr_repo)
+    tr_steps2 = {s["id"]: s for s in tr_snap2["pages"]["a1/lesson-01"]["steps"]}
+    assert tr_steps2["teacher_read"]["status"] == "done"
+    assert tr_steps2["teacher_read"]["actual"]["plan_version"]["status"] == "current"
+    assert tr_steps2["teacher_repairs"]["status"] == "done"
+    assert tr_steps2["teacher_repairs"]["actual"]["plan_version"]["status"] == "not_recorded"
+    assert tr_steps2["teacher_repairs"]["actual"]["plan_version"]["label"] == "version not recorded"
+
+
+def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_and_hist(tmp_path: Path) -> None:
+    """Defect class: planned pages without files or public pages not named in a plan are missing from page comparison."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+
+    # 1. A1 workflow + lessons.tsv (lessons 1 and 2 planned; lesson-01 exists, lesson-02 has no files; lesson-99 is unplanned public).
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    (repo / "plans/a1-course").mkdir(parents=True)
+    (repo / "plans/a1-course/lessons.tsv").write_text(
+        "lesson\tunit\ttitle\n1\t1\tHello!\n2\t1\tThis is…\n", encoding="utf-8",
+    )
+    for slug, title in (("lesson-01", "Hello!"), ("lesson-99", "Unplanned extra")):
+        p = repo / f"site/src/data/a1/lessons/{slug}/lesson.ts"
+        p.parent.mkdir(parents=True)
+        p.write_text(f"export const lesson = {{ title: '{title}' }};\n", encoding="utf-8")
+    _write_json(repo / "plans/teacher-reads/before-check.json", {"a1/legacy-extra": "a" * 64})
+
+    # 2. Bio workflow + people.json (person 1 has entry.json; person 2 has no files; extra entry person=999 is unplanned public).
+    _write_json(repo / "plans/workflow/bio.json", _sample_bio_workflow())
+    _write_json(repo / "site/src/data/bio/people.json", [{"n": 1, "name": "Ольга"}, {"n": 2, "name": "Святослав"}])
+    _write_json(
+        repo / "site/src/data/bio/entries/olha-kyivska/entry.json",
+        {"person": 1, "title": "Ольга", "published": True},
+    )
+    _write_json(
+        repo / "site/src/data/bio/entries/stray-person/entry.json",
+        {"person": 999, "title": "Незапланована", "published": True},
+    )
+    # F5: a non-scalar match_page_field (e.g. list) never aborts snapshot collection with TypeError.
+    _write_json(
+        repo / "site/src/data/bio/entries/malformed-person/entry.json",
+        {"person": [1, 2], "title": "Список", "published": False},
+    )
+
+    # 3. History workflow with explicit pages.planned_list (baturyn-1708 exists, kruty-1918 planned without files, stray-hist unplanned).
+    _write_json(
+        repo / "plans/workflow/hist.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "hist",
+            "title": "History lessons",
+            "url_template": "/hist/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/history/lessons/{slug}/lesson.json",
+                "title_field": "title",
+                "published_field": "published",
+                "discovery": ["site/src/data/history/lessons/{slug}/lesson.json"],
+                "planned_list": {"path": "plans/history-lessons.tsv", "slug_field": "slug", "title_field": "title"},
+            },
+            "steps": [
+                {
+                    "id": "lesson",
+                    "title": "Lesson JSON",
+                    "needs": [],
+                    "proof": {"kind": "file", "path": "site/src/data/history/lessons/{slug}/lesson.json"},
+                },
+            ],
+        },
+    )
+    (repo / "plans/history-lessons.tsv").write_text(
+        "slug\ttitle\nbaturyn-1708\tБатурин, 1708 рік\nkruty-1918\tКрути, 1918 рік\n", encoding="utf-8",
+    )
+    _write_json(repo / "site/src/data/history/lessons/baturyn-1708/lesson.json", {"title": "Батурин, 1708 рік", "published": True})
+    _write_json(repo / "site/src/data/history/lessons/stray-hist/lesson.json", {"title": "Поза планом", "published": True})
+    _git_commit_all(repo, "test: planned and unplanned pages across a1, bio, hist")
+
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["workflow_errors"] == []
+    listing = page_life.project_list_response(snap)
+    kinds = {k["kind"]: k for k in listing["kinds"]}
+
+    # A1 comparison: lesson-02 planned without files; lesson-99 & legacy-extra unplanned public.
+    assert kinds["a1"]["plan_comparison"]["planned_without_files_slugs"] == ["lesson-02"]
+    assert kinds["a1"]["plan_comparison"]["unplanned_public_slugs"] == ["legacy-extra", "lesson-99"]
+    l2_detail = page_life.project_detail_response(snap, kind="a1", slug="lesson-02")
+    assert l2_detail is not None
+    assert l2_detail["page"]["plan_status"] == "planned_without_files"
+    assert l2_detail["page"]["title"] == "This is…"
+    assert l2_detail["page"]["places"]["plan"]["state"] == "planned"
+    assert l2_detail["page"]["places"]["repository"]["state"] == "absent"
+    assert l2_detail["page"]["summary"]["done_with_proof"] == 0
+    assert l2_detail["page"]["summary"]["next"]["step_id"] == "plan"
+
+    legacy_detail = page_life.project_detail_response(snap, kind="a1", slug="legacy-extra")
+    assert legacy_detail is not None
+    assert legacy_detail["page"]["plan_status"] == "unplanned_public"
+    assert legacy_detail["page"]["places"]["plan"]["state"] == "not_in_plan"
+    assert legacy_detail["page"]["places"]["public_site"]["state"] == "public"
+    assert legacy_detail["page"]["summary"]["next"]["needs_decision"] is True
+
+    # Bio comparison: person-2 planned without files; stray-person unplanned public; olha matched by person=1.
+    assert kinds["bio"]["plan_comparison"]["planned_without_files_slugs"] == ["person-2"]
+    assert kinds["bio"]["plan_comparison"]["unplanned_public_slugs"] == ["stray-person"]
+    assert snap["pages"]["bio/person-2"]["title"] == "Святослав"
+    assert snap["pages"]["bio/olha-kyivska"]["plan_status"] == "planned"
+
+    # History comparison: kruty-1918 planned without files; stray-hist unplanned public.
+    assert kinds["hist"]["plan_comparison"]["planned_without_files_slugs"] == ["kruty-1918"]
+    assert kinds["hist"]["plan_comparison"]["unplanned_public_slugs"] == ["stray-hist"]
+    assert listing["plan_comparison"]["planned_without_files_count"] == 3
+    assert listing["plan_comparison"]["unplanned_public_count"] == 4
+
+
+def test_three_places_merged_but_not_public_and_stale_public_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: merged hidden, merged unconfirmed, or post-baseline edited pages are wrongly shown as public."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(
+        repo / "plans/workflow/hist.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "hist",
+            "title": "History lessons",
+            "url_template": "/hist/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/history/lessons/{slug}/lesson.json",
+                "title_field": "title",
+                "published_field": "published",
+                "discovery": ["site/src/data/history/lessons/{slug}/lesson.json"],
+            },
+            "steps": [
+                {
+                    "id": "lesson",
+                    "title": "Lesson JSON",
+                    "needs": [],
+                    "proof": {"kind": "file", "path": "site/src/data/history/lessons/{slug}/lesson.json"},
+                },
+            ],
+        },
+    )
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T10:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T10:00:00Z")
+    _write_json(repo / "site/src/data/history/lessons/hidden-one/lesson.json", {"title": "Hidden", "published": False})
+    _write_json(repo / "site/src/data/history/lessons/merged-only/lesson.json", {"title": "Merged", "published": True})
+    _write_json(repo / "site/src/data/history/lessons/live-one/lesson.json", {"title": "Live", "published": True})
+    _write_json(repo / "site/src/data/history/lessons/still-live/lesson.json", {"title": "Still Live", "published": True})
+    _write_json(repo / "site/src/data/history/lessons/stale-one/lesson.json", {"title": "Stale v1", "published": True})
+    _write_json(
+        repo / "plans/teacher-reads/before-check.json",
+        {"hist/live-one": "a" * 64, "hist/still-live": "c" * 64, "hist/stale-one": "b" * 64},
+    )
+    _git_commit_all(repo, "feat(hist): initial pages and baseline")
+
+    # Edit stale-one AFTER before-check.json was recorded.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T12:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T12:00:00Z")
+    _write_json(repo / "site/src/data/history/lessons/stale-one/lesson.json", {"title": "Stale v2", "published": True})
+    _git_commit_all(repo, "fix(hist): update stale-one")
+
+    # F4: removing a DIFFERENT entry (live-one) from shrink-only before-check.json never marks stale-one public again.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T14:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T14:00:00Z")
+    _write_json(repo / "plans/teacher-reads/before-check.json", {"hist/still-live": "c" * 64, "hist/stale-one": "b" * 64})
+    _git_commit_all(repo, "docs(hist): remove live-one from before-check baseline")
+
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    pages = snap["pages"]
+
+    assert pages["hist/hidden-one"]["places"]["repository"]["state"] == "merged_hidden"
+    assert pages["hist/hidden-one"]["places"]["public_site"]["state"] == "not_public"
+    assert pages["hist/hidden-one"]["places"]["merged_not_public"] is True
+    assert pages["hist/hidden-one"]["summary"]["next"]["decision_reason"] == "merged_not_public"
+
+    assert pages["hist/merged-only"]["places"]["repository"]["state"] == "merged_published"
+    assert pages["hist/merged-only"]["places"]["public_site"]["state"] == "not_confirmed"
+    assert pages["hist/merged-only"]["places"]["merged_not_public"] is True
+
+    # still-live stayed in before-check.json and was not edited -> public.
+    assert pages["hist/still-live"]["places"]["public_site"]["state"] == "public"
+    assert pages["hist/still-live"]["places"]["merged_not_public"] is False
+
+    # live-one was removed from before-check.json and has no live_check receipt yet -> not_confirmed.
+    assert pages["hist/live-one"]["places"]["public_site"]["state"] == "not_confirmed"
+    assert pages["hist/live-one"]["places"]["merged_not_public"] is True
+
+    # stale-one remains stale even though before-check.json had a later commit removing live-one!
+    assert pages["hist/stale-one"]["places"]["repository"]["state"] == "merged_published"
+    assert pages["hist/stale-one"]["places"]["public_site"]["state"] == "stale"
+    assert pages["hist/stale-one"]["places"]["merged_not_public"] is True
+
+    # F3: a valid current live_check receipt stays public (merged_not_public=False) even if an unrelated earlier step is missing.
+    lc_repo = tmp_path / "lc-content"
+    _init_git_repo(lc_repo)
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T10:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T10:00:00Z")
+    _write_json(
+        lc_repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_field": "title",
+                "published_field": None,
+                "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+            },
+            "steps": [
+                {"id": "new_early_step", "title": "Newly added step", "needs": [], "proof": {"kind": "file", "path": "plans/a1-course/lessons/{slug}/missing.md"}},
+                {"id": "teacher_read", "title": "Teacher read", "needs": ["new_early_step"], "proof": {"kind": "teacher_read", "path": "plans/teacher-reads/a1/{slug}.json"}},
+                {"id": "publish", "title": "Publish", "needs": ["teacher_read"], "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"}},
+                {"id": "live_check", "title": "Live check", "required_for_publish": False, "needs": ["publish"], "proof": {"kind": "live_check", "path": "plans/teacher-reads/live-checks/a1/{slug}.json", "required_fields": ["page", "url", "checked_at", "fingerprint"]}},
+            ],
+        },
+    )
+    fp = "sha256-b64:" + "A" * 43
+    ts_p = lc_repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    ts_p.parent.mkdir(parents=True)
+    ts_p.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _write_json(
+        lc_repo / "plans/teacher-reads/a1/lesson-01.json",
+        {"page": "a1/lesson-01", "fingerprint": fp, "model": "gemini-4-neon", "date": "2026-12-25", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": "2026-12-25T09:00:00Z", "step_timestamps": {"publish": "2026-12-25T10:00:00Z"}},
+    )
+    _git_commit_all(lc_repo, "feat(a1): lesson 1 published")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-25T11:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-25T11:00:00Z")
+    _write_json(
+        lc_repo / "plans/teacher-reads/live-checks/a1/lesson-01.json",
+        {"page": "a1/lesson-01", "fingerprint": fp, "checked_at": "2026-12-25T11:00:00Z", "url": "https://example.org/a1/lesson-01/"},
+    )
+    _git_commit_all(lc_repo, "docs(a1): valid live check")
+    lc_snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "lc-ctx"), repo_root=lc_repo)
+    lc_page = lc_snap["pages"]["a1/lesson-01"]
+    lc_steps = {s["id"]: s for s in lc_page["steps"]}
+    assert lc_steps["live_check"]["status"] == "does not count"
+    assert lc_page["places"]["public_site"]["state"] == "public"
+    assert lc_page["places"]["public_site"]["source"] == "live_check"
+    assert lc_page["places"]["merged_not_public"] is False
+
+
+def test_older_v1_snapshot_projection_stays_backwards_compatible() -> None:
+    """Defect class: projecting a stored page-life-snapshot.v1 from before planned/actual fields crashes on missing keys."""
+    legacy_snap = {
+        "schema_version": "page-life-snapshot.v1",
+        "availability": "ok",
+        "reason": None,
+        "collected_at": "2026-12-25T10:00:00Z",
+        "git_available": True,
+        "kinds": [{"kind": "bio", "title": "Lives", "total_pages": 1}],
+        "pages": {
+            "bio/test": {
+                "kind": "bio",
+                "kind_title": "Lives",
+                "slug": "test",
+                "title": "Test",
+                "url": "/bio/test/",
+                "published": True,
+                "done_count": 1,
+                "missing_count": 0,
+                "invalid_count": 0,
+                "next_count": 0,
+                "not_yet_count": 0,
+                "total_steps": 1,
+                "missing_steps": [],
+                "invalid_steps": [],
+                "attention_steps": [],
+                "waiting_for": None,
+                "last_updated": "2026-12-25",
+                "steps": [{"id": "s1", "title": "Step 1", "required_for_publish": True, "status": "done", "who": []}],
+                "pull_requests": [],
+                "sources": [],
+                "recordings": [],
+                "tasks": [],
+            }
+        },
+        "prompts": {},
+        "workflow_errors": [],
+    }
+    listing = page_life.project_list_response(legacy_snap)
+    assert listing["total_pages"] == 1
+    assert listing["pages"][0]["summary"]["planned"] == 1
+    assert listing["pages"][0]["summary"]["done_with_proof"] == 1
+    detail = page_life.project_detail_response(legacy_snap, kind="bio", slug="test")
+    assert detail is not None
+    assert detail["page"]["summary"]["planned"] == 1
+    assert detail["page"]["older_plan_steps"] == []

@@ -34,9 +34,11 @@ import argparse
 import base64
 import contextlib
 import functools
+import io
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -716,9 +718,8 @@ class Submission:
         return True
 
     def _enqueue(self, ticket: Ticket) -> Ticket:
-        from lu_machinery.dispatcher import admission
         from lu_machinery.dispatcher.worker import _identity
-        from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
+        from lu_machinery.orchestration import dispatch_admission
 
         argv = self.argv
         if "--task-id" not in {word.partition("=")[0] for word in argv}:
@@ -738,13 +739,7 @@ class Submission:
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
                 raise Conflict(_ID_SPENT)
-            process, _launch = dispatch_isolation.spawn_detached_worker(
-                [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", ticket["file"], ticket["run_nonce"]],
-                task_id=f"queue-{ticket['task_id']}", run_nonce=ticket["run_nonce"],
-                popen=functools.partial(subprocess.Popen, cwd=tasks_dir()), env=dict(os.environ),
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                allow_fallback=not admission.is_managed_host(),
-            )
+            process = _spawn(ticket)
             ticket.update(pid=process.pid, process_start=_identity(process.pid))
             _save(ticket)
             try:
@@ -754,6 +749,46 @@ class Submission:
                 (directory() / ticket["file"]).unlink()
                 raise
         return ticket
+
+
+def _spawn(ticket: Ticket | None = None) -> subprocess.Popen[bytes]:
+    """Only a waiter changes directory and drops the caller's output streams."""
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.orchestration import dispatch_isolation
+
+    args = ["first"] if ticket is None else [ticket["file"], ticket["run_nonce"]]
+    output = None if ticket is None else subprocess.DEVNULL
+    process, _launch = dispatch_isolation.spawn_detached_worker(
+        [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", *args],
+        task_id="queue-first" if ticket is None else f"queue-{ticket['task_id']}",
+        run_nonce=uuid.uuid4().hex if ticket is None else ticket["run_nonce"],
+        popen=functools.partial(subprocess.Popen, cwd=None if ticket is None else tasks_dir()), env=dict(os.environ),
+        stdin=subprocess.PIPE, stdout=output, stderr=output, allow_fallback=not admission.is_managed_host(),
+    )
+    return process
+
+
+def first_attempt(argv: Sequence[str], *, read_stdin: bool) -> int:
+    """Run the initial CLI attempt in the same isolation as a waiter, before it can own a hold.
+
+    The caller only waits. The child inherits both output streams (including the early run identity)
+    and receives the whole request privately, so a partial send cannot launch a truncated brief.
+    """
+    from lu_machinery.orchestration import dispatch_isolation
+
+    brief = sys.stdin.buffer.read() if read_stdin else b""
+    payload = json.dumps({"argv": argv, "brief": base64.b64encode(brief).decode()}).encode()
+    try:
+        # The supervisor launch reports any fallback itself. Don't duplicate that warning on the CLI.
+        with contextlib.redirect_stderr(None):
+            process = _spawn()
+    except dispatch_isolation.DispatchIsolationError as exc:
+        raise ValueError(f"could not start dispatcher: {exc}") from exc
+    process.communicate(payload)
+    if process.returncode < 0:
+        # Preserve signal termination for callers that distinguish it from a refusal.
+        signal.raise_signal(-process.returncode)
+    return process.returncode
 
 
 def _attempt(payload: Mapping[str, Any], brief: bytes, own: str) -> subprocess.CompletedProcess[bytes]:
@@ -771,10 +806,17 @@ def _pause(ticket: Ticket | None = None) -> None:
 
 
 def main(argv: Sequence[str]) -> int:
-    """The process behind one ticket: try until the answer is not "no capacity", then settle the ticket."""
-    [name, run_nonce] = argv
+    """One initial attempt, or the process behind one ticket until it settles."""
     payload = json_depth.loads(sys.stdin.read(), max_depth=placement._JSON_MAX_DEPTH)
     brief = base64.b64decode(payload["brief"])
+    if argv == ["first"]:
+        from lu_machinery.dispatcher import cli
+
+        if payload["argv"][:1] != ["dispatch"]:
+            raise ValueError("expected a dispatch command")
+        sys.stdin = io.TextIOWrapper(io.BytesIO(brief))
+        return cli.main(payload["argv"], initialize_process=True, detached=True)
+    [name, run_nonce] = argv
     error = "queued dispatch ended without an answer"
     while True:
         _pause(_load(directory() / name, run_nonce))

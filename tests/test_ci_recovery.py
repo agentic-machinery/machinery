@@ -80,6 +80,7 @@ class Transport:
         self.workflow_path = ".github/workflows/ci.yml"
         self.artifacts_response = None
         self.merge_queue_enabled = True
+        self.title = "Change"
         self.queue_entry_oid = TESTED
         self.merge_state = "CLEAN"
         self.mutation_queries = []
@@ -168,6 +169,7 @@ class Transport:
                         "pullRequest": {
                             "headRefOid": self.head,
                             "isMergeQueueEnabled": self.merge_queue_enabled, "id": "PR_fixture_42",
+                            "title": self.title, "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                             "viewerMergeHeadlineText": "change (#42)",
                             "viewerMergeBodyText": "change",
                         }
@@ -988,7 +990,7 @@ def test_branch_rerun_does_not_block_normal_initial_enqueue(setup, action, remov
     assert prior["action"] == "run-rerun"
 
 
-@pytest.mark.parametrize("mode", ["already-ejected", "zero-cancelled-jobs", "pr-merge-ejected"])
+@pytest.mark.parametrize("mode", ["already-ejected", "zero-cancelled-jobs", "pr-merge-ejected", "held"])
 def test_cancelled_merge_group_no_artifact_recovers_via_dequeue_and_enqueue(setup, mode):
     """Defect class: ejected cancelled merge-group run of the configured CI workflow with 0 candidate artifacts and no failing job/step recovers via one-per-head re-enqueue."""
     root, transport = setup
@@ -1018,6 +1020,14 @@ def test_cancelled_merge_group_no_artifact_recovers_via_dequeue_and_enqueue(setu
             {"id": 456, "status": "completed", "conclusion": "cancelled", "steps": [{"name": "pytest", "conclusion": "cancelled"}, {"name": "cleanup", "conclusion": None}]},
         ]
 
+    if mode == "held":
+        # A later hold must prevent run-rerun from enqueueing or consuming the one recovery.
+        transport.title = "[hold] Wait"
+        with pytest.raises(gate.PublishBlocked, match="PR_ON_HOLD"):
+            pub.publish("run-rerun", number=123, repo="unit/public", cwd=root, env={}, runner=transport)
+        assert not transport.writes
+        assert pub.recovery.first_attempt(pub.recovery.ledger_path(root), "github.com/unit/public", 42, HEAD) is None
+        return
     if mode == "pr-merge-ejected":
         transport.proof.update(diagnosis="infrastructure", undermines_approval=False, failed_tests=[])
         result = pub.publish(

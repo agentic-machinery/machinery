@@ -10,6 +10,7 @@ import json
 import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -153,7 +154,7 @@ def test_fixture_week_regression_is_the_top_bottleneck_with_every_denominator(ba
             assert {"value", "denominator", "known", "unknown", "unknown_share"} <= set(block)
             if block["denominator"] is None:
                 assert block["value"] is None and block["reason"]  # a gap or a withheld source says why
-    assert _metric(document, "rework_after_merge")["this_week"]["reason"] == "no_recorded_source"
+    assert _metric(document, "rework_after_merge")["this_week"]["reason"] == "ledger_inputs_not_supplied"
     assert _metric(document, "worker_done_rate")["change"]["state"] == "same"
     # Default retention covers both rolling weeks, even after midnight.
     assert result["weeks"]["last_week"]["retained_share"] == 1 == result["weeks"]["this_week"]["retained_share"]
@@ -1197,15 +1198,119 @@ def test_lead_time_joins_unique_opened_pr_when_task_settled_before_merge(
     assert lead["detail"]["p95_s"] == 7200.0
 
 
-def test_merge_queue_ejections_removed_with_reason_and_rework_gap_kept(batch_state: Path) -> None:
+def test_delivered_findings_distinguish_heads_and_unchecked_labels(
+        batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: repeated publications become later findings or a contest, stale run or diff counts as real."""
+    from lu_machinery.review import first_pass_report as fp
+
+    monkeypatch.setattr(fp.msr, "fleet_catalog", lambda: REPOS)
+    inputs = fp.read_first_pass_inputs(batch_state, rows=_stable_rows)
+    inputs.publication_counts.clear()
+    inputs.outcome_counts.clear()
+    started = LAST_WEEK - timedelta(hours=1)
+    for task, head, at, ids in (
+        ("first", "a" * 40, LAST_WEEK, ("a", "b")),
+        ("same", "a" * 40, LAST_WEEK, ("c",)),
+        ("later", "b" * 40, THIS_WEEK - timedelta(hours=1), ("d", "e", "f", "g")),
+    ):
+        pub = {"task_id": task, "repository": "example-org/pub", "pr": 300, "head": head,
+               "verdict": "CHANGES_REQUESTED", "published_at": at.isoformat()}
+        inputs.publications[task] = [pub, pub.copy()]
+        key = fp.msr.publication_key(pub)
+        inputs.outcome_requirements[(*key[:4], started)] = ids
+        for fid in ids:
+            finding = (*key[:3], fid, head, started)
+            if fid == "g":
+                inputs.resolutions[finding] = {"outcome": "confirmed", "recorded_at": THIS_WEEK}
+                inputs.labels[(*finding[:-1], started - WEEK_AGO)] = ("model", "fixed", THIS_WEEK)
+            else:
+                label = {"a": "fixed", "b": "wrong", "c": "invented"}.get(fid, "fixed")
+                inputs.labels[finding] = ("model", label, NOW if fid == "e" else THIS_WEEK)
+            if fid == "f":
+                inputs.contests[finding] = THIS_WEEK
+    # A later approval can carry findings even when there are no blocking IDs.
+    inputs.publications["approved"] = [{"task_id": "approved", "repository": "example-org/pub",
+                                      "pr": 300, "head": f"{300:040x}", "verdict": "APPROVED",
+                                      "published_at": (THIS_WEEK - timedelta(minutes=10)).isoformat()}]
+    rows = [*inputs.rows[0], {"role": "review", "repo": "pub", "pr": 300, "task_id": "approved",
+                              "pinned_head": f"{300:040x}", "review": {"priorities": {"P2": 1}}}]
+
+    document = _report(batch_state, first_pass=None, model_stats=lambda: replace(inputs, rows=(rows, {})))
+    later = _metric(document, "later_round_findings")["this_week"]
+    assert (later["detail"]["numerator"], later["denominator"], later["unknown"]) == (1, 8, 7)
+    assert later["detail"]["findings"] == 5
+    real = _metric(document, "confirmed_real_share")["this_week"]
+    assert (real["detail"]["numerator"], real["denominator"], real["unknown"], real["value"]) == (2, 8, 4, 0.5)
+    assert real["detail"]["prs_without_counts"] == 7
+
+
+def test_rework_tracks_named_repairs_and_reverts_only_within_fourteen_days(
+        batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a foreign reference, stale history, late fix or immature merge is counted as a known outcome."""
+    import subprocess
+
+    from lu_machinery.orchestration import fleet_repos
+    from lu_machinery.review import first_pass_report as fp
+
+    repo = tmp_path / "history"
+    repo.mkdir()
+
+    def git(*args: str, at: datetime = NOW) -> str:
+        env = dict(os.environ, GIT_AUTHOR_DATE=at.isoformat(), GIT_COMMITTER_DATE=at.isoformat())
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                        *args], cwd=repo, env=env, text=True, timeout=10).strip()
+
+    git("init", "--quiet", "-b", "main")
+    mature = THIS_WEEK - 2 * WEEK_AGO
+    events: list[tuple[datetime, dict[str, Any]]] = []
+    for pr in range(10, 16):
+        _delivered(events, pr, mature - timedelta(hours=1), mature)
+        if pr != 15:  # no local merge evidence for this delivery
+            git("commit", "--allow-empty", "-m", f"feature (#{pr})", at=mature)
+    _write(batch_state, events)
+    reverted = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-m", "fix: repair PR #10 and foreign/repo#11 (#20)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "fix finding review-twelve:F1. (#21)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "fix: repair PR #200 (#26)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "Revert PR #13 (#22)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", f'Revert "feature"\n\nThis reverts commit {reverted}.', at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "fix finding unpublished:F1 (#25)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "docs: #11 needs no fix (#24)", at=THIS_WEEK)
+    git("commit", "--allow-empty", "-m", "fix #11 (#23)", at=THIS_WEEK + timedelta(seconds=1))
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr(fleet_repos, "resolve_fleet_repo", lambda key, **kw: (REPOS[key], repo))
+    monkeypatch.setattr(fp.msr, "fleet_catalog", lambda: REPOS)
+    inputs = fp.read_first_pass_inputs(batch_state, rows=_stable_rows)
+    inputs.publication_counts.clear()
+    inputs.publications["review-twelve"] = [
+        {"task_id": "review-twelve", "repository": "example-org/pub", "pr": 12, "head": "d" * 40,
+         "verdict": "CHANGES_REQUESTED", "published_at": mature.isoformat()}]
+    inputs.outcome_requirements["review-twelve", "example-org/pub", 12, "d" * 40, mature] = ("F1",)
+    inputs.outcome_requirements["unpublished", "example-org/pub", 11, "a" * 40, mature] = ("F1",)
+    doc = _report(batch_state, first_pass=None, model_stats=lambda: inputs)
+    assert doc["result"]["gaps"] == {}
+    for name in ("rework_after_merge", "revert_after_merge"):
+        block = _metric(doc, name)["this_week"]
+        assert (block["detail"]["numerator"], block["denominator"], block["unknown"], block["value"]) == (2, 6, 1, 0.4)
+        assert block["detail"]["recent"]["unknown"] == 8
+        assert _metric(doc, name)["last_week"]["detail"]["recent"]["detail"]["numerator"] == 0
+        assert f'lu_process_metric_value{{metric="{name}",week="this_week"}} 0.4' in process_report.render_prometheus(doc)
+    assert "count=2" in process_report.render_text(doc)
+    assert _metric(doc, "later_round_findings")["this_week"]["unknown"] == 8
+    git("update-ref", "refs/remotes/origin/main", "HEAD~8")
+    stale = _report(batch_state, first_pass=None, model_stats=lambda: inputs)
+    assert _metric(stale, "rework_after_merge")["this_week"]["unknown"] == 6
+
+
+def test_merge_queue_ejections_removed_with_reason_and_rework_gap_retired(batch_state: Path) -> None:
     """Defect class: a removed gap metric lingers without a recorded reason, or rework_after_merge is dropped
-    instead of staying explicitly unknown."""
+    when its inputs are withheld."""
     doc = _report(batch_state)
     result = doc["result"]
     metric_ids = [metric["id"] for metric in result["metrics"]]
     assert "merge_queue_ejections" not in metric_ids
     assert "rework_after_merge" in metric_ids
-    assert result["gaps"] == {"rework_after_merge": "no_recorded_source"}
+    assert result["gaps"] == {}
     assert "merge_queue_ejections" in result["removed_metrics"]
     assert "merge_queue_reentry_rate" in result["removed_metrics"]["merge_queue_ejections"]
     prom = process_report.render_prometheus(doc)

@@ -37,3 +37,53 @@ Reordering existing steps requires a `workflow:<kind>` decision.
 A link covers only the named obligations in the change that introduces it.
 Reviewers verify the source and rationale. Changing a proof requires that
 review even when the new proof appears stronger.
+
+## Finding and updating a document
+
+Run `.venv/bin/python -m lu_machinery.docs.find --file src/main.py --json`
+from a checkout to see the file's documents and active decisions at HEAD.
+Use `kind: standing` for a review date or `kind: technical` for an expiry.
+Existing decisions without a kind keep their date convention.
+
+Change each exactly mapped document with its code. The YAML header block of
+a document never counts as a document change. The checker splits the body
+into blocks (paragraph, list item, table row, code block) with white space
+and line breaks normalised. A changed, added or removed block counts
+automatically only if it contains no digit and no English month name, before
+and after. When every changed block contains a digit or a month name, update
+the document and add a single commit trailer
+`Doc-Impact: <what changed and why it is enough>`, which the reviewer
+confirms. If behaviour stayed the same, use a single commit trailer such as
+`Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
+reason. A directory match warns. On a rename or split, move the mapping to
+the new files in the same change and update the document. Deleting a path
+while leaving its mapping behind fails.
+
+List source directories with trailing slashes under `code_roots`. Each
+unmapped file directly under a root counts as one part. Deeper files count
+once per immediate directory. The checker computes both counts from Git.
+A new undocumented part always fails. For changes to older undocumented
+parts, update the document for just the affected part, adding at most one
+new document per part, and map it in the settings.
+
+Only ordinary code listed under `deferrable` in the trusted base is eligible
+for an urgent deferral. List repository-specific safety and publication paths
+under `protected`. They cannot be deferred, and the same holds for workflow
+definitions and the security review inventory. Eligibility
+needs a linked decision naming `deferrable:<path>`. Under `deferrals`, map
+the eligible path to `owner`, `reason` and `due` (an ISO date within seven
+days). Remove the entry when the document lands.
+
+## Generating a step table
+
+For a workflow named guide, map `guide` to a list of Markdown documents
+under `tables`. Run the following command and paste its complete output,
+including the markers, into each listed document.
+
+```sh
+.venv/bin/python -m lu_machinery.docs.policy --table guide
+```
+
+The phase column separates proof before publication from the later check
+of the live page. A changed or missing table fails. Keep required steps out
+of sections that describe optional or skipped work.

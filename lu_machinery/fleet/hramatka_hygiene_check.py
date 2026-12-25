@@ -160,14 +160,6 @@ def _count_task_list_items(body: str) -> tuple[int, int]:
     return checked, unchecked
 
 
-def _registered_worktrees(repo_root: Path) -> list[Path] | None:
-    """Return every registered git worktree path, or None if not detectable."""
-    entries = _registered_worktree_entries(repo_root)
-    if entries is None:
-        return None
-    return [path for path, _branch in entries]
-
-
 def _registered_worktree_entries(
     repo_root: Path,
 ) -> list[tuple[Path, str | None]] | None:

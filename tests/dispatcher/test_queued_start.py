@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
+import signal
+import subprocess
 
 import pytest
 
@@ -104,3 +108,102 @@ def test_a_resumed_start_is_refused_at_once(host):
                        "--branch", "paused", "--expected-head", head, expected=3)
     assert "live write workers" in refused.stderr and refused.stdout == ""
     assert not (host.tasks / "admission-queue").exists()
+
+
+@pytest.mark.parametrize("kind", ["immediate", "queued", "review", "worktree", "cancel"])
+def test_caller_exit_during_setup_neither_loses_nor_duplicates_an_admitted_start(host, kind):
+    """A tool timeout kills the caller's group after admission. Only explicit cancellation may stop the provider."""
+    task = "admitted"
+    record_path = host.tasks / f"{task}.json"
+    ready, gate, starts = (host.repo.parent / name for name in ("ready", "gate", "starts"))
+    # Stop inside worktree preparation, after the reservation has a path and before the supervisor exists.
+    with (host.repo / "lu_machinery/dispatcher/git.py").open("a") as overlay:
+        overlay.write(f"""
+_create = create_worktree
+def create_worktree(*args, **kwargs):
+    import fcntl
+    _create(*args, **kwargs)
+    with open({str(gate)!r}) as lock:
+        Path({str(ready)!r}).touch()
+        fcntl.flock(lock, fcntl.LOCK_SH)
+""")
+    provider = host.repo / "lu_machinery/dispatcher/providers/codex.py"
+    provider.write_text(provider.read_text().replace("def main():", f"""def main():
+    with open({str(starts)!r}, "a") as launched:
+        print(os.getpid(), file=launched)"""))
+    flags = []
+    prompt = "literal final response"
+    if kind == "queued":
+        flags = ["--mode", "workspace-write"]
+    else:
+        host.limit(2)
+    if kind == "review":
+        flags = ["--require-review-verdict", *host.review_target("echo")]
+        prompt = ('{"schema_version":"code-review-findings.v1","overall":{"correctness":"correct",'
+                  '"explanation":"No defects.","confidence":0.9,"review_complete":true},"findings":[]}')
+    if kind == "worktree":
+        flags = ["--worktree", str(host.repo / ".worktrees/dispatch/codex/own")]
+    args = ["dispatch", "--agent", "sol", "--model", "echo", "--task-id", task, "--prompt", prompt, *flags]
+    # The caller stays alive even when dispatch has returned a ticket already.
+    caller = "import subprocess, sys; subprocess.run(sys.argv[1:], check=True); sys.stdin.read()"
+    output = host.repo.parent / "answer"
+    errors = host.repo.parent / "errors"
+    with gate.open("w") as lock, output.open("w") as out, errors.open("w") as err:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with subprocess.Popen([host.python, "-c", caller, host.python, "lu_machinery/dispatch.py", *args],
+                              cwd=host.repo, env=host.env, start_new_session=True,
+                              stdin=subprocess.PIPE, stdout=out, stderr=err) as process:
+            try:
+                wait_until(lambda: process.poll() is not None or len(output.read_text().splitlines()) == 2, timeout=30)
+                assert process.poll() is None, errors.read_text()
+                if kind == "queued":
+                    assert "queued at position" in errors.read_text()
+                    host.limit(2)
+                wait_until(ready.exists, timeout=30, message="worktree preparation")
+                hold = json.loads(record_path.read_text())
+                assert hold["status"] == "spawning" and hold["pid"] is None
+                nonce = hold["run_nonce"]
+                assert output.read_text().splitlines() == [task, nonce]
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=10)
+        if kind == "cancel":
+            host.cli("cancel", task, "--run-nonce", nonce)
+        elif kind == "immediate":
+            assert json.loads(host.cli("status", task).stdout)["status"] == "spawning"
+            host.cli(*args, expected=2)
+            assert json.loads(record_path.read_text())["run_nonce"] == nonce
+    expected = {"cancel": "cancelled", "queued": "no_deliverable"}.get(kind, "done")
+    result = json.loads(host.cli("wait", task, "--run-nonce", nonce, "--timeout", "20", "--poll-interval", "0.05",
+                                 expected=int(expected != "done")).stdout)
+    assert (result["status"], result["run_nonce"]) == (expected, nonce), result.get("returncode_reason")
+    if kind == "cancel":
+        assert not starts.exists()
+    else:
+        assert len(starts.read_text().splitlines()) == 1
+
+
+def test_setup_refusal_before_tree_creation_keeps_the_announced_id_retryable(host):
+    """A failed checkout discarded the announced hold and left the reason under an unrelated task id."""
+    host.limit(2)
+    permit = host.repo.parent / "permit"
+    with (host.repo / "lu_machinery/dispatcher/git.py").open("a") as overlay:
+        overlay.write(f"""
+_create = create_worktree
+def create_worktree(*args, **kwargs):
+    if not Path({str(permit)!r}).exists():
+        raise ValueError("checkout unavailable")
+    return _create(*args, **kwargs)
+""")
+    args = ["dispatch", "--agent", "sol", "--model", "echo", "--task-id", "retry", "--prompt", "-"]
+    refused = host.cli(*args, stdin="first", expected=2)
+    task, nonce = refused.stdout.splitlines()
+    assert task == "retry" and "checkout unavailable" in refused.stderr
+    failed = json.loads(host.cli("status", task, "--run-nonce", nonce).stdout)
+    assert (failed["status"], failed["never_started_reason"], failed["pid"]) == ("failed", "setup_refusal", None)
+    assert "checkout unavailable" in failed["error"]
+    permit.touch()
+    second = host.cli(*args, stdin="first").stdout.splitlines()
+    assert second[0] == task and second[1] != nonce
+    assert host.settle(second)["status"] == "done"

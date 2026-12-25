@@ -1539,11 +1539,6 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   );
   border: 1px solid var(--pace-runs-dry);
 }
-.pace-swatch.is-5h {
-  width: 12px;
-  height: 5px;
-  background: var(--link);
-}
 .pace-list {
   list-style: none;
   margin: 0;
@@ -1577,6 +1572,17 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   font-weight: 700;
   font-size: 13px;
   color: var(--fg);
+}
+.pace-reset {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.pace-reset-date,
+.pace-reset-in,
+.reset-date,
+.reset-in {
+  white-space: nowrap;
 }
 .pace-badge {
   display: inline-flex;
@@ -1795,37 +1801,11 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   color: var(--muted);
   white-space: nowrap;
 }
-.pace-five-hour {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.pace-5h-label {
-  font-weight: 600;
-  color: var(--fg);
-}
-.pace-5h-track {
-  display: inline-block;
-  position: relative;
-  width: 56px;
-  height: 6px;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  overflow: hidden;
-}
-.pace-5h-fill {
-  display: block;
-  height: 100%;
-  background: var(--link);
-}
-.pace-5h-fill.is-hot {
-  background: var(--pace-runs-dry);
-}
-.pace-5h-text {
+.pace-5h-blocked {
   font-size: 12px;
+  font-weight: 600;
+  color: var(--pace-runs-dry);
+  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 640px) {
@@ -1835,7 +1815,6 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   .pace-proj-group { gap: 4px 8px; }
   .pace-meta-right { gap: 4px 10px; }
   .pace-rates { white-space: normal; }
-  .pace-five-hour { white-space: normal; }
 }
 @media (max-width: 640px) {
   body[data-monitor-home] .purpose { display: none; }
@@ -1863,8 +1842,7 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   .activity-bar,
   .pace-bar-used,
   .pace-bar-projected,
-  .pace-bar-rundry-cap,
-  .pace-5h-fill {
+  .pace-bar-rundry-cap {
     forced-color-adjust: none;
     background: Highlight;
   }

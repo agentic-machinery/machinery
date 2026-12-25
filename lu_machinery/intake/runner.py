@@ -23,9 +23,11 @@ from lu_machinery.intake.persist import (
     CtoPublisher,
     DirectAddFn,
     NewsLookupError,
+    PriorNewsState,
     alert_cto_if_high,
     default_state_dir,
     fetch_existing_event_keys,
+    load_alert_state,
     persist_items,
 )
 from lu_machinery.intake.secnews import collect_secnews
@@ -187,6 +189,8 @@ def run_intake(
     all_items = list(collected_by_key.values())
     runtime_errors: list[str] = []
 
+    prior_urgencies: dict[str, str] = {}
+    prior_states: dict[str, PriorNewsState] = {}
     if existing_keys is not None:
         known_keys = existing_keys
     elif dry_run and not _has_configured_news_backend(conn=news_conn, news_cli=news_cli, news_api_url=news_api_url):
@@ -195,6 +199,8 @@ def run_intake(
         try:
             known_keys = fetch_existing_event_keys(
                 candidate_keys=[item.event_key for item in all_items],
+                prior_urgencies=prior_urgencies,
+                prior_states=prior_states,
                 conn=news_conn,
                 news_cli=news_cli,
                 news_api_url=news_api_url,
@@ -235,8 +241,46 @@ def run_intake(
         llm_runner=llm_runner,
     )
 
+    # news_store merges the higher urgency on conflict. Re-adding a known item
+    # without its original verdict would undo a LOW or MEDIUM classification.
+    # Confirmed exposure can change after first sight, e.g. a later KEV listing,
+    # while respecting prior human drop/daily judgments (F2 of #3560).
+    prior_alerted_keys: Mapping[str, str] = {}
+    alert_state_unreadable = False
+    if state_dir is not None:
+        try:
+            prior_alerted_keys = load_alert_state(state_dir)["alerted_keys"]
+        except AlertStateError:
+            alert_state_unreadable = True
+
+    exposures: list[IntakeItem] = []
+    promotions: list[IntakeItem] = []
+    for item in all_items:
+        if item.event_key not in known_keys or not (item.in_kev or item.active_exposure):
+            continue
+        prior = prior_states.get(item.event_key)
+        if prior is None:
+            # A key-only legacy listing allows an idempotent upsert without proving a new alert is due.
+            exposures.append(item)
+            continue
+        if prior.dropped:
+            # Dropped entries stay dropped in storage. Only a new KEV listing alerts once.
+            if item.in_kev:
+                promotions.append(item)
+            continue
+        if prior.urgency == "urgent":
+            continue
+        if prior.judged and (
+            not item.in_kev or alert_state_unreadable or f"kev:{item.event_key}" in prior_alerted_keys
+        ):
+            # An entry a person set to daily is not raised by exposure alone, and an
+            # already-raised KEV listing must not overwrite a later daily judgment.
+            continue
+        exposures.append(item)
+        promotions.append(item)
+
     persistence = persist_items(
-        all_items,
+        unseen_items + exposures,
         verdicts,
         dry_run=dry_run,
         conn=news_conn,
@@ -244,16 +288,15 @@ def run_intake(
         direct_add_fn=direct_add_fn,
     )
 
-    # Alert CTO on newly unseen HIGH-impact items plus any previously queued pending_high items
-    # whose prior publish failed, marking keys alerted only AFTER publish succeeds.
     try:
         alert = alert_cto_if_high(
-            unseen_items,
+            unseen_items + promotions,
             verdicts,
             dry_run=dry_run,
             publisher=cto_publisher,
             state_dir=state_dir,
             now=current_now,
+            prior_states=prior_states,
         )
     except AlertStateError as exc:
         runtime_errors.append(f"alert_state:{exc.reason}")

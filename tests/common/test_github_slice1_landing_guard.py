@@ -747,6 +747,7 @@ def publisher(tmp_path, monkeypatch, synthetic_opsec):
             "headRefOid": HEAD,
             "isMergeQueueEnabled": False,
             "mergeStateStatus": "CLEAN",
+            "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
             "viewerMergeHeadlineText": "clean (#1)",
             "viewerMergeBodyText": "* clean",
         }
