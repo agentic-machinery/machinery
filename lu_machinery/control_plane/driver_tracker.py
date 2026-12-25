@@ -1959,7 +1959,7 @@ def _scan_unentered_owner_messages(
         if item.get("kind") == "decision" and not decision_requires_action(stmt, dw):
             continue
         if (
-            item.get("kind") not in {"operator_order", "standing_order"}
+            item.get("kind") not in ("operator_order", "standing_order")
             and item.get("lane") != lead_lane
             and not re.search(r"(?i)\b(?:owner|operator)\b", stmt)
         ):
