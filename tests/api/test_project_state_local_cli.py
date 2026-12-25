@@ -86,12 +86,12 @@ def test_project_state_local_collect_reports_unresolvable_running_service(
     assert {services[name]["state"] for name in ("sources", "astro")} == {"stopped"}
 
 
-@pytest.mark.parametrize("older_release", [False, True])
-def test_the_report_carries_the_own_running_list_and_an_older_monitor_still_gets_the_rest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, older_release: bool,
+@pytest.mark.parametrize("refusal", [None, 422, 413])
+def test_the_report_carries_the_own_running_list_and_a_monitor_that_refuses_it_still_gets_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: int | None,
 ) -> None:
     """Defect class: the report lacks the tasks of its own store, or a Monitor of an older release, which refuses an
-    unknown key, loses the whole server."""
+    unknown key, or one for which the list is too large, loses the whole server."""
     tasks = tmp_path / "batch_state" / "tasks"
     tasks.mkdir(parents=True)
     (tasks / "helper.json").write_text(json.dumps({
@@ -105,10 +105,10 @@ def test_the_report_carries_the_own_running_list_and_an_older_monitor_still_gets
 
     def post(_url: str, document: dict, *, timeout_s: float) -> tuple[int, str]:
         received.append(json.loads(json.dumps(document)))
-        return (422, "invalid project state report") if older_release and "running_work" in document else (200, "{}")
+        return (refusal, "refused") if refusal and "running_work" in document else (200, "{}")
 
     monkeypatch.setattr(project_state_local, "_post_json", post)
     assert project_state_local.main(["--host-id", "mac-operator", "--repo-root", str(_init_repo(tmp_path)), "report"]) == 0
     assert [(row["id"], row["state"]) for row in received[0]["running_work"]["items"]] == [("helper", "working")]
-    assert ["running_work" in report for report in received] == ([True, False] if older_release else [True])
+    assert ["running_work" in report for report in received] == ([True, False] if refusal else [True])
     assert [row["id"] for row in received[-1]["workers"]] == ["helper"]

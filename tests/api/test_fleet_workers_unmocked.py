@@ -915,17 +915,18 @@ def test_a_damaged_list_of_another_server_is_told_and_costs_only_its_own_rows(wo
     report = _own_report(work_store, monkeypatch)
     (work_store.tasks / "helper.json").unlink()
     good = report["items"][0]
-    for change, whole, tickets in (
-        ({}, True, True), ({"complete": False}, False, True), ({"queue_readable": None}, True, False),
-        ({"items": [good, {**good, "id": "../helper"}]}, False, True), ({"items": [good, {**good, "id": "b", "limits": "disk"}]}, False, True),
-        ({"items": [good, {**good, "id": "b", "title": "Words of a brief"}]}, False, True),
-        ({"items": [good, None]}, False, True), ({"items": [{**good, "of_a_newer_release": 1}]}, True, True),
+    for change, whole in (
+        ({}, True), ({"complete": False}, False), ({"queue_readable": None}, False),
+        ({"items": [good, {**good, "id": "../helper"}]}, False), ({"items": [good, {**good, "id": "b", "limits": "disk"}]}, False),
+        ({"items": [good, {**good, "id": "b", "title": "Words of a brief"}]}, False),
+        ({"items": [good, None]}, False), ({"items": [{**good, "of_a_newer_release": 1}]}, True),
     ):
         _peer_report(work_store, {**report, **change})
         work = workers_collect.running_work(work_store.ctx)
-        assert (work["complete"], work["queue_readable"], work["total"], work["unseen_servers"]) == (whole, tickets, 1, []), change
+        assert (work["complete"], work["queue_readable"], work["total"], work["unseen_servers"]) == (True, True, 1, []), change
+        assert [(entry["server"], entry["complete"]) for entry in work["server_reports"]] == [("host-peer", whole)], change
     _peer_report(work_store, {**report, "items": "none"})
-    assert workers_collect.running_work(work_store.ctx)["complete"] is False
+    assert workers_collect.running_work(work_store.ctx)["server_reports"][0]["complete"] is False
     _peer_report(work_store, None)  # an older release, or a store that it could not read
     assert workers_collect.running_work(work_store.ctx)["unseen_servers"] == ["host-peer"]
 

@@ -81,8 +81,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     status, body = _post_json(args.post_url, document, timeout_s=args.timeout)
-    if status == 422 and document.pop("running_work", None) is not None:
-        # A Monitor of an older release refuses a key that it does not know; the rest of the report still counts.
+    if status in {413, 422} and document.pop("running_work", None) is not None:
+        # The list made the report too large, or a Monitor of an older release does not know the key; the rest still counts.
         status, body = _post_json(args.post_url, document, timeout_s=args.timeout)
     if status == 200:
         print(body)

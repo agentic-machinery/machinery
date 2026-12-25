@@ -974,7 +974,8 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     ``private`` marks work that no registered public repository covers and
     ``repository`` is the registry key, so this view is for the local-only brief: the workers route is open to public
     readers and never serves it. ``total`` counts running and starting tasks, ``waiting`` the starts that still wait;
-    a row whose process is gone is in neither.
+    a row whose process is gone is in neither. ``complete`` and ``queue_readable`` speak of this server's own store;
+    each entry of ``server_reports`` says whether that server's list is ``complete``.
     """
     tasks_dir = delegate_router._tasks_dir(ctx)
     # The queue first, then the records: a start that leaves the queue in between is then in the records, never in
@@ -992,19 +993,20 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
     items, complete, queue_readable = _store_work(active or (), queued)
     reports, unseen = _peer_reports(ctx)
-    for server, _age_s, report in reports:
-        complete = complete and report.get("complete") is True
-        queue_readable = queue_readable and report.get("queue_readable") is True
+    server_reports = []
+    for server, age_s, report in reports:
+        whole = report.get("complete") is True and report.get("queue_readable") is True
         rows = report.get("items")
         for given in rows if isinstance(rows, list) else (None,):
             try:
                 peer = PeerWork.model_validate(given)
             except ValidationError:
-                complete = False
+                whole = False
                 continue
             # A placed run is in both stores; one that this server has settled may still be in the last report.
             if peer.id not in items and not (tasks_dir / f"{peer.id}.json").exists():
                 items[peer.id] = {**peer.model_dump(exclude={"id"}), "server": None if peer.state in _QUEUED and peer.server is None else server}
+        server_reports.append({"server": server, "age_s": age_s, "complete": whole})
     in_review = {item["parent"] for item in items.values() if item["review"] and item["state"] in _WORK_STATES.values()}
     for task_id in in_review & items.keys():
         if items[task_id]["state"] == "working":
@@ -1013,7 +1015,7 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     return {
         "readable": active is not None, "complete": complete and not scan["coordinator_incomplete"],
         "queue_readable": tickets_readable and queue_readable, "unseen_servers": unseen,
-        "server_reports": [{"server": server, "age_s": age_s} for server, age_s, _report in reports],
+        "server_reports": server_reports,
         "total": sum(state != "gone" and state not in _QUEUED for state in states), "waiting": states.count("waiting"),
         "items": _below_their_starter({task_id: titled(item) for task_id, item in items.items()}),
     }

@@ -550,7 +550,7 @@ def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]]
     if not work["readable"]:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
     reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"]
-              else "other_servers_own_tasks_unknown" if work["unseen_servers"] else None)
+              else "other_servers_own_tasks_unknown" if work["unseen_servers"] or not all(report["complete"] for report in work["server_reports"]) else None)
     items = []
     for item in work["items"]:
         started = _stamp(item["started_at"])

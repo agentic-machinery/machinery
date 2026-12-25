@@ -1588,7 +1588,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
             "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "project": "Pub", "title_withheld": False}
     work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item],
-            "server_reports": [{"server": "host-peer", "age_s": 100.4}]}
+            "server_reports": [{"server": "host-peer", "age_s": 100.4, "complete": True}]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert [unconfirmed[name] for name in ("title", "title_withheld", "repository", "project")] == [None, True, None, None]
@@ -1596,11 +1596,12 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     running = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
-    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104}]
+    assert running["server_reports"] == [{"server": "host-peer", "age_s": 104, "complete": True}]
     assert (running["items"][0]["age_s"], running["items"][0]["title_withheld"], running["items"][0]["repository"]) == (300, False, "pub")
     assert running["items"][0]["title"].startswith("Repair ") and "/home/someone" not in running["items"][0]["title"]
 
-    for gap, reason in (({"unseen_servers": ["host-peer"]}, "other_servers_own_tasks_unknown"),
+    for gap, reason in (({"server_reports": [{"server": "host-peer", "age_s": 1.0, "complete": False}]}, "other_servers_own_tasks_unknown"),
+                        ({"unseen_servers": ["host-peer"], "server_reports": []}, "other_servers_own_tasks_unknown"),
                         ({"queue_readable": False}, "waiting_starts_unreadable"),
                         ({"complete": False}, "some_task_records_unreadable")):
         work.update(gap)
