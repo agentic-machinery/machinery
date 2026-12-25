@@ -265,7 +265,8 @@ def check_table(text: str, doc: str, flow: dict) -> None:
     for index, token in enumerate(tokens):
         if token.type not in ("inline", "fence", "code_block", "html_block"):
             continue
-        body = re.sub(r"(?i)</(?:li|tr|p|div)>", "\n", token.content)
+        body = token.content.replace("\n", " ") if token.type == "html_block" else token.content
+        body = re.sub(r"(?i)</(?:li|tr|p|div)>", "\n", body)
         raw = re.sub(r"<[^<>\n]+>", " ", body).replace("*", "").replace("_", " ").replace("`", "")
         line = " ".join(raw.split()).lower()
         negative = re.search(r"\b(?:not part of (?:the )?work|optional|skipped|out of scope)\b", line)
@@ -291,18 +292,32 @@ def check_table(text: str, doc: str, flow: dict) -> None:
                     raise ValueError(f"Remove the contradiction about required step {step['id']} in {doc}.")
 
 
-def content(text: str) -> str:
-    # A timestamp's container and label must not count as prose. Require independent
-    # evidence outside calendar lines, even in comments, tables and quoted YAML.
-    calendar = re.compile(r"(?<!\d)(?:19|20)\d\d(?:\d{4})?(?!\d)|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}")
-    metadata = re.compile(r"(?i)^(?:(?:last|next) )?(?:date|verified|updated|modified|reviewed|checked|review by)\b")
-    lines = []
-    for line in text.splitlines():
-        label = re.sub(r"[\W_]+", " ", line).strip()
-        if not label or calendar.search(line) or metadata.fullmatch(label) or (metadata.match(label) and any(c.isdigit() for c in label)):
+MONTHS = {"january", "february", "march", "april", "may", "june", "july", "august",
+          "september", "october", "november", "december"}
+MONTHS.update({word[:3] for word in MONTHS} | {"sept"})
+LABELS = {"page", "document", "date", "next", "last", "verified", "updated", "modified", "reviewed",
+          "checked", "tested", "review", "by", "on", "at", "today", "utc"}
+
+
+def content(text: str, *, numbers: bool = False) -> list[str]:
+    """Ordered words, independent of wrapping, Markdown styling and numeric values."""
+    words = []
+    for token in MarkdownIt().parse(text):
+        if token.type not in ("inline", "code_block", "fence", "html_block"):
             continue
-        lines.append(" ".join(line.split()))
-    return "\n".join(lines)
+        body = token.content
+        if token.children:
+            body = "".join("\n" if t.type in ("softbreak", "hardbreak") else t.content
+                           for t in token.children if t.type != "html_inline")
+        for line in re.sub(r"<!--.*?-->|<[^<>]+>", " ", body, flags=re.S).splitlines():
+            row = [w for w in re.findall(r"[^\W\d_]+", line.casefold()) if w not in MONTHS]
+            # A bare field label or a timestamp's separators are not instructions.
+            if row and row[0] not in {"on", "at", "by", "of"} and set(row) <= LABELS | {"t", "z", "st", "nd", "rd", "th", "of"} and any(c.isdigit() for c in line):
+                continue
+            if row and row[0] in {"last", "next", "date"} and set(row) <= LABELS:
+                continue
+            words.extend(re.findall(r"\d+", line) if numbers else row)
+    return words
 
 
 def part(path: str, roots: set[str]) -> str:
@@ -346,10 +361,8 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
     def updated(doc: str) -> bool:
         prior_text = document(base, doc) if doc in base.files else ""
         text = document(head, doc)
-        current, previous = set(content(text).splitlines()), set(content(prior_text).splitlines())
-        # A pure deletion of obsolete prose also counts. Adding a dateline to
-        # a prose line must not make its disappearance count as a deletion.
-        return bool(current - previous) or bool(current and previous - current and set(text.splitlines()) < set(prior_text.splitlines()))
+        current = content(text)
+        return bool(current) and current != content(prior_text)
 
     for kind, docs in after["tables"].items():
         require(kind in flows, f"Restore {WORKFLOWS}/{kind}.json for the step tables in {SETTINGS}.")
@@ -372,21 +385,28 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
                     f"Restore {doc} as a separate document for {key} in {SETTINGS}.")
 
     changed = {p for p in head.files.keys() | base.files.keys() if base.files.get(p) != head.files.get(p)}
+    new_paths = head.files.keys() - base.files.keys()
+
+    def successors(path: str) -> list[str]:
+        return [p for p in new_paths if head.files[p] == base.files.get(path)
+                or (p in mappings and path in prior and part(p, roots) == prior[path])]
+
     reason = git(head.repo, "log", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
                  f"{base.sha}..{head.sha}").decode().strip()
     waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
+    numeric = bool(re.fullmatch(r"numbers only \([^\r\n()]*\w[^\r\n()]*\)", reason))
     allowed = deferred(before, after, today, warnings)
     for path in before["deferrals"].keys() - after["deferrals"].keys():
         targets = [path]
         if path not in head.files:
-            targets = [p for p in changed if p not in base.files and head.files.get(p) == base.files.get(path)]
+            targets = successors(path)
             if not targets and waived:
                 continue
         docs = [doc for k, paths in mappings.items() if any(matches(p, k) for p in targets) for doc in paths]
         owed = [d for d in before["mappings"].get(path, []) if d in head.files] or mappings.get(path) or docs
         require(owed and all(updated(doc) for doc in owed),
                 f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
-    if waived:
+    if waived or numeric:
         warnings.append(f"Reviewer must confirm Doc-Impact: {reason}.")
     additions: dict[str, set[str]] = {}
     for path in sorted(changed):
@@ -401,13 +421,16 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             added = additions.setdefault(unit, set())
             added.update(doc for doc in direct or nearby if doc not in base.files)
             require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
-            moved = path not in head.files and any(head.files.get(p) == base.files[path] for p in mappings if p not in base.files)
+            moved = path not in head.files and any(p in mappings for p in successors(path))
             if unit in old and not moved and not direct and not waived and path not in allowed and not any(updated(doc) for doc in nearby):
                 errors.append(f"Update the document for {unit} and map it in {SETTINGS}.")
         if not direct and nearby:
             warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")
         for doc in direct:
             if updated(doc):
+                continue
+            if (numeric and doc in changed and doc in base.files and content(document(head, doc))
+                    and content(document(head, doc), numbers=True) != content(document(base, doc), numbers=True)):
                 continue
             if (waived or path in allowed) and path in base.files:
                 continue
