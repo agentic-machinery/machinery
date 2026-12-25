@@ -55,26 +55,27 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
 
 
-def test_a_waiting_start_keeps_its_card_and_no_words_of_its_brief(host):
-    """Defect class: a waiting start is known only by its task id, or a heading of its brief is told as its title."""
+def test_the_ticket_of_a_waiting_start_has_a_card_and_no_words_of_its_brief(host):
+    """Defect class: the ticket lacks the field from which a page takes the title, or keeps a heading of the brief."""
     host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "-",
-             stdin="Card: none\n\n## How you work\n\nMore words.")
+             stdin="## How you work\n\nMore words.")
     [path] = (host.tasks / "admission-queue").glob("*.json")
     ticket = json.loads(path.read_text())
     assert ticket["ticket"] == "none" and "How you work" not in json.dumps(ticket)
 
 
-@pytest.mark.parametrize(("brief", "options", "named"), [
-    ("Card: #7", {}, True),
-    ("Card: #7", {"data_class": "private-test"}, False),
-    ("Card: #7", {"input": ["notes.md"]}, False),
-    ("Card: someone/unregistered#1", {}, False),
+@pytest.mark.parametrize(("brief", "options", "number"), [
+    ("Card: #7", {}, "#7"),
+    ("Card: #7", {"data_class": "private-test"}, None),
+    ("Card: #7", {"input": ["notes.md"]}, None),
+    ("Card: someone/unregistered#1", {}, None),
 ])
-def test_the_ticket_of_private_work_does_not_name_it(brief, options, named):
-    """Defect class: the ticket of private work, or of work that may turn out private, keeps the card of its issue."""
+def test_the_ticket_names_the_issue_of_public_work_alone(brief, options, number):
+    """Defect class: a waiting public start loses the card of its issue, so a page knows it only by its task id; or the
+    ticket of private work, or of work that may turn out private, keeps it."""
     args = argparse.Namespace(**{"task_card": None, "data_class": None, "input": [], **options})
-    public = next(key for key, repo in load_fleet_repos().items() if repo.authorized_visibility == "public")
-    assert (queue._public_card(args, public, brief.encode()) is not None) is named
+    public = next(repo for repo in load_fleet_repos().values() if repo.authorized_visibility == "public")
+    assert queue._public_card(args, public.key, brief.encode()) == (f"{public.github}{number}" if number else None)
 
 
 def test_a_start_pinned_to_an_account_joins_only_a_start_with_that_pin(host):
