@@ -884,11 +884,13 @@
     ["Grok bot", "Grok"],
   ]);
 
+  const signInAccount = account => SIGN_IN_ACCOUNTS.get(account) ?? account;
+
   // A login can end after the snapshot was taken.
   const signInEnded = row => (toDate(row.expires_at)?.getTime() ?? Infinity) <= Date.now();
 
   function signInCell(account, logins) {
-    const loginAccount = SIGN_IN_ACCOUNTS.get(account) ?? account;
+    const loginAccount = signInAccount(account);
     if (!logins) return text("unknown", "muted");
     if (logins.state === "pending") return text("checking…", "muted");
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
@@ -1729,6 +1731,7 @@
     poolDisplayLabel,
     taskAccountPool,
     readingCell,
+    signInAccount,
     signInCell,
     liveAccounts,
     summarizeSubscriptions,

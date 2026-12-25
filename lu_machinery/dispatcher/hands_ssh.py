@@ -53,6 +53,12 @@ _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _LOGIN_ROWS_MAX = 8  # not-a-parameter: two Codex logins with at most two problems each, two of Claude and two of AGY
 # What a server's own sign-in probe (``api.account_logins``) says when the provider's CLI gave no answer.
 _PROBE_CODES = frozenset({"probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found", "agy_cli_not_found"})
+# Every code that ``codex_accounts`` can give, beside those of an unreadable binding file. A reply with any other code is
+# lost as a whole.
+_CODEX_LOGIN_CODES = frozenset(f"codex_account_{reason}" for reason in (
+    "ambient_conflict", "binding_shared", "default_not_subscription", "home_not_private", "home_unavailable",
+    "login_changed", "login_expired", "login_rejected", "login_unreadable", "login_unverified", "not_logged_in",
+    "renewal_busy", "renewal_failed", "renewal_late", "renewal_refused", "renewal_unknown", "unbound", "unknown"))
 _REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
@@ -134,15 +140,16 @@ def _is_login_row(row: object) -> bool:
     except ValueError:
         return False
     if row["account"] in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
-        if code is not None and (not isinstance(code, str) or code not in CLAUDE_ACCOUNT_REFUSAL_CODES | _PROBE_CODES):
-            return False
+        codes = CLAUDE_ACCOUNT_REFUSAL_CODES | _PROBE_CODES
     elif row["account"] in [f"agy:{label}" for label in AGY_ACCOUNT_LABELS]:
-        if code is not None and (not isinstance(code, str) or code not in AGY_LOGIN_CODES | _PROBE_CODES):
-            return False
-    elif row["account"] not in CODEX_SUBSCRIPTION_ACCOUNTS:
+        codes = AGY_LOGIN_CODES | _PROBE_CODES
+    elif row["account"] in CODEX_SUBSCRIPTION_ACCOUNTS:
+        codes = _CODEX_LOGIN_CODES | {code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES
+                                      if code.startswith("claude_account_binding_")}
+    else:
         return False
     return (dated
-            and (code is None or (isinstance(code, str) and _CODE.fullmatch(code) is not None))
+            and (code is None or (isinstance(code, str) and code in codes))
             and (since is None or (type(since) is int and 0 <= since < 10**11)))
 
 

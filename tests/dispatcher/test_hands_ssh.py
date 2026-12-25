@@ -15,6 +15,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1957,11 +1958,31 @@ def test_a_peer_reports_its_codex_logins_as_states_and_dates_only(
     assert hands.logins(timeout=1) == [sub, other, *claude]
     for bad in ({"since": "1"}, {"since": True}, {"since": 10**11}, {"account": "someone"}, {"ends_at": "soon"},
                 {"ends_at": "2026-02-30T00:00:00Z"}, {"ends_at": "2026-02-03T00:00:00"}, {"code": "a b"}, {"path": "/x"},
-                {"account": "agy:b", "code": "agy_account_secret"}, {"account": "agy:c"}, None):
-        accounts = [{**sub, "code": f"code_{n}"} for n in range(9)] if bad is None else [{**sub, **bad}]
+                {"account": "agy:b", "code": "agy_account_secret"}, {"account": "agy:c"},
+                {"code": "codex_account_secret"}, {"code": "codex_account_renewal_secret"}, None):
+        accounts = [sub] * 100 if bad is None else [{**sub, **bad}]
         monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, accounts=accounts: ({"ok": True, "accounts": accounts}, b""))
         with pytest.raises(pl.HandsReplyLost):
             hands.logins(timeout=1)
+
+
+def test_every_codex_problem_is_a_known_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class (PR 3609 round 1): main takes any text for a Codex code, or refuses a peer's whole answer because of a
+    code that ``codex_accounts`` really gives."""
+    from lu_machinery.agent_runtime import codex_accounts
+    from lu_machinery.dispatcher import hands_ssh
+
+    good = {"account": "b-sub", "ends_at": None, "since": None}
+    given = set(re.findall(r'"(codex_account_[a-z_]+)"', Path(codex_accounts.__file__).read_text(encoding="utf-8")))
+    assert "codex_account_login_expired" in given
+    assert [code for code in sorted(given) if not hands_ssh._is_login_row({**good, "code": code})] == []
+    binding = tmp_path / "codex_accounts.json"
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(binding))
+    for content, mode in (("{", 0o600), ("{}", 0o644), (" " * 20000, 0o600)):
+        binding.write_text(content)
+        binding.chmod(mode)
+        [row] = codex_accounts.login_report("b-sub")
+        assert row["code"].startswith("codex_account_binding_") and hands_ssh._is_login_row(row), row
 
 
 @pytest.mark.parametrize("refusal", ["verb_unknown", "server_busy"])

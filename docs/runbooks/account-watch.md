@@ -191,12 +191,12 @@ nothing, and a stop timeout of at least eight minutes.
 - **One round.** About every ten minutes main's Monitor checks its own logins and then asks each placement server for the
   state of its logins (`logins`: labels, dates and codes of Codex, Claude and AGY). These answers feed the alarm, the page
   and the first line. A server of an older release is asked `codex_logins`, which knows Codex and Claude only. A reading
-  that is older than 20 minutes is shown as unknown (`reading_too_old`).
+  that is older than 20 minutes is shown as unknown (`reading_too_old`), also when nothing collects new ones any more.
 - **Alarm.** `claude-cto` gets one message per account, server and problem, with the time it began: at once, or after 30
-  minutes when a check or a whole server gives no answer. A login that breaks again is a new message, and a message that
-  could not be sent is sent later. When nothing tells since when (a missing login, a silent server, a full disk), a
-  restart of the Monitor repeats the message. In legacy mode, which is for tests, the Monitor asks only when
-  `/api/runtime/logins` is read.
+  minutes when a check or a whole server gives no answer. No answer does not end a problem: only an answer about that
+  login does. A login that breaks again is a new message, and a message that could not be sent is sent later. When
+  nothing tells since when (a missing login, a silent server, a full disk), a restart of the Monitor repeats the message.
+  In legacy mode, which is for tests, the Monitor asks only when `/api/runtime/logins` is read.
 - **Placement.** A server offers a Codex subscription only while its login has not ended and the provider accepted it
   when it last answered. It reads the kept answer and never waits for the provider. An outage takes no account out. A new
   sign-in is offered after the next check, so within ten minutes. An updated server needs its first check too: until then
@@ -210,7 +210,8 @@ nothing, and a stop timeout of at least eight minutes.
   before it wrote its record, leaves its folder. It can be deleted by hand while the login works.
 - **Page.** A login is signed in only when the provider accepted it. An ended one, a missing one and one that the
   provider refused (401 or 403) are signed out. A check without an answer (network, time limit) is "unknown". Every
-  login shows the end that it names itself, also after that end. When there are other servers, each has its own line. A
+  login shows the end that it names itself, also after that end. When there are other servers, each has its own line, and
+  an account that only they have gets a row at the end of the table. A
   login that only a person can repair also leads the Monitor's brief.
 
 | Code | Meaning | What to do |

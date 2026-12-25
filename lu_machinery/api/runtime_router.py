@@ -3212,7 +3212,7 @@ def _public_logins(raw: object, ends: object) -> dict[str, Any]:
                 "reason_code": panel_values.reason(row.get("error"), _LOGIN_REASON_CODES)})
     subscriptions_ends = panel_values.mapping(ends)
     return {"state": panel_values.choice(snapshot.get("state"), {"pending", "ok"}, "unknown"),
-            **panel_values.scalars(snapshot, times=("read_at",)), **rows,
+            **panel_values.scalars(snapshot, times=("read_at", "servers_read_at")), **rows,
             "subscriptions": {"ends": {key: panel_values.scalars(panel_values.mapping(value),
                                                                           flags=("ended",), times=("ends_on",))
                                         for key, value in panel_values.mapping(subscriptions_ends.get("ends")).items()

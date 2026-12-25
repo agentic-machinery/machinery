@@ -23,7 +23,7 @@ The probes run in one background thread, never on the request path. The
 serving function returns the last snapshot and starts a refresh when the
 snapshot is missing or older than ``TTL_S``. Until the first snapshot exists,
 ``state`` is ``pending``. In a snapshot that no refresh replaced for ``_OLD_S``
-every login is unknown (``cached_snapshot``).
+every login is unknown (``cached_snapshot``, and ``expire`` for the copy that the snapshot store serves).
 
 ``plan_facts`` reads the plan facts no tool can read (plan name, monthly
 renewal, banked resets, the end date of a cancelled plan) from
@@ -81,8 +81,10 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
     DEFAULT_CLAUDE_ACCOUNT,
     ClaudeAccountRefused,
+    _claude_config_account_uuid,
     _open_claude_directory,
     _refuse_claude_launch,
+    load_claude_account_binding,
 )
 from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
@@ -98,7 +100,7 @@ from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
 
-from .claude_account_usage import _await_exit, _ProbeFailed, account_binding, child_env
+from .claude_account_usage import _CREDENTIALS, Facts, _await_exit, _facts, _ProbeFailed, child_env
 
 if TYPE_CHECKING:
     from lu_machinery.dispatcher.hands_ssh import SshHands
@@ -130,6 +132,7 @@ _SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server's probes run side by side 
 _PUBLISH_TIMEOUT_S = 60.0  # not-a-parameter: one local command
 _SERVER_SILENT = "codex_account_server_silent"
 _NOT_CHECKED = "codex_account_login_unverified"
+_SILENT_LOGIN = "silent"
 _OLD_READING = "reading_too_old"
 _OLD_S = 2 * TTL_S  # one refresh was missed; the Monitor's first line uses the same bound
 # Nobody answered: that says nothing about the login.
@@ -154,7 +157,7 @@ class _Problem:
 
 
 # Only the refresh thread uses these, and only one runs at a time.
-_problems: dict[tuple[str, str | None, str], _Problem] = {}  # by server, account and code
+_problems: dict[tuple[str, str | None, str], _Problem] = {}  # by server, account and code, any silence as _SILENT_LOGIN
 _had: set[tuple[str, str]] = set()  # each server's accounts, since this process started
 _unsent: list[str] = []  # messages that Fleet Comms did not take yet, also when all is well again
 
@@ -258,25 +261,37 @@ def _claude_fields(label: str) -> dict[str, Any]:
     return {"account": _CLAUDE_NAMES.get(label, f"Claude {label}"), "provider": "claude"}
 
 
+def _selected_claude(label: str) -> tuple[Path, str, Facts | None]:
+    """Where ``label``'s login is, the account it is bound to, and stat facts that change when the login does."""
+    if label == DEFAULT_CLAUDE_ACCOUNT:
+        directory = Path.home() / ".claude"
+        account = _claude_config_account_uuid(Path.home() / ".claude.json") or ""
+    else:
+        binding = load_claude_account_binding(label)
+        directory, account = binding.config_dir, binding.account_uuid
+    return directory, account, _facts(directory / _CREDENTIALS)
+
+
 def _claude_row(label: str) -> dict[str, Any]:
+    """What the CLI says about ``label``'s login. It asks nobody whose login that is: ``claude_login_report`` just did."""
     row = _claude_fields(label)
     claude = _cli("claude")
     if claude is None:
         return {**row, "logged_in": None, "error": "claude_cli_not_found"}
     try:
-        with account_binding(label) as binding, contextlib.ExitStack() as checked:
-            # The default login is bound to the host's sibling .claude.json by account_binding;
+        expected_directory, expected_account, _ = _selected_claude(label)
+        with contextlib.ExitStack() as checked:
+            # The default login is bound to the host's sibling .claude.json;
             # only a separately bound label has an in-directory global config to admit.
             if label != DEFAULT_CLAUDE_ACCOUNT:
-                directory = checked.enter_context(_open_claude_directory(binding.config_dir))
-                _refuse_claude_launch(directory, binding.account, os.environ)
+                directory = checked.enter_context(_open_claude_directory(expected_directory))
+                _refuse_claude_launch(directory, expected_account, os.environ)
             with tempfile.TemporaryDirectory(prefix="lu-login-", dir=ensure_scratch_root()) as home:
                 sandbox = Path(home)
                 result = _run(
                     [claude, "--setting-sources", "project,local", "auth", "status", "--json"],
-                    child_env(binding.config_dir, sandbox=sandbox), sandbox, with_stderr=False,
+                    child_env(expected_directory, sandbox=sandbox), sandbox, with_stderr=False,
                 )
-            expected_directory, expected_account = binding.config_dir, binding.account
     except ClaudeAccountRefused as exc:
         return {**row, "logged_in": None, "error": exc.code}
     except OSError:
@@ -389,6 +404,10 @@ def _native_row(
 
 
 def _claude_logins(label: str) -> list[dict[str, Any]]:
+    try:
+        asked = _selected_claude(label)
+    except (ClaudeAccountRefused, OSError):
+        asked = None  # the report names what is wrong
     # A working CLI can mask a lost exchange until expiry, so the renewal's own evidence comes first.
     report = claude_login_report(label)
     if label == DEFAULT_CLAUDE_ACCOUNT and report[0]["code"] == "claude_account_config_dir_missing":
@@ -396,6 +415,12 @@ def _claude_logins(label: str) -> list[dict[str, Any]]:
     if report[0]["code"]:
         return report
     row = _claude_row(label)
+    try:
+        same = _selected_claude(label) == asked
+    except (ClaudeAccountRefused, OSError):
+        same = False
+    if not same:  # the login was replaced meanwhile, so the provider's answer is about another one
+        return [_login_problem(label, "claude_account_identity_unavailable")]
     code = row.get("error") or ("claude_account_credentials_missing" if row.get("logged_in") is False else None)
     # The end of the sign-in. The report names that of the access, which a timer renews every few hours.
     return [{**_login_problem(label, code), "ends_at": row.get("expires_at")}]
@@ -425,17 +450,19 @@ def _probe_all(labels: Collection[str]) -> list[dict[str, Any]]:
         **dict.fromkeys(CODEX_SUBSCRIPTION_ACCOUNTS, login_report),
         **dict.fromkeys(_AGY_NAMES, _agy_logins), "grok": _grok_logins}
     answers: dict[str, list[dict[str, Any]]] = {}
+    deadline = time.monotonic() + _PROBE_TIMEOUT_S + 5
 
     def run(label: str) -> None:
         try:
-            answers[label] = ask[label](label)
+            answer = ask[label](label)
         except Exception:  # one broken probe must not blank the others
-            answers[label] = []  # its login has no answer
+            return  # its login has no answer
+        if time.monotonic() <= deadline:  # a late answer counts for nothing, also while others are still waited for
+            answers[label] = answer
 
     threads = [threading.Thread(target=run, args=(label,), daemon=True) for label in ask if label in labels]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + _PROBE_TIMEOUT_S + 5
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     return [row for label in ask if label in labels for row in answers.get(label) or [
@@ -504,13 +531,17 @@ def _publish(message: str) -> bool:
 
 
 def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
-    """One message for each problem that ``answers`` name, per server, account and time it began."""
+    """One message for each problem that ``answers`` name, per server, account and time it began.
+
+    Silence repairs nothing: a login's problem lasts until an answer about that login does not name it any more.
+    """
     now = int(time.time())
     for server, rows in answers.items():
-        named = {(server, row["account"], row["code"]): row for row in rows if row["code"] is not None}
-        if (server, None, _SERVER_SILENT) not in named:  # else nothing is known about its logins
-            for over in [key for key in _problems if key[0] == server and key not in named]:
-                del _problems[over]
+        named = {(server, row["account"], _SILENT_LOGIN if row["code"] in _SILENT else row["code"]): row
+                 for row in rows if row["code"] is not None}
+        silent = {account for _, account, code in named if code == _SILENT_LOGIN}  # None is the whole server
+        for over in [key for key in _problems if key[0] == server and key not in named and silent.isdisjoint({None, key[1]})]:
+            del _problems[over]
         for key, row in named.items():
             problem, since = _problems.get(key), row["since"]
             # Older peers date a failed check by the login file, not by the first missed response.
@@ -570,6 +601,16 @@ def _aged(rows: list[dict[str, Any]], read_at: str | None, now: datetime) -> lis
     if read_at is None or (now - datetime.fromisoformat(read_at)).total_seconds() <= _OLD_S:
         return rows
     return [{**row, "logged_in": None, "error": _OLD_READING, "expires_at": None} for row in rows]
+
+
+def expire(answer: dict[str, Any], now: datetime) -> bool:
+    """Age a stored answer of ``/api/runtime/logins`` in place, as ``cached_snapshot`` does; whether that changed it."""
+    before = [answer.get("accounts") or [], answer.get("servers") or []]
+    # A copy of an older Monitor does not say when the servers were asked: at that time or before.
+    for kind, read_at in (("accounts", answer.get("read_at")), ("servers", answer.get("servers_read_at") or answer.get("read_at"))):
+        answer[kind] = [{("reason_code" if name == "error" else name): value for name, value in row.items()}
+                        for row in _aged(answer.get(kind) or [], read_at, now)]
+    return before != [answer["accounts"], answer["servers"]]
 
 
 def cached_snapshot(now: datetime) -> dict[str, Any] | None:

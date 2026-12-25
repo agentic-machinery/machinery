@@ -28,8 +28,7 @@ def probe_env(monkeypatch, tmp_path):
     monkeypatch.setattr(account_logins.Path, "home", lambda: tmp_path)
     (tmp_path / ".claude").mkdir()
     monkeypatch.setattr(account_logins, "_cli", lambda name: f"/opt/{name}")
-    monkeypatch.setattr(account_logins, "account_binding", lambda label: nullcontext(
-        SimpleNamespace(config_dir=tmp_path / ".claude", account="acct-secret-uuid")))
+    monkeypatch.setattr(account_logins, "_selected_claude", lambda label: (tmp_path / ".claude", "acct-secret-uuid", None))
     monkeypatch.setattr(account_logins, "_open_claude_directory", lambda path: nullcontext(1))
     monkeypatch.setattr(account_logins, "_refuse_claude_launch", lambda *args: {})
     monkeypatch.setattr(account_logins, "ensure_scratch_root", lambda: tmp_path)
@@ -146,6 +145,7 @@ def fleet(monkeypatch):
     state.logins.update({label: [_login(account=label)] for label in ("a", "b")})
     monkeypatch.setattr(account_logins, "claude_login_report", lambda label: state.logins[label])
     monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": f"Claude {label}"})
+    monkeypatch.setattr(account_logins, "_selected_claude", lambda label: label)
     state.native, state.asked = {}, []
 
     def native(name, command, settings, read_login):
@@ -226,6 +226,23 @@ def test_a_silent_server_does_not_end_what_it_said_before(fleet):
     for answer in ([_login("codex_account_not_logged_in")], None, [_login("codex_account_not_logged_in")]):
         fleet.servers["peer-w"] = answer
         assert fleet.run() == 1
+
+
+def test_an_unanswered_question_does_not_end_a_loss(fleet):
+    """Defect class (PR 3609 round 1): one login that gives no answer looks repaired, so its loss is told a second time, or
+    the clock of its silence starts again when the reason of the silence changes."""
+    lost, silent = {"logged_in": False}, {"logged_in": None, "error": "probe_failed"}
+    for answer in (lost, silent, lost, silent, lost):
+        fleet.native["AGY b"] = answer
+        assert fleet.run() == 1
+    fleet.native.clear()  # an answer that the login works does end it
+    assert fleet.run() == 1
+    fleet.native["AGY b"] = silent
+    assert fleet.run() == 1
+    fleet.native["AGY b"] = {**silent, "error": "unreadable_status"}
+    assert [fleet.run(minutes) for minutes in (28, 3, 10)] == [1, 2, 2] and "unreadable_status" in fleet.sent[1][1]
+    fleet.native["AGY b"] = lost
+    assert fleet.run() == 3
 
 
 def test_a_message_that_was_not_taken_is_sent_later(fleet):
@@ -373,6 +390,63 @@ def test_each_gemini_account_is_asked_on_its_own_home(monkeypatch, tmp_path):
     assert [row["code"] for label in ("agy:a", "agy:b") for row in account_logins._agy_logins(label)] == [None, GEMINI_OUT]
 
 
+@pytest.fixture
+def claude_home(monkeypatch, tmp_path):
+    """A real login of the default Claude account. ``asked`` counts each question to the provider about whose it is."""
+    from lu_machinery.agent_runtime import attempt_boundary
+    from lu_machinery.api import claude_account_usage
+
+    person, organization = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+    state = SimpleNamespace(asked=[], home=tmp_path / ".claude")
+    state.home.mkdir(mode=0o700)
+    credentials = state.home / ".credentials.json"
+
+    def write(token):
+        credentials.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": token * 30, "refreshToken": "r" * 30, "expiresAt": int((time.time() + 8 * 3600) * 1000),
+            "scopes": ["user:inference"], "subscriptionType": "max"}}))
+        credentials.chmod(0o600)
+
+    write("t")
+    (tmp_path / ".claude.json").write_text(json.dumps(
+        {"oauthAccount": {"accountUuid": person, "organizationUuid": organization}}))
+    (tmp_path / ".claude.json").chmod(0o600)
+
+    def owner(*args, **options):
+        state.asked.append(args)
+        return person, {"uuid": organization, "organization_type": "claude_max"}
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(attempt_boundary, "_claude_selected_identity", owner)
+    # The checked opener refuses every home below a shared temporary directory.
+    monkeypatch.setattr(attempt_boundary, "_open_claude_directory", claude_account_usage._open_default_directory)
+    monkeypatch.setattr(attempt_boundary, "refuse_claude_machine_policy", lambda: None)
+    monkeypatch.setattr(attempt_boundary, "_refuse_profile_store", lambda env: None)
+    monkeypatch.setattr(claude_account_usage, "_prove_owner", owner)
+    monkeypatch.setattr(account_logins, "_cli", lambda name: f"/opt/{name}")
+    monkeypatch.setattr(account_logins, "ensure_scratch_root", lambda: tmp_path)
+    state.write = write
+    state.status = json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "accountUuid": person,
+                               "configDirectory": str(state.home), "loginExpiresAt": END}).encode()
+    monkeypatch.setattr(account_logins, "_run", lambda *args, **options: _completed(state.status))
+    return state
+
+
+def test_one_refresh_asks_once_whose_claude_login_it_is(claude_home, monkeypatch):
+    """Defect class (PR 3609 round 1): the renewal check and the status check each ask the provider, so an outage between
+    them makes a login unknown that was just accepted; or the answer about one login is used for its successor."""
+    good = {"account": "a", "ends_at": END, "code": None, "since": None}
+    assert account_logins._claude_logins("a") == [good] and len(claude_home.asked) == 1
+
+    def replaced(*args, **options):
+        claude_home.write("n")
+        return _completed(claude_home.status)
+
+    monkeypatch.setattr(account_logins, "_run", replaced)
+    [row] = account_logins._claude_logins("a")
+    assert (row["code"], row["ends_at"]) == ("claude_account_identity_unavailable", None)
+
+
 def test_a_server_answers_for_everything_a_placed_run_signs_in_with(fleet, monkeypatch):
     """Defect class: a kind of sign-in that placed runs use is missing in the server's answer, one that never answers
     holds up or removes the others, or main's end for a Claude sign-in (weeks) differs from the server's (hours)."""
@@ -400,6 +474,85 @@ def test_an_old_reading_is_unknown(fleet, monkeypatch):
         (None, "reading_too_old", None)}
 
 
+def test_a_stored_answer_that_nobody_renews_becomes_unknown(fleet):
+    """Defect class (PR 3609 round 1): the collector stopped, and its stored copy goes on to say "signed in", or the state
+    of the other servers counts as new because main's own was read later."""
+    from starlette.requests import Request
+
+    from lu_machinery.api import snapshot_store
+
+    fleet.servers["peer-x"] = [_login(account="agy:b", ends_at=None)]
+    fleet.run()
+    read = 1.8e9
+
+    def stamp(at):
+        return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def served(age, **changed):
+        answer = {**runtime_router._public_logins(
+            {"state": "ok", **account_logins._snapshot, "read_at": stamp(read), "servers_read_at": stamp(read)}, {}), **changed}
+        body = json.dumps({key: value for key, value in answer.items() if value is not None}).encode()
+        record = snapshot_store.SnapshotRecord(
+            key="runtime:logins", schema_version=1, status_code=200, content_type="application/json", headers={}, body=body,
+            etag=snapshot_store.compute_etag(body), collected_at=read, observed_at=read, stale_after_s=1500.0,
+            unavailable=False, payload_bytes=len(body), collect_ms=1.0)
+        response = snapshot_store.build_snapshot_response(
+            Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""}),
+            snapshot_store.SNAPSHOT_SPECS_BY_KEY["runtime:logins"], record, now=read + age)
+        data = json.loads(response.body)
+        assert response.headers["etag"] == snapshot_store.compute_etag(response.body)
+        return [{(row["logged_in"], row["reason_code"]) for row in data[kind]} for kind in ("accounts", "servers")]
+
+    good, old = {(True, None)}, {(None, "reading_too_old")}
+    assert served(account_logins._OLD_S - 1) == [good, good]
+    assert served(account_logins._OLD_S + 1) == [old, old]
+    assert served(60, servers_read_at=stamp(read - account_logins._OLD_S)) == [good, old]
+    assert served(account_logins._OLD_S + 1, servers_read_at=None) == [old, old]  # stored by an older Monitor
+
+
+def test_a_stale_pace_copy_names_no_sign_in_state():
+    """Defect class (PR 3609 round 1): the pace view stopped, and its rows go on to say "signed in"."""
+    from lu_machinery.api import snapshot_store
+
+    spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["state:pace:v1"]
+    body = json.dumps({"accounts": [{"account": "AGY b", "sign_in": {"status": "signed_in", "logged_in": True}}]}).encode()
+    record = SimpleNamespace(body=body, etag="x", collected_at=0.0, stale_after_s=spec.stale_after_s, unavailable=False)
+    aged, _, stale = snapshot_store._apply_dynamic_aging(spec, record, spec.stale_after_s + 1, {}, spec.stale_after_s + 1)
+    [row] = json.loads(aged)["accounts"]
+    assert stale and (row["sign_in"]["status"], row["sign_in"]["logged_in"]) == ("unknown", None)
+
+
+def test_the_page_has_a_row_for_a_sign_in_that_only_the_second_server_has():
+    """Defect class (PR 3609 round 1): main has no Gemini account b, so the page hides that the second server lost it; or
+    an account that has its own rows gets another one."""
+    script = """
+const fs = require("fs");
+globalThis.Machinery = require(process.argv[1]);
+const html = fs.readFileSync(process.argv[2], "utf8"), tag = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(tag) + tag.length);
+const body = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("const PANELS = ["));
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+console.log(new Function("Machinery", `${body};return subscriptionRows;`)(Machinery)(input.subs, input.budget, input.logins).groups);
+"""
+    logins = {"state": "ok", "accounts": [{"account": "AGY", "logged_in": True}], "servers": [
+        {"server": "peer-x", "account": name, "logged_in": name == "AGY"} for name in ("AGY", "AGY b")]}
+    account = {"account": "AGY Gemini", "reading": {}, "plan": {}}
+
+    def rows(budget):
+        page = subprocess.run(
+            ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")),
+             str(machinery_path("api/dashboards/subscriptions.html"))],
+            input=json.dumps({"subs": {"providers": [{"provider": "agy", "label": "AGY", "accounts": [account]}]},
+                              "budget": budget, "logins": logins}),
+            capture_output=True, text=True, check=True, timeout=15).stdout
+        return [row for row in page.split("<tr")[1:] if "AGY b" in row or "account b" in row]
+
+    [row] = rows(None)
+    assert "peer-x · SIGNED OUT" in row and row.count("<td") == 12
+    [row] = rows({"pools": {"agy:gemini:b": {}}})  # then it has a row of its own already
+    assert "Gemini account b (Gemini)" in row and "peer-x · SIGNED OUT" in row
+
+
 def test_main_loses_only_the_answers_that_take_too_long(fleet, monkeypatch):
     """Defect class: one login that never answers holds up the others for a time limit each, or an answer that comes
     after the limit changes what the page or the alarm already used."""
@@ -416,6 +569,29 @@ def test_main_loses_only_the_answers_that_take_too_long(fleet, monkeypatch):
     release.set()
     assert {row["account"]: row["code"] for row in rows}.items() >= {"a": "probe_timeout", "b": "probe_timeout", "b-sub": None}.items()
     assert rows == before
+
+
+def test_an_answer_after_the_limit_counts_for_nothing_while_others_are_still_waited_for(fleet, monkeypatch):
+    """Defect class (PR 3609 round 1): whether a late answer is used depends on which login the refresh collects last."""
+    monkeypatch.setattr(account_logins, "_PROBE_TIMEOUT_S", -4.8)
+    real_join, late_done = threading.Thread.join, threading.Event()
+    past = threading.Event()
+
+    def late(label):
+        past.wait(30)
+        return [_login(account=label)]
+
+    def join(thread, timeout=None):
+        real_join(thread, timeout)
+        if thread.is_alive() and not past.is_set():  # its time is over; now it answers before anything is collected
+            past.set()
+            real_join(thread, 30)
+            late_done.set()
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    monkeypatch.setattr(account_logins, "claude_login_report", late)
+    rows = {row["account"]: row["code"] for row in account_logins._probe_all(account_logins._LOGIN_NAMES)}
+    assert late_done.is_set() and rows["a"] == "probe_timeout" and rows["b-sub"] is None
 
 
 def test_a_check_that_hangs_on_main_is_an_outage(fleet, monkeypatch):
