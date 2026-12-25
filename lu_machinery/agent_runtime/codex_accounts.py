@@ -539,25 +539,25 @@ def _answer_problems(answer: Mapping[str, Any]) -> dict[str, float | None]:
 def _renewal_problems(home: Path, login: bytes, end: float) -> dict[str, float | None]:
     """What is wrong with the renewal of ``login``, as its record and its end show it, and since when. It still works.
 
+    A renewal is tried again and again, and each try writes a new record. So its outcome counts from when the renewal was
+    due, which stays the same as long as the login does. Only a damaged record, which stops the tries, has its own time.
     No lock is needed: a renewal that is saved meanwhile replaces the login, and ``_login_state`` looks again.
     """
-    left = end - time.time()
+    left, due = end - time.time(), end - RENEW_BEFORE_S
     if left > RENEW_BEFORE_S:
         return {}
-    since = _changed_at(home / _ATTEMPT_FILE)
     try:
         last = _last_attempt(home)
         if last is not None and last["key"] == _key_digest(login):
             renewed = _left_login(home, last)
             if renewed is None:
-                return {"codex_account_renewal_unknown": since}
+                return {"codex_account_renewal_unknown": due}
             if not _is_renewal(login, renewed):
-                return {"codex_account_renewal_refused": since}
+                return {"codex_account_renewal_refused": due}
     except CodexAccountRefused as exc:
         if exc.code != "codex_account_renewal_busy":
-            return {exc.code: since}
-    late = RENEW_BEFORE_S - _RENEWAL_LATE_S
-    return {"codex_account_renewal_late": end - late} if left < late else {}
+            return {exc.code: _changed_at(home / _ATTEMPT_FILE)}
+    return {"codex_account_renewal_late": due + _RENEWAL_LATE_S} if time.time() > due + _RENEWAL_LATE_S else {}
 
 
 def _kept_proof(home: Path, version: list[int]) -> dict[str, Any] | None:

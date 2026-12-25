@@ -628,12 +628,11 @@ def test_every_problem_of_a_renewal_is_in_the_report(codex_provider, killed_rene
     codes = lambda: [row["code"] for row in codex_accounts.login_report("sub")]  # noqa: E731
     record, left = killed_renewal.record, killed_renewal.login
     assert codes() == [None]  # the next run saves what the killed one left
-    since = int(record.lstat().st_ctime)
     left.write_text(json.dumps({**_login("key-2", days=10), "new_field": 1}))
     assert codes() == ["codex_account_renewal_refused"]
     left.unlink()
     [row] = codex_accounts.login_report("sub")
-    assert (row["code"], row["since"]) == ("codex_account_renewal_unknown", since)
+    assert row["code"] == "codex_account_renewal_unknown" and abs(row["since"] - time.time() + DAY / 2) < 60  # when it was due
     kept, busy = record.read_text(), subprocess.Popen(["sleep", "60"], start_new_session=True)
     try:
         attempt = codex_accounts._attempt(json.loads(kept)["key"], busy.pid, json.loads(kept)["directory"])
@@ -645,7 +644,8 @@ def test_every_problem_of_a_renewal_is_in_the_report(codex_provider, killed_rene
         busy.kill()
         busy.wait()
     record.write_text(kept[:-9])
-    assert codes() == ["codex_account_renewal_failed"]
+    [row] = codex_accounts.login_report("sub")
+    assert (row["code"], row["since"]) == ("codex_account_renewal_failed", int(record.lstat().st_ctime))
     codex_provider.write(_login("key-3", days=9))  # a new sign-in ends all of that
     assert codes() == [None]
     record.unlink()
@@ -712,6 +712,27 @@ def test_each_break_of_a_login_has_its_own_time(codex_provider, always_ask, monk
     assert seen[0] == seen[1] and seen[2] is None and seen[3] - seen[0] in (1799, 1800, 1801)
     codex_provider.auth.chmod(0o644)
     assert codex_accounts.login_report("sub")[0]["since"] == int(codex_provider.auth.lstat().st_ctime)
+
+
+@pytest.mark.parametrize(("days", "usage", "codes"), [
+    (0.5, "200", ["codex_account_renewal_unknown"]), (6.5, "200", ["codex_account_renewal_unknown"]),
+    (0.5, "401 x", ["codex_account_login_rejected"]), (-1, "200", ["codex_account_login_expired"]),
+    (5.5, "503 x", ["codex_account_login_unverified", "codex_account_renewal_late"])])
+def test_a_problem_that_lasts_has_one_beginning(codex_provider, monkeypatch, days, usage, codes):
+    """Defect class: each run of the timer tries again and moves the time of the problem, so every round of main tells the
+    same problem as a new one."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    # In milliseconds, because these rounds follow each other within a second.
+    monkeypatch.setattr(codex_accounts, "_changed_at", lambda path: float(path.lstat().st_ctime_ns // 10**6))
+    codex_provider.write(_login("key-1", days=days))
+    codex_provider.state(usage=usage)
+    seen = []
+    for _ in range(3):
+        codex_accounts.main(["renew"])
+        seen.append([(row["code"], row["since"]) for row in codex_accounts.login_report("sub")])
+        ahead[0] += 600.0
+    assert seen[0] == seen[1] == seen[2] and [code for code, _ in seen[0]] == codes
 
 
 def test_a_server_without_codex_misses_no_login(codex_provider, monkeypatch):
