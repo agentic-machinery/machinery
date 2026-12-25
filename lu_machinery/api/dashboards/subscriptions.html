@@ -45,6 +45,14 @@ const {
   subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
 } = Machinery;
 
+const UNIFIED_VERDICT_META = {
+  ok: {label: "Ok", cls: "ok"},
+  too_fast: {label: "Too fast", cls: "warn"},
+  too_slow: {label: "Too slow", cls: "warn"},
+  used_up: {label: "Used up", cls: "bad"},
+  unknown: {label: "Unknown", cls: "muted"},
+};
+
 function labelAccount(value) {
   return typeof poolDisplayLabel === "function" ? poolDisplayLabel(value) : value;
 }
@@ -177,8 +185,10 @@ function renderLimitRow(item, receivedAt) {
   const src = item.reading_source === "provider" ? "Provider · " : item.reading_source === "estimate" ? "Estimate · " : "";
   const ageS = typeof item.reading_age_s === "number" && Number.isFinite(item.reading_age_s) ? item.reading_age_s : null;
   const ageAttrs = ageS !== null ? ` data-limit-age="${ageS}" data-limit-received="${receivedAt}" data-limit-cat="${escapeHtml(item.category || "")}"` : "";
+  const verdictMeta = Object.hasOwn(UNIFIED_VERDICT_META, item.verdict) ? UNIFIED_VERDICT_META[item.verdict] : null;
+  const verdictTag = verdictMeta ? `<span class="limit-kind ${verdictMeta.cls}">${escapeHtml(verdictMeta.label)}</span>` : "";
   return `<li class="limit-row ${rowCls}">`
-    + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(account)}</span><span class="limit-kind">${escapeHtml(kind)}</span></div>`
+    + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(account)}</span><span class="limit-kind">${escapeHtml(kind)}</span>${verdictTag}</div>`
     + `<div class="limit-facts"><span class="limit-forecast ${forecastCls}">${forecastHtml}</span>`
     + `<span class="limit-routing ${routing.cls}">${escapeHtml(routing.text)}</span></div>`
     + `<span class="limit-meta">${escapeHtml(src)}<span${ageAttrs}>${escapeHtml(ageS !== null ? plainAge(ageS) : "reading age unknown")}</span></span></li>`;
@@ -522,8 +532,15 @@ function planBindingNote(pool) {
 }
 
 function poolVerdictParts(pool) {
-  const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
   const binding = planBindingNote(pool);
+  if (Object.hasOwn(UNIFIED_VERDICT_META, pool.verdict)) {
+    const unified = UNIFIED_VERDICT_META[pool.verdict];
+    const base = pool.verdict === "unknown" && pool.pace_reason
+      ? `${unified.label} · ${POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason).replaceAll("_", " ")}`
+      : unified.label;
+    return {label: binding ? `${base} · ${binding}` : base, cls: binding && pool.status !== "near_cap" ? "warn" : unified.cls};
+  }
+  const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
   if (binding) {
     const shown = pool.status === "unknown" ? `unknown · ${reason}` : reason;
     return {label: `${shown} · ${binding}`, cls: pool.status === "near_cap" ? "bad" : "warn"};

@@ -1135,6 +1135,36 @@ def _pool_view(
             "reset_credits": credits,
         }
         pools[pool]["extra_workers"] = _extra_workers(pools[pool])
+    fallbacks = dispatch_pace.fallback_siblings(pools, current_time)
+    for pool_id, pool_row in pools.items():
+        has_fb = fallbacks.get(pool_id, False)
+        reserved = dispatch_pace.is_review_reserved(pool_id, pool_row)
+        uh = panel_values.mapping(pool_row.get("unspent_headroom"))
+        read_at = pool_row.get("meter_read_at")
+        reading_status = "stale" if pool_row.get("stale") else ("fresh" if read_at else "unknown")
+        v = dispatch_pace.account_verdict(
+            pool_row,
+            current_time,
+            pool=pool_id,
+            has_fallback=has_fb,
+            reserved_for_reviews=reserved,
+            burn_pct_per_hour=uh.get("burn_pct_per_hour"),
+            use_row_burn=False,
+            read_at=read_at,
+            reading_status=reading_status,
+            deadline_at=pool_row.get("drain_deadline_at"),
+        )
+        pool_row.update(
+            has_fallback=has_fb,
+            reserved_for_reviews=reserved,
+            verdict=v["verdict"],
+            verdict_label=v["verdict_label"],
+            projected_expire_pct=v["projected_expire_pct"],
+            held_by_line=v["held_by_line"],
+            line_starts_at=v["line_starts_at"],
+            full_speed=v["full_speed"],
+            required_burn_weekly_pct_per_hour=v["required_burn_pct_per_hour"],
+        )
     return pools
 
 
@@ -4247,6 +4277,7 @@ def compute_account_pace(
     recent_burn_pp_per_h: float | None = None,
     recent_avg_workers: float | None = None,
     has_credit_pool: bool = False,
+    has_fallback: bool | None = None,
 ) -> dict[str, Any]:
     """One active subscription account's weekly pace, with the pool's own forecast (``unspent_headroom``).
 
@@ -4332,6 +4363,18 @@ def compute_account_pace(
     exhausted = False
     status = "unknown"
     status_reason: str | None = reading_reason
+    resolved_fallback = bool(verdict.get("has_fallback")) if has_fallback is None else bool(has_fallback)
+    reserved_for_reviews = dispatch_pace.is_review_reserved(pool, verdict)
+    acct_verdict: dict[str, Any] = dispatch_pace.account_verdict(
+        {},
+        now,
+        pool=pool,
+        has_fallback=resolved_fallback,
+        reserved_for_reviews=reserved_for_reviews,
+        reading_status=effective_status,
+        reading_age_s=age_s,
+        reading_reason=reading_reason,
+    )
 
     weekly_ok: bool = weekly.get("status") == "ok"
     used_exact = (
@@ -4362,7 +4405,6 @@ def compute_account_pace(
             )
             deadline_dt = target_dt if plan_deadline else reset_dt
             deadline_at = subscriptions._iso(deadline_dt) if deadline_dt is not None else None
-            deadline_in_s = int((deadline_dt - now).total_seconds()) if deadline_dt is not None else None
             burn_pp_per_h = panel_values.number(forecast.get("burn_pct_per_hour"))
             verdict_required = panel_values.number(verdict.get("required_burn_pct_per_hour"))
             if target_earlier and verdict_required is not None and deadline_dt is not None and deadline_dt > now:
@@ -4392,12 +4434,36 @@ def compute_account_pace(
                 ):
                     reported_recent_avg_workers = recent_avg_workers
 
-            if forecast["reason"] == "weekly_used_up" and not reset_passed:
+            verdict_row = {
+                **verdict,
+                "used_pct": used_display,
+                "used_pct_exact": used_exact,
+                "weekly_resets_at": resets_at,
+                "reset_passed": reset_passed,
+                "spend_down": spend_down,
+                "drain_deadline_at": subscriptions._iso(deadline_dt) if plan_deadline and deadline_dt is not None else None,
+            }
+            acct_verdict = dispatch_pace.account_verdict(
+                verdict_row,
+                now,
+                pool=pool,
+                has_fallback=resolved_fallback,
+                reserved_for_reviews=reserved_for_reviews,
+                burn_pct_per_hour=burn_pp_per_h,
+                use_row_burn=False,
+                read_at=read_dt,
+                reading_status=effective_status,
+                reading_age_s=age_s,
+                reading_reason=reading_reason,
+                deadline_at=deadline_dt if plan_deadline else None,
+            )
+            v_kind = acct_verdict["verdict"]
+            if v_kind == "used_up" and not reset_passed:
                 exhausted = True
                 projected_at_reset_pct = 100.0
                 projected_unused_pct = 0.0
-                runs_out_at = read_at_iso
-                runs_out_before_reset_s = None if deadline_in_s is None else max(0, deadline_in_s)
+                runs_out_at = acct_verdict["runs_out_at"] or read_at_iso
+                runs_out_before_reset_s = acct_verdict["runs_out_before_reset_s"]
                 status = "runs_dry"
                 status_reason = "weekly_used_up"
                 headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
@@ -4410,21 +4476,39 @@ def compute_account_pace(
                     runs_dry=True,
                     fresh=True,
                 )
-            elif reset_dt is None or deadline_dt is None or reset_passed:
+            elif v_kind == "unknown" or forecast.get("status") == "unknown":
                 status = "unknown"
-                status_reason = "reset_passed" if reset_passed else "reset_unknown"
-            elif burn_pp_per_h is None or forecast.get("status") == "unknown":
-                status = "unknown"
-                status_reason = str(forecast.get("reason") or "recent_use_unknown")
+                status_reason = str(
+                    forecast.get("reason")
+                    if forecast.get("status") == "unknown" and forecast.get("reason")
+                    else (acct_verdict["reason"] or "recent_use_unknown")
+                )
+            elif v_kind == "too_fast":
+                projected_unused_pct = 0.0
+                projected_at_reset_pct = 100.0  # not-a-parameter: 100% exhaustion ceiling
+                status, status_reason = "runs_dry", "runs_out_before_reset"
+                runs_out_at = acct_verdict["runs_out_at"]
+                runs_out_before_reset_s = acct_verdict["runs_out_before_reset_s"]
+                headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
+                    affordable_pp_per_h=affordable_pp_per_h,
+                    burn_pp_per_h=burn_pp_per_h,
+                    recent_burn_pp_per_h=reported_recent_burn,
+                    recent_avg_workers=reported_recent_avg_workers,
+                    in_flight=reported_in_flight,
+                    exhausted=False,
+                    runs_dry=True,
+                    fresh=True,
+                )
             else:
-                projected_unused_pct = panel_values.number(forecast.get("projected_left_pct"))
-                projected_at_reset_pct = None if projected_unused_pct is None else round(100.0 - projected_unused_pct, 1)
-                if forecast["status"] == "runs_out":
-                    status, status_reason = "runs_dry", "runs_out_before_reset"
-                    runs_out_at = panel_values.timestamp(forecast.get("runs_out_at"))
-                    short_s = panel_values.number(forecast.get("short_s"))
-                    runs_out_before_reset_s = None if short_s is None else round(short_s)
-                elif forecast["status"] == "green":
+                projected_unused_pct = (
+                    panel_values.number(forecast.get("projected_left_pct"))
+                    if panel_values.number(forecast.get("projected_left_pct")) is not None
+                    else acct_verdict["projected_expire_pct"]
+                )
+                projected_at_reset_pct = (
+                    None if projected_unused_pct is None else round(100.0 - projected_unused_pct, 1)
+                )
+                if v_kind == "ok":
                     status = status_reason = "on_pace"
                 else:
                     status, status_reason = "leaves_unused", "unspent_headroom"
@@ -4435,7 +4519,7 @@ def compute_account_pace(
                     recent_avg_workers=reported_recent_avg_workers,
                     in_flight=reported_in_flight,
                     exhausted=False,
-                    runs_dry=status == "runs_dry",
+                    runs_dry=False,
                     fresh=True,
                 )
         elif not weekly_ok:
@@ -4446,6 +4530,15 @@ def compute_account_pace(
         "pool": pool,
         "account": account,
         "provider": provider,
+        "verdict": acct_verdict["verdict"],
+        "verdict_label": acct_verdict["verdict_label"],
+        "projected_expire_pct": acct_verdict["projected_expire_pct"],
+        "required_burn_pp_per_h": acct_verdict["required_burn_pct_per_hour"],
+        "held_by_line": acct_verdict["held_by_line"],
+        "line_starts_at": acct_verdict["line_starts_at"],
+        "full_speed": acct_verdict["full_speed"],
+        "has_fallback": acct_verdict["has_fallback"],
+        "reserved_for_reviews": acct_verdict["reserved_for_reviews"],
         "status": status,
         "status_reason": status_reason,
         "exhausted": exhausted,
@@ -4530,6 +4623,7 @@ def build_pace_snapshot(
         and isinstance(model.get("account"), str)
     }
     accounts: list[dict[str, Any]] = []
+    fallbacks = dispatch_pace.fallback_siblings(states, current_time)
     for provider_entry in subs_snap.get("providers") or []:
         if not isinstance(provider_entry, Mapping):
             continue
@@ -4561,6 +4655,7 @@ def build_pace_snapshot(
                     recent_burn_pp_per_h=recent_burn,
                     recent_avg_workers=recent_workers,
                     has_credit_pool=account_name in plan_credit_accounts,
+                    has_fallback=fallbacks.get(pool_id, False),
                 )
             )
 

@@ -60,8 +60,6 @@ VERDICT_LABELS: dict[str, str] = {
     "used_up": "used up",
     "unknown": "unknown",
 }
-# Current review-reserved pool when pool_pace.yaml does not specify reserved_for_reviews explicitly.
-REVIEW_RESERVED_POOLS = frozenset({"agy:gemini:b"})
 
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
@@ -94,25 +92,20 @@ def _iso(moment: datetime) -> str:
 def pool_kind(pool_id: str | None, row: Mapping[str, Any] | None = None) -> str | None:
     """Group accounts of the same kind so fallback siblings are matched accurately.
 
-    AGY's Gemini and Claude/GPT quotas are distinct kinds; Claude and Codex pair by provider.
-    Synthetic pool keys fall back to ``row["route"]["agent"]`` when present.
+    A two-part ``provider:account`` key (single-character account suffix such as ``:a``/``:b``) groups
+    by provider; a quota-group key (``provider:group`` or ``provider:group:account``) groups by
+    ``provider:group``. Synthetic pool keys without ``:`` fall back to ``row["route"]["agent"]``.
     """
-    if isinstance(pool_id, str):
-        if pool_id.startswith("claude:"):
-            return "claude"
-        if pool_id.startswith("codex:"):
-            return "codex"
-        if pool_id == "agy:gemini" or pool_id.startswith("agy:gemini:"):
-            return "agy:gemini"
-        if pool_id == "agy:claude_gpt" or pool_id.startswith("agy:claude_gpt:"):
-            return "agy:claude_gpt"
-        if pool_id == "grok":
-            return "grok"
+    if isinstance(pool_id, str) and ":" in pool_id:
+        parts = pool_id.split(":")
+        if len(parts) >= 2 and len(parts[1]) > 1:
+            return f"{parts[0]}:{parts[1]}"
+        return parts[0]
     if isinstance(row, Mapping):
         route = row.get("route")
         if isinstance(route, Mapping) and isinstance(route.get("agent"), str) and route["agent"]:
             return route["agent"]
-    return None
+    return pool_id if isinstance(pool_id, str) and pool_id else None
 
 
 def is_review_reserved(pool_id: str | None, row: Mapping[str, Any] | None = None) -> bool:

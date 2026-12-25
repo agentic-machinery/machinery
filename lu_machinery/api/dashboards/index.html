@@ -521,6 +521,13 @@ const PACE_STATUS_META = {
   leaves_unused: {cls: "leaves-unused", symbol: "▽", label: "Leaves unused"},
   unknown: {cls: "unknown", symbol: "?", label: "Unknown"},
 };
+const PACE_VERDICT_META = {
+  ok: {cls: "on-pace", symbol: "●", label: "Ok"},
+  too_fast: {cls: "runs-dry", symbol: "▲", label: "Too fast"},
+  too_slow: {cls: "leaves-unused", symbol: "▽", label: "Too slow"},
+  used_up: {cls: "runs-dry", symbol: "▲", label: "Used up"},
+  unknown: {cls: "unknown", symbol: "?", label: "Unknown"},
+};
 
 function clampPct(value) {
   return Math.max(0, Math.min(100, Number(value)));
@@ -703,6 +710,11 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
   const effective = rowStale
     ? {
         ...acct,
+        verdict: "unknown",
+        verdict_label: "unknown",
+        projected_expire_pct: null,
+        held_by_line: false,
+        full_speed: false,
         status: "unknown",
         status_reason: "stale_reading",
         exhausted: false,
@@ -728,8 +740,9 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
       }
     : acct;
   const status = Object.hasOwn(PACE_STATUS_META, effective?.status) ? effective.status : "unknown";
-  const meta = PACE_STATUS_META[status];
-  const badgeLabel = status === "runs_dry" && effective?.exhausted ? "Used up" : meta.label;
+  const hasVerdict = Object.hasOwn(PACE_VERDICT_META, effective?.verdict);
+  const meta = hasVerdict ? PACE_VERDICT_META[effective.verdict] : PACE_STATUS_META[status];
+  const badgeLabel = hasVerdict ? meta.label : (status === "runs_dry" && effective?.exhausted ? "Used up" : meta.label);
   const label = poolDisplayLabel(effective?.account || effective?.pool || "Unknown");
   const hasUsed = validPct(effective?.used_pct);
   const hasTarget = validPct(effective?.target_used_pct);

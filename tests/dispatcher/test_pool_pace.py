@@ -1,0 +1,301 @@
+"""Tests for unified subscription account verdicts, the 36-hour fallback rule, and reset-first routing (#3584)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from lu_machinery.api import ai_accounts, state_router, subscriptions
+from lu_machinery.dispatcher import pool_pace
+
+_DEC25_1739 = datetime(2026, 12, 25, 17, 39, tzinfo=UTC)
+
+# Exact live readings of 25 December 2026, 17:39 UTC (pool, used %, 3h burn pp/h, reset ISO).
+_DEC25_READINGS: dict[str, tuple[float, float, str]] = {
+    "claude:a": (30.0, 1.00, "2026-12-28T07:00:00Z"),
+    "claude:b": (18.0, 0.67, "2026-12-28T22:00:00Z"),
+    "codex:a": (100.0, 0.00, "2026-12-26T22:09:55Z"),
+    "codex:b": (82.0, 0.17, "2026-12-26T21:58:28Z"),
+    "agy:gemini": (42.1, 1.89, "2026-12-26T21:51:22Z"),
+    "agy:claude_gpt": (52.6, 4.24, "2026-12-31T23:21:53Z"),
+    "agy:gemini:b": (10.5, 0.69, "2026-12-31T13:44:32Z"),
+    "agy:claude_gpt:b": (100.0, 0.00, "2026-12-26T12:41:21Z"),
+}
+
+_POOL_TO_ACCOUNT: dict[str, tuple[str, str]] = {
+    "claude:a": ("Claude a", "claude"),
+    "claude:b": ("Claude b", "claude"),
+    "codex:a": ("Codex a", "codex"),
+    "codex:b": ("Codex b", "codex"),
+    "agy:gemini": ("AGY Gemini", "agy"),
+    "agy:claude_gpt": ("AGY Claude/GPT", "agy"),
+    "agy:gemini:b": ("AGY b Gemini", "agy"),
+    "agy:claude_gpt:b": ("AGY b Claude/GPT", "agy"),
+}
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _dec25_snapshot_and_readings() -> tuple[dict[str, Any], subscriptions.PaceReadings]:
+    """Build a Monitor subscriptions snapshot and 3h PaceReadings history matching 25 Dec 2026 17:39 UTC."""
+    by_provider: dict[str, list[dict[str, Any]]] = {}
+    history: dict[str, list[tuple[float, datetime, datetime]]] = {}
+    for pool_id, (used, burn, reset_iso) in _DEC25_READINGS.items():
+        account, provider = _POOL_TO_ACCOUNT[pool_id]
+        reset_dt = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+        # 3-hour history ending at _DEC25_1739 reproducing the exact 3h burn rate.
+        three_h_ago = _DEC25_1739 - timedelta(hours=3)
+        start_used = max(0.0, used - burn * 3.0)
+        history[pool_id] = [(start_used, reset_dt, three_h_ago)]
+        weekly = {
+            "status": "ok",
+            "label": "Weekly",
+            "window_minutes": 10080,
+            "used_pct": round(used, 1),
+            "used_pct_exact": used,
+            "left_pct": round(100.0 - used, 1),
+            "resets_at": reset_iso,
+            "resets_in_s": int((reset_dt - _DEC25_1739).total_seconds()),
+            "reset_passed": False,
+        }
+        by_provider.setdefault(provider, []).append({
+            "account": account,
+            "plan_key": pool_id.replace(":", "_"),
+            "source": "monitor",
+            "reading": {"status": "fresh", "read_at": _iso(_DEC25_1739), "age_s": 0, "reason": None},
+            "weekly": weekly,
+            "pace": subscriptions._computed_pace(weekly, _DEC25_1739, _DEC25_1739),
+            "session": {"status": "none"},
+            "extra_windows": [],
+            "breakdown": [],
+            "credits": {"status": "none"},
+            "banked_resets": {"status": "unknown", "reason": "not_in_plan_facts"},
+            "plan": {"status": "ok", "ended": False},
+        })
+    snapshot = {
+        "generated_at": _iso(_DEC25_1739),
+        "stale_after_s": subscriptions.STALE_AFTER_S,
+        "sources": {"usage_cache": {"status": "ok"}, "plan_facts": {"status": "ok", "reason": None}},
+        "providers": [
+            {"provider": provider, "label": provider.title(), "accounts": rows}
+            for provider, rows in by_provider.items()
+        ],
+    }
+    return snapshot, subscriptions.PaceReadings(lambda pool: history.get(pool, []))
+
+
+def test_dec25_1739_verdicts_and_36h_rule_agree_across_pool_pace_api_and_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (AC-01, #3584): verdicts diverge between pool_pace, /api/state/pace/v1, routing-budget,
+    and /api/ai-accounts/v1, or the 36-hour fallback rule fails to release agy:gemini from the even line."""
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: True)
+    config = subscriptions.read_pace_config()
+    snapshot, readings = _dec25_snapshot_and_readings()
+    # Build direct pool rows at _DEC25_1739 (ahead of the even line on agy:gemini after an early reset
+    # so the 36-hour rule is actively exercised).
+    pool_rows: dict[str, dict[str, Any]] = {}
+    for pool_id, (used, burn, reset_iso) in _DEC25_READINGS.items():
+        reset_dt = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+        # Place agy:gemini window_started_at 10h ago so 42.1% used is far ahead of its even line (~26%).
+        started = (_DEC25_1739 - timedelta(hours=10)) if pool_id == "agy:gemini" else (reset_dt - timedelta(days=7))
+        pool_rows[pool_id] = {
+            "status": "near_cap" if used >= 99.0 else "cool",
+            "used_pct": used,
+            "used_pct_exact": used,
+            "burn_pct_per_hour": burn,
+            "weekly_resets_at": reset_iso,
+            "window_started_at": _iso(started),
+            "meter_read_at": _iso(_DEC25_1739),
+            "stale": False,
+            "reserved_for_reviews": bool(
+                (config["subscription_pools"].get(pool_id) or {}).get("reserved_for_reviews", False)
+            ),
+        }
+
+    direct = pool_pace.pool_verdicts(pool_rows, _DEC25_1739)
+
+    assert direct["claude:a"]["verdict"] == "too_slow"
+    assert round(direct["claude:a"]["projected_expire_pct"]) == 9
+    assert direct["claude:b"]["verdict"] == "too_slow"
+    assert round(direct["claude:b"]["projected_expire_pct"]) == 31
+    assert direct["codex:a"]["verdict"] == "used_up"
+    assert direct["codex:b"]["verdict"] == "too_slow"
+    assert round(direct["codex:b"]["projected_expire_pct"]) == 13
+    assert direct["agy:gemini"]["verdict"] == "ok"
+    assert round(direct["agy:gemini"]["projected_expire_pct"]) == 5
+    assert direct["agy:gemini"]["has_fallback"] is True
+    assert direct["agy:gemini"]["full_speed"] is True
+    assert direct["agy:gemini"]["held_by_line"] is False
+    assert direct["agy:claude_gpt"]["verdict"] == "too_fast"
+    assert direct["agy:claude_gpt"]["runs_out_at"] is not None
+    assert direct["agy:gemini:b"]["verdict"] == "ok"
+    assert direct["agy:gemini:b"]["reserved_for_reviews"] is True
+    assert direct["agy:claude_gpt:b"]["verdict"] == "used_up"
+
+    # Now verify subscriptions.pool_statuses -> /api/state/pace/v1 -> /api/ai-accounts/v1 produce identical verdicts.
+    states = subscriptions.pool_statuses(snapshot, plans={}, now=_DEC25_1739, config=config, readings=readings)
+    # Give agy:gemini an early-reset start so its even line is below 42.1%, proving 36h exemption holds end-to-end.
+    states["agy:gemini"]["window_started_at"] = _iso(_DEC25_1739 - timedelta(hours=10))
+    pace = state_router.build_pace_snapshot(
+        now=_DEC25_1739,
+        snapshot=snapshot,
+        config=config,
+        pool_states=states,
+        logins={"state": "ok", "accounts": []},
+    )
+    pace_by_pool = {row["pool"]: row for row in pace["accounts"]}
+    account_rows = {
+        row["account"]: row
+        for provider in snapshot["providers"]
+        for row in provider["accounts"]
+    }
+    limits = ai_accounts.build_limits(
+        account_rows=account_rows,
+        active_pools=subscriptions.shown_pool_ids(),
+        pool_states=states,
+        credit_rows=[],
+        credit_statuses={},
+        credit_models={},
+        thresholds=config["unspent_headroom"],
+        now=_DEC25_1739,
+    )
+    limits_by_pool = {
+        item["pool_id"]: item
+        for bucket in ("runs_out", "unspent", "fine", "unknown")
+        for item in limits[bucket]
+        if item["window"] == "weekly"
+    }
+
+    for pool_id in _DEC25_READINGS:
+        assert states[pool_id]["verdict"] == direct[pool_id]["verdict"], pool_id
+        assert pace_by_pool[pool_id]["verdict"] == direct[pool_id]["verdict"], pool_id
+        assert limits_by_pool[pool_id]["verdict"] == direct[pool_id]["verdict"], pool_id
+        assert pace_by_pool[pool_id]["projected_expire_pct"] == pytest.approx(
+            direct[pool_id]["projected_expire_pct"], abs=0.1
+        ), pool_id
+
+    assert pace_by_pool["agy:gemini"]["held_by_line"] is False
+    assert pace_by_pool["agy:gemini"]["full_speed"] is True
+    assert round(pace_by_pool["claude:b"]["projected_expire_pct"]) == 31
+    assert round(pace_by_pool["codex:b"]["projected_expire_pct"]) == 13
+
+
+def test_36h_full_speed_rule_requires_usable_fallback_sibling() -> None:
+    """Defect class (#3584): an account 25-36h from reset is held back despite a usable sibling, OR
+    released at full speed when its only sibling is used up."""
+    now = _DEC25_1739
+    reset = now + timedelta(hours=30)
+    # 20 hours into an early-reset window -> even line is ~40%, used is 60% -> ahead of line.
+    start = now - timedelta(hours=20)
+    row = {
+        "status": "cool",
+        "used_pct": 60.0,
+        "window_started_at": _iso(start),
+        "weekly_resets_at": _iso(reset),
+    }
+
+    # Without fallback (single account): 30h > 24h FINAL_DAY_HOURS -> held by the even line.
+    assert pool_pace.line(row, now, has_fallback=False)["starts_at"] is not None
+    # With fallback sibling: 30h <= 36h FALLBACK_FULL_SPEED_HOURS -> full speed, not held back.
+    assert pool_pace.line(row, now, has_fallback=True)["starts_at"] is None
+
+    # fallback_siblings distinguishes a usable sibling from a used-up sibling.
+    usable_pools = {
+        "agy:gemini": row,
+        "agy:gemini:b": {"status": "cool", "used_pct": 10.5, "weekly_resets_at": _iso(now + timedelta(days=5))},
+    }
+    exhausted_pools = {
+        "agy:gemini": row,
+        "agy:gemini:b": {"status": "near_cap", "used_pct": 100.0, "weekly_resets_at": _iso(now + timedelta(days=5))},
+    }
+    assert pool_pace.fallback_siblings(usable_pools, now)["agy:gemini"] is True
+    assert pool_pace.fallback_siblings(exhausted_pools, now)["agy:gemini"] is False
+
+
+def test_choose_prefers_earliest_reset_unless_reserved_for_reviews() -> None:
+    """Defect class (#3584): account choice ignores earliest reset in favor of a later-resetting sibling,
+    or consumes a review-reserved account (agy:gemini:b) for ordinary work ahead of agy:gemini."""
+    now = _DEC25_1739
+    soon = _iso(now + timedelta(hours=40))
+    later = _iso(now + timedelta(hours=90))
+
+    # Non-reserved Claude accounts: earliest reset (b at 40h) wins over later reset (a at 90h) even with lower deficit.
+    claude_budget = {
+        "generated_at": _iso(now),
+        "pools": {
+            "claude:a": {
+                "route": {"agent": "claude", "account": "a"},
+                "status": "cool",
+                "target_model": "fixed_anchor",
+                "used_pct": 30.0,
+                "weekly_resets_at": later,
+                "pace_deficit_pct_per_hour": 0.9,
+            },
+            "claude:b": {
+                "route": {"agent": "claude", "account": "b"},
+                "status": "cool",
+                "target_model": "fixed_anchor",
+                "used_pct": 40.0,
+                "weekly_resets_at": soon,
+                "pace_deficit_pct_per_hour": 0.1,
+            },
+        },
+    }
+    claude_choice = pool_pace.choose("claude", "a", claude_budget, lambda _label: None, now=now)
+    assert (claude_choice["chosen"], claude_choice["source"]) == ("b", "pace")
+
+    # Gemini accounts: agy:gemini:b is reserved_for_reviews, so ordinary work still picks agy:gemini even when b resets sooner.
+    agy_budget = {
+        "generated_at": _iso(now),
+        "pools": {
+            "agy:gemini": {
+                "route": {"agent": "agy", "account": "a"},
+                "status": "cool",
+                "target_model": "rolling",
+                "used_pct": 30.0,
+                "weekly_resets_at": later,
+                "pace_deficit_pct_per_hour": 0.1,
+                "reserved_for_reviews": False,
+            },
+            "agy:gemini:b": {
+                "route": {"agent": "agy", "account": "b"},
+                "status": "cool",
+                "target_model": "rolling",
+                "used_pct": 10.0,
+                "weekly_resets_at": soon,
+                "pace_deficit_pct_per_hour": 0.9,
+                "reserved_for_reviews": True,
+            },
+        },
+    }
+    ordinary = pool_pace.choose("agy", "a", agy_budget, lambda _label: None, now=now, for_review=False)
+    assert ordinary["chosen"] == "a"
+    # Reviews may use agy:gemini:b directly when it resets first.
+    review = pool_pace.choose("agy", "a", agy_budget, lambda _label: None, now=now, for_review=True)
+    assert review["chosen"] == "b"
+    # If agy:gemini is exhausted, ordinary work can still fall back to agy:gemini:b.
+    agy_budget["pools"]["agy:gemini"]["status"] = "near_cap"
+    fallback = pool_pace.choose("agy", "a", agy_budget, lambda _label: None, now=now, for_review=False)
+    assert fallback["chosen"] == "b"
+
+
+def test_account_verdict_handles_unknown_stale_and_missing_burn() -> None:
+    """Defect class (#3584): stale or missing readings fabricate a concrete verdict instead of unknown."""
+    now = _DEC25_1739
+    reset = _iso(now + timedelta(hours=40))
+
+    stale = pool_pace.account_verdict(
+        {"used_pct": 40.0, "weekly_resets_at": reset, "burn_pct_per_hour": 0.5, "stale": True},
+        now,
+    )
+    assert stale["verdict"] == "unknown" and stale["reason"] == "stale_reading"
+
+    no_burn = pool_pace.account_verdict(
+        {"used_pct": 40.0, "weekly_resets_at": reset, "meter_read_at": _iso(now)},
+        now,
+    )
+    assert no_burn["verdict"] == "unknown" and no_burn["reason"] == "recent_use_unknown"
+    assert no_burn["required_burn_pct_per_hour"] == pytest.approx(60.0 / 40.0)

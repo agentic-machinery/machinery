@@ -83,6 +83,8 @@ subscription_pools:
     route: {agent: agy, account: b}
     reset_model: rolling
     window_hours: 168
+    # Kept for reviews (#3584): ordinary work uses agy:gemini first unless no non-reserved account is available.
+    reserved_for_reviews: true
 
 # Prepaid credit pools. Each renews at its account's monthly plan renewal (use it or lose it):
 # a fresh amount each cycle, and the unused rest of the last cycle is lost.

@@ -1681,17 +1681,16 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
 
 
 @pytest.mark.parametrize(("used", "hours", "burn", "elapsed_s", "expected"), [
-    (40.0, 72, 55 / 72, 0, ("red", 5, "unspent_urgent")),
-    (40.0, 73, 55 / 73, 0, ("amber", 5, "unspent_headroom")),
-    (40.0, 72.1, 55 / 72.1, 600, ("red", 5, "unspent_urgent")),
-    (40.0, 72, 55.6 / 72, 0, ("green", 4, "on_pace")),
-    # Two to four percent left matter only in the last day.
-    (72.0, 24, 1.0, 0, ("red", 4, "unspent_urgent")),
-    (97.0, 2, 0.5, 0, ("red", 2, "unspent_urgent")),
+    # Unified #3584 verdict threshold: >8% projected unused is too_slow (red <=72h, amber >72h); <=8% is ok (green).
+    (40.0, 72, 51 / 72, 0, ("red", 9, "unspent_urgent")),
+    (40.0, 73, 51 / 73, 0, ("amber", 9, "unspent_headroom")),
+    (40.0, 72.1, 51 / 72.1, 600, ("red", 9, "unspent_urgent")),
+    (40.0, 72, 52 / 72, 0, ("green", 8, "on_pace")),
+    (72.0, 24, 1.0, 0, ("green", 4, "on_pace")),
     (98.0, 2, 0.5, 0, ("green", 1, "on_pace")),
-    # An account that runs out within an hour of its reset is on pace; earlier is too early.
-    (50.0, 50, 50 / 49.5, 0, ("green", 0, "on_pace")),
-    (50.0, 50, 50 / 48.5, 0, ("runs_out", 0, "runs_out_before_reset")),
+    # An account that lasts within the 8% / 1h run-out tolerance is on pace; earlier is too_fast.
+    (50.0, 50, 50 / 47.0, 0, ("green", 0, "on_pace")),
+    (50.0, 50, 50 / 45.0, 0, ("runs_out", 0, "runs_out_before_reset")),
     (45.0, 0.1, 1.0, 600, ("unknown", None, "reset_passed")),
     (45.0, None, 1.0, 0, ("unknown", None, "reset_unknown")),
     (45.0, 60, None, 0, ("unknown", None, "recent_use_unknown")),
