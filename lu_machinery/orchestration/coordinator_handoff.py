@@ -142,8 +142,9 @@ def _agy_state_dir(agy_account: object) -> Path | None:
 def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> ContextOccupancy:
     """The turn's current context size from its own native session, or a named unknown.
 
-    Claude and Codex write every request's usage at once, so while the turn waits on a long tool call its last
-    measurement is still its context, whatever its age. AGY can stop flushing mid-turn, so its age bound stays.
+    Claude, Codex, and AGY's native ``transcript.jsonl`` write every request's usage at once, so while a turn
+    waits on a long tool call, timer, or child task its last measurement is still its context, whatever its
+    age. AGY's ``stdout.log`` can stop flushing mid-turn, so that fallback keeps its age bound.
     """
     logs = record.get("log_paths")
     stdout = logs.get("stdout") if isinstance(logs, dict) else None
@@ -158,9 +159,11 @@ def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> Co
         if cid is not None and (roots := _agy_state_roots(record.get("agy_account"))) is not None:
             agy_home, state_dir = roots
             # Open native transcript.jsonl with O_NOFOLLOW from agy_home. If it carries token usage
-            # (or fails closed on symlinks/corrupt/stale usage), honor that verdict; if it exists
-            # without token fields (standard AGY transcript shape) or is absent, fall back to stdout.log.
-            tx_reading = read_agy_transcript_occupancy(cid, state_dir, trusted_root=agy_home, now=now)
+            # (or fails closed on symlinks/corrupt/undated usage), honor that verdict; if it exists
+            # without token fields (legacy AGY transcript shape) or is absent, fall back to stdout.log.
+            tx_reading = read_agy_transcript_occupancy(
+                cid, state_dir, trusted_root=agy_home, now=now, max_age_s=math.inf,
+            )
             if tx_reading is not None and tx_reading.reason != "no_sample":
                 return tx_reading
         return read_context_occupancy(stdout_path, "agy", now=now)
