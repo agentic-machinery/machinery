@@ -60,6 +60,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -96,6 +97,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     login_report,
 )
 from lu_machinery.common import json_depth, user_config
+from lu_machinery.common.repo_root import MachineryConfigError, project_interpreter
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
@@ -130,6 +132,7 @@ _ABSENT = NOT_HERE_CODES | AGY_NOT_HERE_CODES | {"claude_account_binding_missing
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
 _SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server's probes run side by side and end within 35 seconds
 _PUBLISH_TIMEOUT_S = 60.0  # not-a-parameter: one local command
+_SERVICE = "lu_machinery.api.snapshot_collector"  # the Monitor's process that collects, by the name it is started with
 _SERVER_SILENT = "codex_account_server_silent"
 _NOT_CHECKED = "codex_account_login_unverified"
 _SILENT_LOGIN = "silent"
@@ -523,16 +526,27 @@ def _account_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [_login_row(row) for row in _gravest(rows)]
 
 
+def _is_service() -> bool:
+    """Whether this process is the collector of the installed Monitor. A test, a check of the routes or a Monitor that
+    somebody starts from a checkout reads logins that nobody works with."""
+    started_as = getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", None)
+    return started_as == _SERVICE and Path(__file__).resolve().is_relative_to(Path(sysconfig.get_path("purelib")).resolve())
+
+
 def _publish(message: str) -> bool:
-    """Send ``message`` to the owner of health findings. Fleet Comms takes the same text only once."""
+    """Send ``message`` to the owner of health findings; whether nothing is left to send. Fleet Comms takes the same text
+    only once. Only the service tells anybody anything, and it needs the configured interpreter for that: the Monitor runs
+    in the product's environment, from which Fleet Comms takes no message."""
+    if not _is_service():
+        return True
     key = hashlib.sha256(message.encode()).hexdigest()
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [sys.executable, "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
+            [str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
              "--sender", "codex-logins", "--source", "codex-logins",
              "--recipient", load_config_data("health_round.yaml")["default_owner"], "--idempotency-key", f"codex-login:{key}"],
             input=message, capture_output=True, text=True, timeout=_PUBLISH_TIMEOUT_S, check=False).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, MachineryConfigError, subprocess.SubprocessError):
         return False
 
 

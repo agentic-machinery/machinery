@@ -124,7 +124,7 @@ def _login(code=None, since=None, account="b-sub", ends_at=END):
 def fleet(monkeypatch):
     """Whole refreshes with invented answers: ``logins`` are main's by account, ``servers`` those of each server or
     ``None``, ``sent`` what Fleet Comms took, ``run(minutes)`` a refresh that much later."""
-    state = SimpleNamespace(logins={"sub": [_login(account="sub")], "b-sub": [_login()]}, servers={}, sent=[], takes=True, now=1.8e9)
+    state = SimpleNamespace(logins={"sub": [_login(account="sub")], "b-sub": [_login()]}, servers={}, sent=[], interpreters=[], takes=True, now=1.8e9)
 
     def answers(server, timeout):
         if state.servers[server] is None:
@@ -133,6 +133,7 @@ def fleet(monkeypatch):
 
     def publish(argv, **options):
         if state.takes:
+            state.interpreters.append(argv[0])
             state.sent.append((argv[argv.index("--idempotency-key") + 1], options["input"]))
         return SimpleNamespace(returncode=0 if state.takes else 1)
 
@@ -158,6 +159,10 @@ def fleet(monkeypatch):
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(
         servers=state.servers, hands=lambda server: SimpleNamespace(logins=lambda *, timeout: answers(server, timeout))))
     monkeypatch.setattr(account_logins, "subprocess", SimpleNamespace(run=publish, SubprocessError=OSError))
+    state.is_service = account_logins._is_service
+    monkeypatch.setattr(account_logins, "_is_service", lambda: True)
+    monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
+    monkeypatch.setenv("LU_PYTHON", sys.executable)
     monkeypatch.setattr(account_logins, "time", SimpleNamespace(time=lambda: state.now, monotonic=time.monotonic))
     for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", []), ("_told_ends", set())):
         monkeypatch.setattr(account_logins, name, empty)
@@ -243,6 +248,48 @@ def test_an_unanswered_question_does_not_end_a_loss(fleet):
     assert [fleet.run(minutes) for minutes in (28, 3, 10)] == [1, 2, 2] and "unreadable_status" in fleet.sent[1][1]
     fleet.native["AGY b"] = lost
     assert fleet.run() == 3
+
+
+def test_only_the_installed_service_sends_a_message(fleet, monkeypatch):
+    """Defect class (#3609 on main): a test, a sweep of the routes or a Monitor from a checkout tells the owner about its
+    own empty logins, or starts a process that is forbidden there; or the service itself sends nothing any more."""
+    def run_as(name, packages):
+        monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__spec__=name and SimpleNamespace(name=name)))
+        monkeypatch.setattr(account_logins, "sysconfig", SimpleNamespace(get_path=lambda kind: str(packages)))
+        account_logins._problems.clear()
+        return fleet.run()
+
+    monkeypatch.setattr(account_logins, "_is_service", fleet.is_service)
+    fleet.logins["b-sub"] = [_login(REJECTED, 7)]
+    here = Path(account_logins.__file__).parents[2]
+    for other in ("pytest.__main__", None, "lu_machinery.api.main"):
+        assert run_as(other, here) == 0
+    assert run_as(account_logins._SERVICE, here / "elsewhere") == 0
+    assert account_logins._unsent == []
+    assert run_as(account_logins._SERVICE, here) == 1
+
+
+def test_a_message_is_sent_with_the_configured_interpreter(fleet, monkeypatch, tmp_path):
+    """Defect class: the Monitor sends with its own interpreter, which Fleet Comms refuses, and no alarm ever arrives."""
+    python = tmp_path / "python"
+    python.symlink_to(sys.executable)
+    monkeypatch.setenv("LU_PYTHON", str(python))
+    fleet.logins["b-sub"] = [_login(REJECTED, 7)]
+    assert fleet.run() == 1 and fleet.interpreters == [str(python)]
+    monkeypatch.setenv("LU_PYTHON", str(tmp_path / "gone"))
+    fleet.logins["b-sub"] = [_login(REJECTED, 9)]
+    assert fleet.run() == 1 and len(account_logins._unsent) == 1  # kept for the next refresh
+
+
+def test_the_service_is_started_by_the_name_that_may_send(monkeypatch):
+    """Defect class: the collector gets another name, and no alarm about a sign-in is ever sent again."""
+    from lu_machinery.api import snapshot_collector
+
+    started = []
+    monkeypatch.setattr(snapshot_collector.subprocess, "Popen", lambda argv, **options: started.append(argv))
+    snapshot_collector.CollectorSubprocess._spawn(SimpleNamespace(db_path=Path("snapshots.sqlite3")))
+    [argv] = started
+    assert argv[argv.index("-m") + 1] == account_logins._SERVICE
 
 
 def test_a_message_that_was_not_taken_is_sent_later(fleet):
