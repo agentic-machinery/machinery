@@ -4799,6 +4799,14 @@ def _pr_verdict_entries(
     return entries, excluded, skipped
 
 
+def _finding_outcome_commands(task_id: str, pr_number: int, finding_ids: Sequence[str]) -> list[str]:
+    """Runnable ``finding-outcome`` commands for ``finding_ids`` of ``task_id`` on ``pr_number``."""
+    return [
+        f"{RECORDER_COMMAND} finding-outcome --task-id {task_id} --pr {pr_number} --finding {fid} --label fixed"
+        for fid in finding_ids
+    ]
+
+
 def _require_prior_outcomes(
     task_root: Path, *, repository: str, number: int, head: str,
     comments: Sequence[Mapping[str, Any]], login: str,
@@ -4829,11 +4837,7 @@ def _require_prior_outcomes(
         remaining = [fid for fid in finding_ids if (task, repo, pr, fid, reviewed, started) not in finding_labels]
         if remaining:
             missing.append(f"{task} ({reviewed[:12]}): {', '.join(remaining)}")
-            for fid in remaining:
-                commands.append(
-                    f"{RECORDER_COMMAND} finding-outcome --task-id {task} --pr {number} "
-                    f"--finding {fid} --label fixed"
-                )
+            commands.extend(_finding_outcome_commands(task, number, remaining))
     if missing:
         raise RecordError(
             "REVIEW_OUTCOME_REQUIRED: " + "; ".join(missing)
@@ -5968,39 +5972,43 @@ def record(
         if repair is not None:
             # The admission receipt is durable before the verdict exists, so the round is spent even if posting fails.
             record_admission(_repair_receipts(task_root), repair)
+        required_finding_ids: list[str] = []
+        if verdict in REJECTED and (chunk is None or not chunk.void):
+            from lu_machinery.api import model_stats_rows
+
+            # Save before posting so a crash after GitHub accepts the comment cannot
+            # leave a published blocker with no outcome requirement.
+            try:
+                # A follow-up blocks nothing, so it needs no outcome before the next round. A requirement an
+                # earlier recorder stored for this run before its post failed is immutable: reuse it on retry.
+                stored, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+                required = stored.get(model_stats_rows.verdict_outcome_key(
+                    {"task_id": task_id, "repository": repository, "pr": number, "head": sha}, started))
+                non_blocking = set(_follow_up_ids(reply))
+                if carry_p2:
+                    non_blocking |= set(_carried_p2_ids(reply))
+                required_finding_ids = list(required) if required is not None else sorted(
+                    set(_blocking_finding_ids(reply) or ()) - non_blocking)
+                if existing is None:
+                    req_model = model_stats_rows.model_id(model)
+                    requirement = model_stats_rows.verdict_outcome(
+                        task_id=task_id, repository=repository, pr=number, head=sha, started_at=started,
+                        recorded_at=datetime.now(UTC).isoformat(),
+                        finding_ids=required_finding_ids,
+                        reviewer_model=None if req_model == "unknown" else req_model,
+                    )
+                    model_stats_rows.record_finding_outcomes(
+                        task_root.parent, [requirement], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
+                    )
+            except (FleetRepoError, OSError, TimeoutError, ValueError) as exc:
+                if existing is None:
+                    raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
         if existing is None:
             # Verdict, round and receipt are already decided. A security-sensitive
             # review posts the withheld form so the public comment keeps the count only.
             if _security_sensitive(task=task, reply=reply, pr=current):
                 comment = _withheld_comment(comment_fields, finding_count)
                 check_texts(destination, [comment], environment={})
-            if verdict in REJECTED and (chunk is None or not chunk.void):
-                from lu_machinery.api import model_stats_rows
-
-                # Save before posting so a crash after GitHub accepts the comment cannot
-                # leave a published blocker with no outcome requirement.
-                try:
-                    req_model = model_stats_rows.model_id(model)
-                    # A follow-up blocks nothing, so it needs no outcome before the next round. A requirement an
-                    # earlier recorder stored for this run before its post failed is immutable: reuse it on retry.
-                    stored, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
-                    required = stored.get(model_stats_rows.verdict_outcome_key(
-                        {"task_id": task_id, "repository": repository, "pr": number, "head": sha}, started))
-                    non_blocking = set(_follow_up_ids(reply))
-                    if carry_p2:
-                        non_blocking |= set(_carried_p2_ids(reply))
-                    requirement = model_stats_rows.verdict_outcome(
-                        task_id=task_id, repository=repository, pr=number, head=sha, started_at=started,
-                        recorded_at=datetime.now(UTC).isoformat(),
-                        finding_ids=list(required) if required is not None else sorted(
-                            set(_blocking_finding_ids(reply) or ()) - non_blocking),
-                        reviewer_model=None if req_model == "unknown" else req_model,
-                    )
-                    model_stats_rows.record_finding_outcomes(
-                        task_root.parent, [requirement], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
-                    )
-                except (FleetRepoError, OSError, TimeoutError, ValueError) as exc:
-                    raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
             posted_comment = _post_verdict(github.active, number, comment, login)
             posted = True
             comments = [*comments, posted_comment]
@@ -6103,6 +6111,8 @@ def record(
         "status": status,
         "publication_marker": publication_marker,
     }
+    if required_finding_ids:
+        result["finding_outcome_commands"] = _finding_outcome_commands(task_id, number, required_finding_ids)
     if residuals:
         result["residuals"] = [finding_id for finding_id, _ in residuals]
     if follow_ups := _follow_up_ids(reply):

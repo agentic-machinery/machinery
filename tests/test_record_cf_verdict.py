@@ -2299,7 +2299,15 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
     monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
     lock_root = tmp_path / "locks"
     write_task(tasks, reply=reply)
-    assert recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=lock_root)["verdict"] == verdict
+    recorded = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=lock_root)
+    assert recorded["verdict"] == verdict
+    if labels == [None]:
+        assert "finding_outcome_commands" not in recorded
+    else:
+        assert recorded["finding_outcome_commands"] == [
+            f'{recorder.RECORDER_COMMAND} finding-outcome --task-id review-one --pr 42 --finding {fid} --label fixed'
+            for fid in labels
+        ]
     if kind == "withheld_security":
         assert "Withheld findings: 1\n" in comments[0]["body"]
         assert _FINDING not in comments[0]["body"]
@@ -2330,6 +2338,7 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
     assert "REVIEW_OUTCOME_REQUIRED:" in refusal_text
     assert "--finding-class" not in refusal_text
     printed_commands = [cmd.strip() for cmd in refusal_text.split("'): ", 1)[1].split(";")]
+    assert printed_commands == recorded["finding_outcome_commands"]
     assert len(printed_commands) == len(labels)
     for cmd, expected_fid in zip(printed_commands, labels, strict=True):
         tokens = shlex.split(cmd)
