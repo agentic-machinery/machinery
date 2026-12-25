@@ -35,7 +35,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -82,6 +82,9 @@ DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
+# On-demand recovery metadata and bundle for a non-done placed write run (#3492).
+RECOVERY_META_BLOB = "recovery-manifest"
+RECOVERY_BUNDLE_BLOB = "recovery-bundle"
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
@@ -1539,9 +1542,12 @@ class PlacementRun:
                         raise
                 os.fsync(target)
         except OSError:
-            record["recovery_bundle"] = {**entry, "path": str(source), "error": "placement_artifact_store_unavailable"}
+            record["recovery_bundle"] = {**entry, "state": "kept", "path": str(source),
+                                         "error": "placement_artifact_store_unavailable",
+                                         "server": record["server"], "run": record["h"]}
         else:
-            record["recovery_bundle"] = {**entry, "path": f"{task.with_suffix('.artifacts').name}/{name}"}
+            record["recovery_bundle"] = {**entry, "state": "promoted",
+                                         "path": f"{task.with_suffix('.artifacts').name}/{name}"}
 
     def fail(self, error: str) -> str:
         """Settle a typed failure through ``_close`` (``cancelled`` when the mark is set)."""
@@ -1818,6 +1824,159 @@ class PlacementRun:
                 with self._locked() as record:
                     record["artifacts"] = outcome
             return outcome
+
+    def collect_recovery(self) -> dict[str, Any]:
+        """Copy uncommitted/committed work of a non-done placed write run before the peer removes it (#3492).
+
+        Always checks the peer's ``recovery-manifest`` once per non-done write run (even if ``_retain_recovery_bundle``
+        already linked a commits-only bundle from ``out/commits``), upgrading the bundle when unfinished files exist.
+        Returns ``{"state": "promoted", ...}`` when every changed non-ignored file is safely on main,
+        ``{"state": "none"}`` when nothing needed recovery (or for read-only / done runs), or
+        ``{"state": "kept", "error": ..., "server": ..., "run": ...}`` when recovery failed, exceeded bounds,
+        or had unbundled files (private/secret/nested/hidden) so the peer keeps ``trash/<h>``.
+        """
+        staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".recover")
+        with task_state_lock(staged):
+            record = self.read()
+            if record.get("mode") != "workspace-write" or record.get("status") == "done":
+                return {"state": "none"}
+            existing = record.get("recovery_bundle")
+            if isinstance(existing, dict) and existing.get("error"):
+                return {"state": "kept", "error": existing["error"],
+                        "server": record["server"], "run": record["h"]}
+            if record.get("recovery_checked"):
+                if isinstance(existing, dict) and existing.get("state") in ("promoted", "kept", "none"):
+                    return existing
+                return {"state": "none"}
+            n = record.get("current_launch")
+            tree_state: dict[str, bool] | None = None
+            try:
+                if n is None:
+                    outcome: dict[str, Any] = {"state": "none"}
+                else:
+                    outcome, tree_state = self._collect_recovery(record, n, staged, existing=existing)
+            except (PlacementError, OSError) as exc:
+                code = exc.code if isinstance(exc, PlacementError) else "placement_artifact_store_unavailable"
+                outcome = {"state": "kept", "error": code, "server": record["server"], "run": record["h"]}
+            finally:
+                shutil.rmtree(staged, ignore_errors=True)
+            with self._locked() as record:
+                record["recovery_checked"] = True
+                if tree_state is not None:
+                    record["recovery_tree"] = tree_state
+                if outcome.get("state") in ("promoted", "kept"):
+                    record["recovery_bundle"] = outcome
+            return outcome
+
+    def _collect_recovery(
+        self,
+        record: Mapping[str, Any],
+        n: int,
+        staged: Path,
+        *,
+        existing: object = None,
+    ) -> tuple[dict[str, Any], dict[str, bool] | None]:
+        h, deadline = record["h"], self.clock.now() + self.settings.import_seconds
+        shutil.rmtree(staged, ignore_errors=True)
+        _mkdir_durable(staged, self.path.parent)
+        try:
+            raw = self._get_all(h, n, RECOVERY_META_BLOB, None, self.settings.control_doc_bytes, deadline,
+                                staged=staged, settled=True)
+        except PlacementImportRefused as exc:
+            reason = exc.code.rpartition(":")[2]
+            if reason == "get_released":
+                return {"state": "none"}, None
+            if reason == "get_not_listed":
+                # Older peer without recovery-manifest: only safe to drop if imported audit proved clean.
+                launch = record.get("launches", {}).get(str(n), {})
+                audit = launch.get("change_capture") if isinstance(launch, Mapping) else None
+                gaps = set(audit.get("gaps") or ()) if isinstance(audit, Mapping) else set()
+                if (isinstance(audit, Mapping) and isinstance(audit.get("dirty"), list)
+                        and not audit["dirty"]
+                        and not (gaps & {"checkout_status", "checkout_inventory_incomplete", "peer_capture_too_large"})):
+                    if isinstance(existing, dict) and existing.get("path"):
+                        return {**existing, "state": "promoted"}, {"dirty": False, "untracked_only": False}
+                    return {"state": "none"}, {"dirty": False, "untracked_only": False}
+                raise
+            if reason == "get_not_collected":
+                raise HandsReplyLost("get") from None
+            raise
+        meta = _load_json(raw, "recovery_invalid")
+        if not isinstance(meta, dict) or not isinstance(meta.get("dirty"), bool):
+            raise PlacementImportRefused("recovery_invalid")
+        raw_unbundled = meta.get("unbundled_count", 0)
+        if type(raw_unbundled) is not int or raw_unbundled < 0:
+            raise PlacementImportRefused("recovery_invalid")
+        tree_state = {
+            "dirty": meta["dirty"],
+            "untracked_only": bool(meta.get("untracked_only", False)),
+        }
+        bundle_info = meta.get("bundle")
+        has_commits = bool(meta.get("has_commits", False))
+        has_unfinished = bool(meta.get("has_unfinished", False))
+        promoted: dict[str, Any] | None = None
+        if bundle_info is not None:
+            if (not isinstance(bundle_info, dict) or type(bundle_info.get("size")) is not int
+                    or bundle_info["size"] <= 0
+                    or not isinstance(bundle_info.get("sha256"), str)
+                    or not _SHA256.fullmatch(bundle_info["sha256"])):
+                raise PlacementImportRefused("recovery_invalid")
+            # Reuse the already-retained commits bundle when no unfinished commit needs adding.
+            if (isinstance(existing, dict) and existing.get("path") and not existing.get("error")
+                    and not has_unfinished and existing.get("sha256") == bundle_info["sha256"]):
+                promoted = {
+                    **existing,
+                    "state": "promoted",
+                    "has_commits": has_commits,
+                    "has_unfinished": False,
+                }
+            else:
+                size = bundle_info["size"]
+                if size > self.settings.import_budget_bytes:
+                    raise PlacementImportRefused("import_budget")
+                _check_artifact_space(self.result_root, size, self.settings.import_free_floor_bytes)
+                self._get_all(h, n, RECOVERY_BUNDLE_BLOB, bundle_info, size, deadline, staged=staged, settled=True)
+                source = staged / RECOVERY_BUNDLE_BLOB
+                task = self.result_root / f"{record['task_id']}.json"
+                name = f"placed-{record['nonce']}.bundle"
+                tmp_name = f".{name}.{uuid.uuid4().hex}.tmp"
+                with _record_artifact_directory(task, create=True) as target:
+                    os.link(source, tmp_name, dst_dir_fd=target, follow_symlinks=False)
+                    try:
+                        os.replace(tmp_name, name, src_dir_fd=target, dst_dir_fd=target)
+                    except BaseException:
+                        with suppress(OSError):
+                            os.unlink(tmp_name, dir_fd=target)
+                        raise
+                    os.fsync(target)
+                promoted = {
+                    "state": "promoted",
+                    "size": size,
+                    "sha256": bundle_info["sha256"],
+                    "path": f"{task.with_suffix('.artifacts').name}/{name}",
+                    "has_commits": has_commits,
+                    "has_unfinished": has_unfinished,
+                }
+        if raw_unbundled > 0:
+            kept: dict[str, Any] = {
+                **(promoted or {}),
+                "state": "kept",
+                "error": "placement_recovery_unbundled_files",
+                "unbundled_count": raw_unbundled,
+                "server": record["server"],
+                "run": record["h"],
+            }
+            return kept, tree_state
+        if promoted is not None:
+            return promoted, tree_state
+        if meta["dirty"]:
+            return {
+                "state": "kept",
+                "error": "placement_recovery_unbundled_files",
+                "server": record["server"],
+                "run": record["h"],
+            }, tree_state
+        return {"state": "none"}, tree_state
 
     def _collect(self, record: Mapping[str, Any], n: int, staged: Path) -> dict[str, Any]:
         """Fetch, verify and install one launch's artifact files as ``<task>.artifacts/placed-<nonce>/``: a directory

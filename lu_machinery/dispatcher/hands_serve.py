@@ -893,6 +893,8 @@ class Host:
                         raise Refusal("sealed_file_missing") from None
                 elif name.startswith("artifact-"):
                     fd = _open_regular(self._exported_artifacts(h, launch), name)
+                elif name in {"recovery-manifest", "recovery-bundle"}:
+                    fd = _open_regular(self._exported_recovery(h, launch), name)
                 else:
                     raise Refusal("not_listed")
             try:
@@ -929,6 +931,63 @@ class Host:
                 raise Refusal(exc.code) from None
             except OSError:
                 raise Refusal("placement_artifacts_unwritable") from None
+        return exported
+
+    def _exported_recovery(self, h: str, launch: Path) -> Path:
+        """Build the quiet write launch's recovery manifest and bundle once when main first asks (#3492).
+
+        Covers cancelled, killed, timed-out and failed write runs alike: uncommitted non-ignored files
+        travel as one marked, never-landing commit on ``refs/placed/unfinished`` inside the bundle.
+        """
+        from lu_machinery.dispatcher import git, placement
+
+        exported, staged = launch / "recovery", launch / "recovery.partial"
+        if not _synced(exported):
+            checkout = self.run_dir(h) / "checkout"
+            before = _read_doc(launch / "audit-before") or {}
+            start = before.get("head")
+            if not checkout.is_dir() or not isinstance(start, str) or not start:
+                raise Refusal("placement_recovery_failed")
+            try:
+                _remove_durable(staged)
+                staged.mkdir(mode=0o700)
+                bundle_path = staged / placement.RECOVERY_BUNDLE_BLOB
+                summary = git.bundle_placed_work(
+                    checkout, start, bundle_path,
+                    max_bytes=placement.PlacementSettings.import_budget_bytes,
+                    include_unfinished=True,
+                )
+                bundle_meta: dict[str, Any] | None = None
+                if summary["bundled"]:
+                    fd = _open_regular(staged, placement.RECOVERY_BUNDLE_BLOB)
+                    try:
+                        bundle_meta = _fd_digest(fd)
+                    finally:
+                        os.close(fd)
+                manifest = {
+                    "dirty": summary["dirty"],
+                    "untracked_only": summary["untracked_only"],
+                    "has_commits": summary["has_commits"],
+                    "has_unfinished": summary["has_unfinished"],
+                    "unbundled_count": summary["unbundled_count"],
+                    "bundle": bundle_meta,
+                }
+                placement_base._write_json(staged / placement.RECOVERY_META_BLOB, manifest, root=self.root)
+                for name in os.listdir(staged):
+                    fd = os.open(staged / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                placement_base._fsync_dir(staged)
+                os.rename(staged, exported)
+                placement_base._fsync_dir(launch)
+            except git.PlacedRecoveryError as exc:
+                raise Refusal(exc.code) from None
+            except Refusal:
+                raise
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise Refusal("placement_recovery_failed") from None
         return exported
 
     def release(self, h: str, *, keep: bool = False) -> dict[str, Any]:

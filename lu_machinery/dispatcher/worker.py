@@ -2469,6 +2469,8 @@ def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
         try:
             record.update(git.settle_worktree(record, borrowed=borrowed, salvage=salvage,
                                               verified_merged_head=verified_merged_head))
+            if _placed_server(record) is not None:
+                _apply_placed_worktree_disposition(record)
         except ImportError as exc:
             # Settlement's code could not be loaded: keep the tree and let the scheduled cleanup, a fresh process, finish.
             record.update(worktree_disposition="retained", worktree_disposition_reason=git.CODE_UNAVAILABLE,
@@ -3235,6 +3237,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             try:
                 lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
+                                       activity=activity_observer(spec, invocation),
                                        terminal_result=observer(stdout_path) if observer else None,
                                        on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
@@ -3410,8 +3413,9 @@ def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
     """Bundle a placed write run's commits on its start head, the deliverable main lands. No commit, no bundle.
 
-    The peer's journal names what main cannot see: work left uncommitted, or a bundle that could not be made
-    (main then settles the run without commits).
+    Uncommitted files are never bundled into the landing ``commits`` blob (so leftover/oversized/unreadable files
+    can never jeopardize a successful run's deliverable); non-done runs recover uncommitted files on demand through
+    ``hands_serve._exported_recovery`` before peer release (#3492).
     """
     try:
         if git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all"):
@@ -3609,20 +3613,82 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
-    """Copy a placed run's artifact files to main; False when the copy failed and its server must keep them.
+    """Copy a placed run's artifact files and write-recovery bundle to main; False when the peer must keep them.
 
-    That failure sends one message: its key names the run. A message that cannot be sent raises, and the run stays
-    charged until a later pass sends it.
+    Each failure sends one message whose key names the run. A message that cannot be sent raises, and the run
+    stays charged until a later pass sends it.
     """
+    keep = False
     outcome = run.collect_artifacts()
-    if outcome["state"] != "kept":
-        return True
-    record = run.read()
-    key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
-    change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
-                             f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
-                             f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
-    return False
+    if outcome["state"] == "kept":
+        keep = True
+        record = run.read()
+        key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
+        change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
+                                 f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
+                                 f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
+    recovery = run.collect_recovery()
+    if recovery["state"] == "kept":
+        keep = True
+        record = run.read()
+        key = store.digest(f"placed-recovery:{record['task_id']}:{record['nonce']}".encode())
+        change_audit._alert(key, f"The unfinished work of task {record['task_id']} could not be copied from "
+                                 f"{recovery['server']} ({recovery['error']}). That server keeps the run directory as "
+                                 f"trash/{recovery['run']} in its state root. See docs/runbooks/placement.md.")
+    return not keep
+
+
+_PEER_TREE_GAPS = frozenset({"checkout_status", "checkout_inventory_incomplete", "peer_capture_too_large"})
+
+
+def _apply_placed_tree_state(record: dict, outcome: Mapping | None) -> None:
+    """Record the peer checkout's dirty/clean/unknown state on a placed task record (#3492 AC-02)."""
+    recovery_tree = outcome.get("recovery_tree") if isinstance(outcome, Mapping) else None
+    recovery_bundle = outcome.get("recovery_bundle") if isinstance(outcome, Mapping) else None
+    audit_peer = record.get("audit_peer")
+
+    audit_dirty = (
+        bool(audit_peer.get("dirty"))
+        if isinstance(audit_peer, Mapping) and isinstance(audit_peer.get("dirty"), list)
+        else None
+    )
+    audit_gaps = set(audit_peer.get("gaps") or ()) if isinstance(audit_peer, Mapping) else set()
+    audit_clean = (
+        audit_dirty is False
+        and isinstance(audit_peer, Mapping)
+        and not (audit_gaps & _PEER_TREE_GAPS)
+    )
+    tree_dirty = recovery_tree.get("dirty") if isinstance(recovery_tree, Mapping) else None
+    bundle_unfinished = bool(recovery_bundle.get("has_unfinished")) if isinstance(recovery_bundle, Mapping) else False
+
+    if audit_dirty is True or tree_dirty is True or bundle_unfinished:
+        record["worktree_dirty_on_exit"] = True
+        record["worktree_untracked_only_on_exit"] = (
+            bool(recovery_tree.get("untracked_only")) if isinstance(recovery_tree, Mapping) else None
+        )
+    elif tree_dirty is False or audit_clean:
+        record["worktree_dirty_on_exit"] = False
+        record["worktree_untracked_only_on_exit"] = False
+    else:
+        record["worktree_dirty_on_exit"] = None
+        record["worktree_untracked_only_on_exit"] = None
+
+
+def _apply_placed_worktree_disposition(record: dict) -> None:
+    """Never label a placed run's worktree disposition ``clean`` when the peer tree was dirty or unknown (#3492)."""
+    if record.get("worktree_disposition_reason") != "clean":
+        return
+    dirty = record.get("worktree_dirty_on_exit")
+    if dirty is True:
+        rb = (record.get("placement") or {}).get("recovery_bundle")
+        if isinstance(rb, Mapping) and (rb.get("state") == "kept" or rb.get("error")):
+            record["worktree_disposition_reason"] = "placed_dirty_kept"
+        elif isinstance(rb, Mapping) and rb.get("path"):
+            record["worktree_disposition_reason"] = "placed_dirty_recovered"
+        else:
+            record["worktree_disposition_reason"] = "placed_dirty"
+    elif dirty is None:
+        record["worktree_disposition_reason"] = "unknown"
 
 
 def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict,
@@ -3819,8 +3885,10 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         return
     store.replace(record, store.record_path(spec.task_id), require_existing=True)
     if "orchestrator" not in record and spec.mode == "workspace-write":
-        if run.imported_output(n, placement.COMMITS_BLOB) is None:
-            # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure.
+        commits_blob = run.imported_output(n, placement.COMMITS_BLOB)
+        if commits_blob is None or not git.bundle_has_head(spec.worktree, commits_blob):
+            # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure,
+            # or carry only refs/placed/unfinished (which never lands and stays in the recovery bundle).
             peer = run.read()["launches"][str(n)].get("change_capture")
             head = peer.get("head") if isinstance(peer, dict) else None
             if head and head == record.get("worktree_start_sha") and _merged_without_commits(record):
@@ -4769,6 +4837,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     cause = ("orchestrator_tree_unproven: the turn's processes were not proven gone before its tree "
                              "was checked")
                     record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
+            if placed_run is not None:
+                _apply_placed_tree_state(record, placed_outcome)
             change_audit.settle(record, spec.worktree, placed=placed_server is not None, drafts=_savant_draft(record))
             if "orchestrator" not in record and (running_children := _running_children(record)):
                 # A run that ends while a task it dispatched still runs left that result unconsumed (#12156).
