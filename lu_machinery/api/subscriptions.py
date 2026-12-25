@@ -1025,9 +1025,11 @@ _RESET_JITTER_S = 300.0
 # A fresh used percent this far below the last fresh reading of the same window is an early reset.
 _EARLY_RESET_DROP_PCT = 5.0
 # Twelve series of about 250 bytes every ten minutes: over a week of quota-history samples.
-_QUOTA_HISTORY_TAIL_BYTES = 4 * 1024 * 1024
+_QUOTA_HISTORY_TAIL_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, over one weekly window
 # A measured credit burn needs a baseline reading at least this old.
 _MIN_CREDIT_BURN_S = 3600.0
+# A burn measured over less than this since an early reset is too early for a forecast.
+_EARLY_RESET_SETTLE_S = 3600.0  # not-a-parameter: the shortest span that one whole-point meter step does not dominate
 # A window first read this soon after its start was watched from the start: no early reset was missed.
 _WATCHED_FROM_START_S = 3600.0
 # Where a pool's window start comes from (``window_start_source``): the meter's reset (a rolling
@@ -1312,9 +1314,8 @@ class PaceReadings:
         derived = reset - window
         with self._lock:
             if pool not in self._windows and self._history is not None:
-                for old_used, old_reset, old_read_at in self._history(pool):
-                    if old_read_at < read_at:
-                        self._observe(pool, old_used, old_reset, old_read_at)
+                for stored in self._history(pool):
+                    self._observe(pool, *stored)
             started, first_seen = self._observe(pool, used, reset, read_at)
         if started is not None and derived < started[0] < reset:
             return started[0], "early_reset", started[1]
@@ -1375,7 +1376,7 @@ def _quota_history(pool: str) -> list[tuple[float, datetime, datetime]]:
         if marker not in line:
             continue
         try:
-            sample = quota_history._validate(json_depth.loads(line, max_depth=2))
+            sample = quota_history._validate(json_depth.loads(line, max_depth=2))  # not-a-parameter: a sample is one flat object
         except (TypeError, ValueError, RecursionError):  # a damaged line, or the cut first one
             continue
         if sample is None or (sample["slot"], sample["window"], sample["status"]) != (pool, "weekly", "known"):
@@ -1643,8 +1644,9 @@ def pool_status(
     the target is the model's (``target_model``, ``window_started_at`` and its
     ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``)
     until an early reset ends that deadline. ``readings`` (the Monitor process's :data:`READINGS`)
-    detects an early reset under an unmoved anchor. ``pace_deficit_pct_per_hour`` is the required burn minus
-    the current burn: positive means the pool is behind its target.
+    detects an early reset under an unmoved anchor; a reading that has gone stale still tells of it.
+    ``pace_deficit_pct_per_hour`` is the required burn minus the current burn: positive means the pool
+    is behind its target.
 
     Only three things withhold worker spend from a pool: the window is used up
     (``exhausted``), the bound plan entry says ``conserve`` (``near_cap`` with reason
@@ -1666,7 +1668,7 @@ def pool_status(
         # A rolling window's meter reports every reset itself; only a fixed anchor can hide one.
         window_start, start_source = reset - window, "meter" if model["reset_model"] == "rolling" else "anchor_fallback"
         if (model["reset_model"] == "fixed_anchor" and readings is not None and pool is not None
-                and used is not None and read_at is not None and reading.get("status") == "fresh"):
+                and used is not None and read_at is not None and reading.get("status") in ("fresh", "stale")):
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
     target, target_reason, conserve, reserve = _pool_target(
@@ -1816,7 +1818,10 @@ def pool_status(
             # The schedule spends what the window started with (all of it, or what an early reset left).
             expected = min(100.0, base_used + (100.0 - base_used) * elapsed_s / target_window_s)
             result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
-        if runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S:
+        if early and elapsed_s < _EARLY_RESET_SETTLE_S:
+            # The dispatcher may rank by this burn, but it forecasts no run-out yet.
+            result.update(pace_reason="too_early_in_window", runs_out_at=None, runs_out_in_s=None)
+        elif runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S:
             result.update(pace_reason="runs_out_before_target", runs_out_at=_iso(runout_at),
                           runs_out_in_s=int((runout_at - now).total_seconds()))
         else:

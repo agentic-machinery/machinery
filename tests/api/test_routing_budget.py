@@ -747,10 +747,13 @@ def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> di
     }
 
 
-def _claude_a(now: datetime, used: float, anchor: datetime, plan: dict[str, object], readings) -> dict[str, object]:
+def _claude_a(
+    now: datetime, used: float, anchor: datetime, plan: dict[str, object], readings, status: str = "fresh",
+) -> dict[str, object]:
     """Monitor's verdict on Claude account a, whose weekly anchor stays put, under one drain plan entry."""
     row = {"account": "Claude a", **_deficit_row(now, used, reset_hours=(anchor - now).total_seconds() / 3600)}
     row["pace"] = {**row["pace"], "expected_used_pct": 50.0}  # a real meter never expects less than nothing used
+    row["reading"] = {**row["reading"], "status": status}
     entry = subscriptions._parse_drain_plan({"window_resets_at": anchor.isoformat(), **plan}, "claude:a")
     assert entry is not None
     return subscriptions.pool_statuses(
@@ -791,6 +794,22 @@ def test_an_early_reset_ends_the_drain_deadline() -> None:
     assert (closed["status"], closed["pace_reason"]) == ("near_cap", "conserve")
     reserved = _claude_a(now, 90.0, anchor, {**plan, "cto_reserve_pct": 15}, readings)
     assert (reserved["status"], reserved["pace_reason"]) == ("near_cap", "cto_reserve")
+
+
+@pytest.mark.parametrize("hours", [2, 12])  # before and after the old deadline
+def test_a_stale_reading_does_not_bring_the_ended_drain_deadline_back(hours: int) -> None:
+    """Defect class: while the meter cannot be read, the old deadline paces again, or, once it passed, opens a closed pool."""
+    start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+    anchor, now = start + timedelta(hours=100), start + timedelta(hours=hours)
+    plan = {"deadline": (start + timedelta(hours=9.25)).isoformat()}
+    readings = subscriptions.PaceReadings()
+    _claude_a(start - timedelta(minutes=10), 92.0, anchor, plan, readings)
+    _claude_a(start, 0.0, anchor, plan, readings)
+
+    stale = _claude_a(now, 12.0, anchor, plan, readings, "stale")
+    assert (stale["target_reason"], stale["target_source"]) == ("reset", "model")
+    closed = _claude_a(now, 12.0, anchor, {**plan, "conserve": True}, readings, "stale")
+    assert (closed["target_reason"], closed["conserve"], closed["spend_allowed"]) == ("plan", True, False)
 
 
 def test_an_early_reset_before_a_monitor_restart_still_ends_the_drain_deadline(monkeypatch, tmp_path) -> None:
