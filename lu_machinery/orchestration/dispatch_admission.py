@@ -4970,8 +4970,9 @@ def release_pause_refusal(tasks_dir: Path, *, takeover_grant: Any = None) -> str
 # cannot take the capacity running workers free. One record in the task store, written and removed under the
 # admission lock by the hold's owner: a nonce, the candidate head and an expiry the owner set from its
 # DISPATCH_RELEASE_HOLD_S. Every admission process honours that recorded expiry, never more than the setting's
-# ceiling after created_at, whatever its own setting, so all launches agree on when a hold ends, a dead cut's hold
-# ends on its own and a stale record is ignored. Running workers are never touched. Not ``*.json``: task-record scans read every ``*.json`` here.
+# ceiling after created_at, whatever its own setting, so a stale record is ignored. The hold ends earlier when its
+# recorded owner is proven dead; an owner that cannot be judged keeps it until the expiry. Running workers are never
+# touched. Not ``*.json``: task-record scans read every ``*.json`` here.
 RELEASE_HOLD_STATE_NAME = "release-hold.state"
 RELEASE_HOLD_SCHEMA = "release-hold.v1"
 RELEASE_HOLD_ACTIVE = "release_hold_active"
@@ -5030,6 +5031,23 @@ def _release_hold_end(record: Mapping[str, Any], window_s: float) -> float:
     return min(float(record["expires_at"]), float(record["created_at"]) + window_s)
 
 
+def _release_hold_owner_dead(record: Mapping[str, Any]) -> bool:
+    """True only on proof that the process that wrote the hold has ended.
+
+    A record without ``owner_identity`` (an older release wrote it), another PID namespace and unreadable process
+    data prove nothing.
+    """
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+    identity = record.get("owner_identity")
+    if not isinstance(identity, dict):
+        return False
+    try:
+        return worker_liveness({"pid": identity.get("pid"), "worker_identity": identity}) is False
+    except OverflowError:  # a number no process can have
+        return False
+
+
 def release_hold_refusal(
     tasks_dir: Path, limits: Thresholds, *, now: float, holder_nonce: str | None,
 ) -> str | None:
@@ -5037,7 +5055,8 @@ def release_hold_refusal(
 
     A launch naming the hold's own nonce is the release's and is not held. A hold ends at its recorded
     ``expires_at``, clamped to the setting's ceiling after ``created_at``: the record, not this process's setting,
-    decides, so every launch agrees with the owner. An unusable record has no expiry to trust; it refuses (fail
+    decides, so every launch agrees with the owner. It ends at once when its owner is proven dead
+    (:func:`_release_hold_owner_dead`). An unusable record has no expiry to trust; it refuses (fail
     closed) only until it is ``DISPATCH_RELEASE_HOLD_S`` old by its modification time, so even a damaged hold ends
     on its own.
     """
@@ -5065,6 +5084,8 @@ def release_hold_refusal(
         return None
     if holder_nonce and hmac.compare_digest(holder_nonce.encode(), hold["nonce"].encode()):
         return None
+    if _release_hold_owner_dead(hold):
+        return None
     return (
         f"{RELEASE_HOLD_ACTIVE}: a release contract canary at {hold['head'][:12]} holds new non-release launches "
         f"for {end - now:.0f}s more; running workers are not affected"
@@ -5078,11 +5099,14 @@ def write_release_hold(
 
     Another run's hold stays fenced through its recorded expiry while its owner process (the record's pid) is
     alive, whatever this process's setting, so a contender never displaces a canary whose routes still rely on it.
-    A dead owner's hold is judged with ``window_s``, the resolved ``DISPATCH_RELEASE_HOLD_S``, exactly as admission
-    judges it (:func:`release_hold_refusal`), so a dead cut's record that admission ignores never blocks the next
-    cut. Raises ``ReleaseHoldBusy`` while another run's hold is active, and ``ValueError`` for an invalid nonce,
-    head, window, or an expiry outside (now, now + window]. An expired or unusable record is replaced.
+    A hold whose owner is proven dead is replaced at once, as admission ignores it (:func:`release_hold_refusal`).
+    Without that proof, a hold whose pid is not visible here is judged with ``window_s``, the resolved
+    ``DISPATCH_RELEASE_HOLD_S``. Raises ``ReleaseHoldBusy`` while another run's hold is active, and ``ValueError``
+    for an invalid nonce, head, window, or an expiry outside (now, now + window]. An expired or unusable record is
+    replaced.
     """
+    from lu_machinery.orchestration.dead_worker_state import capture_worker_identity
+
     clock = time.time() if now is None else now
     if not _RELEASE_HOLD_NONCE_RE.match(nonce) or not _RELEASE_HOLD_HEAD_RE.match(head):
         raise ValueError("a release hold needs a 32-hex nonce and a 40-hex head")
@@ -5098,7 +5122,7 @@ def write_release_hold(
             current = _read_release_hold(path, clock)
         except ValueError:
             current = None
-        if current is not None and current["nonce"] != nonce:
+        if current is not None and current["nonce"] != nonce and not _release_hold_owner_dead(current):
             pid = current.get("pid")
             owner_alive = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and process_alive(pid)
             end = _release_hold_end(current, _MAX_RELEASE_HOLD_S if owner_alive else window_s)
@@ -5108,6 +5132,7 @@ def write_release_hold(
                     f"{end - clock:.0f}s more; one release canary runs at a time"
                 )
         record = {"schema": RELEASE_HOLD_SCHEMA, "nonce": nonce, "head": head, "pid": os.getpid(),
+                  "owner_identity": capture_worker_identity(os.getpid(), self_process=True),
                   "created_at": clock, "expires_at": float(expires_at)}
         temporary = tasks_dir / f".{RELEASE_HOLD_STATE_NAME}.{uuid.uuid4().hex}.tmp"
         try:

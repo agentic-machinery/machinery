@@ -6,6 +6,7 @@ import json
 import stat
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -200,13 +201,17 @@ def test_journal_available_with_entries_and_ordering_and_paging_passthrough(
     cli = _make_fake_cli(tmp_path, stdout=json.dumps(cli_payload), argv_log=argv_log)
     monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
 
+    since_utc = datetime.now(UTC).replace(hour=22, minute=0, second=0, microsecond=0) - timedelta(days=4)
+    since_plus_two = since_utc.astimezone(timezone(timedelta(hours=2))).isoformat()
+    since_z = since_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
     with _build_client() as client:
         response = client.get(
             "/api/journal",
             params={
                 "project": "machinery",
                 "type": "decision",
-                "since": "2026-11-20T00:00:00+02:00",
+                "since": since_plus_two,
                 "after_id": "10",
                 "limit": "2",
                 "offset": "1",
@@ -228,7 +233,7 @@ def test_journal_available_with_entries_and_ordering_and_paging_passthrough(
     assert body["filters"] == {
         "project": "machinery",
         "type": "decision",
-        "since": "2026-11-19T22:00:00Z",
+        "since": since_z,
         "after_id": 10,
     }
     assert body["projects"] == [
@@ -256,7 +261,7 @@ def test_journal_available_with_entries_and_ordering_and_paging_passthrough(
         "--type",
         "decision",
         "--since",
-        "2026-11-19T22:00:00Z",
+        since_z,
         "--after-id",
         "10",
     ]
@@ -422,8 +427,8 @@ def test_journal_invalid_payload_variants(
         "type=note&type=decision",
         "since=",
         "since=90d",
-        "since=2026-11-24",
-        "since=2026-11-24T12:00:00",
+        pytest.param(f"since={datetime.now(UTC).date().isoformat()}", id="since-date-only"),
+        pytest.param(f"since={datetime.now(UTC).date().isoformat()}T12:00:00", id="since-naive-datetime"),
         "since=2026-02-30T12:00:00Z",
         "since=2026-11-24T12:00:00+25:00",
         "since=0001-01-01T00:00:00+01:00",

@@ -76,11 +76,8 @@ WRITERS: dict[str, Writer] = {
     f"{_AUTH}::AuthorityService._reclaim_expired_jobs_tx": Writer(SKIP, "deadline expiry and stale-lease requeue"),
     f"{_AUTH}::AuthorityService._lease_delivery_tx": Writer(
         HELPER,
-        "leases one queued delivery; both callers admit the recipient and pass over a Kimi-model request",
-        {
-            f"{_AUTH}::AuthorityService.claim_next_delivery": SKIP,
-            f"{_AUTH}::AuthorityService.claim_deliveries": SKIP,
-        },
+        "single and batch claims share one caller that admits the recipient and skips Kimi-model requests",
+        {f"{_AUTH}::AuthorityService.claim_deliveries": SKIP},
     ),
     f"{_AUTH}::AuthorityService._reclaim_expired_deliveries_tx": Writer(SKIP, "delivery expiry and requeue"),
     f"{_AUTH}::AuthorityService.expire_unreadable": Writer(

@@ -2454,3 +2454,32 @@ def test_coordinator_watch_served_row_transitions_repeat_outages_retry_partial_h
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_stop_wakes_seat_even_if_routine_or_past_attempt_budget(isolated_env, exhausted):
+    """Filing an order as an hourly report or ignoring a lost final lease leaves a seat asleep."""
+    from dataclasses import replace
+
+    plane, tasks, _ = isolated_env
+    sender = "turn-0aaa-words2"
+    _write_task(tasks, sender, status="running", run_nonce="5" * 32, orchestrator_stream_id="epic:7994")
+    order = _publish(plane, sender=sender, kind="stop", body=_coord_report(need=""))
+    if exhausted:
+        with AuthorityService(root=plane) as service:
+            service.claim_next_delivery("claude-cto", "lost", now="2000-01-01T00:00:00Z")
+            service.store.connection.execute(
+                "UPDATE authority_deliveries SET attempt_count = ? WHERE delivery_id = ?",
+                (seat_wait._DEFAULT_MAX_ATTEMPTS, order.delivery_ids[0]),
+            )
+            service.store.connection.commit()
+    cfg = load_seat_wait_config()
+    rules = tuple(replace(rule, kinds=("stop",)) for rule in cfg.routine_mail_rules)
+    clock = FakeClock()
+    payload, ok = run_seat_wait(
+        recipient="claude-cto", timeout=1, root=plane, tasks_dir=tasks,
+        worker_id="seat", config=replace(cfg, routine_mail_rules=rules),
+        journal_writer=lambda _: pytest.fail("filed a stop without waking the seat"),
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
+    )
+    assert ok and payload["event"] == "mail" and payload["mail"]["message_id"] == order.message_id

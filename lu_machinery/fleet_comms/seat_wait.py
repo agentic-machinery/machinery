@@ -464,6 +464,8 @@ def _match_routine_rule(
     tasks_dir: Path,
 ) -> tuple[RoutineMailRule, dict[str, Any] | None] | None:
     """Return the first matching routine rule (and parsed JSON if json format), else None."""
+    if candidate.kind == "stop":
+        return None
     for rule in rules:
         if candidate.kind not in rule.kinds:
             continue
@@ -653,12 +655,12 @@ def _list_open_deliveries(
                JOIN authority_message_metadata meta USING (message_id)
                WHERE d.recipient = ?
                  AND d.state IN ('queued', 'running')
-                 AND (d.deadline_at IS NULL OR d.deadline_at > ?)
+                 AND (m.kind = 'stop' OR d.deadline_at IS NULL OR d.deadline_at > ?)
                  AND NOT EXISTS (SELECT 1 FROM authority_idempotency i
                      WHERE i.namespace = 'supervisory-consumption:' || d.delivery_id)
                  AND """
             + _SUPERVISORY_CLAIM_PREDICATE
-            + " ORDER BY d.created_at ASC, d.delivery_id ASC",
+            + " ORDER BY m.kind <> 'stop', d.created_at ASC, d.delivery_id ASC",
             (recipient, now_iso, supervisory, _SUPERVISORY_REQUEST_KIND),
         ).fetchall()
     return [
@@ -1431,10 +1433,10 @@ def _process_inbox_tick(
             if seat_worker_id and row.lease_owner == seat_worker_id:
                 # Held by the current live seat session past lease expiry: do not loop-wake and do not reclaim.
                 continue
-            if row.attempt_count >= _DEFAULT_MAX_ATTEMPTS:
+            if row.kind != "stop" and row.attempt_count >= _DEFAULT_MAX_ATTEMPTS:
                 continue
             eligible.append(row)
-        elif row.state == "queued" and row.attempt_count < _DEFAULT_MAX_ATTEMPTS:
+        elif row.state == "queued" and (row.kind == "stop" or row.attempt_count < _DEFAULT_MAX_ATTEMPTS):
             eligible.append(row)
 
     for candidate in eligible:
@@ -1610,10 +1612,10 @@ def sweep_routine_mail(
                 continue
             if seat_worker_id and row.lease_owner == seat_worker_id:
                 continue
-            if row.attempt_count >= _DEFAULT_MAX_ATTEMPTS:
+            if row.kind != "stop" and row.attempt_count >= _DEFAULT_MAX_ATTEMPTS:
                 continue
             eligible.append(row)
-        elif row.state == "queued" and row.attempt_count < _DEFAULT_MAX_ATTEMPTS:
+        elif row.state == "queued" and (row.kind == "stop" or row.attempt_count < _DEFAULT_MAX_ATTEMPTS):
             eligible.append(row)
 
     filed: list[dict[str, Any]] = []

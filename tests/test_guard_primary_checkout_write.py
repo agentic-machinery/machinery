@@ -669,6 +669,26 @@ _AWK_SLASH_CASES = [
     ("awk '{print 1 ||\n 0 > 6}'", "6"),
     ("awk '{print 1,\n (2 > 3)}'", None),
     ("awk '{print 1,\n 2; x = NR > 3}'", None),
+    # #2752 F2: a regexp literal can follow division without hiding a later redirect or refusing a read.
+    ("awk '{print 1 / /#/ > 3}'", "3"),
+    ("awk '{print /#/ / /#/ > 3}'", "3"),
+    ("awk '{x = 1 / /#/; print 1 > 3}'", "3"),
+    ("awk '{print 1 / /print x > 2;/}'", None),
+    ("awk '{print /#/ / 2 > 3; y = NR / 2}'", "3"),
+    ("awk '{print /a/\n x = NR > 5}'", None),
+    # #2752 F2: gawk and BusyBox awk allow newlines after ternary and binary operators inside print.
+    ("gawk '{print 1 ?\n 2 : 3 > 4}'", "4"),
+    ("gawk '{print 1 ? 2 :\n 3 > 4}'", "4"),
+    ("gawk '{print 1 ?\n /#/ : 3 > 4}'", "4"),
+    ("gawk '{print 1 ? 2 :\n /#/ > 4}'", "4"),
+    ("gawk '{print 1 ?\n (2 > 4) : 3}'", None),
+    ("gawk '{print 1 ?\n 2 : 3\n x = NR > 4}'", None),
+    ("awk '{print 1 +\n 2 > 4}'", "4"),
+    ("awk '{print 1 /\n /#/ > 4}'", "4"),
+    ("awk '{a[1]=1; print (1 in\n a) > 4}'", "4"),
+    ("awk '{print 1 +\n (2 > 4)}'", None),
+    ("awk '{print 1 +\n 2\n x = NR > 4}'", None),
+    ("awk '{print\n 1 > 4}'", None),
 ]
 
 
@@ -728,6 +748,44 @@ def test_awk_slash_classification_covers_real_numeric_files(outside_dir: Path, c
     # The local awk may reject dialect-specific syntax. Check even partial writes.
     subprocess.run(["awk", program], cwd=outside_dir, input="# a@\n", text=True, capture_output=True, timeout=5)
     assert {path.name for path in outside_dir.iterdir()} <= set(hook.bash_write_targets(command))
+
+
+def test_awk_division_regexp_and_operator_newlines_never_miss_real_writes(outside_dir: Path):
+    """Defect class: AWK regexp after division or newline after ternary/binary operator hides a real file write (#2752 F2)."""
+    import shutil
+
+    interpreters: list[list[str]] = [["awk"]]
+    if shutil.which("gawk"):
+        interpreters.extend([["gawk"], ["gawk", "--posix"]])
+    if shutil.which("mawk"):
+        interpreters.append(["mawk"])
+    if shutil.which("busybox"):
+        interpreters.append(["busybox", "awk"])
+
+    programs = [
+        "{print 1 / /#/ > 3}",
+        "{print /#/ / /#/ > 3}",
+        "{x = 1 / /#/; print 1 > 3}",
+        "{print 1 / /print x > 2;/}",
+        "{print 1 ?\n 2 : 3 > 4}",
+        "{print 1 ? 2 :\n 3 > 4}",
+        "{print 1 ?\n /#/ : 3 > 4}",
+        "{print 1 ? 2 :\n /#/ > 4}",
+        "{print 1 +\n 2 > 4}",
+        "{print 1 /\n /#/ > 4}",
+        "{a[1]=1; print (1 in\n a) > 4}",
+        "{print /a/\n x = NR > 5}",
+    ]
+    for idx, program in enumerate(programs):
+        inferred = set(hook.bash_write_targets(f"awk {shlex.quote(program)}"))
+        for jdx, argv in enumerate(interpreters):
+            run_dir = outside_dir / f"p{idx}_{jdx}"
+            run_dir.mkdir()
+            subprocess.run(
+                [*argv, program], cwd=run_dir, input="# a@\n", text=True, capture_output=True, timeout=5, check=False,
+            )
+            created = {path.name for path in run_dir.iterdir()}
+            assert created <= inferred, f"{argv} wrote {created!r} for {program!r}, guard inferred {inferred!r}"
 
 
 @pytest.mark.parametrize("statement", ["print", r'printf "%d\n",'])

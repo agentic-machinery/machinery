@@ -57,9 +57,12 @@ def test_queue_runs_that_reused_a_green_run_are_not_missing_evidence(tmp_path, m
         103: [{"name": "Reuse check", "conclusion": "failure"}, {"name": "pytest (1)", "conclusion": "skipped"}],
     }
 
+    since = datetime.now(UTC).date() - timedelta(days=2)
+    created_at = f"{(since + timedelta(days=1)).isoformat()}T00:00:00Z"
+
     def fake_gh(*args):
         if args[:2] == ("run", "list"):
-            return json.dumps([{"databaseId": run, "createdAt": "2026-09-29T00:00:00Z"} for run in jobs])
+            return json.dumps([{"databaseId": run, "createdAt": created_at} for run in jobs])
         if args[:2] == ("run", "download"):
             raise subprocess.CalledProcessError(1, ["gh", *args])
         if args[:2] == ("run", "view"):
@@ -67,7 +70,7 @@ def test_queue_runs_that_reused_a_green_run_are_not_missing_evidence(tmp_path, m
         raise AssertionError(args)
 
     monkeypatch.setattr(flake_ledger, "_gh", fake_gh)
-    artifacts, missing = flake_ledger.fetch_queue_junit(tmp_path, since=date(2026, 9, 28))
+    artifacts, missing = flake_ledger.fetch_queue_junit(tmp_path, since=since)
     assert artifacts == {}
     assert missing == [102, 103]
 

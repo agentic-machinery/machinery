@@ -1970,6 +1970,11 @@ def test_a_turn_settles_done_only_on_its_receipt_with_an_untouched_tree(task_sto
 @pytest.mark.parametrize("stage", ["staged", "push"])
 def test_the_commit_and_push_hooks_refuse_every_write_by_a_turn(task_store, tmp_path, monkeypatch, capsys, stage):
     """Defect class: an orchestrator turn (empty owned paths: 'unrestricted') commits or pushes a product change."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "plane"))
+    with AuthorityService(root=tmp_path / "plane"):
+        pass
     tree = tmp_path / "turn-tree"
     tree.mkdir()
     run_git(tree, "init", "-q", "-b", "main")

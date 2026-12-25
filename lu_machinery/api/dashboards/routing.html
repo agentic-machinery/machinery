@@ -391,8 +391,8 @@ function chips() {
     const held = lanes.reduce((n, lane) => n + (lane.admission?.deferred || 0) + (lane.admission?.refused || 0), 0);
     const substituted = lanes.reduce((n, lane) => n + (lane.substitutions || 0), 0);
     const low = recentState(data) === "partial" ? " (may be low)" : "";
-    out.push(chip("#decisions", held, `deferred or refused in 24 h${low}`, held || low ? "warn" : ""));
-    if (substituted) out.push(chip("#decisions", substituted, `substitutions${low}`, "warn"));
+    out.push(chip("#decisions", held, `deferred or refused in 24 h${low}`, held || low ? "warn" : "", "held"));
+    if (substituted) out.push(chip("#decisions", substituted, `substitutions${low}`, "warn", "substitutions"));
   }
   return out.join("");
 }

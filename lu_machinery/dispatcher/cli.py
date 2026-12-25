@@ -136,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
         "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
+        "  Workers must read and acknowledge stop orders before starting children, including reviews.\n"
         "  Muse supports read-only work only; other modes are refused with muse_worker_mode_refused.\n"
         "  Muse task JSON records the effective contributor_mode. --dry-run runs every start check, the target\n"
         "  server's included, then prints the plan. It creates no task, worktree, branch or hold (it may fetch the base),\n"
@@ -2207,6 +2208,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     if orchestrator is not None and (refusal := host_admission.turn_launch_refusal(
                             record[host_admission.TURN_LEASE_KEY], turn_runtime_s)):
                         raise ValueError(refusal)
+                    from lu_machinery.fleet_comms.authority import stop_refusal
+
+                    if stop_order := stop_refusal(record.get("parent_task_id")):
+                        raise ValueError(stop_order)
                     if submission is not None:
                         submission.launching()
                     staged_task_rows: list = []
@@ -2742,6 +2747,11 @@ def main(
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            from lu_machinery.fleet_comms.authority import stop_refusal
+
+            # Coordinator turns have no writer scope. Their dispatch runs this same gate on the authority.
+            if not turn_nonce and (reason := stop_refusal()):
+                raise ValueError(reason)
             own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
             if turn_nonce:
                 vars(args).pop("no_queue", None)  # the host never queues a turn's relayed start: nothing to opt out of

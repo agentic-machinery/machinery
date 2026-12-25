@@ -353,7 +353,13 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     monkeypatch.setenv("LU_PLACED_WORKTREE", str(tmp_path))
     monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", TASK)
     monkeypatch.setenv(peer_relay.RELAY_ENV, "test-authority")
-    monkeypatch.setattr(peer_relay, "task_scope", lambda *_: {"run_nonce": NONCE})
+    def task_scope(alias, task, *, include_stop=False):
+        assert (alias, task) == ("test-authority", TASK)
+        if include_stop:
+            return {"run_nonce": NONCE, "unread_stop": False}
+        return {"run_nonce": NONCE}
+
+    monkeypatch.setattr(peer_relay, "task_scope", task_scope)
     monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
 
