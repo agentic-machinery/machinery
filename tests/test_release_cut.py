@@ -2456,14 +2456,20 @@ def test_live_and_dry_run_share_pretag_steps_and_post_tag_recovery_stays_intact(
         assert release_cut.execute(cut) == 0
         recorded["dry" if dry_run else "live"] = steps
 
-    expected_pretag = [
+    expected_prefix = [
         "preflight", "report_release_milestones", "build", "wheelhouse", "install",
-        "affected_product_tests", "node_provision", "node_refusals", "node_isolation", "resources",
-        "prepare_local_adoption", "consumer_collection",
+        "affected_product_tests", "node_provision",
     ]
-    assert recorded["dry"] == expected_pretag
-    assert recorded["live"][:len(expected_pretag)] == expected_pretag
-    assert recorded["live"][len(expected_pretag):] == [
+    expected_parallel = {"node_refusals", "node_isolation", "resources"}
+    expected_suffix = ["prepare_local_adoption", "consumer_collection"]
+    pretag_len = len(expected_prefix) + len(expected_parallel) + len(expected_suffix)
+    for label in ("dry", "live"):
+        seq = recorded[label]
+        assert seq[:len(expected_prefix)] == expected_prefix
+        assert set(seq[len(expected_prefix):len(expected_prefix) + len(expected_parallel)]) == expected_parallel
+        assert seq[len(expected_prefix) + len(expected_parallel):pretag_len] == expected_suffix
+    assert len(recorded["dry"]) == pretag_len
+    assert recorded["live"][pretag_len:] == [
         "_reset_product_checkout", "publish", "open_adopt_pr", "promote",
         "remove_rebuildable_scratch",
     ]

@@ -371,7 +371,15 @@ the proven first-parent `product_commit` only when `pyproject.toml` and
 `uv.lock` are unchanged), and re-verifies pre-cut canary receipts through the
 installed candidate wheel's `contract_canary check`. Pass `--no-reuse-pre-cut`
 to run both fresh; without pre-cut receipts, `cut` starts the contract canary
-immediately alongside the GitHub proof and local checks.
+immediately alongside the GitHub proof and local checks. Downloaded wheels and
+npm archives are cached under `batch_state/release-cache/` (download-only,
+never environments: every venv installs offline with `--require-hashes` and
+every Node prefix is sealed and SHA-512 verified against `package-lock.json`);
+Node refusals, Node isolation, module import, agent deploy, and release-switch
+checks run side by side; and adoption snapshots plus GitHub's parallel
+`consumer-acceptance` job (40,527 test collection, pinned key tests, Verify
+Agent Deployment) are reused only when every binding (`commit_sha`,
+`wheel_sha256`, `product_commit`, `snapshot_sha256`) matches byte-for-byte.
 
 `cut --scheduled` enforces the 04:00 / 17:00 UTC batched window (or the
 windows named by `--windows-utc HH:MM[,HH:MM]`; `release_cut advance` passes

@@ -2552,6 +2552,8 @@ class Cut:
     cut_lock_path: Path | None = None
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
+    _github_proof: release_proofs.GitHubProofResult | None = field(default=None, init=False)
+    _wheel_path: Path | None = field(default=None, init=False)
     _log_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
         default=None, init=False,
@@ -3098,9 +3100,7 @@ class Cut:
             ).stdout
             pins.write_text(exported, encoding="utf-8")
             build_python = self.venv(self.work / "build-venv")
-            self.run([build_python, "-I", "-m", "pip", "install", "--no-cache-dir",
-                      "--disable-pip-version-check", "--no-input", "--require-hashes", "--only-binary=:all:",
-                      "--no-deps", "--requirement", pins], env=self.scratch_env())
+            self._pip_install_cached(build_python, pins)
             commit_epoch = self.git(self.work / "machinery", "show", "-s", "--format=%ct", self.head)
             if not commit_epoch.isdigit():
                 raise CutError(f"cannot determine commit timestamp for {self.head}: {commit_epoch!r}")
@@ -3116,8 +3116,56 @@ class Cut:
         sums = "".join(f"{sha256(path)}  {path.name}\n" for path in files.values())
         (dist / "SHA256SUMS").write_text(sums, encoding="utf-8")
         files["sums"] = dist / "SHA256SUMS"
+        self._wheel_path = files["wheel"]
         self.say(f"built {files['wheel'].name} sha256:{sha256(files['wheel'])}")
         return files
+
+    def _release_cache_dir(self, *parts: str) -> Path | None:
+        """Return a private (0700) download-only cache directory under state_root, or None if unavailable/unsafe."""
+        from lu_machinery import state_paths
+
+        state_root = self._resolved_pre_cut_state_root()
+        if state_root is None:
+            return None
+        try:
+            cache = state_paths.batch_state_path("release-cache", *parts, root=state_root)
+            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            info = os.lstat(cache)
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or (stat.S_IMODE(info.st_mode) & 0o022):
+            return None
+        return cache
+
+    def _pip_download_to_cache(self, python: Path, requirements: Path, wheel_cache: Path) -> None:
+        """Download hash-verified wheels into a private temp dir and atomically publish into wheel_cache."""
+        with tempfile.TemporaryDirectory(prefix=".dl-", dir=wheel_cache) as staging:
+            staging_dir = Path(staging)
+            self.run(
+                [python, "-I", "-m", "pip", "download", "--no-cache-dir", "--disable-pip-version-check",
+                 "--no-input", "--require-hashes", "--only-binary=:all:", "--no-deps", "--dest", staging_dir,
+                 "--requirement", requirements],
+                env=self.scratch_env(),
+            )
+            for item in staging_dir.iterdir():
+                if item.is_file():
+                    os.replace(item, wheel_cache / item.name)
+
+    def _pip_install_cached(self, python: Path, requirements: Path) -> None:
+        """Install hash-locked wheels into a fresh venv, reusing a download-only wheel cache offline first."""
+        wheel_cache = self._release_cache_dir("wheels") if self.reuse_pre_cut else None
+        base: list[str | Path] = [
+            python, "-I", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check",
+            "--no-input", "--require-hashes", "--only-binary=:all:", "--no-deps", "--requirement", requirements,
+        ]
+        if wheel_cache is None:
+            self.run(base, env=self.scratch_env())
+            return
+        offline_cmd: list[str | Path] = [*base[:9], "--no-index", "--find-links", wheel_cache, *base[9:]]
+        if self.run(offline_cmd, env=self.scratch_env(), check=False).returncode == 0:
+            return
+        self._pip_download_to_cache(python, requirements, wheel_cache)
+        self.run(offline_cmd, env=self.scratch_env())
 
     def wheelhouse(self, files: Mapping[str, Path], built_version: str) -> Path:
         self.step = "wheelhouse"
@@ -3135,10 +3183,20 @@ class Cut:
                             cwd=self.work / "src", env=self.scratch_env()).stdout
         lock.write_text(exported, encoding="utf-8")
         # The build venv's pip, as in CI: an interpreter from `uv sync` has no pip of its own.
-        self.run([self.work / "build-venv/bin/python", "-I", "-m", "pip", "download", "--no-cache-dir",
-                  "--disable-pip-version-check",
-                  "--no-input", "--require-hashes", "--only-binary=:all:", "--no-deps", "--dest", house,
-                  "--requirement", lock], env=self.scratch_env())
+        pip_python = self.work / "build-venv/bin/python"
+        wheel_cache = self._release_cache_dir("wheels") if self.reuse_pre_cut else None
+        dl_base: list[str | Path] = [
+            pip_python, "-I", "-m", "pip", "download", "--no-cache-dir", "--disable-pip-version-check",
+            "--no-input", "--require-hashes", "--only-binary=:all:", "--no-deps", "--dest", house,
+            "--requirement", lock,
+        ]
+        if wheel_cache is not None:
+            offline_dl: list[str | Path] = [*dl_base[:9], "--no-index", "--find-links", wheel_cache, *dl_base[9:]]
+            if self.run(offline_dl, env=self.scratch_env(), check=False).returncode != 0:
+                self._pip_download_to_cache(pip_python, lock, wheel_cache)
+                self.run(offline_dl, env=self.scratch_env())
+        else:
+            self.run(dl_base, env=self.scratch_env())
         shutil.copy2(files["wheel"], house)
         consumer = self.work / "consumer.lock"
         consumer.write_text(
@@ -3268,16 +3326,74 @@ class Cut:
         self.git(product, "reset", "--quiet", "--hard", "HEAD")
         self.git(product, "clean", "-ffdxq")
 
+    def _configured_snapshot_output(self, product: Path) -> str | None:
+        manifest = product / "pyproject.toml"
+        if not manifest.is_file():
+            return None
+        try:
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            cfg = _manifest_table(_manifest_table(_manifest_table(data, "tool"), "lu-machinery"), "adoption-snapshot")
+        except (CutError, ValueError, RecursionError):
+            return None
+        out = cfg.get("output")
+        return out if isinstance(out, str) and _ADOPTION_OUTPUT.fullmatch(out) is not None else None
+
     def prepare_local_adoption(self, product: Path) -> tuple[str, str] | None:
         """Prepare the equivalent local adoption tree before publication: candidate snapshot and adopted manifest.
 
-        Runs on the clean product checkout before consumer collection, key tests and Verify Agent Deployment so
-        pre-tag checks see the same candidate snapshot and ``pyproject.toml`` pin that ``open_adopt_pr`` later
-        commits. Returns ``(output_path, rendered_json)`` when the product configures an adoption snapshot, or
-        ``None`` otherwise.
+        Reuses a fingerprint-keyed cached snapshot when available and verifies byte-for-byte parity
+        with any verified GitHub proof ``snapshot_sha256``. Runs on the clean product checkout before
+        consumer acceptance so pre-tag checks see the same candidate snapshot and ``pyproject.toml``
+        pin that ``open_adopt_pr`` later commits.
         """
-        snapshot = self.refresh_adopt_snapshot(product)
-        rendered = (product / snapshot).read_text(encoding="utf-8") if snapshot is not None else None
+        snapshot: str | None = None
+        rendered: str | None = None
+        expected_output = self._configured_snapshot_output(product)
+        state_root = self._resolved_pre_cut_state_root() if self.reuse_pre_cut else None
+        wheel = self._wheel_path
+        expected_gh_snap = self._github_proof.snapshot_sha256 if self._github_proof is not None else ""
+        fingerprint: str | None = None
+        if expected_output is not None and state_root is not None and wheel is not None and wheel.is_file() and _SHA40.fullmatch(self.head):
+            with suppress(CutError, OSError, ValueError):
+                prod_head = self.git(product, "rev-parse", "HEAD")
+                if _SHA40.fullmatch(prod_head):
+                    fingerprint = release_proofs.snapshot_fingerprint(
+                        commit_sha=self.head,
+                        wheel_sha256=sha256(wheel),
+                        product_commit=prod_head,
+                        pyproject_sha256=sha256(product / "pyproject.toml"),
+                    )
+        if fingerprint is not None and expected_output is not None and state_root is not None:
+            cached = release_proofs.read_snapshot_cache(
+                fingerprint=fingerprint, expected_output=expected_output, state_root=state_root,
+            )
+            if cached is not None:
+                cached_rendered, cached_sha = cached
+                if not expected_gh_snap or cached_sha == expected_gh_snap:
+                    target = product / expected_output
+                    if (
+                        not target.is_symlink()
+                        and target.resolve(strict=True) == product.resolve(strict=True) / expected_output
+                        and target.is_file()
+                    ):
+                        target.write_text(cached_rendered, encoding="utf-8")
+                        snapshot, rendered = expected_output, cached_rendered
+                        self.say(f"reused adoption snapshot by fingerprint {fingerprint[:12]}: {expected_output} (sha256:{cached_sha[:12]})")
+        if snapshot is None:
+            snapshot = self.refresh_adopt_snapshot(product)
+            rendered = (product / snapshot).read_text(encoding="utf-8") if snapshot is not None else None
+            if snapshot is not None and rendered is not None:
+                actual_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+                if expected_gh_snap and actual_sha != expected_gh_snap:
+                    raise CutError(
+                        f"ADOPTION_SNAPSHOT_MISMATCH: local snapshot sha256:{actual_sha[:12]} differs from "
+                        f"verified GitHub proof sha256:{expected_gh_snap[:12]}"
+                    )
+                if fingerprint is not None and state_root is not None:
+                    with suppress(OSError, ValueError):
+                        release_proofs.write_snapshot_cache(
+                            fingerprint=fingerprint, output=snapshot, rendered=rendered, state_root=state_root,
+                        )
         self.step = "adopt manifest"
         updated, _url = self._adopt_manifest_text(product)
         (product / "pyproject.toml").write_text(updated, encoding="utf-8")
@@ -3370,29 +3486,46 @@ class Cut:
     # Acceptance
 
     def node_provision(self, python: Path) -> dict[str, str]:
-        """docs/release.md's install-and-seal block, then admission of the sealed prefix."""
+        """docs/release.md's install-and-seal block, reusing download-only npm archive cache offline first."""
         self.step = "Node provisioning"
         env = self.scratch_env()
         prefix = self.run([python, "-I", "-c", f"{_ACPX}prepare_node_dependencies as p; print(p() or '')"],
                           env=env).stdout.strip()
+        cache = self._release_cache_dir("npm-cache") if self.reuse_pre_cut else None
+        persistent_cache = cache is not None
+        if cache is None:
+            cache = self.work / "npm-cache"
+            cache.mkdir(exist_ok=True)
         if prefix:
             tools = self.run([python, "-I", "-c", f"{_ACPX}node_toolchain as t; n, m = t(); print(n); print(m)"],
                              env=env).stdout.split()
-            cache = self.work / "npm-cache"
-            cache.mkdir()
-            # main() holds the 022 umask for the whole cut, so the prefix copy above is covered too.
-            self.run([tools[0], tools[1], "ci", "--ignore-scripts", "--no-audit", "--no-fund",
-                      f"--prefix={prefix}", f"--cache={cache}"],
-                     env=self.scratch_env(PATH=f"{Path(tools[0]).parent}:{env['PATH']}"))
+            npm_env = self.scratch_env(PATH=f"{Path(tools[0]).parent}:{env['PATH']}")
+            installed_offline = False
+            if persistent_cache and (cache / "_cacache").is_dir():
+                offline = self.run(
+                    [tools[0], tools[1], "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+                     f"--prefix={prefix}", f"--cache={cache}"],
+                    env=npm_env, check=False,
+                )
+                installed_offline = offline.returncode == 0
+                if not installed_offline:
+                    shutil.rmtree(Path(prefix) / "node_modules", ignore_errors=True)
+            if not installed_offline:
+                # main() holds the 022 umask for the whole cut, so the prefix copy above is covered too.
+                self.run([tools[0], tools[1], "ci", "--ignore-scripts", "--no-audit", "--no-fund",
+                          f"--prefix={prefix}", f"--cache={cache}"], env=npm_env)
             self.run([python, "-I", "-c", _NODE_SEAL, cache], env=env)
         info: dict[str, str] = json_depth.loads(self.run([python, "-I", "-c", _NODE_INFO], env=env).stdout, max_depth=512)
         info["node_version"] = self.run([info["node"], "--version"], env=env).stdout.strip()
         info["npm_version"] = self.run([info["node"], info["npm"], "--version"], env=env).stdout.strip()
+        info["npm_cache"] = str(cache)
         self.say(f"Node prefix sealed and admitted: node {info['node_version']}, npm {info['npm_version']}")
         return info
 
     def node_refusals(self, venv: Path, info: Mapping[str, str]) -> None:
         """A removed package, an incompatible version and a tampered executable each refuse admission."""
+        from concurrent.futures import ThreadPoolExecutor
+
         self.step = "Node refusal checks"
         venv = venv.resolve()
         prefix = Path(info["prefix"]).resolve().relative_to(venv)
@@ -3416,9 +3549,8 @@ class Cut:
         check = ("from lu_machinery.agent_runtime.adapters.acpx import AcpxShadowRefusalError, "
                  "validate_node_dependencies as v\ntry:\n    v()\nexcept AcpxShadowRefusalError as exc:\n"
                  "    print('REFUSED', exc)\nelse:\n    print('ADMITTED'); raise SystemExit(1)\n")
-        # The unmutated copy is the control: a copy alone must still be admitted.
-        for name, mutate in (("unchanged copy", None), ("removed package", remove),
-                             ("incompatible version", downgrade), ("tampered executable", tamper)):
+
+        def _run_case(name: str, mutate: Callable[[Path], None] | None) -> None:
             copy = self.work / f"tamper-{name.replace(' ', '-')}"
             self.run(["cp", "-a", venv, copy])
             try:
@@ -3433,12 +3565,31 @@ class Cut:
                     raise CutError(f"Node admission accepted a {name}: {result.stdout.strip()}")
             finally:
                 shutil.rmtree(copy)
+
+        cases: tuple[tuple[str, Callable[[Path], None] | None], ...] = (
+            ("unchanged copy", None), ("removed package", remove),
+            ("incompatible version", downgrade), ("tampered executable", tamper),
+        )
+        # The unmutated copy is the control: run all 4 isolated copies side by side.
+        with ThreadPoolExecutor(max_workers=4) as pool:  # not-a-parameter: fixed 4 tamper-refusal cases
+            for fut in [pool.submit(_run_case, name, mutate) for name, mutate in cases]:
+                fut.result()
         self.say("Node admission refused a removed package, an incompatible version and a tampered executable")
 
     def node_isolation(self, python: Path, info: Mapping[str, str]) -> None:
         """Planted marker packages run from outside the prefix and never from inside it."""
         self.step = "Node isolation checks"
-        prefix, node = Path(info["prefix"]), info["node"]
+        orig_prefix, node = Path(info["prefix"]).resolve(), info["node"]
+        venv = python.parent.parent.resolve()
+        isolated_venv: Path | None = None
+        if orig_prefix.is_relative_to(venv):
+            # Copy the venv so planting ancestor markers never mutates work/accept while peer checks run.
+            isolated_venv = self.work / "node-isolation-venv"
+            shutil.rmtree(isolated_venv, ignore_errors=True)
+            self.run(["cp", "-a", venv, isolated_venv])
+            prefix = isolated_venv / orig_prefix.relative_to(venv)
+        else:
+            prefix = orig_prefix
         lock = json_depth.loads((prefix / "package-lock.json").read_text(encoding="utf-8"), max_depth=512)["packages"]
         names = {location.rsplit("node_modules/", 1)[-1] for location in lock if location}
         present = {location.rsplit("node_modules/", 1)[-1] for location in lock if location and (prefix / location).exists()}
@@ -3482,48 +3633,78 @@ class Cut:
         finally:
             shutil.rmtree(parent_modules, ignore_errors=True)
             shutil.rmtree(node_path, ignore_errors=True)
+            if isolated_venv is not None:
+                shutil.rmtree(isolated_venv, ignore_errors=True)
         self.run([python, "-I", "-c", f"{_ACPX}validate_node_dependencies as v; v()"], env=self.scratch_env())
         self.say(f"Node isolation: {len(markers)} marker(s) ran only from outside; prefix still admitted")
 
+    def _run_steps_parallel(self, tasks: Sequence[tuple[str, Callable[[], None]]]) -> None:
+        """Run independent local check callables concurrently and attribute the first failure's step."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        first_failure: tuple[str, Exception] | None = None
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:  # not-a-parameter: bounded by fixed local check tuple
+            futures = [(step_name, pool.submit(fn)) for step_name, fn in tasks]
+            for step_name, fut in futures:
+                try:
+                    fut.result()
+                except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError, RuntimeError) as exc:
+                    if first_failure is None:
+                        first_failure = (step_name, exc)
+        if first_failure is not None:
+            self.step = first_failure[0]
+            raise first_failure[1]
+
     def resources(self, python: Path) -> None:
-        """CI's installed-wheel import check, then the deployer's apply and check on a scratch consumer."""
+        """Run installed-wheel import check, scratch agent deployer, and release-switch check side by side."""
         self.step = "packaged resources"
         workflow = (self.work / "src/.github/workflows/ci-gate.yml").read_text(encoding="utf-8")
         script = self.work / "import_all.py"
         script.write_text(heredoc(workflow, 'cat > "$work/import_all.py" <<\'PY\''), encoding="utf-8")
         venv = python.parent.parent
-        self.run([python, "-I", "-B", script, venv],
-                 env=self.scratch_env(PATH="/usr/bin:/bin", LEARN_UKRAINIAN_PYTHON=str(python)))
-        consumer = self.work / "agent-consumer"
-        shared = consumer / "agents_extensions/shared"
-        shared.mkdir(parents=True)
-        self.run(["git", "init", "--quiet", consumer])
-        inventory = json_depth.loads(self.run([python, "-I", "-c", _RELEASE_INVENTORY], env=self.scratch_env()).stdout, max_depth=512)
-        descriptor = {"providers": ["claude", "codex", "agy"], "preserve": [], "sources": {
-            "shared": {"path": "agents_extensions/shared", "required": True},
-            "codex": {"path": "agents_extensions/codex", "required": True}}}
-        (consumer / "agents_extensions/deployment.v1.json").write_text(json.dumps(descriptor))
-        for provider, configs in inventory["required_hooks"].items():
-            for requirements in configs.values():
-                data: dict = {}
-                for requirement in requirements:
-                    node = data
-                    for key in requirement["path"][:-1]:
-                        node = node.setdefault(key, {})
-                    node.setdefault(requirement["path"][-1], []).append({**requirement["group"],
-                                                                         "hooks": requirement["hooks"]})
-                path = shared / "settings.json" if provider == "claude" else consumer / "agents_extensions/codex/hooks.json"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(data))
-        deploy: list[str | Path] = [python, "-I", "-m", "lu_machinery.agent_deploy", "--project-root", consumer]
-        binding = self.work / "agent-consumer-binding"
-        binding.mkdir(mode=0o700)
-        deploy_env = self._consumer_env(binding, python, consumer)
-        self.run(deploy, env=deploy_env)
-        self.run([*deploy, "--check"], env=deploy_env)
+
+        def _check_imports() -> None:
+            self.run([python, "-I", "-B", script, venv],
+                     env=self.scratch_env(PATH="/usr/bin:/bin", LEARN_UKRAINIAN_PYTHON=str(python)))
+
+        def _check_deployer() -> None:
+            consumer = self.work / "agent-consumer"
+            shared = consumer / "agents_extensions/shared"
+            shared.mkdir(parents=True)
+            self.run(["git", "init", "--quiet", consumer])
+            inventory = json_depth.loads(self.run([python, "-I", "-c", _RELEASE_INVENTORY], env=self.scratch_env()).stdout, max_depth=512)
+            descriptor = {"providers": ["claude", "codex", "agy"], "preserve": [], "sources": {
+                "shared": {"path": "agents_extensions/shared", "required": True},
+                "codex": {"path": "agents_extensions/codex", "required": True}}}
+            (consumer / "agents_extensions/deployment.v1.json").write_text(json.dumps(descriptor))
+            for provider, configs in inventory["required_hooks"].items():
+                for requirements in configs.values():
+                    data: dict = {}
+                    for requirement in requirements:
+                        node = data
+                        for key in requirement["path"][:-1]:
+                            node = node.setdefault(key, {})
+                        node.setdefault(requirement["path"][-1], []).append({**requirement["group"],
+                                                                             "hooks": requirement["hooks"]})
+                    path = shared / "settings.json" if provider == "claude" else consumer / "agents_extensions/codex/hooks.json"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps(data))
+            deploy: list[str | Path] = [python, "-I", "-m", "lu_machinery.agent_deploy", "--project-root", consumer]
+            binding = self.work / "agent-consumer-binding"
+            binding.mkdir(mode=0o700)
+            deploy_env = self._consumer_env(binding, python, consumer)
+            self.run(deploy, env=deploy_env)
+            self.run([*deploy, "--check"], env=deploy_env)
+
+        def _check_switch() -> None:
+            self.run([python, "-I", "-B", "-m", "lu_machinery.release_switch_check"], env=self.scratch_env())
+
+        self._run_steps_parallel((
+            ("packaged resources", _check_imports),
+            ("packaged resources", _check_deployer),
+            ("release switch", _check_switch),
+        ))
         self.say("every module imports from the installed wheel; deployer apply and check pass on a scratch consumer")
-        self.step = "release switch"
-        self.run([python, "-I", "-B", "-m", "lu_machinery.release_switch_check"], env=self.scratch_env())
         self.say("a release switch stops no running machinery, product or KubeDojo worker")
 
     def _consumer_interpreter(self, python: Path, product: Path, *, overlay: Path | None = None) -> Path:
@@ -3665,6 +3846,7 @@ class Cut:
                 with suppress(CutError, OSError, subprocess.SubprocessError):
                     self.alert_cto(fallback_note, f"release-cut-{self.head or 'nohead'}-github-fallback")
             else:
+                self._github_proof = proof
                 summary = proof.summary()
                 self.say(f"product tests the release changes: {summary}")
                 return summary
@@ -3957,7 +4139,10 @@ class Cut:
                         LU_PYTHON=str(python),
                         PATH=f"{python.parent}:{Path(node).parent}:{command_env['PATH']}",
                         npm_config_offline="true",
-                        npm_config_cache=str(self.work / "npm-cache"),
+                        npm_config_cache=str(
+                            (self._release_cache_dir("npm-cache") if self.reuse_pre_cut else None)
+                            or (self.work / "npm-cache")
+                        ),
                     )
                 result = self._sandboxed(argv, cwd=product, env=command_env, timeout=300)
                 if name == "product key tests":
@@ -4151,6 +4336,42 @@ class Cut:
         if result.returncode != 0 or result.stdout.strip() != "ok":
             return None
         return self._canary_receipt_lines_if_fresh(max_age_s=max_age_s, now=now)
+
+    def _verified_github_consumer_acceptance(
+        self,
+        product: Path,
+        wheel: Path,
+        prepared_snapshot: tuple[str, str] | None,
+    ) -> release_proofs.ConsumerAcceptanceProof | None:
+        """Return verified GitHub consumer acceptance only when every binding (head, wheel, product, snapshot) matches."""
+        proof = self._github_proof
+        if not self.reuse_pre_cut or proof is None or proof.consumer_acceptance is None or not wheel.is_file():
+            return None
+        ca = proof.consumer_acceptance
+        if ca.commit_sha != self.head or ca.wheel_sha256 != sha256(wheel):
+            return None
+        try:
+            product_head = self.git(product, "rev-parse", "HEAD")
+        except CutError:
+            return None
+        if ca.product_commit != product_head:
+            return None
+        local_snap = (
+            hashlib.sha256(prepared_snapshot[1].encode("utf-8")).hexdigest()
+            if prepared_snapshot is not None
+            else ""
+        )
+        if local_snap != ca.snapshot_sha256:
+            return None
+        return ca
+
+    def _run_local_acceptance_parallel(self, python: Path, info: Mapping[str, str]) -> None:
+        """Run Node refusals, Node isolation, and packaged-resource/switch checks side by side."""
+        self._run_steps_parallel((
+            ("Node refusal checks", lambda: self.node_refusals(python.parent.parent, info)),
+            ("Node isolation checks", lambda: self.node_isolation(python, info)),
+            ("packaged resources", lambda: self.resources(python)),
+        ))
 
     def contract_canary(self) -> subprocess.CompletedProcess[str]:
         """The candidate's canary orchestration and sealed candidate receipt gate."""
@@ -5428,9 +5649,7 @@ def execute(cut: Cut) -> int:
     try:
         affected = cut.affected_product_tests(python, product, files["wheel"])
         info = cut.node_provision(python)
-        cut.node_refusals(python.parent.parent, info)
-        cut.node_isolation(python, info)
-        cut.resources(python)
+        cut._run_local_acceptance_parallel(python, info)
     finally:
         if thread is not None:
             thread.join()
@@ -5453,9 +5672,19 @@ def execute(cut: Cut) -> int:
         cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
     # Before the tag, in the equivalent local adoption tree (candidate snapshot + adopted manifest) with a fresh
     # disposable overlay under work/tmp: collection, product key tests and Verify Agent Deployment. Live cuts and
-    # dry runs execute the same pre-tag sequence.
+    # dry runs execute the same pre-tag sequence, reusing verified GitHub consumer acceptance when every binding
+    # (commit_sha, wheel_sha256, product_commit, snapshot_sha256) matches.
     prepared_snapshot = cut.prepare_local_adoption(product)
-    collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
+    verified_ca = cut._verified_github_consumer_acceptance(product, files["wheel"], prepared_snapshot)
+    if verified_ca is not None and cut._github_proof is not None:
+        collected = f"{verified_ca.collection_summary} (GitHub run {cut._github_proof.run_id})"
+        cut.key_tests = verified_ca.key_tests_summary()
+        cut.say(
+            f"consumer acceptance reused from verified GitHub run {cut._github_proof.run_id}: "
+            f"{verified_ca.collection_summary}; {cut.key_tests}"
+        )
+    else:
+        collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
     ci = cut.ci
     if cut.dry_run:
         notes = release_body(cut, section, files, consumer_lock, ci, "Dry run: nothing tagged or published.")
@@ -5654,9 +5883,30 @@ def execute_pre_cut(
             return "skipped_live_cut"
         return cut.contract_canary()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:  # not-a-parameter: fixed 2-task parallel join (GitHub proof + canary)
+    def run_warm_caches() -> None:
+        if cut.uv is None:
+            return
+        warm_product = cut.work / "product-warm"
+        worktree_added = False
+        try:
+            lock = cut.wheelhouse(files, built)
+            py = cut.install(lock, built)
+            cut.node_provision(py)
+            cut.git(product, "worktree", "add", "--detach", "--quiet", str(warm_product), product_head)
+            worktree_added = True
+            cut.prepare_local_adoption(warm_product)
+        except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            cut.say(f"pre-cut cache warm-up skipped: {exc}")
+        finally:
+            if worktree_added:
+                with suppress(CutError, OSError):
+                    cut.git(product, "worktree", "remove", "--force", str(warm_product))
+            shutil.rmtree(warm_product, ignore_errors=True)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:  # not-a-parameter: fixed 3-task parallel join (GitHub proof + canary + cache warm-up)
         gh_fut = pool.submit(run_github)
         canary_fut = pool.submit(run_canary)
+        warm_fut = pool.submit(run_warm_caches)
         try:
             gh_outcome = gh_fut.result()
         except (release_proofs.GitHubProofFailure, release_proofs.GitHubProofFallback, CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -5669,6 +5919,7 @@ def execute_pre_cut(
             canary_outcome = canary_fut.result()
         except (CutError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             raise CutError(f"pre-cut contract canary did not run: {exc}") from exc
+        warm_fut.result()
 
     canary_ok = False
     if canary_outcome == "reused":

@@ -43,7 +43,9 @@ PROOF_WORKFLOW_PATH = f".github/workflows/{PROOF_WORKFLOW_FILE}"
 RECEIPT_SCHEMA = "release-proof-receipt.v1"
 SHARD_RECEIPT_SCHEMA = "release-proof-shard.v1"
 SHARD_PLAN_SCHEMA = "release-proof-plan.v1"
+CONSUMER_RECEIPT_SCHEMA = "release-proof-consumer.v1"
 PRE_CUT_PROOF_SCHEMA = "release-pre-cut.v1"
+SNAPSHOT_CACHE_SCHEMA = "release-snapshot-cache.v1"
 RECEIPT_ARTIFACT = "release-proof-receipt"
 PRODUCT_TESTS_MODES: tuple[str, ...] = ("auto", "github", "local")
 
@@ -58,6 +60,7 @@ _GH_COMMAND_TIMEOUT_S = 60  # not-a-parameter: single gh CLI call timeout
 _GH_DOWNLOAD_TIMEOUT_S = 120  # not-a-parameter: single artifact download timeout
 _DISPATCH_CLOCK_SKEW_S = 120.0  # not-a-parameter: tolerance for host-vs-GitHub clock skew on run matching
 _PRE_CUT_MAX_BYTES = 64 * 1024  # not-a-parameter: size cap on local pre-cut hint JSON
+_SNAPSHOT_CACHE_MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: size cap on cached adoption snapshot JSON
 _JSON_DEPTH = 64  # not-a-parameter: receipt payloads are flat JSON objects
 
 _HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -91,6 +94,34 @@ class GitHubProofFailure(Exception):
 
 
 @dataclass(frozen=True)
+class ConsumerAcceptanceProof:
+    """Verified consumer acceptance outcome (collection, key tests, Verify Agent Deployment) from GitHub."""
+
+    commit_sha: str
+    product_commit: str
+    wheel_sha256: str
+    snapshot_sha256: str
+    collection_summary: str
+    key_tests_passed: int
+    key_tests_skipped: int
+    key_tests_skipped_nodes: tuple[str, ...] = ()
+    key_tests_files: tuple[str, ...] = ()
+    agent_deploy_ok: bool = True
+
+    def key_tests_summary(self) -> str:
+        text = f"{self.key_tests_passed} case(s) passed, {self.key_tests_skipped} skipped"
+        if self.key_tests_skipped_nodes:
+            cap = junit_results.SUMMARY_ROW_CAP
+            more = (
+                f"; {len(self.key_tests_skipped_nodes) - cap} more in GitHub receipt"
+                if len(self.key_tests_skipped_nodes) > cap
+                else ""
+            )
+            text += ": " + ", ".join(f"`{node}`" for node in self.key_tests_skipped_nodes[:cap]) + more
+        return text
+
+
+@dataclass(frozen=True)
 class GitHubProofResult:
     """Verified outcome of one GitHub parallel product-test run."""
 
@@ -112,6 +143,7 @@ class GitHubProofResult:
     snapshot_sha256: str = ""
     skipped_nodes: tuple[str, ...] = ()
     reused: bool = False
+    consumer_acceptance: ConsumerAcceptanceProof | None = None
 
     def summary(self) -> str:
         origin = "pre-cut reused, " if self.reused else ""
@@ -356,6 +388,115 @@ def build_shard_receipt(
     }
 
 
+def build_consumer_receipt(
+    *, plan: Mapping[str, object], observed_wheel_sha256: str, snapshot_sha256: str,
+    collection_exit_code: int, collection_summary: str, key_tests_junit: Path,
+    key_tests_exit_code: int, key_tests_files: Sequence[str], agent_deploy_exit_code: int,
+    elapsed_s: float = 0.0,
+) -> dict[str, Any]:
+    """Build the consumer-acceptance receipt (collection, pinned key tests, Verify Agent Deployment)."""
+    expected_wheel = _require_pattern(plan.get("wheel_sha256"), _HEX64, "plan.wheel_sha256")
+    observed_wheel = _require_pattern(observed_wheel_sha256, _HEX64, "observed_wheel_sha256")
+    if snapshot_sha256:
+        _require_pattern(snapshot_sha256, _HEX64, "snapshot_sha256")
+    pinned_files = sorted(dict.fromkeys(str(p) for p in key_tests_files if str(p).strip()))
+    parse_error: str | None = None
+    cases: list[Any] = []
+    if key_tests_junit.is_file():
+        try:
+            cases = junit_results.parse_junit([key_tests_junit])
+        except (junit_results.ElementTree.ParseError, ValueError, OSError) as exc:
+            parse_error = f"unreadable key-tests JUnit report: {exc}"
+    else:
+        parse_error = f"missing key-tests JUnit report: {key_tests_junit.name}"
+    passed = sum(1 for c in cases if c.outcome == "passed")
+    skipped_nodes = sorted(c.node_id for c in cases if c.outcome == "skipped")
+    failed_nodes = [c.node_id for c in cases if c.outcome in {"failed", "error"}]
+    passed_files = {c.node_id.split("::", 1)[0] for c in cases if c.outcome == "passed"}
+    unpassed_files = [path for path in pinned_files if path not in passed_files]
+    reasons: list[str] = []
+    if observed_wheel != expected_wheel:
+        reasons.append(f"wheel SHA-256 mismatch: observed {observed_wheel}, expected {expected_wheel}")
+    if int(collection_exit_code) != 0 or not collection_summary.strip():
+        reasons.append(f"consumer test collection failed (exit {collection_exit_code})")
+    if parse_error is not None:
+        reasons.append(parse_error)
+    if failed_nodes:
+        reasons.append(f"{len(failed_nodes)} failing/erroring key test node(s)")
+    if int(key_tests_exit_code) != 0:
+        reasons.append(f"product key tests exited {key_tests_exit_code}")
+    if pinned_files and not passed and not failed_nodes and parse_error is None:
+        reasons.append("zero passed product key test cases")
+    if unpassed_files:
+        reasons.append(f"pinned guard file(s) had no passing case: {', '.join(unpassed_files)}")
+    if int(agent_deploy_exit_code) != 0:
+        reasons.append(f"Verify Agent Deployment exited {agent_deploy_exit_code}")
+    return {
+        "schema": CONSUMER_RECEIPT_SCHEMA, "commit_sha": plan["commit_sha"], "baseline_tag": plan["baseline_tag"],
+        "product_commit": plan["product_commit"], "wheel_sha256": observed_wheel, "snapshot_sha256": snapshot_sha256,
+        "proof_nonce": plan["proof_nonce"], "elapsed_s": round(max(0.0, float(elapsed_s)), 3),
+        "collection_ok": int(collection_exit_code) == 0 and bool(collection_summary.strip()),
+        "collection_summary": collection_summary.strip(),
+        "key_tests_ok": (
+            parse_error is None and not failed_nodes and int(key_tests_exit_code) == 0
+            and not unpassed_files and (not pinned_files or passed > 0)
+        ),
+        "key_tests_files": pinned_files, "key_tests_passed": passed, "key_tests_skipped": len(skipped_nodes),
+        "key_tests_skipped_nodes": skipped_nodes, "key_tests_failed_nodes": failed_nodes[:junit_results.SUMMARY_ROW_CAP],
+        "agent_deploy_ok": int(agent_deploy_exit_code) == 0,
+        "ok": not reasons, "failure_reason": "; ".join(reasons) if reasons else None,
+    }
+
+
+def _parse_consumer_acceptance(
+    raw: object, *, expected_commit: str, expected_baseline: str, expected_product_commit: str,
+    expected_wheel_sha256: str, expected_nonce: str, expected_snapshot_sha256: str, run_id: int,
+) -> ConsumerAcceptanceProof:
+    if not isinstance(raw, Mapping) or raw.get("schema") != CONSUMER_RECEIPT_SCHEMA:
+        raise GitHubProofFailure("consumer acceptance receipt is missing or malformed", reason="invalid_consumer_receipt", run_id=run_id)
+    for key, expected in (
+        ("commit_sha", expected_commit), ("baseline_tag", expected_baseline),
+        ("product_commit", expected_product_commit), ("wheel_sha256", expected_wheel_sha256), ("proof_nonce", expected_nonce),
+    ):
+        if raw.get(key) != expected:
+            raise GitHubProofFailure(
+                f"consumer acceptance {key} mismatch: got {raw.get(key)!r}, expected {expected!r}",
+                reason=f"consumer_{key}_mismatch", run_id=run_id,
+            )
+    snap = str(raw.get("snapshot_sha256") or "")
+    if snap and _HEX64.fullmatch(snap) is None:
+        raise GitHubProofFailure("consumer acceptance snapshot_sha256 is invalid", reason="invalid_consumer_receipt", run_id=run_id)
+    if expected_snapshot_sha256 and snap and snap != expected_snapshot_sha256:
+        raise GitHubProofFailure(
+            f"consumer acceptance snapshot_sha256 mismatch: {snap} != {expected_snapshot_sha256}",
+            reason="consumer_snapshot_mismatch", run_id=run_id,
+        )
+    if any(raw.get(flag) is not True for flag in ("ok", "collection_ok", "key_tests_ok", "agent_deploy_ok")):
+        failed = raw.get("key_tests_failed_nodes")
+        failed_nodes = [n for n in failed if isinstance(n, str)] if isinstance(failed, list) else []
+        raise GitHubProofFailure(
+            f"consumer acceptance failed: {raw.get('failure_reason') or 'unverified'}",
+            reason="consumer_acceptance_failed", run_id=run_id, failed_nodes=failed_nodes,
+        )
+    collection_summary = str(raw.get("collection_summary") or "").strip()
+    passed, skipped = raw.get("key_tests_passed"), raw.get("key_tests_skipped")
+    if (
+        not collection_summary
+        or not isinstance(passed, int) or isinstance(passed, bool) or passed < 0
+        or not isinstance(skipped, int) or isinstance(skipped, bool) or skipped < 0
+    ):
+        raise GitHubProofFailure("consumer acceptance counts or summary malformed", reason="invalid_consumer_receipt", run_id=run_id)
+    raw_skip, raw_files = raw.get("key_tests_skipped_nodes"), raw.get("key_tests_files")
+    return ConsumerAcceptanceProof(
+        commit_sha=expected_commit, product_commit=expected_product_commit, wheel_sha256=expected_wheel_sha256,
+        snapshot_sha256=snap or expected_snapshot_sha256, collection_summary=collection_summary,
+        key_tests_passed=passed, key_tests_skipped=skipped,
+        key_tests_skipped_nodes=tuple(n for n in raw_skip if isinstance(n, str)) if isinstance(raw_skip, list) else (),
+        key_tests_files=tuple(p for p in raw_files if isinstance(p, str)) if isinstance(raw_files, list) else (),
+        agent_deploy_ok=True,
+    )
+
+
 def aggregate_and_verify_receipts(
     *,
     plan: Mapping[str, object],
@@ -367,6 +508,8 @@ def aggregate_and_verify_receipts(
     workflow_ref: str = "refs/heads/main",
     workflow: str = PROOF_WORKFLOW_PATH,
     prepare_elapsed_s: float = 0.0,
+    consumer_receipt: Mapping[str, object] | None = None,
+    require_consumer: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Verify all shard receipts against the plan and produce the aggregate proof receipt.
 
@@ -500,6 +643,33 @@ def aggregate_and_verify_receipts(
     if selected_files and total_passed == 0 and not errors:
         errors.append("zero passed test cases across non-empty selection")
 
+    consumer_payload: dict[str, Any] | None = None
+    if consumer_receipt is not None:
+        consumer_payload = dict(consumer_receipt)
+        elapsed_c = consumer_receipt.get("elapsed_s", 0.0)
+        if isinstance(elapsed_c, (int, float)) and not isinstance(elapsed_c, bool) and elapsed_c > 0:
+            runner_minutes += max(1, math.ceil(float(elapsed_c) / 60.0))
+        try:
+            parsed_consumer = _parse_consumer_acceptance(
+                consumer_receipt,
+                expected_commit=expected_commit,
+                expected_baseline=expected_baseline,
+                expected_product_commit=expected_product,
+                expected_wheel_sha256=expected_wheel,
+                expected_nonce=expected_nonce,
+                expected_snapshot_sha256=snapshot_sha256,
+                run_id=run_id,
+            )
+            if not snapshot_sha256 and parsed_consumer.snapshot_sha256:
+                snapshot_sha256 = parsed_consumer.snapshot_sha256
+        except GitHubProofFailure as exc:
+            errors.append(str(exc))
+            for node in exc.failed_nodes:
+                if len(failed_nodes) < junit_results.SUMMARY_ROW_CAP:
+                    failed_nodes.append(node)
+    elif require_consumer:
+        errors.append("missing consumer-acceptance receipt")
+
     ok = not errors
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
@@ -525,6 +695,7 @@ def aggregate_and_verify_receipts(
         "errors": total_errors,
         "failed_nodes": failed_nodes,
         "runner_minutes": runner_minutes,
+        "consumer_acceptance": consumer_payload,
         "ok": ok,
         "failure_reason": "; ".join(errors) if errors else None,
     }
@@ -701,10 +872,10 @@ def _default_sleep(seconds: float) -> None:
 
 
 def _any_test_shard_started(jobs: Sequence[Mapping[str, object]]) -> bool:
-    """Whether any product-tests shard job has started running (disallowing local fallback)."""
+    """Whether any product-tests shard or consumer-acceptance job has started running (disallowing local fallback)."""
     for job in jobs:
         name = str(job.get("name") or "")
-        if not name.startswith("Product tests"):
+        if not (name.startswith("Product tests") or name.startswith("Consumer acceptance")):
             continue
         status = str(job.get("status") or "")
         conclusion = job.get("conclusion")
@@ -773,16 +944,15 @@ def pre_cut_record_path(commit_sha: str, *, state_root: Path) -> Path:
     return state_paths.batch_state_path("release-pre-cut", root=state_root) / f"{commit_sha}.json"
 
 
-def write_pre_cut_record(path: Path, payload: Mapping[str, object]) -> Path:
-    """Atomically write a private (0600) local pre-cut hint record. Never trusted as proof alone."""
+def _write_private_json(path: Path, payload: Mapping[str, object], *, max_bytes: int, indent: int | None = None) -> Path:
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     parent_stat = os.lstat(parent)
     if not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_uid != os.geteuid() or (stat.S_IMODE(parent_stat.st_mode) & 0o022):
-        raise OSError(f"unsafe pre-cut state directory ownership or permissions: {parent}")
-    encoded = (json.dumps(dict(payload), indent=2, sort_keys=True) + "\n").encode("utf-8")
-    if len(encoded) > _PRE_CUT_MAX_BYTES:
-        raise ValueError(f"pre-cut record exceeds {_PRE_CUT_MAX_BYTES} bytes")
+        raise OSError(f"unsafe private state directory ownership or permissions: {parent}")
+    encoded = (json.dumps(dict(payload), indent=indent, sort_keys=True) + "\n").encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise ValueError(f"private JSON payload exceeds {max_bytes} bytes")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
     tmp_path = Path(tmp_name)
     try:
@@ -799,6 +969,44 @@ def write_pre_cut_record(path: Path, payload: Mapping[str, object]) -> Path:
     return path
 
 
+def _read_private_json(path: Path, *, max_bytes: int) -> dict[str, Any] | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    fd_owned = True
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or (stat.S_IMODE(info.st_mode) & 0o077)
+            or info.st_size > max_bytes
+        ):
+            return None
+        fd_owned = False
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+    if len(raw) > max_bytes:
+        return None
+    try:
+        loaded = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_DEPTH)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def write_pre_cut_record(path: Path, payload: Mapping[str, object]) -> Path:
+    """Atomically write a private (0600) local pre-cut hint record. Never trusted as proof alone."""
+    return _write_private_json(path, payload, max_bytes=_PRE_CUT_MAX_BYTES, indent=2)
+
+
 def read_pre_cut_record(
     commit_sha: str,
     *,
@@ -809,33 +1017,10 @@ def read_pre_cut_record(
     """Read a fresh, private local pre-cut hint for ``commit_sha``; return ``None`` if absent, unsafe, or stale."""
     try:
         path = pre_cut_record_path(commit_sha, state_root=state_root)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except (ValueError, OSError):
+    except ValueError:
         return None
-    try:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or (stat.S_IMODE(info.st_mode) & 0o077)
-            or info.st_size > _PRE_CUT_MAX_BYTES
-        ):
-            return None
-        with os.fdopen(fd, "rb") as handle:
-            raw = handle.read(_PRE_CUT_MAX_BYTES + 1)
-    except OSError:
-        with suppress(OSError):
-            os.close(fd)
-        return None
-    if len(raw) > _PRE_CUT_MAX_BYTES:
-        return None
-    try:
-        loaded = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_DEPTH)
-    except (UnicodeDecodeError, ValueError):
-        return None
-    if not isinstance(loaded, dict):
-        return None
-    if loaded.get("schema") != PRE_CUT_PROOF_SCHEMA or loaded.get("commit_sha") != commit_sha:
+    loaded = _read_private_json(path, max_bytes=_PRE_CUT_MAX_BYTES)
+    if not loaded or loaded.get("schema") != PRE_CUT_PROOF_SCHEMA or loaded.get("commit_sha") != commit_sha:
         return None
     recorded_at = _parse_iso_utc(loaded.get("updated_at") or loaded.get("created_at"))
     if recorded_at is None:
@@ -844,6 +1029,67 @@ def read_pre_cut_record(
     if age_s > max_age_s or age_s < -_DISPATCH_CLOCK_SKEW_S:
         return None
     return loaded
+
+
+def snapshot_fingerprint(
+    *, commit_sha: str, wheel_sha256: str, product_commit: str, pyproject_sha256: str,
+) -> str:
+    """Deterministic fingerprint keying a cached adoption snapshot to candidate wheel and product inputs."""
+    _require_pattern(commit_sha, _HEX40, "commit_sha")
+    _require_pattern(wheel_sha256, _HEX64, "wheel_sha256")
+    _require_pattern(product_commit, _HEX40, "product_commit")
+    _require_pattern(pyproject_sha256, _HEX64, "pyproject_sha256")
+    material = f"{commit_sha}\n{wheel_sha256}\n{product_commit}\n{pyproject_sha256}\n".encode()
+    return hashlib.sha256(material).hexdigest()
+
+
+def snapshot_cache_path(fingerprint: str, *, state_root: Path) -> Path:
+    _require_pattern(fingerprint, _HEX64, "snapshot_fingerprint")
+    return state_paths.batch_state_path("release-cache", "snapshots", root=state_root) / f"{fingerprint}.json"
+
+
+def write_snapshot_cache(
+    *, fingerprint: str, output: str, rendered: str, state_root: Path,
+) -> tuple[Path, str]:
+    """Atomically store a private (0600) fingerprint-keyed adoption snapshot and return ``(path, sha256)``."""
+    digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    path = snapshot_cache_path(fingerprint, state_root=state_root)
+    _write_private_json(
+        path,
+        {
+            "schema": SNAPSHOT_CACHE_SCHEMA,
+            "fingerprint": fingerprint,
+            "output": output,
+            "snapshot_sha256": digest,
+            "rendered": rendered,
+        },
+        max_bytes=_SNAPSHOT_CACHE_MAX_BYTES,
+    )
+    return path, digest
+
+
+def read_snapshot_cache(
+    *, fingerprint: str, expected_output: str, state_root: Path,
+) -> tuple[str, str] | None:
+    """Read and integrity-check a cached adoption snapshot; return ``(rendered, sha256)`` or ``None``."""
+    try:
+        path = snapshot_cache_path(fingerprint, state_root=state_root)
+    except ValueError:
+        return None
+    loaded = _read_private_json(path, max_bytes=_SNAPSHOT_CACHE_MAX_BYTES)
+    if (
+        not loaded
+        or loaded.get("schema") != SNAPSHOT_CACHE_SCHEMA
+        or loaded.get("fingerprint") != fingerprint
+        or loaded.get("output") != expected_output
+    ):
+        return None
+    rendered = loaded.get("rendered")
+    recorded_sha = loaded.get("snapshot_sha256")
+    if not isinstance(rendered, str) or not isinstance(recorded_sha, str) or _HEX64.fullmatch(recorded_sha) is None:
+        return None
+    actual_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    return (rendered, actual_sha) if actual_sha == recorded_sha else None
 
 
 def _run_int_id(run: Mapping[str, object]) -> int | None:
@@ -876,6 +1122,22 @@ def _build_verified_result(
     raw_shards = receipt.get("shard_count")
     shards = raw_shards if isinstance(raw_shards, int) and not isinstance(raw_shards, bool) else 0
     raw_skipped = receipt.get("skipped_nodes")
+    snapshot_sha = str(receipt.get("snapshot_sha256") or "")
+    raw_consumer = receipt.get("consumer_acceptance")
+    consumer_proof = (
+        _parse_consumer_acceptance(
+            raw_consumer,
+            expected_commit=expected_commit,
+            expected_baseline=expected_baseline,
+            expected_product_commit=expected_product_commit,
+            expected_wheel_sha256=expected_wheel_sha256,
+            expected_nonce=expected_nonce,
+            expected_snapshot_sha256=snapshot_sha,
+            run_id=run_id,
+        )
+        if raw_consumer is not None
+        else None
+    )
     return GitHubProofResult(
         run_id=run_id, run_url=run_url, shards=shards,
         selected_files=tuple(sorted(expected_files)), passed_cases=passed_cases, skipped_cases=skipped_cases,
@@ -884,9 +1146,10 @@ def _build_verified_result(
         wheel_sha256=expected_wheel_sha256, commit_sha=expected_commit,
         product_commit=expected_product_commit, baseline_tag=expected_baseline, proof_nonce=expected_nonce,
         run_attempt=run_attempt, run_head_sha=run_head_sha,
-        snapshot_sha256=str(receipt.get("snapshot_sha256") or ""),
+        snapshot_sha256=snapshot_sha,
         skipped_nodes=tuple(n for n in raw_skipped if isinstance(n, str)) if isinstance(raw_skipped, list) else (),
         reused=reused,
+        consumer_acceptance=consumer_proof,
     )
 
 
@@ -1612,14 +1875,51 @@ def _cmd_shard_receipt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_consumer_receipt(args: argparse.Namespace) -> int:
+    plan = json_depth.loads(args.plan.read_text(encoding="utf-8"), max_depth=_JSON_DEPTH)
+    observed = args.wheel_sha256 or _file_sha256(args.wheel)
+    key_files = [
+        line.strip()
+        for line in args.key_tests_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    receipt = build_consumer_receipt(
+        plan=plan,
+        observed_wheel_sha256=observed,
+        snapshot_sha256=args.snapshot_sha256,
+        collection_exit_code=args.collection_exit_code,
+        collection_summary=args.collection_summary,
+        key_tests_junit=args.key_tests_junit,
+        key_tests_exit_code=args.key_tests_exit_code,
+        key_tests_files=key_files,
+        agent_deploy_exit_code=args.agent_deploy_exit_code,
+        elapsed_s=args.elapsed_s,
+    )
+    args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if not receipt["ok"]:
+        print(f"consumer acceptance proof failed: {receipt['failure_reason']}", file=sys.stderr)
+        return 1
+    print(
+        f"consumer acceptance proof passed: {receipt['collection_summary']}; "
+        f"{receipt['key_tests_passed']} key test(s) passed ({receipt['elapsed_s']}s)"
+    )
+    return 0
+
+
 def _cmd_verify_receipts(args: argparse.Namespace) -> int:
     plan = json_depth.loads(args.plan.read_text(encoding="utf-8"), max_depth=_JSON_DEPTH)
     receipts: list[dict[str, Any]] = []
+    consumer_receipt: dict[str, Any] | None = None
     if args.receipts_dir.is_dir():
         for path in sorted(args.receipts_dir.rglob("shard-*.json")):
             loaded = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_DEPTH)
             if isinstance(loaded, dict):
                 receipts.append(loaded)
+        consumer_files = sorted(args.receipts_dir.rglob("consumer-acceptance.json"))
+        if consumer_files:
+            loaded_c = json_depth.loads(consumer_files[0].read_text(encoding="utf-8"), max_depth=_JSON_DEPTH)
+            if isinstance(loaded_c, dict):
+                consumer_receipt = loaded_c
     receipt, ok = aggregate_and_verify_receipts(
         plan=plan,
         shard_receipts=receipts,
@@ -1629,6 +1929,8 @@ def _cmd_verify_receipts(args: argparse.Namespace) -> int:
         run_head_sha=args.run_head_sha,
         workflow_ref=args.workflow_ref,
         prepare_elapsed_s=args.prepare_elapsed_s,
+        consumer_receipt=consumer_receipt,
+        require_consumer=bool(args.require_consumer_acceptance),
     )
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if not ok:
@@ -1673,6 +1975,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_shard.add_argument("--snapshot-sha256", default="")
     p_shard.add_argument("--out", type=Path, required=True)
 
+    p_consumer = sub.add_parser("consumer-receipt", help="Write and check the consumer-acceptance proof receipt")
+    p_consumer.add_argument("--plan", type=Path, required=True)
+    c_wheel = p_consumer.add_mutually_exclusive_group(required=True)
+    c_wheel.add_argument("--wheel", type=Path)
+    c_wheel.add_argument("--wheel-sha256")
+    p_consumer.add_argument("--snapshot-sha256", default="")
+    p_consumer.add_argument("--collection-exit-code", type=int, required=True)
+    p_consumer.add_argument("--collection-summary", required=True)
+    p_consumer.add_argument("--key-tests-junit", type=Path, required=True)
+    p_consumer.add_argument("--key-tests-exit-code", type=int, required=True)
+    p_consumer.add_argument("--key-tests-file", type=Path, required=True)
+    p_consumer.add_argument("--agent-deploy-exit-code", type=int, required=True)
+    p_consumer.add_argument("--elapsed-s", type=float, default=0.0)
+    p_consumer.add_argument("--out", type=Path, required=True)
+
     p_verify = sub.add_parser("verify-receipts", help="Aggregate and verify all shard proof receipts")
     p_verify.add_argument("--plan", type=Path, required=True)
     p_verify.add_argument("--receipts-dir", type=Path, required=True)
@@ -1682,6 +1999,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_verify.add_argument("--run-head-sha", default="")
     p_verify.add_argument("--workflow-ref", default="refs/heads/main")
     p_verify.add_argument("--prepare-elapsed-s", type=float, default=0.0)
+    p_verify.add_argument("--require-consumer-acceptance", action="store_true")
     p_verify.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args(argv)
@@ -1690,6 +2008,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_plan_shards(args)
         if args.command == "shard-receipt":
             return _cmd_shard_receipt(args)
+        if args.command == "consumer-receipt":
+            return _cmd_consumer_receipt(args)
         if args.command == "verify-receipts":
             return _cmd_verify_receipts(args)
     except (ValueError, OSError, AssertionError) as exc:

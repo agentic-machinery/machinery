@@ -622,7 +622,7 @@ def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check()
     triggers = data.get("on", data.get(True))
     assert list(triggers.keys()) == ["workflow_dispatch"]
     jobs = data["jobs"]
-    assert set(jobs.keys()) == {"prepare", "product-tests", "verify"}
+    assert set(jobs.keys()) == {"prepare", "product-tests", "consumer-acceptance", "verify"}
     for job_name, job in jobs.items():
         assert job.get("permissions") == {"contents": "read"}, job_name
         assert job.get("runs-on") == "ubuntu-26.04", job_name
@@ -1614,3 +1614,276 @@ def test_red_pre_cut_hint_does_not_revert_fixed_product_main_and_hold_overlap_de
     monkeypatch.setattr(cut_f3, "contract_canary", lambda: subprocess.CompletedProcess([], 2, "", "needs-contract-canary: release_hold_active\n"))
     with pytest.raises(release_cut.CutNotAdmittedError, match="release hold is active"):
         release_cut.execute(cut_f3)
+
+
+def test_consumer_acceptance_receipt_enforces_collection_key_tests_agent_deploy_and_snapshot_parity(tmp_path: Path) -> None:
+    """Defect class (PR 2 / AC-02): broken collection, unpassed key test, failed agent deploy, or mismatched snapshot passes consumer acceptance."""
+    files = ["tests/test_a.py"]
+    plan = _make_plan(tmp_path, files, shards=1)
+    snap_sha = "1" * 64
+    shard_rec = _passing_shard_receipts(tmp_path, plan)
+    shard_rec[0]["snapshot_sha256"] = snap_sha
+
+    key_junit = tmp_path / "key.xml"
+    _write_junit(key_junit, [("tests/api/test_guard.py", "test_one", "passed"), ("tests/api/test_guard.py", "test_skip", "skipped")])
+    good_consumer = release_proofs.build_consumer_receipt(
+        plan=plan, observed_wheel_sha256=WHEEL_SHA, snapshot_sha256=snap_sha,
+        collection_exit_code=0, collection_summary="40527 tests collected in 41.2s",
+        key_tests_junit=key_junit, key_tests_exit_code=0,
+        key_tests_files=["tests/api/test_guard.py"], agent_deploy_exit_code=0, elapsed_s=85.0,
+    )
+    assert good_consumer["ok"] is True
+    agg, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=shard_rec, repository=REPO, run_id=9901,
+        consumer_receipt=good_consumer, require_consumer=True,
+    )
+    assert ok is True
+    assert agg["consumer_acceptance"]["collection_summary"] == "40527 tests collected in 41.2s"
+
+    # Planted fault 1: missing consumer receipt when required stops verification.
+    _agg_miss, ok_miss = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=shard_rec, repository=REPO, run_id=9902,
+        consumer_receipt=None, require_consumer=True,
+    )
+    assert ok_miss is False
+
+    # Planted fault 2: collection failure stops consumer receipt.
+    bad_collect = release_proofs.build_consumer_receipt(
+        plan=plan, observed_wheel_sha256=WHEEL_SHA, snapshot_sha256=snap_sha,
+        collection_exit_code=2, collection_summary="2 errors during collection",
+        key_tests_junit=key_junit, key_tests_exit_code=0,
+        key_tests_files=["tests/api/test_guard.py"], agent_deploy_exit_code=0,
+    )
+    assert bad_collect["ok"] is False and bad_collect["collection_ok"] is False
+
+    # Planted fault 3: pinned guard file has zero passing cases.
+    bad_unpassed = release_proofs.build_consumer_receipt(
+        plan=plan, observed_wheel_sha256=WHEEL_SHA, snapshot_sha256=snap_sha,
+        collection_exit_code=0, collection_summary="40527 tests collected",
+        key_tests_junit=key_junit, key_tests_exit_code=0,
+        key_tests_files=["tests/api/test_guard.py", "tests/api/test_missing_guard.py"], agent_deploy_exit_code=0,
+    )
+    assert bad_unpassed["ok"] is False and "test_missing_guard.py" in str(bad_unpassed["failure_reason"])
+
+    # Planted fault 4: Verify Agent Deployment failure stops consumer receipt.
+    bad_deploy = release_proofs.build_consumer_receipt(
+        plan=plan, observed_wheel_sha256=WHEEL_SHA, snapshot_sha256=snap_sha,
+        collection_exit_code=0, collection_summary="40527 tests collected",
+        key_tests_junit=key_junit, key_tests_exit_code=0,
+        key_tests_files=["tests/api/test_guard.py"], agent_deploy_exit_code=1,
+    )
+    assert bad_deploy["ok"] is False and bad_deploy["agent_deploy_ok"] is False
+
+    # Planted fault 5: snapshot_sha256 mismatch between shards and consumer acceptance fails aggregation.
+    mismatched_snap = {**good_consumer, "snapshot_sha256": "2" * 64}
+    _agg_snap, ok_snap = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=shard_rec, repository=REPO, run_id=9903,
+        consumer_receipt=mismatched_snap, require_consumer=True,
+    )
+    assert ok_snap is False
+
+
+def test_snapshot_fingerprint_cache_reuses_by_fingerprint_and_rejects_tampered_or_mismatched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: snapshot cache accepts tampered/wrong-mode entries, recomputes on cache hit, or ignores GitHub snapshot mismatch."""
+    state = tmp_path / "state"
+    pyproject_sha = "3" * 64
+    fp = release_proofs.snapshot_fingerprint(
+        commit_sha=COMMIT_SHA, wheel_sha256=WHEEL_SHA, product_commit=PRODUCT_SHA, pyproject_sha256=pyproject_sha,
+    )
+    rendered = '{"routes": ["/a"]}\n'
+    cache_path, snap_sha = release_proofs.write_snapshot_cache(
+        fingerprint=fp, output="checks/route_snapshot.json", rendered=rendered, state_root=state,
+    )
+    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+    assert release_proofs.read_snapshot_cache(fingerprint=fp, expected_output="checks/route_snapshot.json", state_root=state) == (rendered, snap_sha)
+
+    # Planted fault: tampered bytes fail digest check on read.
+    tampered = json.loads(cache_path.read_text(encoding="utf-8"))
+    tampered["rendered"] = '{"routes": ["/evil"]}\n'
+    cache_path.write_text(json.dumps(tampered), encoding="utf-8")
+    assert release_proofs.read_snapshot_cache(fingerprint=fp, expected_output="checks/route_snapshot.json", state_root=state) is None
+
+    # Restore valid cache, then prove wrong permissions (0644) fail closed.
+    release_proofs.write_snapshot_cache(fingerprint=fp, output="checks/route_snapshot.json", rendered=rendered, state_root=state)
+    cache_path.chmod(0o644)
+    assert release_proofs.read_snapshot_cache(fingerprint=fp, expected_output="checks/route_snapshot.json", state_root=state) is None
+    cache_path.chmod(0o600)
+
+    # Wire real Cut.prepare_local_adoption with matching fingerprint cache hit (skips refresh_adopt_snapshot).
+    work = tmp_path / "work"
+    product = work / "product"
+    (product / "checks").mkdir(parents=True)
+    (product / "checks/route_snapshot.json").write_text('{"old": true}\n', encoding="utf-8")
+    (product / "pyproject.toml").write_text(
+        '[project]\nname = "p"\ndependencies = ["lu-machinery"]\n'
+        '[tool.uv.sources]\nlu-machinery = { url = "https://github.com/agentic-machinery/machinery/releases/download/v0.1.151/lu_machinery-0.1.151-py3-none-any.whl" }\n'
+        '[tool.lu-machinery.adoption-snapshot]\nmodule = "checks.route_snapshot"\noutput = "checks/route_snapshot.json"\n',
+        encoding="utf-8",
+    )
+    wheel = work / "w.whl"
+    wheel.write_bytes(b"wheel-bytes")
+    real_wheel_sha = hashlib.sha256(b"wheel-bytes").hexdigest()
+    real_py_sha = hashlib.sha256((product / "pyproject.toml").read_bytes()).hexdigest()
+    real_fp = release_proofs.snapshot_fingerprint(
+        commit_sha=COMMIT_SHA, wheel_sha256=real_wheel_sha, product_commit=PRODUCT_SHA, pyproject_sha256=real_py_sha,
+    )
+    _, cached_sha = release_proofs.write_snapshot_cache(
+        fingerprint=real_fp, output="checks/route_snapshot.json", rendered=rendered, state_root=state,
+    )
+    cut = release_cut.Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test",
+        head=COMMIT_SHA, version="0.1.153", pre_cut_state_root=state,
+    )
+    cut._wheel_path = wheel
+    monkeypatch.setattr(cut, "git", lambda *_a, **_k: PRODUCT_SHA)
+    monkeypatch.setattr(cut, "refresh_adopt_snapshot", lambda *_: pytest.fail("cache hit must not recompute snapshot"))
+    out = cut.prepare_local_adoption(product)
+    assert out == ("checks/route_snapshot.json", rendered)
+    assert (product / "checks/route_snapshot.json").read_text(encoding="utf-8") == rendered
+
+    # Planted fault: fresh local snapshot differs from GitHub proof's snapshot_sha256 -> stops cut.
+    cut.reuse_pre_cut = False
+    cut._github_proof = release_proofs.GitHubProofResult(
+        run_id=9905, run_url="", shards=1, selected_files=("tests/test_a.py",), passed_cases=1, skipped_cases=0,
+        wall_seconds=1.0, runner_minutes=1, wheel_sha256=real_wheel_sha, commit_sha=COMMIT_SHA,
+        product_commit=PRODUCT_SHA, baseline_tag=BASELINE, proof_nonce=NONCE, snapshot_sha256="9" * 64,
+    )
+    monkeypatch.setattr(cut, "refresh_adopt_snapshot", lambda _p: "checks/route_snapshot.json")
+    assert cached_sha != "9" * 64
+    with pytest.raises(release_cut.CutError, match="ADOPTION_SNAPSHOT_MISMATCH"):
+        cut.prepare_local_adoption(product)
+
+
+def test_parallel_local_acceptance_checks_run_concurrently_and_stop_on_any_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: node_refusals, node_isolation, and resources run serially instead of side by side, or swallow a failure."""
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = release_cut.Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test",
+    )
+    barrier = threading.Barrier(3, timeout=5.0)
+    monkeypatch.setattr(cut, "node_refusals", lambda *_a: barrier.wait())
+    monkeypatch.setattr(cut, "node_isolation", lambda *_a: barrier.wait())
+    monkeypatch.setattr(cut, "resources", lambda *_a: barrier.wait())
+    cut._run_local_acceptance_parallel(work / "accept/bin/python", {"prefix": str(work / "accept/node")})
+
+    # Planted fault: failure in node_isolation stops the cut and sets cut.step cleanly.
+    monkeypatch.setattr(cut, "node_refusals", lambda *_a: None)
+    monkeypatch.setattr(cut, "node_isolation", lambda *_a: (_ for _ in ()).throw(release_cut.CutError("planted marker ran")))
+    monkeypatch.setattr(cut, "resources", lambda *_a: None)
+    with pytest.raises(release_cut.CutError, match="planted marker ran"):
+        cut._run_local_acceptance_parallel(work / "accept/bin/python", {"prefix": str(work / "accept/node")})
+    assert cut.step == "Node isolation checks"
+
+
+def test_download_only_wheel_and_npm_caches_use_offline_first_with_hash_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: wheel or npm archive cache skips --require-hashes or offline-first reuse."""
+    work = tmp_path / "work"
+    work.mkdir()
+    state = tmp_path / "state"
+    cut = release_cut.Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test",
+        pre_cut_state_root=state,
+    )
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        cmd = [str(x) for x in argv]
+        seen.append(cmd)
+        if "install" in cmd and "--no-index" in cmd and len(seen) == 1:
+            return subprocess.CompletedProcess(cmd, 1, "", "cache miss")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cut, "run", fake_run)
+    reqs = work / "build-requirements.txt"
+    reqs.write_text("build==1.6.1\n", encoding="utf-8")
+    cut._pip_install_cached(work / "build-venv/bin/python", reqs)
+    # 1) offline install attempted with --no-index --find-links --require-hashes
+    # 2) on miss, pip download populates cache with --require-hashes --only-binary=:all:
+    # 3) offline install succeeds from cache with --require-hashes
+    assert len(seen) == 3
+    assert "--no-index" in seen[0] and "--require-hashes" in seen[0]
+    assert "download" in seen[1] and "--require-hashes" in seen[1] and "--dest" in seen[1]
+    assert "--no-index" in seen[2] and "--require-hashes" in seen[2]
+
+    # Verify npm offline-first + seal when persistent _cacache exists.
+    npm_cache = cut._release_cache_dir("npm-cache")
+    assert npm_cache is not None
+    (npm_cache / "_cacache").mkdir(parents=True)
+    npm_cmds: list[list[str]] = []
+
+    def fake_npm_run(argv, **kwargs):
+        cmd = [str(x) for x in argv]
+        npm_cmds.append(cmd)
+        if any("prepare_node_dependencies" in x for x in cmd):
+            return subprocess.CompletedProcess(cmd, 0, str(work / "node-prefix") + "\n", "")
+        if any("validate_node_dependencies" in x for x in cmd):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"prefix": str(work / "node-prefix"), "node": "/usr/bin/node", "npm": "/usr/bin/npm"}), "")
+        if any("node_toolchain" in x for x in cmd):
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/node\n/usr/bin/npm\n", "")
+        if cmd[-1] == "--version":
+            return subprocess.CompletedProcess(cmd, 0, "v22.0.0\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cut, "run", fake_npm_run)
+    info = cut.node_provision(work / "accept/bin/python")
+    ci_cmds = [c for c in npm_cmds if len(c) > 2 and c[2] == "ci"]
+    assert len(ci_cmds) == 1 and "--offline" in ci_cmds[0] and f"--cache={npm_cache}" in ci_cmds[0]
+    assert any("seal_node_dependencies" in " ".join(c) for c in npm_cmds)
+    assert info["npm_cache"] == str(npm_cache)
+
+
+def test_execute_reuses_verified_github_consumer_acceptance_and_refuses_snapshot_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: execute re-runs local consumer_collection despite verified GitHub consumer acceptance, or reuses it on snapshot mismatch."""
+    work = tmp_path / "work"
+    (work / "product").mkdir(parents=True)
+    wheel = work / "w.whl"
+    wheel.write_bytes(b"exact-wheel")
+    wheel_sha = hashlib.sha256(b"exact-wheel").hexdigest()
+    snap_body = '{"ok": true}\n'
+    snap_sha = hashlib.sha256(snap_body.encode("utf-8")).hexdigest()
+
+    cut = release_cut.Cut(
+        work=work, dry_run=True, machinery_remote="", product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test",
+        head=COMMIT_SHA,
+    )
+    monkeypatch.setattr(cut, "git", lambda *_a, **_k: PRODUCT_SHA)
+    ca = release_proofs.ConsumerAcceptanceProof(
+        commit_sha=COMMIT_SHA, product_commit=PRODUCT_SHA, wheel_sha256=wheel_sha,
+        snapshot_sha256=snap_sha, collection_summary="40527 tests collected in 42s",
+        key_tests_passed=373, key_tests_skipped=0,
+    )
+    cut._github_proof = release_proofs.GitHubProofResult(
+        run_id=9910, run_url="", shards=4, selected_files=("tests/test_a.py",), passed_cases=10, skipped_cases=0,
+        wall_seconds=2.0, runner_minutes=4, wheel_sha256=wheel_sha, commit_sha=COMMIT_SHA,
+        product_commit=PRODUCT_SHA, baseline_tag=BASELINE, proof_nonce=NONCE,
+        snapshot_sha256=snap_sha, consumer_acceptance=ca,
+    )
+
+    # Exact match -> reusable!
+    verified = cut._verified_github_consumer_acceptance(work / "product", wheel, ("checks/route_snapshot.json", snap_body))
+    assert verified == ca
+
+    # Planted fault: 1-byte difference in local snapshot refuses reuse (forces local consumer_collection).
+    assert cut._verified_github_consumer_acceptance(work / "product", wheel, ("checks/route_snapshot.json", snap_body + " ")) is None
+
+    # Planted fault: different wheel bytes refuses reuse.
+    other_wheel = work / "other.whl"
+    other_wheel.write_bytes(b"different-wheel")
+    assert cut._verified_github_consumer_acceptance(work / "product", other_wheel, ("checks/route_snapshot.json", snap_body)) is None
