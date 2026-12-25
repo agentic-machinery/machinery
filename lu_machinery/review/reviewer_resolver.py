@@ -1445,28 +1445,34 @@ def _gemini_api_refusal(provider: str, inputs: ResolverInputs) -> str | None:
     return credit_floor_refusal(provider, row if isinstance(row, Mapping) else {}, GEMINI_DISPATCH_FLOOR_USD)
 
 
-def _pool_spent(candidate: ReviewerCandidate, snapshot: Mapping[str, object] | None) -> bool:
-    """Whether a current reading shows ``candidate``'s subscription pool at its limit or ahead of its pace, or its plan
-    holds it.
+def _pool_spent(candidate: ReviewerCandidate, label: str, inputs: ResolverInputs) -> bool:
+    """Whether AGY account ``label``'s subscription is at its limit or ahead of its pace now, or its plan holds it.
 
-    An expired or missing reading, a recent rate limit and an unhealthy route say nothing about the allowance left.
+    Only a fresh reading of the running week counts, as :func:`~lu_machinery.agent_runtime.model_pause.
+    routing_budget_used_pct` reads it. An expired reading, one from before a reset, a dollar estimate, a recent rate
+    limit and an unhealthy route say nothing about the allowance left.
     """
-    record = _route_record(candidate, snapshot, prefer_route=True)
-    view: Mapping[str, object] = snapshot if isinstance(snapshot, Mapping) else {}
-    diagnostics, pools = view.get("diagnostics"), view.get("pools")
-    row = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
-    verdict: Mapping[str, object] = row if isinstance(row, Mapping) else {}
+    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
+    from lu_machinery.agent_runtime.model_pause import AGY_B_GEMINI_LANE, routing_budget_used_pct
+
+    snapshot = inputs.routing_snapshot
+    if not isinstance(snapshot, Mapping):
+        return False
+    record, pools = _route_record(candidate, snapshot, prefer_route=True), snapshot.get("pools")
+    verdict = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
     if credit_lane.plan_closed(record) or credit_lane.plan_closed({"pool_pace": verdict}):
         return True
-    if verdict.get("status") == "near_cap" and verdict.get("stale") is False:
-        return True
-    capacity = review_capacity(record, diagnostics if isinstance(diagnostics, Mapping) else None, lane=candidate.route)
-    if capacity.freshness != credit_lane.FRESH:
+    diagnostics = snapshot.get("diagnostics")
+    if credit_lane.snapshot_freshness(diagnostics if isinstance(diagnostics, Mapping) else None)[0] != credit_lane.FRESH:
         return False
-    pace = record.get("codexbar") or record.get("pace") or record
-    delta = pace.get("weekly_pace_delta_pct") if isinstance(pace, Mapping) else None
+    used = routing_budget_used_pct(
+        "gemini" if label == DEFAULT_AGY_ACCOUNT else AGY_B_GEMINI_LANE, account=inputs.claude_account, view=snapshot)
+    if used is None:
+        return False
+    probe = record.get("codexbar")
+    delta = probe.get("weekly_pace_delta_pct") if isinstance(probe, Mapping) else None
     ahead = isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta > 0
-    return capacity.near_cap or (ahead and not credit_lane.active_pool_pace(record))
+    return used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT or (ahead and not credit_lane.active_pool_pace(record))
 
 
 def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverInputs) -> bool:
@@ -1490,7 +1496,7 @@ def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverIn
                 agy_account_env(label, os.environ)
                 pools[label] = candidate if named else replace(
                     candidate, invocation=f"{candidate.invocation} --agy-account {label}")
-    return bool(pools) and all(_pool_spent(pool, inputs.routing_snapshot) for pool in pools.values())
+    return bool(pools) and all(_pool_spent(pool, label, inputs) for label, pool in pools.items())
 
 
 def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs) -> str | None:
@@ -2427,6 +2433,9 @@ def resolve_reviewer(
                       if catalog["models"][candidate.concrete_model].get("red_team_only"))
         if extra:
             active_ladder = (*active_ladder, extra)
+    # Only the automatic choice below may add a seat that bills the Gemini API credit: no caller names one (#3162).
+    active_ladder = tuple(
+        tuple(candidate for candidate in rung if gemini_api_provider(candidate) is None) for rung in active_ladder)
     if inputs.pinned_candidate:
         pinned_definition = REVIEW_CANDIDATES.get(inputs.pinned_candidate)
         if pinned_definition is None:
@@ -2439,6 +2448,18 @@ def resolve_reviewer(
                 catalog_reviewed_on=reviewed_on,
                 resolved_risk=risk,
                 fail_closed_reason=f"unknown explicit reviewer pin {inputs.pinned_candidate!r}",
+            )
+        if gemini_api_provider(pinned_definition) is not None:
+            return resolution_type(
+                selected=None,
+                advisory=(),
+                trace=(),
+                substitution_note=None,
+                policy_version=policy_version,
+                catalog_reviewed_on=reviewed_on,
+                resolved_risk=risk,
+                fail_closed_reason=f"reviewer pin {inputs.pinned_candidate!r} bills the Gemini API credit, which only the "
+                "automatic choice may offer (#3162)",
             )
         if all(candidate.name != pinned_definition.name for rung in active_ladder for candidate in rung):
             # Ladders express automatic preference, not an allowlist.  An

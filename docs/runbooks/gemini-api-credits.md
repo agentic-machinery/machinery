@@ -64,16 +64,18 @@ run without an end and is counted apart (`interrupted`).
 
 The reviewer resolver offers `gemini-4-neon-high-api-a`, then `-b`, in its automatic choice only, and only when:
 
-- a current reading shows every AGY pool the review could use as spent (used up, near its cap or ahead of its
-  pace), or the pool's plan holds it. That covers every account this host is signed in to. An unhealthy or
-  rate-limited AGY route and an unknown or expired reading are not a spent pool;
+- a fresh reading of the running week shows every AGY pool the review could use as spent (at least 99% used, or
+  ahead of its pace), or the pool's plan holds it. That covers every account this host is signed in to. An unhealthy
+  or rate-limited AGY route, an unknown or expired reading, one from before a reset and a dollar estimate are not a
+  spent pool;
 - the account's credit estimate is known and at least USD 5;
 - the change's repository is public, and the change does not touch this route's own code.
 
-Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays, and
-the published verdict says `Reviewer route: opencode`. A worker on another server starts such a review through the
-review relay, which carries the account the resolver chose. A review that has started never changes its route. A caller that brings its own ladder, and the council, never get
-these seats.
+Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays,
+and the published verdict says `Reviewer route: opencode`. A worker on another server starts such a review
+through the review relay, which refuses any account but the one main's resolver chooses at that moment. A review
+that has started never changes its route. A caller that names a seat or brings its own ladder, and the council,
+never get these seats.
 
 The recorder accepts the verdict only with what the write boundary recorded: a passed canary and the relay's
 proof that Google served Neon for every answer. Without it the verdict is refused as unattested. For a Ukrainian

@@ -24,11 +24,21 @@ from tests.claude_route_accounts import HOST_ACCOUNT
 HEAD = "a" * 40
 API_A, API_B = "gemini-4-neon-high-api-a", "gemini-4-neon-high-api-b"
 AGY = {"gemini-4-neon-high", "gemini-4-neon-high-b"}
-FRESH = {"freshness": "fresh", "age_s": 60.0}
-ROOM = {"status": "cool", "remaining_pct": 90.0, **FRESH}
-USED_UP = {"status": "near_cap", "remaining_pct": 0.0, **FRESH}
-AHEAD = {"status": "hot", "remaining_pct": 40.0, "weekly_pace_delta_pct": 12.0, **FRESH}
-PACE_ONLY = {**ROOM, "weekly_pace_delta_pct": 12.0}  # the meter has no status of its own for it
+FRESH = {"freshness": "fresh", "age_s": 60.0, "stale": False}
+
+
+def _meter(used, status="cool", ahead=-5.0, **probe):
+    """One AGY account's row as Monitor serves it: the subscription probe's own numbers are in ``codexbar``."""
+    return {"status": status, "remaining_pct": 100.0 - used, **FRESH, "codexbar": {
+        "weekly_used_pct": used, "weekly_remaining_pct": 100.0 - used, "weekly_pace_delta_pct": ahead,
+        "weekly_resets_at": "2999-01-01T00:00:00Z", **FRESH, **probe}}
+
+
+ROOM = _meter(10.0)
+USED_UP = _meter(100.0, "near_cap")
+AHEAD = _meter(60.0, "hot", 12.0)
+PACE_ONLY = _meter(10.0, ahead=12.0)  # the meter has no status of its own for it
+PASSED = "2026-12-01T00:00:00Z"
 # Neon goes first among equal seats, so that the choice shows its route.
 OTHERS_BUSY = {"gpt-6.2-sol": 9, "claude-opus-5-6": 9}
 
@@ -67,8 +77,6 @@ def _resolve(snapshot, **changes):
 
 @pytest.mark.parametrize(("a", "b", "extra"), [
     (USED_UP, USED_UP, {}), (AHEAD, AHEAD, {}), (USED_UP, AHEAD, {}), (PACE_ONLY, PACE_ONLY, {}),
-    (ROOM, ROOM, {"pools": {"agy:gemini": {"status": "near_cap", "stale": False},
-                            "agy:gemini:b": {"status": "near_cap", "stale": False}}}),
     (ROOM, ROOM, {"pools": {"agy:gemini": {"conserve": True}, "agy:gemini:b": {"conserve": True}}}),
 ])
 @pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
@@ -88,8 +96,15 @@ def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, extr
     ({"status": "unhealthy"}, {"status": "unhealthy"}),
     # Monitor keeps the old numbers of an expired reading, and calls a merely rate-limited lane hot.
     (USED_UP, {**AHEAD, "status": "unknown", "eligible": False, "freshness": "stale_last_good"}),
+    (USED_UP, _meter(100.0, "near_cap", freshness="stale_last_good", stale=True)),
     (USED_UP, {**ROOM, "status": "hot", "runtime": {"headroom_blocked": True}}),
     (USED_UP, {"status": "hot", "runtime": {"headroom_blocked": True}, "freshness": "unavailable"}),
+    # The week of the reading has ended, or a saved snapshot has aged since: "fresh" only says how it was taken.
+    (USED_UP, _meter(100.0, "near_cap", weekly_resets_at=PASSED)), (_meter(60.0, "hot", 12.0, weekly_resets_at=PASSED), AHEAD),
+    (USED_UP, _meter(100.0, "near_cap", fetched_at=PASSED)),
+    # The probe failed, and Monitor keeps its dollar estimate.
+    (USED_UP, {"status": "near_cap", "status_source": "ledger_burn", "remaining_pct": 0.0, "codexbar": {
+        "status": "unavailable", "stale": False, "freshness": "unavailable", "weekly_used_pct": None}}),
 ])
 def test_the_api_credit_is_not_offered_while_a_pool_may_have_room(a, b):
     """Defect class: paid credit is spent although one subscription pool has room, reads unknown or expired, or is
@@ -130,6 +145,22 @@ def test_a_review_pair_names_the_paying_account():
     assert "bills the Gemini API credit of gemini-a" in resolution.substitution_note
 
 
+def test_a_stale_snapshot_offers_no_api_credit():
+    """Defect class: a snapshot that Monitor itself calls stale decides that paid credit is spent."""
+    resolution = _resolve({**_snapshot(USED_UP, USED_UP), "diagnostics": {"stale": True}})
+    assert not [row.name for row in resolution.trace if row.route == "opencode"]
+
+
+@pytest.mark.parametrize("meter", [ROOM, USED_UP])
+def test_no_caller_can_name_a_paid_seat(meter):
+    """Defect class: a pin, or a ladder that contains the seat, spends paid credit past the automatic choice."""
+    pinned = _resolve(_snapshot(meter, meter), pinned_candidate=API_A, pressure_override_reason="test")
+    assert pinned.selected is None and "only the automatic choice" in pinned.fail_closed_reason
+    ladder = ((REVIEW_CANDIDATES[API_A], REVIEW_CANDIDATES["gemini-4-neon-high"]),)
+    own = resolve_reviewer(_inputs(_snapshot(meter, meter)), ladder=ladder, recent_review_counts=OTHERS_BUSY)
+    assert {row.name for row in own.trace} == {"gemini-4-neon-high"}
+
+
 def test_only_the_automatic_choice_offers_the_api_credit():
     """Defect class: a caller with its own ladder, which hands on a seat and a model but no account, gets a seat
     whose account it then drops."""
@@ -145,7 +176,7 @@ def test_only_the_automatic_choice_offers_the_api_credit():
 def test_an_account_without_known_credit_is_not_offered(credit, chosen):
     """Defect class: a review is offered on an account whose credit is used up or unknown, where the same key bills
     the paid balance; or Neon is lost although its nearly spent subscription seat can still run."""
-    nearly = {**AHEAD, "remaining_pct": 20.0}
+    nearly = _meter(80.0, "hot", 12.0)
     resolution = _resolve(_snapshot(nearly, nearly, credit=credit))
     if chosen:
         assert resolution.selected.name == chosen

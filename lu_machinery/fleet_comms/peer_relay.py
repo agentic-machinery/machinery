@@ -1051,7 +1051,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
                     body = data.decode("utf-8")
                 except UnicodeDecodeError:
                     raise Refused("relay_review_brief_invalid") from None
-                _resolve_local_dispatch(request, record, repo, repository, number, head, digest)
+                _require_resolved_route(request, record, repo, repository, number, head, digest)
+            elif "provider" in request:  # it names the account that pays: only the resolver chooses one (#3162)
+                _require_resolved_route(
+                    request, record, repo, repository, number, head, hashlib.sha256(body.encode()).hexdigest())
             return _dispatch_review(request, record, body, repo, number, head, branch)
         if verb == "review-budget":
             args = ["--repository", repository, "--pr", str(number)]
@@ -1114,7 +1117,7 @@ def review_brief_bytes(task: str, name: str) -> bytes:
     return data
 
 
-def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any], repo: str, repository: str,
+def _require_resolved_route(request: Mapping[str, Any], record: Mapping[str, Any], repo: str, repository: str,
                             pr: int, head: str, brief_sha256: str) -> None:
     """Use the same resolver as direct review-loop and fence dispatch to its exact route."""
     from lu_machinery.dispatcher import cli
