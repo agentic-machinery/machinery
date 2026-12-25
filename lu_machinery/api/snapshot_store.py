@@ -1740,15 +1740,17 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
 
 
 def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
-    """Drop the task titles of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
+    """Drop the titles and project names of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
 
     True when one was dropped.
     """
-    running, public = brief.get("running"), {key for key, _slug in confirmed}
+    sections = [section for name in ("running", "ended") if isinstance(section := brief.get(name), dict)]
+    public = {key for key, _slug in confirmed}
     dropped = False
-    for item in (running.get("items") or ()) if isinstance(running, dict) else ():
-        if item.get("title") is not None and item.get("repository") not in public:
-            item.update(title=None, title_withheld=True)
+    for item in (row for section in sections for row in section.get("items") or ()):
+        titled = item.get("title") is not None
+        if (titled or item.get("repository") is not None) and item.get("repository") not in public:
+            item.update(title=None, title_withheld=titled or item.get("title_withheld"), repository=None, project=None)
             dropped = True
     return dropped
 

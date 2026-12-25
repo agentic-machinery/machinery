@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import os
+import re
 import stat
 import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +56,11 @@ class _Version:
     data: dict[str, Any] | str | None  # projected record, parse error, or foreign file
 
 
+def _same_run(old: _Version | None, new: _Version) -> bool:
+    runs = [version.data.get("run_nonce") if version is not None and isinstance(version.data, dict) else None for version in (old, new)]
+    return runs[0] is not None and runs[0] == runs[1]
+
+
 class NonRegularTaskFile(OSError):
     """Distinguish a rejected entry from an actual stat or directory read error."""
 
@@ -63,6 +70,75 @@ class _Directory:
     files: dict[Path, _Version] = field(default_factory=dict)
     failures: dict[Path, OSError] = field(default_factory=dict)
     paths: dict[str, Path] = field(default_factory=dict)  # file name to its key in ``files``
+    moving: bool = False  # a record may be missing here: one was on its way into or out of the archive
+    stranded: dict[Path, tuple[str, float]] = field(default_factory=dict)  # see ``TaskStoreListing``
+
+
+@dataclass(slots=True)
+class TaskStoreListing:
+    directories: dict[Path, tuple[int, list[tuple[str, int]]]]  # its open descriptor, and name and inode of each record
+    failures: dict[Path, OSError] = field(default_factory=dict)
+    moving: bool = False  # a move was going on
+    # records under a private name, each with its real name and its last change
+    stranded: dict[Path, tuple[str, float]] = field(default_factory=dict)
+
+
+# The names that ``stale_task_records._stage`` and ``_unstage`` give a record. Without a move going on, such a file is
+# what a killed archive run left, and can be the only copy.
+_STRANDED = re.compile(r"(?:\.(.+\.json)\.\d+\.[0-9a-f]{32}\.moving|(.+\.json)\.unplaced-[0-9a-f]{12})")
+
+
+@contextmanager
+def listed_task_store(root: Path) -> Iterator[TaskStoreListing]:
+    """The open hot directory and archive with the names of their records.
+
+    In the middle of a move a record has neither name. This takes ``task_archive_lock``, but never waits for it, and
+    gives it back before the caller reads a record. After that a name can go away, or go to a newer record.
+
+    Known limit, accepted in #3500: a record that is moved or replaced in just that instant can be missing from one
+    reading, or make it keep its last rows. The page is read again every few seconds, and the next reading is right.
+    """
+    from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES, ARCHIVE_DIR_NAME
+
+    private: dict[str, str] = {}
+
+    def names(fd: int) -> list[tuple[str, int]]:
+        found = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    if not entry.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES):
+                        found.append((entry.name, entry.inode()))
+                elif (match := _STRANDED.fullmatch(entry.name)) and not (match[1] or match[2]).endswith(_DISPATCHER_SIDECAR_SUFFIXES):
+                    private[entry.name] = match[1] or match[2]
+        return sorted(found)
+
+    flags, archive = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, root / ARCHIVE_DIR_NAME
+    with ExitStack() as opened:
+        root_fd = os.open(root, flags)
+        opened.callback(os.close, root_fd)
+        listing = TaskStoreListing({})
+        try:
+            fcntl.flock(root_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            listing.moving = True
+        listing.directories[root] = root_fd, names(root_fd)
+        private.clear()  # they are made in the archive alone
+        try:
+            archive_fd = os.open(ARCHIVE_DIR_NAME, flags, dir_fd=root_fd)
+            opened.callback(os.close, archive_fd)
+            listing.directories[archive] = archive_fd, names(archive_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            listing.failures[archive] = exc.with_traceback(None)
+        fcntl.flock(root_fd, fcntl.LOCK_UN)
+        for name, real in private.items():
+            try:
+                listing.stranded[archive / name] = real, os.stat(name, dir_fd=archive_fd, follow_symlinks=False).st_mtime
+            except FileNotFoundError:
+                listing.moving = True
+        yield listing
 
 
 class CollectorTaskIndex:
@@ -94,15 +170,10 @@ class CollectorTaskIndex:
             return _Version(info, str(exc))  # never retain the document or exception traceback
         return _Version(info, self._project(record) if record is not None else None)
 
-    def _scan(self, directory: Path, fd: int) -> _Directory:
-        from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES
-
+    def _scan(self, directory: Path, fd: int, names: list[tuple[str, int]]) -> _Directory:
         previous = self._previous.get(directory, _Directory())
         result = _Directory()
-        with os.scandir(fd) as entries:
-            names = sorted(e.name for e in entries if e.name.endswith(".json")
-                           and not e.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES))
-        for name in names:
+        for name, inode in names:
             # A Path caches its string and hash. Building a new one for every unchanged
             # file costs more than the stat that proves the file unchanged.
             path = previous.paths.get(name) or directory / name
@@ -115,9 +186,11 @@ class CollectorTaskIndex:
                     result.files[path] = prior
                 else:
                     result.files[path] = self._read_version(fd, path, info)
+                if info.st_ino != inode and not _same_run(prior, result.files[path]):
+                    result.moving = True  # its name went to a newer run
                 result.paths[name] = path
             except FileNotFoundError:
-                continue
+                result.moving = True
             except OSError as exc:
                 result.failures[path] = exc.with_traceback(None)
         return result
@@ -132,23 +205,13 @@ class CollectorTaskIndex:
         try:
             archive = self.root / ARCHIVE_DIR_NAME
             result = {self.root: _Directory(), archive: _Directory()}
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             try:
-                root_fd = os.open(self.root, flags)
-                try:
-                    result[self.root] = self._scan(self.root, root_fd)
-                    try:
-                        archive_fd = os.open(ARCHIVE_DIR_NAME, flags, dir_fd=root_fd)
-                        try:
-                            result[archive] = self._scan(archive, archive_fd)
-                        finally:
-                            os.close(archive_fd)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        result[archive].failures[archive] = exc.with_traceback(None)
-                finally:
-                    os.close(root_fd)
+                with listed_task_store(self.root) as listing:
+                    result[archive].failures.update(listing.failures)
+                    for directory, (fd, names) in listing.directories.items():
+                        result[directory] = self._scan(directory, fd, names)
+                    result[archive].moving |= listing.moving
+                    result[archive].stranded = listing.stranded
             except OSError as exc:
                 result[self.root].failures[self.root] = exc.with_traceback(None)
             self._previous = result
