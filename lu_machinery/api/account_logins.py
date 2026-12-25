@@ -403,7 +403,7 @@ def _expected(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _server_rows(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What the page shows for ``server``: each account with the gravest thing about it."""
     if rows and rows[0]["account"] is None:  # the server is silent
-        rows = [{**rows[0], "account": label} for label in CODEX_SUBSCRIPTION_ACCOUNTS if (server, label) in _had]
+        rows = [{**rows[0], "account": label} for label in CODEX_SUBSCRIPTION_ACCOUNTS]
     gravest = {row["account"]: row for row in reversed(rows)}
     return [{"server": server, **_codex_row(gravest[label])} for label in CODEX_SUBSCRIPTION_ACCOUNTS if label in gravest]
 

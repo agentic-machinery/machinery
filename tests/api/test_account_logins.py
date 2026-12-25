@@ -239,6 +239,10 @@ def test_the_page_shows_every_server_with_its_own_state(fleet):
     """Defect class: the page shows main's login for every server, hides a server that went silent, lets a lesser problem
     cover a graver one, or publishes an unsafe server name."""
     assert account_logins.needed_sign_ins() is None  # nobody has asked yet
+    silent = [("peer-w", name, None, None, "codex_account_server_silent") for name in ("Codex a", "Codex b")]
+    fleet.servers["peer-w"] = None  # and it never answered since the Monitor started
+    fleet.run()
+    assert fleet.shown() == silent
     fleet.servers.update({"peer-w": [_login(account="sub"), _login(REJECTED, 7), _login(UNANSWERED, 8)],
                           "10.0.0.7": [_login("codex_account_renewal_late", 7)]})
     fleet.logins["sub"] = [_login(REJECTED, 7, "sub"), _login(UNANSWERED, 8, "sub")]
@@ -249,8 +253,7 @@ def test_the_page_shows_every_server_with_its_own_state(fleet):
                              ("another server", "Codex b", True, END, "codex_account_renewal_late")]
     fleet.servers.update({"peer-w": None, "10.0.0.7": [_login()]})
     fleet.run()
-    assert fleet.shown() == [("peer-w", name, None, None, "codex_account_server_silent") for name in ("Codex a", "Codex b")] + [
-        ("another server", "Codex b", True, END, None)]
+    assert fleet.shown() == [*silent, ("another server", "Codex b", True, END, None)]
 
 
 def test_only_what_a_person_repairs_is_a_needed_sign_in(fleet):
