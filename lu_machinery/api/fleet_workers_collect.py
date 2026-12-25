@@ -6,18 +6,19 @@ import copy
 import errno
 import hashlib
 import os
+import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.api import delegate_router
+from lu_machinery.api import config, delegate_router, panel_values
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
@@ -45,7 +46,8 @@ from lu_machinery.api.product_contribution import atlas_provider
 from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
 from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES, collector_task_batch
 from lu_machinery.control_plane import storage
-from lu_machinery.dispatcher import placement
+from lu_machinery.dispatcher import placement, queue
+from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
@@ -54,7 +56,7 @@ from lu_machinery.orchestration.dispatch_admission import (
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
-from lu_machinery.telemetry.emit import UNKNOWN_HOST_ID, run_host_id
+from lu_machinery.telemetry.emit import PUBLIC, UNKNOWN_HOST_ID, record_server, record_visibility, run_host_id
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
 PLACEMENT_SETTINGS_UNREADABLE = "placement_settings_unreadable"
@@ -123,6 +125,15 @@ class CollectedWorker:
     dispatch_nonce: str | None = None
     represented_by_dispatch: bool = False
     related: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ActiveTask:
+    """A running or starting task record, its file and its worker state."""
+
+    path: Path
+    record: dict[str, Any]
+    state: str
 
 
 @dataclass
@@ -284,7 +295,12 @@ def collect_delegate_workers(
     now: datetime | None = None,
     tally: SkipTally | None = None,
     on_error: Callable[[Path, OSError], None] | None = None,
+    active: list[ActiveTask] | None = None,
 ) -> list[CollectedWorker]:
+    """The store's running and starting tasks as worker rows.
+
+    ``active`` receives every one of those records, also one whose id or agent no worker row can carry.
+    """
     clock = now or datetime.now(UTC)
     rows: list[CollectedWorker] = []
     batch = collector_task_batch(tasks_dir)
@@ -353,6 +369,8 @@ def collect_delegate_workers(
         mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
         if mapped is None:
             continue
+        if active is not None:
+            active.append(ActiveTask(entry, task, mapped))
         task_id = _worker_id_token(task.get("task_id") or entry.stem, tally=tally)
         agent = _agent_token(task.get("agent"))
         if task_id is None or agent is None:
@@ -390,6 +408,130 @@ def collect_delegate_workers(
                 _SETTLED_TASK_STAMPS.pop(stale_dir, None)
             _SETTLED_TASK_STAMPS[tasks_root] = settled
     return rows
+
+
+_BRIEF_READ_BYTES = 64 * 1024  # not-a-parameter: read bound; a brief names its work at the top
+_BRIEF_HEADER = re.compile(r"(?:[A-Z][\w -]{0,30}:(?:\s|$)|[#<>|`$-])")
+_WORK_STATES = {"starting": "starting", "live": "working"}
+
+
+@lru_cache(maxsize=512)
+def _brief_title(path: Path, _stamp: tuple[int, int]) -> str | None:
+    """What one version of a stored brief calls its work: its first heading, else its first sentence line."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            text = handle.read(_BRIEF_READ_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    first, fenced = None, False
+    for line in map(str.strip, text.splitlines()):
+        if line.startswith("```"):
+            fenced = not fenced
+        elif fenced or not line:
+            continue
+        elif line.startswith("# "):
+            return line[2:].strip() or None
+        elif first is None and not _BRIEF_HEADER.match(line):
+            first = line
+    return first
+
+
+def _work_title(path: Path, record: Mapping[str, Any]) -> str | None:
+    if review_typed(dict(record)):
+        number = str(record.get("pr") or "").rpartition("#")[2].rpartition("/")[2]
+        return f"Review of pull request #{number}" if number.isdecimal() else "Review"
+    brief = path.with_suffix(".prompt")
+    try:
+        info = brief.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    return _brief_title(brief, (info.st_mtime_ns, info.st_size))
+
+
+def _work_server(record: Mapping[str, Any]) -> str | None:
+    """The server a task runs on by its publishable name, or None when its record does not say."""
+    server = record_server(record)
+    return server if server == placement.MAIN or (server is not None and _publishable_placement_id(server)) else None
+
+
+def running_work(tasks_dir: Path, active: list[ActiveTask], *, readable: bool) -> dict[str, Any]:
+    """What every running, starting and queued task does, each one below the task that started it.
+
+    Titles are the briefs' own words and ``private`` marks the ones no public repository covers, so this view is for
+    the local-only brief: the workers route is open to public readers and never serves it. ``total`` counts the
+    store's running and starting records; queued starts have no record yet and are counted apart.
+    """
+    catalog = cache(delegate_router._fleet_catalog)
+    projects = config.monitor_projects()
+
+    def row(record: Mapping[str, Any], *, title: str | None, state: str, private: bool) -> dict[str, Any]:
+        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
+        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
+        return {
+            **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
+                                             "claude_account", "codex_account", "agy_account")},
+            "title": None if private else title, "private": private, "state": state, "limits": [], "depth": 0,
+        }
+
+    items: dict[str, tuple[str | None, dict[str, Any]]] = {}
+    in_review = {
+        task.record.get("parent_task_id") for task in active
+        if task.state != "zombie" and review_typed(task.record)
+    }
+    for task in active:
+        record = task.record
+        task_id = str(record.get("task_id") or task.path.stem)
+        private = record_visibility(record, repos=catalog()) != PUBLIC
+        state = _WORK_STATES.get(task.state, "gone")
+        if state == "working" and task_id in in_review:
+            state = "in_review"
+        item = row(record, title=_work_title(task.path, record), state=state, private=private)
+        item.update(server=_work_server(record), started_at=panel_values.timestamp(record.get("started_at")))
+        parent = record.get("parent_task_id")
+        items[task_id] = (parent if isinstance(parent, str) else None, item)
+    waiting = 0
+    try:
+        queued = queue.rows(tasks_dir)
+        queue_readable = True
+    except (OSError, ValueError, KeyError):
+        queued, queue_readable = [], False
+    for start in queued:
+        if start["task_id"] in items:
+            continue
+        waiting += 1
+        title = "Review" if start["priority"] == "review" else None
+        item = row(start, title=title, state="waiting" if start["waiter_alive"] else "waiting_gone", private=False)
+        item.update(server=start["server"] if _work_server(start) else None, started_at=panel_values.timestamp(start["queued_at"]),
+                    limits=[limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)],
+                    codex_account=None)  # no queued start records its account; the panel would name the default one
+        items[start["task_id"]] = (start["submitter"], item)
+    return {
+        "readable": readable, "queue_readable": queue_readable, "total": len(active),
+        "waiting": waiting, "items": _below_their_starter(items),
+    }
+
+
+def _below_their_starter(items: dict[str, tuple[str | None, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Rows longest-running first, helpers right after the task that started them; ``depth`` counts the steps down."""
+    children: dict[str | None, list[str]] = {}
+    for task_id in sorted(items, key=lambda name: (items[name][1]["started_at"] or "", name)):
+        parent = items[task_id][0]
+        children.setdefault(parent if parent in items and parent != task_id else None, []).append(task_id)
+    ordered: dict[str, dict[str, Any]] = {}
+
+    def place(task_id: str, depth: int) -> None:
+        if task_id in ordered:
+            return
+        ordered[task_id] = {**items[task_id][1], "depth": depth}
+        for child in children.get(task_id, ()):
+            place(child, depth + 1)
+
+    for task_id in children.get(None, ()):
+        place(task_id, 0)
+    for task_id in items:  # records that name each other as parents hang below no first task
+        place(task_id, 0)
+    return list(ordered.values())
 
 
 def _driver_holder_host_id(raw: Any) -> str | None:
@@ -757,6 +899,7 @@ def _build_workers_payload(
     now_mono: float | None = None,
     report_store: Any = None,
     host_payloads: dict[str | None, dict[str, Any]] | None = None,
+    running: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stamp = time.monotonic() if now_mono is None else now_mono
     clock = datetime.now(UTC)
@@ -773,8 +916,10 @@ def _build_workers_payload(
     dispatch_tally = SkipTally()
     # The dispatch store holds this host's runs and the runs it placed on placement servers; placed runs are listed
     # under their server even when this Monitor claims no local host.
+    store = tasks_dir or delegate_router._tasks_dir()
+    active: list[ActiveTask] = []
     delegates = collect_delegate_workers(
-        tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
+        store, now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed, active=active,
     )
     placed = [worker for worker in delegates if worker.host_id is not None]
     delegates = [worker for worker in delegates if worker.host_id is None] if local_hosts else []
@@ -932,6 +1077,8 @@ def _build_workers_payload(
         "unmapped_workers": [_shape_worker(worker) for worker in unmapped] if host_id is None else [],
     }
     reconcile_worker_counts(payload)
+    if running is not None:
+        running.update(running_work(store, active, readable=not task_scan_failed))
     if host_payloads is not None:
         # Project every supported filter from this one collection. The driver
         # tally applies to all queries; each host contributes only its own skips.

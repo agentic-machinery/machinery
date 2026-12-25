@@ -1523,3 +1523,32 @@ def test_monitor_brief_delivered_marks_cached_truncated_or_partial_journal_parti
                      "coverage_partial": True, "projects": pub_proj, "entries": [base_entry]})
     assert b_stale["delivered"]["sources"]["journal"]["state"] == "stale"
     assert b_stale["delivered"]["journal_24h_total"] is None
+
+
+def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tmp_path, monkeypatch, clean_caches):
+    """Defect class: the brief calls an unread or partly read task store an idle fleet, or leaks a host path in a title."""
+    from lu_machinery.api import delegate_router, fleet_workers_router
+
+    ctx = fixture_context(tmp_path)
+    assert orient_steering.build_brief(ctx, now=_NOW)["running"]["state"] == "unknown"
+
+    item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
+            "state": "working", "server": "main", "depth": 0}
+    work = {"readable": True, "queue_readable": True, "total": 1, "waiting": 0, "items": [item]}
+    monkeypatch.setattr(fleet_workers_router, "stored_running_work", lambda _ctx: (work, 4.0))
+    running = orient_steering.build_brief(ctx, now=_NOW)["running"]
+    assert (running["state"], running["age_s"], running["total"], running["waiting"]) == ("fresh", 4.0, 1, 0)
+    assert running["items"][0]["age_s"] == 300
+    assert "/home/someone" not in running["items"][0]["title"]
+
+    damaged = SimpleNamespace(read_stored=lambda **_: ({"coordinator_incomplete": True, "tasks": []}, 1.0))
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_router, "active_snapshot", lambda _ctx: damaged)
+        partial = orient_steering.build_brief(ctx, now=_NOW)["running"]
+    assert (partial["state"], partial["reason"], partial["total"]) == ("partial", "some_task_records_unreadable", 1)
+
+    work["queue_readable"] = False
+    assert orient_steering.build_brief(ctx, now=_NOW)["running"]["waiting"] is None
+    work["readable"] = False
+    unread = orient_steering.build_brief(ctx, now=_NOW)["running"]
+    assert (unread["state"], unread["reason"], unread["total"]) == ("unknown", "task_store_unreadable", None)

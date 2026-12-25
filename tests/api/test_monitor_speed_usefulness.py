@@ -355,7 +355,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
     index_page = (dashboards / "index.html").read_text()
-    assert index_page.count('aria-live="polite"') == 8
+    assert index_page.count('aria-live="polite"') == 9
 
     def live_regions(page: str) -> dict[str | None, str | None]:
         found: dict[str | None, str | None] = {}
@@ -368,7 +368,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         return found
 
     live = live_regions(index_page)
-    for panel in ("brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk", "tools"):
+    for panel in ("brief-running", "brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk", "tools"):
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
@@ -1953,3 +1953,37 @@ def test_stacked_cards_keep_line_breaks_and_block_cells_on_phone():
     assert re.search(r"\.header-utils\s*\{[^}]*flex-wrap:\s*nowrap\s*;", mobile)
     assert re.search(r"\.header-utils\s+\.refresh\s*\{[^}]*flex-wrap:\s*nowrap\s*;", mobile)
     assert re.search(r"#last-refresh\s*\{[^}]*text-overflow:\s*ellipsis\s*;", mobile)
+
+
+def test_home_names_every_running_agent_and_never_shows_an_unread_store_as_idle():
+    """Defect class: the first page hides who works now, calls a missing server or account nothing at all, or says
+    that nobody works when the task store could not be read."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
+const row = extra => ({task_id: 'job-1', agent: 'claude', model: 'claude-opus-5-6', project: 'Machinery', claude_account: 'a',
+  server: 'main', title: 'Repair the <queue>', private: false, state: 'working', limits: [], depth: 0, age_s: 3600, ...extra});
+const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, total: 3, waiting: 2, items: [
+  row({}),
+  row({task_id: 'job-2', depth: 1, title: 'Review of pull request #7', state: 'starting'}),
+  row({task_id: 'job-3', title: null, private: true, server: null, claude_account: null, project: null}),
+  row({task_id: 'job-4', title: null, state: 'waiting', server: null, limits: ['write_workers', 'new_code'], age_s: 120}),
+  row({task_id: 'job-5', title: 'Review', state: 'waiting_gone', server: null, limits: ['load'], age_s: 60}),
+], ...extra});
+const html = renderBriefRunning(section({}));
+const rows = html.split('<li ').slice(1);
+assert.equal(rows.length, 5);
+assert.match(html, /<strong>3<\/strong> agents running: 2 on main, 1 on unknown server · <strong>2<\/strong> waiting to start/);
+assert.match(rows[4], /Start gone[\s\S]*Review[\s\S]*waits 1m/);
+for (const word of ['Working', 'Repair the &lt;queue&gt;', 'Machinery', 'claude-opus-5-6', 'Claude a', 'main', '1h 0m']) assert.ok(rows[0].includes(word), word);
+assert.match(rows[1], /data-depth="1"[\s\S]*Starting[\s\S]*Helper: /);
+assert.match(rows[2], /Private work[\s\S]*project unknown[\s\S]*account unknown[\s\S]*server unknown/);
+assert.match(rows[3], /Waiting[\s\S]*job-4[\s\S]*all places for writers are taken, new code[\s\S]*account not recorded yet[\s\S]*any server[\s\S]*waits 2m/);
+
+const unread = renderBriefRunning({source: 'task_store', state: 'unknown', reason: 'task_store_unreadable', age_s: null, bound_s: 90, total: null, waiting: null, items: []});
+assert.match(unread, /Unknown who is working: task store unreadable/);
+assert.doesNotMatch(unread, /0<\/strong> agents/);
+assert.match(renderBriefRunning(undefined), /Unknown who is working/);
+assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable/);
+assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
+assert.match(renderBriefRunning(section({age_s: 200})), /Stale reading/);
+assert.match(renderBriefRunning(section({total: 0, waiting: 0, items: []})), /<strong>0<\/strong> agents running/);
+""")

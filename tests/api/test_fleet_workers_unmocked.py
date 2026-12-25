@@ -472,3 +472,71 @@ def test_collect_delegate_workers_skips_unchanged_settled_records_and_invalidate
     workers = fleet_workers_collect.collect_delegate_workers(tasks)
     assert [(w.row.id, w.row.state) for w in workers] == [("done-unicode", "starting")]
     assert reads == [str(settled)]
+
+
+def test_running_work_names_every_active_record_below_its_starter(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a running task is missing from the list or its count (an id too long for a worker row, a helper,
+    a queued start), has no plain title, is given a server or an account its record does not name, or shows a private
+    title."""
+    from lu_machinery.api import delegate_router
+    from lu_machinery.dispatcher import queue
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    repos = load_fleet_repos()
+    public = next(key for key, repo in repos.items() if repo.authorized_visibility == "public")
+    hidden = next(key for key, repo in repos.items() if repo.authorized_visibility != "public")
+    monkeypatch.setattr(delegate_router, "_fleet_catalog", lambda: repos)
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    long_id = "writer-" + "x" * 90
+
+    def add(task_id: str, minute: int, brief: str | None = None, **fields: object) -> None:
+        (tasks / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "schema_version": 2, "agent": "claude", "model": "claude-opus-5-6", "claude_account": "a",
+            "status": "running", "pid": os.getpid(), "run_nonce": task_id, "repo": public, "server": "main",
+            "started_at": f"2026-12-25T00:{minute:02}:00+00:00", **fields,
+        }), encoding="utf-8")
+        if brief is not None:
+            (tasks / f"{task_id}.prompt").write_text(brief, encoding="utf-8")
+
+    add(long_id, 1, "Card: none\n```\n# a shell comment\n```\n\n# Repair the queue\n\nMore words.\n")
+    add("reviewer", 9, "Rendered review text", parent_task_id=long_id, pr=77, server="host-peer")
+    add("second", 5, "Card: none\n\nFind the slow test. Then stop.\n", status="spawning", pid=None, server=None)
+    add("secret", 6, "# Rotate the vault\n", repo=hidden)
+    add("lost", 7, "# Lost work\n", pid=2**31 - 1)
+    add("ended", 8, "# Ended work\n", status="done")
+    (tasks / queue.DIRECTORY).mkdir()
+    (tasks / queue.DIRECTORY / "one.json").write_text(json.dumps({
+        "file": "one.json", "task_id": "queued", "run_nonce": "q", "agent": "codex", "model": "gpt-6.2-sol", "mode": "read-only",
+        "repo": public, "server": None, "submitter": long_id, "brief_sha256": "0", "queued_at": "2026-12-25T00:10:00+00:00",
+        "limits": ["host_memory"], "waits_for": ["host_memory"], "tries": 1, "cancelling": False, "review": True,
+        "write": False, "servers": ["main"], "holds_back": True, "pid": os.getpid(), "process_start": "1",
+    }), encoding="utf-8")
+    monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
+
+    with _snapshot_client(ctx) as running:
+        stored = fleet_workers_router.stored_running_work(ctx)
+        public_text = running.get("/api/fleet/workers/v1").text
+    assert stored is not None
+    work = stored[0]
+    assert (work["readable"], work["queue_readable"], work["total"], work["waiting"]) == (True, True, 5, 1)
+    assert [(row["title"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
+        ("Repair the queue", "in_review", "main", 0),
+        ("Review of pull request #77", "working", "host-peer", 1),
+        ("Review", "waiting", None, 1),
+        ("Find the slow test. Then stop.", "starting", None, 0),
+        (None, "working", "main", 0),
+        ("Lost work", "gone", "main", 0),
+    ]
+    assert (work["items"][2]["limits"], work["items"][2]["codex_account"]) == (["host_memory"], None)
+    assert [row["private"] for row in work["items"]] == [False, False, False, False, True, False]
+    for title in ("Repair the queue", "Rotate the vault", "Lost work"):
+        assert title not in public_text
+
+
+def test_running_work_keeps_tasks_that_name_each_other_as_starter() -> None:
+    """Defect class: two records that name each other as their starter both vanish from the list."""
+    row = {"started_at": "2026-12-25T00:00:00Z"}
+    ordered = workers_collect._below_their_starter({"a": ("b", {**row, "task_id": "a"}), "b": ("a", {**row, "task_id": "b"})})
+    assert sorted(item["task_id"] for item in ordered) == ["a", "b"]

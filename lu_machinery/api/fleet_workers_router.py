@@ -24,15 +24,20 @@ from lu_machinery.api.state_helpers import PeriodicSnapshot
 # so 90 s prevents false STALE between refreshes while flagging a stopped source in 1.5 min.
 WORKERS_SNAPSHOT_REFRESH_S = 5.0
 WORKERS_SNAPSHOT_STALE_AFTER_S = 90.0
+# Where the snapshot keeps ``running_work``, whose titles are for the local-only brief. Not a string, so no ``host_id``
+# query of the public route can name it.
+RUNNING_WORK = ("running_work",)
 
 
-def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
+def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
     payloads: dict[str | None, dict[str, Any]] = {}
+    running: dict[str, Any] = {}
     workers_collect._build_workers_payload(
         tasks_dir=delegate_router._tasks_dir(ctx),
         session_db=ctx.roots.session_streams_db_path,
         report_store=ctx.stores.report_store,
         host_payloads=payloads,
+        running=running,
     )
     local_ids = workers_collect._self_host_ids() - {workers_collect.UNATTRIBUTED_HOST_ID}
     local_reports = {host_id: get_cached_local_document(host_id) for host_id in local_ids}
@@ -46,15 +51,21 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
                 host["freshness"] = snapshot.freshness
                 host["age_s"] = snapshot.age_s
         workers_collect.reconcile_worker_counts(payload)
-    return payloads
+    return {**payloads, RUNNING_WORK: running}
 
 
-def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str | None, dict[str, Any]]]:
-    snapshot: PeriodicSnapshot[dict[str | None, dict[str, Any]]] = ctx.runtime.get_or_create_derived(
+def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[Any, dict[str, Any]]]:
+    snapshot: PeriodicSnapshot[dict[Any, dict[str, Any]]] = ctx.runtime.get_or_create_derived(
         "fleet-workers-snapshot",
         lambda: PeriodicSnapshot(lambda: _collect_snapshots(ctx), WORKERS_SNAPSHOT_REFRESH_S),
     )
     return snapshot
+
+
+def stored_running_work(ctx: MonitorContext) -> tuple[dict[str, Any], float] | None:
+    """The last :func:`fleet_workers_collect.running_work` and its age, for the local-only brief; starts nothing."""
+    stored = workers_snapshot(ctx).read_stored(wake=False)
+    return None if stored is None else (stored[0][RUNNING_WORK], stored[1])
 
 
 @asynccontextmanager
