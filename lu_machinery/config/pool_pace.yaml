@@ -27,6 +27,10 @@ unspent_headroom:
 account_watch:
   enabled: true
 
+# Accounts whose plan has ended. No page, limits list or pace view shows them. Their pool row stays in the
+# routing budget: the Grok row still routes Cursor's share.
+closed_pools: [grok]
+
 # Weekly subscription windows, keyed by routing pool id (subscriptions.POOL_IDS).
 #   route            the dispatch that draws on the pool: agent and account label.
 #   reset_model      fixed_anchor: the provider resets on a fixed weekly anchor that does not move

@@ -42,7 +42,7 @@
 const {
   escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, labelled, table, td, text, unknown,
   readingState, freshnessCell, windowLeft, formatHeadroomCell, readingCell, signInCell,
-  subscriptionChips, createPanelRunner, poolDisplayLabel,
+  subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
 } = Machinery;
 
 function labelAccount(value) {
@@ -55,9 +55,7 @@ const LIMIT_REASONS = {
   reset_passed: "reset passed; awaiting next reading", reset_unknown: "reset time not reported",
   too_early_in_window: "too early in the window for a forecast", lower_bound_spend: "lower-bound spend only; exact burn unknown",
   balance_unmeasured: "balance not measured", burn_rate_not_measured: "burn rate not measured",
-  file_unreadable: "the plan file cannot be read", entry_unreadable: "the plan entry has a wrong or missing field",
-  deadline_passed: "the plan's deadline has passed", other_window: "the plan is for another week",
-  setting_invalid: "the plan's allowed reset difference is set wrongly", recent_use_unknown: "less than an hour measured since the last reset",
+  ...PLAN_PROBLEMS, recent_use_unknown: "less than an hour measured since the last reset",
   no_expiry: "no renewal or expiry date", partial_cycle: "too early in the credit cycle for a forecast",
   weekly_used_up: "weekly window used up", session_used_up: "5-hour window used up", credit_used_up: "credit balance used up",
   conserve: "held by conserve plan", cto_reserve: "held for CTO reserve",
@@ -459,20 +457,14 @@ const POOL_VERDICTS = {
   too_early_in_window: "too early in the window for a pace",
 };
 
-const PLAN_PROBLEMS = {
-  file_unreadable: "the plan file cannot be read, so no deadline applies",
-  entry_unreadable: "this account's entry in the plan file has a wrong or missing field, so its deadline does not apply",
-  deadline_passed: "the plan's deadline has passed; it now counts to the weekly reset",
-  setting_invalid: "the plan file cannot be used: the allowed reset difference is set wrongly",
-};
-
 function planBindingNote(pool) {
   if (pool.target_reason === "plan_stale") {
     const plan = reportedReset(pool.plan_window_resets_at) ? pool.plan_window_resets_at : "an unreadable window";
     const meter = reportedReset(pool.weekly_resets_at) ? pool.weekly_resets_at : "not reported";
     return `the plan is for the week that resets ${plan}, but this week resets ${meter}, so it does not apply`;
   }
-  return PLAN_PROBLEMS[pool.plan_problem] || "";
+  const problem = PLAN_PROBLEMS[pool.plan_problem];
+  return problem ? `${problem}, so it does not apply` : "";
 }
 
 function poolVerdictParts(pool) {

@@ -37,7 +37,7 @@ _PROCESS_READINGS = subscriptions.READINGS
 @pytest.fixture(autouse=True)
 def _shown_accounts(monkeypatch: pytest.MonkeyPatch, even_use: type) -> None:
     """Every account in these fixtures was used evenly, and no test sees another one's readings."""
-    monkeypatch.setattr(subscriptions, "CLOSED_POOLS", frozenset())  # the Grok row is these fixtures' stale account
+    monkeypatch.setattr(subscriptions, "closed_pools", frozenset)  # the Grok row is these fixtures' stale account
 
 
 def _judged(used: float, hours: float, burn: float, required: float, **verdict: Any) -> dict[str, Any]:
@@ -1179,6 +1179,7 @@ const section = {
       five_hour: {status: "ok", used_pct: 12.0, resets_at: "2026-12-18T23:00:00Z", reset_passed: false},
       sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
+      plan_problem: "deadline_passed",
     },
     {
       pool: "agy:claude_gpt", account: "AGY Claude/GPT", provider: "agy", status: "unknown",
@@ -1216,6 +1217,8 @@ assert.match(out, /unknown \(too early in window\)/);
 assert.match(out, /burn 0\.95 pp\/h · affordable 0\.43 pp\/h/);
 assert.match(out, /burn unknown · affordable 0\.59 pp\/h/);
 assert.match(out, /burn unknown · affordable unknown/);
+// The one row whose drain plan cannot be used says so, and why.
+assert.equal(out.match(/plan not used: the plan&#39;s deadline has passed/g)?.length, 1);
 // A used-up account and a passed run-out time are facts; everything else is the server's sentence.
 assert.equal(api.formatPaceProjection({exhausted: true, resets_in_s: 7200, forecast: "used up"}, nowMs), "used up now, 2 h until reset");
 assert.match(api.formatPaceProjection({runs_out_at: "2026-12-18T00:00:00Z", forecast: "at this speed"}, nowMs), /awaiting reading/);
@@ -1614,6 +1617,50 @@ def test_an_entry_with_an_impossible_reset_time_is_refused(entry):
     assert subscriptions._parse_drain_plan({"window_resets_at": _iso(_TONIGHT_ANCHOR), **entry}, "claude:a") is None
 
 
+def test_a_recorded_reset_of_another_week_holds_nobody():
+    """Defect class: an old note of a reset by hand, left in the plan file, closes the account in the next week."""
+    plan = subscriptions._parse_drain_plan(
+        {"window_resets_at": _iso(_TONIGHT_ANCHOR), "reset_at": "2026-12-24T21:48:00Z"}, "claude:a")
+    now = _TONIGHT_ANCHOR + timedelta(hours=20)
+    verdict, _row = _reset_by_hand(now, 5.0, _TONIGHT_ANCHOR + timedelta(days=7), subscriptions.PaceReadings(),
+                                   plans={"claude:a": plan})
+    assert (verdict["target_reason"], verdict["spend_allowed"], verdict["plan_problem"]) == ("reset", True, "other_window")
+
+
+@pytest.mark.parametrize(("tolerance", "burn"), [("60", None), ("300", 10.0)])
+def test_a_recorded_reset_counts_only_when_its_entry_belongs_to_the_week(monkeypatch, tolerance, burn):
+    """Defect class: an entry the page calls "for another week" still sets the start of the forecast."""
+    monkeypatch.setenv(subscriptions.DRAIN_RESET_TOLERANCE_ENV, tolerance)
+    now, anchor = _NOW, _NOW + timedelta(days=3)
+    plan = subscriptions._parse_drain_plan({"window_resets_at": _iso(anchor + timedelta(minutes=2)),
+                                            "reset_at": _iso(now - timedelta(hours=2))}, "claude:a")
+    verdict, _row = _reset_by_hand(now, 20.0, anchor, subscriptions.PaceReadings(), plans={"claude:a": plan})
+    assert verdict["plan_problem"] == ("other_window" if burn is None else None)
+    assert verdict["unspent_headroom"]["burn_pct_per_hour"] == burn
+
+
+def test_the_last_percent_is_used_up_everywhere_or_nowhere():
+    """Defect class: the first page says "used up now" while the limits list has one percent left over."""
+    now, anchor = _NOW, _NOW + timedelta(days=2)
+    readings = subscriptions.PaceReadings(lambda _pool: [(99.0, anchor, now - timedelta(hours=2))])
+    verdict, row = _reset_by_hand(now, 99.0, anchor, readings)
+    assert verdict["unspent_headroom"]["projected_left_pct"] == 1
+    assert (row["exhausted"], row["runs_out_at"], row["projected_unused_pct"]) == (False, None, 1)
+    assert (verdict["status"], row["headroom_pp_per_h"]) == ("near_cap", None)  # nothing more is started on it
+
+
+def test_a_kept_reading_is_judged_by_its_own_hours():
+    """Defect class: another reader sees a reset, and the older reading in the cache loses its measured speed."""
+    readings = subscriptions.PaceReadings()
+    anchor, read_at = _NOW + timedelta(days=2), _NOW - timedelta(minutes=5)
+    readings.observe("claude:a", 89.0, anchor, read_at - timedelta(hours=2))
+    before, _row = _reset_by_hand(_NOW, 95.0, anchor, readings, age_s=300)
+    readings.observe("claude:a", 2.0, anchor, _NOW)
+    after, _row = _reset_by_hand(_NOW, 95.0, anchor, readings, age_s=300)
+    assert before["burn_pct_per_hour"] == pytest.approx(3.0)
+    assert after == before
+
+
 def test_the_speed_is_that_of_the_last_hours_not_of_the_week():
     """Defect class: quiet days before hide today's speed, and the page promises 91 percent unspent."""
     now = datetime(2026, 12, 25, 2, 0, tzinfo=UTC)
@@ -1645,7 +1692,8 @@ def test_the_pool_says_why_the_plan_does_not_steer_it(tmp_path, monkeypatch, doc
     path = tmp_path / "plan.json"
     path.write_text(document, encoding="utf-8")
     monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
-    verdict, _row = _reset_by_hand(_NOW, 40.0, _NOW + timedelta(hours=60), even_use(), plans=subscriptions.read_drain_plans())
+    verdict, row = _reset_by_hand(_NOW, 40.0, _NOW + timedelta(hours=60), even_use(), plans=subscriptions.read_drain_plans())
+    assert row["plan_problem"] == problem
     assert state_router._public_routing_budget({"pools": {"claude:a": verdict}})["pools"]["claude:a"]["plan_problem"] == problem
 
 

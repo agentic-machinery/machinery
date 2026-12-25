@@ -1667,6 +1667,23 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _age_stored_forecasts(budget: dict[str, Any], now: float) -> None:
+    """Withdraw a pool's forecast once its own reading is too old, or when an older Monitor stored it."""
+    from lu_machinery.api import subscriptions  # noqa: PLC0415  # lazy-ok: readers that never serve a budget stay light
+
+    for row in panel_values.mapping(budget.get("pools")).values():
+        if not isinstance(row, dict) or "unspent_headroom" not in row:
+            continue
+        age = _sample_age(row.get("meter_read_at"), now)
+        if age is not None and age > subscriptions.STALE_AFTER_S:
+            row["unspent_headroom"] = subscriptions._headroom("unknown", "stale")
+            row.update(burn_pct_per_hour=None, projected_left_at_target_pct=None)
+        else:
+            row["unspent_headroom"] = subscriptions.public_forecast(row["unspent_headroom"])
+        if row["unspent_headroom"]["status"] == "unknown":
+            row.update(runs_out_at=None, runs_out_in_s=None)
+
+
 def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     try:
         parsed = json_depth.loads(body, max_depth=512)
@@ -1706,6 +1723,8 @@ def _apply_dynamic_aging(
             diag["stale"] = True
             data["diagnostics"] = diag
             data = _withdraw_stale_routing_budget(data)
+        else:
+            _age_stored_forecasts(data, now)
         # Lazy: readers that never serve a budget stay light.
         from lu_machinery.api import pool_burn_attribution  # noqa: PLC0415
 
@@ -1746,6 +1765,7 @@ def _apply_dynamic_aging(
                     runs_out_at=None,
                     runs_out_before_reset_s=None,
                     forecast="no forecast: the reading is too old",
+                    plan_problem=None,
                     resets_at=None,
                     resets_in_s=None,
                     target_at=None,

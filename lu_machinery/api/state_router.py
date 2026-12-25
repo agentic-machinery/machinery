@@ -4393,15 +4393,11 @@ def compute_account_pace(
             if reset_dt is None or deadline_dt is None or reset_passed:
                 status = "unknown"
                 status_reason = "reset_passed" if reset_passed else "reset_unknown"
-            elif (
-                verdict.get("pace_reason") == "weekly_used_up"
-                or used_exact >= 100.0
-                or (used_exact >= subscriptions._EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True)
-            ):
+            elif forecast["reason"] == "weekly_used_up":
                 exhausted = True
                 projected_at_reset_pct = 100.0
                 projected_unused_pct = 0.0
-                runs_out_at = panel_values.timestamp(verdict.get("runs_out_at")) or read_at_iso
+                runs_out_at = read_at_iso
                 runs_out_before_reset_s = max(0, deadline_in_s or 0)
                 status = "runs_dry"
                 status_reason = "weekly_used_up"
@@ -4466,6 +4462,7 @@ def compute_account_pace(
         "runs_out_at": runs_out_at,
         "runs_out_before_reset_s": runs_out_before_reset_s,
         "forecast": forecast["text"],
+        "plan_problem": panel_values.choice(verdict.get("plan_problem"), subscriptions.PLAN_PROBLEMS),
         "resets_at": resets_at,
         "resets_in_s": resets_in_s,
         "target_at": target_at,

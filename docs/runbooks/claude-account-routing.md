@@ -59,7 +59,8 @@ Use account a up before its reset and close account b:
   that reset or later. `conserve` and `cto_reserve_pct` stay until you remove them or the window ends.
 - **Reset by hand**: Monitor finds it in its readings. If it missed one, or saw it late, write the time
   into the account's entry: `"reset_at": "<time of the reset>"`. An entry may hold only that and
-  `window_resets_at`. The even line, the target and the forecast then start at that time. A Monitor older
+  `window_resets_at`. The even line, the target and the forecast then start at that time. Such an entry closes
+  nothing: once its week is over it is ignored, and `plan_problem` reads `other_window` until you remove it. A Monitor older
   than this field reads the entry as `plan_invalid`, so write it only after the release.
 - **Close**: `conserve: true` makes the pool's verdict `near_cap` with `pace_reason`
   `conserve` until its window resets. No automatic Claude work goes to it: the resolver

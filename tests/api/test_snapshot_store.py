@@ -314,6 +314,39 @@ def test_dynamic_aging_withdraws_stale_routing_budget_authorization(tmp_path: Pa
         assert data["preferred_claude_account_reason"] == "budget_stale"
 
 
+def test_a_stored_forecast_is_served_only_while_it_is_measured_and_fresh(tmp_path: Path) -> None:
+    """Defect class: a forecast from before the upgrade, or from a reading that aged since, is served as current."""
+    from lu_machinery.api import subscriptions
+
+    now = time.time()
+
+    def pool(read_ago: float, **forecast: Any) -> dict[str, Any]:
+        stamp = datetime.fromtimestamp(now - read_ago, tz=UTC).isoformat().replace("+00:00", "Z")
+        return {"status": "cool", "pace_reason": "runs_out_before_reset", "meter_read_at": stamp, "spend_allowed": True,
+                "burn_pct_per_hour": 4.5, "projected_left_at_target_pct": 0.0, "runs_out_at": "2030-01-02T00:00:00Z",
+                "runs_out_in_s": 3600, "unspent_headroom": forecast}
+
+    measured = subscriptions._headroom("runs_out", "runs_out_before_reset", 0, 9e4, used_pct=20.0, burn_pct_per_hour=4.5,
+                                       runs_out_at="2030-01-02T00:00:00Z", short_s=7200.0, ends_with="reset")
+    budget = {"pools": {
+        "claude:a": pool(10, **measured), "claude:b": pool(subscriptions.STALE_AFTER_S + 60, **measured),
+        "codex:b": pool(10, status="red", reason="unspent_urgent", projected_left_pct=81, resets_in_s=9e4),
+    }}
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    writer.write_snapshot(key="routing-budget:dispatch", status_code=200, content_type="application/json",
+                          body=json.dumps(budget).encode("utf-8"), collected_at=now, stale_after_s=ROUTING_BUDGET_MAX_AGE_S)
+    writer.close()
+    with _snapshot_client(ctx) as client:
+        pools = client.get("/api/state/routing-budget").json()["pools"]
+    assert pools["claude:a"]["unspent_headroom"] == measured
+    assert pools["claude:a"]["runs_out_at"] == "2030-01-02T00:00:00Z"
+    for name, reason in (("claude:b", "stale"), ("codex:b", "recent_use_unknown")):
+        forecast = pools[name]["unspent_headroom"]
+        assert (forecast["status"], forecast["reason"], forecast["projected_left_pct"]) == ("unknown", reason, None)
+        assert pools[name]["runs_out_at"] is None
+
+
 def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:
     """Defect class: custom limit on /api/delegate/tasks bypassing snapshot store or returning wrong count."""
     ctx = fixture_context(tmp_path)

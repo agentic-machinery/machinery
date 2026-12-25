@@ -709,7 +709,13 @@ POOL_IDS = {
 
 def shown_pool_ids() -> dict[str, str]:
     """:func:`active_pool_ids` without the closed accounts: what pages and limit lists show."""
-    return {account: pool for account, pool in active_pool_ids().items() if pool not in CLOSED_POOLS}
+    closed = closed_pools()
+    return {account: pool for account, pool in active_pool_ids().items() if pool not in closed}
+
+
+def closed_pools() -> frozenset[str]:
+    """``closed_pools`` of the pace config; an unusable config closes nothing."""
+    return frozenset((pace_config_or_none() or {}).get("closed_pools", ()))
 
 
 def active_pool_ids() -> dict[str, str]:
@@ -721,9 +727,6 @@ def active_pool_ids() -> dict[str, str]:
 
 # These are meter facts. Dispatcher pacing (#3103) applies the window budgets after the hard gates.
 POOL_STATUSES = ("cool", "near_cap", "unknown")
-# The plan behind this pool has ended. Its row still routes Cursor's share, but nobody plans with it: no page,
-# limit list or pace view shows it.
-CLOSED_POOLS = frozenset({"grok"})
 POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
 PLAN_PROBLEMS = ("file_unreadable", "entry_unreadable", "deadline_passed", "other_window", "setting_invalid")
 POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
@@ -832,6 +835,20 @@ def read_drain_plans() -> dict[str, DrainPlan | None]:
     return plans
 
 
+def _binding_problem(plan: DrainPlan, reset: datetime | None) -> str | None:
+    """Why this entry does not belong to the window the meter is in (:data:`PLAN_PROBLEMS`), or ``None``."""
+    try:
+        tolerance_s = int(os.environ.get(DRAIN_RESET_TOLERANCE_ENV, "300"))
+    except ValueError:
+        return "setting_invalid"
+    if not 0 <= tolerance_s < 3600:
+        return "setting_invalid"
+    bound = _moment(plan["window_resets_at"])
+    if reset is None or bound is None or abs((bound - reset).total_seconds()) > tolerance_s:
+        return "other_window"
+    return None
+
+
 def _pool_target(
     pool: str | None,
     reset: datetime | None,
@@ -858,18 +875,11 @@ def _pool_target(
         return base, "plan_invalid", False, None, None
     # Keep the CTO reserve even when the plan's binding or target is unusable.
     reserve = plan["cto_reserve_pct"]
-    try:
-        tolerance_s = int(os.environ.get(DRAIN_RESET_TOLERANCE_ENV, "300"))
-    except ValueError:
-        return base, "plan_invalid", False, reserve, None
-    if not 0 <= tolerance_s < 3600:
-        return base, "plan_invalid", False, reserve, None
-    plan_reset = _moment(plan["window_resets_at"])
-    if reset is None or plan_reset is None or abs((plan_reset - reset).total_seconds()) > tolerance_s:
-        return base, "plan_stale", False, reserve, None
     deadline, after = _moment(plan["deadline"]), _moment(plan["after"])
     if deadline is None and not plan["conserve"] and reserve is None:
-        return base, "reset", False, None, None  # the entry only records an early reset
+        return base, "reset", False, None, None  # the entry only records an early reset: in no week does it steer
+    if (problem := _binding_problem(plan, reset)) is not None:
+        return base, "plan_stale" if problem == "other_window" else "plan_invalid", False, reserve, None
     if deadline is not None and early_reset is not None and (after is None or after < early_reset):
         if not plan["conserve"] and reserve is None:
             return base, "reset", False, None, None
@@ -907,7 +917,7 @@ def _day_and_time(moment: datetime) -> str:
 
 def _rough_span(seconds: float) -> str:
     hours = max(1, round(seconds / 3600))
-    count, unit = (round(hours / 24), "day") if hours >= 36 else (hours, "hour")
+    count, unit = (round(hours / 24), "day") if hours >= 36 else (hours, "hour")  # not-a-parameter: wording
     return f"{count} {unit}{'' if count == 1 else 's'}"
 
 
@@ -953,6 +963,9 @@ def public_forecast(raw: Any) -> dict[str, Any]:
         "reason": panel_values.choice(row.get("reason"), HEADROOM_REASONS),
         "ends_with": panel_values.choice(row.get("ends_with"), {"plan", "reset"}),
     }
+    if public.get("projected_left_pct") is not None and public.get("burn_pct_per_hour") is None and public["reason"] != "weekly_used_up":
+        # A row stored by an older Monitor projects from the whole week, not from a measured speed.
+        return _headroom("unknown", "recent_use_unknown", resets=public.get("resets_in_s"), used_pct=public.get("used_pct"))
     return {**public, "text": forecast_text(public)}
 
 
@@ -1299,8 +1312,12 @@ def protected_balance(row: Mapping[str, Any], owner: float | None = None) -> flo
 def parse_pace_config(data: Any) -> dict[str, Any]:
     """Validate pool decisions before an edited document becomes the last good version."""
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
-            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing"}):
+            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing",
+                             "closed_pools"}):
         raise PaceConfigError("pace_config_invalid")
+    closed = data.get("closed_pools", [])
+    if not isinstance(closed, list) or any(pool not in POOL_IDS.values() for pool in closed):
+        raise PaceConfigError("pace_config_invalid", field="closed_pools")
     # An absent or empty (null) section is an empty map; any other non-mapping value is invalid.
     subscriptions_raw = {} if data.get("subscription_pools") is None else data["subscription_pools"]
     credits_raw = {} if data.get("credit_pools") is None else data["credit_pools"]
@@ -1326,6 +1343,7 @@ def parse_pace_config(data: Any) -> dict[str, Any]:
     return {
         "subscription_pools": subscription_pools,
         "credit_pools": credit_pools,
+        "closed_pools": closed,
         # A bad display threshold withholds the warning without changing any routing model.
         "unspent_headroom": _headroom_thresholds(data.get("unspent_headroom")),
         "account_watch": _account_watch_config(data.get("account_watch")),
@@ -1358,8 +1376,8 @@ class PaceReadings:
         # pool -> (used percent, reset, read time, early reset (its read time and used percent) or None,
         #          first read of this window)
         self._windows: dict[str, tuple[float, datetime, datetime, tuple[datetime, float] | None, datetime]] = {}
-        # pool -> (read time, used percent) of the last hours, oldest first, none from before the last reset
-        self._recent: dict[str, list[tuple[datetime, float]]] = {}
+        # pool -> (read time, used percent, reset) of the last hours, oldest first
+        self._recent: dict[str, list[tuple[datetime, float, datetime]]] = {}
         # pool -> its cycle end and (balance, read time) of the last hours, oldest first, since a renewal or top-up
         self._credits: dict[str, tuple[datetime | None, list[tuple[float, datetime]]]] = {}
 
@@ -1395,21 +1413,31 @@ class PaceReadings:
                     self._observe(pool, *stored)
             return self._observe(pool, used, reset, read_at)
 
-    def recent_burn(self, pool: str, used: float, read_at: datetime, since: datetime | None = None) -> float | None:
+    def recent_burn(
+        self, pool: str, used: float, reset: datetime, read_at: datetime, since: datetime | None = None,
+    ) -> float | None:
         """Percentage points used per hour over the last hours (``_RECENT_USE``) up to this reading.
 
         ``None`` with less than an hour of readings since the last reset. ``since`` is a recorded early reset:
-        the allowance was full then, so it is the first point when it is among the last hours.
+        the allowance was full then, so it is the first point when it is among the last hours. Only readings
+        before this one count: a caller may judge a kept reading after another one saw a reset.
         """
         with self._lock:
-            points = [point for point in self._recent.get(pool, []) if point[0] < read_at]
+            kept = [point for point in self._recent.get(pool, []) if read_at - _RECENT_USE <= point[0] < read_at]
+        points: list[tuple[datetime, float]] = []
+        later = used
+        for at, level, end in reversed(kept):
+            # Less used later on, or another weekly date, is a reset in between: the measured use starts after it.
+            if level > later or abs((end - reset).total_seconds()) > _RESET_JITTER_S:
+                break
+            points.insert(0, (at, level))
+            later = level
         if since is not None and read_at - _RECENT_USE <= since:
             points = [(since, 0.0), *(point for point in points if point[0] > since)]
         if not points or (read_at - points[0][0]).total_seconds() < _EARLY_RESET_SETTLE_S:
             return None
         start, before = points[0]
-        # Less used than before means a reset in between: nobody saw how much was used since then.
-        return None if used < before else (used - before) * 3600.0 / (read_at - start).total_seconds()
+        return (used - before) * 3600.0 / (read_at - start).total_seconds()
 
     def _observe(
         self, pool: str, used: float, reset: datetime, read_at: datetime,
@@ -1419,11 +1447,12 @@ class PaceReadings:
         started, first_seen = None, read_at
         same = last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S
         if last is None or read_at > last[2]:
-            # Any fall of the used percent starts the measured use anew: before it, the rise is not known.
-            points = self._recent.get(pool, []) if same and last is not None and used >= last[0] else []
-            self._recent[pool] = [*(point for point in points if point[0] >= read_at - _RECENT_USE), (read_at, used)]
+            # Twice the span: a reading that is judged again later still finds its own last hours.
+            self._recent[pool] = [*(point for point in self._recent.get(pool, []) if point[0] >= read_at - 2 * _RECENT_USE),
+                                  (read_at, used, reset)]
         if last is not None and same:
-            started, first_seen = last[3], min(last[4], read_at)
+            first_seen = min(last[4], read_at)
+            started = last[3] if last[3] is not None and last[3][0] <= read_at else None  # not one seen only later
             if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
                 started = (read_at, used)
         if last is None or read_at >= last[2]:
@@ -1728,24 +1757,21 @@ def _recorded_reset(
 ) -> datetime | None:
     """The early reset that the pool's plan entry records for the window the meter is in, or ``None``."""
     plan = (plans or {}).get(pool) if pool is not None else None
-    bound = _moment(plan["window_resets_at"]) if plan is not None else None
-    if plan is None or bound is None or reset is None or abs((bound - reset).total_seconds()) > _RESET_JITTER_S:
-        return None
-    return _moment(plan.get("reset_at"))
+    return None if plan is None or _binding_problem(plan, reset) is not None else _moment(plan.get("reset_at"))
 
 
 def _plan_problem(
-    plans: Mapping[str, DrainPlan | None], reason: str, deadline: datetime | None, plan: DrainPlan | None,
+    plans: Mapping[str, DrainPlan | None], pool: str | None, reset: datetime | None, reason: str,
 ) -> str | None:
-    """Why the plan file does not steer this pool (:data:`PLAN_PROBLEMS`), or ``None`` when nothing is wrong."""
-    if reason == "plan_stale":
-        return "other_window"
-    if reason != "plan_invalid":
+    """Why the pool's plan entry is not used (:data:`PLAN_PROBLEMS`), or ``None`` when nothing is wrong."""
+    if pool is None or pool not in plans:
         return None
+    plan = plans[pool]
     if plan is None:
         whole = len(plans) >= len(POOL_IDS) and not any(plans.values())
         return "file_unreadable" if whole else "entry_unreadable"
-    return "deadline_passed" if deadline is not None else "setting_invalid"
+    ended = "other_window" if plan["deadline"] is None else "deadline_passed"
+    return _binding_problem(plan, reset) or (ended if reason == "plan_invalid" else None)
 
 
 def pool_status(
@@ -1797,7 +1823,7 @@ def pool_status(
         model_target = _model_target(model, reset, window_start, now)
     if readings is not None and pool is not None and seen and reset is not None and used is not None and read_at is not None:
         readings.observe(pool, used, reset, read_at)
-        burn_now = readings.recent_burn(pool, used, read_at, window_start if window_start == recorded else None)
+        burn_now = readings.recent_burn(pool, used, reset, read_at, window_start if window_start == recorded else None)
     target, target_reason, conserve, reserve, drain_deadline = _pool_target(
         pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
     spend_down = bool(model.get("spend_down")) if model is not None else False
@@ -1837,7 +1863,7 @@ def pool_status(
         headroom_source="credits" if spend_down else "plan",
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
         burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,
-        plan_problem=_plan_problem(plans or {}, target_reason, drain_deadline, plan),
+        plan_problem=_plan_problem(plans or {}, pool, reset, target_reason),
         unspent_headroom=_forecast(reading, weekly, burn_now, drain_deadline, thresholds, now),
     )
     if not row:

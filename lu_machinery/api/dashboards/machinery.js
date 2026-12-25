@@ -912,6 +912,15 @@
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
 
+  // Why an account's entry in the drain plan is not used, by the server's plan_problem code.
+  const PLAN_PROBLEMS = {
+    file_unreadable: "the plan file cannot be read",
+    entry_unreadable: "this account's entry in the plan has a wrong or missing field",
+    deadline_passed: "the plan's deadline has passed",
+    other_window: "the plan is for another week",
+    setting_invalid: "the plan's allowed reset difference is set wrongly",
+  };
+
   function subscriptionChips(subs, logins, href = "/subscriptions") {
     if (!subs) return [];
     const {redCount, amberCount, runsOut, unknownCount, signedOut} = summarizeSubscriptions(subs, logins);
@@ -1705,6 +1714,7 @@
     liveAccounts,
     summarizeSubscriptions,
     subscriptionChips,
+    PLAN_PROBLEMS,
     ciLabel,
     reviewLabel,
     prLink,

@@ -2690,7 +2690,7 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
 
     monitor_reader = subscriptions._monitor_reading
     pools = {}
-    monkeypatch.setattr(subscriptions, "CLOSED_POOLS", frozenset())  # as while the plan ran
+    monkeypatch.setattr(subscriptions, "closed_pools", frozenset)  # as while the plan ran
     monkeypatch.setattr(subscriptions, "_read_cache", lambda: (pools, {"status": "ok"}))
     monkeypatch.setattr(subscriptions, "_monitor_reading", lambda key: monitor_reader(key) if key == "grok" else None)
     monkeypatch.setattr(subscriptions.account_logins, "plan_facts", lambda _today: {"reason": "not_configured"})

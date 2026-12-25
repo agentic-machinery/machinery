@@ -637,6 +637,8 @@ def test_pool_running_out_before_reset_stays_spendable_and_shows_its_run_out(usa
     report["usage"]["secondary"]["usedPercent"] = 60.0
     report["usage"]["secondary"]["resetsAt"] = "2030-01-05T00:00:00Z"
     usage_files.cache.write_text(json.dumps(cache))
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(lambda _pool: [
+        (40.0, datetime.fromisoformat("2030-01-05T00:00:00+00:00"), datetime.fromisoformat("2030-01-01T10:59:00+00:00"))]))
     omitted_pool = _pool_pace_at_fixture_time()["pools"]["codex:b"]
     assert (omitted_pool["status"], omitted_pool["pace_reason"]) == ("cool", "runs_out_before_reset")
     omitted["deltaPercent"] = 0.48

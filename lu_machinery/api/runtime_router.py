@@ -3106,6 +3106,7 @@ def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | Non
     providers = []
     identities = {provider: (label, {account: key for account, key, *_ in accounts})
                   for provider, label, accounts in subscriptions.PROVIDERS}
+    closed = subscriptions.closed_pools()
     for provider in panel_values.rows(snapshot.get("providers"), 16):
         provider_id = provider.get("provider")
         identity = identities.get(provider_id) if isinstance(provider_id, str) else None
@@ -3115,7 +3116,7 @@ def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | Non
         rows = []
         for account in panel_values.rows(provider.get("accounts"), 16):
             name = panel_values.choice(account.get("account"), accounts)
-            if name is None or subscriptions.POOL_IDS[name] in subscriptions.CLOSED_POOLS:
+            if name is None or subscriptions.POOL_IDS[name] in closed:
                 continue
             row: dict[str, Any] = {"account": name, "plan_key": accounts[name],
                    "source": panel_values.choice(account.get("source"), {"usage_cache", "monitor"})}

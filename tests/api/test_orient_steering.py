@@ -202,6 +202,14 @@ def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_
     pools = text.splitlines()[2]
     assert "codex:a=red(39% projected, 71h to reset, workers=1)" in pools
     assert pools.index("codex:a=red") < pools.index("claude:a=amber")
+    assert "codex:b=unknown(no forecast: " in pools
+
+    # Defect class: the text says "0% projected" and drops the time when the account runs dry.
+    rows[0]["unspent_headroom"] = subscriptions._headroom(
+        "runs_out", "runs_out_before_reset", 0, 3600.0, used_pct=20.0, burn_pct_per_hour=4.5,
+        runs_out_at="2026-12-25T18:00:00Z", short_s=7200.0, ends_with="reset")
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert f"{rows[0]['pool']}=runs_out(used up 2026-12-25T18:00Z, " in text
 
     active["live_by_server"] = None
     packet = orient_steering.build_packet(ctx, now=_NOW)
