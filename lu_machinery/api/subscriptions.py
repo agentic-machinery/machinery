@@ -823,11 +823,15 @@ def _pool_target(
     plans: Mapping[str, DrainPlan | None],
     now: datetime,
     model_target: datetime | None = None,
+    early_reset: datetime | None = None,
 ) -> tuple[datetime | None, str, bool, float | None]:
     """The effective target, its reason, the conserve flag and the CTO reserve of a bound plan.
 
     Only a bound plan's deadline replaces the pool's own target: its reset model's target
-    (``model_target``) when the pace file models the pool, else the meter reset.
+    (``model_target``) when the pace file models the pool, else the meter reset. An early reset
+    under the plan's own window (``early_reset``) ends the deadline: it was set to spend an
+    allowance that is gone. Only a plan whose ``after`` is not before that reset was set for the
+    new allowance and keeps it. The plan's closure and reserve do not depend on the deadline.
     """
     base = model_target or reset
     if pool is None or pool not in plans:
@@ -846,10 +850,14 @@ def _pool_target(
     plan_reset = _moment(plan["window_resets_at"])
     if reset is None or plan_reset is None or abs((plan_reset - reset).total_seconds()) > tolerance_s:
         return base, "plan_stale", False, reserve
-    target = _moment(plan["deadline"]) or base
+    deadline, after = _moment(plan["deadline"]), _moment(plan["after"])
+    if deadline is not None and early_reset is not None and (after is None or after < early_reset):
+        if not plan["conserve"] and reserve is None:
+            return base, "reset", False, None
+        deadline = None
+    target = deadline or base
     if target is None or target <= now:
         return base, "plan_invalid", False, reserve
-    after = _moment(plan["after"])
     if after is not None and now < after:
         return base, "reset", False, reserve
     return target, "plan", plan["conserve"], reserve
@@ -1634,10 +1642,11 @@ def pool_status(
 
     ``model`` is the pool's reset model from the pace file (:func:`read_pace_config`). With it
     the target is the model's (``target_model``, ``window_started_at`` and its
-    ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``).
-    ``readings`` (the Monitor process's :data:`READINGS`) detects an early reset under an unmoved anchor;
-    a reading that has gone stale still tells of it. ``pace_deficit_pct_per_hour`` is the required burn minus
-    the current burn: positive means the pool is behind its target.
+    ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``)
+    until an early reset ends that deadline. ``readings`` (the Monitor process's :data:`READINGS`)
+    detects an early reset under an unmoved anchor; a reading that has gone stale still tells of it.
+    ``pace_deficit_pct_per_hour`` is the required burn minus the current burn: positive means the pool
+    is behind its target.
 
     Only three things withhold worker spend from a pool: the window is used up
     (``exhausted``), the bound plan entry says ``conserve`` (``near_cap`` with reason
@@ -1662,7 +1671,8 @@ def pool_status(
                 and used is not None and read_at is not None and reading.get("status") in ("fresh", "stale")):
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
-    target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
+    target, target_reason, conserve, reserve = _pool_target(
+        pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
     spend_down = bool(model.get("spend_down")) if model is not None else False
     if spend_down:
         conserve = False

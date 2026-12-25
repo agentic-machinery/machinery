@@ -4350,7 +4350,7 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
 ])
 def test_review_account_provenance_neither_leaks_argv_nor_changes_admission(tmp_path, monkeypatch, agent, model, account):
     """A missing or spurious reason breaks the resolver's account choice at dispatcher admission."""
-    from lu_machinery.dispatcher import admission, cli
+    from lu_machinery.dispatcher import admission, cli, pool_selector
 
     invocation = f"python -m lu_machinery.dispatch dispatch --agent {agent} --model {model} --effort high"
     if account:
@@ -4363,6 +4363,7 @@ def test_review_account_provenance_neither_leaks_argv_nor_changes_admission(tmp_
     )
     args = cli.build_parser().parse_args(list(map(str, cmd[cmd.index("dispatch"):])))
     monkeypatch.setattr(admission, "default_account", lambda _: ("sub", "builtin"))
+    monkeypatch.setattr(pool_selector, "shared_budget", lambda: None)  # no pace reading: an unpinned review keeps the default
     choice = cli.choose_account(args, agent)
     if account:
         assert choice["source"] == "explicit" and choice["chosen"] == account
