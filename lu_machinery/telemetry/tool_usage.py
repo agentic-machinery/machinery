@@ -571,9 +571,11 @@ class _Collector:
         for raw_seg, blank_seg, operator in segments:
             conditional = guarded and not chain_passed
             # A separator inside a conditional group still depends on the outer guard.
-            if blank_seg.split(maxsplit=1)[:1] == ["{"]:
+            for word in blank_seg.split():
+                if word != "{":
+                    break
                 outer_guards.append(guarded)
-            if blank_seg == "}" and outer_guards:
+            if outer_guards and re.match(r"^}(?:\s|[<>]|$)", blank_seg):
                 guarded = outer_guards.pop()
             if operator in {"(", "$("}:
                 outer_guards.append(guarded)

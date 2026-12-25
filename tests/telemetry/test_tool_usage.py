@@ -415,6 +415,8 @@ def test_escaped_space_before_hash_does_not_hide_a_runner_or_heredoc(tmp_path: P
     ("(prepare) && pytest -q", 1, 0),
     ("prepare && (cd x; pytest -q)", 1, 0),
     ("prepare && { cd x; pytest -q; }", 1, 0),
+    ("prepare && { { build; }; pytest -q; }", 1, 0),
+    ("prepare && { build; } 2>&1; pytest -q", 1, 1),
     ("prepare && (cd x; build); pytest -q", 1, 1),
     ("prepare && pytest -q", 0, 1),
     ("pytest -q && cleanup", 1, 1),
