@@ -227,6 +227,11 @@ const WAIT_REASONS = {
   allowance: "its subscription has no room", release_pause: "a release is running", disk: "the disk is full",
 };
 
+// An OpenCode run names the API endpoint it pays through; without one its account is not known.
+const ENDPOINT_ACCOUNTS = {
+  "openai-a": "OpenAI API a", "openai-b": "OpenAI API b", "gemini-a": "Gemini API a", "gemini-b": "Gemini API b",
+};
+
 function waitReason(limits) {
   const reasons = (Array.isArray(limits) ? limits : [])
     .map(code => Object.hasOwn(WAIT_REASONS, code) ? WAIT_REASONS[code] : String(code).replaceAll("_", " "));
@@ -239,13 +244,14 @@ function runningRow(item, elapsedS) {
   const state = Object.hasOwn(WORK_STATES, item.state) ? WORK_STATES[item.state] : {cls: "warn", label: "State unknown"};
   const title = item.private ? "Private work" : item.title;
   const name = title ? escapeHtml(title)
-    : `<span class="warn">No title recorded</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
+    : `<span class="warn">${item.title_withheld ? "Title withheld until its repository is confirmed public" : "No title recorded"}</span>${item.task_id ? ` <span class="brief-who">${escapeHtml(item.task_id)}</span>` : ""}`;
   const known = (value, word) => value ? escapeHtml(value) : `<span class="warn">${word} unknown</span>`;
   const age = typeof item.age_s === "number" && elapsedS !== null ? span(item.age_s + elapsedS) : null;
   const waits = queuedStart(item);
+  const account = item.agent === "opencode" ? ENDPOINT_ACCOUNTS[item.endpoint] : taskAccountPool(item);
   const facts = [
     known(item.project, "project"), known(item.observed_model || item.model, "model"),
-    waits ? "account not recorded yet" : known(taskAccountPool(item), "account"),
+    waits ? "account not recorded yet" : known(account, "account"),
     waits && !item.server ? "any server" : known(item.server, "server"),
   ];
   const depth = Number.isInteger(item.depth) ? Math.min(Math.max(item.depth, 0), 3) : 0;
@@ -264,15 +270,18 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
     return `<p class="warn">Unknown who is working: ${escapeHtml(plainReason(st.reason) || "the task store was not read")}.</p>`
       + sectionMetaFooter(section, st);
   }
-  const notes = (st.state === "stale" ? '<p class="warn">Stale reading — agents may have started or ended since.</p>' : "")
-    + (st.state === "partial" ? `<p class="warn">Not complete: ${escapeHtml(plainReason(st.reason) || "some task records could not be read")}.</p>` : "");
+  const unseen = Array.isArray(section.unseen_servers) ? section.unseen_servers : [];
+  const missing = section.reason === "other_servers_own_tasks_unknown"
+    ? `tasks that ${unseen.join(" and ")} started itself are not known` : plainReason(st.reason) || "some task records could not be read";
+  const notes = st.state === "partial" ? `<p class="warn">Not complete: ${escapeHtml(missing)}.</p>` : "";
   const perServer = new Map();
   for (const item of items) {
     if (!queuedStart(item)) perServer.set(item.server || "unknown server", (perServer.get(item.server || "unknown server") || 0) + 1);
   }
   const where = [...perServer].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, count]) => `${count} on ${name}`).join(", ");
   const waiting = typeof section.waiting === "number" ? section.waiting : null;
-  const count = `<p class="run-count"><strong>${section.total}</strong> ${section.total === 1 ? "agent" : "agents"} running${where ? `: ${escapeHtml(where)}` : ""}`
+  const lead = st.state === "stale" ? '<span class="warn">Unknown who is working now. Last seen:</span> ' : st.state === "partial" ? "At least " : "";
+  const count = `<p class="run-count">${lead}<strong>${section.total}</strong> ${section.total === 1 ? "agent" : "agents"} running${where ? `: ${escapeHtml(where)}` : ""}`
     + `${waiting ? ` · <strong>${waiting}</strong> waiting to start` : waiting === null ? ' · <span class="warn">queue unknown</span>' : ""}</p>`;
   const elapsedS = briefElapsedSeconds(reading, now);
   return notes + count
@@ -1094,8 +1103,8 @@ function renderChips(brief, reading = null, now = Date.now(), journalState = nul
   const out = [];
   const run = brief.running?.total;
   const runSt = reading ? briefSectionState(brief.running, reading, now).state : (brief.running?.state || "unknown");
-  if (typeof run === "number" && runSt !== "unknown") {
-    out.push(chip("#brief-running", run, runSt === "stale" ? "working (stale)" : "working", runSt === "stale" ? "warn" : ""));
+  if (typeof run === "number" && (runSt === "fresh" || runSt === "partial")) {
+    out.push(chip("#brief-running", run, runSt === "partial" ? "working, or more" : "working", ""));
   }
   const blk = brief.blocked?.total;
   const blkSt = reading ? briefSectionState(brief.blocked, reading, now).state : (brief.blocked?.state || "fresh");

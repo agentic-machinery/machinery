@@ -53,6 +53,22 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
 
 
+@pytest.mark.parametrize(("brief", "flags", "title"), [
+    ("Owner: none\n\n## Sort the shelves\n\nMore words.", (), "Sort the shelves"),
+    ("# Sort the vault", ("--data-class", "private-test"), None),
+])
+def test_a_waiting_start_keeps_the_title_of_its_brief_unless_it_is_private(host, brief, flags, title):
+    """Defect class: a waiting start is known only by its task id, or the ticket of private work names that work."""
+    task_id = host.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write", "--prompt", "-", *flags,
+                       stdin=brief).stdout.split()[0]
+    assert json.loads(host.cli("status", task_id).stdout)["title"] == title
+    [path] = (host.tasks / "admission-queue").glob("*.json")
+    older = json.loads(path.read_text())
+    del older["title"]  # as a release before this field wrote it
+    path.write_text(json.dumps(older))
+    assert json.loads(host.cli("status", task_id).stdout)["title"] is None
+
+
 def test_a_start_pinned_to_an_account_joins_only_a_start_with_that_pin(host):
     """Defect class (F5 of #3346): dispatch drops the pin on its way to the queue, so a pinned start gets another run's id."""
     unpinned, pinned, alias = (_submit(host, *flags).stdout.split()

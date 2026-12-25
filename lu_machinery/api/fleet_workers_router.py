@@ -31,13 +31,11 @@ RUNNING_WORK = ("running_work",)
 
 def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
     payloads: dict[str | None, dict[str, Any]] = {}
-    running: dict[str, Any] = {}
     workers_collect._build_workers_payload(
         tasks_dir=delegate_router._tasks_dir(ctx),
         session_db=ctx.roots.session_streams_db_path,
         report_store=ctx.stores.report_store,
         host_payloads=payloads,
-        running=running,
     )
     local_ids = workers_collect._self_host_ids() - {workers_collect.UNATTRIBUTED_HOST_ID}
     local_reports = {host_id: get_cached_local_document(host_id) for host_id in local_ids}
@@ -51,7 +49,7 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
                 host["freshness"] = snapshot.freshness
                 host["age_s"] = snapshot.age_s
         workers_collect.reconcile_worker_counts(payload)
-    return {**payloads, RUNNING_WORK: running}
+    return {**payloads, RUNNING_WORK: workers_collect.running_work(ctx)}
 
 
 def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[Any, dict[str, Any]]]:

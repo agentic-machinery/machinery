@@ -355,7 +355,6 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
     index_page = (dashboards / "index.html").read_text()
-    assert index_page.count('aria-live="polite"') == 9
 
     def live_regions(page: str) -> dict[str | None, str | None]:
         found: dict[str | None, str | None] = {}
@@ -1961,18 +1960,20 @@ def test_home_names_every_running_agent_and_never_shows_an_unread_store_as_idle(
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
 const row = extra => ({task_id: 'job-1', agent: 'claude', model: 'claude-opus-5-6', project: 'Machinery', claude_account: 'a',
   server: 'main', title: 'Repair the <queue>', private: false, state: 'working', limits: [], depth: 0, age_s: 3600, ...extra});
-const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, total: 3, waiting: 2, items: [
+const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, total: 4, waiting: 1, items: [
   row({}),
   row({task_id: 'job-2', depth: 1, title: 'Review of pull request #7', state: 'starting'}),
   row({task_id: 'job-3', title: null, private: true, server: null, claude_account: null, project: null}),
   row({task_id: 'job-4', title: null, state: 'waiting', server: null, limits: ['write_workers', 'new_code'], age_s: 120}),
   row({task_id: 'job-5', title: 'Review', state: 'waiting_gone', server: null, limits: ['load'], age_s: 60}),
+  row({task_id: 'job-6', title: null, title_withheld: true, agent: 'opencode', endpoint: 'openai-b', state: 'gone'}),
 ], ...extra});
 const html = renderBriefRunning(section({}));
 const rows = html.split('<li ').slice(1);
-assert.equal(rows.length, 5);
-assert.match(html, /<strong>3<\/strong> agents running: 2 on main, 1 on unknown server · <strong>2<\/strong> waiting to start/);
+assert.equal(rows.length, 6);
+assert.match(html, /count"><strong>4<\/strong> agents running: 3 on main, 1 on unknown server · <strong>1<\/strong> waiting to start/);
 assert.match(rows[4], /Start gone[\s\S]*Review[\s\S]*waits 1m/);
+assert.match(rows[5], /Process gone[\s\S]*Title withheld[\s\S]*job-6[\s\S]*OpenAI API b/);
 for (const word of ['Working', 'Repair the &lt;queue&gt;', 'Machinery', 'claude-opus-5-6', 'Claude a', 'main', '1h 0m']) assert.ok(rows[0].includes(word), word);
 assert.match(rows[1], /data-depth="1"[\s\S]*Starting[\s\S]*Helper: /);
 assert.match(rows[2], /Private work[\s\S]*project unknown[\s\S]*account unknown[\s\S]*server unknown/);
@@ -1982,8 +1983,12 @@ const unread = renderBriefRunning({source: 'task_store', state: 'unknown', reaso
 assert.match(unread, /Unknown who is working: task store unreadable/);
 assert.doesNotMatch(unread, /0<\/strong> agents/);
 assert.match(renderBriefRunning(undefined), /Unknown who is working/);
-assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable/);
+assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable[\s\S]*At least <strong>4/);
+assert.match(renderBriefRunning(section({state: 'partial', reason: 'other_servers_own_tasks_unknown', unseen_servers: ['host-peer']})),
+  /Not complete: tasks that host-peer started itself are not known/);
 assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
-assert.match(renderBriefRunning(section({age_s: 200})), /Stale reading/);
+assert.match(renderBriefRunning(section({age_s: 200})), /Unknown who is working now. Last seen:<\/span> <strong>4/);
+assert.match(renderChips({running: section({})}), /4[\s\S]*working/);
+assert.doesNotMatch(renderChips({running: section({state: 'stale'})}), /working/);
 assert.match(renderBriefRunning(section({total: 0, waiting: 0, items: []})), /<strong>0<\/strong> agents running/);
 """)

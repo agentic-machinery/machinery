@@ -810,6 +810,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
     live_by_repository: dict[str, int] = {}
     live_by_server: dict[str, int] = {}
     coordinator_active: list[dict[str, Any]] = []
+    active_records: list[tuple[Path, dict[str, Any]]] = []
     now, incomplete, unreadable = datetime.now(UTC), False, 0
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
@@ -852,6 +853,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
                     settled[path_str] = fingerprint
                 continue
             if allowed is None:
+                active_records.append((path, task))
                 coordinator_active.append(_coord_rec(task, catalog(), liveness=_coordinator_task_liveness(task, now=now)))
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
@@ -901,6 +903,7 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
         "live_by_server": live_by_server if store_readable and not incomplete else None,
         "coordinator_active": coordinator_active if allowed is None and store_readable else None,
+        "active_records": active_records if allowed is None and store_readable else None,
         "coordinator_incomplete": (not store_readable) or incomplete,
         "coordinator_unreadable": unreadable,
     }

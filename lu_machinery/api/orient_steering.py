@@ -521,28 +521,31 @@ def _combine_brief(sources: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
             "age_s": lead["age_s"] if lead else None, "bound_s": lead["bound_s"] if lead else None, "state": state, "reason": reason}
 
 
-def _brief_running(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
-    """Who works on what: the task store's running, starting and queued tasks, helpers below their starter."""
+def _brief_running(ctx: Any, readers: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
+    """Who works on what: running, starting and queued tasks, helpers below their starter."""
     bound = int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S)
-    empty: dict[str, Any] = {"total": None, "waiting": None, "items": []}
+    empty: dict[str, Any] = {"total": None, "waiting": None, "unseen_servers": [], "items": []}
     stored = readers.workers.stored_running_work(ctx)
     if stored is None:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_not_read_yet"), **empty}
     work, age = stored
     if not work["readable"]:
         return {**_brief_src("task_store", None, bound, now, reason="task_store_unreadable"), **empty}
-    # The active list alone tells whether a damaged record, which may be a running task, was left out.
-    active = readers.delegate.active_snapshot(ctx).read_stored(wake=False)
-    damaged = active is not None and active[0].get("coordinator_incomplete") is True
-    reason = "some_task_records_unreadable" if damaged else None if work["queue_readable"] else "waiting_starts_unreadable"
+    reason = ("some_task_records_unreadable" if not work["complete"] else "waiting_starts_unreadable" if not work["queue_readable"]
+              else "other_servers_own_tasks_unknown" if work["unseen_servers"] else None)
+    public = {key for key, _slug in confirmed}
     items = []
     for item in work["items"]:
         started = _stamp(item["started_at"])
         since = (now - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() if started else None
-        items.append({**item, "title": _clean_text(item["title"], readers, max_len=140),
+        # The registry calls the repository public; its title waits until GitHub's last reading does too.
+        withheld = item["title"] is not None and item["repository"] not in public
+        items.append({**{name: value for name, value in item.items() if name != "repository"},
+                      "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld,
                       "age_s": round(since) if since is not None and since >= 0 else None})
     meta = _brief_src("task_store", None, bound, now, age_s=age, state="partial" if reason else None, reason=reason)
-    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None, "items": items}
+    return {**meta, "total": work["total"], "waiting": work["waiting"] if work["queue_readable"] else None,
+            "unseen_servers": work["unseen_servers"], "items": items}
 
 
 def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime) -> dict[str, Any]:
@@ -957,7 +960,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                     wait_refs.add(f"{slug}#{num}".lower())
             if isinstance(r.get("url"), str) and (m := re.match(r"^https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)$", r["url"])):
                 wait_refs.add(f"{m.group(1)}#{m.group(2)}".lower())
-    running = safe("task_store", lambda: _brief_running(ctx, readers, now), {"bound_s": 90, "total": None, "waiting": None, "items": []})
+    running = safe("task_store", lambda: _brief_running(ctx, readers, confirmed, now), {"bound_s": int(readers.workers.WORKERS_SNAPSHOT_STALE_AFTER_S), "total": None, "waiting": None, "unseen_servers": [], "items": []})
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
     pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
