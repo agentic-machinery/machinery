@@ -550,12 +550,10 @@ function poolPaceCell(pool) {
 }
 
 function poolResetCell(pool) {
-  if (!reportedReset(pool.resets_at)) return text("reset not reported", "muted");
-  if (pool.pace_reason === "session_used_up") {
+  if (pool.pace_reason === "session_used_up" && reportedReset(pool.resets_at)) {
     return text(`5-hour ${utc(pool.resets_at)} (${relative(pool.resets_at)})`);
   }
-  const resetHtml = renderWeeklyResetHtml(pool.resets_at);
-  return resetHtml ? td(resetHtml) : text(`passed; awaiting a new reading (${utc(pool.resets_at)})`, "warn");
+  return weeklyResetCell({status: "ok", resets_at: pool.resets_at});
 }
 
 function poolSessionCell(session) {
