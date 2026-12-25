@@ -4803,7 +4803,7 @@ def _require_prior_outcomes(
             for fid in remaining:
                 commands.append(
                     f"{RECORDER_COMMAND} finding-outcome --task-id {task} --pr {number} "
-                    f"--finding {fid} --label fixed --finding-class <slug>"
+                    f"--finding {fid} --label fixed"
                 )
     if missing:
         raise RecordError(

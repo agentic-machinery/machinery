@@ -2254,6 +2254,7 @@ def test_historical_cursor_grok_verdict_loses_finding_outcome_or_carry_over_afte
 @pytest.mark.parametrize("kind", ["structured", "prose", "blocked", "withheld_security"])
 def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, monkeypatch, tmp_path, capsys):
     """Defect class: a blocking verdict reaches its next round or landing with no recorded outcome."""
+    import shlex
     from dataclasses import replace
     from datetime import UTC, datetime, timedelta
 
@@ -2322,8 +2323,18 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
         assert not model_stats_rows.read_finding_outcomes(tmp_path)[0]
         return
 
-    with pytest.raises(recorder.RecordError, match=r"REVIEW_OUTCOME_REQUIRED:.*finding-outcome --task-id review-one --pr 42 --finding F1 --label fixed"):
+    with pytest.raises(recorder.RecordError) as exc_info:
         recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)
+    refusal_text = str(exc_info.value)
+    assert "REVIEW_OUTCOME_REQUIRED:" in refusal_text
+    assert "--finding-class" not in refusal_text
+    printed_commands = [cmd.strip() for cmd in refusal_text.split("'): ", 1)[1].split(";")]
+    assert len(printed_commands) == len(labels)
+    for cmd, expected_fid in zip(printed_commands, labels, strict=True):
+        tokens = shlex.split(cmd)
+        assert tokens[tokens.index("finding-outcome") + 1:] == [
+            "--task-id", "review-one", "--pr", "42", "--finding", expected_fid, "--label", "fixed",
+        ]
     with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
         recorder.dispatch_budget_check(REPOSITORY, number=42, branch=None, head=moving_head, task_root=tasks)
     with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
@@ -2335,16 +2346,14 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
     before = json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"]
     assert (before["blocking_verdicts"], before["verdicts_without_outcome"], before["no_outcome_share"]) == (1, 1, 1.0)
 
-    for index, finding in enumerate(labels):
-        args = ["--task-id", "review-one", "--pr", "42",
-                "--label", "fixed", "--evidence", "The next head supplies the missing behavior and test evidence."]
-        if finding is not None:
-            args.extend(["--finding", finding])
-        assert recorder.finding_outcome_main(args) == 0
+    for index, cmd in enumerate(printed_commands):
+        tokens = shlex.split(cmd)
+        cli_args = tokens[tokens.index("finding-outcome") + 1:]
+        assert recorder.finding_outcome_main(cli_args) == 0
         outcome = json.loads(capsys.readouterr().out)
         assert outcome["status"] == "recorded"
         if index + 1 < len(labels):
-            with pytest.raises(recorder.RecordError, match=r"REVIEW_OUTCOME_REQUIRED:.*--finding F2 --label fixed"):
+            with pytest.raises(recorder.RecordError, match=r"REVIEW_OUTCOME_REQUIRED:.*--finding F2 --label fixed$"):
                 recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)
             assert first_pass_report.main(report_args) == 0
             assert json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"] == before
