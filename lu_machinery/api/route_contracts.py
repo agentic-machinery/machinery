@@ -1043,7 +1043,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Daily Monitor brief: needs your answer, the agents working now, blocked work, limits running out, 24h delivered work, and one-line "
+        "Daily Monitor brief: needs your answer, the agents working now, the tasks that finished and failed, blocked work, limits running out, 24h delivered work, and one-line "
         "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
         "tables.",
         "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
