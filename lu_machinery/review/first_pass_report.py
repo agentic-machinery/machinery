@@ -272,6 +272,8 @@ def delivered_findings(inputs: FirstPassInputs, merged: Mapping[tuple[str, int],
     by_pr: dict[tuple[str, int], list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
     for entries in inputs.publications.values():
         for pub in entries:
+            if pub.get("carried_from"):
+                continue
             repo = inputs.repo_keys.get(pub["repository"].lower())
             if repo is None:
                 continue
@@ -282,15 +284,21 @@ def delivered_findings(inputs: FirstPassInputs, merged: Mapping[tuple[str, int],
 
     counts: Counter[str] = Counter()
     for pr in merged:
-        ordered = sorted(by_pr[pr], key=lambda pair: (pair[0], pair[1]["task_id"], pair[1]["verdict"]))
+        ordered = sorted(
+            by_pr[pr],
+            key=lambda pair: (pair[0], _match_row(pair[1], rows, pr[0]) is None, pair[1]["task_id"], pair[1]["verdict"]),
+        )
         seen: set[tuple[str, str]] = set()
+        seen_approved: set[str] = set()
         missing = missing_later = not ordered
         later = 0
         for at, pub in ordered:
             task, identity, number, head, verdict = msr.publication_key(pub)
-            if (task, head) in seen:
+            if (task, head) in seen or (verdict == "APPROVED" and task in seen_approved):
                 continue
             seen.add((task, head))
+            if verdict == "APPROVED":
+                seen_approved.add(task)
             is_later = head != ordered[0][1]["head"]
             row = _match_row(pub, rows, pr[0])
             priorities = ((row or {}).get("review") or {}).get("priorities")
