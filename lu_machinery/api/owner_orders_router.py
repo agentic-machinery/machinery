@@ -31,6 +31,7 @@ from lu_machinery.api.state_helpers import (
     ctx_scoped_ttl_key,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.control_plane.driver_tracker import contains_non_public_github_url
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos
 
 router = APIRouter()
@@ -140,9 +141,9 @@ def _plain_line(value: Any, *, maximum: int) -> str | None:
     return cleaned
 
 
-def _safe_public_text(value: Any, *, maximum: int, fallback: str) -> tuple[str, bool]:
+def _safe_public_text(value: Any, public_slugs: set[str], *, maximum: int, fallback: str) -> tuple[str, bool]:
     text = _plain_line(value, maximum=maximum)
-    if text is None or _QUOTE_MARKS.intersection(text) or opsec_scan.scan_text(text):
+    if text is None or _QUOTE_MARKS.intersection(text) or contains_non_public_github_url(text, public_slugs) or opsec_scan.scan_text(text):
         return fallback, True
     return text, False
 
@@ -200,7 +201,7 @@ def _reconcile_issue_state(
             issue_state = "unverified"
         elif any(ref in issue_snap.issues for ref in covered_refs):
             issue_state = "open"
-        elif not complete_refs:
+        elif len(complete_refs) != len(public_refs):
             issue_state = "unverified"
         elif item["proof"]["qualifying_count"] == 0:
             issue_state = "closed_without_evidence"
@@ -304,7 +305,8 @@ def _parse_cli_payload(
     raw_items = parsed.get("items")
     if as_of is None or counts is None or not isinstance(raw_items, list) or len(raw_items) > _MAX_ITEMS:
         return None
-    reduction = _plain_line(parsed.get("reduction_method"), maximum=600) or ""  # not-a-parameter: wire text bound
+    public_slugs = {slug.lower() for repo in (repos or {}).values() if not _is_private_repo(repo) for slug in repo.slugs}
+    reduction, _ = _safe_public_text(parsed.get("reduction_method"), public_slugs, maximum=600, fallback="")  # not-a-parameter: wire text bound
     items: list[dict[str, Any]] = []
     for raw in raw_items:
         if not isinstance(raw, dict):
@@ -330,6 +332,8 @@ def _parse_cli_payload(
             or category not in _ALLOWED_CATEGORIES
             or lane is None
             or owner is None
+            or contains_non_public_github_url(lane, public_slugs)
+            or contains_non_public_github_url(owner, public_slugs)
             or not isinstance(status, str)
             or status not in _ALLOWED_STATUSES
             or created_utc is None
@@ -365,7 +369,7 @@ def _parse_cli_payload(
         if raw_sc is not None:
             if not isinstance(raw_sc, dict):
                 return None
-            sc_cmd, _ = _safe_public_text(raw_sc.get("check"), maximum=_CHECK_MAX, fallback="check withheld")
+            sc_cmd, _ = _safe_public_text(raw_sc.get("check"), public_slugs, maximum=_CHECK_MAX, fallback="check withheld")
             sc_period = _nonneg_float(raw_sc.get("period_hours"))
             sc_last = (
                 panel_values.timestamp(raw_sc.get("last_proven_at"))
@@ -391,7 +395,7 @@ def _parse_cli_payload(
         raw_alias = raw.get("alias")
         safe_alias: str | None = None
         if isinstance(raw_alias, str) and raw_alias.strip():
-            alias_text, alias_withheld = _safe_public_text(raw_alias, maximum=80, fallback="")  # not-a-parameter: identifier display width
+            alias_text, alias_withheld = _safe_public_text(raw_alias, public_slugs, maximum=80, fallback="")  # not-a-parameter: identifier display width
             safe_alias = None if alias_withheld else alias_text
         fallback_summary = f"Order {safe_alias or item_id} (details withheld — run lu-driver-state show {item_id})"
         has_non_public_in_summary = any(
@@ -402,11 +406,11 @@ def _parse_cli_payload(
             summary, summary_withheld = fallback_summary, True
         else:
             summary, summary_withheld = _safe_public_text(
-                raw.get("summary"), maximum=_SUMMARY_MAX, fallback=fallback_summary
+                raw.get("summary"), public_slugs, maximum=_SUMMARY_MAX, fallback=fallback_summary
             )
             summary_withheld = bool(summary_withheld or raw.get("summary_withheld"))
         missing, _ = _safe_public_text(
-            raw.get("missing"), maximum=_MISSING_MAX, fallback="verification proof missing"
+            raw.get("missing"), public_slugs, maximum=_MISSING_MAX, fallback="verification proof missing"
         )
         item = {
             "id": item_id,

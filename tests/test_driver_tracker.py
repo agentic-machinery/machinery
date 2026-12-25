@@ -1588,3 +1588,61 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
         assert secret_phrase not in json.dumps(rep)
 
 
+@pytest.mark.parametrize("path", ["issues/12#note", "pull/34/files"])
+def test_summary_withholds_private_github_urls_without_hiding_public_links(monkeypatch, path):
+    slugs = {"org/internal": "ops", "org/open": "public"}
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: (set(slugs.values()), slugs))
+    for repo in ("INTERNAL", "unlisted"):
+        raw = f"Investigate https://GitHub.com/Org/{repo}/{path}"
+        summary, withheld = tracker.sanitize_public_order_summary(raw, item_id="C-0001", public_keys={"public"})
+        assert withheld and repo not in summary
+    public = f"Investigate https://github.com/org/open/{path}"
+    assert tracker.sanitize_public_order_summary(public, item_id="C-0001", public_keys={"public"}) == (public, False)
+
+
+def test_private_github_url_cannot_leak_through_fallback_alias_or_standing_check(monkeypatch):
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"ops"}, {"org/internal": "ops"}))
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    url = "https://github.com/org/internal/pull/42"
+    conn.items["C-0001"] = {
+        "id": "C-0001", "alias": url, "lane": "test", "kind": "standing_order", "parent_id": None,
+        "statement": 'Review "the page"', "source_ref": None, "owner": "tester", "target_utc": None,
+        "done_when": "Review complete", "status": "open", "created_utc": now - timedelta(days=5), "updated_utc": now,
+    }
+    conn.events.append({
+        "item_id": "C-0001", "what": tracker.STANDING_CHECK_EVENT, "utc": now,
+        "to_value": json.dumps({"check": f"check {url}", "period_hours": 24}),
+    })
+    report = tracker.owner_orders_list(conn, scan_owner_messages=False)
+    assert report["items"][0]["summary_withheld"]
+    assert "org/internal" not in json.dumps(report)
+    assert "org/internal" not in tracker.format_owner_orders_digest(report)["fleet_body"]
+
+
+@pytest.mark.parametrize("kind", ["operator_order", "standing_order"])
+def test_nonlead_order_covers_one_message_but_unattributed_goal_does_not(tmp_path, kind):
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    (tmp_path / "2026-12-24.md").write_text(
+        "08:00Z Always check the example page after release.\n"
+        "12:00Z Always check the second page after release.\n", encoding="utf-8",
+    )
+    tracked = [
+        {"id": "C-0001", "lane": "other", "kind": kind, "statement": "Verify first page", "created_utc": now - timedelta(hours=16)},
+        {"id": "C-0002", "lane": "other", "kind": "goal", "statement": "Verify second page", "created_utc": now - timedelta(hours=12)},
+    ]
+    missing, _ = tracker._scan_unentered_owner_messages(tmp_path, tracked, now)
+    assert [entry["id"] for entry in missing] == ["MSG-20261224-1200"]
+
+
+@pytest.mark.parametrize(("command", "qualifies"), [
+    ("gh pr view 1 && curl -fsS https://example.test/health", True),
+    ("echo checking && git log -1", False),
+    ("echo 'checking; waiting' && git log -1", False),
+    ("timeout 30s gh pr view 1", False),
+    ("timeout --signal TERM 5 git show HEAD", False),
+    ("timeout 5 gh pr view 1 --jq '.state", False),
+])
+def test_compound_evidence_distinguishes_live_probe_from_wrapped_merge_metadata(command, qualifies):
+    row = {"command": command, "excerpt": "result", "excerpt_sha256": hashlib.sha256(b"result").hexdigest()}
+    assert tracker.qualifying_order_evidence(row) is qualifies
