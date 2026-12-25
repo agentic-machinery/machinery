@@ -753,13 +753,11 @@ def test_unreferenced_retention_refuses_unverified_sources_and_keeps_cited(
         )
         assert (report.candidates, report.removed, report.held_acknowledged) == (0, 0, 1)
         assert held.blob_path.is_file()
-        locked = {
-            "cutoff": (_LATER - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "artifact_id": held.artifact_id,
-        }
-        single = _unreferenced_candidate_sql(single=True)
-        assert other._candidate_row(single, locked, frozenset()) is not None
-        assert other._candidate_row(single, locked, frozenset(), frozenset({held.sha256})) is None
+        params = {"cutoff": (_LATER - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        check = _unreferenced_candidate_sql(batch=True)
+        ids = [held.artifact_id]
+        assert set(other._candidate_rows(check, params, ids, frozenset())) == {held.artifact_id}
+        assert other._candidate_rows(check, params, ids, frozenset(), frozenset({held.sha256})) == {}
         # The message rule keeps it too.
         body = other.store_bytes(_payload(), producer="t")
         other.reference("old-message", body.artifact_id)
