@@ -9,6 +9,25 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.149"></a>
+## [0.1.149] - 2026-12-25
+
+### Added
+
+- Hand a finished result to a worker on the second server ([#3472](https://github.com/agentic-machinery/machinery/pull/3472))
+- Let Neon read and advise on the Gemini API credit ([#3483](https://github.com/agentic-machinery/machinery/pull/3483))
+- New work waits while its account is ahead of its even line ([#3488](https://github.com/agentic-machinery/machinery/pull/3488))
+- The first page names every running agent ([#3490](https://github.com/agentic-machinery/machinery/pull/3490))
+
+### Fixed
+
+- Stop dispatch readers from holding every task record ([#3478](https://github.com/agentic-machinery/machinery/pull/3478))
+- Stop one worker's growing test before it takes the server ([#3470](https://github.com/agentic-machinery/machinery/pull/3470))
+- The release goes on by itself after a repair ([#3480](https://github.com/agentic-machinery/machinery/pull/3480))
+- An early account reset survives a restart and a stale reading ([#3484](https://github.com/agentic-machinery/machinery/pull/3484))
+- Reviews follow account pace, and an early reset ends a drain deadline ([#3482](https://github.com/agentic-machinery/machinery/pull/3482))
+- Check required CI in budget-check and drop bare verdict outcome refusal ([#3497](https://github.com/agentic-machinery/machinery/pull/3497))
+
 <a id="v0.1.148"></a>
 ## [0.1.148] - 2026-12-24
 
@@ -3648,7 +3667,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.148...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.149...HEAD
+[0.1.149]: https://github.com/agentic-machinery/machinery/compare/v0.1.148...v0.1.149
 [0.1.148]: https://github.com/agentic-machinery/machinery/compare/v0.1.147...v0.1.148
 [0.1.147]: https://github.com/agentic-machinery/machinery/compare/v0.1.146...v0.1.147
 [0.1.146]: https://github.com/agentic-machinery/machinery/compare/v0.1.145...v0.1.146
