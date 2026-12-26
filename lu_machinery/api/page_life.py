@@ -4195,8 +4195,8 @@ def collect_page_life_snapshot(
                 proved = bool(ev.get("proved"))
                 has_record = bool(ev.get("has_record", False))
                 # Compare historical evidence against the steps in force at publication.
-                # A later requirement still has to meet every prerequisite.
-                needs = [n for n in step["needs"] if sid not in before_rule or n not in before_rule]
+                # A step still to run under today's rules keeps its prerequisites.
+                needs = [n for n in step["needs"] if n not in before_rule or (not proved and sid not in before_rule)]
                 unmet_ever = [
                     title_by_id[n]
                     for n in needs
@@ -4403,7 +4403,8 @@ def collect_page_life_snapshot(
                 who_unknown = (status in {"done", "done under an older plan", "does not count", "outdated"}) and len(who) == 0
 
                 when = ev.get("when")
-                if announcement and pkind == "json_field" and proof_cfg.get("field") == wf["pages"].get("published_field"):
+                if (announcement and pkind == "json_field" and proof_obj
+                        and proof_obj.get("path") == page_rel and proof_obj.get("field") == wf["pages"].get("published_field")):
                     when = published_at
                 if status != "before_recording" and not when and writers:
                     when = writers[0].get("finished_at") or writers[0].get("started_at")

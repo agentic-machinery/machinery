@@ -2980,3 +2980,46 @@ def test_old_team_drafts_and_scenes_kept_with_sources_are_not_lost_or_credited_t
     assert pages["bio/story"]["done_count"] == 3
     assert pages["bio/story"]["steps"][-1]["inputs"][0]["exists"]
     assert pages["bio/new"]["done_count"] == 0
+
+
+@pytest.mark.parametrize("live_after", [True, False], ids=["publication-before-live-check", "featured-before-publication"])
+def test_publication_date_belongs_only_to_its_own_step_regardless_of_last_proof(tmp_path: Path, live_after: bool) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    publish = {**wf["steps"][-1], "needs": []}
+    featured = {**publish, "id": "featured", "proof": {**publish["proof"], "field": "featured"}}
+    wf["steps"] = [featured, publish]
+    if live_after:
+        wf["steps"].append({
+            "id": "live_check", "title": "Live", "needs": ["published"], "required_for_publish": False,
+            "proof": {"kind": "live_check", "path": "plans/teacher-reads/live-checks/bio/{slug}.json"},
+        })
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    stamp = "2026-12-19T14:00:00Z"
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {
+        "published": True, "featured": True, "whats_new": {"published": stamp},
+    })
+    _git_commit_all(repo, "Feature the published story")
+    page = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]["bio/story"]
+    steps = {step["id"]: step for step in page["steps"]}
+    assert steps["published"]["when"] == stamp
+    assert steps["featured"]["when"] == steps["featured"]["proof"]["commit_date"] != stamp
+
+
+def test_new_source_requirement_does_not_invalidate_an_already_required_draft(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"] = wf["steps"][:2]
+    wf["steps"][0]["required_since"] = "2026-12-26"
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {
+        "published": True, "whats_new": {"published": "2026-12-19T14:00:00Z"},
+    })
+    draft = repo / "plans/bio-drafts/story/draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("A surviving draft.")
+    _git_commit_all(repo, "Keep the earlier draft")
+    page = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]["bio/story"]
+    assert [step["status"] for step in page["steps"]] == ["before_recording", "done"]
