@@ -43,6 +43,9 @@
   .pl-now { max-width: 80ch; margin: 10px 0; border-top: 1px solid var(--line); }
   .pl-now h3 { margin: 0 0 2px; color: var(--fg); }
   #pages-live p { margin: 0 0 4px; }
+  .pl-next ul, .pl-changes { margin: 4px 0; padding-left: 20px; }
+  .pl-changes { max-width: 90ch; overflow-wrap: anywhere; }
+  .pl-changes li { margin: 4px 0; }
   .pl-group { font-size: 14px; color: var(--fg); margin: 18px 0 2px; }
   .pl-cells { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0; }
   .pl-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; border: 1px solid; border-radius: 4px; font-size: 12px; font-weight: 700; line-height: 1; }
@@ -861,6 +864,7 @@ function renderVersions(page, work) {
       : `${item.draft ? "A draft. " : ""}Last change to its files: ${day(item.changed_at) || "not known"}.`;
     const open = list(item.steps).filter(step => !settled(step));
     return `<li data-detail-key="work:${escapeHtml(item.number)}"><h3>New version in work</h3>`
+      + (item.versions?.selected ? `<p><b>Version ${escapeHtml(item.versions.selected.version)}</b> · ${escapeHtml(item.versions.selected.change)}</p>` : "")
       + `<p>${url ? `<a href="${escapeHtml(url)}">${escapeHtml(name)}</a>` : escapeHtml(name)} · ${titleHtml(item.title || "")}</p>`
       + (item.steps ? said(item) + (open.length ? fold(`work-open:${escapeHtml(item.number)}`, `${count(open.length, "step", "steps")} still open`,
         `<ul>${open.map(step => `<li>${escapeHtml(`${stepName(step)}: ${differenceText(step, item.steps)}`)}</li>`).join("")}</ul>`) : "")
@@ -868,6 +872,71 @@ function renderVersions(page, work) {
       + `<p class="muted">${escapeHtml(state)}</p></li>`;
   }).join("");
   return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page)}${said(page)}</li>${rows}</ul>`;
+}
+
+// ---- What runs now and what changed ----
+
+const RUN_STATES = {
+  done: "finished", failed: "failed", timeout: "ran out of time", cancelled: "was stopped", crashed: "broke off",
+  no_deliverable: "ended without a result", rate_limited: "was stopped by a usage limit", blocked: "is blocked",
+  running: "runs", waiting: "waits", stopped: "was stopped", queued: "waits for its start", needs_finalize: "is being closed",
+};
+const CHECK_STATES = {running: "runs", success: "passed", neutral: "passed", failure: "failed", cancelled: "was stopped", timed_out: "ran out of time", action_required: "needs an action"};
+const VERDICTS = {APPROVED: "approved it", CHANGES_REQUESTED: "asked for changes", BLOCKED: "could not decide"};
+const said = (table, value) => (Object.hasOwn(table, value ?? "") ? table[value] : words(value) || "has no known state");
+const nameOf = id => (id ? stepName({id}) : null);
+const versionLink = number => (number ? ` · ${pullRequest(number)}` : "");
+
+const partOf = row => (row.part ? `, part ${row.part}` : "");
+
+function runningText(row) {
+  const who = modelName(row.who) || "Somebody";
+  if (row.what === "task") {
+    const does = row.state === "running" ? (row.mode === "read-only" ? "reads and checks it" : "works on it") : said(RUN_STATES, row.state);
+    return `${nameOf(row.step) || (row.pr && row.mode === "read-only" ? "A review of the new version" : "No step is recorded")}: ${who} ${does}`;
+  }
+  if (row.what === "private_task") return "A private reading runs. Its details are not shown";
+  if (row.what === "runner") {
+    if (row.state === "decision") return `The page runner needs a decision${row.reason ? `: ${words(row.reason)}` : ""}`;
+    return `${nameOf(row.step) || "The next step"}${partOf(row)}: the page runner ${said(RUN_STATES, row.state)}${row.try > 1 ? `, try ${row.try}` : ""}${row.reason ? `. Reason: ${words(row.reason)}` : ""}`;
+  }
+  if (row.what === "queue") return `It waits in the merge queue${Number.isSafeInteger(row.position) ? `, place ${row.position}` : ""}`;
+  if (row.what === "publication") return "It is merged and waits to reach our files and the public site";
+  return `The check “${row.name}” ${said(CHECK_STATES, row.state)}`;
+}
+
+function renderRunning(data) {
+  if (!Array.isArray(data.running)) return "";
+  const rows = data.running.filter(object);
+  const active = rows.filter(row => (row.what !== "check" || row.state === "running") && row.state !== "decision");
+  const held = rows.filter(row => !active.includes(row));
+  const item = row => `<li>${escapeHtml(runningText(row))}${row.since ? `, since ${escapeHtml(day(row.since) || "a time that is not known")}` : ""}${versionLink(row.pr)}</li>`;
+  const person = needsDecision(data.page) ? DECISIONS[data.page.next_action.decision_reason] || DECISIONS.workflow_decision_required : "";
+  return `<div class="pl-next"><h3>What runs now</h3>${active.length ? `<ul>${active.map(item).join("")}</ul>` : "<p>Nothing runs now.</p>"}`
+    + (held.length ? `<p class="warn">The new version cannot go on:</p><ul>${held.map(item).join("")}</ul>` : "")
+    + (person ? `<p>It waits for a person. ${escapeHtml(person)}</p>` : "") + "</div>";
+}
+
+function changeText(row) {
+  const who = modelName(row.who) || "";
+  const why = row.reason ? ` ${reasonText(row.reason) || `Reason: ${words(row.reason)}.`}` : "";
+  if (row.what === "review") return `${who || "A reviewer"} ${said(VERDICTS, row.state)}.`;
+  if (row.what === "task") return `${who || "A run"} (${row.mode === "read-only" ? "reading" : "writing"}) ${said(RUN_STATES, row.state)}.${why}`;
+  if (row.what === "attempt") return `${nameOf(row.step) || "A step"}${partOf(row)}, try ${row.try ?? "not known"}: ${said(RUN_STATES, row.state)}.${why}`;
+  if (row.what === "step") return `${nameOf(row.step)}: ${STATUSES[statusOf({status: row.state})][1].toLowerCase()}${who ? `, by ${names(String(row.who).split(", ").map(modelName))}` : ""}.${why}`;
+  if (row.what === "files") return "The files of the new version changed.";
+  if (row.what === "merged") return "The new version was merged.";
+  if (row.what === "closed") return "The new version was given up: its pull request was closed.";
+  if (row.what === "queue") return row.state === "removed" ? `The new version left the merge queue.${why}` : "The new version entered the merge queue.";
+  return `The check “${row.name}” ${said(CHECK_STATES, row.state)}.`;
+}
+
+function renderChanges(data) {
+  if (!Array.isArray(data.changes)) return "";
+  const rows = data.changes.filter(object).map(row => `<li><span class="muted">${escapeHtml(day(row.at) || "no time")}</span> ${escapeHtml(changeText(row))}${versionLink(row.pr)}</li>`);
+  const recent = 6;
+  return `<h3>What changed, the newest first</h3>${rows.length ? `<ul class="pl-changes">${rows.slice(0, recent).join("")}</ul>` : "<p>No change is recorded.</p>"}`
+    + (rows.length > recent ? fold("changes", `${count(rows.length - recent, "earlier change", "earlier changes")}`, `<ul class="pl-changes">${rows.slice(recent).join("")}</ul>`) : "");
 }
 
 const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages"};
@@ -900,8 +969,17 @@ function liveHtml(live, silent = null, now = Date.now()) {
     + warnings.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("");
 }
 
-function renderPage(data) {
+// The records of the public page do not know who works on a new version. The live answer does.
+function withWork(data) {
   const page = object(data.page);
+  const busy = list(data.running).some(row => ["task", "private_task", "runner"].includes(row?.what));
+  const told = action => (object(action) ? {...action, in_progress: true} : action);
+  return page && busy ? {...page, next_action: told(page.next_action),
+    steps: list(page.steps).map(step => (object(step) ? {...step, next_action: told(step.next_action)} : step))} : page;
+}
+
+function renderPage(data) {
+  const page = withWork(data);
   if (!page) return "<p>Not known: the answer holds no page.</p>";
   const steps = list(page.steps).filter(object);
   const done = steps.filter(step => step.status === "done").length;
@@ -918,8 +996,9 @@ function renderPage(data) {
     : "Not known: the records name no steps for this page.";
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${isCoverage(page) ? "" : page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
-    + renderVersions(page, list(data.work).filter(object)) + `<p>${escapeHtml(summary)}</p>`
+    + renderVersions(page, list(data.work).filter(object)) + `<p>${escapeHtml(summary)}</p>` + renderRunning(data)
     + (isCoverage(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
+    + renderChanges(data)
     + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${isCoverage(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
 }

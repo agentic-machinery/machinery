@@ -161,6 +161,12 @@ def task_paths(record: Mapping[str, Any]) -> list[str]:
 # --- Rows -----------------------------------------------------------------------------------------------------------
 
 
+def task_cause(task: Mapping[str, Any]) -> str | None:
+    """The dispatcher's typed cause of a run that did not succeed; the free text of an error stays out."""
+    codes = (task.get("cause"), task.get("timeout_code"), task.get("settle_cause"), task.get("never_started_reason"))
+    return next((code for value in codes if (code := _text(value, _LABEL))), None)
+
+
 def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = None, private: bool = False,
              prompt_private: bool | None = None) -> dict[str, Any]:
     """One settled task, from its dispatcher record or from the collector's row of it."""
@@ -177,6 +183,7 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "mode": _text(task.get("mode"), _LABEL),
         "repo": _text(task.get("repo"), _LABEL),
         "status": _text(task.get("status"), _LABEL),
+        "cause": task_cause(task),
         "started_at": _when(task.get("running_at") or task.get("started_at") or task.get("admitted_at")),
         "finished_at": _when(task.get("finished_at")),
         "duration_s": _number(task.get("duration_s")),

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1645,7 +1646,8 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     events = []
     for number, clock in enumerate(("18:55:12", "18:58:02", "20:03:09"), 1):
         task = {"task_id": f"read-{number}", "run_nonce": f"{number:032x}", "agent": "codex", "status": "done",
-                "model": "gpt-6.2-sol", "mode": "read-only", "repo": "public", "pr": 14741, "review_profile": "ukrainian"}
+                "model": ("gpt-6.2-sol", "gemini-4-neon", "gemini-4-hydrogen")[number - 1], "mode": "read-only", "repo": "public",
+                "pr": 14741, "review_profile": "ukrainian"}
         _write_json(ctx.roots.resolved_tasks_dir / f"read-{number}.json", task)
         events.append(json.dumps(telemetry_emit.review_round_event(
             task, pr=14741, reviewed_sha=("a" if number < 3 else "b") * 40, review_round=number, verdict="APPROVED",
@@ -1690,6 +1692,20 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     assert {sid: s["reason"] for sid, s in found.items() if s["status"] != "done"} == {"live_check": "proof_file_missing"}
     assert found["ukrainian_check"]["when"] == at("18:55:34")
     assert found["final_read"]["when"] == at("19:02:33")
+    # The model that approved the step then, not the one of the newest repeat.
+    assert (found["ukrainian_check"]["who"], found["final_read"]["who"]) == (["gpt-6.2-sol"], ["gemini-4-neon"])
+    # The recorder writes the event a second after the comment, and a review with another profile does not approve this step.
+    code = {"task_id": "read-code", "run_nonce": "c" * 32, "agent": "codex", "status": "done", "model": "gpt-6.3-astra",
+            "mode": "read-only", "repo": "public", "pr": 14741, "review_profile": "code"}
+    _write_json(ctx.roots.resolved_tasks_dir / "read-code.json", code)
+    reading = json.loads((ctx.roots.resolved_tasks_dir / "read-2.json").read_text())
+    late = [json.dumps(telemetry_emit.review_round_event(
+        record, pr=14741, reviewed_sha=sha * 40, review_round=2, verdict="APPROVED", now=datetime.fromisoformat(at(clock))))
+        for record, sha, clock in ((reading, "a", "19:02:34"), (code, "c", "19:02:40"))]
+    log.write_text("\n".join([events[0], events[2], *late]) + "\n")
+    shutil.rmtree(ctx.roots.batch_state_dir / "page-history")  # it keeps the first times
+    assert steps()["final_read"]["who"] == ["gemini-4-neon"]
+    log.write_text("\n".join(events) + "\n")
 
     for fault in ({"sound_sha256": "f" * 64}, {"sound_sha256": "yes"}, {"sound_sha256": None}, {"approved_sound": "yes"}):
         _write_json(owner_path, {**owner, **fault})

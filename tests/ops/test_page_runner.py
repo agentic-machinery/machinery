@@ -223,6 +223,7 @@ def test_failed_or_proofless_attempt_stops_after_second_try(timer, status):
     run, = timer.runs()
     assert [key for _, key in timer.starts] == ["source_check", "source_check"]
     assert timer.starts[0][0] != timer.starts[1][0] and run["state"] == "stopped" and run["reason"]
+    assert [a["reason"] for a in run["attempts"]] == [{"done": "No fresh proof", "failed": "Task failed"}[status]] * 2
 
 
 def test_unrelated_edit_blocks_advance_even_with_fresh_proof(timer):
@@ -748,6 +749,18 @@ def test_stop_never_cancels_the_run_that_replaced_ours(timer):
     timer.finish("cancelled", prove=False)
     timer.tick()
     assert timer.runs()[0]["state"] == "stopped"
+
+
+@pytest.mark.parametrize("other", [{"page": "bio/another"}, {"repo": "machinery"}])
+def test_task_of_another_page_under_our_name_is_not_ours(timer, other):
+    """Defect class: a task for something else taken for our step because it has the announced ID."""
+    timer.order()
+    timer.tick()
+    file = timer.task_file(timer.starts[0][0])
+    file.write_text(json.dumps({**json.loads(file.read_text()), **other}))
+    timer.order(stop=timer.runs()[0]["request_id"])
+    timer.tick()
+    assert not timer.cancelled and "another run" in timer.runs()[0]["reason"]
 
 
 def test_stale_order_does_not_swallow_the_press_for_the_new_version(timer):

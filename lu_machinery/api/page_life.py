@@ -1373,6 +1373,7 @@ def collect_task_and_verdict_index(
                 "mode": ev.get("mode"),
                 "repo": ev.get("repo"),
                 "status": ev.get("status"),
+                "cause": page_history.task_cause(ev),
                 "started_at": ev.get("running_at") or ev.get("admitted_at") or ev.get("requested_at"),
                 "finished_at": ev.get("finished_at") or ev.get("ts"),
                 "duration_s": ev.get("duration_s"),
@@ -1524,6 +1525,7 @@ def collect_task_and_verdict_index(
                     "mode": rec.get("mode"),
                     "repo": rec.get("repo"),
                     "status": rec.get("status"),
+                    "cause": page_history.task_cause(rec),
                     "started_at": rec.get("running_at") or rec.get("started_at") or rec.get("admitted_at"),
                     "finished_at": rec.get("finished_at"),
                     "duration_s": rec.get("duration_s"),
@@ -2693,6 +2695,7 @@ def _match_tasks_to_page(
             "mode": task.get("mode"),
             "repo": task.get("repo"),
             "status": task.get("status"),
+            "cause": task.get("cause"),
             "started_at": task.get("started_at"),
             "finished_at": task.get("finished_at"),
             "duration_s": task.get("duration_s"),
@@ -2730,7 +2733,7 @@ def _recorded_tasks(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The record's public tasks, newest first, in the shape of a live row."""
     fields = ("task_id", "run_nonce", "agent", "model", "effort", "mode", "repo", "status", "started_at", "finished_at",
               "duration_s", "vendor_cost_usd", "match_kind", "matched_by", "prompt_sha256", "result_sha256",
-              "prompt_name", "head_sha")
+              "prompt_name", "head_sha", "cause")
     return [{**{name: row.get(name) for name in fields}, "prs": list(row.get("prs") or []),
              "owned_paths": list(row.get("owned_paths") or []), "prompt_readable": False}
             for row in reversed(record["tasks"]) if not row.get("private")]
@@ -2986,6 +2989,9 @@ def _repeated_after_repair(
     )
 
 
+_EVENT_AFTER_COMMENT = timedelta(seconds=30)  # not-a-parameter: the recorder writes both in one go, the comment first
+
+
 def _first_approval(ev: Mapping[str, Any], sid: str, teachers: Sequence[Mapping[str, Any]]) -> str | None:
     """The time of the approval that the current reading record names for this step.
 
@@ -3060,7 +3066,16 @@ def _bind_receipts(
                       explanation="The teacher reading has no valid fingerprint for this page.")
             continue
         if pkind == "github_verdict":
-            ev["when"] = _first_approval(ev, sid, teachers) or ev.get("when")
+            first = _first_approval(ev, sid, teachers)
+            if first is not None:
+                # The linked comment repeats a recorded approval or is that record. Its event follows within seconds.
+                limit = _parse_utc_ts(first)
+                approvals = [(moment, str(row.get("model") or "")) for row in ev["verdicts"]
+                             if row.get("verdict") == "APPROVED" and row.get("pr") == ev["proof"]["pr"]
+                             and step["proof"].get("profile") in (None, row.get("review_profile"))
+                             and (moment := _parse_utc_ts(row.get("ts"))) and limit and moment <= limit + _EVENT_AFTER_COMMENT]
+                author = max(approvals)[1] if approvals else None
+                ev.update(when=first, who=[author] if author else [])
         # Only the current sound receipt can date a replacement recording.
         if pkind in {"owner_read", "live_check", "github_verdict"}:
             moment = _parse_utc_ts(ev.get("when"))
