@@ -36,7 +36,7 @@ from lu_machinery.guardrails.delegate_ownership import (
 )
 from lu_machinery.orchestration import dispatch_admission, dispatch_settle
 from lu_machinery.orchestration.dead_worker_state import mark_dead_worker_terminal, worker_liveness
-from lu_machinery.orchestration.task_record_store import read_task_record
+from lu_machinery.orchestration.task_record_store import TaskInventory, iter_indexed_task_records
 
 # This package's import name, from the unresolved file location: never from __package__, which a
 # short import spelling (orchestration.x with scripts/ on sys.path) shortens. Its dotted parts
@@ -181,23 +181,24 @@ def _run_reconcile_sweep(
     live_tasks: list[str] = []
     unparseable_tasks: list[str] = []
     unknown_tasks: list[str] = []
-    task_files = sorted(tdir.glob("*.json")) if tdir.is_dir() else []
-    scanned_tasks = len(task_files)
+    # The report counts every hot JSON entry, including sidecars and index hits.
+    scanned_tasks = sum(1 for _ in tdir.glob("*.json"))
 
-    for state_file in task_files:
+    def damaged(path: Path, _exc: OSError | ValueError) -> None:
+        if path != tdir:
+            unparseable_tasks.append(path.stem)
+
+    for state_file, state in iter_indexed_task_records(
+        tdir, include_archive=False, strict=False, statuses=frozenset({"running", "spawning"}),
+        inventory=TaskInventory(damaged, include_sidecars=True), on_error=damaged,
+        # An unbounded time filter reads the index without writing it in report mode.
+        not_before=None if apply else float("-inf"),
+    ):
         task_id = state_file.stem
+        if state_file.parent != tdir:  # Moved to the archive during the read. Never settle it there.
+            unparseable_tasks.append(task_id)
+            continue
         try:
-            try:
-                state = read_task_record(state_file)
-                if state is None:
-                    continue
-            except (OSError, ValueError):
-                unparseable_tasks.append(task_id)
-                continue
-            if not isinstance(state, dict):
-                unparseable_tasks.append(task_id)
-                continue
-
             task_id = str(state.get("task_id") or task_id)
             status = state.get("status")
             if status in ("running", "spawning"):
