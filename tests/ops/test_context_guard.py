@@ -2834,6 +2834,61 @@ def test_cto_lane_pause_is_read_and_an_unreadable_pause_counts_as_active(
     assert cg.cto_lane_paused() is True
 
 
+def test_seat_work_skips_only_unchanged_settled_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid rereading reported tasks without losing a changed owner, an unreported run or a late report."""
+    import os
+
+    from lu_machinery.fleet_comms import seat_wait
+
+    plane, tasks = tmp_path / "plane", tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    state = seat_wait._worker_state_path(plane, cg.CTO_INBOX_RECIPIENT, tasks)
+
+    def write(name: str, **fields: object) -> None:
+        record = {"task_id": name, "status": "done", "initiator": "claude-cto", "run_nonce": "a" * 32}
+        (tasks / f"{name}.json").write_text(json.dumps(record | fields), encoding="utf-8")
+
+    write("reported")
+    write("other", initiator="claude-infra")
+    write("child", parent_task_id="reported")
+    write("again")
+    os.utime(tasks / "again.json", (1, 1))
+    seat_wait._WorkerWatcher(tasks, state_path=state)
+    write("again", run_nonce="b" * 32)
+    write("other", status="running")
+    read = cg.seat_work_reader(plane, pytest.fail)
+    opened = []
+    real_open = os.open
+
+    def track(path, *args, **kwargs):
+        if isinstance(path, Path) and path.parent == tasks:
+            opened.append(path.name)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", track)
+    assert read() == cg.SeatWork(settled=1, live=1)
+    assert sorted(opened) == ["again.json", "other.json"]
+
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    for older in (saved | {"version": 1}, saved | {"settled_fingerprints": {"child.json": [1]}}):
+        state.write_text(json.dumps(older), encoding="utf-8")
+        opened.clear()
+        assert read() == cg.SeatWork(settled=1, live=1)
+        assert len(opened) == 4
+
+    state.write_text(json.dumps(saved), encoding="utf-8")
+
+    def report_during_scan(path, *args, **kwargs):
+        if path == tasks / "again.json" and ["again", "b" * 32] not in saved["reported"]:
+            saved["reported"].append(["again", "b" * 32])
+            state.write_text(json.dumps(saved), encoding="utf-8")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", report_during_scan)
+    assert read() == cg.SeatWork(settled=0, live=1)
+
+
 def test_seat_work_counts_settled_tasks_until_seat_wait_reports_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

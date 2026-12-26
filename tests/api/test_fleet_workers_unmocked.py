@@ -542,6 +542,60 @@ def _own_report(store, monkeypatch) -> dict:
     return json.loads(json.dumps(workers_collect.own_work()))
 
 
+def test_own_work_skips_only_verified_inactive_files(work_store, monkeypatch) -> None:
+    """Reopening the whole store wastes a timer tick, but stale rows must not hide starts or damage."""
+    from lu_machinery.orchestration import task_record_store
+
+    for n in range(task_record_store._TASK_INDEX_MIN_FILES):
+        work_store.add(f"old-{n}", 1, status="done")
+        os.utime(work_store.tasks / f"old-{n}.json", (1, 1))
+    work_store.add("live", 2)
+    work_store.wait("queued", 3)
+    cold = _own_report(work_store, monkeypatch)
+    assert cold["complete"] and [item["id"] for item in cold["items"]] == ["live", "queued"]
+
+    opened = []
+    real_open = os.open
+
+    def track(path, *args, **kwargs):
+        if isinstance(path, (str, Path)) and Path(path).parent == work_store.tasks:
+            opened.append(Path(path).name)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", track)
+    assert _own_report(work_store, monkeypatch) == cold
+    assert opened == ["live.json"]
+
+    work_store.add("old-1", 4, status="spawning")
+    os.utime(work_store.tasks / "old-1.json", (1, 1))
+    for raw in ('{"task_id":"old-2"}', '{"task_id":"old-2","status":[]}', "{"):
+        (work_store.tasks / "old-2.json").write_text(raw, encoding="utf-8")
+        report = _own_report(work_store, monkeypatch)
+        assert not report["complete"]
+        assert [item["id"] for item in report["items"]] == ["live", "old-1", "queued"]
+
+
+def test_own_work_does_not_follow_a_link_swapped_in_after_stat(work_store, monkeypatch) -> None:
+    """A task replaced with a link during a cache miss must not expose an outside record."""
+    path = work_store.tasks / "swapped.json"
+    outside = work_store.tasks.parent / "outside.json"
+    work_store.add("swapped", 1)
+    path.rename(outside)
+    work_store.add("swapped", 2, status="done")
+    real_open = os.open
+
+    def swap(candidate, *args, **kwargs):
+        if candidate == path and not path.is_symlink():
+            path.unlink()
+            path.symlink_to(outside)
+        return real_open(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    report = _own_report(work_store, monkeypatch)
+    assert path.is_symlink()
+    assert report["complete"] and report["items"] == []
+
+
 def _peer_report(store, running_work: object) -> None:
     upsert_report({
         "host_id": "host-peer", "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),

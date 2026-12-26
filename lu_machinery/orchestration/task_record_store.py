@@ -771,6 +771,8 @@ class TaskInventory:
 
     on_record_error: Callable[[Path, OSError | ValueError], None]
     include_sidecars: bool = False
+    # Hot-only inventories can retain their own containment and retry rules on index misses.
+    read_hot_record: Callable[[Path], dict[str, Any] | None] | None = None
 
 
 def iter_indexed_task_records(
@@ -926,21 +928,27 @@ def iter_indexed_task_records(
 
                     listed = directory / name
                     try:
-                        path, raw, opened_st = read_task_record_bytes_with_stat(
-                            listed, tasks_dir=tasks_dir, observed=observed_st,
-                        )
-                        if path != listed:
-                            relocated.add(path)
-                            if not include_archive and inventory is None:
-                                continue
-                        if inventory is not None and include_archive and not is_symlink and opened_st.st_nlink == 1:
-                            # A rename changes ctime and may add a collision stamp to the name.
-                            identity = (opened_st.st_dev, opened_st.st_ino, opened_st.st_mtime_ns, opened_st.st_size)
-                            if is_archive and identity in hot_files:
-                                continue
-                            if not is_archive:
-                                hot_files.add(identity)
-                        record = parse_record(path, raw)
+                        if not include_archive and inventory is not None and inventory.read_hot_record is not None:
+                            path = listed
+                            record = inventory.read_hot_record(path)
+                            # Publish only if the file still matches the pre-read signature below.
+                            opened_st = path.lstat()
+                        else:
+                            path, raw, opened_st = read_task_record_bytes_with_stat(
+                                listed, tasks_dir=tasks_dir, observed=observed_st,
+                            )
+                            if path != listed:
+                                relocated.add(path)
+                                if not include_archive and inventory is None:
+                                    continue
+                            if inventory is not None and include_archive and not is_symlink and opened_st.st_nlink == 1:
+                                # A rename changes ctime and may add a collision stamp to the name.
+                                identity = (opened_st.st_dev, opened_st.st_ino, opened_st.st_mtime_ns, opened_st.st_size)
+                                if is_archive and identity in hot_files:
+                                    continue
+                                if not is_archive:
+                                    hot_files.add(identity)
+                            record = parse_record(path, raw)
                         if record is None or (inventory is None and "task_id" not in record):
                             if can_write and old_line is not None:
                                 updates[name] = None
