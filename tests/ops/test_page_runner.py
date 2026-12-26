@@ -527,7 +527,7 @@ def test_malformed_receipt_blocks_its_page_and_no_other(timer, damage):
 @pytest.mark.parametrize("meta", [None, [], "text", 7])
 def test_receipt_that_is_no_object_is_refused_by_type(meta):
     """Defect class: a traceback of another kind than the one that blocks the page."""
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not an object"):
         runner._receipt(meta, PAGE, "queued")
 
 

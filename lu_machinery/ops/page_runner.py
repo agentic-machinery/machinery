@@ -348,10 +348,10 @@ class Runner:
             if run["state"] not in _FINISHED:
                 pending.append((order, run))
             if len(logs[page]) > count:
-                self._each(page, run, logs, lambda: None)  # Shown as waiting or as a double, whatever happens next.
+                self._each(page, run, logs)  # Shown as waiting or as a double, whatever happens next.
         for order, run in pending:
             if order["stop"]:  # Settle stops even if it is impossible to collect proofs.
-                self._each(order["Page"], run, logs, lambda order=order, run=run: self._withdraw(order["Page"], run))
+                self._each(order["Page"], run, logs, self._withdraw, order["Page"], run)
         active = damaged | {page for page, runs in logs.items() if any(r["state"] == "running" for r in runs)}
         pending = [(o, r) for o, r in pending if not o["stop"] and o["Page"] not in unreadable]
         if not pending:
@@ -367,13 +367,15 @@ class Runner:
                 continue
             visited.add(page)
             active.add(page)
-            self._each(page, run, logs, lambda order=order, run=run: self._advance(order, run, logs[order["Page"]], snapshot))
+            self._each(page, run, logs, self._advance, order, run, logs[page], snapshot)
 
-    def _each(self, page: str, run: Row, logs: dict[str, list[Row]], act: Callable[[], None]) -> None:
+    def _each(self, page: str, run: Row, logs: dict[str, list[Row]],
+              act: Callable[..., None] | None = None, *args: Any) -> None:
         """One page's failure is written on that page. It neither frees its slot nor stops the others."""
         try:
             try:
-                act()
+                if act:
+                    act(*args)
             except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError, sqlite3.Error) as exc:
                 self._fault(page, exc)
                 if isinstance(exc, history.HistoryError):
