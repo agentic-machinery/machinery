@@ -29,6 +29,7 @@ repos:
 
       # Deleted paths are absent from pre-commit's argv. Keep checking missing
       # baseline rows on deletion-only commits, but skip unrelated commits.
+      # The full scans follow file symlinks, including regular files replaced by links.
       - id: lint-test-dates
         name: Test date-bomb AST lint
         language: system
@@ -36,6 +37,8 @@ repos:
           bash -c 'if [ "$#" -eq 0 ] && git diff --cached --quiet --no-renames --diff-filter=D
           -- tests lu_machinery/lint lu_machinery/common/json_depth.py; then exit 0; fi;
           exec "${LU_PYTHON:?LU_PYTHON must be set}" -m lu_machinery.lint.lint_test_dates --files "$@"' --
+        types: []
+        types_or: [file, symlink]
         always_run: true
         require_serial: true
         files: '^(tests/|lu_machinery/lint/(lint_test_dates\.py|test_dates_baseline\.json)$|lu_machinery/common/json_depth\.py$|\.pre-commit-config\.yaml$)'
@@ -47,6 +50,8 @@ repos:
           bash -c 'if [ "$#" -eq 0 ] && git diff --cached --quiet --no-renames --diff-filter=D
           -- tests lu_machinery/lint lu_machinery/common/json_depth.py pyproject.toml pytest.ini .pytest.ini setup.cfg tox.ini; then exit 0; fi;
           exec "${LU_PYTHON:?LU_PYTHON must be set}" -m lu_machinery.lint.lint_test_waits --files "$@"' --
+        types: []
+        types_or: [file, symlink]
         always_run: true
         require_serial: true
         files: '^(tests/|lu_machinery/lint/(lint_test_waits\.py|test_waits_baseline\.json)$|lu_machinery/common/json_depth\.py$|(\.pre-commit-config\.yaml|pyproject\.toml|\.?pytest\.ini|setup\.cfg|tox\.ini)$)'
@@ -58,6 +63,8 @@ repos:
           bash -c 'if [ "$#" -eq 0 ] && git diff --cached --quiet --no-renames --diff-filter=D
           -- lu_machinery/lint/json_readers.py lu_machinery/common/json_depth.py; then exit 0; fi;
           exec "${LU_PYTHON:?LU_PYTHON must be set}" -m lu_machinery.lint.json_readers --files "$@"' --
+        types: []
+        types_or: [file, symlink]
         always_run: true
         require_serial: true
         files: '^(lu_machinery/|\.pre-commit-config\.yaml$)'

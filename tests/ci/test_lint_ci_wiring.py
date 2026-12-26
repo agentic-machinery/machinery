@@ -220,7 +220,7 @@ def _plant_repo_tree(tmp_path: Path) -> Path:
 def test_hook_scopes_reads_but_ci_and_rule_changes_keep_full_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_id: str, job: str, module: str, source: str, bad: str,
 ) -> None:
-    """Dropped argv scans untouched files, lost first arguments or narrowed CI hide planted violations."""
+    """Dropped arguments, skipped symlinks or narrowed CI hide defects. Unfiltered reads scan untouched files."""
     hook = _hook_map(_load_yaml(PRE_COMMIT))[hook_id]
     steps = _load_yaml(CI_GATE)["jobs"][job]["steps"]
     command = f"python -m lu_machinery.lint.{module}"
@@ -257,6 +257,19 @@ def test_hook_scopes_reads_but_ci_and_rule_changes_keep_full_scan(
         assert str(other) in local(f"lu_machinery/lint/{module.removeprefix('lint_')}_baseline.json")[1]
     if module == "lint_test_waits":
         assert str(other) in local("pytest.ini")[1]
+
+    # A tracked regular file can become a symlink. Pre-commit excludes these by default.
+    link = Path(source).with_name("linked.py")
+    (tree / link).symlink_to(other.name)
+    assert run("git", "init", "-q")[0] == 0
+    assert run("git", "add", ".")[0] == 0
+    linked = subprocess.run(
+        [sys.executable, "-m", "pre_commit", "run", hook_id, "--config", str(PRE_COMMIT),
+         "--files", source, str(link)],
+        cwd=tree, env={**env, "PRE_COMMIT_HOME": str(tmp_path / "cache")},
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert linked.returncode == 1 and str(link) in linked.stdout, (linked.stdout, linked.stderr)
 
     # Count reads as well: reading every file and filtering the findings is still a full scan.
     lint = {"json-readers": json_readers, "lint-test-dates": lint_test_dates, "lint-test-waits": lint_test_waits}[hook_id]
