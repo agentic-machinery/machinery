@@ -1115,6 +1115,34 @@ def test_query_reports_missing_record_types(batch_state: Path, tmp_path: Path,
             assert found["state"] in {"present", "missing", "unknown", "withheld"} and found["sources"]
 
 
+def test_errors_skip_success_timing_details_without_losing_run_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Building a timeline for every success multiplies the cost of each error window."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    at = NOW - timedelta(minutes=5)
+    for task, status, reason in (("completed", "done", None), ("bad-marker", "done", "invalid"),
+                                 ("broken", "failed", None)):
+        fixtures._settle(tmp_path, at, task_id=task, run_nonce="a" * 32, repo="pub", status=status,
+                         never_started_reason=reason, requested_at=(at - timedelta(seconds=3)).isoformat(),
+                         admitted_at=at.isoformat())
+
+    timed = []
+    run_stages = query._run_stages
+
+    def track(event):
+        timed.append(event["task_id"])
+        return run_stages(event)
+
+    monkeypatch.setattr(query, "_run_stages", track)
+    result = query.errors(_public(tmp_path), hours=1)["result"]
+    assert result["accounting"]["normal_or_delivered_events"] == 2
+    # A rejected admission marker still puts the event in admission, even on a done record.
+    assert result["work_health"]["missing_traces"] == {"missing": 2, "total_started_runs": 2}
+    assert result["failures"][0]["run_stages_s"]["admission"] == 3
+    assert timed == ["broken"]
+
+
 def test_errors_accounting_separates_work_failures_refused_recovered_cancelled_and_reporting_faults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
