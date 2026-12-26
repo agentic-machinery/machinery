@@ -1268,3 +1268,103 @@ def test_schedule_override_reaches_collector_store_and_planning(tmp_path: Path) 
 def test_every_schedule_row_belongs_to_a_snapshot() -> None:
     """Defect class: a removed snapshot leaves its row behind, and an operator then edits a value nothing reads."""
     assert load_config_data("monitor_schedule.yaml")["snapshots"].keys() == SNAPSHOT_SPECS_BY_KEY.keys()
+
+
+def _write_pages(writer: SnapshotStoreWriter, *slugs: str) -> bytes:
+    body = json.dumps({
+        "availability": "ok",
+        "prompts": {"p": "local text"},
+        "pages": {
+            f"bio/{slug}": {
+                "kind": "bio", "slug": slug, "title": slug, "missing_steps": ["proof"],
+                "steps": [{"id": "proof", "prompt": {"sha256": "p", "readable": True}}],
+            }
+            for slug in slugs
+        },
+    }).encode()
+    writer.write_snapshot(
+        key="state:pages:v1", status_code=200, content_type="application/json",
+        body=body, collected_at=100, stale_after_s=30,
+    )
+    return body
+
+
+def test_page_click_list_and_attention_never_read_full_body_or_expose_local_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lu_machinery.api import seat_view
+
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    _write_pages(writer, "first", "second")
+    writer.close()
+    reader = snapshot_store.get_snapshot_reader(ctx)
+    reads: list[str] = []
+    original = reader._connection
+
+    def track_body(action: int, table: str, column: str, *_: Any) -> int:
+        if action == sqlite3.SQLITE_READ and column == "body":
+            reads.append(table)
+        return sqlite3.SQLITE_OK
+
+    def counted() -> sqlite3.Connection | None:
+        conn = original()
+        if conn:
+            conn.set_authorizer(track_body)
+        return conn
+
+    monkeypatch.setattr(reader, "_connection", counted)
+    with _snapshot_client(ctx) as client:
+        detail = "/api/state/page/v1/bio/first"
+        listing = "/api/state/pages/v1"
+        for path in (detail, listing):
+            assert client.get(path, headers={"X-Forwarded-For": "203.0.113.5"}).status_code == 403
+        assert not reads
+        response = client.get(detail)
+        assert response.json()["page"]["steps"][0]["prompt"]["text"] == "local text"
+        assert response.json()["stale"]
+        assert response.headers["etag"] == snapshot_store.compute_etag(response.content)
+        assert client.get(listing).json()["total_pages"] == 2
+        section = seat_view._pages_section(ctx, datetime.fromtimestamp(101, UTC))
+        assert section["by_kind"] == {"bio": 2}
+        assert set(reads) == {"page_views"}
+
+
+def test_page_replacement_does_not_leave_removed_details_or_commit_partial_views(tmp_path: Path) -> None:
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    writer = SnapshotStoreWriter(db)
+    original = _write_pages(writer, "first", "removed")
+    with sqlite3.connect(db) as sql:
+        sql.execute("""
+            CREATE TRIGGER interrupt_views BEFORE INSERT ON page_views
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+        """)
+        with pytest.raises(SnapshotStoreWriteError):
+            _write_pages(writer, "new")
+        assert sql.execute("SELECT body FROM snapshots WHERE key='state:pages:v1'").fetchone()[0] == original
+        assert sql.execute("SELECT count(*) FROM page_views WHERE name='bio/removed'").fetchone()[0]
+        sql.execute("DROP TRIGGER interrupt_views")
+        _write_pages(writer, "new")
+        assert not sql.execute("SELECT name FROM page_views WHERE name='bio/removed'").fetchone()
+    writer.close()
+
+
+def test_page_reader_falls_back_on_wrong_generation_missing_view_and_pre_upgrade_store(tmp_path: Path) -> None:
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    writer = SnapshotStoreWriter(db)
+    body = _write_pages(writer, "current")
+    writer.close()
+    with _snapshot_client(ctx) as client, sqlite3.connect(db) as sql:
+        path = "/api/state/page/v1/bio/current"
+        # A previous generation can be intact and self-consistent after an older writer takes over.
+        replacement = body.replace(b"local text", b"new text")
+        sql.execute("UPDATE snapshots SET body=?, etag=?", (replacement, snapshot_store.compute_etag(replacement)))
+        sql.commit()
+        assert client.get(path).json()["page"]["steps"][0]["prompt"]["text"] == "new text"
+        for statement in ("DELETE FROM page_views", "DROP TABLE page_views"):
+            sql.execute(statement)
+            sql.commit()
+            assert client.get(path).json()["page"]["slug"] == "current"
+            assert client.get("/api/state/pages/v1").json()["total_pages"] == 1

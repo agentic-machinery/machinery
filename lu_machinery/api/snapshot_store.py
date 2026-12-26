@@ -63,6 +63,7 @@ VISIBILITY_FRESHNESS_BOUND_S = float(_SCHEDULE["visibility"]["stale_after_s"])
 # The milestone source is healthy up to this age (also milestones_router.FRESHNESS_BOUND_SECONDS).
 # This is the age of the data only: the visibility gate keeps its own bound.
 MILESTONES_STALE_AFTER_S = float(_SCHEDULE["milestones"]["stale_after_s"])
+_PAGES_KEY = "state:pages:v1"
 _VISIBILITY_KEY = "visibility:current"
 _CONFIRMED_PAIRS = "confirmed-public-pairs"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
@@ -110,6 +111,19 @@ CREATE TABLE IF NOT EXISTS snapshots (
     headers_json TEXT NOT NULL DEFAULT '{}',
     payload_bytes INTEGER NOT NULL DEFAULT 0,
     collect_ms REAL NOT NULL DEFAULT 0.0
+);
+
+-- Cover the parent metadata: even reading columns after a large body can walk its overflow pages.
+CREATE INDEX IF NOT EXISTS page_metadata ON snapshots (
+    key, schema_version, status_code, content_type, etag, collected_at, observed_at,
+    stale_after_s, unavailable, headers_json, payload_bytes, collect_ms
+) WHERE key = 'state:pages:v1';
+
+CREATE TABLE IF NOT EXISTS page_views (
+    name TEXT PRIMARY KEY,
+    source_etag TEXT NOT NULL,
+    body BLOB NOT NULL,
+    etag TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS collector_status (
@@ -261,6 +275,7 @@ class SnapshotRecord:
     collect_ms: float
     latest_visibility_digest: bytes | None = None
     latest_visibility_at: float | None = None
+    page_view: str | None = None
 
 
 @dataclass(frozen=True)
@@ -418,6 +433,29 @@ def compute_etag(body: bytes) -> str:
     return f'"{hashlib.sha256(body).hexdigest()[:16]}"'
 
 
+def _page_views(snapshot: dict[str, Any], etag: str) -> list[tuple[str, str, bytes, str]]:
+    """Materialize only the local pages record, before acquiring the SQLite write lock."""
+    from lu_machinery.api import page_life, seat_view  # noqa: PLC0415  # lazy-ok: both use the store
+
+    rows = []
+
+    def add(name: str, data: dict[str, Any]) -> None:
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        rows.append((name, etag, body, compute_etag(body)))
+
+    add("list", page_life.project_dashboard_list(snapshot))
+    add("attention", seat_view.page_attention(snapshot))
+    pages = snapshot.get("pages")
+    if isinstance(pages, dict):
+        for name in pages:
+            kind, _, slug = name.partition("/")
+            if page_life.valid_kind(kind) and page_life.valid_slug(slug):
+                detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug)
+                if detail is not None:
+                    add(name, detail)
+    return rows
+
+
 class SnapshotStoreWriter:
     """Single-writer handle for ``snapshots.sqlite3`` (WAL mode)."""
 
@@ -489,9 +527,12 @@ class SnapshotStoreWriter:
     ) -> str:
         """Atomically store one pre-rendered snapshot and return its ETag."""
         etag = compute_etag(body)
+        views = []
         if body and (content_type == "application/json" or content_type.endswith("+json")):
             try:
-                json_depth.loads(body, max_depth=512)
+                parsed = json_depth.loads(body, max_depth=512)
+                if key == _PAGES_KEY and isinstance(parsed, dict) and not unavailable:
+                    views = _page_views(parsed, etag)
             except (ValueError, RecursionError) as exc:
                 raise SnapshotStoreWriteError("invalid_snapshot_json") from exc
         merged_headers = dict(headers or {})
@@ -528,6 +569,9 @@ class SnapshotStoreWriter:
                         float(collect_ms),
                     ),
                 )
+                if key == _PAGES_KEY:
+                    conn.execute("DELETE FROM page_views")
+                    conn.executemany("INSERT INTO page_views (name, source_etag, body, etag) VALUES (?, ?, ?, ?)", views)
                 conn.execute("COMMIT")
             except (OSError, sqlite3.Error) as exc:
                 with suppress(sqlite3.Error):
@@ -724,6 +768,34 @@ class SnapshotStoreReader:
             return None
         if row is None:
             return None
+        return self._record(row)
+
+    def read_page_view(self, name: str) -> SnapshotRecord | None:
+        """Read a projection and its canonical metadata in a single WAL snapshot."""
+        conn = self._connection()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                """
+                SELECT s.key, s.schema_version, s.status_code, s.content_type, v.body,
+                       v.etag, s.collected_at, s.observed_at, s.stale_after_s, s.unavailable,
+                       s.headers_json, length(v.body), s.collect_ms, NULL, NULL
+                FROM snapshots AS s INDEXED BY page_metadata
+                JOIN page_views AS v ON v.source_etag = s.etag
+                WHERE s.key = 'state:pages:v1' AND s.schema_version = ? AND v.name = ?
+                """,
+                (SNAPSHOT_SCHEMA_VERSION, name),
+            ).fetchone()
+        except sqlite3.Error:
+            # A pre-upgrade writer has neither the table nor the index.
+            row = None
+        if row is not None and isinstance(row[4], bytes) and compute_etag(row[4]) == row[5]:
+            return self._record(row, page_view=name)
+        return self.read_snapshot(_PAGES_KEY)
+
+    @staticmethod
+    def _record(row: tuple[Any, ...], *, page_view: str | None = None) -> SnapshotRecord:
         try:
             raw_headers = json_depth.loads(row[10], max_depth=16) if row[10] else {}
             headers = (
@@ -749,6 +821,7 @@ class SnapshotStoreReader:
             collect_ms=float(row[12]),
             latest_visibility_digest=row[13],
             latest_visibility_at=row[14],
+            page_view=page_view,
         )
 
     def current_visibility(self) -> VisibilityProof | None:
@@ -2103,6 +2176,16 @@ def build_snapshot_response(
         if not isinstance(detail, dict):
             return JSONResponse(status_code=404, content={"detail": "coordinator not found"}, headers={"Cache-Control": "no-store", "X-Snapshot-Source": "store"})
         body, etag, force_stale = (raw := json.dumps(detail, separators=(",", ":")).encode("utf-8")), compute_etag(raw), False
+    elif record.page_view is not None:
+        projected = _load_json_dict(record.body) or {}
+        force_stale = not record.unavailable and age_s > record.stale_after_s
+        projected.update(
+            age_s=None if record.unavailable else round(age_s, 1),
+            stale=force_stale,
+            stale_after_s=record.stale_after_s,
+        )
+        body = json.dumps(projected, ensure_ascii=record.page_view != "list", separators=(",", ":")).encode()
+        etag = compute_etag(body)
     elif isinstance(pl_list := (options or {}).get("page_life_list"), Mapping):
         from lu_machinery.api import page_life  # noqa: PLC0415  # lazy-ok: avoid import cycle
 
@@ -2225,6 +2308,23 @@ async def _resolve_orient_session_telemetry(request: Request) -> tuple[bool, dic
     return True, payload
 
 
+def _page_response(
+    reader: SnapshotStoreReader, request: Request, spec: SnapshotSpec, options: Mapping[str, Any],
+) -> Response:
+    """Only after the local-only guard. Keep even legacy and filtered projections off the event loop."""
+    if detail := options.get("page_life_detail"):
+        record = reader.read_page_view(f"{detail['kind']}/{detail['slug']}")
+    elif any(options["page_life_list"].values()):
+        record = reader.read_snapshot(spec.key)
+    else:
+        record = reader.read_page_view("list")
+    if record is None:
+        return build_warming_response(spec)
+    if record.content_type == "application/json" or record.content_type.endswith("+json"):
+        request.state.snapshot_json_prevalidated = True
+    return build_snapshot_response(request, spec, record, options=options)
+
+
 class SnapshotServeMiddleware:
     """Innermost ASGI middleware serving snapshotted GET routes from the SQLite WAL store.
 
@@ -2305,8 +2405,11 @@ class SnapshotServeMiddleware:
                 await refusal(scope, receive, send)
                 return
         reader = get_snapshot_reader(self._ctx)
+        if spec.key == _PAGES_KEY:
+            response = await asyncio.to_thread(_page_response, reader, request, spec, options)
+            await response(scope, receive, send)
+            return
         record = reader.read_snapshot(spec.key)
-        response: Response
         if record is None:
             response = build_warming_response(
                 spec, reason="visibility_unconfirmed" if spec.visibility_gated and spec.path in _AUDIENCE_PATHS

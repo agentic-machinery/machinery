@@ -197,7 +197,8 @@ def _read_snapshot_json(
     """Read one pre-rendered JSON record from the read-only SQLite snapshot store with wall-clock age."""
     if not snapshot_store.is_snapshot_serve_mode(ctx):
         return None
-    record = snapshot_store.get_snapshot_reader(ctx).read_snapshot(key)
+    reader = snapshot_store.get_snapshot_reader(ctx)
+    record = reader.read_page_view("attention") if key == "state:pages:v1" else reader.read_snapshot(key)
     if record is None or record.status_code != 200 or not record.body:
         return None
     try:
@@ -1010,6 +1011,7 @@ def _pull_requests_section(
 
 def _pages_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
     """Content pages with a missing or invalid workflow step from the stored page-life snapshot."""
+    snap = None
     if snapshot_store.is_snapshot_serve_mode(ctx):
         snap = _read_snapshot_json(ctx, "state:pages:v1", now)
         stored = (snap[0], snap[1]) if snap is not None else None
@@ -1039,13 +1041,22 @@ def _pages_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
             "items": [],
         }
     stale = age_s > bound
-    projected = page_life.project_list_response(
-        snapshot,
-        missing="any",
-        age_s=age_s,
-        stale=stale,
-        stale_after_s=bound,
-    )
+    attention = snapshot if snap is not None and snap[2].page_view == "attention" else page_attention(snapshot)
+    observed_at = panel_values.timestamp(snapshot.get("generated_at")) or _iso(now - timedelta(seconds=age_s))
+    return {
+        "state": "stale" if stale else "fresh",
+        "reason": "page_life_stale" if stale else None,
+        "observed_at": observed_at,
+        "age_s": round(age_s, 1),
+        "total_with_missing": attention["total_with_missing"],
+        "by_kind": attention["by_kind"],
+        "items": attention["items"],
+    }
+
+
+def page_attention(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """The bounded seat summary. Age and stale state belong to the reading, not the collection."""
+    projected = page_life.project_list_response(snapshot, missing="any")
     raw_pages_val = projected.get("pages")
     raw_pages: list[Any] = raw_pages_val if isinstance(raw_pages_val, list) else []
     by_kind: dict[str, int] = {}
@@ -1067,12 +1078,10 @@ def _pages_section(ctx: MonitorContext, now: datetime) -> dict[str, Any]:
                 "next_action": page.get("next_action"),
                 "waiting_for": page.get("waiting_for"),
             })
-    observed_at = panel_values.timestamp(snapshot.get("generated_at")) or _iso(now - timedelta(seconds=age_s))
     return {
-        "state": "stale" if stale else "fresh",
-        "reason": "page_life_stale" if stale else None,
-        "observed_at": observed_at,
-        "age_s": round(age_s, 1),
+        "availability": snapshot.get("availability"),
+        "reason": snapshot.get("reason"),
+        "generated_at": snapshot.get("generated_at"),
         "total_with_missing": len(raw_pages),
         "by_kind": dict(sorted(by_kind.items())),
         "items": items,
