@@ -102,10 +102,16 @@ from lu_machinery.api.state_helpers import (
     reports_failure,
 )
 from lu_machinery.common import github_client, json_depth
-from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, collector_task_batch
+from lu_machinery.common.task_store_paths import (
+    CollectorTaskBatch,
+    CollectorTaskIndex,
+    _Directory,
+    collector_task_batch,
+)
 from lu_machinery.config_layer import load_config_data
+from lu_machinery.dispatcher.queue import OWNER_PRIORITY
 from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY
-from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS
+from lu_machinery.fleet import prepaid_status
 from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS, ORCHESTRATOR_KEY
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
@@ -210,8 +216,15 @@ _NESTED_FIELDS = {
 }
 
 
-def _project_task(record: dict[str, Any]) -> dict[str, Any]:
+type _CreditPools = Mapping[str, Mapping[str, frozenset[str]]]
+
+
+def _project_task(
+    record: dict[str, Any], *, accounts: _CreditPools = prepaid_status.CREDIT_POOL_ACCOUNTS,
+) -> dict[str, Any]:
     result = {key: record[key] for key in _TASK_FIELDS if key in record}
+    if record.get("priority") == OWNER_PRIORITY:
+        result["priority"] = OWNER_PRIORITY
     if record.get("never_started_reason") is not None:
         # Refusal classification distinguishes a supervisor launch from a
         # pre-launch refusal even when no worker PID was ever recorded.
@@ -236,7 +249,7 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
         orch = record[ORCHESTRATOR_KEY]
         result[ORCHESTRATOR_KEY] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
     agent = record.get("agent")
-    pools = CREDIT_POOL_ACCOUNTS.get(agent, {}) if isinstance(agent, str) else {}
+    pools = accounts.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
     # A coordinator shift reports its own tokens, so an orchestrator turn keeps its usage.
     if (agent == "opencode" or record.get("provider_terminal_error_code") or ORCHESTRATOR_KEY in record
@@ -245,6 +258,25 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
             if key in record:
                 result[key] = record[key]
     return result
+
+
+class _SnapshotTaskIndex(CollectorTaskIndex):
+    """Pin one credit-pool reading for the hot and archived records of each inventory."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root, _project_task)
+        self._accounts: _CreditPools | None = None
+
+    def _scan(self, directory: Path, fd: int, names: list[tuple[str, int]]) -> _Directory:
+        # refresh holds the inventory lock and scans the hot root first, even when empty.
+        # Only a membership change affects which usage fields survive projection.
+        if directory == self.root:
+            accounts = prepaid_status.load_model_prices().credit_pool_accounts
+            if accounts != self._accounts:
+                self._previous = {}
+                self._accounts = accounts
+                self._project = partial(_project_task, accounts=accounts)
+        return super()._scan(directory, fd, names)
 
 
 def _trim_heap() -> None:
@@ -552,7 +584,7 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
 def _analytics_child(output: Connection) -> None:
     with output:
         batch: _AnalyticsBatch = output.recv()
-        index = CollectorTaskIndex(batch.roots["batch_state_dir"] / "tasks", _project_task)
+        index = _SnapshotTaskIndex(batch.roots["batch_state_dir"] / "tasks")
         try:
             with CollectorTaskBatch(index).use():
                 asyncio.run(_render_analytics(batch, output))
@@ -656,7 +688,7 @@ class SnapshotCollector:
         self._last_heartbeat_at = 0.0
         self._proc = psutil.Process()
         self._landed_sizes: dict[bool, dict[str, str]] = {True: {}, False: {}}  # by public scope, never mixed
-        self._task_index = CollectorTaskIndex(ctx.roots.batch_state_dir / "tasks", _project_task)
+        self._task_index = _SnapshotTaskIndex(ctx.roots.batch_state_dir / "tasks")
 
     def _ensure_app(self) -> ASGIApp:
         if self._app is None:
@@ -1214,9 +1246,13 @@ class SnapshotCollector:
                 # One repository's failed read: every row states its own gap, so the view is stored with its real age.
                 unavailable = False
             if status_code >= 500:
+                telemetry_unavailable = (
+                    status_code == 503 and _event_window(spec.key) and parsed == {"detail": "telemetry_unavailable"}
+                )
                 self._record_status_safe(
-                    key=spec.key, attempt_at=started_epoch, state="error",
-                    duration_ms=duration_ms, error=f"http_{status_code}", succeeded=False,
+                    key=spec.key, attempt_at=started_epoch, state="unavailable" if telemetry_unavailable else "error",
+                    duration_ms=duration_ms, error="telemetry_unavailable" if telemetry_unavailable else f"http_{status_code}",
+                    succeeded=False,
                 )
                 self._in_flight.discard(spec.key)
                 return False
