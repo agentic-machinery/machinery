@@ -1205,6 +1205,8 @@ const rows = [1, 2].map(id => ({id, link: url,
   ref: "ex/kd#" + id, blocked_by: ["ex/kd#5"],
   task_id: "job-" + id, ticket: "ex/kd#5", stage: "run", drill: {task_id: "job-" + id}, work_link: {url, label: "#5"}}));
 const samples = {
+  prompts: () => [surprise({title: "A walk", project: "shop", link: "https://example.org/a", status: "finished", models: []}),
+    surprise({title: "A map", project: "shop", link: "https://example.org/b", status: "finished", models: []})],
   journal: () => [renderChips({journal: {availability: "available", total: 2, entries: rows}}, 1),
     rows.map(r => renderEntry(r, new Map(), false)).join("")],
   news: () => [renderChips({news: {availability: "available", total: 2, entries: [{urgency: "urgent"}]}}),
@@ -1265,7 +1267,7 @@ for (const file of fs.readdirSync(".").filter(f => f.endsWith(".html"))) {
     assert.doesNotMatch(script, /createPanelRunner|replaceHtmlPreservingFocus/, file);
     continue;
   }
-  const definitions = script.split(/\n(?:const runner =|const PANELS =|bindTelemetryPage\(|startBrief\()/)[0];
+  const definitions = script.split(/\n(?:const runner =|const PANELS =|if \(DATA\)|bindTelemetryPage\(|startBrief\()/)[0];
   const run = fn => new Function("Machinery", "rows", "plan", definitions + "\nreturn (" + fn + ")()")(Machinery, rows, plan);
   const paint = value => Machinery.replaceHtmlPreservingFocus(box, value);
   const [first, ...later] = states[file.slice(0, -5)] ? run(states[file.slice(0, -5)]) : [];

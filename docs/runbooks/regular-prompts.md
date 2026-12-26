@@ -7,7 +7,11 @@ The coordinator's starter, the alarm and the Monitor read it through `lu_machine
 .venv/bin/python -I -m lu_machinery.regular_prompts check   # validate the file, name what is late
 .venv/bin/python -I -m lu_machinery.regular_prompts set learner-walk '{"next": "2027-01-02"}' --why "owner, 26 December"
 .venv/bin/python -I -m lu_machinery.regular_prompts set learner-walk '{"worth": "high", "short": "11 mistakes found"}' --run 2027-01-02 --why "report read"
+.venv/bin/python -I -m lu_machinery.regular_prompts export-page --out prompts.html   # the Monitor page /prompts as one file
 ```
+
+The page and `GET /api/state/prompts/v1` show the calendar without task names, servers, accounts and private projects. The one
+file also has the links of the surprises, so it belongs on the owner's private page only.
 
 - `list` goes first, in its order; an entry stays until its run has ended. Then every prompt with `"when": "date"`, from
   `next` on in steps of `every` (`{"days": 7}` or `{"months": 1}`). `reason`, `hand` and `stopped` never start by themselves.

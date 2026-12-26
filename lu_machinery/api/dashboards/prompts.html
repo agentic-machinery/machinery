@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Regular prompts</title>
+<link rel="icon" href="data:,">
+<!-- monitor only -->
+<script src="/machinery.js"></script>
+<link rel="stylesheet" href="/machinery.css">
+<!-- /monitor only -->
+<style>
+  /* This page is also written as one file without the Monitor's style (regular_prompts export-page): all it needs is here. */
+  .rp { --p-bg: #f8f7f1; --p-card: #fffefa; --p-fg: #152f2b; --p-muted: #506461; --p-line: #d6d3c7; --p-ok: #006754; --p-late: #963c0b; --p-focus: #a31566;
+    color-scheme: light; background: var(--p-bg); color: var(--p-fg); font: 16px/1.5 system-ui, sans-serif; overflow-wrap: anywhere; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .rp { --p-bg: #101d20; --p-card: #18292c; --p-fg: #f2f4eb; --p-muted: #b3c9c8;
+    --p-line: #2b4146; --p-ok: #82e1c4; --p-late: #ffc18b; --p-focus: #ffe663; color-scheme: dark; } }
+  :root[data-theme="dark"] .rp { --p-bg: #101d20; --p-card: #18292c; --p-fg: #f2f4eb; --p-muted: #b3c9c8; --p-line: #2b4146; --p-ok: #82e1c4;
+    --p-late: #ffc18b; --p-focus: #ffe663; color-scheme: dark; }
+  body.rp { margin: 0; }
+  .rp main { display: block; max-width: 1120px; margin: 0 auto; padding: 20px 16px 40px; }
+  .rp main * { box-sizing: border-box; min-width: 0; }
+  .rp main :is(h2, h3, h4, p, dl, dd) { margin: 0; padding: 0; border: 0; background: none; color: inherit; }
+  .rp .lead { display: block; font-size: clamp(23px, 6.4vw, 32px); line-height: 1.25; font-weight: 500; letter-spacing: -.012em; text-wrap: pretty; margin: 0 0 10px; }
+  .rp :is(.age, .note, dt) { font-size: 14px; font-weight: 400; color: var(--p-muted); }
+  .rp h3 { font-size: 16px; font-weight: 650; }
+  .rp .you { margin-top: 24px; background: var(--p-card); border: 1px solid var(--p-line); border-radius: 12px; padding: 14px 16px; }
+  .rp .sp { padding: 12px 0; border-bottom: 1px solid var(--p-line); }
+  .rp .sp h4 { font-size: 20px; font-weight: 600; line-height: 1.3; }
+  .rp .you > .note { padding-top: 12px; }
+  .rp .open { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; color: var(--p-ok); }
+  .rp main .g { margin: 28px 0 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .rp main > :not(:first-child) { margin-top: 24px; }
+  .rp .g > h3, .rp .g > .note { padding-bottom: 8px; }
+  .rp .g > .r:first-of-type { border-top: 1px solid var(--p-fg); }
+  .rp .r { border-bottom: 1px solid var(--p-line); }
+  .rp summary { cursor: pointer; list-style: none; color: inherit; }
+  .rp summary::-webkit-details-marker { display: none; }
+  .rp :is(summary, a, button):focus-visible { outline: 3px solid var(--p-focus); outline-offset: 2px; border-radius: 6px; }
+  .rp .r > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 9px 0; min-height: 60px; }
+  .rp .r strong { display: block; font-weight: 600; line-height: 1.35; }
+  .rp .r[open] > summary strong { color: var(--p-ok); }
+  .rp .s { display: block; font-size: 14.5px; line-height: 1.4; color: var(--p-muted); }
+  .rp .hi { color: var(--p-ok); } .rp .late { color: var(--p-late); }
+  .rp .d { font-size: 15px; color: var(--p-muted); text-align: right; } .rp .d.date { color: var(--p-ok); font-weight: 600; white-space: nowrap; }
+  .rp .in { padding: 0 0 14px; max-width: 44em; } .rp .in dl > div { padding: 7px 0; }
+  .rp .fold > summary { display: flex; justify-content: space-between; align-items: center; min-height: 48px; border-bottom: 1px solid var(--p-line); }
+  @media (min-width: 900px) {
+    .rp .cols { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 6fr); gap: 0 64px; align-items: start; }
+    .rp main .cols > div:last-child > .g:first-child { margin-top: 0; }
+  }
+</style>
+</head>
+<body class="rp">
+<!-- monitor only -->
+<a class="skip" href="#main">Skip to main content</a>
+<header class="machinery-topbar" data-machinery-topbar>
+  <div class="header-top">
+    <div class="title">
+      <h1>Regular prompts</h1>
+      <p class="purpose">What each regular prompt did, what it brought and when it runs next.</p>
+    </div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <div id="theme-toggle"></div>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
+</header>
+<!-- /monitor only -->
+<main id="main" tabindex="-1"><div id="prompts-content">Loading…</div></main>
+<script>
+"use strict";
+const DATA = /*data*/null;  // export-page puts the answer of the route here; in the Monitor the page asks for it
+const URL_PROMPTS = "/api/state/prompts/v1";
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const HELD = {
+  other_prompt: "It waits for another prompt that must not run beside it.", still_running: "Its last run has not ended.",
+  not_readable: "Its earlier runs could not be read, so it does not start.", order_unusable: "Its order cannot be used. Claude has to repair it.",
+  enough_running: "Two other prompts are running.", server_full: "The server has no room.", account_full: "No account has room.",
+  meter_unreadable: "The meter of the account could not be read.", start_failed: "The start failed and is tried again.", no_turn_yet: "It has not had its turn yet.",
+};
+const VERDICT = {loved: "You loved it.", liked: "You liked it.", no: "You said no."};
+
+const h = value => String(value ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const list = (items, word = "and") => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} ${word} ${items.at(-1)}`;
+const stop = text => /[.!?]$/.test(text) ? text : `${text}.`;
+function day(iso, short) {
+  const [, year, month, date] = /^(\d{4})-(\d\d)-(\d\d)/.exec(iso || "") || [];
+  if (!year) return "not known";
+  return `${Number(date)} ${short ? MONTHS[month - 1].slice(0, 3) : MONTHS[month - 1]}${year === String(new Date().getUTCFullYear()) || short ? "" : ` ${year}`}`;
+}
+const clock = iso => /T(\d\d:\d\d)/.exec(iso || "")?.[1];
+const hasClock = iso => clock(iso) && clock(iso) !== "00:00";
+const briefModel = name => name.replace(/^(GPT-[\d.]+|Gemini \d+|Claude) /, "");
+const row = (name, html) => html ? `<div><dt>${name}</dt><dd>${html}</dd></div>` : "";
+
+function age(data, now) {
+  const minutes = Math.floor((now - Date.parse(data.as_of)) / 60000);
+  const when = `${day(data.as_of)}, ${clock(data.as_of)} UTC`;
+  if (!(minutes > 10)) return `<p class="age">State of ${h(when)}.</p>`;
+  const ago = minutes < 120 ? plural(minutes, "minute") : minutes < 2880 ? plural(Math.floor(minutes / 60), "hour") : plural(Math.floor(minutes / 1440), "day");
+  return `<p class="age late">This is from ${h(when)}, ${ago} ago. What you see may have changed.</p>`;
+}
+function headline(data) {
+  const {day: newest, started, of, high_worth: high} = data.headline, unread = data.prompts.filter(p => p.state === "unreadable").length;
+  const open = openSurprises(data).length, waits = data.waits?.length || 0;
+  const least = unread ? "at least " : "";
+  const ran = !of ? "The calendar holds no prompt yet" : !newest ? unread ? `Whether your ${of} regular prompts have run is not known` : `None of your ${of} regular prompts has run yet`
+    : `${unread ? "At least " : ""}${started} of your ${of} regular prompts started ${newest === data.as_of.slice(0, 10) ? "today" : `on ${day(newest)}`}, ${least}${high} clearly earned ${high === 1 ? "its" : "their"} cost`;
+  const mine = [open ? plural(open, "surprise") : "", waits ? plural(waits, "decision") : ""].filter(Boolean);
+  const wait = mine.length ? `${list(mine)} ${open + waits === 1 ? "waits" : "wait"} for your word`
+    : data.waits && data.surprises?.readable !== false ? "nothing waits for you" : "";
+  return `${ran}${wait ? `, and ${wait}` : ""}.${data.waits ? "" : " Whether a decision waits for you could not be read."}${
+    unread ? ` The runs of ${plural(unread, "prompt")} could not be read.` : ""}`;
+}
+const openSurprises = data => (data.surprises?.shown || []).filter(s => !s.verdict && s.status !== "running" && s.reported);
+
+function surprise(s) {
+  const title = s.private ? "A private surprise" : s.title || "Not shown yet";
+  const state = s.status === "running" ? "It is being made now." : s.verdict ? VERDICT[s.verdict] || h(stop(s.verdict))
+    : s.reported ? "Your verdict: <b>not given yet</b>. Tell Claude “loved”, “liked” or “no”." : "It has ended. Claude has not shown it to you yet.";
+  return `<div class="sp"><h4 lang="${h(s.lang)}">${h(title)}</h4><p>${h(s.private ? "A private project" : s.project)}. Made by ${h(list(s.models) || "a model that is not known")}, ${h(day(s.day))}.</p>${
+    s.link ? `<a class="open" href="${h(s.link)}" target="_blank" rel="noopener noreferrer">Open it</a>` : ""}<p>${state}</p></div>`;
+}
+function forYou(data) {
+  const all = data.surprises, shown = all?.shown || [], waits = data.waits || [];
+  const {projects = [], private: secret = 0} = all?.ordered || {}, ordered = projects.length + secret;
+  const order = ordered ? `<p class="note">${plural(ordered, "more surprise")} ${ordered === 1 ? "is" : "are"} ordered: ${
+    h(list([...projects, ...(secret ? [secret === 1 ? "a private project" : `${secret} private projects`] : [])]))}. ${ordered === 1 ? "It starts" : "They start"} when there is room.</p>` : "";
+  const unread = all?.readable === false ? "<p>The surprises could not be read. That says nothing about them.</p>" : "";
+  const old = shown.filter(s => s.verdict);
+  return `<section class="you"><h3>For you</h3>${waits.map(w => `<div class="sp"><p>${h(stop(w.what))}</p><p class="note">Since ${h(day(w.since))}. Tell Claude what you decide.</p></div>`).join("")}${
+    shown.filter(s => !s.verdict).map(surprise).join("")}${unread}${!waits.length && !openSurprises(data).length && !unread && data.waits ? "<p>Nothing waits for your word.</p>" : ""}${order}${
+    old.length ? `<details data-details-key="old-surprises" class="fold"><summary>Earlier surprises <span>${old.length}</span></summary>${old.map(surprise).join("")}</details>` : ""}</section>`;
+}
+
+function outcome(p, now) {
+  const run = p.runs[0], high = run?.worth === "high" ? '<b class="hi">High worth.</b> ' : "";
+  const held = h(HELD[p.waits_for] || "The reason is not known.");
+  switch (p.state) {
+    case "unreadable": return '<span class="late">Its runs could not be read</span>';
+    case "running": return `Running now with ${h(list(run.models) || "a model that is not known")}`;
+    case "late": return `<span class="late">Late by ${plural(Math.max(1, Math.floor((now - Date.parse(p.next)) / 86400000)), "day")}.</span> ${held} Claude has been told.`;
+    case "waiting": return `Due. ${held}`;
+    case "never_run": return "It has not run yet";
+    case "no_words": return "Finished. Claude has not written down yet what came of it";
+    case "did_not_finish": return h(run.written && run.short || `Did not finish${run.why ? `: ${run.why}` : ""}`);
+    default: return high + h(run.short || "No result is written down");
+  }
+}
+function lastRun(run) {
+  const how = {running: "Running now", finished: "Finished", did_not_finish: `Did not finish${run.why ? `: ${run.why}` : ""}`}[run.status] || "Finished or not: not known";
+  return `${h(day(run.day))}, ${h(list(run.models) || "model not known")}. ${h(how)}.`;
+}
+function cost(run) {
+  const share = run.text_share ? `${h(run.text_share)} of all text of this round${run.agents ? `, ${plural(run.agents, "agent")}` : ""}. ` : run.agents ? `${plural(run.agents, "agent")}. ` : "";
+  const known = run.cost.filter(c => c.at_most_points !== null);
+  if (!known.length) return `${share}In points of the weekly allowance: not known for this run.`;
+  return `${share}At most ${h(list(known.map(c => `${plural(c.at_most_points, "point")} of a weekly allowance (${list(c.models) || "model not known"})`)))}. Other work on the same account is in it, helpers on other accounts are not.${
+    known.length < run.cost.length ? " For a part of the run it is not known." : ""}`;
+}
+function found(f) {
+  if (!f) return "";
+  const names = {reported: "reported", confirmed: "confirmed by a second agent", false_alarms: "false alarms", opened: "pull requests opened", merged: "merged"};
+  return h(stop(Object.entries(names).map(([key, name]) => `${f[key] ?? "not known:"} ${name}`).join(", ")));
+}
+function next(p) {
+  const models = p.next_models.length ? ` Model: ${h(p.side_by_side ? `${list(p.next_models)}, side by side` : p.next_models.length > 1 ? `${list(p.next_models, "or")}, chosen that day by free allowance` : p.next_models[0])}.` : "";
+  const when = p.next ? `${p.next_soon ? "From " : ""}${day(p.next)}${hasClock(p.next) ? `, ${clock(p.next)} UTC` : ""}${p.next_soon ? ", if there is room" : ""}` : p.next_words || "No date";
+  return `${h(stop(when))}${models}${p.then ? ` Then from ${h(day(p.then))} on.` : ""}`;
+}
+function prompt(p, now) {
+  const run = p.runs[0], dated = !p.next_soon && p.next;
+  const right = p.state === "running" ? "running" : p.next_soon ? list(p.next_models.map(briefModel)) : dated ? day(p.next, true) : {reason: "if needed", stopped: "stopped"}[p.when] || "open";
+  const agreed = p.agreed[0], earlier = p.runs.slice(1);
+  return `<details class="r" data-details-key="p-${h(p.id)}"><summary><span><strong>${h(p.name)}</strong><span class="s">${outcome(p, now)}</span></span><span class="d${dated ? " date" : ""}">${h(right)}</span></summary><div class="in"><p>${h(p.what)}</p><dl>${
+    row("What it brought", run && (run.written || run.text) ? h(run.text || run.short || "Nothing is written down.") : "")}${
+    row("Last run", p.state === "unreadable" ? "Could not be read. That says nothing about the run itself." : run ? lastRun(run) : "None yet.")}${
+    row("Findings", run ? found(run.findings) : "")}${row("Worth", run?.worth ? `${h(run.worth_words || {none: "None yet"}[run.worth] || run.worth[0].toUpperCase() + run.worth.slice(1))} (Claude’s judgement)` : "")}${
+    row("What it cost", run && run.status !== "running" ? cost(run) : "")}${row("Next", next(p))}${
+    row("Agreed", `${h(stop(p.rhythm))}${agreed ? ` Since ${h(day(agreed.day))}, ${h(agreed.why)}.` : ""}`)}${
+    row("Earlier runs", earlier.map(r => `${lastRun(r)} ${h(r.short ? stop(r.short) : "")}`).join("<br>") + (p.older_runs ? `<br>${plural(p.older_runs, "older run")} not shown.` : ""))}</dl></div></details>`;
+}
+function render(data, now = Date.now()) {
+  if (!data || !Array.isArray(data.prompts)) {
+    return '<p class="lead">The list cannot be read right now.</p><p>That says nothing about the runs themselves. Claude is told by an alarm.</p>';
+  }
+  const groups = [[], [], [], [], []];
+  for (const p of data.prompts) groups[p.next_soon || p.state === "running" ? 0 : p.next ? 1 : p.when === "reason" ? 3 : p.when === "stopped" ? 4 : 2].push(p);
+  const byNext = (a, b) => String(a.next || "").localeCompare(String(b.next || ""));
+  const section = (title, items, note = "") => items.length ? `<section class="g"><h3>${title}</h3>${note}${items.map(p => prompt(p, now)).join("")}</section>` : "";
+  const fold = (title, items) => items.length ? `<details class="g fold" data-details-key="${h(title)}"><summary><h3>${title}</h3><span>${items.length}</span></summary>${items.map(p => prompt(p, now)).join("")}</details>` : "";
+  const partly = data.sources.history === "partly" ? '<p class="age late">A part of the runs could not be read. It is marked below.</p>' : "";
+  return `<div class="cols"><div><h2 class="lead">${h(headline(data))}</h2>${age(data, now)}${partly}${forYou(data)}</div><div>${
+    section("Next, if there is room", groups[0], '<p class="note">On the right: the next model.</p>')}${section("On the calendar", groups[1].sort(byNext))}${
+    section("Not decided yet", groups[2])}${fold("Only with a reason", groups[3])}${fold("Not again", groups[4])}</div></div>`;
+}
+
+if (DATA) document.getElementById("prompts-content").innerHTML = render(DATA);
+else Machinery.createPanelRunner({panels: [{id: "prompts", label: "Regular prompts", urls: [URL_PROMPTS], render: data => render(data),
+  renderError: error => /HTTP 503$/.test(error?.message) ? render(null) : null}]}).start();  // 503: there is no usable calendar
+</script>
+</body>
+</html>

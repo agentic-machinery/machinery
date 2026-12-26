@@ -51,6 +51,7 @@
         Object.freeze({url: "/projects", label: "Projects", file: "projects.html"}),
         Object.freeze({url: "/pull-requests", label: "Pull requests", file: "pull-requests.html"}),
         Object.freeze({url: "/pages", label: "Page history", file: "pages.html"}),
+        Object.freeze({url: "/prompts", label: "Regular prompts", file: "prompts.html"}),
       ]),
     }),
     Object.freeze({

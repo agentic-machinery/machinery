@@ -1,0 +1,286 @@
+"""What the regular prompts did, for the owner: ``GET /api/state/prompts/v1`` and the page as one file (#3729).
+
+Both show ``view``: the calendar (``lu_machinery/regular_prompts.py``) joined with the kept runs and the owner's open
+decisions. It never holds a task name, a server, an account or the name of a private project. A value that is not
+known is null, and what could not be read is said in ``sources`` or in the state of the prompt.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import socket
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+
+from lu_machinery import regular_prompts as calendar
+from lu_machinery.api import page_history
+from lu_machinery.api.journal_router import owner_waits_reading
+from lu_machinery.api.monitor_context import MonitorContext, get_ctx
+from lu_machinery.api.runtime_router import local_body_read_refusal_response
+from lu_machinery.api.state_helpers import cache_get_or_compute, ctx_scoped_ttl_key
+from lu_machinery.dispatcher import placement
+from lu_machinery.fleet import quota_history
+from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
+
+router = APIRouter()
+
+SCHEMA_VERSION = "regular-prompts.v1"
+SURPRISE = "surprise-me"
+MAX_RUNS = 20  # not-a-parameter: the newest runs of a prompt in one answer; ``older_runs`` counts the rest
+CACHE_S = 30.0  # not-a-parameter: agreed age of one answer (#3729, point 8)
+MAX_BYTES = 256 * 1024  # not-a-parameter: structural bound of the answer, which is refused and never cut off silently
+# The names of accounts, also in a sentence: "claude:b", "account b", "b-sub".
+_ACCOUNT = re.compile(r"\b(?:claude|codex|agy|gemini|antigravity|grok)(?::[a-z0-9_]+)+|\baccounts? (?:[a-z]|kk|szb|(?:b-)?sub)\b|\bb-sub\b", re.I)
+_TASK = re.compile(r"(?<![\w-])(?:cto|prompt)-[a-z0-9-]*\d[a-z0-9-]*", re.I)  # one the calendar does not know, like a helper
+# The meter's name for a pool of the dispatcher, where the two differ.
+_SLOTS = {"gemini": "antigravity", "gemini:b": "agy:gemini:b",  # not-a-parameter: fixed names of two of our own records
+          "agy_claude": "agy:claude_gpt", "agy_claude:b": "agy:claude_gpt:b"}  # not-a-parameter: as above
+_JITTER = timedelta(minutes=5)  # not-a-parameter: the same reset is reported with small differences
+_NO_SAMPLES = timedelta(days=2)  # not-a-parameter: after it, no reading of the meter will come any more
+_ONE_WEEK: dict[tuple[str, str, str], bool] = {}  # pool, start and finish of a run: both in one weekly allowance?
+_ENDS = {"timeout": "out of time", "rate_limited": "out of allowance", "cancelled": "stopped by hand"}
+_FAMILY = {"gpt": "a GPT model", "claude": "a Claude model", "gemini": "a Gemini model"}
+
+
+def _names(document: Mapping[str, Any], models: list[Any]) -> list[str]:
+    known = document.get("model_names", {})
+    return list(dict.fromkeys(known.get(model) or _FAMILY.get(model) or str(model) for model in models if model))
+
+
+def _readings(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    allowance = row.get("allowance") or {}
+    start, finish = (str((allowance.get(side) or {}).get("at") or "") for side in ("start", "finish"))
+    return str(allowance.get("pool") or ""), start, finish
+
+
+def _compare_weeks(found: Mapping[str, Mapping[str, Mapping[str, Any]]], now: datetime) -> None:
+    """Whether the allowance of each run was renewed while it ran, from the hourly readings before and after it.
+
+    The balance alone cannot tell. An answer never changes, so each run is asked once."""
+    asked = {key for rows in found.values() for row in rows.values() if all(key := _readings(row)) and key not in _ONE_WEEK}
+    if not asked:
+        return
+    try:
+        samples = quota_history.load_since(quota_history.default_path(), min(calendar.moment(key[1]) for key in asked) - _NO_SAMPLES)
+    except OSError:
+        return
+    for key in asked:
+        pool, start, finish = key
+        known = [row for row in samples if row["slot"] == _SLOTS.get(pool, pool) and row["window"] == "weekly" and row["status"] == "known"]
+        before = [at for at, row in enumerate(known) if row["resets_at"] and row["source_observed_at"] <= start]
+        after = [at for at, row in enumerate(known) if row["resets_at"] and row["source_observed_at"] >= finish]
+        if before and after:
+            span = known[before[-1]:after[0] + 1]
+            ends = [calendar.moment(row["resets_at"]) for row in (span[0], span[-1])]
+            _ONE_WEEK[key] = abs(ends[1] - ends[0]) <= _JITTER and all(
+                later["used_percent"] > one["used_percent"] - 1 for one, later in pairwise(span))
+        elif now - calendar.moment(finish) > _NO_SAMPLES:
+            _ONE_WEEK[key] = False
+
+
+def _cost(document: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """What the account of each lead lost while it ran: an upper limit, since others use the account too.
+
+    Not known without both readings, or unless both are proven to be of the same weekly allowance."""
+    costs = []
+    for row in rows:
+        allowance = row.get("allowance") or {}
+        start, finish = ((allowance.get(side) or {}).get("remaining_pct") for side in ("start", "finish"))
+        lost = None if start is None or finish is None or not _ONE_WEEK.get(_readings(row)) else round((start - finish) * 10, 6)
+        costs.append({"models": _names(document, [row.get("model")]),
+                      "at_most_points": math.ceil(lost) / 10 if lost is not None and lost >= 0 else None})
+    return costs
+
+
+def _run(document: Mapping[str, Any], prompt: Mapping[str, Any], key: str, note: Mapping[str, Any],
+         rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """One run: what its tasks show, and what the coordinator wrote after reading the report."""
+    rows = sorted(rows, key=lambda row: str(row.get("started_at") or ""))
+    ends = [str(row.get("finished_at") or "") for row in rows]
+    running = any(calendar.is_live(row) for row in rows)
+    # A later try decides; tasks that ran beside it are the same try.
+    last = [row for row in rows if row is rows[-1] or str(row.get("finished_at") or "") > str(rows[-1].get("started_at") or "")]
+    well = any(calendar.ended_well(prompt, row.get("status")) for row in last)
+    # A note is about the tries that had ended when it was written; a later try makes all of it old.
+    ended = [calendar.moment(end) for end in ends if end]
+    current = bool(note.get("written_at")) and not running and all(calendar.moment(note["written_at"]) >= end for end in ended)
+    status = "running" if running else (note.get("status") if current else None) or (
+        None if not rows else "finished" if well else "did_not_finish")
+    return {
+        "run": key, "day": note.get("day") or str(rows[0].get("started_at") or key)[:10] if rows else note.get("day"),
+        "status": status, "why": _ENDS.get(str(rows[-1].get("status"))) if rows and status == "did_not_finish" else None,
+        "models": _names(document, [row.get("model") for row in rows if row.get("model")] or note.get("models", [])),
+        "started_at": rows[-1].get("started_at") if rows else None, "finished_at": max(ends) if rows and all(ends) else None,
+        "written": current, **{name: note.get(name) if current else None
+                               for name in ("short", "text", "worth", "worth_words", "agents", "text_share", "findings")},
+        "cost": _cost(document, rows),
+    }
+
+
+def _runs(document: Mapping[str, Any], prompt: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The runs that began, newest first. A note alone counts once it names a task or a result."""
+    notes = {note["run"]: note for note in prompt.get("runs", ()) if note.get("tasks") or note.get("written_at")}
+    by_run: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows.values():
+        by_run.setdefault(row["run"], []).append(row)
+    every = {note["run"]: note for note in prompt.get("runs", ())}
+    runs = [_run(document, prompt, key, every.get(key, {}), by_run.get(key, [])) for key in {*notes, *by_run}]
+    return sorted(runs, key=lambda run: (run["status"] == "running", str(run["started_at"] or run["day"])), reverse=True)
+
+
+def _prompt(document: Mapping[str, Any], prompt: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]] | None,
+            waiting: list[dict[str, Any]], held: Mapping[str, str], now: datetime) -> dict[str, Any]:
+    runs = _runs(document, prompt, rows or {})
+    listed = [entry for entry in document["list"] if entry["prompt"] == prompt["id"] and entry["task"] not in (rows or {})]
+    mine = [entry for entry in waiting if entry["prompt"] == prompt["id"]]
+    if mine:
+        following = min(entry["since"] for entry in mine).isoformat()
+    elif listed:
+        following = min(entry["not_before"] for entry in listed)
+    else:
+        following = calendar.dates(prompt, now.date())[1].isoformat() if prompt["when"] == "date" else None
+    if listed:
+        models = [entry["args"][entry["args"].index("--model") + 1] for entry in listed if "--model" in entry["args"]]
+    else:
+        models = [document["models"][name] for name in calendar.next_families(prompt, rows or {})] if prompt["when"] == "date" else []
+    late = any(now - entry["since"] > calendar.patience(prompt) for entry in mine)
+    newest = runs[0] if runs else None
+    state = ("unreadable" if rows is None else "running" if newest and newest["status"] == "running" else "late" if late
+             else "waiting" if mine else "never_run" if newest is None
+             else "did_not_finish" if newest["status"] == "did_not_finish" else "ok" if newest["written"] else "no_words")
+    return {
+        "id": prompt["id"], "name": prompt["name"], "what": prompt.get("what"), "rhythm": prompt["rhythm"], "when": prompt["when"],
+        "state": state, "next": following, "next_words": prompt.get("next_words"), "next_soon": bool(mine or listed),
+        "then": calendar.dates(prompt, now.date())[1].isoformat() if prompt["when"] == "date" and (mine or listed) else None,
+        "next_models": _names(document, models), "side_by_side": len(listed) > 1,
+        "waits_for": next((entry["blocked"] or held.get(entry["task"], "no_turn_yet") for entry in mine), None),
+        "agreed": [{"day": str(item["at"])[:10], "why": item["why"], "rhythm": (item.get("after") or {}).get("rhythm")}
+                   for item in reversed(prompt.get("agreed", []))],
+        "runs": runs[:MAX_RUNS], "older_runs": max(0, len(runs) - MAX_RUNS),
+    }
+
+
+def _surprises(document: Mapping[str, Any], prompt: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]] | None,
+               links: bool) -> dict[str, Any]:
+    """Each surprise that began, and those that are ordered. A private project keeps its name, title and link."""
+    notes = {note["run"]: note for note in prompt.get("runs", ())}
+    shown = []
+    for run in _runs(document, prompt, rows or {}):
+        note = notes.get(run["run"], {})
+        private, reported = note.get("private") is True, run["written"]
+        shown.append({
+            "reported": reported, "title": note.get("title") if reported and not private else None, "lang": note.get("lang", "en"), "day": run["day"], "models": run["models"],
+            "project": None if private else note.get("project"), "private": private, "status": run["status"], "verdict": note.get("verdict") if reported else None,
+            "link": note.get("link") if links and reported and not private and str(note.get("link")).startswith("https://") else None})
+    ordered = [notes.get(entry["run"], {}) for entry in document["list"] if entry["prompt"] == prompt["id"] and entry["task"] not in (rows or {})]
+    return {"readable": rows is not None, "shown": shown, "ordered": {
+        "projects": [note["project"] for note in ordered if note.get("project") and not note.get("private")],
+        "private": sum(note.get("private") is True for note in ordered)}}
+
+
+def _waits(document: Mapping[str, Any], reading: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """The owner's open decisions that block a ticket of the prompts; None when the list could not be read."""
+    try:
+        load_fleet_repos()  # without it the reading has no ticket numbers, and "none" would be a guess
+    except FleetRepoError:
+        return None
+    if reading.get("availability") != "available":
+        return None
+    tickets = {prompt["issue"] for prompt in document["prompts"] if prompt.get("issue")}
+    return [{"what": item["what"], "since": item["since"]} for item in reading["items"]
+            if any(ref["repo"] == "machinery" and ref["number"] in tickets for ref in item["blocks"]["public"])]
+
+
+def view(batch_state: Path, now: datetime, *, waits: Callable[[], Mapping[str, Any]] = owner_waits_reading,
+         links: bool = False) -> dict[str, Any]:
+    """Everything on the page; ``calendar.CalendarError`` when there is no calendar to show. ``links`` only for the file
+    that goes to the owner's private page, because the address of a surprise is private."""
+    document = calendar.read(batch_state)
+    found, unreadable = calendar.facts(batch_state, document, now)
+    _compare_weeks(found, now)
+    waiting, (seen, held) = calendar.due(document, found, unreadable, now), calendar.starter(batch_state)
+    prompts = [_prompt(document, prompt, found.get(prompt["id"]), waiting, held, now)
+               for prompt in document["prompts"] if prompt["id"] != SURPRISE]
+    surprise = next((prompt for prompt in document["prompts"] if prompt["id"] == SURPRISE), None)
+    surprises = _surprises(document, surprise, found.get(SURPRISE), links) if surprise else None
+    decisions = _waits(document, waits())
+    day = max((str(prompt["runs"][0]["day"]) for prompt in prompts if prompt["runs"]), default=None)
+    unread = any(prompt["state"] == "unreadable" for prompt in prompts)
+    worth = [next((run["worth"] for run in prompt["runs"] if run["worth"]), None) for prompt in prompts]
+    answer: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION, "as_of": now.astimezone(UTC).isoformat(timespec="seconds"),
+        "sources": {"history": "partly" if unreadable else "ok", "waits": "unreadable" if decisions is None else "ok",
+                    "starter_seen": seen.isoformat(timespec="seconds") if seen else None},
+        "headline": {"day": day, "started": sum(any(run["day"] == day for run in prompt["runs"]) for prompt in prompts) if day else None if unread else 0,
+                     "of": len(prompts), "high_worth": worth.count("high")},
+        "waits": decisions, "prompts": prompts, "surprises": surprises,
+    }
+    cleaned: dict[str, Any] = _clean(answer, _names_to_hide(document, found))
+    return cleaned
+
+
+def _names_to_hide(document: Mapping[str, Any], found: Mapping[str, Mapping[str, Any]]) -> list[tuple[re.Pattern[str], str]]:
+    """What a sentence written by hand may not show, and the words that stand there instead."""
+    try:
+        servers = placement.PlacementConfiguration.load().servers
+    except placement.PlacementError as exc:  # without the names nobody can tell whether a text has one
+        raise calendar.CalendarError("server_names_unreadable") from exc
+    notes = [note for prompt in document["prompts"] for note in prompt.get("runs", ())]
+    names = {str(note[key]): "a private project" for note in notes if note.get("private") is True for key in ("project", "title") if note.get(key)}
+    names |= {str(note["link"]).partition("://")[2] or str(note["link"]): "a link" for note in notes if note.get("link")}
+    names |= dict.fromkeys([*(task for note in notes for task in note.get("tasks", ())), *(task for rows in found.values() for task in rows),
+                            *(entry["task"] for entry in document["list"])], "a run")
+    hosts = {socket.gethostname(), *servers, *(entry.host_key_alias for entry in servers.values())} - {""}
+    return [(re.compile(r"https?://\S+", re.I), "a link"),
+            *((re.compile(re.escape(name), re.I), instead) for name, instead in sorted(names.items(), key=lambda item: -len(item[0]))),
+            *((re.compile(rf"(?<![\w-]){re.escape(host)}(?![\w-])", re.I), "a server") for host in sorted(hosts, key=len, reverse=True)),
+            (_TASK, "a run"), (_ACCOUNT, "an account")]
+
+
+def _clean(value: Any, hidden: list[tuple[re.Pattern[str], str]]) -> Any:
+    """The answer with every text cleaned; only the field ``link``, which ``view`` fills for the one file, keeps an address."""
+    if isinstance(value, dict):
+        return {key: item if key == "link" else _clean(item, hidden) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clean(item, hidden) for item in value]
+    if not isinstance(value, str):
+        return value
+    for pattern, instead in hidden:
+        value = pattern.sub(instead, value)
+    return page_history.clean_text(value)[0] or "[removed]"
+
+
+@router.get("/prompts/v1")
+def get_prompts(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """What each regular prompt did, what it brought and when it runs next; nothing here names a task."""
+    if (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
+    headers = {"Cache-Control": "no-store"}
+    try:
+        answer = cache_get_or_compute(ctx_scoped_ttl_key(ctx, "prompts", "v1"), CACHE_S,
+                                      lambda: view(ctx.roots.batch_state_dir, datetime.now(UTC)))
+    except calendar.CalendarError as exc:
+        return JSONResponse({"detail": "The calendar of the prompts cannot be read.", "reason": exc.code}, 503,
+                            {**headers, "Retry-After": str(int(CACHE_S))})
+    if len(json.dumps(answer, ensure_ascii=False).encode()) > MAX_BYTES:
+        return JSONResponse({"detail": "The answer is too large.", "reason": "too_large"}, 500, headers)
+    return JSONResponse(answer, headers=headers)
+
+
+def export_page(template: str, answer: Mapping[str, Any] | None) -> str:
+    """The Monitor page as one file with today's data in it: no shared script or style, no request to any server."""
+    head, rest = template.split("<!-- monitor only -->", 1)
+    parts = [head, *(part.split("<!-- /monitor only -->", 1)[1] for part in rest.split("<!-- monitor only -->"))]
+    data = json.dumps(answer or {"unreadable": True}, ensure_ascii=False).replace("<", "\\u003c")
+    page = "".join(parts)
+    if page.count("/*data*/null") != 1 or "<script src" in page or "<link rel=\"stylesheet\"" in page:
+        raise ValueError("the template has no place for the data, or still needs a file from the Monitor")
+    return page.replace("/*data*/null", data)
