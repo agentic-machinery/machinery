@@ -911,6 +911,9 @@ class _WorkerWatcher:
                     if fp != (info.st_ino, info.st_mtime_ns, info.st_size):
                         return None
             return changed
+        except FileNotFoundError:
+            # A watched run can move into the archive between poll and stat.
+            return None
         except OSError:
             self._stop_watch()
             return None
@@ -951,6 +954,7 @@ class _WorkerWatcher:
         seat_records: list[tuple[str, tuple[int, int, int], dict[str, Any]]] = []
         next_settled: dict[str, tuple[int, int, int]] = {}
         present_files: set[str] = set()
+        linked = False
         try:
             with os.scandir(self._tasks_dir) as entries:
                 for entry in entries:
@@ -972,7 +976,7 @@ class _WorkerWatcher:
                     except OSError as exc:
                         raise WorkerWatcherError("task_store_io_error") from exc
                     if stat.S_ISLNK(lst.st_mode):
-                        self._stop_watch()  # Target writes can originate outside this directory.
+                        linked = True  # Target writes can originate outside this directory.
                         try:
                             st = os.stat(entry.path)
                         except FileNotFoundError as exc:
@@ -985,7 +989,7 @@ class _WorkerWatcher:
                     if not stat.S_ISREG(st.st_mode):
                         raise WorkerWatcherError("task_record_corrupt")
                     if st.st_nlink != 1:
-                        self._stop_watch()
+                        linked = True
                     present_files.add(name)
                     fp = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
                     stem = name[:-5]
@@ -1007,7 +1011,9 @@ class _WorkerWatcher:
             raise WorkerWatcherError("task_store_missing") from exc
         except OSError as exc:
             raise WorkerWatcherError("task_store_io_error") from exc
-        self._scanned_dir = (dir_stat.st_mtime_ns, dir_stat.st_ctime_ns)
+        # Exclusive publication briefly links the staged file. Require a full
+        # pass while links exist, then allow reuse after a clean scan.
+        self._scanned_dir = None if linked else (dir_stat.st_mtime_ns, dir_stat.st_ctime_ns)
         return seat_records, next_settled, present_files
 
     @staticmethod
@@ -1276,7 +1282,7 @@ class _WorkerWatcher:
             self._settled_fingerprints = next_settled
             if changed or check_history:
                 self._save_persisted(set(hot_by_key), present_files, history_only=not changed)
-            if can_reuse:
+            if can_reuse and self._scanned_dir is not None:
                 self._active_files = {name: fp for key, (name, fp, _) in hot_by_key.items() if key in self._watched}
                 self._full_scan_due = monotonic() + 60.0 if changed_files is None else deadline
             return [

@@ -1495,6 +1495,33 @@ def test_quiet_watcher_skips_record_stats_but_not_in_place_relaunch_or_damage(
         watcher.poll_ended()
 
 
+def test_temporary_publish_link_does_not_disable_quiet_polls_for_rest_of_wait(
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plane, tasks, _ = isolated_env
+    state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
+    watcher = seat_wait._WorkerWatcher(tasks, state_path=state)
+    staged = _write_task(tasks, "worker").rename(tasks / ".worker.tmp")
+    (tasks / "worker.json").hardlink_to(staged)
+    assert watcher.poll_ended() == []
+    staged.unlink()
+    assert watcher.poll_ended() == []
+    scans = 0
+    scan = watcher._scan_hot
+
+    def count_scan(**kwargs: Any) -> Any:
+        nonlocal scans
+        scans += 1
+        return scan(**kwargs)
+
+    monkeypatch.setattr(watcher, "_scan_hot", count_scan)
+    assert watcher.poll_ended() == []
+    assert scans == 0
+    _write_task(tasks, "worker", status="done")
+    assert watcher.poll_ended() == [{"task_id": "worker", "run_nonce": "a" * 32, "status": "done"}]
+
+
 def test_fingerprint_only_updates_do_not_lose_report_history_eviction(
     isolated_env: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
