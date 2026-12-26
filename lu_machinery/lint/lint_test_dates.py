@@ -754,9 +754,19 @@ def _python_tests(root: Path) -> tuple[list[str], list[str]]:
 def collect(root: Path) -> tuple[list[DateFinding], list[str]]:
     """Census Python tests under ``root`` for unpatched absolute window date literals."""
 
+    findings, fatal, _ = _collect(root, None)
+    return findings, fatal
+
+
+def _collect(root: Path, files: Sequence[str] | None) -> tuple[list[DateFinding], list[str], set[str]]:
     paths, fatal = _python_tests(root)
+    # Exempt only *present* unselected tests. Deleted and renamed paths
+    # must still compare stale, even if an untracked copy remains on disk.
+    unchanged = set(paths).difference(files) if files is not None else set()
     findings: list[DateFinding] = []
     for rel in paths:
+        if rel in unchanged:
+            continue
         try:
             source = (root / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
@@ -767,7 +777,7 @@ def collect(root: Path) -> tuple[list[DateFinding], list[str]]:
             fatal.append(error)
             continue
         findings.extend(found)
-    return findings, fatal
+    return findings, fatal, unchanged
 
 
 def _entries_from_rows(rows: object, where: str) -> list[DateFinding]:
@@ -953,6 +963,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Fail when a Python test passes a hardcoded absolute date-time literal into a\n"
             "relative/sliding-window parameter (since, until, age, window, deployed_at, cutoff)\n"
             "without pinning the wall clock."
+            "\nRun in CI or before committing tests. Baseline writes always read the full tree."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -961,6 +972,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "  .venv/bin/python -m lu_machinery.lint.lint_test_dates --write-baseline\n"
             "  .venv/bin/python -m lu_machinery.lint.lint_test_dates --write-baseline --allow-initial-write\n"
             "\n"
+            "Outputs: pass on stdout or violations on stderr. Only --write-baseline writes JSON.\n"
+            "Related: lu_machinery.lint.lint_test_waits and test_dates_baseline.json.\n"
             "Exit codes:\n"
             "  0  the census matches the baseline, or the baseline was written\n"
             "  1  a new site, a stale row, baseline growth, or an unreadable tree\n"
@@ -987,6 +1000,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--allow-initial-write",
         action="store_true",
         help="Allow creating a new baseline or writing an unpruned initial freeze.",
+    )
+    parser.add_argument(
+        "--files", nargs="*", metavar="PATH",
+        help="Limit checks to listed tests (e.g. tests/test_example.py) and missing rows. "
+             "Omit for a full scan. Rule changes and baseline writes always scan all tests.",
     )
     args = parser.parse_args(argv)
     try:
@@ -1018,12 +1036,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_baseline(baseline, findings)
             print(f"Wrote {len(findings)} test-date sites")
             return 0
-        current, fatal = collect(root)
+        files = args.files
+        if files is not None and any(not name.startswith("tests/") for name in files):
+            files = None  # The hook also passes changed rules, config and baseline.
+        current, fatal, unchanged = _collect(root, files)
         if fatal:
             print("\n".join(fatal), file=sys.stderr)
             return 1
         entries = load_entries(baseline)
-        violations = compare(current, entries)
+        violations = compare(current, (item for item in entries if item.path not in unchanged))
         violations.extend(shrink_violations(root, baseline, entries))
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
         print(f"test date lint could not run: {exc}", file=sys.stderr)
@@ -1031,7 +1052,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if violations:
         print("\n".join(violations), file=sys.stderr)
         return 1
-    print(f"OK: test date lint matches the baseline ({len(current)} frozen)")
+    print(f"OK: test date lint matches the baseline ({len(entries)} frozen)")
     return 0
 
 
