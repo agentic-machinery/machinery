@@ -875,6 +875,50 @@ def test_an_override_never_starts_a_job_twice(waiting, tmp_path):
     assert isinstance(_submit("now", "--pace-override", "operator order", meter="codex:b", keeps_line=False), queue.Submission)
 
 
+@pytest.mark.parametrize("release", ["open", "stale"])
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_a_pinned_account_that_is_still_ahead_skips_dispatch_but_a_stale_reading_cannot_hold_it(
+        waiting, monkeypatch, tmp_path, release, mode):
+    """The waiter launches a dispatcher for a closed line, or relies on the ticket after the reading changes."""
+    from lu_machinery.dispatcher import pool_selector
+
+    start = datetime.now(UTC) - timedelta(hours=42)
+    row = {"status": "cool", "used_pct": 40.0, "window_started_at": start.isoformat(),
+           "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset"}
+    budget = {"generated_at": store.now(), "pools": {"codex:b": row}}
+    decision = adm.evaluate(mode, tmp_path / "admission", meter="codex:b", keeps_line=True, meter_budget=budget)
+    refusal = host_admission.Refused("ahead", 3, admission_record=decision.to_record(),
+                                    refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
+    ticket = _submit("line", "--codex-account", "b", account="b", mode=mode, refusal=refusal).ticket
+    ticks = []
+
+    def tick(seconds):
+        ticks.append(seconds)
+        assert len(ticks) <= 2
+        if len(ticks) == 2:
+            if release == "open":
+                row["used_pct"] = 20.0
+            else:
+                budget["generated_at"] = start.isoformat()
+
+    def attempt(*_args):
+        assert len(ticks) == 2
+        return subprocess.CompletedProcess([], 2, b"", b"refused")
+
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, 0, ticket)
+
+
+def test_the_five_minute_sleep_does_not_miss_an_imminent_line_opening(waiting, monkeypatch):
+    """An account that catches up in seconds used to miss its opportunity for another five minutes."""
+    pauses = []
+    monkeypatch.setattr(queue.time, "sleep", pauses.append)
+    queue._pause({"line": {"starts_at": (datetime.now(UTC) + timedelta(seconds=10)).isoformat()}})
+    assert 0 < pauses[0] <= 30
+
+
 def test_a_start_that_waits_for_the_line_looks_again_only_every_few_minutes(waiting, monkeypatch, tmp_path):
     """Defect class: a wait of many hours runs every check of the whole dispatch every few seconds."""
     line = _submit("line", brief=b"1", refusal=_ahead_of_line(tmp_path)).ticket
@@ -951,6 +995,110 @@ def test_a_writer_that_lacks_a_slot_on_main_still_holds_the_peer_it_waits_for(wa
     _submit("writer", brief=b"1", refusal=_refusal("write_workers"), decision=_placed("main", "peer"))
     assert isinstance(_submit("on-main", brief=b"2", mode="read-only", decision=_placed("main")), queue.Submission)
     assert _submit("on-peer", brief=b"3", mode="read-only", decision=_placed("peer")).ticket["limits"] == ["queue_order"]
+
+
+@pytest.mark.parametrize("release", ["room", "unknown", "unreadable", "disk", "unknown_disk"])
+def test_a_full_host_avoids_dispatch_until_room_or_a_reading_needs_the_full_check(waiting, monkeypatch, release):
+    """A waiter burns a dispatch per tick, or hides a hard refusal or an unknown reading behind an old load."""
+    ticket = _submit("first", "--server", "main", refusal=_refusal()).ticket
+    busy = adm.HostProbe(64 * 1024**3, 2.0, 1, True)
+    ticks = []
+
+    def tick(seconds):
+        ticks.append(seconds)
+        assert len(ticks) <= 2
+        if len(ticks) == 2:
+            if release == "disk":
+                monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=99, free_bytes=1))
+            elif release == "unknown_disk":
+                monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(skipped="unreadable"))
+            elif release == "unreadable":
+                monkeypatch.setattr(adm, "probe_host", _once([], adm.probe_host))
+            else:
+                monkeypatch.setattr(adm, "probe_host", lambda: replace(busy, load1=None if release == "unknown" else 0.0))
+
+    def attempt(*_args):
+        assert len(ticks) == 2
+        if release == "room":
+            _hold("first", ticket["run_nonce"])
+            _worker_starts("first")
+            return subprocess.CompletedProcess([], 0, b"", b"")
+        return subprocess.CompletedProcess([], 4, b"", b"final refusal")
+
+    monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=1, free_bytes=99))
+    monkeypatch.setattr(adm, "probe_host", lambda: busy)
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+    assert max(ticks) <= 30
+    assert store.read("first")["status"] == ("running" if release == "room" else "failed")
+
+
+@pytest.mark.parametrize("limit", ["host_memory", "write_workers", "memory_pressure"])
+def test_a_waiter_skips_full_tries_only_until_its_limit_clears(waiting, monkeypatch, limit):
+    """A memory or writer limit runs a full try per pause or leaves a free slot idle."""
+    monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=1, free_bytes=99))
+    ticket = _submit("job", "--server", "main", refusal=_refusal(limit)).ticket
+    ticks = []
+
+    def tick(seconds):
+        ticks.append(seconds)
+        assert len(ticks) <= 2
+        if limit == "write_workers":
+            monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", str(len(ticks) - 1))
+        elif limit == "host_memory":
+            memory = 1 if len(ticks) == 1 else 64
+            monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(memory * 1024**3, 0, 1, True))
+        elif len(ticks) == 1:
+            sample = replace(adm.probe_memory_pressure(), avg10=95.0)
+            monkeypatch.setattr(adm, "probe_memory_pressure", lambda: sample)
+        else:
+            monkeypatch.setattr(adm, "probe_memory_pressure", lambda: adm.MemoryPressureSample(error="stale"))
+
+    def attempt(*_args):
+        assert len(ticks) == 2
+        return subprocess.CompletedProcess([], 2, b"", b"refused")
+
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, 0, ticket)
+
+
+@pytest.mark.parametrize("opens", ["peer", "refused"])
+def test_an_automatic_second_start_uses_new_room_or_a_permanently_refused_firsts_place(waiting, monkeypatch, opens):
+    """The second runs every tick behind the first, or misses a new peer or the end of the first's wait."""
+    first = _submit("first", brief=b"1", refusal=_refusal()).ticket
+    second = _submit("second", brief=b"2", refusal=_refusal()).ticket
+    peers = {}
+    settings = placement.PlacementConfiguration(placement.PlacementSettings(enabled=True), servers=peers)
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: settings)
+    ticks = []
+
+    def tick(seconds):
+        ticks.append(seconds)
+        assert len(ticks) <= 2
+        if len(ticks) == 2:
+            if opens == "peer":
+                peers["new"] = SimpleNamespace(weight="normal", classes=("codex:workspace-write",))
+            else:
+                with pytest.raises(host_admission.Refused):
+                    _retry(monkeypatch, first, _refusal("disk", reason=store.RefusalReason.DISK_PRESSURE))
+                with queue._locked():
+                    assert queue._settle(queue._held(first), "disk full")
+
+    def attempt(*_args):
+        assert len(ticks) == 2
+        decision = _placed("new") if opens == "peer" else None
+        assert isinstance(_retry(monkeypatch, second, decision=decision), queue.Submission)
+        _worker_starts("second")
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, 1, second)
+    assert store.read("second")["status"] == "running" and max(ticks) <= 30
+    if opens == "refused":
+        assert store.read("first")["status"] == "failed"
 
 
 def test_the_waiting_process_tries_only_in_its_turn(waiting, monkeypatch):

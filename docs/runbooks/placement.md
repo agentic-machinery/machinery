@@ -524,14 +524,24 @@ pools, Cursor).
 
 `dispatch status` shows `line` while a start is queued: the account (`meter`), `used_pct`, `line_pct` and `starts_at`. The
 time holds if nothing more is spent meanwhile. The Fleet page shows the same. Such a start looks again every five
-minutes. To start a waiting job now, cancel it and dispatch it again with `--pace-override`.
+minutes or at the predicted opening, whichever comes first, subject to the normal retry interval. To start a waiting
+job now, cancel it and dispatch it again with `--pace-override`.
 
 ### Behind the queue
 
 One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
 under the task store holds neither the brief nor any environment value. The process pauses
 between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
-does not change that pause. A start pinned to one server is tried only while it is first in line there.
+does not change that pause. With the packaged settings a waiter checks for host capacity every 30 seconds.
+
+Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
+placement settings so a newly available peer can take the job. A peer with no earlier start needs a full placement
+check. On main, the waiter can skip a try while load, available memory, memory pressure or a fixed writer cap still
+blocks the start. A full disk goes to dispatch for a final refusal. A pinned account can also wait for an earlier
+turn or a fresh reading that still holds it. Dispatch chooses an unpinned account again.
+
+These checks only postpone a try. They leave the ticket and its try count alone. An unknown reading falls back to
+dispatch. Each full try still runs placement and admission, including the final order check under the queue lock.
 
 A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
 
