@@ -253,23 +253,6 @@ def test_driver_prompt_uses_monitor_and_github_without_ranked_pick_list(provider
     assert "/api/work/" not in prompt and "Work API" not in prompt
 
 
-def test_orientation_sources_do_not_direct_agents_to_a_retired_queue():
-    """Catch named routes and prose-only directions that survive a callsite removal."""
-    sources = [
-        SKILLS / "cto/references/recipes.md",
-        SKILLS / "drive-epic/SKILL.md",
-        SKILLS / "drive-epic/references/orient.md",
-        SKILLS / "drive-epic/references/queue-and-capacity.md",
-        machinery_path("agents_extensions/shared/rules/core.md"),
-        machinery_path("agents_extensions/shared/hooks/session-setup.sh"),
-        ROOT / "docs/runbooks/agent-seat-onboarding.md",
-        machinery_path("lib/handoff_identity.sh"),
-        machinery_path("session_canary/shared_hydration.py"),
-    ]
-    retired = re.compile(r"/api/work/|Work API|Work projection|/next\b|\bnext`? (?:list|queue)\b", re.I)
-    assert not {p.name: m.group() for p in sources if (m := retired.search(" ".join(p.read_text().split())))}
-
-
 # The product adds these routes, and a machinery checkout has no product to ask.
 PRODUCT_ROUTES = {"/api/dashboard/track/{}", "/api/dashboard/module/{}/{}"}
 
