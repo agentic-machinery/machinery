@@ -974,6 +974,59 @@ def _write_coordinator(tasks_fn, *, task_id=COORD_TASK, nonce=COORD_NONCE, statu
     return tasks_fn(task_id, status=status, server=server, **base)
 
 
+@pytest.mark.parametrize("verb", ["review-resolve", "turn-review-resolve"])
+def test_resolution_skips_a_lost_reader_but_serves_a_full_pipe(tasks, tmp_path, monkeypatch, verb):
+    """A disconnected peer wastes a selection, or backpressure or request EOF loses a live peer's answer."""
+    import fcntl
+    from contextlib import redirect_stdout
+
+    from lu_machinery.dispatcher import agy_sandbox, git
+    from lu_machinery.orchestration import fleet_repos, pr_ownership
+    from lu_machinery.review import closeout_cli
+
+    repo, head = "example/machinery", "b" * 40
+    if verb == "review-resolve":
+        tasks(TASK, run_nonce=COORD_NONCE, repo="machinery", repository=repo,
+              worktree_branch="feature", model="gpt-6.2-sol")
+        # Older writers leave the author and policy to the authority.
+        request = {"task": TASK}
+    else:
+        _write_coordinator(tasks)
+        request = {"task": COORD_TASK, "author_model": "gpt-6.2-sol", "profile": "infra",
+                   "domain": "infra", "risk": "critical"}
+    raw = json.dumps(dict(request, verb=verb, nonce=COORD_NONCE, repo="machinery", pr=17, head=head))
+    monkeypatch.setattr(peer_relay, "_configure_authority_host_context", lambda code: None)
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=repo))
+    monkeypatch.setattr(agy_sandbox, "public_repository", lambda slug: slug == repo)
+    receipt = tmp_path / "tasks" / f"{request['task']}.artifacts" / "peer-review.jsonl"
+
+    def pr(*args, **kwargs):
+        if disconnect:
+            reader.close()  # after capture began, before the final head check
+        return {"number": 17, "headRefOid": head, "headRefName": "feature", "state": "OPEN", "isCrossRepository": False}
+
+    def resolve(*args):
+        assert not reader.closed, "started reviewer selection after the response pipe lost its reader"
+        assert reader.read() == padding  # the client resumes reading during selection
+        return 0, {"selected": {"name": "reviewer"}}
+
+    monkeypatch.setattr(pr_ownership, "_gh_pr", pr)
+    monkeypatch.setattr(closeout_cli, "resolve_placed_pr", resolve)
+    for disconnect in (False, True):
+        rfd, wfd = os.pipe2(os.O_NONBLOCK)
+        with os.fdopen(rfd, "rb") as reader, os.fdopen(wfd, "w") as writer, redirect_stdout(writer):
+            padding = b"x" * fcntl.fcntl(wfd, fcntl.F_GETPIPE_SZ)
+            assert os.write(wfd, padding) == len(padding)
+            code = peer_relay.serve(PEER, raw, io.BytesIO())
+            writer.flush()
+            if disconnect:
+                assert code == peer_relay.EXIT_REFUSED
+            else:
+                assert code == 0 and json.loads(reader.read())["selected"]["name"] == "reviewer"
+    assert [(row["verb"], row["head"]) for row in map(json.loads, receipt.read_text().splitlines())] == [(verb, head)] * 2
+
+
 def _coordinator_requests():
     return [
         (
