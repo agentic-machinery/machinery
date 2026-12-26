@@ -2155,6 +2155,111 @@ assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
+_PAGE_REQUESTS_SCRIPT = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+
+// Every request stays open until the case answers it. An abort is ignored: a reply may already be on its way.
+const open = [], els = {}, paints = [];
+globalThis.document = {
+  getElementById(id) {
+    if (id === 'telemetry-host' || id === 'telemetry-project') return null;
+    if (!els[id]) els[id] = {textContent: '', value: '', set innerHTML(v) { this.html = v; paints.push(`${id} ${v}`); }, get innerHTML() { return this.html || ''; }};
+    return els[id];
+  },
+  querySelectorAll() { return []; },
+};
+globalThis.fetch = url => new Promise(resolve => open.push({url: String(url), resolve}));
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const pending = part => open.filter(r => r.url.includes(part));
+async function answer(part, result) {
+  const at = open.findIndex(r => r.url.includes(part));
+  assert.notEqual(at, -1, `no open request for ${part}: ${open.map(r => r.url)}`);
+  const [request] = open.splice(at, 1);
+  request.resolve({ok: true, status: 200, text: async () => JSON.stringify({caller_scope: 'trusted', denominators: {events_considered: 1, log_complete: true}, result})});
+  await settle();
+}
+const tasks = id => ({tasks: [{task_id: id, stages: {run: 'ok'}}], host_ids: [], total_tasks: 1});
+const errors = code => ({failures_by_stage: {run: 1}, failures_by_code: {[code]: 1}, failures: [], failures_total: 1});
+const ui = new Function('Machinery', body + '\nreturn {state, loadWindow, loadFilteredErrors, loadSelectedTask, loadProcessReport};')(M);
+
+const cases = {
+  async hanging_source() {
+    ui.loadWindow(); await settle();
+    await answer('/tasks', tasks('t-shown'));
+    assert.match(els['tasks-content'].innerHTML, /t-shown/, 'open requests: ' + open.map(r => r.url));
+    await answer('/errors', errors('shown-code'));
+    assert.match(els['errors-content'].innerHTML, /shown-code/);
+    assert.equal(pending('/capacity').length, 1, 'capacity still hangs');
+  },
+  async hanging_report() {
+    ui.loadProcessReport(); await settle();
+    ui.loadSelectedTask('t-clicked'); await settle();
+    assert.equal(pending('/process-report').length, 1);
+    assert.equal(pending('/trace/t-clicked').length, 1, 'the click waits for the report');
+  },
+  async live_scans() {
+    for (const [hours, hostId] of [[336, ''], [24, 'host-a']]) {
+      open.length = 0;
+      Object.assign(ui.state, {hours, hostId});
+      ui.loadWindow(); await settle();
+      for (const [part, result] of [['/errors', errors('c')], ['/capacity', {state: 'unknown'}], ['/tasks', tasks('t')]]) {
+        const scans = open.filter(r => !r.url.includes('/servers')).map(r => r.url);
+        assert.equal(scans.length, 1, `scans at once for ${hours} h ${hostId}: ${scans}`);
+        assert.equal(pending('/servers').length, 1, 'the servers never wait for a scan');
+        await answer(part, result);
+      }
+    }
+  },
+  async late_reply() {
+    ui.loadWindow(); await settle();
+    const old = open.splice(0);
+    ui.state.hours = 168;
+    ui.loadWindow(); await settle();
+    open.push(...old);
+    await answer('/errors?hours=24', errors('old-code'));
+    await answer('/tasks?hours=24', tasks('t-old'));
+    await answer('/errors?hours=168', errors('new-code'));
+    await answer('/capacity?hours=168', {state: 'unknown'});
+    await answer('/tasks?hours=168', tasks('t-new'));
+    assert.match(els['tasks-content'].innerHTML, /t-new/);
+    assert.match(els['errors-content'].innerHTML, /new-code/);
+    assert.deepEqual(paints.filter(p => /t-old|old-code/.test(p)), []);
+  },
+  async filter_during_load() {
+    ui.loadWindow(); await settle();
+    ui.loadFilteredErrors('run', ''); await settle();
+    if (pending('stage=run').length) await answer('stage=run', errors('filtered-code'));
+    await answer('/errors?hours=24&view=monitor', errors('whole-code'));
+    if (pending('stage=run').length) await answer('stage=run', errors('filtered-code'));
+    assert.equal(ui.state.failureStage, 'run');
+    assert.match(els['errors-content'].innerHTML, /filtered-code/, 'the table shows another list than its filter says');
+  },
+};
+let finished = false;
+process.on('exit', code => { if (!code && !finished) { console.error('the case never finished'); process.exitCode = 1; } });
+cases[process.argv[2]]().then(() => { finished = true; process.exit(0); }, err => { console.error(err); process.exit(1); });
+"""
+
+
+@pytest.mark.parametrize("case", ["hanging_source", "hanging_report", "live_scans", "late_reply", "filter_during_load"])
+def test_telemetry_page_requests_do_not_wait_for_or_overwrite_each_other(case: str) -> None:
+    """Defect classes: one source that hangs keeps the other tables empty; a hanging process report holds a click on a
+    task; a window that is not prepared starts several event-log scans at once; a late reply for the old window is
+    painted; the reply for the whole window replaces the filtered list that was asked for after it."""
+    script = str(machinery_path("api/dashboards") / "machinery.js")
+    ran = subprocess.run(["node", "-e", _PAGE_REQUESTS_SCRIPT, script, case], capture_output=True, text=True,
+                         check=False, timeout=30)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
 def test_health_distinguishes_empty_unreadable_and_legacy_comparisons_without_exposing_diagnostics(
     tmp_path, monkeypatch,
 ):

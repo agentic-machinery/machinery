@@ -1828,41 +1828,38 @@ function renderChips(nowMs = Date.now()) {
   return chips.join("");
 }
 
-let requestChain = Promise.resolve();
+let windowErrorsLoad = null;
 let windowController = null, errorsFilterController = null, traceController = null, testsController = null, deployController = null, processController = null, ageTickerId = null;
 
-function enqueueTelemetry(taskFn) { const next = requestChain.then(taskFn, taskFn); requestChain = next.catch(() => {}); return next; }
 function abortError() { return Object.assign(new Error("aborted"), {name: "AbortError"}); }
 
-function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
-  return enqueueTelemetry(async () => {
+async function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
+  if (signal?.aborted) throw abortError();
+  const ac = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => ac.abort();
+  signal?.addEventListener("abort", onParentAbort, {once: true});
+  const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
+  let response, rawText;
+  try {
+    response = await fetch(url, {signal: ac.signal, cache: "no-store", headers: {Accept: "application/json"}});
+    rawText = await response.text();
+  } catch (err) {
     if (signal?.aborted) throw abortError();
-    const ac = new AbortController();
-    let timedOut = false;
-    const onParentAbort = () => ac.abort();
-    signal?.addEventListener("abort", onParentAbort, {once: true});
-    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
-    let response, rawText;
-    try {
-      response = await fetch(url, {signal: ac.signal, cache: "no-store", headers: {Accept: "application/json"}});
-      rawText = await response.text();
-    } catch (err) {
-      if (signal?.aborted) throw abortError();
-      if (timedOut) throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onParentAbort);
-    }
-    if (signal?.aborted) throw abortError();
-    let body = null;
-    if (rawText) { try { body = JSON.parse(rawText); } catch { body = null; } }
-    if (response.ok) {
-      if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
-      return body;
-    }
-    throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {status: response.status, detail: body?.detail || null, reason: body?.reason || null});
-  });
+    if (timedOut) throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
+  }
+  if (signal?.aborted) throw abortError();
+  let body = null;
+  if (rawText) { try { body = JSON.parse(rawText); } catch { body = null; } }
+  if (response.ok) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
+    return body;
+  }
+  throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {status: response.status, detail: body?.detail || null, reason: body?.reason || null});
 }
 
 function setStatusText(message) { const el = document.getElementById("telemetry-status"); if (el) el.textContent = message; }
@@ -1967,6 +1964,8 @@ async function loadFilteredErrors(nextStage = state.requestedFailureStage, nextC
   if (reqCode) params.failure_code = reqCode;
   state.errorsFilterLoading = true; state.errorsFilterError = null; paintAll();
   try {
+    // Both requests fill the same table: the filtered reply must be the last one.
+    await windowErrorsLoad;
     const doc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
     if (signal.aborted) return;
     state.errorsDoc = doc; state.failureStage = reqStage; state.failureCode = reqCode;
@@ -1987,23 +1986,22 @@ async function loadWindow() {
     failureStage: "", failureCode: "", requestedFailureStage: "", requestedFailureCode: "",
     tasksDoc: null, errorsDoc: null, capacityDoc: null, serversDoc: null});
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
-  const loadOne = async (url, docKey, errKey) => {
-    try {
-      const doc = await fetchTelemetry(url, signal);
-      if (signal.aborted) return false;
-      state[docKey] = doc; state[errKey] = null; return true;
-    } catch (err) {
-      if (err?.name === "AbortError" || signal.aborted) return false;
-      state[docKey] = null; state[errKey] = err; return true;
-    }
+  const load = async (url, docKey, errKey, after = null) => {
+    await after;
+    let doc = null, error = null;
+    try { doc = await fetchTelemetry(url, signal); } catch (err) { error = err; }
+    if (signal.aborted) return;
+    state[docKey] = doc; state[errKey] = error;
+    state.lastRefreshAt = Date.now(); paintAll();
   };
-  if (!await loadOne(serverFilteredUrl(API_ERRORS, {hours, view: "monitor"}), "errorsDoc", "errorsError")) return;
-  state.lastRefreshAt = Date.now(); paintAll();
-  if (!await loadOne(serverFilteredUrl(API_CAPACITY, {hours}), "capacityDoc", "capacityError")) return;
-  if (!await loadOne(API_SERVERS, "serversDoc", "serversError")) return;
-  state.lastRefreshAt = Date.now(); paintAll();
-  if (!await loadOne(serverFilteredUrl(API_TASKS, {hours}), "tasksDoc", "tasksError")) return;
-  state.lastRefreshAt = Date.now(); paintAll();
+  // The server prepares the default window. Any other one scans the event log, and scans at once slow each other down.
+  const inTurn = hours !== DEFAULT_HOURS || Boolean(state.hostId);
+  const servers = load(API_SERVERS, "serversDoc", "serversError");
+  const errors = windowErrorsLoad = load(serverFilteredUrl(API_ERRORS, {hours, view: "monitor"}), "errorsDoc", "errorsError");
+  const capacity = load(serverFilteredUrl(API_CAPACITY, {hours}), "capacityDoc", "capacityError", inTurn ? errors : null);
+  const tasks = load(serverFilteredUrl(API_TASKS, {hours}), "tasksDoc", "tasksError", inTurn ? capacity : null);
+  await Promise.all([servers, errors, capacity, tasks]);
+  if (signal.aborted) return;
   setStatusText(`Telemetry loaded for the last ${hours} hours.`);
 }
 
