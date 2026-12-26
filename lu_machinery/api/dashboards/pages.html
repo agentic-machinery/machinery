@@ -125,6 +125,8 @@ const STATUSES = {
   done: ["✓", "Done, with proof", "done"],
   accepted_without_step: ["✓", "Accepted without this step", "unknown"],
   "done under an older plan": ["↻", "Done under an older plan", "open"],
+  read: ["!", "Read, points not yet recorded", "open"],
+  before_recording: ["–", "Made before this step was recorded", "wait"],
   missing: ["!", "Missing", "open"],
   "does not count": ["×", "Does not count", "open"],
   outdated: ["×", "Out of date", "open"],
@@ -134,6 +136,7 @@ const STATUSES = {
 };
 
 const REASONS = {
+  points_not_recorded: "The teacher finished reading. The points are not recorded on the page yet.",
   too_early: "It was done before an earlier step was finished, so it does not count.",
   outdated: "It was done, but the record does not fit today's page or the order of the steps.",
   checked_with_older_check: "It was done with an older check. Today's check asks for more.",
@@ -144,8 +147,8 @@ const REASONS = {
   no_recorded_approval: "There is no record of an approval.",
   needs_owner_approval: "There is no record that the owner said yes.",
   no_completed_check: "A check was started, but no complete check is recorded.",
-  wrong_review_profile: "There is an approval, but not from the kind of review the plan asks for.",
-  verdict_without_page_file: "There is an approval, but it was for other files, not for this page.",
+  wrong_review_profile: "The approval record does not confirm the kind of review the plan asks for.",
+  verdict_without_page_file: "The available approval covers other files. No approval for the page file appears in these records.",
   incomplete_teacher_read_record: "The record of the reading is not complete.",
   missing_ukrainian_sha256: "The record does not say which text was checked.",
   fingerprint_unverifiable: "It cannot be shown that the record belongs to the page as it is today.",
@@ -213,7 +216,8 @@ function statusOf(step) {
   return Object.hasOwn(STATUSES, step?.status ?? "") ? step.status : "unknown";
 }
 
-const settled = step => step?.status === "done" || step?.status === "accepted_without_step";
+const predates = step => step?.status === "before_recording";
+const settled = step => step?.status === "done" || step?.status === "accepted_without_step" || predates(step);
 
 // "claude-opus-5-6" reads "Claude Opus 5.6"; the exact name stays in the details.
 function modelName(value) {
@@ -276,16 +280,20 @@ const mergedNotPublic = page => object(page.places)?.merged_not_public === true;
 const openSteps = page => list(page.steps).filter(step => !settled(step));
 const isComplete = page => list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
 const isAccepted = step => step?.status === "accepted_without_step";
-const completeText = page => (list(page.steps).some(isAccepted) ? "Every step is done or was accepted without being done." : "Every step is done.");
+const completeText = page => list(page.steps).some(predates) ? "No recorded steps are open."
+  : (list(page.steps).some(isAccepted) ? "Every step is done or was accepted without being done." : "Every step is done.");
 const isWorking = page => object(page.next_action)?.in_progress === true;
 
-function startText(action) {
+function startText(action, step) {
   const working = action.in_progress === true ? "Somebody is working on this page now, so nothing new starts." : "";
   if (action.needs_decision === true) {
     return `It needs a decision. ${DECISIONS[action.decision_reason] || "The records do not say which one."}${working && ` ${working}`}`;
   }
   if (working) return working;
-  return action.starts_by_itself === true ? "It starts by itself." : "It is not known whether it starts by itself.";
+  if (step?.status === "read") return "Record the points. No task is active.";
+  if (step?.when) return "No task is active.";
+  // Older snapshots promised an automatic start for every step without a decision.
+  return "Nobody has started this yet.";
 }
 
 function nextText(page) {
@@ -296,7 +304,7 @@ function nextText(page) {
   }
   const step = list(page.steps).find(item => item.id === action.step_id);
   const what = step ? `${stepName(step)}. ${differenceText(step, page.steps)}` : "";
-  return [what, startText(action)].filter(Boolean).join(" ");
+  return [what, startText(action, step)].filter(Boolean).join(" ");
 }
 
 const outsidePlan = page => page.plan_status === "unplanned_public";
@@ -335,6 +343,11 @@ const MERGED = {
 // The tags name what the group heading does not already say.
 function tags(page) {
   const out = [];
+  if (isPublic(page) && day(page.published_at)) {
+    out.push(`Public since ${day(page.published_at)}`);
+    const open = openSteps(page).map(stepName);
+    if (open.length) out.push(`Still open: ${open.join(", ")}`);
+  }
   if (isWorking(page)) out.push("Work is going on now");
   if (page.plan_status === "unplanned_public") out.push("Not in the plan");
   if (page.plan_status === "planned_without_files") out.push("No files yet");
@@ -365,9 +378,11 @@ function reasonLine(page) {
 
 function renderRow(page) {
   const steps = list(page.steps);
-  const accepted = steps.filter(isAccepted).length, done = steps.filter(settled).length - accepted;
-  const label = `${done} of ${steps.length} steps are done${accepted ? `, ${accepted} accepted without being done` : ""}`;
-  const cells = done + accepted
+  const earlier = steps.filter(predates).length;
+  const accepted = steps.filter(isAccepted).length, done = steps.filter(step => step.status === "done").length;
+  const label = `${done} of ${steps.length - earlier} steps are done${accepted ? `, ${accepted} accepted without being done` : ""}`
+    + (earlier ? `, ${earlier} predate record keeping` : "");
+  const cells = done + accepted + earlier
     ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : "";
   return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
     + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
@@ -441,6 +456,7 @@ function pullRequest(number) {
 function proofLinks(proof) {
   if (!object(proof)) return "";
   const links = [];
+  if (proof.kind === "task" && proof.task_id) links.push(`task ${escapeHtml(proof.task_id)}`);
   const url = safeHttpUrl(proof.url);
   if (url) links.push(`<a href="${escapeHtml(url)}">the public page</a>`);
   if (content.files && typeof proof.path === "string" && /^[0-9a-f]{7,64}$/.test(proof.commit ?? "")) {
@@ -662,7 +678,7 @@ function renderStep(step, page) {
   const older = step.plan_version?.status === "older_plan_valid" ? ' <span class="pl-tag">Done under an older plan</span>' : "";
   const action = object(step.next_action);
   const same = action && object(page.next_action)?.id === action.id;
-  const next = action ? `<dt>Next</dt><dd>${escapeHtml(`${same ? "This is the next step of the page. " : ""}${startText(action)}`)}</dd>` : "";
+  const next = action ? `<dt>Next</dt><dd>${escapeHtml(`${same ? "This is the next step of the page. " : ""}${startText(action, step)}`)}</dd>` : "";
   return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}: ${escapeHtml(label.toLowerCase())}${older}</h4>`
     + `<dl class="pl-facts"><dt>Planned</dt><dd>${escapeHtml(object(step.planned)?.title || step.title || "Not known")}</dd>`
     + `<dt>Actual</dt><dd>${actualHtml(step)}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(step, list(page.steps)))}</dd>${next}</dl>`
@@ -700,15 +716,17 @@ function renderPage(data) {
   if (!page) return "<p>Not known: the answer holds no page.</p>";
   const steps = list(page.steps).filter(object);
   const done = steps.filter(step => step.status === "done").length;
-  const accepted = steps.length - done - openSteps(page).length;
+  const accepted = steps.filter(isAccepted).length;
+  const earlier = steps.filter(predates).length;
   const site = publicSite(page);
   const address = safeHttpUrl(site?.url)
     || (content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url) ? content.site + page.url : null);
   const link = isPublic(page) && address ? ` · <a data-detail-key="public" href="${escapeHtml(address)}">Open the public page</a>` : "";
   const summary = steps.length
     ? `${count(steps.length, "step is", "steps are")} planned. ${done} ${done === 1 ? "is" : "are"} done, with proof.`
+      + (earlier ? ` The page predates record keeping for ${count(earlier, "step", "steps")}.` : "")
       + (accepted ? ` ${accepted} ${accepted === 1 ? "was" : "were"} accepted without being done.` : "")
-      + (isPublic(page) && openSteps(page).length ? ` The page is public, but ${count(openSteps(page).length, "step has", "steps have")} no valid proof.` : "")
+      + (isPublic(page) && openSteps(page).length ? ` The page is public with ${count(openSteps(page).length, "step", "steps")} still open.` : "")
     : "Not known: the records name no steps for this page.";
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`

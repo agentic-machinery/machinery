@@ -1806,7 +1806,7 @@ def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: 
     }
     assert steps["edit"]["next_action"] is None
 
-    # Next step (write) starts by itself; identical call produces identical id + difference_key.
+    # A ready step with no task must not promise a start; identical call produces identical id + difference_key.
     assert steps["write"]["status"] == "next"
     assert steps["write"]["planned"]["who"] == "writer"
     act1 = steps["write"]["next_action"]
@@ -1814,7 +1814,7 @@ def test_planned_actual_difference_next_action_and_no_duplicate_start(tmp_path: 
     assert act1 is not None and act2 is not None
     assert act1["id"] == act2["id"] == "run:a1/lesson-01:write"
     assert act1["difference_key"] == act2["difference_key"]
-    assert act1["starts_by_itself"] is True
+    assert act1["starts_by_itself"] is False
     assert act1["needs_decision"] is False
     assert act1["in_progress"] is False
 
@@ -2856,3 +2856,170 @@ def test_only_a_step_that_follows_the_reading_excuses_a_repeated_check(needs: li
     ]
     times = {sid: datetime(2026, 12, 26, hour, tzinfo=UTC) for sid, hour in (("teacher_read", 2), ("other", 3), ("source_check", 4))}
     assert page_life._repeated_after_repair(steps, "teacher_read", "source_check", times) is kept
+
+
+def test_public_history_separates_unrecorded_steps_from_skips_and_preserves_the_publication_date(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    for step in wf["steps"]:
+        step["required_since"] = "2026-12-26"
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    before = "2026-12-25T23:59:59Z"
+    stamps = {"old": before, "new": "2026-12-26T00:00:00Z", "hidden": before, "unknown": None}
+    for slug, stamp in stamps.items():
+        _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {
+            "published": slug != "hidden", "whats_new": {"published": stamp},
+        })
+    _write_json(repo / "plans/teacher-reads/before-check.json", {
+        f"bio/{slug}": "b" * 64 for slug in stamps if slug != "hidden"
+    })
+    draft = repo / "plans/bio-drafts/old/draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("A surviving draft.")
+    _git_commit_all(repo, "Edit after publication (#91)")
+    snapshot = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    pages = snapshot["pages"]
+    old = pages["bio/old"]
+    steps = {s["id"]: s for s in old["steps"]}
+    assert steps["sources"]["status"] == "before_recording"
+    assert not steps["sources"]["requestable"]
+    assert steps["draft"]["status"] == "done"
+    assert steps["published"]["when"] == before
+    assert steps["published"]["status"] == "done"
+    assert old["summary"]["before_recording"] == 5
+    assert not old["attention_steps"] and old["next_action"] is None
+    assert snapshot["kinds"][0]["missing_by_step"]["sources"] == 2
+    for slug in ("new", "unknown", "hidden"):
+        assert not pages[f"bio/{slug}"]["summary"]["before_recording"]
+    assert pages["bio/new"]["steps"][-1]["reason"] == "too_early"
+    assert pages["bio/hidden"]["published_at"] is None
+    assert pages["bio/unknown"]["published_at"] is None
+    rows = page_life.project_dashboard_list(page_life.packed_snapshot(snapshot))
+    assert next(row for row in rows["pages"] if row["slug"] == "old")["published_at"] == before
+
+
+def test_issue_in_title_does_not_hide_the_approval_on_the_actual_page_pr(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    review = wf["steps"][-2]
+    review["needs"] = []
+    wf["steps"] = [review]
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": False})
+    _git_commit_all(repo, "Write a life (#14271) (#14566)")
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 26, tzinfo=UTC)
+    event = telemetry_emit.review_round_event(
+        {"task_id": "read-story", "repo": "public", "run_nonce": "a" * 32},
+        pr=14566, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=now,
+    )
+    log = ctx.roots.batch_state_dir / "telemetry/events/public/2026-12-26.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps(event) + "\n")
+    page = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)["pages"]["bio/story"]
+    assert [p["number"] for p in page["pull_requests"]] == [14566]
+    assert page["steps"][0]["proof"]["pr"] == 14566
+    assert page["steps"][0]["status"] == "done"
+
+
+def test_old_public_teacher_task_is_visible_without_granting_a_receipt_or_inventing_points(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["kind"] = "life"
+    for step in wf["steps"]:
+        step["required_since"] = "2026-12-26"
+    _write_json(repo / "plans/workflow/life.json", wf)
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 25, 19, tzinfo=UTC)
+    for slug, status in (("story", "done"), ("other", "failed")):
+        _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {
+            "published": True, "whats_new": {"published": "2026-12-19T14:00:00Z"},
+        })
+        task_id = f"cto-pubread-bio-{slug}"
+        _write_json(ctx.roots.resolved_tasks_dir / f"{task_id}.json", {
+            "task_id": task_id, "status": status, "repo": "public", "model": "reader", "mode": "read-only",
+            "finished_at": now.isoformat(), "run_nonce": "a" * 32,
+        })
+    _git_commit_all(repo, "Two pages")
+    pages = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)["pages"]
+    read = next(s for s in pages["life/story"]["steps"] if s["id"] == "teacher_read")
+    assert read["status"] == "read" and read["reason"] == "points_not_recorded"
+    assert read["who"] == ["reader"] and read["when"] == now.isoformat()
+    assert read["points_summary"] is None
+    assert read["proof"]["task_id"] == "cto-pubread-bio-story"
+    assert "teacher_read" in pages["life/story"]["attention_steps"]
+    assert not pages["life/other"]["attention_steps"]
+    assert next(s for s in pages["life/other"]["steps"] if s["id"] == "teacher_read")["status"] == "before_recording"
+
+
+def test_old_team_drafts_and_scenes_kept_with_sources_are_not_lost_or_credited_to_a_new_page(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["pages"]["exclude_slugs"] = ["story-team", "new-team"]
+    wf["steps"] = [wf["steps"][0], {
+        "id": "scenes", "title": "Scenes", "needs": ["sources"],
+        "proof": {"kind": "file", "path": "plans/bio-drafts/{slug}/scenes.md"},
+    }, wf["steps"][1]]
+    for step in wf["steps"]:
+        step["required_since"] = "2026-12-26"
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    for slug, day in (("story", "25"), ("new", "26")):
+        _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {
+            "published": True, "whats_new": {"published": f"2026-12-{day}T08:00:00Z"},
+        })
+        for suffix in ("-team/draft.md", "-team/sources.md", "-sources/scenes.md"):
+            f = repo / f"plans/bio-drafts/{slug}{suffix}"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("Old record.")
+    _git_commit_all(repo, "Earlier records (#92)")
+    pages = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]
+    assert pages["bio/story"]["done_count"] == 3
+    assert pages["bio/story"]["steps"][-1]["inputs"][0]["exists"]
+    assert pages["bio/new"]["done_count"] == 0
+
+
+@pytest.mark.parametrize("live_after", [True, False], ids=["publication-before-live-check", "featured-before-publication"])
+def test_publication_date_belongs_only_to_its_own_step_regardless_of_last_proof(tmp_path: Path, live_after: bool) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    publish = {**wf["steps"][-1], "needs": []}
+    featured = {**publish, "id": "featured", "proof": {**publish["proof"], "field": "featured"}}
+    wf["steps"] = [featured, publish]
+    if live_after:
+        wf["steps"].append({
+            "id": "live_check", "title": "Live", "needs": ["published"], "required_for_publish": False,
+            "proof": {"kind": "live_check", "path": "plans/teacher-reads/live-checks/bio/{slug}.json"},
+        })
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    stamp = "2026-12-19T14:00:00Z"
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {
+        "published": True, "featured": True, "whats_new": {"published": stamp},
+    })
+    _git_commit_all(repo, "Feature the published story")
+    page = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]["bio/story"]
+    steps = {step["id"]: step for step in page["steps"]}
+    assert steps["published"]["when"] == stamp
+    assert steps["featured"]["when"] == steps["featured"]["proof"]["commit_date"] != stamp
+
+
+def test_new_source_requirement_does_not_invalidate_an_already_required_draft(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"] = wf["steps"][:2]
+    wf["steps"][0]["required_since"] = "2026-12-26"
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {
+        "published": True, "whats_new": {"published": "2026-12-19T14:00:00Z"},
+    })
+    draft = repo / "plans/bio-drafts/story/draft.md"
+    draft.parent.mkdir(parents=True)
+    draft.write_text("A surviving draft.")
+    _git_commit_all(repo, "Keep the earlier draft")
+    page = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]["bio/story"]
+    assert [step["status"] for step in page["steps"]] == ["before_recording", "done"]

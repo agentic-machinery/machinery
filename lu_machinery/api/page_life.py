@@ -1185,8 +1185,9 @@ def collect_git_file_index(
             parts = line.split("\t", 3)
             if len(parts) == 4:
                 sha, date_str, subject = parts[1], parts[2], parts[3]
-                pr_match = _PR_IN_SUBJECT_RE.search(subject)
-                pr_num = int(pr_match.group(1)) if pr_match else None
+                # Squash merges append the PR after any issue references in the title.
+                numbers = _PR_IN_SUBJECT_RE.findall(subject)
+                pr_num = int(numbers[-1]) if numbers else None
                 current = {
                     "sha": sha,
                     "short_sha": sha[:12],
@@ -2151,6 +2152,28 @@ def _evaluate_page_receipt(
     }
 
 
+def _historical_draft_step(
+    step: dict[str, Any], slug: str, excluded: set[str], commits: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve the two older draft layouts for both proof and its inputs, before indexing tasks."""
+    def recorded(template: str) -> str:
+        if not template.startswith(("plans/history-drafts/{slug}", "plans/bio-drafts/{slug}")):
+            return template
+        if template.replace("{slug}", slug) in commits:
+            return template
+        alternate = template
+        if template.endswith("/{slug}/scenes.md"):
+            alternate = template.replace("{slug}/", "{slug}-sources/")
+        elif f"{slug}-team" in excluded:
+            alternate = template.replace("{slug}-sources/", "{slug}/").replace("{slug}/", "{slug}-team/")
+        return alternate if alternate.replace("{slug}", slug) in commits else template
+
+    proof = step["proof"]
+    if proof["kind"] == "file" and isinstance(proof.get("path"), str):
+        proof = {**proof, "path": recorded(proof["path"])}
+    return {**step, "proof": proof, "inputs": [recorded(path) for path in step["inputs"]]}
+
+
 def _evaluate_file_proof(
     repo_root: Path,
     proof_cfg: Mapping[str, Any],
@@ -2573,12 +2596,16 @@ def _match_tasks_to_page(
     page_dir_prefixes: set[str],
     page_prs: set[int],
     content_repos: frozenset[str],
+    reading_id: str | None = None,
 ) -> list[dict[str, Any]]:
     matched: list[dict[str, Any]] = []
     for task in all_tasks:
         match_kind: str | None = None
         matched_by: str | None = None
-        if task.get("page") == page_key:
+        if reading_id and task["task_id"] == reading_id and task.get("repo") in content_repos:
+            match_kind = "teacher_reading"
+            matched_by = reading_id
+        elif task.get("page") == page_key:
             match_kind = "page_label"
             matched_by = page_key
         else:
@@ -2613,7 +2640,7 @@ def _match_tasks_to_page(
             "match_kind": match_kind,
             "matched_by": matched_by,
             "prompt_sha256": task.get("prompt_sha256"),
-            "_prompt_path": task.get("prompt_path"),
+            "_prompt_path": None if match_kind == "teacher_reading" else task.get("prompt_path"),
             "result_sha256": task.get("result_sha256"),
             "prompt_name": task.get("prompt_name"),
             "head_sha": task.get("head_sha"),
@@ -3408,7 +3435,7 @@ def _build_next_action(
     else:
         kind = "run_step"
         action_id = f"run:{page_key}:{sid}"
-        mode = "automatic"
+        mode = "ready"
 
     proof_sha = proof_obj.get("sha256") if isinstance(proof_obj, Mapping) else None
     page_sha = page_commit.get("sha") if isinstance(page_commit, Mapping) else None
@@ -3418,13 +3445,14 @@ def _build_next_action(
     )
     difference_key = _sha256_bytes(diff_sig.encode())[:16]
     in_progress = active_task_id is not None or private_in_progress
-    starts_by_itself = (not needs_dec) and (not in_progress)
     if active_task_id is not None:
         summary = f"Step '{sid}' already has active task '{active_task_id}'; do not start a second time."
     elif private_in_progress:
         summary = f"Step '{sid}' already has an active task on this page; do not start a second time."
     elif needs_dec:
         summary = f"Needs decision ({dec_reason or 'approval'}) for step '{sid}' ({step['title']})."
+    elif status == "read":
+        summary = "Record the points from the completed teacher reading."
     elif status == "done under an older plan":
         summary = f"Re-run step '{sid}' ({step['title']}) under the current plan."
     else:
@@ -3434,7 +3462,7 @@ def _build_next_action(
         "step_id": sid,
         "kind": kind,
         "mode": mode,
-        "starts_by_itself": starts_by_itself,
+        "starts_by_itself": False,
         "needs_decision": needs_dec,
         "decision_reason": dec_reason,
         "difference_key": difference_key,
@@ -3777,6 +3805,14 @@ def collect_page_life_snapshot(
         cached = step_prompt_cache[cache_key]
         return dict(cached) if cached is not None else None
 
+    # The public reading batch predates page labels. These names identify a reading,
+    # never its findings or a receipt for the text currently on the site.
+    readings = {
+        row["task_id"]: row for row in all_tasks
+        if row["task_id"].startswith(("cto-pubread-bio-", "cto-pubread-hist-"))
+        and row.get("status") == "done" and row.get("mode") == "read-only"
+        and _parse_iso_day(row.get("finished_at")) == "2026-12-25" and row.get("repo") in content_repos
+    }
     tasks_by_page_idx: dict[str, list[dict[str, Any]]] = {}
     # Match exact files and their directory ancestors once, without trying
     # every task path against every page. Keep task order for equal timestamps.
@@ -3896,6 +3932,12 @@ def collect_page_life_snapshot(
                 page_file_prs.add(page_commit["pr_number"])
             if published:
                 published_count += 1
+            # The last edit is a fallback for the source check only. It cannot date publication.
+            announcement = _parse_utc_ts(published_at) if published else None
+            before_rule = {
+                s["id"] for s in wf["steps"]
+                if announcement and (since := _parse_utc_ts(s["required_since"])) and announcement < since
+            }
             if published_at is None and page_commit is not None:
                 published_at = page_commit.get("date")
 
@@ -3909,6 +3951,8 @@ def collect_page_life_snapshot(
                     else:
                         proof, inputs = _unit_paths(step["proof"], step["inputs"], unit)
                         step = {**step, "proof": proof, "inputs": inputs}
+                if step["id"] in before_rule and not step["step_error"]:
+                    step = _historical_draft_step(step, slug, excluded, file_commits)
                 steps.append(step)
             page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(
                 {**wf, "steps": steps}, kind=kind, slug=slug,
@@ -3947,9 +3991,11 @@ def collect_page_life_snapshot(
                             })
 
             page_prs = sorted(page_pr_set, reverse=True)
+            reading_id = "cto-pubread-" + _public_page(wf, slug).replace("/", "-")
             candidate_tasks: list[dict[str, Any]] = []
             seen_cand_runs: set[tuple[Any, Any]] = set()
             for task_bucket in (
+                [readings[reading_id]] if reading_id in readings else [],
                 tasks_by_page_idx.get(page_key, []),
                 *(tasks_by_pr_idx.get(p_num, []) for p_num in page_pr_set),
                 [all_tasks[i] for i in sorted({
@@ -3968,6 +4014,7 @@ def collect_page_life_snapshot(
                 page_dir_prefixes=page_dir_prefixes,
                 page_prs=page_pr_set,
                 content_repos=content_repos,
+                reading_id=reading_id if reading_id in readings else None,
             )
 
             # Store task prompt texts (deduplicated by sha256, non-private only) and strip host path.
@@ -3996,6 +4043,8 @@ def collect_page_life_snapshot(
             histories[page_key] = _load_history(ctx.roots.batch_state_dir, page_key)
             record = histories[page_key][0]
             public_tasks = _with_recorded(public_tasks, _recorded_tasks(record), ("task_id", "run_nonce"))
+            reading = next((t for t in public_tasks if t["match_kind"] == "teacher_reading"
+                            and t["task_id"] == reading_id and t.get("status") == "done"), None)
             live_verdicts = [*verdicts_by_page.get(page_key, []), *(v for pr in page_prs for v in verdicts_by_pr.get(pr, []))]
             history_rows.setdefault(page_key, {})["verdicts"] = [page_history.verdict_row(v) for v in live_verdicts]
             page_verdicts = _with_recorded(
@@ -4119,6 +4168,7 @@ def collect_page_life_snapshot(
             invalid_steps: list[str] = []
             older_plan_steps: list[str] = []
             older_plan_invalid_steps: list[str] = []
+            before_recording: list[str] = []
             accepted_exception_steps: list[str] = []
             done_count = 0
             not_yet_count = 0
@@ -4146,7 +4196,9 @@ def collect_page_life_snapshot(
                 sid = step["id"]
                 proved = bool(ev.get("proved"))
                 has_record = bool(ev.get("has_record", False))
-                needs = step["needs"]
+                # Compare historical evidence against the steps in force at publication.
+                # A step still to run under today's rules keeps its prerequisites.
+                needs = [n for n in step["needs"] if n not in before_rule or (not proved and sid not in before_rule)]
                 unmet_ever = [
                     title_by_id[n]
                     for n in needs
@@ -4273,6 +4325,22 @@ def collect_page_life_snapshot(
                         f"on {exception_info['date']}: {exception_info['reason']}."
                     )
                     accepted_exception_steps.append(sid)
+                elif (sid == "teacher_read" and pkind == "teacher_read" and reading
+                      and ev.get("reason") in ("proof_file_missing", "waiting_in_before_check")):
+                    status = "read"
+                    reason = "points_not_recorded"
+                    explanation = "The teacher finished reading. The points are not recorded on the page yet."
+                    proof_obj = {"kind": "task", "task_id": reading_id}
+                    ev.update(when=reading["finished_at"], who=[reading["model"]] if reading.get("model") else [])
+                    invalid_steps.append(sid)
+                    missing_by_step[sid] += 1
+                elif sid in before_rule and not has_record and ev.get("reason") in (
+                    "proof_file_missing", "missing_live_receipt", "waiting_in_before_check", "no_recorded_approval",
+                ):
+                    status = "before_recording"
+                    reason = "before_recording"
+                    explanation = f"Made before this step was recorded. Records were required from {step['required_since']}."
+                    before_recording.append(sid)
                 elif has_record:
                     # A record/verdict exists but failed validity (outdated, older check, open faults, wrong PR).
                     status = "outdated" if pkind in _RECEIPT_KINDS or ev.get("outdated") else "does not count"
@@ -4318,7 +4386,8 @@ def collect_page_life_snapshot(
                 step_tasks = [
                     t for t in public_tasks
                     if (
-                        (step_path and step_path in (t.get("owned_paths") or []))
+                        (status == "read" and t is reading)
+                        or (step_path and step_path in (t.get("owned_paths") or []))
                         or (isinstance(step_pr, int) and step_pr in (t.get("prs") or []))
                     )
                     and (not is_writer_step or t.get("mode") != "read-only")
@@ -4336,7 +4405,10 @@ def collect_page_life_snapshot(
                 who_unknown = (status in {"done", "done under an older plan", "does not count", "outdated"}) and len(who) == 0
 
                 when = ev.get("when")
-                if not when and writers:
+                if (announcement and pkind == "json_field" and proof_obj
+                        and proof_obj.get("path") == page_rel and proof_obj.get("field") == wf["pages"].get("published_field")):
+                    when = published_at
+                if status != "before_recording" and not when and writers:
                     when = writers[0].get("finished_at") or writers[0].get("started_at")
                 if isinstance(when, str) and when:
                     step_dates.append(when)
@@ -4347,7 +4419,7 @@ def collect_page_life_snapshot(
                 )
                 step_actionable = (
                     status == "unknown"
-                    or (status in {"next", "missing", "does not count", "outdated", "done under an older plan"} and needs_done)
+                    or (status in {"next", "missing", "read", "does not count", "outdated", "done under an older plan"} and needs_done)
                 )
                 step_next_action = (
                     _build_next_action(
@@ -4410,7 +4482,7 @@ def collect_page_life_snapshot(
                 step_entry = {
                     "requestable": (
                         sid in _REQUESTABLE_STEPS and not decision and not step.get("needs_decision")
-                        and pkind != "github_verdict" and status not in {"not yet", "accepted_without_step"}
+                        and pkind != "github_verdict" and status not in {"not yet", "accepted_without_step", "before_recording"}
                     ),
                     "id": sid,
                     "title": step["title"],
@@ -4484,7 +4556,7 @@ def collect_page_life_snapshot(
                 (
                     s["title"]
                     for s in evaluated_steps
-                    if s["status"] in {"missing", "does not count", "done under an older plan", "next", "unknown", "outdated"}
+                    if s["status"] in {"missing", "read", "does not count", "done under an older plan", "next", "unknown", "outdated"}
                 ),
                 None,
             )
@@ -4530,7 +4602,12 @@ def collect_page_life_snapshot(
                         private_in_progress=page_private_in_progress,
                     )
 
-            if plan_status == "unplanned_public":
+            if before_recording:
+                page_diff = (
+                    f"{done_count} steps done with proof. {len(before_recording)} predate record keeping. "
+                    f"{len(attention_steps)} need attention."
+                )
+            elif plan_status == "unplanned_public":
                 page_diff = "Public page is not named in the plan."
             elif plan_status == "planned_without_files":
                 next_label = f"; next: {page_next_action['step_id']}" if page_next_action and page_next_action.get("step_id") else ""
@@ -4553,6 +4630,7 @@ def collect_page_life_snapshot(
             page_summary = {
                 "planned": len(evaluated_steps),
                 "done_with_proof": done_count,
+                "before_recording": len(before_recording),
                 "older_plan": len(older_plan_steps),
                 "older_plan_invalid": len(older_plan_invalid_steps),
                 "accepted_exceptions": len(accepted_exception_steps),
@@ -4578,6 +4656,7 @@ def collect_page_life_snapshot(
                 "title": title,
                 "url": url,
                 "published": published,
+                "published_at": published_at if announcement and places["public_site"]["state"] == "public" else None,
                 "workflow_file": wf["workflow_file"],
                 "workflow_sha256": wf_sha256,
                 "workflow_version": wf_version or wf_sha256[:12],
@@ -4684,6 +4763,13 @@ def _page_sort_key(page: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _display_action(action: Any) -> Any:
+    """Older stored v1 rows inferred a start from an absent decision."""
+    if isinstance(action, Mapping) and action.get("starts_by_itself"):
+        return {**action, "starts_by_itself": False, "mode": "ready"}
+    return action
+
+
 def project_list_response(
     snapshot: Mapping[str, Any],
     *,
@@ -4725,6 +4811,7 @@ def project_list_response(
             "next": page.get("next_action"),
             "difference": None,
         }
+        summary_obj["next"] = _display_action(summary_obj.get("next"))
         filtered.append({
             "kind": page.get("kind"),
             "kind_title": page.get("kind_title"),
@@ -4732,10 +4819,11 @@ def project_list_response(
             "title": page.get("title"),
             "url": page.get("url"),
             "published": page.get("published"),
+            "published_at": page.get("published_at"),
             "plan_status": page.get("plan_status"),
             "places": page.get("places"),
             "summary": summary_obj,
-            "next_action": page.get("next_action"),
+            "next_action": _display_action(page.get("next_action")),
             "done_count": page.get("done_count"),
             "missing_count": page.get("missing_count"),
             "invalid_count": page.get("invalid_count"),
@@ -4765,7 +4853,7 @@ def project_list_response(
                     "when": s.get("when"),
                     "plan_version": s.get("plan_version"),
                     "difference": s.get("difference"),
-                    "next_action": s.get("next_action"),
+                    "next_action": _display_action(s.get("next_action")),
                 }
                 for s in (page.get("steps") or [])
                 if isinstance(s, Mapping)
@@ -4842,7 +4930,8 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
         index = indexes.setdefault(json.dumps(state, ensure_ascii=False), len(states))
         if index == len(states):
             states.append(state)
-        pages.append({"kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index})
+        pages.append({"kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index,
+                      "published_at": page["published_at"]})
     result.update(pages=pages, row_states=states)
     result["kinds"] = [
         {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step")},
@@ -4944,6 +5033,7 @@ def project_detail_response(
         if not isinstance(step, Mapping):
             continue
         sc = dict(step)
+        sc["next_action"] = _display_action(sc.get("next_action"))
         prompt = sc.get("prompt")
         if isinstance(prompt, Mapping):
             pc = dict(prompt)
@@ -4963,6 +5053,9 @@ def project_detail_response(
         hydrated_steps.append(sc)
 
     page_payload = dict(raw_page)
+    page_payload["next_action"] = _display_action(raw_page.get("next_action"))
+    if isinstance(summary := raw_page.get("summary"), Mapping):
+        page_payload["summary"] = {**summary, "next": _display_action(summary.get("next"))}
     page_payload["steps"] = hydrated_steps
     page_payload["request_revision"] = _request_revision(raw_page)
     page_payload["tasks"] = [_hydrate_task(t) for t in (raw_page.get("tasks") or []) if isinstance(t, Mapping)]
