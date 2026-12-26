@@ -2985,6 +2985,7 @@ def _bind_receipts(
         s["id"] for s in steps if s["proof"]["kind"] == "a1_sound"
         or (s["proof"]["kind"] == "a1_receipt" and s["proof"].get("section") == "sound")
     }
+    approval_needs: dict[str, list[str]] = {}
     for step, ev in zip(steps, evaluations, strict=True):
         sid = step["id"]
         pkind = step["proof"]["kind"]
@@ -3036,10 +3037,16 @@ def _bind_receipts(
         if needs_time and (moment is None or not needs or any(times.get(n) is None for n in needs)):
             ev.update(proved=False, has_record=True, outdated=True, reason="unverifiable_time",
                       explanation="The recorded times cannot establish the order of the required steps.")
-        elif moment is not None and any(
+            continue
+        if pkind == "owner_read" and ev.get("approved_sound"):
+            # The approval names this text and these recordings (checked above), so a final reading that was
+            # repeated for them leaves it valid. The publication still follows both.
+            approval_needs[sid] = needs
+            continue
+        if moment is not None and any(
             (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
             and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
-            for n in needs
+            for n in [*needs, *(dep for name in needs for dep in approval_needs.get(name, ()))]
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
                       explanation="The check did not follow its required earlier step.")
