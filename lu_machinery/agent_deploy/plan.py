@@ -8,6 +8,7 @@ The Python >=3.12 runtime floor guarantees importlib.resources availability.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -283,22 +284,34 @@ class Tree:
             pass
         return found
 
-    def replace(self, path: str, blob: bytes, mode: int) -> None:
+    def sync_outputs(self) -> None:
+        """Use the fd held since before the writes so Linux can report writeback errors."""
+        if ctypes.CDLL(None, use_errno=True).syncfs(self.fd) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
+    def replace(self, path: str, blob: bytes, mode: int, *, durable: bool = True) -> None:
         # The per-target lock serializes all writes, so one reserved staging
         # slot suffices. SIGKILL can leave it behind without polluting a provider
         # tree. Recovery validates its bytes against the reconstructed plan.
         with self.parent(path, create=True) as (fd, name), self.parent(self.staging, create=True) as (stage_fd, temp):
+            # A checkout can contain a separate mount. Only defer writes covered by syncfs.
+            if not durable and os.fstat(stage_fd).st_dev != os.fstat(self.fd).st_dev:
+                durable = True
             handle = safe_open_below(stage_fd, temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(handle, "wb") as file:
                     file.write(blob)
                     os.fchmod(file.fileno(), mode)
                     file.flush()
-                    os.fsync(file.fileno())
+                    if durable:
+                        os.fsync(file.fileno())
                 with self.writable(fd):
                     os.replace(temp, name, src_dir_fd=stage_fd, dst_dir_fd=fd)
-                    os.fsync(fd)
-                os.fsync(stage_fd)
+                    if durable:
+                        os.fsync(fd)
+                if durable:
+                    os.fsync(stage_fd)
             finally:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(temp, dir_fd=stage_fd)
@@ -334,10 +347,31 @@ class CommitInputs:
 
     TREE_MODE = b"40000"
 
-    def __init__(self, tree: Tree, commit: str):
+    @classmethod
+    @contextlib.contextmanager
+    def open(cls, tree: Tree, commit: str) -> Iterator[CommitInputs]:
+        """Finish and check the Git process before the caller can publish the plan."""
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
             raise Invalid("--inputs-commit must be a full object name")
-        self.fd = tree.fd
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        with subprocess.Popen(  # fixed git argv on the held checkout fd, no shell; object reads by ID only
+            ["git", "-C", f"/proc/self/fd/{tree.fd}", "--no-replace-objects", "cat-file", "--batch"],
+            pass_fds=(tree.fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        ) as batch:
+            try:
+                yield cls(batch, commit)
+                trailing, _ = batch.communicate(timeout=30)
+                if batch.returncode or trailing:
+                    raise Invalid("cannot read deployment inputs from the commit")
+            except (BrokenPipeError, subprocess.TimeoutExpired) as exc:
+                raise Invalid("cannot read deployment inputs from the commit") from exc
+            finally:
+                if batch.poll() is None:
+                    batch.kill()
+
+    def __init__(self, batch: subprocess.Popen[bytes], commit: str):
+        self.batch = batch
         self.algorithm = "sha1" if len(commit) == 40 else "sha256"
         kind, body = self.objects([commit])[0]
         header = body.split(b"\n", 1)[0]
@@ -348,28 +382,31 @@ class CommitInputs:
 
     def objects(self, oids: list[str]) -> list[tuple[bytes, bytes]]:
         """``(type, body)`` of each object, each verified to hash to the ID asked for."""
-        if not oids:
-            return []
-        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        result = subprocess.run(  # fixed git argv on the held checkout fd, no shell; object reads by ID only
-            ["git", "-C", f"/proc/self/fd/{self.fd}", "--no-replace-objects", "cat-file", "--batch"],
-            pass_fds=(self.fd,), input="".join(oid + "\n" for oid in oids).encode(), capture_output=True,
-            check=False, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-        )
-        if result.returncode:
+        request, response = self.batch.stdin, self.batch.stdout
+        if request is None or response is None:
             raise Invalid("cannot read deployment inputs from the commit")
-        output, found, offset = result.stdout, [], 0
+        found = []
+        # Read each reply before the next request. Even a blob larger than the
+        # pipe cannot leave Git and the parent both blocked on writes.
         for oid in oids:
-            header_end = output.find(b"\n", offset)
-            header = output[offset:header_end].split(b" ") if header_end >= 0 else []
+            request.write(oid.encode() + b"\n")
+            request.flush()
+            line = response.readline(128)
+            header = line[:-1].split(b" ") if line.endswith(b"\n") else []
             if len(header) != 3 or header[0] != oid.encode() or not header[2].isdigit():
                 raise Invalid("cannot read deployment inputs from the commit")
             kind, size = header[1], int(header[2])
-            body = output[header_end + 1:header_end + 1 + size]
-            if len(body) != size or hashlib.new(self.algorithm, b"%s %d\0" % (kind, size) + body).hexdigest() != oid:
+            # A damaged size must not trigger a huge allocation before EOF.
+            data = bytearray()
+            while len(data) < size:
+                chunk = response.read(min(size - len(data), 1024 * 1024))
+                if not chunk:
+                    raise Invalid("cannot read deployment inputs from the commit")
+                data.extend(chunk)
+            body = bytes(data)
+            if response.read(1) != b"\n" or hashlib.new(self.algorithm, b"%s %d\0" % (kind, size) + body).hexdigest() != oid:
                 raise Invalid("cannot read deployment inputs from the commit")
             found.append((kind, body))
-            offset = header_end + 1 + size + 1
         return found
 
     def listings(self, oids: list[str], paths: list[str]) -> list[dict[str, tuple[bytes, str]]]:
@@ -1177,8 +1214,11 @@ def report_check(plan: Plan, print_manifest: bool) -> int:
 
 def deploy(tree: Tree, *, check: bool, print_manifest: bool = False, inputs_commit: str | None = None,
            workspace: str | None = None, require_codex_cto: bool = False) -> int:
-    plan = build(tree, CommitInputs(tree, inputs_commit) if inputs_commit is not None else None,
-                 workspace=workspace is not None)
+    if inputs_commit is None:
+        plan = build(tree, workspace=workspace is not None)
+    else:
+        with CommitInputs.open(tree, inputs_commit) as inputs:
+            plan = build(tree, inputs, workspace=workspace is not None)
     if require_codex_cto:
         hooks = plan.files.get(".codex/hooks.json")
         if (
@@ -1205,6 +1245,7 @@ def deploy(tree: Tree, *, check: bool, print_manifest: bool = False, inputs_comm
 
 def apply(tree: Tree, plan: Plan, old: dict[str, Any], *, workspace: bool = False) -> int:
     """Apply a fully admitted plan, then publish its verified ownership record."""
+    fresh = not workspace and not tree.has_entry(STATE)
     changed = 0
     if tree.read(STAGING) is not None:
         tree.unlink(STAGING)
@@ -1225,7 +1266,7 @@ def apply(tree: Tree, plan: Plan, old: dict[str, Any], *, workspace: bool = Fals
             legacy = workspace and actual == (out.blob, out.mode | stat.S_IWUSR)
             if actual is not None and path not in old["files"] and not legacy:
                 raise Invalid("output appeared after preflight: " + path)
-            tree.replace(path, out.blob, out.mode)
+            tree.replace(path, out.blob, out.mode, durable=not fresh)
             changed += 1
     for path, record in sorted(old["files"].items()):
         if path not in plan.files:
@@ -1244,6 +1285,10 @@ def apply(tree: Tree, plan: Plan, old: dict[str, Any], *, workspace: bool = Fals
     remaining = preflight(tree, plan, old, workspace, workspace=workspace)
     if remaining:
         raise Drift("; ".join(remaining))
+    # A retry can adopt every matching output after a crash before the barrier.
+    # Sync even then, before staging the first ownership record.
+    if fresh:
+        tree.sync_outputs()
     if tree.read(STATE) != (plan.manifest(), 0o644):
         tree.replace(STATE, plan.manifest(), 0o644)
         changed += 1

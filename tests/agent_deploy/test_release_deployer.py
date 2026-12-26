@@ -625,16 +625,16 @@ def test_interrupted_apply_cannot_publish_false_success_and_recovers(consumer, m
     """Interrupted outputs recover after source edits using the documented input restoration."""
     original = plan.Tree.replace
     calls = []
-    def interrupted(self, path, blob, mode):
+    def interrupted(self, path, blob, mode, **kwargs):
         calls.append(path)
         if defect == "partial_crash_then_source_change" and path == ".agent/skills/product/SKILL.md":
-            original(self, path, blob, mode)
+            original(self, path, blob, mode, **kwargs)
             raise OSError("injected interruption after product output")
         if len(calls) == 3 and defect != "partial_crash_then_source_change":
             if defect == "interruption":
                 raise OSError("injected interruption")
             (consumer / ".codex/skills").mkdir(parents=True)
-        return original(self, path, blob, mode)
+        return original(self, path, blob, mode, **kwargs)
     monkeypatch.setattr(plan.Tree, "replace", interrupted)
     assert invoke(monkeypatch, consumer) != 0
     assert not (consumer / plan.STATE).exists()
@@ -900,6 +900,35 @@ def load_gate(monkeypatch):
 
 def git_environment():
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def test_fresh_install_syncs_outputs_together_but_repairs_sync_each_file(consumer, monkeypatch):
+    """A first install must avoid a sync per output, without weakening later repairs."""
+    synced = []
+    fsync = os.fsync
+    sync_outputs = plan.Tree.sync_outputs
+
+    def barrier(tree):
+        assert not (consumer / plan.STATE).exists()
+        assert all((consumer / path).is_file() for path in EXPECTED)
+        synced.append("outputs")
+        sync_outputs(tree)
+
+    def count(fd):
+        synced.append(os.fstat(fd).st_ino)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", count)
+    monkeypatch.setattr(plan.Tree, "sync_outputs", barrier)
+    assert invoke(monkeypatch, consumer) == 0
+    manifest = consumer / plan.STATE
+    assert synced == ["outputs", manifest.stat().st_ino, manifest.parent.stat().st_ino, manifest.parent.stat().st_ino]
+    synced.clear()
+    missing = consumer / ".claude/hooks/fleet.sh"
+    missing.unlink()
+    assert invoke(monkeypatch, consumer) == 0
+    assert synced == [missing.stat().st_ino, missing.parent.stat().st_ino, manifest.parent.stat().st_ino]
+    assert invoke(monkeypatch, consumer, check=True) == 0
 
 
 def test_commit_deployment_starts_one_batch_per_pass(consumer, monkeypatch):
@@ -1377,10 +1406,10 @@ def test_inputs_commit_reads_ignore_worker_git_settings(deployed, redirect):
             git("config", "core.worktree", str(deployed.parent))
         else:
             git("replace", git("rev-parse", f"HEAD:{plan.DESCRIPTOR}"), git("rev-parse", f"HEAD:{deployed.name}/{plan.DESCRIPTOR}"))
-        inputs = plan.CommitInputs(tree, head)
-        assert inputs.read(plan.DESCRIPTOR) == (committed, 0o644)
-        assert set(inputs.inventory("agents_extensions/claude")) == {"settings.json", "hooks/product.py"}
-        # A path below a non-directory entry is refused as the checkout refuses it, never read as absent.
-        for reader in (inputs, tree):
-            with pytest.raises(plan.Invalid, match=r"^non-directory deployment path: agents_extensions/claude/settings"):
-                reader.read("agents_extensions/claude/settings.json/source")
+        with plan.CommitInputs.open(tree, head) as inputs:
+            assert inputs.read(plan.DESCRIPTOR) == (committed, 0o644)
+            assert set(inputs.inventory("agents_extensions/claude")) == {"settings.json", "hooks/product.py"}
+            # A path below a non-directory entry is refused as the checkout refuses it, never read as absent.
+            for reader in (inputs, tree):
+                with pytest.raises(plan.Invalid, match=r"^non-directory deployment path: agents_extensions/claude/settings"):
+                    reader.read("agents_extensions/claude/settings.json/source")
