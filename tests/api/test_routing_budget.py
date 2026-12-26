@@ -2041,6 +2041,24 @@ def test_pool_burn_avg_workers_1h_matches_burn_window_and_excludes_unrelated_run
     assert pool_burn_attribution.aged(result, 850)["pools"]["codex:a"]["avg_workers_1h"] is None
 
 
+@pytest.mark.parametrize(("late_s", "expired"), [(901, False), (0, True)])
+def test_a_public_burn_row_served_late_gains_no_internal_key(tmp_path, late_s: float, expired: bool) -> None:
+    """Defect class (F5): a stale or expired public row grows ``avg_workers_1h``, a key ``public_view`` withholds."""
+    collected = _collect_burn(tmp_path, _burn_budget(40), [_meter(33, minutes=61)])
+    internal = collected["pools"]["codex:a"]
+    public = pool_burn_attribution.public_view(collected)["codex:a"]
+    assert internal["avg_workers_1h"] is not None and public["reading_state"] == "known"
+
+    def served(row: dict) -> dict:
+        budget = {"pools": {"codex:a": {"measured_burn": row}}}
+        pool_burn_attribution.serve_rows(budget, named=False, now=_BURN_NOW.timestamp() + late_s, expired=expired)
+        return budget["pools"]["codex:a"]["measured_burn"]
+
+    late = served(public)
+    assert late["reading_state"] == "stale" and late.keys() == public.keys()
+    assert served(internal)["avg_workers_1h"] is None  # a row that carries the number still withdraws it
+
+
 def test_settled_usage_is_normalized_per_harness_across_midnight(tmp_path) -> None:
     """Defect class: inclusive cache or reasoning counters counted twice, cache-only use dropped, missing counters
     read as zero, or a run that began before 00:00 UTC lost from the hour."""

@@ -4,7 +4,7 @@ Reads authoritative coordinator shift records (``"orchestrator"`` in task record
 (``<batch_state>/tasks`` and ``archive/``) for one UTC calendar day, normalizes provider-specific token and
 cache counters across the three deployed harnesses (Codex, Claude, AGY) without double counting inclusive
 counters, excludes ordinary child workers from coordinator totals, and reports per-shift and
-per-coordinator-family (Sol, Opus, Neon) output metrics alongside token spend.
+per-coordinator-family (Sol, Opus, Neon) output metrics alongside token spend, CPU time and peak memory.
 
 Missing or unavailable sources and counters are reported as ``None`` (unknown), never zero. Public callers
 and server-filtered runs receive a withheld stub without reading task records or Fleet Comms.
@@ -188,6 +188,18 @@ def _valid_count(value: object) -> int | None:
 
 def _invalid_present(mapping: Mapping[str, Any], key: str) -> bool:
     return key in mapping and mapping[key] is not None and _valid_count(mapping[key]) is None
+
+
+def _shift_resources(record: Mapping[str, Any]) -> dict[str, int | None]:
+    """CPU time and peak memory the shift's own record carries; an absent or invalid value is ``None``.
+
+    Settlement writes ``worker_memory_peak_bytes`` for local and placed runs alike. No recorder writes
+    ``worker_cpu_usage_usec`` (cgroup ``cpu.stat`` ``usage_usec``) yet, so CPU time stays unknown until one does.
+    """
+    return {
+        "cpu_time_usec": _valid_count(record.get("worker_cpu_usage_usec")),
+        "peak_memory_bytes": _valid_count(record.get("worker_memory_peak_bytes")),
+    }
 
 
 def _detect_usage_harness(usage: Mapping[str, Any], harness: str | None) -> str | None:
@@ -877,6 +889,14 @@ def _count_aggregate(values: Sequence[int | None]) -> dict[str, Any]:
     }
 
 
+def _peak_aggregate(values: Sequence[int | None]) -> dict[str, Any]:
+    """Highest single-shift peak. Peaks of separate shifts never add up, so this has no total."""
+    counts = _count_aggregate(values)
+    del counts["total"], counts["known_sum"]
+    highest = max((value for value in values if value is not None), default=None)
+    return {"max": highest if counts["complete"] else None, "known_max": highest, **counts}
+
+
 def _rounds_aggregate(pairs: Sequence[tuple[int, int, int]]) -> dict[str, Any]:
     """Aggregate ``(rounds_sum, known_prs, total_prs)`` across shifts into one weighted mean."""
     total_prs = sum(item[2] for item in pairs)
@@ -919,6 +939,10 @@ def _aggregate_group(
         "shifts": len(shifts),
         "by_receipt_state": receipt_counts,
         "tokens": tokens_block,
+        "resources": {
+            "cpu_time_usec": _count_aggregate([shift["resources"]["cpu_time_usec"] for shift in shifts]),
+            "peak_memory_bytes": _peak_aggregate([shift["resources"]["peak_memory_bytes"] for shift in shifts]),
+        },
         "output": output_block,
     }
 
@@ -1212,6 +1236,7 @@ def build_coordinator_shifts(
             "started_at": _iso(started_dt) if started_dt is not None else None,
             "finished_at": _iso(finished_dt) if finished_dt is not None else None,
             "tokens": usage.as_dict(),
+            "resources": _shift_resources({} if conflicted else record),
             "output": {
                 "owner_visible_results_landed": results_landed,
                 "prs_merged": prs_merged,
@@ -1247,6 +1272,7 @@ def build_coordinator_shifts(
                 "started_at": None,
                 "finished_at": None,
                 "tokens": NormalizedUsage(None, None, None, None, None, "absent", "missing", "unreported_shift").as_dict(),
+                "resources": _shift_resources({}),
                 "output": {
                     "owner_visible_results_landed": None,
                     "prs_merged": None,
@@ -1353,16 +1379,32 @@ def _fmt_int(value: int | None) -> str:
     return "unknown" if value is None else f"{value:,}"
 
 
-def _fmt_agg_int(block: Mapping[str, Any]) -> str:
-    if block.get("complete") and block.get("total") is not None:
-        return f"{int(block['total']):,}"
+def _fmt_cpu(value: int | None) -> str:
+    return "unknown" if value is None else f"{value / 1_000_000:,.1f}s"
+
+
+def _fmt_memory(value: int | None) -> str:
+    return "unknown" if value is None else f"{value / 2**20:,.0f}MiB"
+
+
+def _fmt_agg_int(
+    block: Mapping[str, Any], *, fmt: Callable[[int | None], str] = _fmt_int,
+    whole: str = "total", partial: str = "known_sum",
+) -> str:
+    if block.get("complete") and block.get(whole) is not None:
+        return fmt(block[whole])
     known = int(block.get("known") or 0)
     denom = int(block.get("denominator") or 0)
     if denom == 0:
         return "n/a (0 shifts)"
     if known == 0:
         return f"unknown (0/{denom} known)"
-    return f"unknown (known {int(block['known_sum']):,} across {known}/{denom})"
+    return f"unknown (known {fmt(block[partial])} across {known}/{denom})"
+
+
+def _fmt_agg_resources(block: Mapping[str, Any]) -> str:
+    peak = _fmt_agg_int(block["peak_memory_bytes"], fmt=_fmt_memory, whole="max", partial="known_max")
+    return f"cpu={_fmt_agg_int(block['cpu_time_usec'], fmt=_fmt_cpu)}, max_peak_memory={peak}"
 
 
 def _fmt_rounds(block: Mapping[str, Any]) -> str:
@@ -1412,6 +1454,7 @@ def render_coordinator_shifts(section: Mapping[str, Any]) -> list[str]:
         f"uncached={_fmt_agg_int(tok_totals['uncached_input_tokens'])}, "
         f"cache_read={_fmt_agg_int(tok_totals['cache_read_tokens'])}, "
         f"output={_fmt_agg_int(tok_totals['output_tokens'])} | "
+        f"{_fmt_agg_resources(totals['resources'])} | "
         f"results={_fmt_agg_int(out_totals['owner_visible_results_landed'])}, "
         f"prs_merged={_fmt_agg_int(out_totals['prs_merged'])}, "
         f"review_rounds={_fmt_rounds(out_totals['review_rounds_to_approval'])}, "
@@ -1429,6 +1472,7 @@ def render_coordinator_shifts(section: Mapping[str, Any]) -> list[str]:
             f"uncached={_fmt_agg_int(ftok['uncached_input_tokens'])} "
             f"cache_read={_fmt_agg_int(ftok['cache_read_tokens'])} "
             f"output={_fmt_agg_int(ftok['output_tokens'])} | "
+            f"{_fmt_agg_resources(block['resources'])} | "
             f"results={_fmt_agg_int(fout['owner_visible_results_landed'])} "
             f"prs_merged={_fmt_agg_int(fout['prs_merged'])} "
             f"review_rounds={_fmt_rounds(fout['review_rounds_to_approval'])} "
@@ -1456,6 +1500,8 @@ def render_coordinator_shifts(section: Mapping[str, Any]) -> list[str]:
             f"input={_fmt_int(tok['input_tokens'])} uncached={_fmt_int(tok['uncached_input_tokens'])} "
             f"cache_read={_fmt_int(tok['cache_read_tokens'])} ({tok['cache_attribution']}) "
             f"output={_fmt_int(tok['output_tokens'])} | "
+            f"cpu={_fmt_cpu(row['resources']['cpu_time_usec'])} "
+            f"peak_memory={_fmt_memory(row['resources']['peak_memory_bytes'])} | "
             f"results={_fmt_int(out['owner_visible_results_landed'])} "
             f"prs={_fmt_int(out['prs_merged'])} rounds={rounds_text} "
             f"corr={_fmt_int(out['owner_corrections'])} missed={_fmt_int(out['missed_reports'])} "

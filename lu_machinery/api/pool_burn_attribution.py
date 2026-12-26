@@ -623,11 +623,13 @@ def aged(result: object, age_s: float) -> dict[str, Any]:
 
 def _row_at_age(row: Mapping[str, Any], age: float | None, *, expired: bool) -> dict[str, Any]:
     served = {**row, "reading_age_s": None if age is None else round(age, 1)}
-    if row.get("reading_state") == "known" and (
-            expired or age is None or not 0 <= age <= quota_history.ROUTING_BUDGET_MAX_AGE_S):
-        served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"), avg_workers_1h=None)
+    went_stale = row.get("reading_state") == "known" and (
+        expired or age is None or not 0 <= age <= quota_history.ROUTING_BUDGET_MAX_AGE_S)
+    if went_stale:
+        served.update(reading_state="stale", remaining_pct=None, burn=_no_burn("reading_stale"))
     if expired:
         served["consumers"] = None
+    if (went_stale or expired) and "avg_workers_1h" in row:  # ``public_view`` omits this internal key
         served["avg_workers_1h"] = None
     return served
 

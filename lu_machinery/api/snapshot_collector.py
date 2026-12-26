@@ -248,6 +248,10 @@ def _project_task(
     if ORCHESTRATOR_KEY in record:
         orch = record[ORCHESTRATOR_KEY]
         result[ORCHESTRATOR_KEY] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
+        # The coordinator shift report reads these from the inventory; no reader needs them for a worker.
+        for key in ("worker_cpu_usage_usec", "worker_memory_peak_bytes"):
+            if key in record:
+                result[key] = record[key]
     agent = record.get("agent")
     pools = accounts.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
