@@ -13,6 +13,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -951,6 +952,50 @@ def test_a_writer_that_lacks_a_slot_on_main_still_holds_the_peer_it_waits_for(wa
     _submit("writer", brief=b"1", refusal=_refusal("write_workers"), decision=_placed("main", "peer"))
     assert isinstance(_submit("on-main", brief=b"2", mode="read-only", decision=_placed("main")), queue.Submission)
     assert _submit("on-peer", brief=b"3", mode="read-only", decision=_placed("peer")).ticket["limits"] == ["queue_order"]
+
+
+def test_automatic_retry_does_not_reread_the_queue_per_peer_or_reuse_it_at_publication(waiting, monkeypatch):
+    """Defect class: repeated ticket reads per peer, or a stale placement view lets a late review lose its place."""
+    writer = _submit("writer", brief=b"1", refusal=_refusal("write_workers"), decision=_placed("main", "a", "b")).ticket
+    ticket = _submit("reader", brief=b"2", mode="read-only", refusal=_refusal()).ticket
+    monkeypatch.setenv(queue.TICKET_ENV, _own(ticket))
+    reader = queue.Submission([])
+    reader.request = reader.ticket
+    load = Mock(wraps=queue._load)
+    monkeypatch.setattr(queue, "_load", load)
+    assert reader.awaited() == {"a", "b"}  # only the writer needs a slot on main
+    assert load.call_count == 2
+    queue._save({**writer, "servers": ["main", "new"]})
+    assert reader.awaited() == {"new"}
+    _submit("review", "--review-profile", "code", brief=b"3", mode="read-only", refusal=_refusal())
+    with pytest.raises(host_admission.Refused) as refused, reader.publishing("main"):
+        pytest.fail("passed a review that arrived after placement")
+    assert refused.value.admission_record["limits_hit"] == ["queue_order"]
+
+
+def test_monitor_does_not_reread_tickets_and_waiters_for_each_position(waiting, monkeypatch, tmp_path):
+    """Defect class: quadratic store reads to count predecessors, or counting ties, dead waiters and holds."""
+    turn = _submit("turn", brief=b"1", refusal=_paced(tmp_path)).ticket
+    first = _submit("first", brief=b"2", refusal=_refusal()).ticket
+    for index, name in enumerate(("tie", "dead", "held", "last")):
+        queued_at = datetime.fromisoformat(first["queued_at"]) + timedelta(seconds=index)
+        queue._save({**first, "task_id": name, "file": f"{name}.json", "meter": "codex:b",
+                     "queued_at": first["queued_at"] if name == "tie" else queued_at.isoformat(),
+                     "process_start": None if name == "dead" else first["process_start"]})
+    _hold("held", first["run_nonce"])
+    (queue.directory() / "damaged.json").write_text("{")
+    expected = [queue.view(ticket) for ticket in queue.tickets()]
+    reads = {name: Mock(wraps=getattr(queue, name)) for name in ("_load", "_own_record", "_alive")}
+    for name, spy in reads.items():
+        monkeypatch.setattr(queue, name, spy)
+    rows = queue.rows(waiting.tasks)
+    assert rows == expected
+    assert {row["task_id"]: row["position"] for row in rows} == {
+        "turn": 1, "first": 1, "tie": 2, "dead": 4, "held": 4, "last": 4,
+    }
+    assert {name: spy.call_count for name, spy in reads.items()} == {"_load": 7, "_own_record": 6, "_alive": 6}
+    queue.cancel(turn["task_id"])
+    assert queue.rows(waiting.tasks)[-1]["position"] == 3
 
 
 def test_the_waiting_process_tries_only_in_its_turn(waiting, monkeypatch):
