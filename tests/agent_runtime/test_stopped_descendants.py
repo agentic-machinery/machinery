@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -136,3 +137,51 @@ def test_running_and_intentionally_stopped_descendants_are_left_alone(tmp_path, 
     assert record["status"] == "running"
     assert "last_stopped_command" not in record
     assert events == []
+
+
+def _stat_row(pid, parent, group, start, state="T"):
+    # Fields 3 through 52, with a comm that cannot be split on the first closing parenthesis.
+    stop = int(signal.SIGTTIN) if state == "T" else 0
+    fields = [state, parent, group, 1, 42, 10, *([0] * 13), start, *([0] * 29), stop]
+    return f"{pid} (job ) name) {' '.join(map(str, fields))}\n"
+
+
+@pytest.fixture
+def stopped_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(watchdog, "_PROC_ROOT", str(tmp_path))
+    for pid in (10, 20, 21):
+        (tmp_path / str(pid)).mkdir()
+    (tmp_path / "10/stat").write_text(_stat_row(10, 1, 10, 100, "S"))
+    (tmp_path / "20/stat").write_text(_stat_row(20, 10, 20, 200))
+    return tmp_path / "21/stat"
+
+
+@pytest.mark.parametrize("peer", ["unrelated-member", "missing-field-52"])
+def test_unrelated_member_or_incomplete_snapshot_resets_grace(stopped_group, peer):
+    history = {}
+    # A vanished peer alone does not invalidate the observation.
+    watchdog._recover_stopped_groups(10, 0, history, pytest.fail)
+    assert history == {frozenset({(20, 200)}): 0}
+    if peer == "unrelated-member":
+        stopped_group.write_text(_stat_row(21, 1, 20, 210))
+    else:
+        stopped_group.write_text(_stat_row(21, 1, 21, 210, "S").removesuffix(" 0\n"))
+    watchdog._recover_stopped_groups(10, 1, history, pytest.fail)
+    assert history == {}
+
+
+def test_reused_peer_after_pinning_leader_prevents_signal(stopped_group, monkeypatch):
+    stopped_group.write_text(_stat_row(21, 20, 20, 210))
+
+    def pin_leader(pid):
+        assert pid == 20
+        stopped_group.write_text(_stat_row(21, 20, 20, 211))
+        return os.open(stopped_group.parent, os.O_RDONLY)
+
+    monkeypatch.setattr(os, "pidfd_open", pin_leader)
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *_: pytest.fail("signalled a reused peer"))
+    key = frozenset({(20, 200), (21, 210)})
+    history = {key: 0}
+    watchdog._recover_stopped_groups(10, watchdog._STOPPED_COMMAND_GRACE_S, history, pytest.fail)
+    assert stopped_group.read_text() == _stat_row(21, 20, 20, 211)
+    assert history == {key: 0}

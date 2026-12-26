@@ -24,6 +24,7 @@ DEFAULT_INITIAL_RESPONSE_TIMEOUT_S = 600
 TERMINAL_EXIT_GRACE_S = 30
 _STOPPED_COMMAND_GRACE_S = 60
 _STOPPED_COMMAND_SCAN_S = 5
+_PROC_ROOT = "/proc"
 # Linux pidfd_send_signal(2) group scope, available since Linux 6.9.
 _PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2
 _TERMINAL_STOP_SIGNALS = frozenset({getattr(signal, "SIGTTIN", 0), getattr(signal, "SIGTTOU", 0)}) - {0}
@@ -54,10 +55,12 @@ class _ProcessStat:
         )
 
 
-def _process_stat(path: Path) -> _ProcessStat:
+def _process_stat(pid: str | int) -> _ProcessStat:
+    with open(f"{_PROC_ROOT}/{pid}/stat", "rb", buffering=0) as stream:
+        raw = stream.read()
     # comm can contain whitespace and closing parentheses. Linux exposes the
     # group stop signal in field 52 of /proc/<pid>/stat when the state is T.
-    fields = path.read_bytes().rsplit(b")", 1)[1].split()
+    fields = raw.rsplit(b")", 1)[1].split()
     return _ProcessStat(
         fields[0], int(fields[1]), int(fields[2]), int(fields[4]), int(fields[5]),
         int(fields[19]), int(fields[49]),
@@ -77,7 +80,7 @@ def _descends_from(process: _ProcessStat, root: int, snapshot: dict[int, _Proces
 
 def _argv_head(pid: int) -> str:
     try:
-        with Path(f"/proc/{pid}/cmdline").open("rb") as stream:
+        with Path(f"{_PROC_ROOT}/{pid}/cmdline").open("rb") as stream:
             head, separator, _ = stream.read(4096).partition(b"\0")
     except OSError:
         return "<unavailable>"
@@ -94,7 +97,7 @@ def _kill_stopped_group(group: int, members: dict[int, _ProcessStat]) -> str | N
             argv_head = _argv_head(group)
             # Recheck the process identities and states just before using the
             # pinned lead PID. A reused PID or a resumed job must be left alone.
-            if any(_process_stat(Path(f"/proc/{pid}/stat")) != stat for pid, stat in members.items()):
+            if any(_process_stat(pid) != stat for pid, stat in members.items()):
                 return None
             signal.pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
             return argv_head
@@ -111,12 +114,13 @@ def _recover_stopped_groups(
     snapshot: dict[int, _ProcessStat] = {}
     groups: dict[int, dict[int, _ProcessStat]] = defaultdict(dict)
     try:
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdecimal():
+        # Snapshot all names before reading stats, without constructing a Path per process.
+        for name in os.listdir(_PROC_ROOT):
+            if not name.isdecimal():
                 continue
-            pid = int(entry.name)
+            pid = int(name)
             try:
-                stat = _process_stat(entry / "stat")
+                stat = _process_stat(name)
             except (FileNotFoundError, ProcessLookupError):
                 continue
             snapshot[pid] = stat
