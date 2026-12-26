@@ -64,6 +64,7 @@ _AGENT = re.compile(r"(?m)^X-Agent:[ \t]*([a-z][a-z0-9-]*/[\w.-]+)[ \t]*$")
 _FAULTS = {"wrong", "stronger", "reference", "uncheckable"}  # The words of the site's source check.
 _VERDICTS = {"ok", "none", *_FAULTS}
 _REF = re.compile(r"[A-Za-z0-9][\w./-]*")
+_NAMES = re.compile(r"(?im)^(Authored by|Reviewer model)\b")  # The publication check takes such a line for the reviewer's name.
 _ITEM = re.compile(r"(?m)^(?=- \[[0-9a-f]{8}\] )")
 
 
@@ -137,7 +138,7 @@ def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
                                 None if whole else "more files or commits than GitHub lists"),
                 "agents": sorted({agent for c in commits for agent in _AGENT.findall(c["commit"]["message"])}),
             }
-        rows.append(row)
+        rows.append({**row, "ref": pull["head"]["ref"]})  # A branch can get another name without a new commit.
     if rows != list(known.values()):
         history.replace_file(saved.parent, saved.name, json.dumps(rows).encode())
     return rows
@@ -251,8 +252,6 @@ def _ids(row: Row) -> list[str]:
 def repair_order(page: str, pull: Row, points: Sequence[Row], task_id: str) -> tuple[str, list[str]]:
     """The brief of a repair and the paths it may change. The records of the readings are not among them."""
     kind, slug = page.split("/")
-    if not _REF.fullmatch(pull["ref"]):
-        raise ValueError("The branch has an unusual name")
     paths = [path.format(slug) for path in (_TEXTS[kind], *_BESIDE[kind])]
     listed_points = "\n".join(json.dumps(point, ensure_ascii=False) for point in points)
     return f"""Card: {load_fleet_repos()['machinery'].github}#2805
@@ -410,6 +409,8 @@ class Work(runner.Runner):
         pull = mine[0]
         if pull["foreign"]:
             raise NeedsDecision(f"The pull request also changes {pull['foreign']}, so its page is not built here")
+        if not _REF.fullmatch(pull["ref"]):
+            raise NeedsDecision("The branch has an unusual name, which the starter could take for an option")
         if any(run is not entry and run["state"] == "running" for run in runs):
             return "An order from the page history or an earlier pull request is still running"
         for agent in pull["agents"]:  # Somebody who still writes would change the text under the readers.
@@ -613,9 +614,12 @@ class Work(runner.Runner):
 
     def _verdict(self, attempt: Row) -> str:
         """The word of the last reader. The publication check looks for these lines in the comment."""
-        lines = self._answer(attempt).splitlines()
+        answer = self._answer(attempt)
+        lines = answer.splitlines()
         words = [line.removeprefix("VERDICT: ") for line in lines if re.match(r"(?i)\s*VERDICT\b", line)]
-        if len(words) != 1 or words[0] not in ("APPROVED", "CHANGES_REQUESTED") or not set(attempt["lines"]) <= set(lines):
+        # It compares the comment with the answer byte by byte, and GitHub keeps no space around a comment.
+        if (len(words) != 1 or words[0] not in ("APPROVED", "CHANGES_REQUESTED") or not set(attempt["lines"]) <= set(lines)
+                or "\r" in answer or answer.removesuffix("\n") != answer.strip() or _NAMES.search(answer)):
             raise NeedsDecision(f"The answer of {attempt['task_id']} is not in the form of a last reading, the tool needs a repair")
         return words[0]
 
@@ -700,9 +704,9 @@ class Work(runner.Runner):
                 args += ["--path", path]
             extra += ["--branch", pull["ref"], "--pr-scope", str(pull["number"])]
         elif need["step"] == FINAL:
-            text = final_order(runner._public(page), pull, (packet["folder"] / "page.txt").read_text(encoding="utf-8"), need["lines"], task_id)
+            text = final_order(runner._public(page), {**pull, "head": packet["head"]}, (packet["folder"] / "page.txt").read_text(encoding="utf-8"), need["lines"], task_id)
             args.append("--review")
-            extra += ["--worktree", "--branch", pull["ref"], "--pinned-head", pull["head"]]
+            extra += ["--worktree", "--branch", pull["ref"], "--pinned-head", packet["head"]]  # The same text, and this commit was fetched.
         else:
             order = packet["folder"].with_name(need.get("head", packet["folder"].name)) / "sentences.md"
             text = cut(order.read_text(encoding="utf-8"), need["ids"], task_id)

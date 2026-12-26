@@ -50,10 +50,11 @@ class Site:
     def list(self, *pages):
         (self.batch / work.LIST).write_text(json.dumps({"pages": pages}))
 
-    def push(self, number=7, head="1", *, slug="example", files=("entry.json",), agents=("agy/first-writer",), fork=False, base="main", **text):
+    def push(self, number=7, head="1", *, slug="example", files=("entry.json",), agents=("agy/first-writer",), fork=False, base="main",
+             ref="codex/branch-7", **text):
         """A new head. ``text`` says what its orders look like."""
         self.pulls[number] = {"head": head * 40, "files": [
-            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base}
+            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base, "ref": ref}
         for harness, name in (agent.split("/") for agent in agents):
             if harness in HARNESS and not (self.tasks / f"{name}.json").exists():
                 self.write(name, status="done", run_nonce="n", model={"agy": "gemini-4-hydrogen-medium"}.get(harness, MODELS[HARNESS[harness]]))
@@ -64,7 +65,7 @@ class Site:
         name = endpoint.split("?")[0]
         if name == "pulls":
             return [{"number": n, "base": {"ref": p["base"]},
-                     "head": {"sha": p["head"], "ref": f"codex/branch-{n}", "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
+                     "head": {"sha": p["head"], "ref": p["ref"], "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
                     for n, p in self.pulls.items()]
         if name.startswith("compare/"):
             return self.diff
@@ -384,7 +385,8 @@ def test_objection_that_the_repair_declines_needs_a_decision(site):
 
 
 @pytest.mark.parametrize("change", [("VERDICT: APPROVED", "VERDICT: APPROVED\nVERDICT: APPROVED"), ("APPROVED", "FINE"), ("Step: final_read", ""),
-                                    ("VERDICT: ", "**VERDICT:** ")])
+                                    ("VERDICT: ", "**VERDICT:** "), ("wrong.\n", "wrong.\n\n"), ("Step:", "\nStep:"), ("\n\n", "\r\n\r\n"),
+                                    ("F1 ", "Authored by: gpt-6.3-astra\n")])
 def test_last_answer_in_a_wrong_form_is_neither_posted_nor_read_again(site, change):
     """Defect class: a comment that the publication check refuses, or a reading paid for twice for its form."""
     site.run()
@@ -450,9 +452,33 @@ def test_repair_without_a_commit_or_a_clear_answer_stops_the_page(site, answer, 
 
 
 def test_branch_name_that_could_be_read_as_an_option_never_reaches_the_starter(site):
-    """Defect class: a branch whose name changes the order of the repair."""
-    with pytest.raises(ValueError, match="unusual name"):
-        work.repair_order(PUBLIC, {"ref": "--force\n", "number": 7, "head": "1" * 40}, [], "page-1")
+    """Defect class: a branch whose name changes the order of a repair or of the last reading."""
+    site.push(ref="--force")
+    site.run()
+    assert not site.starts and "unusual name" in site.entry()["reason"]
+
+
+def test_new_name_of_a_branch_is_used_without_a_new_commit(site):
+    """Defect class: an order for a branch that does not exist, because its name was saved with the files."""
+    site.run()
+    saved = json.loads((site.batch / "page-history/pulls.json").read_text())
+    (site.batch / "page-history/pulls.json").write_text(json.dumps([{k: v for k, v in row.items() if k != "ref"} for row in saved]))
+    site.pulls[7]["ref"] = "codex/renamed"
+    site.finish()
+    site.run()
+    args = site.args[site.starts[-1]]
+    assert args[args.index("--branch") + 1] == "codex/renamed"
+
+
+def test_last_reading_stands_on_the_commit_that_was_fetched(site):
+    """Defect class: a last reading that cannot start, because a commit with records only was never fetched here."""
+    site.run()
+    site.finish()
+    site.push(head="2")
+    site.diff["files"] = [{"filename": "site/src/data/source-checks/bio/example.json"}]
+    site.run()
+    args = site.args[site.starts[-1]]
+    assert site.parts(final=True) and args[args.index("--pinned-head") + 1] == "1" * 40 and site.built == ["1"]
 
 
 def test_sentence_with_an_unknown_verdict_is_asked_again(site):
