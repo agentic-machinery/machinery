@@ -445,3 +445,103 @@ for (const html of [overviewTile(pods,'ready'), renderPage({page:pods})]) {
 assert.ok(matches(pods,{...none,text:'module-2.1'}));
 assert.doesNotMatch(overviewTile({...pods,url:'javascript:bad()'},'ready'),/javascript:/);
 """)
+
+
+def test_an_open_page_shows_the_new_version_and_each_change_without_a_reload(tmp_path: Path) -> None:
+    """Defect class: a version in work is hidden or mixed with the public one, a change waits for a reload, a quiet look
+    rebuilds the page, or an older stored answer replaces a live one."""
+    _run(tmp_path, r"""
+const elements = new Map(), timers = [], asked = [];
+let painted = 0;
+const element = id => {
+  if (!elements.has(id)) {
+    let html = '';
+    elements.set(id, {id, textContent: '', className: '', value: '', hidden: false, dataset: {}, addEventListener() {},
+      get innerHTML() { return html; }, set innerHTML(next) { html = next; if (id === 'pages-content') painted += 1; }});
+  }
+  return elements.get(id);
+};
+globalThis.document = {getElementById: element, addEventListener() {}, activeElement: null, title: '', visibilityState: 'visible'};
+globalThis.setInterval = (run, every) => { timers.push([run, every]); };
+globalThis.setTimeout = () => {};
+globalThis.location = {search: '?page=a1/lesson-01', pathname: '/pages'};
+const ok = id => ({id, state: 'ok', read_at: '2026-12-26T21:30:00Z', reason: null, since: null});
+const live = (revision, second, extra = {}) => ({revision, looked_at: `2026-12-26T21:30:0${second}Z`, changed_at: '2026-12-26T21:14:00Z',
+  sources: [ok('files'), ok('github')], ...extra});
+const work = {number: 7, title: 'New <b>text</b>', url: 'https://github.com/o/r/pull/7', head: 'a', draft: false, merged_at: null,
+  changed_at: '2026-12-26T21:00:00Z', reason: null, steps: [step('write', 'done'), step('sound', 'done'), step('publish', 'next')]};
+const full = (state, extra = {}) => ({availability: 'ok', stale: false, git_available: true, page: page('lesson-01', {title: 'Hello!'}),
+  work: [], live: state, ...extra});
+let answers = {};
+Machinery.fetchJson = async url => {
+  asked.push(url);
+  const answer = url.startsWith('/api/state/page-live/') ? answers.live : answers.stored;
+  if (answer instanceof Error) throw answer;
+  return {data: answer, ageHeader: '0', boundHeader: '60', state: 'fresh', receivedAt: Date.now(), url};
+};
+const settle = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+const tick = async every => { timers.find(([, time]) => time === every)[0](); await settle(); };
+const plain = html => visible(html).replace(/\s+/g, ' ');
+const top = () => plain(element('pages-live').innerHTML), body = () => element('pages-content').innerHTML;
+
+// Without a live answer the stored records are shown, and the page says so.
+answers = {live: new Error('x: HTTP 503'), stored: full(undefined)};
+boot(); await settle();
+assert.match(body(), /Hello!/);
+assert.match(top(), /live view does not answer/);
+
+// A course without a step file has no live view. Its stored records are the normal answer, without a warning.
+answers.live = new Error('x: HTTP 404');
+await tick(Machinery.REFRESH_MS);
+assert.equal(element('pages-live').hidden, true);
+
+answers = {live: full(live('one', 1)), stored: new Error('not asked')};
+await tick(Machinery.REFRESH_MS);
+assert.equal(element('pages-live').hidden, false);
+assert.match(top(), /Last change: 26 Dec 2026, 21:14 UTC · Last look: 21:30:01 UTC/);
+assert.doesNotMatch(element('pages-live').innerHTML + body(), /class="warn"/);
+assert.doesNotMatch(body(), /New version in work/);
+
+// A quiet look asks with the revision on the page, moves the time and leaves the page alone.
+let before = painted;
+answers.live = {unchanged: true, live: live('one', 6)};
+await tick(LIVE_EVERY_MS);
+assert.match(asked.at(-1), /page-live\/v1\/a1\/lesson-01\?known=one$/);
+assert.match(top(), /Last look: 21:30:06/);
+assert.equal(painted, before);
+
+// A new version gets its own row, beside the public one.
+answers.live = full(live('two', 7), {work: [work]});
+await tick(LIVE_EVERY_MS);
+const [now, next] = body().split('New version in work');
+assert.match(plain(now), /Public now[\s\S]*1 of 2 steps are done/);
+assert.match(plain(next), /pull request 7 · New &lt;b&gt;text[\s\S]*2 of 3 steps are done/);
+assert.match(next, /href="https:\/\/github.com\/o\/r\/pull\/7"/);
+
+// A row without a count says why, and a silent source is named with its age.
+const silent = {id: 'github', state: 'unreachable', read_at: '2026-12-26T21:00:00Z', reason: 'github_rate_limited', since: null};
+const late = {id: 'files', state: 'late', read_at: '2026-12-26T21:30:00Z', reason: 'files_behind_github', since: '2026-12-26T21:20:00Z'};
+answers.live = full(live('three', 8, {sources: [late, silent]}), {work: [{...work, steps: null, reason: 'version_unreadable'}]});
+await tick(LIVE_EVERY_MS);
+assert.match(plain(body()), /steps are not known\. One of its files could not be read/);
+assert.match(top(), /behind GitHub\. The change of 26 Dec 2026, 21:20 UTC is not here yet/);
+assert.match(top(), /GitHub cannot be read[\s\S]*limit of calls[\s\S]*from 21:00:00 UTC \(.* old\)/);
+
+// When the Monitor falls silent the live answer stays, with a warning; the older stored one never replaces it.
+answers = {live: new Error('Failed to fetch'), stored: full(undefined, {page: page('lesson-01', {title: 'Old!'})})};
+await tick(LIVE_EVERY_MS);
+assert.match(top(), /could not be reached[\s\S]*Newer changes can be missing/);
+await tick(Machinery.REFRESH_MS);
+assert.match(body(), /You see the last answer[\s\S]*Hello!/);
+assert.doesNotMatch(body(), /Old!/);
+answers.live = {unchanged: true, live: live('three', 9)};
+await tick(LIVE_EVERY_MS);
+assert.doesNotMatch(body(), /You see the last answer/);
+assert.match(top(), /Last look: 21:30:09/);
+
+// A hidden page asks nothing.
+document.visibilityState = 'hidden';
+const count = asked.length;
+await tick(LIVE_EVERY_MS);
+assert.equal(asked.length, count);
+""")

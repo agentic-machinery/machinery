@@ -2,7 +2,8 @@
 
 Serves ``GET /api/state/pages/v1`` and ``GET /api/state/page/v1/{kind}/{slug}``
 from a stored snapshot collected out of band (no git or GitHub reads on the HTTP
-request path). Both routes are guarded by the shared local Monitor access guard so
+request path). ``GET /api/state/page-live/v1/{kind}/{slug}`` collects one page now
+from our own files and never waits for GitHub. The routes are guarded by the shared local Monitor access guard so
 prompts remain readable only inside the Monitor.
 """
 
@@ -16,7 +17,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
-from lu_machinery.api import page_life, panel_values, snapshot_store
+from lu_machinery.api import page_life, page_live, panel_values, snapshot_store
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import (
@@ -186,8 +187,37 @@ async def get_page_v1(
     return JSONResponse(content=payload, headers=headers)
 
 
+@router.get("/page-live/v1/{kind}/{slug}")
+async def get_page_live(
+    kind: str,
+    slug: str,
+    request: Request,
+    known: str | None = Query(None, max_length=64, description="The revision the caller shows already."),
+    ctx: MonitorContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Return one page as it is now, with its versions in open pull requests and the state of each source."""
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+    if page_life.valid_kind(kind) is None or page_life.valid_slug(slug) is None:
+        return JSONResponse(status_code=400, content={"detail": "invalid kind or slug"}, headers=_NO_STORE)
+    try:
+        payload = await asyncio.to_thread(page_live.live(ctx).look, f"{kind}/{slug}", known)
+    except page_live.PageNotFound:
+        return JSONResponse(status_code=404, content={"detail": f"page not found: {kind}/{slug}"}, headers=_NO_STORE)
+    except OSError:
+        return JSONResponse(status_code=503, content={"detail": "page records unreadable"}, headers=_NO_STORE)
+    read_at = page_life._parse_utc_ts(payload["live"]["sources"][0]["read_at"])
+    age_s = max(0.0, time.time() - read_at.timestamp()) if read_at else None
+    return JSONResponse(content=payload, headers={
+        **_NO_STORE, **panel_values.snapshot_headers(age_s, page_live.STALE_AFTER_S)})
+
+
 def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
-    """Validate against the same snapshot as the detail view. A POST never starts a collection."""
+    """Validate against the answer that the view shows. A POST never starts a collection."""
+    held = page_live.live(ctx).held(page)
+    if held is not None:
+        return held
     if snapshot_store.is_snapshot_serve_mode(ctx):
         record = snapshot_store.get_snapshot_reader(ctx).read_snapshot("state:pages:v1")
         if record is None or record.status_code != 200 or record.unavailable:

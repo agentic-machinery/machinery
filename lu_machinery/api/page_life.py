@@ -24,6 +24,8 @@ import stat
 import subprocess
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -215,11 +217,28 @@ def _safe_rel_path(raw: object) -> str | None:
     return "/".join(parts)
 
 
+@dataclass(frozen=True)
+class Proposal:
+    """The head of an open pull request, laid over the merged files. ``commits`` dates each of its files."""
+
+    number: int
+    root: Path
+    removed: frozenset[str]
+    commits: Mapping[str, dict[str, Any]]
+
+
+_PROPOSAL: ContextVar[Proposal | None] = ContextVar("page_life_proposal", default=None)
+
+
 def _resolve_under(root: Path, rel_path: str) -> Path | None:
     """Resolve ``rel_path`` strictly inside ``root`` without following symlinks out of root."""
     clean = _safe_rel_path(rel_path)
     if clean is None:
         return None
+    if (proposal := _PROPOSAL.get()) is not None:
+        changed = proposal.root / clean
+        if clean in proposal.removed or changed.is_file() or (changed.is_dir() and not (root / clean).exists()):
+            root = proposal.root
     try:
         resolved_root = root.resolve()
         candidate = (resolved_root / clean).resolve()
@@ -1283,8 +1302,12 @@ def collect_task_and_verdict_index(
     out_private_active_pages: set[str] | None = None,
     out_private_active_paths: set[str] | None = None,
     out_private_page_tasks: list[dict[str, Any]] | None = None,
+    since: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
-    """Read local telemetry events and task records once per collector cycle (zero GitHub calls)."""
+    """Read local telemetry events and task records once per collector cycle (zero GitHub calls).
+
+    With ``since`` only what changed after it is read. The page's permanent record holds the rest.
+    """
     clock = now or datetime.now(UTC)
     if fleet_repos is None:
         try:
@@ -1304,6 +1327,8 @@ def collect_task_and_verdict_index(
             telemetry_reader.events(
                 batch_state,
                 telemetry_emit.PUBLIC,
+                limits=telemetry_emit.DEFAULT_LIMITS if since is None else replace(
+                    telemetry_emit.DEFAULT_LIMITS, age_days=(clock.date() - since.date()).days + 1),
                 today=clock,
                 trusted=True,
             )
@@ -1404,7 +1429,8 @@ def collect_task_and_verdict_index(
             candidates = files.keys() if files is not None else tasks_dir.iterdir()
             task_files = sorted(
                 (p for p in candidates if p.name.endswith(".json") and not p.name.startswith(".")
-                 and not p.name.endswith(".archived.json")),
+                 and not p.name.endswith(".archived.json")
+                 and (since is None or p.lstat().st_mtime >= since.timestamp())),
                 key=lambda p: files[p].info.st_mtime if files is not None else (
                     p.stat().st_mtime if not p.is_symlink() else 0.0),
                 reverse=True,
@@ -2755,11 +2781,18 @@ def _update_histories(
     verdicts_by_page: Mapping[str, Sequence[Mapping[str, Any]]],
     fleet_repos: Mapping[str, Any],
     now: datetime,
+    since: datetime | None = None,
 ) -> None:
     """Complete each page's permanent record from what this refresh found and put its state on the page.
 
     A page keeps showing what was found when its record cannot be read or written; ``history.state`` says so.
+    With ``since`` (a look at one page) nothing is written: the collector owns the records.
     """
+    if since is not None:
+        rows = {key: value for key, value in rows.items() if key in pages}
+        all_tasks = [task for task in all_tasks if task.get("page") in pages]
+        private_tasks = [task for task in private_tasks if task["page"].strip() in pages]
+        verdicts_by_page = {}
     batch_state = ctx.roots.batch_state_dir
     settled = telemetry_emit._terminal_statuses()
     # A task or a review may name a page that no workflow lists: its record is kept all the same.
@@ -2789,7 +2822,7 @@ def _update_histories(
     try:
         found = page_history.message_rows(
             default_plane_root(repo_root=ctx.roots.state_root),
-            since=now - timedelta(days=telemetry_emit.DEFAULT_LIMITS.age_days),
+            since=since or now - timedelta(days=telemetry_emit.DEFAULT_LIMITS.age_days),
             pages=histories.keys(),
             pages_of_task=pages_of_task,
             known={key: {row.get("message_id") for row in record["fleet_messages"]}
@@ -2810,7 +2843,7 @@ def _update_histories(
         fault = read_fault
         new = {**rows.get(key, {}), "fleet_messages": found.get(key, [])}
         complete = page_history.merged(record, new)
-        if fault is None and complete != record:
+        if fault is None and complete != record and since is None:
             try:
                 complete = page_history.add(batch_state, key, new, now=now)
             except page_history.HistoryError as exc:
@@ -3427,6 +3460,18 @@ def _load_workflow_exceptions(
     return accepted, errors
 
 
+def _is_publication(step: Mapping[str, Any], pages_cfg: Mapping[str, Any], publication_step_ids: set[str]) -> bool:
+    """Whether this step makes the page public."""
+    proof = step["proof"]
+    return bool(
+        (step.get("planned_who") or "").strip().lower() == "publisher"
+        or step["id"] in {"publish", "published"}
+        or step["id"] in publication_step_ids
+        or (proof["kind"] == "json_field" and pages_cfg.get("published_field")
+            and proof.get("field") == pages_cfg.get("published_field"))
+    )
+
+
 def _step_needs_decision(
     step: Mapping[str, Any],
     *,
@@ -3443,16 +3488,9 @@ def _step_needs_decision(
     proof = step["proof"]
     pkind = proof["kind"]
     planned_who = (step.get("planned_who") or "").strip().lower()
-    sid = step["id"]
     if pkind == "owner_read" or proof.get("actor") == "owner" or planned_who in _OWNER_IDENTITIES:
         return True, "owner_approval"
-    is_pub = (
-        planned_who == "publisher"
-        or sid in {"publish", "published"}
-        or sid in publication_step_ids
-        or (pkind == "json_field" and pages_cfg.get("published_field") and proof.get("field") == pages_cfg.get("published_field"))
-    )
-    if is_pub:
+    if _is_publication(step, pages_cfg, publication_step_ids):
         return True, "publication"
     return False, None
 
@@ -4056,24 +4094,62 @@ def _add_kubedojo(
                           status="coverage", observations=observations)
 
 
+@dataclass(frozen=True)
+class Look:
+    """One page, the files' history (it changes only with ``head``) and, for the version in work, its pull request.
+
+    Tasks, reviews and messages before ``since`` come from the page's permanent record.
+    """
+
+    kind: str
+    slug: str
+    head: str | None
+    history: tuple[bool, dict[str, dict[str, Any]], dict[str, list[int]], dict[str, dict[str, Any]]]
+    since: datetime
+    proposal: Proposal | None = None
+
+
+def file_history(ctx: MonitorContext) -> tuple[Path, tuple[bool, dict[str, Any], dict[str, list[int]], dict[str, Any]]]:
+    """The content root and the history of its workflow files, to reuse until its head moves."""
+    root = _resolve_content_root(ctx)
+    earliest: dict[str, dict[str, Any]] = {}
+    workflows, _, _ = load_workflows(root)
+    ok, commits, prs = collect_git_file_index(root, _workflow_git_prefixes(workflows), out_earliest_commit=earliest)
+    return root, (ok, commits, prs, earliest)
+
+
+def page_paths(root: Path, kind: str, slug: str) -> tuple[set[str], set[str]] | None:
+    """The files and folders that belong to one page alone, or None for a kind without a workflow."""
+    for workflow in load_workflows(root)[0]:
+        if workflow["kind"] == kind:
+            return _collect_page_paths_and_dirs(workflow, kind=kind, slug=slug)
+    return None
+
+
 def collect_page_life_snapshot(
     ctx: MonitorContext,
     *,
     repo_root: Path | None = None,
     workflow_dir: Path | None = None,
     now: datetime | None = None,
+    look: Look | None = None,
 ) -> dict[str, Any]:
-    """Collect the complete page-life snapshot from content workflows, git, and local task/telemetry stores."""
+    """Collect the complete page-life snapshot from content workflows, git, and local task/telemetry stores.
+
+    A ``look`` collects one page by the same rules, for the open view. It writes nothing.
+    """
     clock = now or datetime.now(UTC)
     collected_at = _isoformat_z(clock)
     root = _resolve_content_root(ctx, repo_root)
 
     workflows, workflow_errors, wf_reason = load_workflows(root, workflow_dir=workflow_dir)
+    # A look covers only a page with a workflow. The others change with a collection of all pages.
     older = {kind: _discover_pattern_slugs(root, _COURSE_FILE, kind=kind) for kind in _OLDER_COURSES
-             if not any(w["kind"] == kind for w in workflows)}
+             if look is None and not any(w["kind"] == kind for w in workflows)}
     kinds_summary: list[dict[str, Any]] = []
     coverage: dict[str, dict[str, Any]] = {}
-    _add_kubedojo(ctx, root, coverage, kinds_summary, workflow_errors)
+    if look is None:
+        _add_kubedojo(ctx, root, coverage, kinds_summary, workflow_errors)
     if not workflows and not any(older.values()) and not coverage:
         return {
             "schema_version": SNAPSHOT_SCHEMA,
@@ -4087,12 +4163,24 @@ def collect_page_life_snapshot(
             "workflow_errors": workflow_errors,
         }
 
-    prefixes = _workflow_git_prefixes(workflows)
-    if any(older.values()):
-        prefixes.extend(["plans/teacher-reads", *(f"site/src/content/docs/{k}" for k in older)])
-    head = _clean_head(root)
+    proposal = look.proposal if look else None
     earliest_commits: dict[str, dict[str, Any]] = {}
-    git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes, out_earliest_commit=earliest_commits)
+    if look is None:
+        prefixes = _workflow_git_prefixes(workflows)
+        if any(older.values()):
+            prefixes.extend(["plans/teacher-reads", *(f"site/src/content/docs/{k}" for k in older)])
+        head = _clean_head(root)
+        git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes, out_earliest_commit=earliest_commits)
+    else:
+        workflows = [wf for wf in workflows if wf["kind"] == look.kind]
+        head = look.head
+        git_ok, file_commits, file_prs, earliest_commits = look.history
+    if proposal is not None:
+        # The commits of the pull request carry no number: a merged pull request excuses a review that is older than
+        # the page file, because the merge dates the file. Here each file has its own date.
+        head = None
+        file_commits = {**file_commits, **proposal.commits}
+        file_prs = {**file_prs, **{path: [proposal.number, *file_prs.get(path, [])] for path in proposal.commits}}
     try:
         fleet_repos = telemetry_emit.load_fleet_repos()
     except (OSError, ValueError):
@@ -4111,6 +4199,7 @@ def collect_page_life_snapshot(
         out_private_active_pages=private_active_pages,
         out_private_active_paths=private_active_paths,
         out_private_page_tasks=private_page_tasks,
+        since=look.since if look else None,
     )
 
     # Load shared language-checks accepted words if present ({"words": {...}} or flat mapping).
@@ -4274,6 +4363,8 @@ def collect_page_life_snapshot(
                 resolved_plan_for_slug[pslug] = item
 
         slugs = sorted(set(all_existing_slugs) | set(planned_only_slugs))[:_MAX_PAGES_PER_KIND]
+        if look is not None:
+            slugs = [look.slug] if look.slug in slugs else []
         units = _a1_units(root) if any(s["uses_unit"] for s in wf["steps"]) else {}
         teacher_paths = {
             s["proof"]["path"] for s in wf["steps"]
@@ -4308,7 +4399,7 @@ def collect_page_life_snapshot(
             announcement = _parse_utc_ts(published_at) if published else None
             before_rule = {
                 s["id"] for s in wf["steps"]
-                if announcement and predates_requirement(published_at, s["required_since"])
+                if announcement and proposal is None and predates_requirement(published_at, s["required_since"])
             }
             if published_at is None and page_commit is not None:
                 published_at = page_commit.get("date")
@@ -4439,6 +4530,9 @@ def collect_page_life_snapshot(
                 ev: dict[str, Any]
                 if step["step_error"]:
                     ev = {"proved": False, "unknown": True, "reason": step["step_error"]}
+                elif proposal is not None and (
+                        pkind == "live_check" or _is_publication(step, wf["pages"], publication_step_ids)):
+                    ev = {"proved": False, "reason": "not_merged"}
                 elif pkind == "file" and not step["required_for_publish"] and proof_cfg.get("path") in teacher_paths:
                     # The older workflow pointed at a teacher reading, which proves nothing about the live page.
                     ev = {"proved": False, "reason": "missing_live_receipt", "explanation": "No post-publication receipt."}
@@ -4745,10 +4839,12 @@ def collect_page_life_snapshot(
                     invalid_steps.append(sid)
                     missing_by_step[sid] += 1
                 else:
-                    bypassed = in_waiting or ev.get("reason") == "missing_live_receipt" or (
-                        published is True and (step["required_for_publish"] or pkind in _RECEIPT_KINDS)
-                    ) or (
-                        later_active and step["required_for_publish"]
+                    bypassed = ev.get("reason") != "not_merged" and (
+                        in_waiting or ev.get("reason") == "missing_live_receipt" or (
+                            published is True and (step["required_for_publish"] or pkind in _RECEIPT_KINDS)
+                        ) or (
+                            later_active and step["required_for_publish"]
+                        )
                     )
                     if bypassed:
                         status = "missing"
@@ -5132,7 +5228,7 @@ def collect_page_life_snapshot(
     _update_histories(
         ctx, pages_by_key, histories, history_rows,
         all_tasks=all_tasks, private_tasks=private_page_tasks, verdicts_by_page=verdicts_by_page,
-        fleet_repos=fleet_repos, now=clock,
+        fleet_repos=fleet_repos, now=clock, since=look.since if look else None,
     )
     pages_by_key.update(coverage)
     return {
@@ -5693,6 +5789,8 @@ def send_page_request(
             meta: dict[str, Any] = {
                 "Page": page, "action": command.action, "request_id": command.request_id, "identity": identity,
                 "step": command.step, "steps": steps, "task_id": f"page-{uuid4().hex}",
+                # The page runner compares it with the page before it starts anything.
+                "revision": command.revision,
             }
             parent = None
             if stop:
