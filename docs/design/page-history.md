@@ -21,6 +21,10 @@ Both serve a stored snapshot, collected every 3 minutes from the step files in t
 (`plans/workflow/*.json`), the proof files, the Git history and the task records. The program works the
 actual state out from proofs. Nobody types it in.
 
+A checked step keeps the time of the approval that the page's reading record links for it. A later approval of
+the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
+recordings it names (`sound_sha256`).
+
 ## Rules of the page
 
 - An unknown value shows its reason. A reason code without plain words shows the text of the record.
