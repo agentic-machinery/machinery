@@ -7450,14 +7450,21 @@ def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_b
     spoof_unicode_quote = '{"word": "\\u0449\\u043e\\u0434\\u043d\\u044f", "note": "\\u0022pos\\u0022: \\u0022noun\\u0022"}'
     spoof_cyrillic_key = json.dumps({"word": "щодня", "note": '"вода": []'}, indent=2, ensure_ascii=False)
     spoof_wrapped_member = json.dumps({"word": "щодня", "note": '"pos":\n  "noun"'}, indent=2, ensure_ascii=False)
+    spoof_empty_key = json.dumps({"word": "щодня", "note": '"": "x"'}, indent=2, ensure_ascii=False)
     assert matcher('"pos": "noun"', spoof_raw) is False
+    assert matcher('"pos":', spoof_raw) is False
     assert matcher('"pos": "noun"', spoof_unicode_quote) is False
     assert matcher('"вода": []', spoof_cyrillic_key) is False
     assert matcher('"pos":\n  "noun"', spoof_wrapped_member) is False
     assert matcher('"pos": "noun"', spoof_wrapped_member) is False
+    assert matcher('"":', spoof_empty_key) is False
 
-    # F4: verified relay captures (both content text and structuredContent) enforce the same member-structure guard.
-    spoof_payload = {"word": "щодня", "note": '"pos": "noun"', "wrapped": '"pos":\n  "noun"', "ukr": '"вода": []'}
+    # F4: verified relay captures (both content text and structuredContent) and AGY streams enforce the same
+    # member-structure guard, including key-and-colon excerpts ("pos":) and empty keys ("":).
+    spoof_payload = {
+        "word": "щодня", "note": '"pos": "noun"', "wrapped": '"pos":\n  "noun"',
+        "ukr": '"вода": []', "empty": '"": "x"',
+    }
     spoof_relay_trace = json.dumps({
         "tool": "verify_words",
         "arguments": {"words": ["щодня"]},
@@ -7468,13 +7475,62 @@ def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_b
         },
     }, ensure_ascii=False) + "\n"
     spoof_relay_events = captured_sources_events(spoof_relay_trace, trusted_relay=True)
-    for spoof_excerpt in ('"pos": "noun"', '"pos":\n  "noun"', '"вода": []'):
-        spoof_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
-            {"summary": "Looks good.", "sources": spoof_excerpt}, ensure_ascii=False,
+    spoof_agy_stream = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "state": "DONE", "step_index": 4, "tool_name": "call_mcp_tool",
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "output": json.dumps(spoof_payload, indent=2, ensure_ascii=False),
+                "parameters": {"ServerName": "sources", "ToolName": "verify_words", "Arguments": {"words": ["щодня"]}},
+            },
+        },
+    }, ensure_ascii=False) + "\n"
+    spoof_agy_events = captured_sources_events(spoof_agy_stream)
+    for spoof_events in (spoof_relay_events, spoof_agy_events):
+        for spoof_excerpt in ('"pos":', '"pos": "noun"', '"pos":\n  "noun"', '"вода": []', '"":'):
+            spoof_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+                {"summary": "Looks good.", "sources": spoof_excerpt}, ensure_ascii=False,
+            ) + "\n```\n"
+            _, spoof_res = validate_ukrainian_reply_claims(spoof_reply, tool_events=spoof_events)
+            assert spoof_res.claims_unsupported == 1, spoof_excerpt
+            assert spoof_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", spoof_excerpt
+
+    # F7: AGY prose-plus-structuredContent envelopes preserve structured JSON excerpts with exact captured
+    # member spacing alongside prose content blocks, while still refusing altered spacing or truncated calls.
+    prose_vw, structured_vw = _verify_words_result(("вода", "книга"), ("вода",))
+    agy_prose_structured = json.dumps({
+        "content": [{"type": "text", "text": prose_vw}],
+        "structuredContent": structured_vw,
+        "isError": False,
+    }, ensure_ascii=True)
+    agy_ps_stream = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "state": "DONE", "step_index": 4, "tool_name": "call_mcp_tool",
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "output": agy_prose_structured,
+                "parameters": {
+                    "ServerName": "sources", "ToolName": "verify_words", "Arguments": {"words": ["вода", "книга"]},
+                },
+            },
+        },
+    }, ensure_ascii=False) + "\n"
+    agy_ps_events = captured_sources_events(agy_ps_stream)
+    for ok_excerpt in ('"lemma": "вода", "pos": "noun"', "Found: 1/2"):
+        ok_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+            {"summary": "Looks good.", "sources": ok_excerpt}, ensure_ascii=False,
         ) + "\n```\n"
-        _, spoof_res = validate_ukrainian_reply_claims(spoof_reply, tool_events=spoof_relay_events)
-        assert spoof_res.claims_unsupported == 1, spoof_excerpt
-        assert spoof_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", spoof_excerpt
+        _, ok_ps = validate_ukrainian_reply_claims(ok_reply, tool_events=agy_ps_events)
+        assert ok_ps.claims_unsupported == 0, (ok_excerpt, ok_ps.dropped_claims)
+    # Rewritten compact spacing does not match default-spaced structuredContent.
+    bad_space_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+        {"summary": "Looks good.", "sources": '"lemma":"вода","pos":"noun"'}, ensure_ascii=False,
+    ) + "\n```\n"
+    _, bad_space = validate_ukrainian_reply_claims(bad_space_reply, tool_events=agy_ps_events)
+    assert bad_space.claims_unsupported == 1
+    assert bad_space.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
 
     # F6: AGY JSON-serialized MCP envelopes keep separate text blocks apart (never join with a foldable newline),
     # and an unrecoverable offload notice in any block fails the whole call closed.
@@ -7554,4 +7610,3 @@ def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_b
         _, bad_res = validate_ukrainian_reply_claims(bad_reply, tool_events=two_events)
         assert bad_res.claims_unsupported == 1, bad_excerpt
         assert bad_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", bad_excerpt
-

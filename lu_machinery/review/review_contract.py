@@ -1639,12 +1639,10 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[st
 _LINE_BREAK = re.compile(r"(?<![ \t])[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
 # Valid JSON string literal (linear-time, disjoint branches).
 _JSON_STRING_LITERAL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')
-# A claim containing a JSON member fragment (``"pos": "noun"``, ``"вода": []``, or line-wrapped
-# ``"pos":\n  "noun"``) must match actual JSON structure (raw or Unicode-unescaped), never text
-# hidden inside a decoded JSON string value (#1867, #3003 F4).
-_JSON_MEMBER_FRAGMENT_RE = re.compile(
-    r'"(?:[^"\\\r\n]|\\.)+"[ \t\r\n]*:[ \t\r\n]*(?:"|-?\d|true\b|false\b|null\b|[\[{])'
-)
+# A claim containing a JSON member key and colon (``"pos":``, ``"pos": "noun"``, ``"вода": []``,
+# ``"":``, or line-wrapped ``"pos":\n  "noun"``) must match actual JSON structure (raw or
+# Unicode-unescaped), never text hidden inside a decoded JSON string value (#1867, #3003 F4).
+_JSON_MEMBER_FRAGMENT_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"[ \t\r\n]*:')
 
 
 def _decode_json_unicode_escapes(text: str) -> str | None:
@@ -2123,8 +2121,50 @@ def _safe_read_offloaded_output(
     return text, None
 
 
+def _raw_object_member_slices(text: str, keys: tuple[str, ...]) -> dict[str, str]:
+    """Extract exact raw JSON substrings for top-level mapping members named in ``keys`` (#3003 F7)."""
+    length = len(text)
+    pos = 0
+    while pos < length and text[pos] in " \t\r\n":
+        pos += 1
+    if pos >= length or text[pos] != "{":
+        return {}
+    pos += 1
+    slices: dict[str, str] = {}
+    try:
+        while pos < length:
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= length or text[pos] == "}":
+                break
+            key, pos = json_depth.raw_decode(text, pos, max_depth=_JSON_MAX_DEPTH)
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= length or text[pos] != ":":
+                return {}
+            pos += 1
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            val_start = pos
+            val, val_end = json_depth.raw_decode(text, val_start, max_depth=_JSON_MAX_DEPTH)
+            if isinstance(key, str) and key in keys and isinstance(val, Mapping):
+                slices[key] = text[val_start:val_end]
+            pos = val_end
+            while pos < length and text[pos] in " \t\r\n":
+                pos += 1
+            if pos < length and text[pos] == ",":
+                pos += 1
+            elif pos < length and text[pos] == "}":
+                break
+            else:
+                return {}
+    except (ValueError, RecursionError):
+        return {}
+    return slices
+
+
 def _captured_output_parts(value: Any, *, envelope_text: bool = True) -> tuple[str, ...]:
-    """Extract captured Sources output keeping separate MCP text blocks apart (#3003 F6)."""
+    """Extract captured Sources output keeping separate MCP text blocks and structured results apart (#3003 F6, F7)."""
     from lu_machinery.agent_runtime.tool_calls import tool_output_failed
 
     # An MCP error result, as a mapping or as its JSON text, is error text, never Sources output.
@@ -2134,21 +2174,29 @@ def _captured_output_parts(value: Any, *, envelope_text: bool = True) -> tuple[s
         if envelope_text:
             decoded = next(_json_text_block_object(value), None)
             if decoded is not None and _mcp_result_envelope(decoded):
-                unwrapped = _captured_output_parts(decoded, envelope_text=False)
-                if unwrapped:
-                    return unwrapped
+                raw_slices = _raw_object_member_slices(value, _STRUCTURED_KEYS)
+                parts: list[str] = []
+                if "content" in decoded:
+                    parts.extend(_captured_output_parts(decoded["content"], envelope_text=False))
+                for key in _STRUCTURED_KEYS:
+                    if key in raw_slices:
+                        parts.append(raw_slices[key])
+                    elif isinstance(decoded.get(key), Mapping):
+                        parts.append(json.dumps(decoded[key], ensure_ascii=False, separators=(",", ":")))
+                if parts:
+                    return tuple(parts)
         return (value,) if value else ()
     if isinstance(value, Mapping):
         if set(value) == {"Ok"}:
             return _captured_output_parts(value["Ok"], envelope_text=envelope_text)
-        if "content" in value:
-            content_parts = _captured_output_parts(value["content"], envelope_text=False)
-            if content_parts:
-                return content_parts
+        if "content" in value or any(isinstance(value.get(key), Mapping) for key in _STRUCTURED_KEYS):
+            parts = []
+            if "content" in value:
+                parts.extend(_captured_output_parts(value["content"], envelope_text=False))
             for key in _STRUCTURED_KEYS:
                 if isinstance(value.get(key), Mapping):
-                    return (json.dumps(value[key], ensure_ascii=False),)
-            return ()
+                    parts.append(json.dumps(value[key], ensure_ascii=False, separators=(",", ":")))
+            return tuple(parts)
         return (json.dumps(value, ensure_ascii=False),)
     if isinstance(value, list):
         return tuple(
