@@ -20,7 +20,10 @@ import tempfile
 import time
 import unicodedata
 import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import NoReturn
 from urllib.parse import quote
@@ -2116,6 +2119,8 @@ _MAX_PR_CLOSING_ISSUES = 20
 _DUPLICATE_CLOSED_WINDOW_DAYS = 14
 _MIN_REPLACEMENT_REASON_CHARS = 20
 _MAX_CLOSED_PR_PAGES = 50
+_CLOSED_PR_PAGES_AT_ONCE = 4
+_CLOSED_PR_LOOK_ROWS = 10  # Not one: rows updated in the same second have no fixed order.
 RETRY_DIAGNOSIS_MARKER = "<!-- retry-diagnosis -->"
 
 
@@ -2690,6 +2695,10 @@ def _require_pr_issue_link(
     )
 
 
+class _ClosedPullsMoved(Exception):
+    """Closed pages read together do not show one state of the list, or that is not known."""
+
+
 def _find_duplicate_pr_conflicts(
     read_runner,
     dest: str,
@@ -2700,8 +2709,13 @@ def _find_duplicate_pr_conflicts(
     environment: dict[str, str],
     *,
     injected: bool = False,
+    pool: ThreadPoolExecutor | None = None,
 ) -> list[tuple[int, str, str, list[str]]]:
-    """Return conflicting open or recent-unmerged-closed PRs matching *body* issues or normalized *title*."""
+    """Return conflicting open or recent-unmerged-closed PRs matching *body* issues or normalized *title*.
+
+    Pages are judged in order. With *pool* they are read together, and :class:`_ClosedPullsMoved` is raised
+    if the closed list moved meanwhile: a row pushed from a page read late to a page read early is on neither.
+    """
     cutoff = _utc_now() - timedelta(days=_DUPLICATE_CLOSED_WINDOW_DAYS)
     candidates: dict[int, tuple[str, str, str]] = {}
 
@@ -2734,13 +2748,11 @@ def _find_duplicate_pr_conflicts(
                 return None
         return number, state, pr_title, pr_body or "", False
 
-    # 1. All open pull requests (any age).
-    try:
-        open_res = read_runner(
-            [
-                "gh", "api", "--method", "GET", f"repos/{gh_repo}/pulls?state=open&per_page=100",
-                "--paginate", "--slurp", *_hostname_flag(dest),
-            ],
+    def start(query: str, *flags: str):
+        """Start one read in *pool*, or leave it to the returned call, which gives the answer."""
+        call = partial(
+            read_runner,
+            ["gh", "api", "--method", "GET", f"repos/{gh_repo}/pulls?{query}", *flags, *_hostname_flag(dest)],
             cwd=cwd,
             env=dict(environment),
             capture_output=True,
@@ -2748,6 +2760,32 @@ def _find_duplicate_pr_conflicts(
             check=False,
             timeout=30,
         )
+        # The client keeps its caller budget and landing class in context variables.
+        return call if pool is None else pool.submit(contextvars.copy_context().run, call).result
+
+    def start_closed(page_num: int, per_page: int = 100):
+        return start(f"state=closed&sort=updated&direction=desc&per_page={per_page}&page={page_num}")
+
+    def positions(rows) -> list[object]:
+        return [isinstance(row, dict) and (row.get("number"), row.get("updated_at")) for row in rows]
+
+    def look(read) -> list[object]:
+        """The top of the closed list: whatever enters the list, or is updated in it, comes first there."""
+        try:
+            result = read()
+            if result.returncode:
+                raise _ClosedPullsMoved
+            return positions(json_depth.loads(result.stdout, max_depth=512))
+        except (github_client.GitHubRateLimited, gate.PublishBlocked, subprocess.SubprocessError, OSError, ValueError, TypeError):
+            raise _ClosedPullsMoved from None
+
+    open_read = start("state=open&per_page=100", "--paginate", "--slurp")
+    first_look = start_closed(1, _CLOSED_PR_LOOK_ROWS)
+    closed_reads = deque([start_closed(1)])
+
+    # 1. All open pull requests (any age).
+    try:
+        open_res = open_read()
     except github_client.GitHubRateLimited:
         raise
     except Exception:
@@ -2777,18 +2815,14 @@ def _find_duplicate_pr_conflicts(
         ) from None
 
     # 2. Closed unmerged pull requests in the last 14 days, walked newest-updated first and stopped at cutoff.
+    if pool is not None:
+        top = look(first_look)  # Later pages start after it: only then does the last look show every move since.
     for page_num in range(1, _MAX_CLOSED_PR_PAGES + 1):
-        endpoint = f"repos/{gh_repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page_num}"
+        # A page read ahead and not needed is never judged.
+        ahead = range(page_num + len(closed_reads), min(page_num + _CLOSED_PR_PAGES_AT_ONCE, _MAX_CLOSED_PR_PAGES + 1))
+        closed_reads.extend(start_closed(number) for number in ahead)
         try:
-            closed_res = read_runner(
-                ["gh", "api", "--method", "GET", endpoint, *_hostname_flag(dest)],
-                cwd=cwd,
-                env=dict(environment),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
+            closed_res = closed_reads.popleft()()
         except github_client.GitHubRateLimited:
             raise
         except Exception:
@@ -2806,6 +2840,8 @@ def _find_duplicate_pr_conflicts(
             page = json_depth.loads(closed_res.stdout, max_depth=512)
             if not isinstance(page, list):
                 raise ValueError("closed PR page malformed")
+            if pool is not None and page_num == 1 and positions(page[:_CLOSED_PR_LOOK_ROWS]) != top:
+                raise _ClosedPullsMoved
             reached_cutoff = False
             for row in page:
                 parsed = validate_row(row, require_closed_window=True)
@@ -2828,6 +2864,8 @@ def _find_duplicate_pr_conflicts(
             f"PR_DUPLICATE_UNVERIFIABLE: closed pull requests in {gh_repo} exceeded {_MAX_CLOSED_PR_PAGES} pages "
             "within the 14-day duplicate window; nothing was created."
         )
+    if pool is not None and look(start_closed(1, _CLOSED_PR_LOOK_ROWS)) != top:
+        raise _ClosedPullsMoved
 
     # A candidate PR claims exclusive ownership of an issue when it uses a closing keyword
     # (Closes/Fixes/Resolves); a new PR conflicts if it links that claimed issue via any keyword
@@ -2858,6 +2896,17 @@ def _find_duplicate_pr_conflicts(
     return conflicts
 
 
+def _duplicate_pr_conflicts(*args, injected: bool = False) -> list[tuple[int, str, str, list[str]]]:
+    """Find conflicts with pages read together; if the closed list moved meanwhile, read one after the other."""
+    pool = ThreadPoolExecutor(_CLOSED_PR_PAGES_AT_ONCE)
+    try:
+        return _find_duplicate_pr_conflicts(*args, injected=injected, pool=pool)
+    except _ClosedPullsMoved:
+        return _find_duplicate_pr_conflicts(*args, injected=injected)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # Do not wait here for a page that was not needed.
+
+
 def pr_duplicate_conflicts(
     repo: str,
     title: str,
@@ -2874,7 +2923,7 @@ def pr_duplicate_conflicts(
     if dest == "unknown":
         raise gate.PublishBlocked("OPSEC: publisher repository unresolved; provide --repo.")
     gh_repo = dest.split("/", 1)[1]
-    return _find_duplicate_pr_conflicts(
+    return _duplicate_pr_conflicts(
         merge_readiness_runner(runner), dest, gh_repo, title, body, work, environment, injected=runner is not None,
     )
 
@@ -2891,7 +2940,7 @@ def _refuse_duplicate_pr(
     injected: bool = False,
 ) -> None:
     """Refuse duplicate PRs by linked issue or normalized title unless body cites Supersedes + Replacement reason."""
-    conflicts = _find_duplicate_pr_conflicts(
+    conflicts = _duplicate_pr_conflicts(
         read_runner, dest, gh_repo, title, body, cwd, environment, injected=injected,
     )
     if not conflicts:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -943,3 +945,203 @@ def test_pr_create_refuses_when_the_timeline_is_unreadable(tmp_path, monkeypatch
     reply = subprocess.CompletedProcess([], returncode, stdout, "HTTP 500" if returncode else "")
     with pytest.raises(gate.PublishBlocked, match="PR_RETRY_UNVERIFIABLE"):
         _open_pr(tmp_path, monkeypatch, [], fail_endpoints={"/timeline": reply})
+
+
+def _closed_pages(count: int) -> list[dict[str, object]]:
+    """Closed merged PRs filling *count* pages inside the duplicate window, newest first."""
+    stamps = [_iso(_NOW - timedelta(minutes=index)) for index in range(count * 100)]
+    return [
+        {
+            "number": 9000 - index, "state": "closed", "merged_at": stamp, "closed_at": stamp, "updated_at": stamp,
+            "title": f"feat: part {index}", "body": "",
+        }
+        for index, stamp in enumerate(stamps)
+    ]
+
+
+def _abandoned(row: dict[str, object]) -> dict[str, object]:
+    return {**row, "merged_at": None, "title": "feat: the double"}
+
+
+def _page_of(argv: list[str]) -> int | None:
+    """The page a full read of closed PRs asks for; ``None`` for open PRs and for the short last look."""
+    query = parse_qs(urlsplit(argv[4]).query)
+    return int(query["page"][0]) if query["state"] == ["closed"] and query["per_page"] == ["100"] else None
+
+
+def _conflict_numbers(runner) -> list[int]:
+    return [row[0] for row in pub.pr_duplicate_conflicts("unit/public", "feat: the double", "", runner=runner)]
+
+
+@pytest.fixture
+def _frozen_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pub, "_utc_now", lambda: _NOW)
+
+
+@pytest.mark.usefixtures("_frozen_now")
+def test_duplicate_check_reads_closed_pages_together_within_limit_and_caller_context() -> None:
+    """Defect class: closed pages are read one after the other, too many at once, or outside the caller's budget."""
+    rows = _closed_pages(6)
+    rows[450] = _abandoned(rows[450])
+    answer, _ = _make_runner(closed_prs=rows)
+    budget = github_client.CallerBudget(max_core_calls=1000)
+    first_asked, together, lock = threading.Event(), threading.Event(), threading.Lock()
+    active, most, budgets = 0, 0, []
+
+    def runner(argv, **kwargs):
+        nonlocal active, most
+        with lock:
+            active += 1
+            most = max(most, active)
+            budgets.append(github_client.active_caller_budget())
+            if active == 4:
+                together.set()
+        try:
+            page = _page_of(argv)
+            if page == 1:
+                first_asked.set()
+            if "state=open" in argv[4]:
+                assert first_asked.wait(5), "page 1 waited for the open PRs"
+            elif page is not None and page > 1:
+                assert together.wait(5), "no four pages were ever under way together"
+            return answer(argv, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    with github_client.caller_budget_scope(budget):
+        assert _conflict_numbers(runner) == [rows[450]["number"]]
+    assert most == 4
+    assert all(seen is budget for seen in budgets)
+
+
+_LIMITED = json.dumps({"error": "github_rate_limited", "reset_at": 4070908800, "reason": "secondary"})
+
+
+@pytest.mark.usefixtures("_frozen_now")
+@pytest.mark.parametrize(
+    ("answer", "error", "message"),
+    [
+        ((1, "", "HTTP 502"), gate.PublishBlocked, r"PR_DUPLICATE_UNVERIFIABLE.*unreadable"),
+        ((0, '[{"number": "x"}]', ""), gate.PublishBlocked, r"PR_DUPLICATE_UNVERIFIABLE.*malformed"),
+        ((75, "", _LIMITED), github_client.GitHubRateLimited, "github_rate_limited"),
+    ],
+    ids=["failed", "malformed", "rate-limited"],
+)
+def test_duplicate_check_refuses_a_bad_page_only_before_the_cutoff(answer, error, message) -> None:
+    """Defect class: a bad page inside the window is passed over, or one past the cutoff refuses the PR."""
+    rows = _closed_pages(3)
+    rows[150] = _abandoned(rows[150])
+    rows[250]["updated_at"] = _iso(_NOW - timedelta(days=15))  # The window ends on page 3.
+    good, _ = _make_runner(closed_prs=rows)
+
+    def with_bad(page):
+        asked = threading.Event()
+
+        def runner(argv, **kwargs):
+            if _page_of(argv) == page:
+                asked.set()
+                return subprocess.CompletedProcess(argv, *answer)
+            if _page_of(argv) == 3:
+                assert asked.wait(5), "the bad page was not read ahead"
+            return good(argv, **kwargs)
+
+        return runner
+
+    with pytest.raises(error, match=message):
+        _conflict_numbers(with_bad(2))
+    assert _conflict_numbers(with_bad(4)) == [rows[150]["number"]]
+
+
+@pytest.fixture
+def _reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int | None]]:
+    """A pool that does a read only when its answer is wanted: what was started before which answer is then fixed."""
+    log: list[tuple[str, int | None]] = []
+
+    class Pool:
+        def __init__(self, _workers):
+            pass
+
+        def submit(self, run, call):
+            page = _page_of(call.args[0])
+            log.append(("start", page))
+
+            def result():
+                log.append(("answer", page))
+                return run(call)
+
+            return SimpleNamespace(result=result)
+
+        def shutdown(self, **_kwargs):
+            pass
+
+    monkeypatch.setattr(pub, "ThreadPoolExecutor", Pool)
+    return log
+
+
+@pytest.mark.usefixtures("_frozen_now")
+def test_duplicate_check_refuses_past_the_page_maximum_without_reading_further(monkeypatch, _reads) -> None:
+    """Defect class: reading ahead asks for pages past the maximum, or the maximum no longer refuses."""
+    monkeypatch.setattr(pub, "_MAX_CLOSED_PR_PAGES", 6)
+    runner, _ = _make_runner(closed_prs=_closed_pages(8))
+    with pytest.raises(gate.PublishBlocked, match=r"PR_DUPLICATE_UNVERIFIABLE.*exceeded 6 pages"):
+        _conflict_numbers(runner)
+    assert [page for what, page in _reads if what == "start" and page] == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.usefixtures("_frozen_now")
+@pytest.mark.parametrize("last_look", ["answers", "fails"])
+def test_duplicate_check_finds_a_row_that_moves_between_two_pages(last_look) -> None:
+    """Defect class: a PR pushed from page 2 to page 3 after page 3 was read is on no page, and its double opens."""
+    rows = _closed_pages(4)
+    double = rows[199] = _abandoned(rows[199])
+    page_three_read, moved = threading.Event(), threading.Event()
+
+    def runner(argv, **kwargs):
+        page = _page_of(argv)
+        if page == 2 and not moved.is_set():
+            assert page_three_read.wait(5), "page 3 was not read together with page 2"
+            rows.insert(0, {**rows.pop(350), "updated_at": _iso(_NOW)})  # An older PR is touched: it comes first.
+            moved.set()
+        if last_look == "fails" and "per_page=10&" in argv[4] and moved.is_set():
+            return subprocess.CompletedProcess(argv, 1, "", "HTTP 502")
+        result = _make_runner(closed_prs=rows)[0](argv, **kwargs)
+        if page == 3:
+            page_three_read.set()
+        return result
+
+    assert _conflict_numbers(runner) == [double["number"]]
+
+
+@pytest.mark.usefixtures("_frozen_now")
+def test_duplicate_check_starts_later_pages_after_the_first_look_and_four_at_a_time(_reads) -> None:
+    """Defect class: a page is served before the first look, so no look shows a move since; or too many are under way."""
+    runner, _ = _make_runner(closed_prs=_closed_pages(9))
+    assert _conflict_numbers(runner) == []
+    first_look = _reads.index(("answer", None), _reads.index(("answer", None)) + 1)  # After that of the open PRs.
+    assert [page for what, page in _reads[:first_look] if what == "start"] == [None, None, 1]
+    assert _reads[-1] == ("answer", None), "nobody looked again after the last page"
+    under_way = [
+        sum(1 if what == "start" else -1 for what, page in _reads[: end + 1] if page) for end in range(len(_reads))
+    ]
+    assert max(under_way) == 4
+
+
+@pytest.mark.usefixtures("_frozen_now")
+def test_duplicate_check_reads_again_when_page_one_differs_from_the_first_look() -> None:
+    """Defect class: a PR updated between page 1 and the first look is on no page, and its double opens."""
+    rows = _closed_pages(4)
+    rows[350] = _abandoned(rows[350])
+    page_one_read, moved = threading.Event(), threading.Event()
+
+    def runner(argv, **kwargs):
+        if "per_page=10&" in argv[4] and not moved.is_set():
+            assert page_one_read.wait(5), "page 1 waited for the first look"
+            rows.insert(0, {**rows.pop(350), "updated_at": _iso(_NOW)})
+            moved.set()
+        result = _make_runner(closed_prs=rows)[0](argv, **kwargs)
+        if _page_of(argv) == 1:
+            page_one_read.set()
+        return result
+
+    assert _conflict_numbers(runner) == [9000 - 350]
