@@ -4324,17 +4324,17 @@ def collect_page_life_snapshot(
                     )
                     accepted_exception_steps.append(sid)
                 elif (sid == "teacher_read" and pkind == "teacher_read" and reading
-                      and ev.get("reason") in {"proof_file_missing", "waiting_in_before_check"}):
+                      and ev.get("reason") in ("proof_file_missing", "waiting_in_before_check")):
                     status = "read"
                     reason = "points_not_recorded"
                     explanation = "The teacher finished reading. The points are not recorded on the page yet."
                     proof_obj = {"kind": "task", "task_id": reading_id}
-                    ev = {**ev, "when": reading["finished_at"], "who": [reading["model"]] if reading.get("model") else []}
+                    ev.update(when=reading["finished_at"], who=[reading["model"]] if reading.get("model") else [])
                     invalid_steps.append(sid)
                     missing_by_step[sid] += 1
-                elif sid in before_rule and not has_record and ev.get("reason") in {
+                elif sid in before_rule and not has_record and ev.get("reason") in (
                     "proof_file_missing", "missing_live_receipt", "waiting_in_before_check", "no_recorded_approval",
-                }:
+                ):
                     status = "before_recording"
                     reason = "before_recording"
                     explanation = f"Made before this step was recorded. Records were required from {step['required_since']}."
