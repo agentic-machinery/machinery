@@ -429,3 +429,19 @@ for (const html of [overviewTile(old, "live"), renderRow(old), renderPage({page:
 assert.match(renderPage({page: old}), /Teacher reading[\s\S]*Ukrainian review/);
 assert.doesNotMatch(renderRow({...old, places:site("not_confirmed", false)}), /Public, not fully checked/);
 """)
+
+
+def test_kubedojo_uses_its_own_live_links_and_never_promises_a_course_version(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+useRepository('example/learn.github.io');
+const pods = page('pods', {kind: 'kubedojo-en', plan_status:'coverage', next_action:null, steps:[step('deployed_smoke','done')],
+  release:{ready:true, verdict:'proved'}, url:'https://kube-dojo.github.io/k8s/cka/module-2.1-pods/'});
+assert.equal(overviewGroup(pods,false),'ready');
+assert.equal(overviewGroup(pods,true),'live');
+for (const html of [overviewTile(pods,'ready'), renderPage({page:pods})]) {
+  assert.ok(html.includes('href="'+pods.url+'"'));
+  assert.doesNotMatch(html,/learn.github.io|Version unknown|For 1.0/);
+}
+assert.ok(matches(pods,{...none,text:'module-2.1'}));
+assert.doesNotMatch(overviewTile({...pods,url:'javascript:bad()'},'ready'),/javascript:/);
+""")

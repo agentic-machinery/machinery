@@ -3330,3 +3330,75 @@ def test_old_course_review_needs_matching_file_pr_profile_and_reviewed_text(tmp_
         page_life.page_history.add(ctx.roots.batch_state_dir, "b1/story", {"verdicts": [row]}, now=now)
         page = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["b1/story"]
         assert any(s["id"] == "ukrainian_review" and s["status"] == "done" for s in page["steps"]) == (index == 3)
+
+
+def test_kubedojo_coverage_binds_each_language_to_its_own_page_sources_and_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale report, edited page or seed, or English approval copied to a translation must not pass."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    kd = tmp_path / telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY].local_name
+    docs = kd / "src/content/docs"
+    rel = "k8s/cka/module-2.1-pods.md"
+    source = docs / rel
+    translation = docs / "uk" / rel
+    for path in (source, translation):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\ntitle: Pods\nslug: {path.relative_to(docs).with_suffix('')}\n---\n")
+    seed = kd / "docs/citation-seeds/k8s-cka-module-2.1-pods.json"
+    _write_json(seed, {"claims": ["A"]})
+    digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    layers = dict.fromkeys(("page_presence", "structural_checks", "technical_source", "editorial_review",
+                            "lab_execution", "deployed_smoke"), "pass")
+    refs = {f"{key}_refs": ["private details"] for key in ("reviewer", "acceptance", "evidence")}
+    receipt = {"path": rel, "page_digest": digest, "disposition": "retain", "independent_statuses": layers,
+               **refs, "source_acceptance": {"page_digest": digest, "schema": "kubedojo.source_acceptance.v1",
+                                             "seed_digest": "sha256:" + hashlib.sha256(seed.read_bytes()).hexdigest()}}
+    ledger = kd / "docs/content-upgrade/page-reviews.json"
+    _write_json(ledger, {"schema": "kubedojo.page_reviews.v1", "pages": [receipt]})
+    row = {"path": rel, "locale": "en", "title": "Pods", "receipt_status": "current", "disposition": "retain",
+           "layers": layers, "stale": False, "invalid": False, "needs_revision": False, "reasons": [],
+           "references": refs, "acceptance_recorded": True}
+    report = {"schema": "kubedojo.content_coverage.v1", "coverage_health": "known",
+              "pages": [row, {**row, "path": "uk/" + rel, "locale": "uk"}]}
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: json.dumps(report).encode())
+
+    def collect() -> dict[str, Any]:
+        snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
+        items = page_life.project_dashboard_list(snapshot)
+        result = {}
+        for page in items["pages"]:
+            if page["kind"].startswith("kubedojo"):
+                assert page_life.valid_slug(page["slug"])
+                detail = page_life.project_detail_response(snapshot, kind=page["kind"], slug=page["slug"])
+                assert detail and detail["page"]["request_revision"] is None
+                assert "private details" not in json.dumps(detail)
+                result[page["kind"]] = detail["page"]
+        return result
+
+    pages = collect()
+    assert set(pages) == {"kubedojo-en", "kubedojo-uk"}
+    english = pages["kubedojo-en"]
+    assert english["release"]["ready"] and english["places"]["public_site"]["public"]
+    assert english["url"].endswith("/k8s/cka/module-2.1-pods/")
+    assert not pages["kubedojo-uk"]["release"]["ready"]
+    assert "translation_fidelity" in pages["kubedojo-uk"]["missing_steps"]
+    row["acceptance_recorded"] = False
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    row["acceptance_recorded"] = True
+    layers["deployed_smoke"] = "unknown"
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    layers["deployed_smoke"] = "pass"
+    original = seed.read_bytes()
+    seed.write_text("{}")
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    seed.write_bytes(original)
+    source.write_text("changed after review")
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
+    offline = collect()
+    assert set(offline) == set(pages) and not any(p["release"]["ready"] for p in offline.values())

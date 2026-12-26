@@ -32,7 +32,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from lu_machinery.api import opsec_scan, page_history
+from lu_machinery.api import lesson_acceptance, opsec_scan, page_history
 from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
@@ -43,6 +43,7 @@ from lu_machinery.fleet_comms import authority, message_plane
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.orchestration import dispatch_admission
+from lu_machinery.orchestration.fleet_repos import registered_repo, resolve_fleet_repo
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
 
@@ -3824,7 +3825,8 @@ def _reviewed_text(root: Path, rel: str, commit: Mapping[str, Any], rows: list[d
     """Squash merges change the commit ID. Compare the page itself with the reviewed tree."""
     candidates = [r for r in rows if r.get("review_profile") == "ukrainian"
                   and r.get("pr") == commit.get("pr_number") and r.get("pr")]
-    latest = max(candidates, key=lambda r: (r.get("review_round") or 0, r.get("ts") or ""), default={})
+    latest = max(candidates, key=lambda r: (r["review_round"] if type(r.get("review_round")) is int else 0,
+                                            str(r.get("ts") or "")), default={})
     sha = latest.get("reviewed_sha")
     if latest.get("verdict") != "APPROVED" or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
         return {}
@@ -3850,18 +3852,18 @@ def _add_observations(pages: dict[str, dict[str, Any]], kinds: list[dict[str, An
     checks = [{"id": s["id"], "title": s["title"]} for s in observations[0]["steps"]]
     gaps = dict.fromkeys((step["id"] for step in checks), 0)
     for row in observations:
-        missing = [s["id"] for s in row["steps"] if s["status"] != "done"]
+        missing = [s["id"] for s in row["steps"] if s["status"] == "unknown"]
         for sid in missing:
             gaps[sid] += 1
         pages[f"{kind}/{row['slug']}"] = {
             **row, "kind": kind, "kind_title": title, "plan_status": status, "tasks": [],
-            "total_steps": len(checks), "done_count": len(checks) - len(missing),
+            "total_steps": len(checks), "done_count": sum(s["status"] == "done" for s in row["steps"]),
             "missing_steps": missing, "missing_count": len(missing), "attention_steps": missing,
         }
     kinds.append({
         "kind": kind, "title": title, "steps": checks, "missing_by_step": gaps, "plan_status": status,
         "total_pages": len(observations), "published_pages": sum(row["published"] for row in observations),
-        "missing_pages": sum(any(s["status"] != "done" for s in row["steps"]) for row in observations),
+        "missing_pages": sum(any(s["status"] == "unknown" for s in row["steps"]) for row in observations),
     })
 
 
@@ -3913,6 +3915,140 @@ def _older_pages(
     return pages
 
 
+_KUBE_CHECKS = {
+    "page_presence": "Page and address", "structural_checks": "Structure",
+    "technical_source": "Technical review and sources", "editorial_review": "Text review",
+    "lab_execution": "Lab run", "translation_fidelity": "Translation checked against the English",
+    "deployed_smoke": "Look at the public page", "acceptance": "Final acceptance",
+}
+_KUBE_LEDGER_LIMIT = 32 * 1024 * 1024  # not-a-parameter: bounded read of the combined review ledger
+
+
+def _by_path(data: Any, schema: str) -> dict[str, dict[str, Any]]:
+    """An ambiguous receipt cannot be used to approve either copy."""
+    if not isinstance(data, dict) or data.get("schema") != schema or not isinstance(data.get("pages"), list):
+        return {}
+    result = {}
+    for item in data["pages"]:
+        if not isinstance(item, dict) or not isinstance(path := item.get("path"), str) or path in result:
+            return {}
+        result[path] = item
+    return result
+
+
+def _kube_checks(
+    root: Path, rel: str, raw: bytes | None, locale: str, row: dict[str, Any], receipt: dict[str, Any],
+) -> dict[str, str]:
+    """The service judges claims and split rollups. Rebind its verdict to local evidence before displaying it."""
+    checks = {k: "unknown" for k in _KUBE_CHECKS if k != "translation_fidelity" or locale == "uk"}
+    if not raw or row.get("locale") != locale:
+        return checks
+    checks["page_presence"] = "done"
+    digest = "sha256:" + _sha256_bytes(raw)
+    layers, recorded = row.get("layers"), receipt.get("independent_statuses")
+    if (row.get("receipt_status") != "current" or row.get("stale") is not False or row.get("invalid") is not False
+            or receipt.get("page_digest") != digest or not isinstance(layers, dict) or not isinstance(recorded, dict)):
+        return checks
+    refs = row.get("references")
+    for key in ("reviewer_refs", "evidence_refs", "acceptance_refs"):
+        items = receipt.get(key)
+        # Compare the public report's bounded references in memory. Never project their private text.
+        if (not isinstance(refs, dict) or not isinstance(items, list) or not items
+                or not all(isinstance(v, str) and v.strip() for v in items)
+                or refs.get(key) != [v[:1000] for v in items[:30]]):
+            return checks
+    for key in checks:
+        if key == "acceptance":
+            continue
+        if layers.get(key) == recorded.get(key) == "pass":
+            checks[key] = "done"
+        elif key == "lab_execution" and layers.get(key) == recorded.get(key) == "not_applicable":
+            checks[key] = "not_applicable" if row.get("acceptance_recorded") is True else "unknown"
+        else:
+            checks[key] = "unknown"
+    seed_key = Path(rel).with_suffix("").as_posix().replace("/", "-")
+    seed = _resolve_under(root, f"docs/citation-seeds/{seed_key}.json")
+    source = receipt.get("source_acceptance")
+    content = _read_regular_bytes(seed, max_bytes=_KUBE_LEDGER_LIMIT) if seed else None
+    if (not isinstance(source, dict) or source.get("schema") != "kubedojo.source_acceptance.v1"
+            or source.get("page_digest") != digest or not content
+            or source.get("seed_digest") != "sha256:" + _sha256_bytes(content)):
+        checks["technical_source"] = "unknown"
+    if locale == "uk":
+        # v1 records only one page digest. A pass flag cannot bind both texts.
+        checks["translation_fidelity"] = "unknown"
+    if (row.get("acceptance_recorded") is True and row.get("needs_revision") is False
+            and row.get("reasons") == [] and row.get("disposition") == receipt.get("disposition") == "retain"
+            and all(value != "unknown" for key, value in checks.items() if key != "acceptance")):
+        checks["acceptance"] = "done"
+    return checks
+
+
+def _add_kubedojo(
+    ctx: MonitorContext, primary: Path, pages: dict[str, dict[str, Any]], kinds: list[dict[str, Any]],
+    errors: list[dict[str, str]],
+) -> None:
+    try:
+        repo = registered_repo(lesson_acceptance.PROJECT_KEY)
+        if repo.authorized_visibility != "public":
+            return
+        if ctx.root is not None:
+            root = ctx.root / repo.local_name
+            if not root.is_dir() or root.is_symlink():
+                return
+        else:
+            _, root = resolve_fleet_repo(repo.key, primary_root=primary)
+    except (OSError, ValueError):
+        errors.append({"file": "KubeDojo", "error": "checkout unavailable"})
+        return
+    docs = _resolve_under(root, "src/content/docs")
+    if not docs or not docs.is_dir():
+        errors.append({"file": "KubeDojo", "error": "page files unavailable"})
+        return
+    files = sorted(p.relative_to(docs).as_posix() for p in docs.rglob("*")
+                   if p.suffix in (".md", ".mdx") and p.is_file() and not p.is_symlink())
+    body = lesson_acceptance._fetch()
+    report = _decode_json(body) if body and len(body) <= lesson_acceptance.settings()["max_bytes"] else None
+    rows = _by_path(report, lesson_acceptance._SCHEMA)
+    ledger = _resolve_under(root, "docs/content-upgrade/page-reviews.json")
+    records = _by_path(_read_json_file(ledger, max_bytes=_KUBE_LEDGER_LIMIT) if ledger else None,
+                       "kubedojo.page_reviews.v1")
+    if (not isinstance(report, dict) or report.get("coverage_health") != "known"
+            or not rows or rows.keys() != set(files) or not records):
+        errors.append({"file": "KubeDojo", "error": "coverage or review records incomplete"})
+        rows = {}
+    site = repo.github.partition("/")[2]
+    for locale, language in (("en", "English"), ("uk", "Ukrainian")):
+        observations = []
+        for rel in files:
+            if rel.startswith("uk/") != (locale == "uk"):
+                continue
+            raw = _read_regular_bytes(docs / rel, max_bytes=_MAX_PAGE_SOURCE_BYTES)
+            header = (raw or b"")[:_MAX_TITLE_SCAN_BYTES].decode("utf-8", "replace").split("\n---", 1)[0]
+            title = re.search(r"""(?m)^title:[ \t]*["']?(.+?)["']?[ \t]*$""", header)
+            address = re.search(r"""(?m)^slug:[ \t]*["']?([^"'\s]+)""", header)
+            stem = Path(rel).with_suffix("").as_posix()
+            route = address[1] if address else stem.removesuffix("/index")
+            route = "" if route == "index" else route
+            valid = (not route or _safe_rel_path(route) == route) and (route.split("/")[0] == "uk") == (locale == "uk")
+            checks = _kube_checks(root, rel, raw if valid else None, locale, rows.get(rel, {}), records.get(rel, {}))
+            live = checks["deployed_smoke"] == "done"
+            ready = checks["acceptance"] == "done"
+            slug = re.sub("[^a-z0-9-]", "-", stem.lower()).strip("-")[:100] or "page"
+            observations.append({
+                "slug": f"{slug}-{_sha256_bytes(rel.encode())[:12]}",
+                "title": _safe_text(title[1] if title else stem, max_chars=_TEXT_MEDIUM),
+                "url": f"https://{site}/{route + '/' if route else ''}" if valid else None,
+                "published": live, "places": {"repository": {"state": "present"},
+                    "public_site": {"public": live, "state": "public" if live else "not_confirmed"}},
+                "release": {"ready": ready, "verdict": "proved" if ready else "unknown",
+                            "missing": [k for k, v in checks.items() if v == "unknown"]},
+                "steps": [{"id": k, "title": _KUBE_CHECKS[k], "status": v} for k, v in checks.items()],
+            })
+        _add_observations(pages, kinds, kind=f"kubedojo-{locale}", title=f"KubeDojo · {language}",
+                          status="coverage", observations=observations)
+
+
 def collect_page_life_snapshot(
     ctx: MonitorContext,
     *,
@@ -3928,7 +4064,10 @@ def collect_page_life_snapshot(
     workflows, workflow_errors, wf_reason = load_workflows(root, workflow_dir=workflow_dir)
     older = {kind: _discover_pattern_slugs(root, _COURSE_FILE, kind=kind) for kind in _OLDER_COURSES
              if not any(w["kind"] == kind for w in workflows)}
-    if not workflows and not any(older.values()):
+    kinds_summary: list[dict[str, Any]] = []
+    coverage: dict[str, dict[str, Any]] = {}
+    _add_kubedojo(ctx, root, coverage, kinds_summary, workflow_errors)
+    if not workflows and not any(older.values()) and not coverage:
         return {
             "schema_version": SNAPSHOT_SCHEMA,
             "availability": "unavailable",
@@ -4059,7 +4198,6 @@ def collect_page_life_snapshot(
                     tasks_by_pr_idx.setdefault(pr_val, []).append(task_item)
 
     settled_statuses = telemetry_emit._terminal_statuses()
-    kinds_summary: list[dict[str, Any]] = []
     pages_by_key: dict[str, dict[str, Any]] = {}
 
     for wf in workflows:
@@ -4989,6 +5127,7 @@ def collect_page_life_snapshot(
         all_tasks=all_tasks, private_tasks=private_page_tasks, verdicts_by_page=verdicts_by_page,
         fleet_repos=fleet_repos, now=clock,
     )
+    pages_by_key.update(coverage)
     return {
         "schema_version": SNAPSHOT_SCHEMA,
         "availability": "ok",
@@ -5226,7 +5365,7 @@ def packed_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     pages = {}
     for key, page in snapshot["pages"].items():
-        if page.get("plan_status") == "legacy":
+        if page.get("plan_status") in ("legacy", "coverage"):
             pages[key] = page
             continue
         history = page.get("history")

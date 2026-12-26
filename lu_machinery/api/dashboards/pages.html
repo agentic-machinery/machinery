@@ -144,6 +144,7 @@ const STEP_NAMES = {
 };
 
 const STATUSES = {
+  not_applicable: ["–", "No lab required", "wait"],
   done: ["✓", "Done, with proof", "done"],
   accepted_without_step: ["✓", "Accepted without this step", "unknown"],
   "done under an older plan": ["↻", "Done under an older plan", "open"],
@@ -241,7 +242,7 @@ function statusOf(step) {
 }
 
 const predates = step => step?.status === "before_recording";
-const settled = step => step?.status === "done" || step?.status === "accepted_without_step" || predates(step);
+const settled = step => step?.status === "not_applicable" || step?.status === "done" || step?.status === "accepted_without_step" || predates(step);
 
 // "claude-opus-5-6" reads "Claude Opus 5.6"; the exact name stays in the details.
 function modelName(value) {
@@ -302,7 +303,9 @@ const isPublic = page => publicSite(page)?.public === true;
 const placeState = (page, place) => object(object(page.places)?.[place])?.state ?? null;
 const mergedNotPublic = page => object(page.places)?.merged_not_public === true;
 const openSteps = page => list(page.steps).filter(step => !settled(step));
-const isComplete = page => page.plan_status !== "legacy" && list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
+const isCoverage = page => page.plan_status === "coverage";
+const readOnlyChecks = page => page.plan_status === "legacy" || isCoverage(page);
+const isComplete = page => page.plan_status !== "legacy" && (!isCoverage(page) || page.release?.ready === true) && list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
 const isAccepted = step => step?.status === "accepted_without_step";
 const completeText = page => page.release?.ready === false && list(page.steps).some(step => predates(step) || isAccepted(step))
   ? "Historical work is settled. Release proof is incomplete."
@@ -393,6 +396,10 @@ const pageAddress = page => `/pages?page=${encodeURIComponent(page.kind)}/${enco
 // ---- All pages ----
 
 function reasonLine(page) {
+  if (isCoverage(page)) {
+    const gaps = openSteps(page).map(stepName);
+    return gaps.length ? `Not verified: ${gaps.join(", ")}.` : page.release?.ready ? "All checks passed." : "Proof unverified.";
+  }
   if (page.plan_status === "legacy") return isPublic(page) ? "Public, not fully checked" : "Publication unconfirmed";
   if (page.plan_status === "unplanned_public") {
     const decide = page.next_action?.decision_reason === "unplanned_public_page";
@@ -404,6 +411,7 @@ function reasonLine(page) {
 }
 
 function versionHistory(page) {
+  if (isCoverage(page)) return "";
   const versions = object(page.versions);
   const release = object(page.release);
   const describe = row => escapeHtml(`${row.version} · ${day(row.date)} · ${row.change}`);
@@ -429,7 +437,7 @@ function renderRow(page) {
   const cells = done + accepted + earlier
     ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : "";
   return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
-    + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
+    + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${!isCoverage(page) && page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
     + versionHistory(page) + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
 }
 
@@ -437,7 +445,7 @@ function matches(page, filter) {
   const state = STATES.find(([id]) => id === filter.state) || STATES[0];
   const wanted = filter.text.trim().toLocaleLowerCase("uk");
   return (!filter.kind || page.kind === filter.kind) && state[2](page)
-    && (!wanted || `${page.title} ${page.slug}`.toLocaleLowerCase("uk").includes(wanted));
+    && (!wanted || `${page.title} ${page.slug} ${page.url || ""}`.toLocaleLowerCase("uk").includes(wanted));
 }
 
 const byNeed = (a, b) => Number(isWorking(b)) - Number(isWorking(a))
@@ -467,6 +475,12 @@ function overviewGroup(page, stale) {
     ? "last" : "work";
 }
 
+function publicAddress(page) {
+  if (isCoverage(page)) return safeHttpUrl(page.url);
+  return safeHttpUrl(publicSite(page)?.url)
+    || (content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url) ? content.site + page.url : null);
+}
+
 function overviewTile(page, group) {
   const version = page.versions?.selected?.version;
   const gap = list(page.release?.missing)[0];
@@ -474,11 +488,12 @@ function overviewTile(page, group) {
   const note = page.plan_status === "legacy" ? reasonLine(page) : group === "ready" ? "All steps proven" : isWorking(page) ? "Work in progress"
     : publicSite(page)?.state === "stale" ? "Current edition unconfirmed"
     : page.plan_status === "planned_without_files" ? "Planned"
-    : gap || next ? stepName({id: gap || next}) : "Proof unverified";
-  const link = isPublic(page) && content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url)
-    ? `<a href="${escapeHtml(content.site + page.url)}" target="_blank" rel="noopener">Open live page ↗</a>` : "";
+    : gap || next ? stepName(list(page.steps).find(step => step.id === (gap || next)) || {id: gap || next}) : "Proof unverified";
+  const address = publicAddress(page);
+  const link = isPublic(page) && address
+    ? `<a href="${escapeHtml(address)}" target="_blank" rel="noopener">Open live page ↗</a>` : "";
   return `<li data-detail-key="tile:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}"><b>${titleHtml(pageTitle(page))}</b>`
-    + `<small>${escapeHtml(version ? "v" + version : "Version unknown")} · ${escapeHtml(note)}</small></a>${link}</li>`;
+    + `<small>${isCoverage(page) ? "" : escapeHtml(version ? "v" + version : "Version unknown") + " · "}${escapeHtml(note)}</small></a>${link}</li>`;
 }
 
 function overview(shown, data) {
@@ -782,6 +797,10 @@ function confirmRequest(page, button, onReceipt) {
 
 function renderStep(step, page) {
   const [, label] = STATUSES[statusOf(step)];
+  if (isCoverage(page)) {
+    return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}</h4>`
+      + `<p>${escapeHtml(label)}</p></div></li>`;
+  }
   const older = step.plan_version?.status === "older_plan_valid" ? ' <span class="pl-tag">Done under an older plan</span>' : "";
   const action = object(step.next_action);
   const same = action && object(page.next_action)?.id === action.id;
@@ -825,11 +844,9 @@ function renderPage(data) {
   const done = steps.filter(step => step.status === "done").length;
   const accepted = steps.filter(isAccepted).length;
   const earlier = steps.filter(predates).length;
-  const site = publicSite(page);
-  const address = safeHttpUrl(site?.url)
-    || (content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url) ? content.site + page.url : null);
+  const address = publicAddress(page);
   const link = isPublic(page) && address ? ` · <a data-detail-key="public" href="${escapeHtml(address)}">Open the public page</a>` : "";
-  const summary = page.plan_status === "legacy" ? `${reasonLine(page)}. ${done} of ${steps.length} checks have proof for this text.`
+  const summary = isCoverage(page) ? reasonLine(page) : page.plan_status === "legacy" ? `${reasonLine(page)}. ${done} of ${steps.length} checks have proof for this text.`
     : steps.length
     ? `${count(steps.length, "step is", "steps are")} planned. ${done} ${done === 1 ? "is" : "are"} done, with proof.`
       + (earlier ? ` The page predates record keeping for ${count(earlier, "step", "steps")}.` : "")
@@ -837,10 +854,10 @@ function renderPage(data) {
       + (isPublic(page) && openSteps(page).length ? ` The page is public with ${count(openSteps(page).length, "step", "steps")} still open.` : "")
     : "Not known: the records name no steps for this page.";
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
-    + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
+    + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${isCoverage(page) ? "" : page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
     + versionHistory(page) + `<p>${escapeHtml(summary)}</p>`
-    + (page.plan_status === "legacy" ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
-    + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${page.plan_status === "legacy" ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
+    + (readOnlyChecks(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
+    + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${readOnlyChecks(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
 }
 
