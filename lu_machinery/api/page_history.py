@@ -39,6 +39,9 @@ from lu_machinery.telemetry import emit
 
 SCHEMA_VERSION = "page-history.v1"
 DIR_NAME = "page-history"
+# The runs of a regular prompt (lu_machinery/regular_prompts.py). Their messages can name an open security hole, so
+# a message that belongs to one is kept without its text, for good.
+PROMPT_KIND = "prompt/"
 LOCK_NAME = ".lock"
 # A settlement never waits longer for the lock; the collector's next refresh adds a row it skipped.
 LOCK_WAIT_S = 5.0  # not-a-parameter: structural bound of one lock wait
@@ -179,6 +182,8 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "pr": pulls[0] if pulls else None,
         "prs": pulls,
         "head_sha": _text(task.get("head_sha"), _SHA),
+        "start_sha": _text(task.get("worktree_start_sha"), _SHA),
+        "allowance": _allowance(task.get("allowance")),
         "owned_paths": task_paths(task),
         "match_kind": match_kind,
         "matched_by": matched_by if isinstance(matched_by, str) else None,
@@ -188,6 +193,15 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "result_sha256": _text(task.get("result_sha256"), _SHA),
         "private": private,
     })
+
+
+def _allowance(value: object) -> dict[str, Any] | None:
+    """The weekly allowance of a task's account at its start and end; a side the meter did not tell stays out."""
+    if not isinstance(value, Mapping):
+        return None
+    sides = {side: {"remaining_pct": left, "at": _when(reading.get("at"))} for side in ("start", "finish")
+             if isinstance(reading := value.get(side), Mapping) and (left := _number(reading.get("remaining_pct"))) is not None}
+    return {"pool": _text(value.get("pool"), _LABEL), **sides} if sides else None
 
 
 def verdict_row(verdict: Mapping[str, Any]) -> dict[str, Any]:
@@ -334,13 +348,14 @@ def add(batch_state: Path, page: str, rows: Mapping[str, Sequence[Mapping[str, A
             data = (json.dumps(document, ensure_ascii=False, allow_nan=False, indent=1) + "\n").encode()
             if len(data) > MAX_RECORD_BYTES:
                 raise HistoryError("record_too_large")
-            _replace(root / kind, f"{slug}.json", data)
+            replace_file(root / kind, f"{slug}.json", data)
             return document
     except (OSError, ValueError) as exc:
         raise HistoryError("record_not_written") from exc
 
 
-def _replace(directory: Path, name: str, data: bytes) -> None:
+def replace_file(directory: Path, name: str, data: bytes) -> None:
+    """Put ``data`` in place of a private file in one durable step."""
     staged = directory / f".{name}.{uuid.uuid4().hex}.tmp"
     try:
         with open(staged, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
@@ -361,8 +376,12 @@ def record_settled(record: Mapping[str, Any], batch_state: Path) -> None:
     """Add a settled task to the record of the page it names; a task without a page has none. May raise."""
     page = emit.page_reference(record.get("page"))
     if page is not None:
-        private = emit.record_visibility(record) != emit.PUBLIC
-        add(batch_state, page, {"tasks": [task_row(record, match_kind="page_label", private=private)]})
+        add(batch_state, page, {"tasks": [settled_row(record, match_kind="page_label")]})
+
+
+def settled_row(record: Mapping[str, Any], *, match_kind: str) -> dict[str, Any]:
+    """The row of a task from its dispatcher record, private unless the record is public."""
+    return task_row(record, match_kind=match_kind, private=emit.record_visibility(record) != emit.PUBLIC)
 
 
 # --- Messages -------------------------------------------------------------------------------------------------------
@@ -417,6 +436,8 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 }
                 if any(is_private(name) for name in parties):
                     message.update(private=True, text_withheld="private_task")
+                elif any(page.startswith(PROMPT_KIND) for page in links):
+                    message.update(text_withheld="prompt_run")
                 else:
                     try:
                         body, whole = store.read_bytes(artifact_id).decode("utf-8", "replace"), True

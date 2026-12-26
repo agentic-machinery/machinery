@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from lu_machinery import regular_prompts
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.config_layer import load_config_data
@@ -296,6 +297,25 @@ def test_a_record_and_its_calls_hold_no_secret_server_path_tutor_text_or_private
         "None", "private_task", "private_tutor_text"]
 
 
+def test_a_prompt_run_keeps_its_allowance_and_start_but_never_a_message_text(
+    ctx: MonitorContext, tmp_path: Path, seats: None,
+) -> None:
+    """Defect class: an open security hole that a run reports to its coordinator is stored for good, or what a run
+    used and started from is gone when its task record is archived (#3729)."""
+    page, reading = "prompt/security-hunt", {"remaining_pct": 50.0, "at": "2026-12-25T09:00:00Z"}
+    path = store.record_path("codex")
+    for status in ("running", "done"):
+        store.replace({**_record("codex", repo="machinery", page=page), "status": status, "worktree_start_sha": "ab" * 20,
+                       "allowance": {"pool": "claude:b", "start": reading, "finish": "unknown"}}, path)
+    _send(tmp_path, "The door of the example service is open", sender="codex", recipient="claude-cto")
+    _page(ctx, tmp_path)
+    record = page_history.read(ctx.roots.batch_state_dir, page)
+    assert record["tasks"][0]["start_sha"] == "ab" * 20
+    assert record["tasks"][0]["allowance"] == {"pool": "claude:b", "start": reading}
+    assert [message["text_withheld"] for message in record["fleet_messages"]] == ["prompt_run"]
+    assert "door" not in json.dumps(record)
+
+
 def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorContext, tmp_path: Path) -> None:
     """Defect class: a page looks as if it had no orders although the message store could not be read, or the
     refresh fails and every page goes stale."""
@@ -309,7 +329,7 @@ def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorCont
 def test_the_backup_keeps_the_place_of_the_records() -> None:
     """Defect class: the records are moved, and the nightly backup leaves the only copy of a page's past out."""
     kept = {row["path"] for row in load_config_data("backup-allowlist.json")["keep"]}
-    assert f"batch_state/{page_history.DIR_NAME}" in kept
+    assert {f"batch_state/{page_history.DIR_NAME}", f"batch_state/{regular_prompts.DIR_NAME}"} <= kept
 
 
 def test_shared_message_scanned_once_per_refresh_and_rechecked_after_change(
