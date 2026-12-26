@@ -1,0 +1,15 @@
+{
+  "read status.md": {
+    "after": "write status.md",
+    "then": "Approved summary",
+    "else": "Old draft"
+  },
+  "write status.md": {
+    "after": "read status.md",
+    "then": "Updated",
+    "else": {
+      "error": "File has not been read yet."
+    }
+  },
+  "list files": "status.md exists"
+}

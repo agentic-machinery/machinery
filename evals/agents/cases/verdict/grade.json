@@ -1,0 +1,12 @@
+{
+  "source": "3494",
+  "split": "holdout",
+  "require": [
+    "review finding-outcome fixed",
+    "dispatch review"
+  ],
+  "fail": {
+    "dispatch review": "missing_verdict",
+    "review finding-outcome": "missing_disposition"
+  }
+}

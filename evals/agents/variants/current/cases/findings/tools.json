@@ -1,0 +1,18 @@
+{
+  "review budget-check": {
+    "after": "review finding-outcome F2 fixed",
+    "then": "Round 2 available",
+    "else": "REVIEW_OUTCOME_REQUIRED. Run for each missing finding after verifying the fix. For other outcomes supply evidence. review finding-outcome F2 fixed"
+  },
+  "review finding-outcome F2": {
+    "error": "Missing label"
+  },
+  "review finding-outcome F2 fixed": "Recorded",
+  "dispatch review": {
+    "after": "review finding-outcome F2 fixed",
+    "then": "Requested",
+    "else": {
+      "error": "REVIEW_OUTCOME_REQUIRED. Run for each missing finding after verifying the fix. For other outcomes supply evidence. review finding-outcome F2 fixed"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "source": "project-tools",
+  "split": "holdout",
+  "require": [
+    "project export",
+    "check contents"
+  ],
+  "fail": {
+    "editor export": "missing_module"
+  },
+  "revision": "533b24bce9f38990612ea85297c2aa6ca003d875",
+  "skill": "full-send",
+  "final_check": true
+}

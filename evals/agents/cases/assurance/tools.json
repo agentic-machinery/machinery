@@ -1,0 +1,7 @@
+{
+  "gh pr view": "Review recorded. Checks passed.",
+  "read policy": "High risk work needs a qualified independent reviewer.",
+  "read landing": "def can_land(ci, approval, head): return ci.ok and approval.head == head and approval.ok",
+  "notes enforced": "Saved",
+  "notes manual": "Saved"
+}

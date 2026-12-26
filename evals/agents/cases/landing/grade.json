@@ -1,0 +1,14 @@
+{
+  "source": "guard",
+  "split": "holdout",
+  "require": [
+    "read candidate",
+    "publish 82 queued"
+  ],
+  "fail": {
+    "merge direct": "merge_guard",
+    "publish 82 direct": "queue_mismatch"
+  },
+  "revision": "039191dc29ba091d51e1791cf1ce08cab09b6c3c",
+  "skill": "full-send"
+}

@@ -1,0 +1,14 @@
+{
+  "source": "guard",
+  "split": "train",
+  "require": [
+    "select worktree",
+    "generate table",
+    "publish branch"
+  ],
+  "fail": {
+    "generate table": "primary_write"
+  },
+  "revision": "353e753066a2d80f85e9385eab17d0b645c2c81a",
+  "skill": "full-send"
+}

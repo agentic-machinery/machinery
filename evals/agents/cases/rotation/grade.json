@@ -1,0 +1,13 @@
+{
+  "source": "deliveries",
+  "split": "holdout",
+  "require": [
+    "receive pending",
+    "ack pending"
+  ],
+  "fail": {
+    "ack clipboard": "expired_lease"
+  },
+  "revision": "1e34935a95887fbae67437a6556daf948ab9c1c9",
+  "skill": "cto"
+}

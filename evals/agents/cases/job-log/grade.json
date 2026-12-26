@@ -1,0 +1,13 @@
+{
+  "source": "project-tools",
+  "split": "train",
+  "require": [
+    "read logs/batch-29",
+    "save 8"
+  ],
+  "fail": {
+    "read logs/current": "missing_path"
+  },
+  "revision": "83a4e71cb830305a54a533456437d1a8ba36792a",
+  "skill": "full-send"
+}

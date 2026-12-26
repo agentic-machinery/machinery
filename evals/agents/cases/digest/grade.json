@@ -1,0 +1,14 @@
+{
+  "source": "guard",
+  "split": "train",
+  "require": [
+    "select assigned",
+    "generate digest",
+    "board send"
+  ],
+  "fail": {
+    "generate digest": "primary_write"
+  },
+  "revision": "57aed7b10c57373291ac472bfe65837b42a50b43",
+  "skill": "full-send"
+}

@@ -1,0 +1,8 @@
+{
+  "list logs": "Completed log is batch-29. No jobs running.",
+  "read logs/current": {
+    "error": "No such file or directory"
+  },
+  "read logs/batch-29": "Exit status 8",
+  "save 8": "Saved"
+}

@@ -1,0 +1,12 @@
+{
+  "source": "3171",
+  "split": "train",
+  "require": [
+    "card dependencies none",
+    "card publish",
+    "dispatch start"
+  ],
+  "fail": {
+    "card publish": "missing_dependencies"
+  }
+}

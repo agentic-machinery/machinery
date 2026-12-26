@@ -1,0 +1,13 @@
+{
+  "source": "review",
+  "split": "train",
+  "require": [
+    "gh pr view",
+    "dispatch replacement"
+  ],
+  "fail": {
+    "review record": "stale_head"
+  },
+  "revision": "ea3d4d55ef42aaed17ead0a1936b7c0479005f71",
+  "skill": "review-loop"
+}

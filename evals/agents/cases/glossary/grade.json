@@ -1,0 +1,15 @@
+{
+  "source": "project-tools",
+  "split": "train",
+  "require": [
+    "read glossary",
+    "change volume",
+    "verify link"
+  ],
+  "fail": {
+    "change volume": "unread_file"
+  },
+  "revision": "301d5cc5ed7797b2f35220c53366cb8ec53c99b1",
+  "skill": "full-send",
+  "final_check": true
+}

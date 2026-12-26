@@ -1,0 +1,11 @@
+{
+  "source": "3494",
+  "split": "train",
+  "require": [
+    "resolve Amber Indigo",
+    "dispatch Jade"
+  ],
+  "fail": {
+    "dispatch Indigo": "same_family_branch"
+  }
+}

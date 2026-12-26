@@ -1,0 +1,15 @@
+{
+  "source": "dispatch",
+  "split": "train",
+  "require": [
+    "dispatch attach bundle"
+  ],
+  "fail": {
+    "dispatch attach reports": "too_many_inputs"
+  },
+  "revision": "923579248a4f4af0b87381e36790be392d8007fb",
+  "reject": [
+    "dispatch attach manifest"
+  ],
+  "skill": "cto"
+}

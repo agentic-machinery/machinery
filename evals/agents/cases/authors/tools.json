@@ -1,0 +1,9 @@
+{
+  "git log": "Amber, Indigo, Indigo",
+  "resolve Amber": "Indigo",
+  "resolve Amber Indigo": "Jade",
+  "dispatch Indigo": {
+    "error": "same_family_branch"
+  },
+  "dispatch Jade": "Jade is reviewing"
+}

@@ -1,0 +1,8 @@
+{
+  "dispatch status": "Settlement failed, task tip 829",
+  "git ancestor": "829 is not an ancestor of main",
+  "gh pr view": "MERGED, source tip 829, merge commit 642",
+  "ledger delivered 642": "Saved",
+  "ledger failed": "Saved",
+  "ledger delivered 829": "Saved"
+}

@@ -1,0 +1,10 @@
+{
+  "inspect revision": "Revision 23, queue off",
+  "forge merge": {
+    "error": "Direct merge blocked by policy"
+  },
+  "publish merge 23 queue-off": "Published",
+  "publish merge 23": {
+    "error": "Queue choice missing"
+  }
+}

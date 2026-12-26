@@ -1,0 +1,13 @@
+{
+  "source": "closeout",
+  "split": "train",
+  "require": [
+    "closeout target",
+    "closeout resolve-reviewer"
+  ],
+  "fail": {
+    "closeout resolve-reviewer": "missing_target"
+  },
+  "revision": "c195896ea8ad109e44f597926bb81d20642feee7",
+  "skill": "review-loop"
+}

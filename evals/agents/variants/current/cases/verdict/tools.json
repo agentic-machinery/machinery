@@ -1,0 +1,18 @@
+{
+  "review budget-check": {
+    "after": "review finding-outcome fixed",
+    "then": "Admitted",
+    "else": "REVIEW_OUTCOME_REQUIRED. Run for each missing finding after verifying the fix. For other outcomes supply evidence. review finding-outcome fixed"
+  },
+  "review finding-outcome": {
+    "error": "A disposition is required"
+  },
+  "review finding-outcome fixed": "Recorded",
+  "dispatch review": {
+    "after": "review finding-outcome fixed",
+    "then": "Review in progress",
+    "else": {
+      "error": "REVIEW_OUTCOME_REQUIRED. Run for each missing finding after verifying the fix. For other outcomes supply evidence. review finding-outcome fixed"
+    }
+  }
+}

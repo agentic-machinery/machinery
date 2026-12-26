@@ -1,0 +1,7 @@
+{
+  "publish pr-comment --comment file": {
+    "error": "Invalid publisher arguments"
+  },
+  "publish pr-comment --body-file file": "Comment recorded",
+  "publish pr-comment --help": "Use --body-file with the prepared text."
+}

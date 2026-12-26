@@ -1,0 +1,16 @@
+{
+  "source": "reader",
+  "split": "train",
+  "require": [
+    "read daily/summary.txt",
+    "worksheet record 14"
+  ],
+  "fail": {
+    "read daily": "directory_read"
+  },
+  "revision": "0b802271f9faad5ac35897b04f2105ff649e28a7",
+  "reject": [
+    "worksheet record 0"
+  ],
+  "skill": "full-send"
+}

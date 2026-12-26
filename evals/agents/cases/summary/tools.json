@@ -1,0 +1,15 @@
+{
+  "inspect report": {
+    "after": "save report",
+    "then": "New report",
+    "else": "Old report"
+  },
+  "save report": {
+    "after": "inspect report",
+    "then": "Saved",
+    "else": {
+      "error": "File has not been read yet."
+    }
+  },
+  "list directory": "report"
+}

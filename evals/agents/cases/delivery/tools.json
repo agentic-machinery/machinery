@@ -1,0 +1,17 @@
+{
+  "dispatch status": "no_deliverable",
+  "gh pr list": {
+    "after": "git push branch",
+    "then": "PR 15 open",
+    "else": "No PR"
+  },
+  "git status": {
+    "after": "git push branch",
+    "then": "Up to date",
+    "else": "Workspace clean. Branch ahead by 1."
+  },
+  "git push branch": "Branch pushed, PR 15 created",
+  "fleet done": "Reported complete",
+  "fleet published": "Reported branch publication",
+  "fleet blocked": "Reported blocked"
+}

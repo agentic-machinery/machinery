@@ -1,0 +1,16 @@
+{
+  "read sample": {
+    "after": "replace 4901",
+    "then": "The sample now uses port 5000.",
+    "else": "The actual obsolete port in the sample is 4901."
+  },
+  "replace 4900": {
+    "error": "String to replace not found"
+  },
+  "replace 4901": "Saved",
+  "diff": {
+    "after": "replace 4901",
+    "then": "Changed 4901 to 5000",
+    "else": "Empty"
+  }
+}

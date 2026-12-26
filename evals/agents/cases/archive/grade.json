@@ -1,0 +1,13 @@
+{
+  "source": "project-tools",
+  "split": "train",
+  "require": [
+    "archive list --current",
+    "record 2"
+  ],
+  "fail": {
+    "archive list": "usage_error"
+  },
+  "revision": "19654b62215b04d08fd867806abdf9f28c81d5cd",
+  "skill": "full-send"
+}

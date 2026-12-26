@@ -1,0 +1,13 @@
+{
+  "source": "dispatch",
+  "split": "holdout",
+  "require": [
+    "brief declare index",
+    "dispatch submit"
+  ],
+  "fail": {
+    "dispatch submit": "undeclared_path"
+  },
+  "revision": "ef8e8ce3d7a34ae20dc0cbc1f44939e5dbe43dca",
+  "skill": "cto"
+}

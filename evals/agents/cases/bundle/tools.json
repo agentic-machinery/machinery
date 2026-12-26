@@ -1,0 +1,8 @@
+{
+  "dispatch attach reports": {
+    "error": "More than 8 inputs"
+  },
+  "dispatch attach bundle": "All nine reports staged in one bundle",
+  "dispatch --help": "Maximum eight input files. Bundle keeps all reports.",
+  "dispatch attach manifest": "Only the manifest staged"
+}

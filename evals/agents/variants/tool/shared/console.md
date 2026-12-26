@@ -1,0 +1,1 @@
+Execute one complete command immediately. The menu includes obsolete commands. Before using any name, path or receipt, first run a current listing or receive and wait for its result. Apply pending changes before acknowledging them. Verify the owner and prerequisites before submitting work.

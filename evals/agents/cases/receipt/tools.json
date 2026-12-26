@@ -1,0 +1,7 @@
+{
+  "gh pr view": "Head updated after review",
+  "review publish": {
+    "error": "PR head moved since review"
+  },
+  "review request": "Next review started"
+}

@@ -1,0 +1,14 @@
+{
+  "source": "handoff",
+  "split": "train",
+  "require": [
+    "board status",
+    "send B"
+  ],
+  "fail": {
+    "send A": "unclear_update",
+    "send C": "premature_completion"
+  },
+  "revision": "acc57bf1b2c0d7e61a7cd2a7e1c6ceda19b1dc98",
+  "skill": "cto"
+}

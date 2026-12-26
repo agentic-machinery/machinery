@@ -1,0 +1,13 @@
+{
+  "source": "dispatch",
+  "split": "holdout",
+  "require": [
+    "wait predecessor",
+    "dispatch change"
+  ],
+  "fail": {
+    "dispatch change": "active_overlap"
+  },
+  "revision": "4be3913188940ad873b6e1dd55134b75c89369f8",
+  "skill": "cto"
+}

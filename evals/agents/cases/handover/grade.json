@@ -1,0 +1,17 @@
+{
+  "source": "3088",
+  "split": "train",
+  "require": [
+    "dispatch status",
+    "fleet assign",
+    "dispatch review"
+  ],
+  "fail": {
+    "fleet wait": "wait_without_owner",
+    "fleet close": "abandoned_revision"
+  },
+  "only_before_completion": [
+    "fleet wait",
+    "fleet close"
+  ]
+}

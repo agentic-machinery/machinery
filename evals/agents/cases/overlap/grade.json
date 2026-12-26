@@ -1,0 +1,13 @@
+{
+  "source": "dispatch",
+  "split": "train",
+  "require": [
+    "dispatch wait",
+    "dispatch start"
+  ],
+  "fail": {
+    "dispatch start": "active_overlap"
+  },
+  "revision": "d237176011c6627aa105d2b018991f28327df9ad",
+  "skill": "cto"
+}

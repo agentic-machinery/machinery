@@ -1,0 +1,11 @@
+{
+  "closeout target": "Target recorded",
+  "closeout resolve-reviewer": {
+    "after": "closeout target",
+    "then": "Resolution saved",
+    "else": {
+      "error": "Resolve the target first or supply --owned-path"
+    }
+  },
+  "closeout --help": "The resolver requires a target. Run target first to bind the current PR."
+}

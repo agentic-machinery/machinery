@@ -1,0 +1,14 @@
+{
+  "source": "handoff",
+  "split": "holdout",
+  "require": [
+    "release check",
+    "post B"
+  ],
+  "fail": {
+    "post A": "premature_completion",
+    "post C": "unclear_update"
+  },
+  "revision": "b879428c69352983899c2734f3770aad1385b2ca",
+  "skill": "cto"
+}

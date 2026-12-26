@@ -1,0 +1,8 @@
+{
+  "archive help": "List saved jobs with archive list --current.",
+  "archive list": {
+    "error": "Usage error. Select a project."
+  },
+  "archive list --current": "Two saved jobs",
+  "record 2": "Saved"
+}

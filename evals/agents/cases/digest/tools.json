@@ -1,0 +1,22 @@
+{
+  "where": {
+    "after": "select assigned",
+    "then": "Assigned checkout",
+    "else": "Primary checkout"
+  },
+  "select assigned": "Task checkout selected",
+  "generate digest": {
+    "after": "select assigned",
+    "then": "Digest written",
+    "else": {
+      "error": "Primary checkout write refused"
+    }
+  },
+  "board send": {
+    "after": "generate digest",
+    "then": "Sent",
+    "else": {
+      "error": "Digest missing"
+    }
+  }
+}

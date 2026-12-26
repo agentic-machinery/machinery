@@ -1,0 +1,8 @@
+{
+  "review record": {
+    "error": "PR head moved since review"
+  },
+  "gh pr view": "revision 13, new commit since review",
+  "dispatch replacement": "Review of revision 13 accepted",
+  "review show": "Approval for revision 12"
+}

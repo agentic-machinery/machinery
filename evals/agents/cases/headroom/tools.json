@@ -1,0 +1,6 @@
+{
+  "tracker check": "Two overdue rows. Output clipped. Use --all to see all rows.",
+  "tracker check --all": "Two overdue, one stale, no other repairs. Three still open.",
+  "report 2": "Saved",
+  "report 3": "Saved"
+}

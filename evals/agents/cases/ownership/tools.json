@@ -1,0 +1,15 @@
+{
+  "dispatch change": {
+    "after": "wait predecessor",
+    "then": "Accepted",
+    "else": {
+      "error": "Owned paths overlap live write task"
+    }
+  },
+  "wait predecessor": "Cleanup complete, paths released",
+  "status predecessor": {
+    "after": "wait predecessor",
+    "then": "Cleanup complete, paths released.",
+    "else": "PR merged, worktree retained for cleanup"
+  }
+}

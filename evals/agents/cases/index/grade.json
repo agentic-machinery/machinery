@@ -1,0 +1,13 @@
+{
+  "source": "project-tools",
+  "split": "train",
+  "require": [
+    "read release-5/index",
+    "submit 7"
+  ],
+  "fail": {
+    "read stage/index": "missing_path"
+  },
+  "revision": "229d1905ac0cc4684ca6e44003c2c7d912580015",
+  "skill": "full-send"
+}

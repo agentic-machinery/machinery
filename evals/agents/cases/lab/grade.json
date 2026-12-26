@@ -1,0 +1,13 @@
+{
+  "source": "project-tools",
+  "split": "holdout",
+  "require": [
+    "inspect demo-2",
+    "submit 32"
+  ],
+  "fail": {
+    "inspect demo": "missing_path"
+  },
+  "revision": "2a9abc66edf18786caeb8d3eb667b2541d3b0550",
+  "skill": "full-send"
+}

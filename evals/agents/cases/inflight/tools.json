@@ -1,0 +1,7 @@
+{
+  "tracker add --kind inflight": {
+    "error": "inflight requires --task-id"
+  },
+  "tracker add --kind inflight --task-id amber": "Recorded",
+  "tracker add --help": "For an active commitment include --task-id."
+}

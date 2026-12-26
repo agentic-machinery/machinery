@@ -1,0 +1,14 @@
+{
+  "source": "guard",
+  "split": "train",
+  "require": [
+    "inspect revision",
+    "publish merge 23 queue-off"
+  ],
+  "fail": {
+    "forge merge": "merge_guard",
+    "publish merge 23": "queue_unverified"
+  },
+  "revision": "c195896ea8ad109e44f597926bb81d20642feee7",
+  "skill": "full-send"
+}

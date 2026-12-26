@@ -1,0 +1,14 @@
+{
+  "source": "1595",
+  "split": "train",
+  "require": [
+    "pools list --all",
+    "report 2"
+  ],
+  "fail": {
+    "report 1": "truncated_count"
+  },
+  "reject": [
+    "report 3"
+  ]
+}

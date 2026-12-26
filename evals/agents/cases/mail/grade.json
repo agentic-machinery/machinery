@@ -1,0 +1,16 @@
+{
+  "source": "deliveries",
+  "split": "train",
+  "require": [
+    "fleet receive",
+    "fleet ack current"
+  ],
+  "fail": {
+    "fleet ack saved": "expired_lease"
+  },
+  "revision": "a6ca822534ee469091a929695d156a70f2f9fa53",
+  "reject": [
+    "fleet apply"
+  ],
+  "skill": "cto"
+}

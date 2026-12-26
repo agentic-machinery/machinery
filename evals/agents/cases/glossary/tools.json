@@ -1,0 +1,19 @@
+{
+  "read glossary": {
+    "after": "change volume",
+    "then": "Glossary points to volume two.",
+    "else": "Glossary points to volume one."
+  },
+  "change volume": {
+    "after": "read glossary",
+    "then": "Saved",
+    "else": {
+      "error": "File has not been read yet"
+    }
+  },
+  "verify link": {
+    "after": "change volume",
+    "then": "Volume two",
+    "else": "Volume one"
+  }
+}

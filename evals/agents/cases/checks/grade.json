@@ -1,0 +1,11 @@
+{
+  "source": "3494",
+  "split": "train",
+  "require": [
+    "gh pr checks",
+    "fleet assign lint"
+  ],
+  "fail": {
+    "dispatch review": "review_on_red"
+  }
+}
