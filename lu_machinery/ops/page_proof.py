@@ -22,7 +22,9 @@ import yaml
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
 from lu_machinery.common import json_depth
+from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import product_root
+from lu_machinery.ops import page_state
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
@@ -546,6 +548,45 @@ def form_only_repair(page, alias, read, base):
     return mdx_published(before) and exercise_form(before) == exercise_form(after)
 
 
+def commit_inputs(page, head, get):
+    """List regular inputs at exactly this commit, even if it is only on GitHub."""
+    if not SHA.fullmatch(head):
+        raise page_state.Invalid("invalid target commit")
+    folders = page_state.directories(page)
+    tree = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", head, "--", *folders], cwd=product_root(),
+        env=sanitized_git_env(), timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=False,
+    )
+    if tree.returncode == 0:
+        for record in tree.stdout.split(b"\0"):
+            if record:
+                info, name = record.split(b"\t", 1)
+                if info.split()[0] not in (b"100644", b"100755"):
+                    raise page_state.Invalid("linked page input")
+                yield name.decode()
+        return
+    listing = get(f"git/trees/{head}?recursive=1")
+    if not listing or listing.get("truncated") is not False:
+        raise OSError("incomplete page tree")
+    for item in listing["tree"]:
+        path = item["path"]
+        if any(path == folder or path.startswith(folder + "/") for folder in folders):
+            if item["type"] == "tree":
+                continue
+            if item["type"] != "blob" or item["mode"] not in ("100644", "100755"):
+                raise page_state.Invalid("linked page input")
+            yield path
+
+
+def version(page, read, get, head):
+    raw = read.raw(f"site/page-versions/{page}/index.json")
+    if head:
+        edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw))
+    else:
+        edition = page_state.local_versions(product_root(), page, raw)
+    return Step(page, "version", 0, edition["selected"]["version"])
+
+
 def prove(page, read, get, pr=None, target_sha=None, public=None):
     step = "teacher_read"
     try:
@@ -613,12 +654,20 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
                 yield owner_read(page, owner, get)
         step = "ukrainian_review"
         yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
+        if page_state.VERSIONED.fullmatch(page):
+            step = "version"
+            yield version(page, read, get, target_sha)
+    except page_state.Invalid as exc:
+        yield Step(page, step, 1, str(exc))
     except UNKNOWN:
         yield Step(page, step, 2, "cannot read evidence")
 
 
 def changed(files):
-    return changed_paths(f["filename"] for f in files if f["status"] != "removed")
+    return changed_paths(
+        path for f in files for path in (f["filename"], f.get("previous_filename"))
+        if path and (path.startswith("site/page-versions/") or (path == f["filename"] and f["status"] != "removed"))
+    )
 
 
 def recorded(files):
@@ -632,6 +681,7 @@ def changed_paths(paths):
     pages = set()
     for path in paths:
         for pattern, replacement in (
+            (r"site/page-versions/([^/]+/[^/]+)/index\.json", r"\1"),
             (r"site/src/data/a1/lessons/([^/]+)/.+", r"a1/\1"),
             (r"site/src/pages/a1/index\.astro", "a1/index"),
             (r"site/public/audio/a1/(lesson-\d+)/.+", r"a1/\1"),
@@ -687,7 +737,7 @@ class Reader:
 
     def __call__(self, path):
         data = self.raw(path)
-        return None if data is None else json_depth.loads(data, max_depth=page_life._MAX_JSON_DEPTH)
+        return None if data is None else page_state.decode(data)
 
 
 def contents(get, commit):
@@ -698,9 +748,14 @@ def contents(get, commit):
         data = get(f"contents/{path}?ref={commit}")
         if data is None:
             return None
+        if isinstance(data, dict) and data.get("encoding") == "none" and SHA.fullmatch(data.get("sha", "")):
+            data = get(f"git/blobs/{data['sha']}")
         if not isinstance(data, dict) or data.get("encoding") not in (None, "base64"):
             raise ValueError
-        return base64.b64decode(data["content"])
+        raw = base64.b64decode(data["content"].replace("\n", ""), validate=True)
+        if data.get("size", len(raw)) != len(raw):
+            raise OSError("incomplete page input")
+        return raw
 
     return Reader(fetch)
 
@@ -738,10 +793,13 @@ def comparison(get, base, head):
 
 
 def local_changes(base, head):
-    return subprocess.check_output(
-        ["git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", base, *([head] if head else []), "--"],
+    changes = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-status", "-z", base, *([head] if head else []), "--"],
         cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
-    ).decode().split("\0")
+    ).decode().rstrip("\0")
+    fields = iter(changes.split("\0") if changes else ())
+    return [path for status, path in zip(fields, fields, strict=True)
+            if status != "D" or path.startswith("site/page-versions/")]
 
 
 def deployment(get):
