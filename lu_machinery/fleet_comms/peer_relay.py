@@ -10,7 +10,9 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
 
 - ``publish``: ``channel``, ``recipients``, ``idempotency_key``, and optionally ``source``, ``kind``
   (``message`` or ``question``; ``status`` from a coordinator turn), ``conversation_id``, ``in_reply_to``,
-  ``correlation_id``; the body comes on stdin. Each recipient is ``claude-cto`` or the task's own dispatcher;
+  ``correlation_id``; the body comes on stdin. Beyond ``claude-cto`` and the task's dispatcher, a writer
+  needs its run nonce and a live or queued worker recipient. Both releases must support worker mail.
+  A retry after the recipient ends is refused even if the original send was already stored.
 - ``receive``: nothing more;
 - ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
 - ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and its own
@@ -215,10 +217,8 @@ def parse_request(raw: str | None) -> dict[str, Any]:
         kind = request.get("kind", "message")
         if kind not in ("message", "question", "status"):
             raise Refused("relay_request_invalid")
-        if kind == "status":
+        if kind == "status" or "nonce" in request:
             _token(request.get("nonce"), _NONCE)
-        elif "nonce" in request:
-            raise Refused("relay_request_invalid")
     elif verb == "receive":
         if "nonce" in request:
             _token(request["nonce"], _NONCE)
@@ -597,19 +597,55 @@ def _dispatcher(record: Mapping[str, Any]) -> str | None:
     return value if isinstance(value, str) and _TASK.fullmatch(value) and value != record.get("task_id") else None
 
 
-def _authorize(request: Mapping[str, Any], record: Mapping[str, Any]) -> None:
-    """Refuse a publish to anyone but the CTO or the task's dispatcher, and an ack of another recipient's delivery."""
+def _worker_mail(request: Mapping[str, Any], record: Mapping[str, Any], recipients: set[str]) -> None:
+    """Only direct worker mail can use the additional route. A registered inbox wins any task-id collision."""
+    from lu_machinery.agent_identity import STATIC_VALID_AGENTS
+    from lu_machinery.fleet_comms import authority
+
+    if ("orchestrator" in record or record.get("mode") != "workspace-write"
+            or any(not _TASK.fullmatch(name) or name in STATIC_VALID_AGENTS for name in recipients)):
+        raise Refused("relay_recipient_refused")
+    if "nonce" not in request:
+        raise Refused("relay_worker_publish_upgrade_required")
+    _configure_authority_host_context("relay_recipient_unavailable")
+    roster = authority._load_recipient_roster()
+    if not roster.complete:
+        raise Refused("relay_recipient_unavailable")
+    channel = request["channel"]
+    if channel in roster.registered or channel in STATIC_VALID_AGENTS or _owner_address(channel):
+        raise Refused("relay_recipient_refused")
+    # A worker id must not double as a privileged sender, either.
+    for name in recipients | {record["task_id"]}:
+        standing = authority._recipient_standing(name, roster, worker_only=True)
+        if standing == "registered" or name in STATIC_VALID_AGENTS or _owner_address(name):
+            raise Refused("relay_recipient_refused")
+        if standing != "live_task":
+            raise Refused("relay_recipient_unknown_or_ended")
+
+
+def _owner_address(name: str) -> bool:
+    return re.match(r"(?:owner|operator)(?:[._-]|$)", name, re.IGNORECASE) is not None
+
+
+def _authorize(request: dict[str, Any], record: Mapping[str, Any]) -> None:
+    """Authorize every recipient before publishing, and only acknowledge the task's own delivery."""
     task = request["task"]
     # A turn has no writer scope. An empty scope would enable unrestricted commits and
     # disclose the turn nonce to callers that only know its task id.
     if "orchestrator" in record and (request["verb"] in ("scope", "request-paths") or request["verb"] in _REVIEW_FIELDS):
         raise Refused("relay_turn_writer_refused")
     if request["verb"] == "publish":
+        if record.get("task_id") != task:
+            raise Refused("relay_task_not_placed_here")
         if request.get("kind", "message") == "status" and "orchestrator" not in record:
             raise Refused("relay_request_invalid")
+        if "nonce" in request and request["nonce"] != record.get("run_nonce"):
+            raise Refused("relay_task_run_mismatch")
         allowed = {CTO_RECIPIENT, *filter(None, (_dispatcher(record),))}
-        if not set(request["recipients"]) <= allowed:
-            raise Refused("relay_recipient_refused")
+        if peers := set(request["recipients"]) - allowed:
+            _worker_mail(request, record, peers)
+            request["source"] = record["task_id"]
+        request["task"] = record["task_id"]
     elif request["verb"] == "ack":
         from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 
@@ -2209,7 +2245,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             if request["verb"] == "scope":
                 from lu_machinery.fleet_comms.authority import unread_stop
 
-                print(json.dumps({"scope": _scope(record), "status": record["status"],
+                print(json.dumps({"scope": _scope(record), "status": record["status"], "worker_mail": True,
                                   "unread_stop": unread_stop(request["task"]), "content_included": False}))
                 code = 0
             elif request["verb"] == "request-paths":
@@ -2315,7 +2351,23 @@ def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess
 
 def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> int:
     """The peer's half: send one request to main's relay and pass its reply and exit status through."""
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+    legacy_mail = False
     try:
+        # Status already carries a coordinator nonce and uses the authority's turn check.
+        if (request["verb"] == "publish" and request.get("kind") != "status"
+                and placed_review() and not placed_coordinator()):
+            task = os.environ.get(TASK_ID_ENV, "")
+            if not task or request["task"] != task:
+                return _refusal("relay_sender_mismatch")
+            if set(request["recipients"] or ()) - {CTO_RECIPIENT}:
+                # An older authority rejects a nonce even for the worker's own dispatcher.
+                # Preserve that route on the original wire. Never retry a publish.
+                scope = task_scope(alias, task, include_worker_mail=True)
+                legacy_mail = not scope["worker_mail"]
+                if not legacy_mail:
+                    request = {**request, "nonce": scope["run_nonce"]}
         done = _ssh(alias, request, body)
     except _ConfigRefused as exc:
         sys.stdout.write(json.dumps({"error": exc.code, "content_included": False}) + "\n")
@@ -2330,6 +2382,8 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
         return EXIT_REFUSED
     sys.stdout.write(done.stdout.decode("utf-8", "replace"))
     sys.stderr.write(done.stderr.decode("utf-8", "replace"))
+    if legacy_mail and done.returncode == EXIT_REFUSED and b"relay_recipient_refused" in done.stdout:
+        sys.stderr.write("relay_worker_publish_upgrade_required: upgrade the authority for worker mail.\n")
     if done.returncode == 255:  # ssh's own failure: connection, authentication or host key
         if not done.stdout:
             sys.stdout.write(json.dumps({"error": "relay_unreachable", "content_included": False}) + "\n")
@@ -2337,7 +2391,8 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
     return done.returncode
 
 
-def task_scope(alias: str, task: str, *, include_status: bool = False, include_stop: bool = False) -> dict[str, Any]:
+def task_scope(alias: str, task: str, *, include_status: bool = False, include_stop: bool = False,
+               include_worker_mail: bool = False) -> dict[str, Any]:
     """The peer's half of ``scope``: main's ownership fields for ``task``. Any failure is a ``ValueError``."""
     try:
         done = _ssh(alias, {"verb": "scope", "task": task}, None)
@@ -2358,6 +2413,8 @@ def task_scope(alias: str, task: str, *, include_status: bool = False, include_s
         nonce = scope.get("run_nonce")
         if not isinstance(nonce, str) or not launch.startswith(f"{task}:{run_hash(task, nonce)}:"):
             raise ValueError("relay_scope_run_mismatch")
+    if include_worker_mail:
+        scope = {**scope, "worker_mail": reply.get("worker_mail") is True}
     if include_stop:
         scope = {**scope, "unread_stop": reply.get("unread_stop")}
     if include_status:
@@ -2541,7 +2598,15 @@ def coordinator_forward(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="peer_relay", description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(
+        prog="peer_relay", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=f"{__doc__.splitlines()[0]}\nFor the forced command only. Workers use the Fleet Comms CLI.",
+        epilog="""Example: .venv/bin/python -I -m lu_machinery.fleet_comms.peer_relay --server review-peer
+Outputs: One command reply. A publish creates deliveries for the named recipients.
+Both sides must support worker mail. On an upgrade refusal, retry with the same key after upgrading.
+Exit codes: 0 on success, 3 on relay refusal, otherwise the command's status.
+Related: docs/runbooks/placement.md""",
+    )
     parser.add_argument("--server", required=True, help="The peer's placement name, e.g. review-peer")
     args = parser.parse_args(argv)
     if not _SERVER.fullmatch(args.server) or args.server == "main":

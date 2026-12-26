@@ -389,8 +389,21 @@ def _roster_complete() -> bool:
     return _load_roster()[1]
 
 
-def _task_standing(name: str) -> Literal["live", "settled", "unknown"] | None:
-    """A dispatch task's standing by its record: live while spawning or running, settled at a terminal status.
+def _waiting_worker(name: str) -> bool:
+    """Only live queue tickets have an inbox before launch. Never sweep the queue during mail admission."""
+    from lu_machinery.dispatcher import queue
+
+    # find() can settle unrelated starts. Only inspect the matching ticket, without touching prepared work.
+    for ticket in queue.tickets():
+        if ticket["task_id"] == name:
+            return (ticket.get("mode") in ("workspace-write", "read-only")
+                    and bool(ticket.get("queued_at")) and ticket.get("cancelling") is False
+                    and queue.view(ticket)["waiter_alive"] is True)
+    return False
+
+
+def _task_standing(name: str, *, worker_only: bool = False) -> Literal["live", "settled", "unknown"] | None:
+    """A dispatch task is live while queued, spawning or running, settled at a terminal status.
 
     ``None`` only when the store proves no task record has this id; ``unknown``
     when the record or its absence cannot be read (an access failure included)
@@ -402,14 +415,19 @@ def _task_standing(name: str) -> Literal["live", "settled", "unknown"] | None:
 
     try:
         record = store.read(name, missing_ok=True)
-    except (OSError, ValueError):
+        # The queue retires a previous run before admitting a new one. An existing record
+        # takes precedence over a stale ticket, including during cancellation or settlement.
+        if record is None:
+            return "live" if _waiting_worker(name) else None
+    except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
-    if record is None:
-        return None
     status = record.get("status") if isinstance(record, Mapping) else None
     if not isinstance(status, str):
         return "unknown"
     if status in store.ACTIVE:
+        if worker_only and (record.get("task_id") != name or record.get("settling_at") or "orchestrator" in record
+                            or record.get("mode") not in ("workspace-write", "read-only")):
+            return "unknown"
         return "live"
     if status in _TASK_TERMINAL_STATUSES:
         return "settled"
@@ -433,7 +451,7 @@ def _load_recipient_roster() -> _RecipientRoster:
     return _RecipientRoster(registered, complete, sources, identity)
 
 
-def _recipient_standing(name: str, roster: _RecipientRoster) -> RecipientStanding:
+def _recipient_standing(name: str, roster: _RecipientRoster, *, worker_only: bool = False) -> RecipientStanding:
     """Whether a drain will read ``name``: the one classifier every admission and removal path uses.
 
     Registered names and dedicated supervisory and session inboxes already
@@ -461,7 +479,7 @@ def _recipient_standing(name: str, roster: _RecipientRoster) -> RecipientStandin
         return "unknown"
     if resolved != name:
         return "registered"
-    task = _task_standing(name)
+    task = _task_standing(name, worker_only=worker_only)
     if task == "live":
         return "live_task"
     if task == "unknown" or not roster.complete:
