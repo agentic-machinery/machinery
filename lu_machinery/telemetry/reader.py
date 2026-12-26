@@ -17,6 +17,7 @@ The serving readers decode each segment once per process and read only the appen
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import stat
@@ -257,12 +258,17 @@ def event_keys(batch_state: Path, scope: str, event_type: str, names: tuple[str,
 
     Unlike the serving readers it does not re-classify public lines against the registry: a line written once
     counts as written whatever the registry says now, so an unreadable registry never lets a key be written twice.
+
+    Decoding is the cost, so a line that cannot hold ``event_type`` is skipped first: JSON spells the name either as
+    the quoted literal or with an escape, which needs a backslash.
     """
     limits = limits or emit.DEFAULT_LIMITS
     scope_dir = emit.checked_scope_dir(Path(batch_state), scope)
+    literal = json.dumps(event_type).encode("ascii")
     return {emit.event_key(event, names) for _day, path, _size in _window(scope_dir, limits, today)
             for line in _scope_lines(path, limits)
-            if (event := _decode(line, limits)) is not None and event["visibility"] == scope
+            if (literal in line or b"\\" in line)
+            and (event := _decode(line, limits)) is not None and event["visibility"] == scope
             and event["event_type"] == event_type}
 
 
