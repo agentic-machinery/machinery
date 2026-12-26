@@ -289,15 +289,20 @@ jobs:
       # Every shard reports, so one failure does not hide another's.
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || (github.event_name == 'merge_group' && '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]') || '[1, 2, 3, 4, 5, 6]') }}
+        shard: ${{ fromJSON((inputs.baseline_run == 6 && '[1]') || needs.plan-pr.outputs.matrix || (github.event_name == 'merge_group' && '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]') || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - &checkout_tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.baseline_run == 6 && 'e467b81aa8a36c3b28c8484148304780ac360a75' || '' }}
           # The affected-test plan diffs the pull_request merge commit against
           # its first parent. '0' is truthy, so a falsy numeric 0 cannot be used.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Confirm the original revision for the missing shard
+        if: inputs.baseline_run == 6
+        run: test "$(git rev-parse HEAD)" = e467b81aa8a36c3b28c8484148304780ac360a75
 
       - &restore_bubblewrap
         name: Restore pinned bubblewrap package
@@ -560,7 +565,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_SELECTION: ${{ needs.plan-pr.outputs.selection }}
           SHARD: ${{ matrix.shard }}
-          SHARDS: ${{ strategy.job-total }}
+          # A recovered shard must still use its original six-way split.
+          SHARDS: ${{ inputs.baseline_run == 6 && 6 || strategy.job-total }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
