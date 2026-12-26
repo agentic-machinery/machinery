@@ -273,7 +273,7 @@ def read(batch_state: Path, page: str) -> dict[str, Any]:
 
 
 @contextmanager
-def _locked(directory: Path, wait_s: float) -> Iterator[None]:
+def locked(directory: Path, wait_s: float) -> Iterator[None]:
     fd = os.open(directory / LOCK_NAME, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         deadline = time.monotonic() + wait_s
@@ -325,7 +325,7 @@ def add(batch_state: Path, page: str, rows: Mapping[str, Sequence[Mapping[str, A
     root = batch_state / DIR_NAME
     try:
         (root / kind).mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _locked(root, wait_s):
+        with locked(root, wait_s):
             current = read(batch_state, page)
             document = merged(current, rows)
             if document == current:
@@ -334,13 +334,14 @@ def add(batch_state: Path, page: str, rows: Mapping[str, Sequence[Mapping[str, A
             data = (json.dumps(document, ensure_ascii=False, allow_nan=False, indent=1) + "\n").encode()
             if len(data) > MAX_RECORD_BYTES:
                 raise HistoryError("record_too_large")
-            _replace(root / kind, f"{slug}.json", data)
+            replace_file(root / kind, f"{slug}.json", data)
             return document
     except (OSError, ValueError) as exc:
         raise HistoryError("record_not_written") from exc
 
 
-def _replace(directory: Path, name: str, data: bytes) -> None:
+def replace_file(directory: Path, name: str, data: bytes) -> None:
+    """Put ``data`` in place of a private file in one durable step."""
     staged = directory / f".{name}.{uuid.uuid4().hex}.tmp"
     try:
         with open(staged, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:

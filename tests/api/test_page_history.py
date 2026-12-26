@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from lu_machinery import regular_prompts
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.config_layer import load_config_data
@@ -309,7 +310,7 @@ def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorCont
 def test_the_backup_keeps_the_place_of_the_records() -> None:
     """Defect class: the records are moved, and the nightly backup leaves the only copy of a page's past out."""
     kept = {row["path"] for row in load_config_data("backup-allowlist.json")["keep"]}
-    assert f"batch_state/{page_history.DIR_NAME}" in kept
+    assert {f"batch_state/{page_history.DIR_NAME}", f"batch_state/{regular_prompts.DIR_NAME}"} <= kept
 
 
 def test_shared_message_scanned_once_per_refresh_and_rechecked_after_change(
