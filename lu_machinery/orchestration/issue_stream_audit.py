@@ -49,6 +49,7 @@ import yaml
 
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth, profile
+from lu_machinery.common.github_client import read_batch
 from lu_machinery.common.repo_root import github_slug, machinery_path, product_root, state_root
 from lu_machinery.opsec.prepublish import publication_cli
 from lu_machinery.orchestration import fleet_repos
@@ -1100,13 +1101,10 @@ def fetch_issue_states(
     are open.  Reuse that authoritative snapshot and only issue a per-issue
     lookup for closed or otherwise unknown milestone references.
     """
-    states: dict[int, str] = {}
-    unavailable: set[int] = set()
     known_open = known_open_issue_numbers or set()
-    for number in sorted(numbers):
-        if number in known_open:
-            states[number] = "OPEN"
-            continue
+    states = {number: "OPEN" for number in numbers & known_open}
+
+    def read_state(number: int) -> str | None:
         try:
             view_args = ["issue", "view", str(number)]
             if repo_slug is not None:
@@ -1114,15 +1112,17 @@ def fetch_issue_states(
             view_args += ["--json", "number,state"]
             issue = _gh_json(view_args, cwd=repo_root)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-            unavailable.add(number)
-            continue
+            return None
         resolved_number = issue.get("number") if isinstance(issue, dict) else None
         state = issue.get("state") if isinstance(issue, dict) else None
         if _is_positive_int(resolved_number) and resolved_number == number and isinstance(state, str) and state.strip():
-            states[number] = state
-        else:
-            unavailable.add(number)
-    return states, unavailable
+            return state
+        return None
+
+    unknown = sorted(numbers - known_open)
+    read = dict(zip(unknown, read_batch(read_state, unknown), strict=True))
+    states.update((number, state) for number, state in read.items() if state is not None)
+    return states, {number for number, state in read.items() if state is None}
 
 
 # Keyed by resolved repo root (or explicit slug) so a closeout invocation configured for one
