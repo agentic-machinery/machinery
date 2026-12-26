@@ -1280,6 +1280,49 @@ def test_untimed_landed_task_leaves_wall_hours_per_landed_unknown(tmp_path):
     assert write["wall_hours_per_landed"] == {"value": None, "n": 2, "low_sample": True}
 
 
+def test_refresh_does_not_rebuild_allowance_or_renumber_history_per_view(tmp_path, monkeypatch):
+    """Repeated window scans must go away without sharing a partial cluster or promoting a later review."""
+    state, tasks = _state(tmp_path)
+    for task, start, finish, before, after in (("early", 28, 25, 80, 75), ("late", 26, 23, 78, 70)):
+        _record(tasks, task, model=f"custom-{task}", started_at=_at(start), finished_at=_at(finish),
+                duration_s=10800, allowance={"pool": "codex:a", "start": {"remaining_pct": before},
+                                             "finish": {"remaining_pct": after}})
+    # A parsed head with no author still defines the first round, but never appears in a reviewer-author pair.
+    _review(tasks, "first", "incorrect", [], pr=19, pinned_head="1" * 40, started_at=_at(28), finished_at=_at(25))
+    _review(tasks, "next", "correct", [], pr=19, pinned_head="2" * 40, review_author_model="gpt-6.2-sol")
+    _review(tasks, "headless", "correct", [], pr=20)
+    rows.backfill(tasks, state)
+    calls = Counter()
+    meter, head = stats._meter, stats._pinned_head
+
+    def counted_meter(row):
+        calls[row.task_id] += 1
+        return meter(row)
+
+    def counted_head(row):
+        if row.task_id == "first":
+            calls["first"] += 1
+        return head(row)
+
+    monkeypatch.setattr(stats, "_meter", counted_meter)
+    monkeypatch.setattr(stats, "_pinned_head", counted_head)
+    snap = stats.collect(state, tmp_path, NOW, landing=stats.Landing(task_ids={"early", "late"}))
+    assert snap["windows"]["24h"]["allowance"][0]["pct_points_spent"] == 8
+    for name in stats.WINDOWS:
+        page = snap["page_windows"][name]
+        (pair,) = page["charts"]["quality_leaders"]["reviewer_refusals"]
+        level = next(item for item in page["review_levels"][0]["levels"] if item["effort"] == "high")
+        assert level["first_round_approved"]["n"] == (1 if name == "24h" else 2)
+        assert pair["round_2_plus"]["approved"] == 1
+        if name != "24h":
+            assert [a["pct_points_spent"] for a in snap["windows"][name]["allowance"]] == [None, None]
+            assert page["allowance"][0]["pct_points_spent"] == 10
+            metric = _row(snap["metrics"]["windows"][name], "other", "write")
+            assert metric["allowance_pct_points_per_landed"]["value"] == 5
+    assert snap["worker_allowance"]["codex:a"]["tasks"] == 2
+    assert calls == {"first": 1, "late": 5, "early": 4}
+
+
 def test_missing_meter_reading_records_unknown_never_zero(tmp_path, monkeypatch):
     """Defect class: fabricated allowance (a missing reading recorded or aggregated as 0), telemetry that blocks
     launch or settlement on an unready Monitor, the wrong window recorded as the weekly allowance, overlapping

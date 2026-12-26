@@ -1404,35 +1404,36 @@ def _clusters(rows: list[_Row]) -> list[_Cluster]:
     return built
 
 
-def _cluster_of(clusters: list[_Cluster]) -> dict[int, int]:
-    """Each clustered row's id mapped to its cluster's position, so a selection visits only the clusters it touches."""
-    return {id(row): position for position, cluster in enumerate(clusters) for row in cluster.rows}
+class _WindowAllowance:
+    """One window's overlap groups. read_rows keeps one row per task id, and the page
+    projection changes labels only, so all views can look up the same clusters by task id.
+    """
 
+    def __init__(self, rows: list[_Row]) -> None:
+        self.clusters = _clusters(rows)
+        self.owner = {row.task_id: i for i, cluster in enumerate(self.clusters) for row in cluster.rows}
 
-def _facts_for(clusters: list[_Cluster], selected: set[int], resets: int,
-               cluster_of: Mapping[int, int] | None = None) -> dict[str, Any]:
-    """Points for the selected tasks. A cluster that is not entirely selected, or not readable, makes them unknown.
-
-    ``cluster_of`` is ``_cluster_of(clusters)``; a caller that asks for many selections over the same clusters
-    builds it once."""
-    owner = _cluster_of(clusters) if cluster_of is None else cluster_of
-    points = 0.0
-    known = True
-    tasks = landed = overlapped = 0
-    # Visit the touched clusters in their listed order, so the points add up in the same order as a full scan.
-    for position in sorted({owner[row_id] for row_id in selected if row_id in owner}):
-        cluster = clusters[position]
-        members = [row for row in cluster.rows if id(row) in selected]
-        tasks += len(members)
-        landed += sum(row.landed for row in members)
-        if len(cluster.rows) > 1:
-            overlapped += len(members)
-        if len(members) != len(cluster.rows) or cluster.points is None:
-            known = False
-        else:
-            points += cluster.points
-    return {"points": round(points, 2) if known else None, "tasks": tasks, "landed": landed,
-            "reset_crossed": resets, "overlapped_tasks": overlapped}
+    def facts(self, rows: list[_Row]) -> dict[str, Any]:
+        """A partial or unreadable cluster makes points unknown. Resets still touch their cluster."""
+        selected = {row.task_id for row in rows}
+        resets = sum(1 for row in rows if row.allowance is not None and row.allowance[1] < 0)
+        points = 0.0
+        known = True
+        tasks = landed = overlapped = 0
+        # Visit the touched clusters in their listed order, so the points add up in the same order as a full scan.
+        for position in sorted({self.owner[task] for task in selected if task in self.owner}):
+            cluster = self.clusters[position]
+            members = [row for row in cluster.rows if row.task_id in selected]
+            tasks += len(members)
+            landed += sum(row.landed for row in members)
+            if len(cluster.rows) > 1:
+                overlapped += len(members)
+            if len(members) != len(cluster.rows) or cluster.points is None:
+                known = False
+            else:
+                points += cluster.points
+        return {"points": round(points, 2) if known else None, "tasks": tasks, "landed": landed,
+                "reset_crossed": resets, "overlapped_tasks": overlapped}
 
 
 def _apply_allowance(entry: dict[str, Any], facts: dict[str, Any]) -> None:
@@ -1443,27 +1444,12 @@ def _apply_allowance(entry: dict[str, Any], facts: dict[str, Any]) -> None:
     entry["allowance_overlapped_tasks"] = facts["overlapped_tasks"]
 
 
-def _selected(rows: list[_Row], predicate: Callable[[_Row], bool]) -> tuple[set[int], int]:
-    """Ids the predicate admits. A reset stays in the set, so its effort still touches the cluster."""
-    chosen: set[int] = set()
-    resets = 0
-    for row in rows:
-        if row.role != "write" or row.allowance is None or not predicate(row):
-            continue
-        if row.allowance[1] < 0:
-            resets += 1
-        chosen.add(id(row))
-    return chosen, resets
-
-
-def _stamp_allowance(models: list[dict[str, Any]], rows: list[_Row], *,
+def _stamp_allowance(models: list[dict[str, Any]], rows: list[_Row], allowance: _WindowAllowance, *,
                      model_of: Callable[[str], str] = lambda model: model) -> None:
     """Replace the summed per-task allowance with one net drop per overlapping cluster.
 
     The write rows are grouped once by (model, effort, class), so each table entry reads only its own groups
     instead of testing every row; a whole-window snapshot has thousands of entries and tens of thousands of rows."""
-    clusters = _clusters(rows)
-    cluster_of = _cluster_of(clusters)
     grouped: dict[str, dict[tuple[str, str], list[_Row]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
         if row.role == "write" and row.allowance is not None:
@@ -1473,7 +1459,7 @@ def _stamp_allowance(models: list[dict[str, Any]], rows: list[_Row], *,
         members = [row for (effort, task_class), group in grouped.get(name, {}).items()
                    if (effort != UNKNOWN_EFFORT if effort_name is None else effort == effort_name)
                    and (class_name is None or task_class == class_name) for row in group]
-        return _facts_for(clusters, *_selected(members, lambda _row: True), cluster_of)
+        return allowance.facts(members)
 
     for model in models:
         if model["role"] != "write":
@@ -1488,23 +1474,18 @@ def _stamp_allowance(models: list[dict[str, Any]], rows: list[_Row], *,
             _apply_allowance(task_class, facts(name, None, task_class["class"]))
 
 
-def _allowance_rows(rows: list[_Row]) -> list[dict[str, Any]]:
+def _allowance_rows(rows: list[_Row], allowance: _WindowAllowance) -> list[dict[str, Any]]:
     """Weekly allowance spent per landed write task per pool, model and effort.
 
     A cluster that also contains another model or effort is not split: those rows stay unknown.
     """
-    clusters = _clusters(rows)
     grouped: dict[tuple[str, str, str], list[_Row]] = defaultdict(list)
     for row in rows:
         if row.role == "write" and row.allowance is not None:
             grouped[(row.allowance[0], row.model, row.effort)].append(row)
     table = []
     for (pool, model, effort), grouped_rows in sorted(grouped.items()):
-        def in_pool(row: _Row, pool: str = pool) -> bool:
-            return row.allowance is not None and row.allowance[0] == pool
-
-        chosen, resets = _selected(grouped_rows, in_pool)
-        facts = _facts_for([cluster for cluster in clusters if cluster.pool == pool], chosen, resets)
+        facts = allowance.facts(grouped_rows)
         points = facts["points"]
         table.append({
             "pool": pool, "model": model, "effort": effort, "tasks": facts["tasks"], "landed": facts["landed"],
@@ -1517,12 +1498,12 @@ def _allowance_rows(rows: list[_Row]) -> list[dict[str, Any]]:
     return table
 
 
-def _worker_allowance(rows: list[_Row]) -> dict[str, dict[str, float | int]]:
+def _worker_allowance(clusters: list[_Cluster]) -> dict[str, dict[str, float | int]]:
     """Pool drop per worker-hour across readable write clusters in the planning window."""
     points: defaultdict[str, float] = defaultdict(float)
     hours: defaultdict[str, float] = defaultdict(float)
     tasks: Counter[str] = Counter()
-    for cluster in _clusters(rows):
+    for cluster in clusters:
         if cluster.points is None or any(
             row.started is None or row.duration is None or row.duration <= 0 for row in cluster.rows
         ):
@@ -1707,8 +1688,20 @@ def _verdict_order(row: _Row) -> tuple[bool, datetime, str]:
     return (row.review is None or row.review[0] == "unparsed", *_review_order(row))
 
 
-def _review_levels(rows: list[_Row], models: list[dict[str, Any]], history: list[_Row]) -> list[dict[str, Any]]:
-    """Compare reviews of the same first round and match supplemental results by their exact head."""
+_Rounds = dict[tuple[str, int, str], int]
+
+
+@dataclass(frozen=True)
+class _ReviewHistory:
+    first: dict[_PrKey, _Row]
+    prs_by_head: dict[tuple[str, str], set[_PrKey]]
+    landed: set[_PrKey]
+    rounds: _Rounds
+
+
+def _review_history(history: list[_Row]) -> _ReviewHistory:
+    """Index the scoped history before window selection or page label substitution."""
+    rounds = _review_rounds(history)
     first: dict[_PrKey, _Row] = {}
     prs_by_head: dict[tuple[str, str], set[_PrKey]] = defaultdict(set)
     landed: set[_PrKey] = set()
@@ -1722,6 +1715,11 @@ def _review_levels(rows: list[_Row], models: list[dict[str, Any]], history: list
             if pr not in first or _review_order(row) < _review_order(first[pr]):
                 first[pr] = row
 
+    return _ReviewHistory(first, prs_by_head, landed, rounds)
+
+
+def _review_levels(rows: list[_Row], models: list[dict[str, Any]], history: _ReviewHistory) -> list[dict[str, Any]]:
+    """Compare reviews of the same first round and match supplemental results by their exact head."""
     linked: dict[tuple[str, str], list[tuple[_PrKey, _Row]]] = defaultdict(list)
     for row in rows:
         if row.review is None:
@@ -1729,7 +1727,7 @@ def _review_levels(rows: list[_Row], models: list[dict[str, Any]], history: list
         pr = _reviewed_pr(row)
         head = row.raw.get("pinned_head")
         if pr is None and isinstance(head, str):
-            matches = prs_by_head.get((row.raw["repo"], head))
+            matches = history.prs_by_head.get((row.raw["repo"], head))
             if matches and len(matches) == 1:
                 pr = next(iter(matches))
         if pr is not None:
@@ -1743,7 +1741,7 @@ def _review_levels(rows: list[_Row], models: list[dict[str, Any]], history: list
         observed = {level["effort"]: level for level in model["by_effort"]}
         levels = sorted(set(observed) | _model_runtime_levels(name))
         comparisons.append({"model": name, "levels": [
-            _review_level(level, observed.get(level), linked[(name, level)], first, landed) for level in levels
+            _review_level(level, observed.get(level), linked[(name, level)], history.first, history.landed) for level in levels
         ]})
     return comparisons
 
@@ -1757,7 +1755,8 @@ def _review_level(level: str, observed: Mapping[str, Any] | None, linked: list[t
     for pr, row in linked:
         initial = first[pr]
         head = initial.raw.get("pinned_head")
-        if (row is initial or (head is not None and row.raw.get("pinned_head") == head)) and (
+        # Page rows are copies. A headless first review matches only its own task.
+        if (row.task_id == initial.task_id or (head is not None and row.raw.get("pinned_head") == head)) and (
             pr not in first_by_pr or _verdict_order(row) < _verdict_order(first_by_pr[pr])
         ):
             first_by_pr[pr] = row
@@ -2271,24 +2270,11 @@ def _scorecard_pr_key(row: _Row) -> tuple[str, int] | None:
     return None
 
 
-def _reviewer_refusals(
-    rows: Sequence[_Row],
-    author_name: Callable[[str], str] = str,
-    history: Sequence[_Row] | None = None,
-) -> list[dict[str, Any]]:
-    """Review outcomes by (reviewer, author) and round, plus suggested-fix share when recorded (#2516).
-
-    Rounds are numbered per ``(repo, pr, pinned_head)`` across the full PR review history ordered by
-    each head's earliest review start, resolving the PR number from either the raw row or matched
-    publication record (``published_pr``) so branch-only reviews join their PR cleanly. Repeated
-    reviews of the same head share one round and window boundaries never promote a later head to
-    round 1. Rows without an established PR and pinned head leave round unknown. Rows without
-    ``blocking_total``/``blocking_with_fix`` leave ``suggested_fix_share`` as ``None`` (unknown).
-    """
-    full_history = rows if history is None else history
+def _review_rounds(history: Sequence[_Row]) -> _Rounds:
+    """Only parsed verdicts establish numbered rounds, unlike the first attempts in review levels."""
     never = datetime.max.replace(tzinfo=UTC)
     head_first_seen: dict[tuple[str, int], dict[str, tuple[datetime, str]]] = defaultdict(dict)
-    for row in full_history:
+    for row in history:
         if row.role != "review" or row.review is None or row.review[0] not in VERDICTS[:3]:
             continue
         pr_key = _scorecard_pr_key(row)
@@ -2305,7 +2291,23 @@ def _reviewer_refusals(
         ordered = sorted(heads.items(), key=lambda item: (item[1][0], item[1][1], item[0]))
         for idx, (head, _) in enumerate(ordered, start=1):
             round_of[(pr_key[0], pr_key[1], head)] = idx
+    return round_of
 
+
+def _reviewer_refusals(
+    rows: Sequence[_Row],
+    author_name: Callable[[str], str],
+    round_of: _Rounds,
+) -> list[dict[str, Any]]:
+    """Review outcomes by (reviewer, author) and round, plus suggested-fix share when recorded (#2516).
+
+    Rounds are numbered per ``(repo, pr, pinned_head)`` across the full PR review history ordered by
+    each head's earliest review start, resolving the PR number from either the raw row or matched
+    publication record (``published_pr``) so branch-only reviews join their PR cleanly. Repeated
+    reviews of the same head share one round and window boundaries never promote a later head to
+    round 1. Rows without an established PR and pinned head leave round unknown. Rows without
+    ``blocking_total``/``blocking_with_fix`` leave ``suggested_fix_share`` as ``None`` (unknown).
+    """
     pairs: dict[tuple[str, str], list[_Row]] = defaultdict(list)
     for row in rows:
         if row.role != "review" or row.review is None or row.review[0] not in VERDICTS[:3]:
@@ -2379,7 +2381,8 @@ def _quality_leaders(
     reviewer_accuracy: Mapping[str, Any],
     rework: Sequence[Mapping[str, Any]] | None = None,
     author_name: Callable[[str], str] = str,
-    history: Sequence[_Row] | None = None,
+    *,
+    rounds: _Rounds,
     content_authors: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, list[dict[str, Any]]]:
     """Quality-first leaderboards for writing code, giving reviews, and producing content (#2516, #2597)."""
@@ -2568,12 +2571,14 @@ def _quality_leaders(
         "code_writing": code_models,
         "reviews": review_models,
         "content": content_models,
-        "reviewer_refusals": _reviewer_refusals(rows, author_name, history=history),
+        "reviewer_refusals": _reviewer_refusals(rows, author_name, rounds),
     }
 
 
 def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
-              prs: list[dict[str, Any]] | None = None, *, history: list[_Row] | None = None,
+              prs: list[dict[str, Any]] | None = None, *,
+              history: list[_Row] | _ReviewHistory | None = None,
+              allowance: _WindowAllowance | None = None,
               touched: Mapping[_HeadPair, frozenset[str]] | None = None,
               accuracy_rows: list[_Row] | None = None, reviewer_name: Callable[[str], str] = str,
               record_prs: list[dict[str, Any]] | None = None,
@@ -2594,7 +2599,11 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
     record_prs = _prs(selected, of_record=True) if record_prs is None else record_prs
     headline_prs = _prs(selected, include_published_pr=True) if headline_prs is None else headline_prs
     models = _models(fine)
-    _stamp_allowance(models, selected)
+    if allowance is None:
+        allowance = _WindowAllowance(selected)
+    if not isinstance(history, _ReviewHistory):
+        history = _review_history(selected if history is None else history)
+    _stamp_allowance(models, selected, allowance)
     catalog_model_ids = current_catalog_model_ids(model_catalog_reading())
     used = {model for model, *_ in fine}
     known = [row for row in selected if row.effort != UNKNOWN_EFFORT]
@@ -2616,15 +2625,15 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
         reviewer_accuracy,
         rework if code_rework is None else code_rework,
         author_name,
-        history=selected if history is None else history,
+        rounds=history.rounds,
         content_authors=content_authors,
     )
     return {
         "models": models, "authors": authors, "author_risks": _author_risks(record_prs, prs),
         "first_round_matrix": _matrix(prs),
         "reviewer_accuracy": reviewer_accuracy,
-        "review_levels": _review_levels(selected, models, selected if history is None else history),
-        "allowance": _allowance_rows(selected), "charts": charts, "records": len(selected),
+        "review_levels": _review_levels(selected, models, history),
+        "allowance": _allowance_rows(selected, allowance), "charts": charts, "records": len(selected),
         "idle_catalog_models": sorted(catalog_model_ids - used) if catalog_model_ids is not None else None,
         # Which evidence landed each landed write task: its X-Agent trailer, its own merged delivery, or both.
         "landed_by": dict(sorted(Counter(
@@ -2883,10 +2892,15 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
     page_rows = [replace(row, model=_page_model(row.model),
                          task_class=_page_class(row.task_class)) for row in rows]
     windows, metric_windows, page_windows, sample_windows, token_windows = {}, {}, {}, {}, {}
+    history = _review_history(rows)
+    worker_allowance: dict[str, dict[str, float | int]] = {}
     for name, days in WINDOWS.items():
         since = first if days is None else until - timedelta(days=days)
         rework_since = datetime.min.replace(tzinfo=UTC) if days is None else since
         selected = [row for row in rows if since <= row.moment]
+        allowance = _WindowAllowance(selected)
+        if name == "7d":
+            worker_allowance = _worker_allowance(allowance.clusters)
         # A PR belongs to the window of its first review of record, and its rounds come from all of its history, so
         # a window that starts mid-PR never takes a later round for the first one.
         fine, prs = _fine(selected), [pr for pr in all_prs if since <= pr["first_at"]]
@@ -2903,7 +2917,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         rework = _post_merge_rework(merge_outcomes, rework_since)
         code_rework = _post_merge_rework(code_merge_outcomes, rework_since)
         windows[name] = {"window": window, **summarize(
-            selected, fine, prs, history=rows, touched=touched, record_prs=record_prs,
+            selected, fine, prs, history=history, allowance=allowance, touched=touched, record_prs=record_prs,
             headline_prs=headline_prs,
             label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until),
             rework=rework, code_rework=code_rework),
@@ -2919,7 +2933,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         page_code_rework = _post_merge_rework(code_merge_outcomes, rework_since, _page_author)
         page_summary = summarize(
             page_selected, prs=page_prs, record_prs=page_record_prs, headline_prs=page_headline_prs,
-            history=page_rows,
+            history=history, allowance=allowance,
             touched=touched, accuracy_rows=selected, reviewer_name=_page_model,
             label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until, name=_page_model),
             rework=page_rework, code_rework=page_code_rework, author_name=_page_author)
@@ -2931,8 +2945,10 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         # 24h stays off this label set.
         if name in METRIC_WINDOWS:
             metric_models = _models(_bounded(fine), include_samples=False)
-            _stamp_allowance(metric_models, selected, model_of=metric_model)
+            _stamp_allowance(metric_models, selected, allowance, model_of=metric_model)
             metric_windows[name] = {"models": metric_models, "authors": _authors(prs, metric_model)}
+        del allowance  # Release the previous window before building the next set of clusters.
+    del history
     weeks = _week_groups(rows)
     bounded_weeks: _Weeks = defaultdict(_Group)
     for (week, model, effort, role), group in weeks.items():
@@ -2948,7 +2964,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         "sample_windows": sample_windows,
         "weeks": _weeks(weeks),
         "metrics": {"windows": metric_windows, "weeks": _weeks(bounded_weeks), "token_windows": token_windows},
-        "worker_allowance": _worker_allowance([row for row in rows if row.moment >= until - timedelta(days=7)]),
+        "worker_allowance": worker_allowance,
         "coverage": {"rows": dict(sorted(row_counts.items())), "landing": landing.to_dict(),
                      "publications": dict(sorted(publication_counts.items())),
                      "finding_outcomes": dict(sorted(outcome_counts.items())),
