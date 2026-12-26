@@ -2481,3 +2481,67 @@ def test_peer_reports_both_claude_accounts_without_exposing_login_data(
     rows[0]["accessToken"] = "fixture"
     with pytest.raises(pl.HandsReplyLost):
         hands.logins(timeout=1)
+
+
+def test_watch_waits_for_the_launch_cgroup_without_blocking_stop(peer: PeerHost, monkeypatch) -> None:
+    """A watch that holds the host lock prevents stop, or misses the exit while waiting on another launch."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    observed = threading.Event()
+    released = threading.Event()
+
+    def wait_for_stop(_interval):
+        observed.set()
+        assert released.wait(5)
+
+    monkeypatch.setattr(hs, "time", SimpleNamespace(monotonic=time.monotonic, sleep=wait_for_stop))
+    replies = []
+    thread = threading.Thread(target=lambda: replies.append(peer.call("watch", h=H, n=1)), daemon=True)
+    thread.start()
+    assert observed.wait(3)
+    assert not replies
+    try:
+        assert peer.call("stop", h=H, linger=False)[0]["ok"]
+    finally:
+        released.set()
+    thread.join(5)
+    assert replies == [({"ok": True, "changed": True}, b"")]
+
+
+def test_watch_expires_on_a_live_launch_without_repeated_systemd_calls(peer: PeerHost, monkeypatch) -> None:
+    """An unbounded peer watch leaks a session, and polling the manager recreates the original CPU cost."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    calls = peer.calls()
+    ticks = iter((0.0, 0.0, 1000.0))
+    monkeypatch.setattr(hs, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    assert peer.call("watch", h=H, n=1) == ({"ok": True, "changed": False}, b"")
+    assert peer.calls() == calls
+
+
+def test_only_a_complete_watch_change_reply_wakes_the_waiter(monkeypatch) -> None:
+    """A cut reply, old peer or malformed flag must leave the scheduled check alone. Only expiry permits renewal."""
+    hands = SshHands(SERVER, address=LOOPBACK, host_key_alias="peer-alias", identity_file="/k", known_hosts_file="/h",
+                     bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8")
+    started = threading.Event()
+    calls = []
+
+    def transport(argv, stdin, timeout, limit, cancel):
+        calls.append((threading.current_thread(), json.loads(argv[-1]), cancel))
+        started.set()
+        return 0, data, True
+
+    monkeypatch.setattr(hands_ssh, "_run", transport)
+    for data, wake, renew in (
+        (b'{"ok":true,"changed":true}\n', True, False),
+        (b'{"ok":true,"changed":false}\n', False, True),
+        (b'{"ok":false,"code":"verb_unknown"}\n', False, False),
+        (b'{"ok":true,"changed":true', False, False),
+        (b'{"ok":true,"changed":1}\n', False, False),
+    ):
+        started.clear()
+        watch = hands.watch(H, 2)
+        assert started.wait(3)
+        thread, request, cancel = calls.pop()
+        thread.join(3)
+        assert not thread.is_alive() and cancel is watch.cancel
+        assert request == {"v": 1, "verb": "watch", "h": H, "n": 2}
+        assert (watch.wake.is_set(), watch.expired.is_set()) == (wake, renew), data

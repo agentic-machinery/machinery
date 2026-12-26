@@ -220,6 +220,15 @@ class LaunchState:
 
 
 @dataclass(frozen=True)
+class LaunchWatch:
+    """Optional one-shot hint. Only a normal expiry allows another watch on this launch."""
+
+    wake: threading.Event = field(default_factory=threading.Event)
+    expired: threading.Event = field(default_factory=threading.Event)
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(frozen=True)
 class CheckReply:
     fence: bool
     launches: Mapping[int, LaunchState]
@@ -2315,6 +2324,7 @@ class PlacementRun:
     def _import(self, record: Mapping[str, Any], launch: Mapping[str, Any], n: int, staged: Path, verified: Path,
                 deadline: float) -> int:
         h = record["h"]
+        self._first_import_loss = True
         seal_bytes = self._get_all(h, n, "seal", None, self.settings.seal_max_bytes, deadline)
         seal = _load_json(seal_bytes, "seal_invalid")
         if not isinstance(seal, dict):
@@ -2464,7 +2474,11 @@ class PlacementRun:
             except (HandsReplyLost, HandsUnreachable):
                 if settled:
                     raise
-                self.clock.sleep(self.settings.retry_interval_s)
+                delay = self.settings.retry_interval_s
+                if self._first_import_loss:
+                    self._first_import_loss = False
+                    delay = min(delay, 1.0)
+                self.clock.sleep(min(delay, max(0.0, deadline - self.clock.now())))
                 continue
             if self.clock.now() > deadline:
                 raise PlacementImportRefused("import_deadline", name)
@@ -2584,6 +2598,7 @@ class RemoteChild:
         self._unreachable_since: float | None = None
         self._stop_since: float | None = None  # when this child stopped the unit or first read the cancel mark
         self._next_wait_check = run.clock.now()
+        self._watch: LaunchWatch | None = None
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -2591,6 +2606,7 @@ class RemoteChild:
         try:
             return self._poll()
         except PlacementError as exc:
+            self._cancel_watch()
             return self._exit(exc)
 
     def _exit(self, exc: PlacementError) -> int:
@@ -2638,7 +2654,13 @@ class RemoteChild:
                 # for reconciliation, and keep new work off a server whose unit outlived its stop.
                 self.run._quarantine("stop_unconfirmed")
                 raise PlacementError("placement_stop_unconfirmed")
+            if (self._stop_since is None and state.cgroup_present
+                    and (self._watch is None or self._watch.expired.is_set())):
+                watch = getattr(self.run.hands, "watch", None)
+                if watch is not None:
+                    self._watch = watch(record["h"], self.n)
             return None
+        self._cancel_watch()
         # A quiet launch of a cancelled or settled run ends through ``_close`` below: the fenced-stop exit and the
         # import both read ``_over`` under the lock before they record anything.
         if self.stopped:
@@ -2668,14 +2690,22 @@ class RemoteChild:
             if self._stop_since is None and self.run.cancel_marked():
                 self._stopping()
             now = clock.now()
-            if end is not None and self._next_wait_check > end:
-                if end > now:
-                    clock.sleep(end - now)
+            due = self._next_wait_check
+            until = due if end is None else min(due, end)
+            if due > now:
+                delay = max(0.0, until - now)
+                if self._watch is not None and self._stop_since is None:
+                    if self._watch.wake.wait(delay):
+                        # Even a stale hint gets at most one extra check. Never trust it as an exit.
+                        self._watch.wake.clear()
+                        self._next_wait_check = clock.now()
+                        continue
+                elif delay:
+                    clock.sleep(delay)
+            if end is not None and due > end:
                 # Only the exception is built (the watchdog's wait contract); no process is spawned.
                 unit = unit_name(self.run.read()["h"], self.n)
                 raise TimeoutExpired(unit, timeout or 0.0)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            if self._next_wait_check > now:
-                clock.sleep(self._next_wait_check - now)
             code = self.poll()
             if code is not None:
                 return code
@@ -2684,11 +2714,16 @@ class RemoteChild:
                 interval = min(interval, self.run.settings.stop_check_interval_s)
             self._next_wait_check = clock.now() + interval
 
+    def _cancel_watch(self) -> None:
+        if self._watch is not None:
+            self._watch.cancel.set()
+
     def _stopping(self) -> None:
         """Start the stop deadline once: at this child's own stop, or the first time it reads the cancel mark.
         The next check is then due at once, not one ``retry_interval_s`` after the last."""
         if self._stop_since is None:
             self._stop_since = self._next_wait_check = self.run.clock.now()
+            self._cancel_watch()
 
     def _stop_overdue(self) -> bool:
         """Quiet must follow a stop within ``unreachable_grace_s``; the deadline spans every ``wait`` call."""
@@ -2717,6 +2752,11 @@ class RemoteChild:
         except HandsRefused:
             self.run._quarantine("remote_refused")
             self._stop_unproven = "placement_stop_refused"
+        finally:
+            # A concurrent wait can be blocked on the watch. Waking it before stop would race the
+            # request and could schedule a whole extra stop interval against a still-live unit.
+            if self._watch is not None:
+                self._watch.wake.set()
 
 
 # ---------------------------------------------------------------------------------------------- reconciler
