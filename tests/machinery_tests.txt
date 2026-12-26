@@ -452,6 +452,7 @@ tests/fleet/test_terminal_abandon_bundle.py
 tests/fleet/test_usage_cli.py
 tests/fleet_comms/test_artifact_retention.py
 tests/fleet_comms/test_artifacts_byteplane_integrity.py
+tests/fleet_comms/test_claim_query_plan.py
 tests/fleet_comms/test_cold_start_board.py
 tests/fleet_comms/test_cto_recipient.py
 tests/fleet_comms/test_delivery_cli.py

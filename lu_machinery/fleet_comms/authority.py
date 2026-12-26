@@ -1798,9 +1798,11 @@ class AuthorityService:
         leases: list[AuthorityDeliveryLease] = []
         with self._write_transaction():
             self._reclaim_expired_deliveries_tx(now_value, stale_leases=(recipient_name, max_attempts))
+            # Keep state outside the OR too, so SQLite can skip closed deliveries before joining messages.
             rows = self._conn.execute(
                 """SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
-                   WHERE d.recipient = ? AND (? OR m.kind <> ?)
+                   WHERE d.recipient = ? AND d.state IN ('queued', 'running')
+                     AND (? OR m.kind <> ?)
                      AND ((? AND d.state = 'running' AND d.lease_owner = ?)
                           OR (d.state = 'queued' AND (m.kind = 'stop' OR d.attempt_count < ?)
                               AND (m.kind = 'stop' OR d.deadline_at IS NULL OR d.deadline_at > ?)))
