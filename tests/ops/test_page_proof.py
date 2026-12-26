@@ -504,12 +504,12 @@ def life(site):
     old, new = ["00000001", "00000002"], ["00000003"]
     checks = []
 
-    def compare(name, model, ids, page=PERSON, answered=None, day="2026-12-25", also=""):
+    def compare(name, model, ids, page=PERSON, answered=None, day="2026-12-25", minute=0, also=""):
         prompt = f"# Compare every sentence\n\n{also}## The page: {page}\n\n" + "\n".join(f"- [{i}] (story) Text." for i in ids)
         reply = json.dumps({"id": " ".join(ids if answered is None else answered), "verdict": "ok"})
         write(tasks / f"{name}.json", dict(
-            task_id=name, status="done", run_nonce=f"nonce-{name}", repo="public", model=model, started_at=f"{day}T10:00:00Z",
-            finished_at=f"{day}T10:01:00Z", prompt_sha256=sha(prompt), result_sha256=sha(reply)))
+            task_id=name, status="done", run_nonce=f"nonce-{name}", repo="public", model=model, started_at=f"{day}T10:{minute:02}:00Z",
+            finished_at=f"{day}T10:{minute + 1:02}:00Z", prompt_sha256=sha(prompt), result_sha256=sha(reply)))
         (tasks / f"{name}.result").write_text(reply)
         (tasks / f"{name}.prompt").write_text(prompt)
         began = datetime.fromisoformat(f"{day}T10:00:00Z").timestamp()
@@ -597,6 +597,64 @@ def test_time_of_a_reading_must_be_that_of_its_run(life, capsys, step, minute):
         record["step_timestamps"][step] = wrong
         code, out = prove(capsys)
         assert code == 1 and f"{PERSON}  {step}  missing  {wrong} is not the time of its run" in out
+
+
+def test_correction_belongs_to_the_model_that_compared_it(life, capsys):
+    """Defect class: a correction is credited to a model that never read it, and the readings of others on that day hide it."""
+    *_, sources, compare, check, prove = life
+    sources["checks"][2]["checker"] = "gemini-4-neon"
+    assert "source_check  missing  1 of 2 sentences have no finished comparison" in prove(capsys)[1]
+    sources["checks"][2]["checker"] = "gpt-6-2-sol"
+    sources["sentences"]["story"] += " 00000004"
+    compare("source-more", SOL, ["00000004"])
+    check("gemini-4-neon", ["00000001", "00000003", "00000004"], 1)
+    assert "source_check  missing" in prove(capsys)[1]
+    compare("source-both", MODEL, ["00000004"])
+    assert prove(capsys)[0] == 0
+    (life[0] / "tasks/source-both.json").unlink()
+    sources["checks"][3]["checker"] = "gpt-6-2-sol"
+    assert prove(capsys)[0] == 0
+
+
+def test_time_of_a_comparison_that_proves_nothing_is_refused(life, capsys):
+    """Defect class: the time comes from the comparison of a dropped draft, or from none at all."""
+    root, record, api, _, compare, _, prove = life
+    compare("source-dropped", SOL, ["00000009"], minute=40)
+    record["step_timestamps"]["source_check"] = "2026-12-25T10:40:30Z"
+    assert f"{PERSON}  source_check  missing  2026-12-25T10:40:30Z is not the time" in prove(capsys)[1]
+    api[f"contents/{LIFE}?ref={BASE}"] = {"content": base64.b64encode(b'{"published": true}').decode()}
+    (root / SOURCES).unlink()
+    assert proof.main(["--page", PERSON]) == 1
+    assert f"{PERSON}  source_check  missing  2026-12-25T10:40:30Z is not the time" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_whole_reading_may_come_from_several_orders(life, capsys, corrected):
+    """Defect class: a long page that one model read in parts counts as unread, before or after a correction."""
+    root, *_, sources, compare, _, prove = life
+    for name, model in (("neon", MODEL), ("sol", SOL)):
+        (root / f"tasks/source-{name}.json").unlink()
+        compare(f"source-{name}-z", model, ["00000001"])
+        compare(f"source-{name}-a", model, ["00000002"], minute=2)
+    compare("source-repair", SOL, ["00000003"], minute=4)
+    if not corrected:
+        sources["checks"].pop()
+        sources["sentences"]["story"] = "00000001 00000002"
+    code, out = prove(capsys)
+    assert code == 0, out
+    (root / "tasks/source-sol-z.json").unlink()
+    assert "1 of 2 whole readings have a finished run" in prove(capsys)[1]
+
+
+@pytest.mark.parametrize("path", [SOURCES, f"plans/teacher-reads/{PERSON}.json", f"plans/teacher-reads/owner-reads/{PERSON}.json"])
+def test_changed_record_alone_is_checked_in_its_pull_request_but_stops_no_publication(site, publish, capsys, path):
+    """Defect class: a check of a pull request that changes only a record ends with "proved" and no row, or a late record of a public page stops the site."""
+    api = site[2]
+    api["pulls/42"] = {"head": {"sha": HEAD}, "changed_files": 1}
+    api["pulls/42/files?per_page=100&page=1"] = [{"filename": path, "status": "removed"}]
+    assert proof.main(["--pr", "42"]) == 1
+    assert f"{PERSON}  teacher_read  missing" in capsys.readouterr().out
+    assert publish({}, [path]) is None
 
 
 def test_second_reading_cannot_be_claimed_when_only_one_took_place(life, capsys):

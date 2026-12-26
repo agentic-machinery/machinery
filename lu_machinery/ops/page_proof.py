@@ -297,25 +297,40 @@ def source_check(page, rec, claim, runs, needed, last_public):
     step = "source_check"
     present = set(" ".join((rec or {}).get("sentences", {}).values()).split())
     if rec is None and last_public() == {}:
-        return [Step(page, step, 0, "nothing claimed, public before this check and record still to come")]
+        return wrong_time(page, step, claim, []) or [Step(page, step, 0, "nothing claimed, public before this check and record still to come")]
     if not present or rec.get("page") != page:
         return [Step(page, step, 1, "page record")]
     checks = [(check, date.fromisoformat(check["date"])) for check in rec["checks"]]
     found = list(runs.comparisons({day - timedelta(days=n) for _, day in checks for n in range(3)}))
-    compared, families, rows, spans, unproved = set(), set(), [], [], []
+    compared, families, rows, spans, unproved, partial = set(), set(), [], [], [], {}
     for number, (check, day) in enumerate(checks, 1):
         # The site dates a check when the answer is recorded, at times just after midnight.
         mine = [c for c in found if c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1]
-        spans.extend((c.start, c.end) for c in mine)
         answered = set().union(*(c.answered for c in mine))
-        compared |= answered
-        whole = next((set(c.asked) for c in found if digest(" ".join(c.asked).encode())[:8] == check.get("text")), set())
+        # One order asked for the whole text, or this model read it in parts, one after the other.
+        mine.sort(key=lambda c: c.start)
+        texts = [*(c.asked for c in found), *([i for c in mine[first:last] for i in c.asked]
+                 for first in range(len(mine)) for last in range(first + 2, len(mine) + 1))]
+        whole = next((set(ids) for ids in texts if digest(" ".join(ids).encode())[:8] == check.get("text")), set())
         if whole and whole <= answered and check.get("read") == check.get("of") == len(whole):
             families.add(concrete_family(check["checker"], what="checker"))
-            last = max((c for c in mine if c.answered & whole), key=lambda c: c.end)
+            compared |= whole
+            used = [c for c in mine if c.answered & whole]
+            spans.extend((c.start, c.end) for c in used)
+            last = max(used, key=lambda c: c.end)
             rows.append(Step(page, step, 0, run_name(last.run), last.run))
         elif check in whole_readings(rec):
             unproved.append(str(number))
+        else:
+            claimed, runs_of = partial.get(check["checker"], (0, []))
+            partial[check["checker"]] = claimed + check["read"], runs_of + mine
+    corrected = {name: present & set().union(*(c.answered for c in mine)) - compared for name, (_, mine) in partial.items()}
+    for name, (claimed, mine) in partial.items():
+        # A sentence that only this model answered belongs to its own checks. More of them than those name is another's claim.
+        others = set().union(*(ids for other, ids in corrected.items() if other != name))
+        if len(corrected[name] - others) <= claimed:
+            compared |= corrected[name]
+            spans.extend((c.start, c.end) for c in mine if c.answered & present)
     if (len(families) < needed or present - compared) and (public := last_public()):
         families.update(concrete_family(check["checker"], what="checker") for check in whole_readings(public))
         compared.update(" ".join(public["sentences"].values()).split())
@@ -324,7 +339,7 @@ def source_check(page, rec, claim, runs, needed, last_public):
         hint = f", see check {', '.join(unproved)} of the record" if unproved else ""
         return [Step(page, step, 1, f"{len(families)} of {needed} whole readings have a finished run{hint}")]
     if missing := sorted(present - compared):
-        return [Step(page, step, 1, f"{len(missing)} of {len(present)} sentences have no finished comparison: {' '.join(missing[:3])}")]
+        return [Step(page, step, 1, f"{len(missing)} of {len(present)} sentences have no finished comparison by a checker of the record: {' '.join(missing[:3])}")]
     return wrong_time(page, step, claim, spans) or rows
 
 
@@ -495,6 +510,13 @@ def changed(files):
     return changed_paths(f["filename"] for f in files if f["status"] != "removed")
 
 
+def recorded(files):
+    """Pages whose record of readings changes, also when their text does not. Readers see no record."""
+    found = (re.fullmatch(r"(?:plans/teacher-reads(?:/owner-reads)?|site/src/data/source-checks)/([^/]+/[^/]+)\.json", f["filename"])
+             for f in files)
+    return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
+
+
 def changed_paths(paths):
     pages = set()
     for path in paths:
@@ -653,7 +675,7 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
             if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
                 raise ValueError
-            rows = list(target(get, head, changed(files), (args.pr, head)))
+            rows = list(target(get, head, sorted({*changed(files), *recorded(files)}), (args.pr, head)))
         for row in rows:
             print(row)
         return max((row.code for row in rows), default=0)

@@ -22,7 +22,8 @@ in the sound answer and final verdict. Record independent Ukrainian approval on 
 - **Source readings of lives and history lessons.** Send the output of the site's `source:order` as the brief, unchanged. The
   page line and sentence numbers in it bind the run to the page and its text. Record the answer on the day the run ends
   or the next. Every sentence of the page needs an answer from a finished run by the named model. Each whole reading needs one too.
-  The answer of a failed or cancelled run does not count.
+  The answer of a failed or cancelled run does not count. A model that answered more new sentences than its own checks
+  name gets none of them: another model's name stands on one of its corrections.
 - **Text of the last publication.** Its recorded sentences and whole readings stay accepted. Only new or changed sentences need a run.
 
 ## Pages from before these records
@@ -48,4 +49,5 @@ A page that was never public gets no exception. If a recorded source reading has
 After site checks and operator approval, use the lesson site publisher with
 `workflow-run --workflow deploy-pages.yml --ref main`. It checks pages changed since the last
 successful Pages deployment, records proof in page history and refuses missing or unreadable proof.
-A code-only difference needs no page records. Verify the live site separately.
+A code-only difference needs no page records. A changed record alone does not stop a publication, because readers see
+no record and the late record of a public page would close the whole site. `--pr` does check it. Verify the live site separately.
