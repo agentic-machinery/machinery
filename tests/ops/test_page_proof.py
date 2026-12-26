@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import subprocess
 from datetime import UTC, datetime
 
@@ -83,13 +84,15 @@ def site(tmp_path, monkeypatch):
             body += f"\nSound run: nonce-sound {sound_hash}"
         record["verdicts"][step] = url
         record["step_timestamps"][step] = stamp(n)
-        api[f"issues/comments/{n}"] = dict(created_at=stamp(n), html_url=url, body=body)
+        api[f"issues/comments/{n}"] = dict(created_at=stamp(n), html_url=url, body=body, author_association="MEMBER")
         add(step, n, fp, body)
     add("independent", 9, NEW, "VERDICT: APPROVE")
     task = tasks / "independent.json"
     write(task, dict(json.loads(task.read_text()), page=None, worktree_base_sha=HEAD, pr=42, review_profile="ukrainian"))
     api["pulls/42"] = {"number": 42, "head": {"sha": HEAD}, "merge_commit_sha": BASE}
     api[f"commits/{BASE}/pulls"] = [api["pulls/42"]]
+    api["deployments?environment=github-pages&per_page=100"] = [{"id": 1, "sha": BASE}]
+    api["deployments/1/statuses?per_page=100"] = [{"state": "success"}]
     marker = (f"### Cross-family review\nReview profile: ukrainian\nSources MCP calls: 1\nhead: {HEAD}\n"
               "Reviewer family: google\nVERDICT: APPROVED\nReviewer model: gemini-4-neon-high\nReviewer effort: high\n"
               "Authored by: gpt-6.3-astra\nTask id: independent\n\n"
@@ -272,8 +275,6 @@ LESSON = "site/src/data/history/lessons/event/lesson.json"
 def publish(site):
     """Set the switches at main, then ask for a publication of the changed files."""
     api = site[2]
-    api["deployments?environment=github-pages&per_page=100"] = [{"id": 1, "sha": BASE}]
-    api["deployments/1/statuses?per_page=100"] = [{"state": "success"}]
 
     def run(texts, changed, base=BASE, head=HEAD):
         api["deployments?environment=github-pages&per_page=100"][0]["sha"] = base
@@ -471,3 +472,211 @@ def test_last_approval_cannot_stand_in_for_an_absent_contributing_review(site, m
     monkeypatch.setattr(closeout_cli, "load_pull_request_comments", lambda *_: ([other, *comments], login))
     assert proof.main(["--page", PAGE]) == 1
     assert "ukrainian_review  missing" in capsys.readouterr().out
+
+
+PERSON = "bio/person"
+SOURCES = f"site/src/data/source-checks/{PERSON}.json"
+SOL = "gpt-6.2-sol"
+
+
+@pytest.fixture
+def life(site):
+    """The complete lesson of ``site`` as a life, with two whole source readings and one corrected sentence."""
+    root, record, api = site
+    tasks = root / "tasks"
+    for task in sorted(tasks.glob("*.json")):
+        run = json.loads(task.read_text())
+        for kind in ("prompt", "result"):
+            path = task.with_suffix(f".{kind}")
+            path.write_text(path.read_text().replace(PAGE, PERSON))
+            run[f"{kind}_sha256"] = sha(path.read_text())
+        write(task, dict(run, page=run["page"] and PERSON))
+    for comment in api.values():
+        if "body" in comment:
+            comment["body"] = comment["body"].replace(PAGE, PERSON)
+    record["page"] = PERSON
+    del record["sound_check_run"], record["sound_sha256"], record["verdicts"]["ukrainian_check"]
+    since = {"required_for_publish": True, "required_since": "2026-12-25", "proof": {}}
+    write(root / "plans/workflow/life.json", {"steps": [
+        *(dict(since, id=sid) for sid in ("teacher_read", "teacher_reread", "final_read")),
+        dict(since, id="source_check", proof={"min_checkers": 2, "one_checker_until": "2026-12-24T16:00:00Z"})]})
+    write(root / LIFE, {"published": True, "whats_new": {"published": "2026-12-25T12:00:00Z"}})
+    old, new = ["00000001", "00000002"], ["00000003"]
+    checks = []
+
+    def compare(name, model, ids, page=PERSON, answered=None, day="2026-12-25", also=""):
+        prompt = f"# Compare every sentence\n\n{also}## The page: {page}\n\n" + "\n".join(f"- [{i}] (story) Text." for i in ids)
+        reply = json.dumps({"id": " ".join(ids if answered is None else answered), "verdict": "ok"})
+        write(tasks / f"{name}.json", dict(
+            task_id=name, status="done", run_nonce=f"nonce-{name}", repo="public", model=model, started_at=f"{day}T10:00:00Z",
+            finished_at=f"{day}T10:01:00Z", prompt_sha256=sha(prompt), result_sha256=sha(reply)))
+        (tasks / f"{name}.result").write_text(reply)
+        (tasks / f"{name}.prompt").write_text(prompt)
+        began = datetime.fromisoformat(f"{day}T10:00:00Z").timestamp()
+        os.utime(tasks / f"{name}.prompt", (began, began))
+
+    def check(checker, ids, read, day="2026-12-25"):
+        checks.append(dict(checker=checker, date=day, wrote=["claude-opus-5-6"], read=read, of=2,
+                           text=sha(" ".join(ids))[:8], faults=[]))
+
+    compare("source-neon", MODEL, old, also="## The page: bio/other\n\n- [00000009] (story) Text.\n\n")
+    compare("source-sol", SOL, old)
+    compare("source-repair", SOL, new)
+    for args in (("gemini-4-neon", old, 2), ("gpt-6-2-sol", old, 2), ("gpt-6-2-sol", [old[0], *new], 1)):
+        check(*args)
+    sources = {"page": PERSON, "checks": checks, "sentences": {"story": " ".join([old[0], *new])}}
+
+    def prove(capsys):
+        write(root / SOURCES, sources)
+        write(root / f"plans/teacher-reads/{PERSON}.json", record)
+        return proof.main(["--page", PERSON]), capsys.readouterr().out
+
+    return root, record, api, sources, compare, check, prove
+
+
+def test_life_with_finished_source_readings_is_proved(life, capsys):
+    """Defect class: honest readings without a page label, in one brief with another page or with a later partial comparison are refused."""
+    code, out = life[-1](capsys)
+    assert code == 0, out
+    assert [line.split("  ")[3] for line in out.splitlines() if "  source_check  proved  " in line] == ["source-neon", "source-sol"]
+
+
+@pytest.mark.parametrize("fault", [
+    "nothing read", "invented", "another page", "older text", "another model", "another day", "failed", "stopped early",
+    "order edited later", "answer edited later", "invented correction", "no record", "record of another page",
+])
+def test_source_reading_without_its_finished_run_is_refused(life, capsys, fault):
+    """Defect class: the record claims a comparison that did not take place, or not on this page and text."""
+    root, _, _, sources, compare, _, prove = life
+    whole, repair = sources["checks"][1], root / "tasks/source-repair.json"
+    match fault:
+        case "nothing read":
+            for check in sources["checks"][:2]:
+                check.update(read=0, of=0)
+        case "invented":
+            (root / "tasks/source-sol.json").unlink()
+        case "another page":
+            compare("source-sol", SOL, ["00000001", "00000002"], page="bio/other")
+        case "older text":
+            compare("source-sol", SOL, ["00000001", "00000009"])
+        case "another model":
+            whole["checker"] = "claude-opus-5-6"
+        case "another day":
+            whole["date"] = "2026-12-24"
+        case "failed":
+            task = root / "tasks/source-sol.json"
+            write(task, dict(json.loads(task.read_text()), status="timeout"))
+        case "stopped early":
+            compare("source-sol", SOL, ["00000001", "00000002"], answered=["00000001"])
+        case "order edited later":
+            compare("source-sol", SOL, ["00000001", "00000009"], answered=["00000001", "00000002"])
+            order = root / "tasks/source-sol.prompt"
+            was = order.stat()
+            order.write_text(order.read_text().replace("00000009", "00000002"))
+            os.utime(order, (was.st_atime, was.st_mtime))
+        case "answer edited later":
+            compare("source-sol", SOL, ["00000001", "00000002"], answered=["00000001"])
+            (root / "tasks/source-sol.result").write_text('{"id": "00000001 00000002", "verdict": "ok"}')
+        case "invented correction":
+            repair.unlink()
+        case "no record":
+            sources.clear()
+        case "record of another page":
+            sources["page"] = "bio/other"
+    code, out = prove(capsys)
+    assert code == 1 and f"{PERSON}  source_check  missing" in out
+
+
+@pytest.mark.parametrize(("step", "minute"), [("teacher_read", 13), ("teacher_reread", 17), ("source_check", 11)])
+def test_time_of_a_reading_must_be_that_of_its_run(life, capsys, step, minute):
+    """Defect class: a typed time is believed, or the minutes until an answer reaches its author count as a lie."""
+    _, record, _, *_, prove = life
+    record["step_timestamps"][step] = f"2026-12-25T10:{minute}:00Z"
+    assert prove(capsys)[0] == 0
+    for wrong in (f"2026-12-25T10:{minute}:01Z", "2026-12-25T09:59:59Z"):
+        record["step_timestamps"][step] = wrong
+        code, out = prove(capsys)
+        assert code == 1 and f"{PERSON}  {step}  missing  {wrong} is not the time of its run" in out
+
+
+def test_second_reading_cannot_be_claimed_when_only_one_took_place(life, capsys):
+    """Defect class: the record of an older page names a time for a second reading that has no answer."""
+    root, record, _, *_, prove = life
+    write(root / LIFE, {"published": True, "whats_new": {"published": "2026-12-24T12:00:00Z"}})
+    record.update(task=["last"], response=record["response"].splitlines()[1], must=[], must_count=0)
+    del record["before_fingerprint"]
+    record["response_sha256"] = sha(record["response"])
+    assert prove(capsys)[0] == 0
+    record["step_timestamps"]["teacher_reread"] = "2026-12-25T10:07:00Z"
+    code, out = prove(capsys)
+    assert code == 1 and f"{PERSON}  teacher_reread  missing" in out
+
+
+@pytest.mark.parametrize(("published", "code"), [("2026-12-24T12:00:00Z", 0), ("2026-12-25T12:00:00Z", 1)])
+def test_one_repeated_reading_opens_a_page_from_before_the_records(life, capsys, published, code):
+    """Defect class: an unprovable old reading in the record keeps a corrected page closed for ever."""
+    root, record, *_, compare, check, prove = life
+    write(root / LIFE, {"published": True, "whats_new": {"published": published}})
+    for name in ("source-neon", "source-sol", "source-repair", "first"):
+        (root / f"tasks/{name}.json").unlink()
+    record.update(task=["last"], response=record["response"].splitlines()[1], must=[], must_count=0)
+    del record["before_fingerprint"]
+    record["response_sha256"] = sha(record["response"])
+    present = ["00000001", "00000003"]
+    assert f"{PERSON}  source_check  missing" in prove(capsys)[1]
+    compare("source-again", MODEL, present, day="2026-12-26")
+    check("gemini-4-neon", present, 2, day="2026-12-26")
+    result, out = prove(capsys)
+    assert result == code
+    assert ("teacher_reread  missing  no second answer" in out) == bool(code)
+    assert ("source_check  missing  1 of 2 whole readings have a finished run" in out) == bool(code)
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("public", 0), ("hidden", 1), ("new sentence", 1), ("new whole reading", 0), ("no record yet", 0), ("record removed", 1),
+])
+def test_text_of_the_last_publication_stays_accepted_and_only_new_text_needs_a_run(life, capsys, case, code):
+    """Defect class: a public page whose old readings left no run is closed for ever, or opens the door for new text."""
+    root, _, api, sources, *_ = life
+    for name in ("source-neon", "source-sol", "source-repair"):
+        (root / f"tasks/{name}.json").unlink()
+
+    def last(path, data):
+        api[f"contents/{path}?ref={BASE}"] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+
+    last(LIFE, {"published": case != "hidden"})
+    if case != "no record yet":
+        last(SOURCES, sources)
+    match case:
+        case "new sentence":
+            sources["sentences"]["story"] += " 00000004"
+        case "new whole reading":
+            sources["checks"].append(dict(sources["checks"][0], date="2026-12-26"))
+        case "no record yet" | "record removed":
+            sources = None
+    write(root / SOURCES, sources)
+    write(root / f"plans/teacher-reads/{PERSON}.json", life[1])
+    assert proof.main(["--page", PERSON]) == code
+    assert f"{PERSON}  source_check  {'missing' if code else 'proved'}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", [None, "redated", "absent"])
+def test_owner_approval_counts_only_at_the_time_of_its_comment(site, capsys, fault):
+    """Defect class: the record gives the owner's approval an invented time or an invented link."""
+    root, _, api = site
+    workflow = root / "plans/workflow/a1.json"
+    steps = json.loads(workflow.read_text())["steps"]
+    write(workflow, {"steps": [*steps, {"id": "owner_read", "required_for_publish": True, "proof": {}}]})
+    url = "https://github.com/unit/public/issues/7#issuecomment-70"
+    if fault != "absent":
+        api["issues/comments/70"] = dict(created_at=stamp(12), html_url=url, body="Approved", author_association="OWNER")
+    write(root / f"plans/teacher-reads/owner-reads/{PAGE}.json", {"source": url, "recorded_at": stamp(13 if fault == "redated" else 12)})
+    assert proof.main(["--page", PAGE]) == bool(fault)
+    assert ("owner_read  missing" if fault else "owner_read  proved") in capsys.readouterr().out
+
+
+def test_verdict_posted_by_a_stranger_is_not_a_review(site, capsys):
+    """Defect class: anybody with a GitHub account can copy a reviewer's answer under a public pull request."""
+    site[2]["issues/comments/8"]["author_association"] = "NONE"
+    assert proof.main(["--page", PAGE]) == 1
+    assert f"{PAGE}  final_read  missing  GitHub comment" in capsys.readouterr().out

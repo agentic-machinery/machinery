@@ -11,9 +11,10 @@ import subprocess
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
@@ -31,11 +32,15 @@ from lu_machinery.telemetry import emit
 SITE = load_fleet_repos()["public"].github
 UNKNOWN = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, LookupError, TypeError, AttributeError)
 RECORD = "plans/teacher-reads/{kind}/{slug}.json"
+SOURCES = "site/src/data/source-checks/{kind}/{slug}.json"
 # Lives and lessons with a "published" switch. The lesson site builds nothing from one that says false.
 SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/data/history/lessons/{}/lesson.json"}
 HIDDEN = "hidden, not checked"
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SHA = re.compile(r"[a-f0-9]{40}")
+# The lesson site's `source:order` prints these lines and nobody else does.
+ORDER_PAGE = re.compile(r"(?m)^## The page: (\S+)$")
+ORDER_SENTENCE = re.compile(r"(?m)^- \[([0-9a-f]{8})\] ")
 
 
 @dataclass
@@ -50,6 +55,33 @@ class Step:
         if self.step == HIDDEN:
             return f"{self.page}  {HIDDEN}"
         return f"{self.page}  {self.step}  {('proved', 'missing', 'unknown')[self.code]}  {self.reason}"
+
+
+class Comparison(NamedTuple):
+    """One finished run that compared sentences of the page with their sources."""
+
+    model: str
+    start: datetime
+    end: datetime
+    asked: list[str]
+    answered: set[str]
+    run: dict[str, Any]
+
+
+def run_name(run):
+    return run["task_id"] if emit.record_visibility(run) == emit.PUBLIC else "private run"
+
+
+def wrong_time(page, step, claim, spans):
+    """A typed time must be that of one of these runs. Nothing typed is nothing claimed.
+
+    Authors note the time when the answer reaches them, on the first 21 pages up to four minutes after the end.
+    """
+    at = page_life._parse_utc_ts(claim)
+    if not claim or (at and any(start <= at <= end + timedelta(minutes=10) for start, end in spans)):
+        return []
+    ended = f", which ended {max(end for _, end in spans):%Y-%m-%dT%H:%M:%SZ}" if spans else ""
+    return [Step(page, step, 1, f"{claim} is not the time of its run{ended}")]
 
 
 def mentions(text, token):
@@ -97,6 +129,52 @@ class Runs:
                 if digest(store.read_regular_bytes(path)) in hashes:
                     yield path.with_suffix(".json")
 
+    def finished(self, run):
+        """Start and end of a successful run for this page, or the reason why it proves nothing."""
+        start = page_life._parse_utc_ts(run.get("running_at") or run.get("started_at"))
+        end = page_life._parse_utc_ts(run.get("finished_at"))
+        if run.get("status") != "done" or not start or not end or start > end:
+            return None, "run did not finish successfully"
+        if run.get("page") not in (None, self.page) or run.get("repo") != "public":
+            return None, "different page or repository"
+        return (start.replace(microsecond=0), end), None
+
+    def comparisons(self, days):
+        """The order names its page and sentences, so a run without a page label counts as well."""
+        for file in self.names[self.root]:
+            if not file.endswith(".prompt"):
+                continue
+            path = self.root / file
+            if datetime.fromtimestamp(path.lstat().st_mtime, UTC).date() not in days:
+                continue
+            raw = store.read_regular_bytes(path)
+            if self.page.encode() not in raw:
+                continue
+            # One brief can hold the orders of several pages.
+            parts = ORDER_PAGE.split(raw.decode(errors="replace"))
+            asked = [i for page, order in zip(parts[1::2], parts[2::2], strict=True) if page == self.page
+                     for i in ORDER_SENTENCE.findall(order)]
+            if not asked:
+                continue
+            for root, names in self.names.items():
+                if f"{path.stem}.json" not in names:
+                    continue
+                run = store.read_task_record(root / f"{path.stem}.json") or {}
+                times, _ = self.finished(run)
+                model = canonical_model_id(run.get("resolved_model") or run.get("model"))
+                if not times or not model or digest(raw) != run.get("prompt_sha256"):
+                    continue
+                result = store.read_regular_bytes(root / f"{path.stem}.result")
+                if digest(result) != run.get("result_sha256"):
+                    continue
+                answered = set()
+                for line in result.decode().splitlines():
+                    if line.strip().startswith("{"):
+                        with suppress(ValueError):  # A broken line answers nothing.
+                            reply = json_depth.loads(line, max_depth=page_life._MAX_JSON_DEPTH)
+                            answered.update(re.split(r"[\s,]+", str(reply.get("id"))))
+                yield Comparison(re.sub(r"[^a-z0-9]+", "-", model), *times, asked, answered & set(asked), run)
+
     def find(self, step, name, *, model=None, fp=None, answer=None, nonce=None, at=None, sound=None):
         reason = "no matching run"
         for path in self.candidates(name, answer):
@@ -109,19 +187,15 @@ class Runs:
             key = run["task_id"], run.get("run_nonce")
             if (key in self.used and not sound) or not key[1] or (nonce and nonce != key[1]):
                 continue
-            start = page_life._parse_utc_ts(run.get("running_at") or run.get("started_at"))
-            end = page_life._parse_utc_ts(run.get("finished_at"))
-            if run.get("status") != "done" or not start or not end or start > end:
-                reason = "run did not finish successfully"
-                continue
-            if run.get("page") not in (None, self.page) or run.get("repo") != "public":
-                reason = "different page or repository"
+            times, fault = self.finished(run)
+            if fault:
+                reason = fault
                 continue
             actual = run.get("resolved_model") or run.get("model")
             if not canonical_model_id(actual) or (model is not None and canonical_model_id(actual) != canonical_model_id(model)):
                 reason = "model differs"
                 continue
-            if at and not start.replace(microsecond=0) <= at <= end:
+            if at and not times[0] <= at <= times[1]:
                 reason = "outside run time"
                 continue
             if fp is not None:
@@ -140,7 +214,7 @@ class Runs:
                 reason = "answer differs"
                 continue
             self.used.add(key)
-            return Step(self.page, step, 0, key[0] if emit.record_visibility(run) == emit.PUBLIC else "private run", run)
+            return Step(self.page, step, 0, run_name(run), run)
         return Step(self.page, step, 1, reason)
 
 
@@ -184,6 +258,15 @@ def readings(page, rec, runs, required):
             previous = version, ended
         proved.append(row)
         yield row
+    times, runs_read = rec.get("step_timestamps", {}), list(zip(proved, answers, strict=True))
+    for step, claim, version, read in (
+        ("teacher_read", times.get("teacher_read") or rec.get("recorded_at"), before, runs_read),
+        ("teacher_reread", times.get("teacher_reread"), fp, runs_read[1:]),
+    ):
+        # A2 has no workflow yet, so nothing defines what its times stand for.
+        if required and not any(row.code for row in proved):
+            yield from wrong_time(page, step, claim, [
+                runs.finished(row.run)[0] for row, answer in read if answer["fingerprint"] == version])
     if len(lines) < 2 and ("teacher_reread" in required or before != fp):
         yield Step(page, "teacher_reread", 1, "no second answer")
     settled = rec.get("must", [])
@@ -200,14 +283,73 @@ def readings(page, rec, runs, required):
         yield Step(page, "teacher_repairs", 0, f"{len(points)} settled, {proved[0].reason} to {proved[-1].reason}")
 
 
+def whole_readings(rec):
+    return [check for check in rec["checks"] if check.get("of") and check.get("read") == check["of"]]
+
+
+def source_check(page, rec, claim, runs, needed, last_public):
+    """Every present sentence needs a finished comparison, and enough companies must have read the whole page.
+
+    A check that no run proves does not count and does not block, so a repeated reading always opens a page.
+    What readers already had at the last publication was accepted then. Only the rest needs a run.
+    """
+    step = "source_check"
+    present = set(" ".join((rec or {}).get("sentences", {}).values()).split())
+    if rec is None and last_public() == {}:
+        return [Step(page, step, 0, "nothing claimed, public before this check and record still to come")]
+    if not present or rec.get("page") != page:
+        return [Step(page, step, 1, "page record")]
+    checks = [(check, date.fromisoformat(check["date"])) for check in rec["checks"]]
+    found = list(runs.comparisons({day - timedelta(days=n) for _, day in checks for n in range(3)}))
+    compared, families, rows, spans, unproved = set(), set(), [], [], []
+    for number, (check, day) in enumerate(checks, 1):
+        # The site dates a check when the answer is recorded, at times just after midnight.
+        mine = [c for c in found if c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1]
+        spans.extend((c.start, c.end) for c in mine)
+        answered = set().union(*(c.answered for c in mine))
+        compared |= answered
+        whole = next((set(c.asked) for c in found if digest(" ".join(c.asked).encode())[:8] == check.get("text")), set())
+        if whole and whole <= answered and check.get("read") == check.get("of") == len(whole):
+            families.add(concrete_family(check["checker"], what="checker"))
+            last = max((c for c in mine if c.answered & whole), key=lambda c: c.end)
+            rows.append(Step(page, step, 0, run_name(last.run), last.run))
+        elif check in whole_readings(rec):
+            unproved.append(str(number))
+    if (len(families) < needed or present - compared) and (public := last_public()):
+        families.update(concrete_family(check["checker"], what="checker") for check in whole_readings(public))
+        compared.update(" ".join(public["sentences"].values()).split())
+        rows.append(Step(page, step, 0, "text and readings of the last publication"))
+    if len(families) < needed:
+        hint = f", see check {', '.join(unproved)} of the record" if unproved else ""
+        return [Step(page, step, 1, f"{len(families)} of {needed} whole readings have a finished run{hint}")]
+    if missing := sorted(present - compared):
+        return [Step(page, step, 1, f"{len(missing)} of {len(present)} sentences have no finished comparison: {' '.join(missing[:3])}")]
+    return wrong_time(page, step, claim, spans) or rows
+
+
+def posted(link, get):
+    """The comment behind a link, when it exists and somebody of the project wrote it."""
+    match = re.fullmatch(rf"https://github.com/{re.escape(SITE)}/(pull|issues)/(\d+)#(issuecomment-|discussion_r)(\d+)", link)
+    comment = match and get(f"{'issues' if match[3] == 'issuecomment-' else 'pulls'}/comments/{match[4]}")
+    if comment and comment.get("html_url") == link and comment.get("author_association") in integration_sweep.TRUSTED_ASSOCIATIONS:
+        return comment
+    return None
+
+
+def owner_read(page, rec, get):
+    """The site checks who approved what. Only the time in the record is still a typed one."""
+    comment = posted(rec["source"], get)
+    if not comment or page_life._parse_utc_ts(comment["created_at"]) != page_life._parse_utc_ts(rec["recorded_at"]):
+        return Step(page, "owner_read", 1, "no approval at the recorded time")
+    return Step(page, "owner_read", 0, "GitHub comment")
+
+
 def review(page, step, rec, runs, get):
     link = rec.get("verdicts", {}).get(step, "")
-    match = re.fullmatch(rf"https://github.com/{re.escape(SITE)}/(pull|issues)/(\d+)#(issuecomment-|discussion_r)(\d+)", link)
-    if not match or list(rec["verdicts"].values()).count(link) != 1:
+    if not link or list(rec["verdicts"].values()).count(link) != 1:
         return Step(page, step, 1, "distinct verdict link")
-    kind = "issues" if match[3] == "issuecomment-" else "pulls"
-    comment = get(f"{kind}/comments/{match[4]}")
-    if not comment or comment.get("html_url") != link:
+    comment = posted(link, get)
+    if not comment:
         return Step(page, step, 1, "GitHub comment")
     body = comment["body"].replace("\r\n", "\n")
     stamp = page_life._parse_utc_ts(comment["created_at"])
@@ -289,9 +431,11 @@ def prove(page, read, get, pr=None, target_sha=None):
         if not workflow and kind not in {"bio", "hist", "a2"}:
             yield Step(page, "workflow", 1, "no plan")
             return
-        required = {s["id"]: s["proof"] for s in (workflow or {}).get("steps", []) if s["required_for_publish"]}
-        if kind in {"bio", "hist"}:
+        steps = {s["id"]: s for s in (workflow or {}).get("steps", []) if s["required_for_publish"]}
+        required = {sid: s["proof"] for sid, s in steps.items()}
+        if kind in SWITCH:
             required.setdefault("final_read", {})
+            required.setdefault("source_check", {})
         if kind == "a1" and slug == "index":
             required = {}
         elif kind == "a1" and {"teacher_read", "teacher_repairs", "teacher_reread", "sound",
@@ -308,6 +452,13 @@ def prove(page, read, get, pr=None, target_sha=None):
         ):
             yield Step(page, step, 1, "page record or fingerprint")
             return
+        published = None
+        if kind in SWITCH:
+            published = ((read(SWITCH[kind].format(slug)) or {}).get("whats_new") or {}).get("published")
+            public = page_life._parse_utc_ts(published)
+            # The site refuses an announcement older than the steps that a page owes, so the day can be trusted.
+            if public and public.date().isoformat() < steps.get("teacher_reread", {}).get("required_since", ""):
+                del required["teacher_reread"]
         runs = Runs(batch_state_dir(), page)
         yield from readings(page, rec, runs, required)
         for step in ("ukrainian_check", "final_read"):
@@ -316,6 +467,23 @@ def prove(page, read, get, pr=None, target_sha=None):
         if "sound" in required or "sound_check_run" in rec:
             step = "sound"
             yield sound_check(page, rec, runs, read(path(step, "plans/a1-course/lessons/{slug}/receipt.json")))
+        if "source_check" in required:
+            step = "source_check"
+            spec = required[step]
+            needed = 1 if page_life._published_by(published, spec.get("one_checker_until")) else spec.get("min_checkers", 2)
+            sources = read(path(step, SOURCES))
+
+            def last_public():
+                base = contents(get, deployment(get))
+                entry = base(SWITCH[kind].format(slug)) or {}
+                return (base(path(step, SOURCES)) or {}) if entry.get("published") is True else None
+
+            yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, last_public)
+        if "owner_read" in required:
+            step = "owner_read"
+            # Whether this lesson needs the owner is the site's rule. It refuses a missing record.
+            if owner := read(path(step, "plans/teacher-reads/owner-reads/{kind}/{slug}.json")):
+                yield owner_read(page, owner, get)
         step = "ukrainian_review"
         yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
     except UNKNOWN:
@@ -371,16 +539,21 @@ def hidden(page, read):
         return False
 
 
-def target(get, head, pages, pr=None):
-    if not SHA.fullmatch(head):
+def contents(get, commit):
+    if not SHA.fullmatch(commit):
         raise ValueError
 
     def read(path):
-        data = get(f"contents/{path}?ref={head}")
+        data = get(f"contents/{path}?ref={commit}")
         if data is None:
             return None
         return json_depth.loads(base64.b64decode(data["content"]), max_depth=page_life._MAX_JSON_DEPTH)
 
+    return read
+
+
+def target(get, head, pages, pr=None):
+    read = contents(get, head)
     for page in pages:
         if hidden(page, read):
             yield Step(page, HIDDEN, 0, "")
