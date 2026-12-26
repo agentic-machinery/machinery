@@ -2,12 +2,15 @@
 
 import concurrent.futures
 import json
+import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from lu_machinery.config_layer import load_config
 from lu_machinery.dispatcher import cli, ownership, path_grants, store
+from lu_machinery.orchestration import task_record_store
 from tests.dispatcher.conftest import run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401 - pytest fixture
 
@@ -190,6 +193,26 @@ def test_live_owners_refuse(task, other, refusal):
     with pytest.raises(path_grants.Refused, match=refusal) as caught:
         ask(PLAIN)
     assert "other:" not in str(caught.value)
+
+
+def test_review_skips_unrelated_settled_tasks_without_losing_either_branch_or_id(task):
+    """A review reads every finished record or loses grants from one of the three author matches."""
+    for i in range(task_record_store._TASK_INDEX_MIN_FILES):
+        path = store.record_path(f"done-{i}")
+        path.write_text(json.dumps({"task_id": path.stem, "status": "done"}))
+        os.utime(path, (1, 1))
+    for name, fields in (("by-id", {}), ("by-publish", {"publish_branch": "topic"}),
+                         ("by-worktree", {"worktree_branch": "topic"})):
+        path = store.record_path(name)
+        grant = {"automatic": True, "rules": {PLAIN: "python-tests"}, "reason": name}
+        path.write_text(json.dumps(dict(task_id=name, repo=task["repo"], status="done",
+                                        owned_path_grants=[grant], **fields)))
+        os.utime(path, (1, 1))
+    cold = path_grants.review_note("by-id", "topic", task["repo"])
+    with patch.object(store, "parse_task_record", wraps=store.parse_task_record) as parsed:
+        assert path_grants.review_note("by-id", "topic", task["repo"]) == cold
+    assert all(f"task {name})" in cold for name in ("by-id", "by-publish", "by-worktree"))
+    assert [call.args[0].stem for call in parsed.call_args_list] == ["by-id", "by-publish", "by-worktree", "worker"]
 
 
 def test_an_unreadable_task_record_refuses(task):
