@@ -2714,3 +2714,108 @@ def test_page_requests_enforce_one_hourly_budget_across_actions_even_on_concurre
     assert results == [200, 200]
     assert client.post(_REQUESTS, json=_request_body(client, "repair")).status_code == 429
     assert len(client.get(_REQUESTS).json()["orders"]) == 20
+
+
+@pytest.mark.parametrize(("kind", "route"), [("life", "bio"), ("history", "hist")])
+def test_pages_whose_kind_differs_from_their_address_keep_their_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, route: str,
+) -> None:
+    """Records named after the address, exact times or version 2 digests look missing, or a wrong one counts."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    page_file = f"site/src/data/{route}/{{slug}}.json"
+    reading = {"kind": "teacher_read", "path": f"plans/teacher-reads/{route}/{{slug}}.json"}
+    steps = [
+        {"id": "source_check", "needs": [], "proof": {
+            "kind": "source_check", "path": f"site/src/data/source-checks/{route}/{{slug}}.json",
+            "min_checkers": 2, "one_checker_until": "2026-12-24T16:00:00Z"}},
+        {"id": "teacher_read", "needs": ["source_check"], "proof": reading},
+        {"id": "teacher_repairs", "needs": ["teacher_read"], "proof": {**reading, "require_settled": True}},
+        {"id": "teacher_reread", "needs": ["source_check", "teacher_repairs"],
+         "proof": {**reading, "require_exact_fingerprint": True}},
+        {"id": "publish", "needs": ["teacher_reread"],
+         "proof": {"kind": "json_field", "path": page_file, "field": "published", "equals": True}},
+        {"id": "live_check", "needs": ["publish"], "required_for_publish": False,
+         "proof": {"kind": "live_check", "path": f"plans/teacher-reads/live-checks/{route}/{{slug}}.json"}},
+    ]
+    _write_json(repo / f"plans/workflow/{kind}.json", {
+        "schema": "page-workflow.v1", "kind": kind, "title": kind, "url_template": f"/{route}/{{slug}}/",
+        "pages": {"page_file": page_file, "title_field": "title", "published_field": "published", "discovery": [page_file]},
+        "steps": [{"title": step["id"], "required_for_publish": True, "inputs": [], **step} for step in steps],
+    })
+
+    def at(hour: int) -> str:
+        return f"2026-12-26T{hour:02}:00:00Z"
+
+    page, digest = f"{route}/story", "A" * 43
+    entry = {"title": "Story", "published": True, "whats_new": {"published": "2026-12-24T16:00:00Z"}}
+    teacher = {"page": page, "fingerprint": f"sha256-v2-b64:{digest}", "model": "gemini-4-neon", "date": "2026-12-26",
+               "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": at(2),
+               "step_timestamps": {"source_check": at(4), "teacher_repairs": at(3), "teacher_reread": at(5), "publish": at(6)}}
+    live = {"page": page, "fingerprint": teacher["fingerprint"], "checked_at": at(9), "url": f"https://example.org/{page}/"}
+    checker = {"date": "2026-12-24", "checker": "gemini-4-neon", "wrote": [], "read": 9, "of": 9, "faults": []}
+    reads = repo / "plans/teacher-reads"
+    paths = {"entry": repo / page_file.format(slug="story"), "teacher": reads / f"{page}.json", "live": reads / f"live-checks/{page}.json"}
+    _write_json(repo / f"site/src/data/source-checks/{page}.json", {"page": page, "checks": [checker]})
+    _write_json(reads / "before-check.json", {f"{route}/waiting": "b" * 64})
+    _write_json(paths["entry"], entry)
+    _write_json(paths["teacher"], teacher)
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at(7))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at(7))
+    _git_commit_all(repo, "Page and checks (#14660)")
+    _write_json(paths["live"], live)
+    _git_commit_all(repo, "Live check")
+
+    def pages() -> dict[str, Any]:
+        snap = page_life.collect_page_life_snapshot(
+            fixture_context(tmp_path), repo_root=repo, now=datetime(2026, 12, 27, tzinfo=UTC))
+        assert not snap["workflow_errors"]
+        return snap["pages"]
+
+    def not_done() -> set[str]:
+        return {s["id"] for s in pages()[f"{kind}/story"]["steps"] if s["status"] != "done"}
+
+    # The source check was repeated after the repair, and the reread followed it.
+    assert not_done() == set()
+    # The pre-check list names a public page by its address.
+    assert pages()[f"{kind}/waiting"]["places"]["public_site"]["public"] is True
+    # One checker was enough up to 16:00 UTC, not for the rest of that day.
+    _write_json(paths["entry"], {**entry, "whats_new": {"published": "2026-12-24T16:00:01Z"}})
+    assert "source_check" in not_done()
+    _write_json(paths["entry"], entry)
+    # Without the repair, a source check after the reading still outdates it. So does one after the reread.
+    for times, stale in (({"source_check": at(4), "teacher_reread": at(5)}, "teacher_read"),
+                         ({**teacher["step_timestamps"], "source_check": at(6), "publish": at(8)}, "teacher_reread")):
+        _write_json(paths["teacher"], {**teacher, "step_timestamps": times})
+        assert stale in not_done()
+    _write_json(paths["teacher"], teacher)
+    # A version 1 digest never confirms a version 2 reading, and another page's record never counts.
+    for wrong in ({"fingerprint": f"sha256-b64:{digest}"}, {"page": f"{route}/other"}):
+        _write_json(paths["live"], {**live, **wrong})
+        assert not_done() == {"live_check"}
+
+
+@pytest.mark.parametrize(("published", "limit", "in_time"), [
+    ("2026-12-25T01:00:00+02:00", "2026-12-24", True),
+    ("2026-12-24T23:30:00-02:00", "2026-12-24", False),
+    ("2026-12-24T18:00:00+02:00", "2026-12-24T16:00:00Z", True),
+    ("2026-12-24", "2026-12-24T16:00:00Z", True),
+    ("2026-12-25", "2026-12-24T16:00:00Z", False),
+    ("not a time", "2026-12-24", False),
+])
+def test_one_checker_limit_uses_utc_when_a_side_is_a_day_or_has_an_offset(published: str, limit: str, in_time: bool) -> None:
+    """A local calendar day taken for the UTC day lets one checker pass too late, or asks for two too early."""
+    assert page_life._published_by(published, limit) is in_time
+
+
+@pytest.mark.parametrize(("needs", "kept"), [(["teacher_read"], True), ([], False)])
+def test_only_a_step_that_follows_the_reading_excuses_a_repeated_check(needs: list[str], kept: bool) -> None:
+    """An unrelated step between a reading and a repeated source check makes the outdated reading count."""
+    steps = [
+        {"id": "source_check", "needs": []},
+        {"id": "teacher_read", "needs": ["source_check"]},
+        {"id": "other", "needs": needs},
+        {"id": "later", "needs": ["source_check", "other"]},
+    ]
+    times = {sid: datetime(2026, 12, 26, hour, tzinfo=UTC) for sid, hour in (("teacher_read", 2), ("other", 3), ("source_check", 4))}
+    assert page_life._repeated_after_repair(steps, "teacher_read", "source_check", times) is kept

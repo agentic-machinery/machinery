@@ -497,6 +497,22 @@ def _expand_url_template(template: str, *, kind: str, slug: str) -> str | None:
     return expanded
 
 
+def _public_page(workflow: Mapping[str, Any], slug: str) -> str:
+    """Name a page as content records do, after its public address (``life`` lives at ``/bio/{slug}/``)."""
+    kind = str(workflow["kind"])
+    route = (_expand_url_template(workflow["url_template"], kind=kind, slug=slug) or "").strip("/")
+    return route if parse_page_ref(route) else f"{kind}/{slug}"
+
+
+def _page_slug(workflow: Mapping[str, Any], value: object) -> str | None:
+    """Return the slug when ``value`` names a page of this workflow, by its kind or its public address."""
+    parsed = parse_page_ref(value)
+    if parsed is None:
+        return None
+    named = f"{parsed[0]}/{parsed[1]}"
+    return parsed[1] if named in {f"{workflow['kind']}/{parsed[1]}", _public_page(workflow, parsed[1])} else None
+
+
 def _expand_input_template(template: str, *, kind: str, slug: str) -> tuple[str, bool, bool] | None:
     """Expand a display-only step input template into ``(expanded, is_dir, is_url)``."""
     if not isinstance(template, str) or not template:
@@ -642,6 +658,16 @@ def _parse_utc_ts(value: object) -> datetime | None:
         return parsed.astimezone(UTC)
     except OverflowError:
         return None
+
+
+def _published_by(published: str | None, limit: object) -> bool:
+    """Compare exact UTC times. A value written only as a day covers that whole day."""
+    moment, end = _parse_utc_ts(published), _parse_utc_ts(limit)
+    if moment is None or end is None:
+        return False
+    if any(len(str(value).strip()) == len("YYYY-MM-DD") for value in (published, limit)):
+        return moment.date() <= end.date()
+    return moment <= end
 
 
 def _page_changed_after_proof(
@@ -1558,7 +1584,7 @@ def _evaluate_source_check(
     *,
     kind: str,
     slug: str,
-    published_day: str | None,
+    published_at: str | None,
     file_commits: Mapping[str, dict[str, Any]],
 ) -> dict[str, Any]:
     rel = _expand_template(str(proof_cfg.get("path") or ""), kind=kind, slug=slug)
@@ -1650,9 +1676,8 @@ def _evaluate_source_check(
     points.sort(key=lambda item: (0 if item["disposition"] == "open" else 1))
     bounded_points = points[:_MAX_POINTS_PER_STEP]
 
-    one_until = _parse_iso_day(proof_cfg.get("one_checker_until"))
     min_checkers = int(proof_cfg.get("min_checkers", _DEFAULT_MIN_CHECKERS))
-    required_checkers = 1 if (one_until and published_day and published_day <= one_until) else min_checkers
+    required_checkers = 1 if _published_by(published_at, proof_cfg.get("one_checker_until")) else min_checkers
     commit = file_commits.get(rel)
 
     sec_err = _check_required_section(data, proof_cfg)
@@ -1801,7 +1826,8 @@ def _fingerprint(value: object) -> str | None:
     if isinstance(value, str):
         if _SHA256_HEX_RE.fullmatch(value):
             return "sha256-b64:" + base64.urlsafe_b64encode(bytes.fromhex(value)).decode().rstrip("=")
-        if re.fullmatch(r"sha256-b64:[A-Za-z0-9_-]{43}", value):
+        # Version 2 hashes other page content, so it never equals a version 1 digest.
+        if re.fullmatch(r"sha256-(?:v2-)?b64:[A-Za-z0-9_-]{43}", value):
             return value
     return None
 
@@ -1818,6 +1844,7 @@ def _evaluate_teacher_read(
     *,
     kind: str,
     slug: str,
+    public_page: str,
     waiting_set: Mapping[str, str],
     file_commits: Mapping[str, dict[str, Any]],
     page_rel: str | None = None,
@@ -1825,10 +1852,9 @@ def _evaluate_teacher_read(
     rel = _expand_template(str(proof_cfg.get("path") or ""), kind=kind, slug=slug)
     if rel is None:
         return {"proved": False, "reason": "invalid_proof_path"}
-    page_key = f"{kind}/{slug}"
     path = _resolve_under(repo_root, rel)
     if path is None or not path.is_file():
-        in_waiting = page_key in waiting_set
+        in_waiting = public_page in waiting_set
         return {
             "proved": False,
             "reason": "waiting_in_before_check" if in_waiting else "proof_file_missing",
@@ -1891,8 +1917,8 @@ def _evaluate_teacher_read(
         recorded_page = data.get("page")
         if _fingerprint(fp) is None:
             fp_err = "Teacher-read record has a malformed page fingerprint."
-        elif recorded_page != page_key:
-            fp_err = f"Teacher-read record is for {recorded_page!r}, not {page_key!r}."
+        elif recorded_page != public_page:
+            fp_err = f"Teacher-read record is for {recorded_page!r}, not {public_page!r}."
 
     if older_err is not None:
         proved = False
@@ -1920,7 +1946,7 @@ def _evaluate_teacher_read(
         "when": date_val,
         "recorded_at": data.get("recorded_at"),
         "step_timestamps": data.get("step_timestamps", {}),
-        "page_fingerprint": _fingerprint(fp) if data.get("page") == page_key else None,
+        "page_fingerprint": _fingerprint(fp) if data.get("page") == public_page else None,
         "owner_question": data.get("owner_question") is True or (
             isinstance(data.get("about_plan"), list) and any(isinstance(v, str) and v.strip() for v in data["about_plan"])
         ),
@@ -2068,7 +2094,8 @@ def _evaluate_a1_receipt(
 
 
 def _evaluate_page_receipt(
-    root: Path, cfg: Mapping[str, Any], *, kind: str, slug: str, file_commits: Mapping[str, dict[str, Any]],
+    root: Path, cfg: Mapping[str, Any], *, kind: str, slug: str, public_page: str,
+    file_commits: Mapping[str, dict[str, Any]],
 ) -> dict[str, Any]:
     rel = _expand_template(cfg.get("path", ""), kind=kind, slug=slug)
     path = _resolve_under(root, rel) if rel else None
@@ -2077,7 +2104,7 @@ def _evaluate_page_receipt(
     raw = _read_regular_bytes(path)
     data = _decode_json(raw) if raw is not None else None
     invalid = {"proved": False, "has_record": True, "expected_path": rel, "reason": "invalid_receipt"}
-    if raw is None or not isinstance(data, dict) or data.get("page") != f"{kind}/{slug}":
+    if raw is None or not isinstance(data, dict) or data.get("page") != public_page:
         return invalid
     owner = cfg["kind"] == "owner_read"
     actor = data.get("approved_by" if owner else "checked_by")
@@ -2440,7 +2467,7 @@ def _read_page_meta(
     kind: str,
     slug: str,
 ) -> tuple[str, bool | None, str | None, str | None, bool]:
-    """Return ``(title, published, published_day, page_rel_path, page_file_exists)`` from the page's data file."""
+    """Return ``(title, published, published_at, page_rel_path, page_file_exists)`` from the page's data file."""
     tmpl = pages_cfg.get("page_file")
     if not isinstance(tmpl, str):
         return slug, None, None, None, False
@@ -2453,7 +2480,7 @@ def _read_page_meta(
 
     title = slug
     published: bool | None = None
-    published_day: str | None = None
+    published_at: str | None = None
     pub_field = pages_cfg.get("published_field")
     title_field = pages_cfg.get("title_field")
     title_regex = pages_cfg.get("title_regex")
@@ -2472,7 +2499,8 @@ def _read_page_meta(
                 published = bool(val) if ok else False
             wn = data.get("whats_new")
             if isinstance(wn, dict):
-                published_day = _parse_iso_day(wn.get("date")) or _parse_iso_day(wn.get("published"))
+                stamps = (wn.get("published"), wn.get("date"))
+                published_at = next((v.strip() for v in stamps if isinstance(v, str) and _parse_iso_day(v)), None)
     else:
         raw = _read_regular_bytes(path, max_bytes=_MAX_PAGE_SOURCE_BYTES)
         if raw is not None:
@@ -2495,7 +2523,7 @@ def _read_page_meta(
             elif isinstance(pub_field, str):
                 pub_pattern = r"\b" + re.escape(pub_field) + r"\s*:\s*true\b"
                 published = bool(re.search(pub_pattern, text))
-    return title, published, published_day, rel, True
+    return title, published, published_at, rel, True
 
 
 def _collect_page_paths_and_dirs(
@@ -2845,6 +2873,20 @@ def _resolve_step_prompt(
     }
 
 
+def _repeated_after_repair(
+    steps: Sequence[Mapping[str, Any]], sid: str, dep: str, times: Mapping[str, datetime | None],
+) -> bool:
+    """A text repair repeats earlier checks. The first reading keeps its time if a later one needs both."""
+    read, repeated = times.get(sid), times.get(dep)
+    if read is None or repeated is None:
+        return False
+    repairs = {step["id"] for step in steps if sid in step["needs"]}
+    return any(
+        (repaired := times.get(repair)) is not None and read < repaired <= repeated
+        for later in steps if dep in later["needs"] for repair in repairs.intersection(later["needs"])
+    )
+
+
 def _bind_receipts(
     steps: list[dict[str, Any]], evaluations: list[dict[str, Any]], *, slug: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2862,6 +2904,7 @@ def _bind_receipts(
         key: value for ev in teachers if isinstance(ev.get("step_timestamps"), dict)
         for key, value in ev["step_timestamps"].items()
     }
+    recorded = {key: _receipt_time(value) for key, value in timestamps.items()}
     has_question = any(ev.get("owner_question") for ev in evaluations)
     skipped: dict[str, list[str]] = {}
     applicable = []
@@ -2920,6 +2963,7 @@ def _bind_receipts(
                       explanation="The recorded times cannot establish the order of the required steps.")
         elif moment is not None and any(
             (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
+            and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
             for n in needs
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
@@ -3146,11 +3190,10 @@ def _load_public_records_for_kind(
     file_commits: Mapping[str, dict[str, Any]],
     earliest_commits: Mapping[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Load already-recorded public-site entries for ``kind`` (no crawler).
+    """Load already-recorded public-site entries for one workflow (no crawler).
 
     Reads ``plans/teacher-reads/before-check.json``, any step ``waiting_list``, and optional ``pages.public_list``.
     """
-    kind = str(wf["kind"])
     records: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
@@ -3162,10 +3205,9 @@ def _load_public_records_for_kind(
         # an unrelated page in a later commit never refreshes stale entries.
         commit = (earliest_commits or {}).get(rel) or file_commits.get(rel)
         for full_key, fp in raw_map.items():
-            parsed = parse_page_ref(full_key)
-            if parsed is None or parsed[0] != kind:
+            slug = _page_slug(wf, full_key)
+            if slug is None:
                 continue
-            slug = parsed[1]
             records.setdefault(slug, {
                 "source": source_name,
                 "path": rel,
@@ -3200,8 +3242,7 @@ def _load_public_records_for_kind(
                     for key, val in data.items():
                         if not isinstance(key, str):
                             continue
-                        parsed = parse_page_ref(key)
-                        slug = parsed[1] if (parsed and parsed[0] == kind) else valid_slug(key)
+                        slug = _page_slug(wf, key) or valid_slug(key)
                         if slug is None:
                             continue
                         url = val.get("url") if isinstance(val, Mapping) and isinstance(val.get("url"), str) else None
@@ -3224,13 +3265,11 @@ def _load_public_records_for_kind(
                         url = None
                         checked_at = commit["date"] if commit else None
                         if isinstance(item, str):
-                            parsed = parse_page_ref(item)
-                            slug = parsed[1] if (parsed and parsed[0] == kind) else valid_slug(item)
+                            slug = _page_slug(wf, item) or valid_slug(item)
                         elif isinstance(item, Mapping):
                             raw_page = item.get("page") or item.get("slug")
                             if isinstance(raw_page, str):
-                                parsed = parse_page_ref(raw_page)
-                                slug = parsed[1] if (parsed and parsed[0] == kind) else valid_slug(raw_page)
+                                slug = _page_slug(wf, raw_page) or valid_slug(raw_page)
                             if isinstance(item.get("url"), str):
                                 url = item["url"]
                             if isinstance(item.get("checked_at"), str):
@@ -3271,11 +3310,11 @@ def _load_workflow_exceptions(
             raw_page = item.get("page")
             page_key: str | None = None
             if isinstance(raw_page, str):
-                parsed = parse_page_ref(raw_page)
-                if parsed is not None:
-                    if parsed[0] != kind:
+                if parse_page_ref(raw_page) is not None:
+                    slug = _page_slug(wf, raw_page)
+                    if slug is None:
                         continue
-                    page_key = f"{parsed[0]}/{parsed[1]}"
+                    page_key = f"{kind}/{slug}"
                 else:
                     slug = valid_slug(raw_page.strip())
                     if slug is not None:
@@ -3843,7 +3882,7 @@ def collect_page_life_snapshot(
             page_key = f"{kind}/{slug}"
             has_repo_files = slug in discovered_set
             planned_entry = resolved_plan_for_slug.get(slug)
-            title, published, published_day, page_rel, page_file_exists = _read_page_meta(
+            title, published, published_at, page_rel, page_file_exists = _read_page_meta(
                 root, wf["pages"], kind=kind, slug=slug,
             )
             if title == slug and planned_entry is not None and planned_entry.get("title"):
@@ -3854,8 +3893,8 @@ def collect_page_life_snapshot(
                 page_file_prs.add(page_commit["pr_number"])
             if published:
                 published_count += 1
-            if published_day is None and page_commit is not None:
-                published_day = _parse_iso_day(page_commit.get("date"))
+            if published_at is None and page_commit is not None:
+                published_at = page_commit.get("date")
 
             steps = []
             for template in wf["steps"]:
@@ -3977,7 +4016,7 @@ def collect_page_life_snapshot(
                     ev = _evaluate_json_field_proof(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
                 elif pkind == "source_check":
                     ev = _evaluate_source_check(
-                        root, proof_cfg, kind=kind, slug=slug, published_day=published_day, file_commits=file_commits,
+                        root, proof_cfg, kind=kind, slug=slug, published_at=published_at, file_commits=file_commits,
                     )
                 elif pkind == "language_check":
                     ev = _evaluate_language_check(
@@ -3990,12 +4029,15 @@ def collect_page_life_snapshot(
                         proof_cfg,
                         kind=kind,
                         slug=slug,
+                        public_page=_public_page(wf, slug),
                         waiting_set=wlist,
                         file_commits=file_commits,
                         page_rel=page_rel,
                     )
                 elif pkind in {"owner_read", "live_check"}:
-                    ev = _evaluate_page_receipt(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
+                    ev = _evaluate_page_receipt(
+                        root, proof_cfg, kind=kind, slug=slug, public_page=_public_page(wf, slug), file_commits=file_commits,
+                    )
                 elif pkind in {"a1_receipt", "a1_sound"}:
                     ev = _evaluate_a1_receipt(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
                     if ev.get("recordings"):
