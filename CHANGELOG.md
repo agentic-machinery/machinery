@@ -9,6 +9,27 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.156"></a>
+## [0.1.156] - 2026-12-26
+
+### Added
+
+- Verify changed lesson pages against finished runs ([#3708](https://github.com/agentic-machinery/machinery/pull/3708))
+- Add shared raw/gzip task log reader and gated 1-day log compression ([#3718](https://github.com/agentic-machinery/machinery/pull/3718))
+
+### Changed
+
+- Scan changed files in three pre-commit hooks ([#3702](https://github.com/agentic-machinery/machinery/pull/3702))
+- Skip standalone reviewer selection when the reply pipe loses its reader ([#3707](https://github.com/agentic-machinery/machinery/pull/3707))
+- SILENT FAILURES — keep stale Monitor checks from resolving outages ([#3709](https://github.com/agentic-machinery/machinery/pull/3709))
+- SILENT FAILURES — keep unmeasured share cases open alongside other breaches ([#3714](https://github.com/agentic-machinery/machinery/pull/3714))
+- SILENT FAILURES — deliver lane notices without a generic Fleet channel ([#3717](https://github.com/agentic-machinery/machinery/pull/3717))
+- SILENT FAILURES — notify Monitor when the page list stops updating ([#3722](https://github.com/agentic-machinery/machinery/pull/3722))
+- Avoid parsing settled task records in two timers ([#3711](https://github.com/agentic-machinery/machinery/pull/3711))
+- Link lint checks to the review-to-lint runbook ([#3721](https://github.com/agentic-machinery/machinery/pull/3721))
+- Avoid full retries while queued starts still lack room ([#3715](https://github.com/agentic-machinery/machinery/pull/3715))
+- SILENT FAILURES — report failed dashboard publications for each Monitor view ([#3724](https://github.com/agentic-machinery/machinery/pull/3724))
+
 <a id="v0.1.155"></a>
 ## [0.1.155] - 2026-12-26
 
@@ -3908,7 +3929,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.155...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.156...HEAD
+[0.1.156]: https://github.com/agentic-machinery/machinery/compare/v0.1.155...v0.1.156
 [0.1.155]: https://github.com/agentic-machinery/machinery/compare/v0.1.154...v0.1.155
 [0.1.154]: https://github.com/agentic-machinery/machinery/compare/v0.1.153...v0.1.154
 [0.1.153]: https://github.com/agentic-machinery/machinery/compare/v0.1.152...v0.1.153
