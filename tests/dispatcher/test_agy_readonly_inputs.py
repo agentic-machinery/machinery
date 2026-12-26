@@ -374,7 +374,7 @@ def test_ro_bind_records_digest(tmp_path, monkeypatch, capsys, configured_roots,
     run = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=worktree)
     copy = tmp_path / f"scratch-{task_id}" / "inputs" / "0"
     deadline = time.time() + 30
-    while time.time() < deadline and not copy.is_file() and run.poll() is None:
+    while time.time() < deadline and run.poll() is None and not (copy.is_file() and copy.read_bytes() == data):
         time.sleep(0.05)
     assert copy.is_file()
     assert copy.read_bytes() == data
