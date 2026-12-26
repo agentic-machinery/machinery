@@ -173,13 +173,14 @@ def test_a_wrong_or_secret_entry_changes_nothing(root: Path) -> None:
     before = (root / rp.DIR_NAME / "calendar.json").read_bytes()
     wrong: dict[str, list[dict[str, Any]]] = {
         "calendar_damaged": [{"every": {"weeks": 1}}, {"every": {"days": 10**9}}, {"next": "soon"}, {"again": {"run": "20270102", "shift": 2}},
-                             {"after": ["silent"]}, {"after": ["walk"]}, {"nxt": "2027-01-09"}, {"what": "x" * 5_000_000}],
+                             {"after": ["silent"]}, {"after": ["walk"]}, {"nxt": "2027-01-09"}, {"what": "x" * 5_000_000}, {"issue": True}, {"issue": ""}],
         "entry_refused": [{}, {"runs": []}], "text_refused": [{"rhythm": "ghp_" + "a1B2" * 9}]}
     for code, values in ((code, one) for code, entries in wrong.items() for one in entries):
         with pytest.raises(rp.CalendarError) as refused:
             rp.change(root, "walk", values, why="test", now=NIGHT)
         assert refused.value.code == code
-    for values in ({"shrt": "11 mistakes"}, {"private": "yes"}, {"status": "failed"}, {"agents": "3"}, {"findings": [1]}, {"findings": {"cto-walk1": 1}}):
+    for values in ({"shrt": "11 mistakes"}, {"private": "yes"}, {"status": "failed"}, {"agents": ""}, {"agents": True}, {"findings": []},
+                   {"findings": {"cto-walk1": 1}}, {"findings": {"reported": ""}}, {"findings": {"reported": True}}):
         with pytest.raises(rp.CalendarError):
             rp.change(root, "walk", values, why="test", now=NIGHT, run="2027-01-02")
     assert (root / rp.DIR_NAME / "calendar.json").read_bytes() == before

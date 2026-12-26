@@ -66,6 +66,10 @@ def _date(value: str) -> date:
     return date.fromisoformat(value)
 
 
+def _count(value: object) -> bool:
+    return value is None or (type(value) is int and value >= 0)
+
+
 def _need(wanted: bool, what: str) -> None:
     if not wanted:
         raise ValueError(what)
@@ -93,7 +97,7 @@ def validate(document: Any) -> dict[str, Any]:
         _unique([*ids, "other"], _ID)  # "other" is the place of a listed task without a prompt
         for prompt in document["prompts"]:
             where = prompt["id"]
-            _need(prompt.keys() <= PROMPT_FIELDS and isinstance(prompt.get("issue") or 0, int), "a field nobody knows, or issue")
+            _need(prompt.keys() <= PROMPT_FIELDS and _count(prompt.get("issue")), "a field nobody knows, or issue")
             _typed(prompt, ("name", "rhythm", "what", "next", "next_words", "order"), ("not_with", "after", "families", "start"))
             _need(bool(prompt["name"] and prompt["rhythm"]) and prompt["when"] in {"date", "reason", "hand", "stopped"}, "name, rhythm or when")
             _need({*prompt.get("not_with", ()), *prompt.get("after", ())} <= set(ids), "a rule names an unknown prompt")
@@ -108,8 +112,9 @@ def validate(document: Any) -> dict[str, Any]:
             _unique([run["run"] for run in prompt.get("runs", ())], _TASK)
             for run in prompt.get("runs", ()):
                 _need(run.keys() <= RUN_FIELDS and type(run.get("private", False)) is bool, "a field nobody knows, or private")
-                _need(isinstance(run.get("agents") or 0, int) and all(
-                    name in _FINDINGS and isinstance(count or 0, int) for name, count in (run.get("findings") or {}).items()), "agents or findings")
+                findings = {} if run.get("findings") is None else run["findings"]
+                _need(_count(run.get("agents")) and isinstance(findings, dict) and findings.keys() <= _FINDINGS
+                      and all(map(_count, findings.values())), "agents or findings")
                 _typed(run, ("status", "short", "text", "text_share", "worth_words", "title", "project", "lang", "verdict", "link"),
                        ("tasks", "models"))
                 _date(run["day"])
