@@ -307,13 +307,14 @@ def test_a_prompt_run_keeps_its_allowance_and_start_but_never_a_message_text(
     for status in ("running", "done"):
         store.replace({**_record("codex", repo="machinery", page=page), "status": status, "worktree_start_sha": "ab" * 20,
                        "allowance": {"pool": "claude:b", "start": reading, "finish": "unknown"}}, path)
-    _send(tmp_path, "The door of the example service is open", sender="codex", recipient="claude-cto")
-    _page(ctx, tmp_path)
+        # The first message comes while the run is going, and it names a page of its own.
+        _send(tmp_path, f"{status}: the door of {PAGE} is open", sender="claude-cto", recipient="codex")
+        messages = _page(ctx, tmp_path)["history"]["messages"]
     record = page_history.read(ctx.roots.batch_state_dir, page)
     assert record["tasks"][0]["start_sha"] == "ab" * 20
     assert record["tasks"][0]["allowance"] == {"pool": "claude:b", "start": reading}
-    assert [message["text_withheld"] for message in record["fleet_messages"]] == ["prompt_run"]
-    assert "door" not in json.dumps(record)
+    assert [message["text_withheld"] for message in [*record["fleet_messages"], *messages]] == ["prompt_run"] * 4
+    assert "door" not in json.dumps([record, messages])
 
 
 def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorContext, tmp_path: Path) -> None:

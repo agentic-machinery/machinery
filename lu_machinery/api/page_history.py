@@ -427,6 +427,7 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 parties = [sender, *([recipient] if recipient else recipients.get(message_id, []))]
                 text_hint = inline if inline and any(prefix in inline for prefix in prefixes) else ""
                 links = _links(provenance, text_hint, parties, pages, pages_of_task)
+                prompt_run = any(page.startswith(PROMPT_KIND) for page in links)
                 links = {page: link for page, link in links.items() if message_id not in known.get(page, ())}
                 if not links:
                     continue
@@ -436,7 +437,7 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 }
                 if any(is_private(name) for name in parties):
                     message.update(private=True, text_withheld="private_task")
-                elif any(page.startswith(PROMPT_KIND) for page in links):
+                elif prompt_run:
                     message.update(text_withheld="prompt_run")
                 else:
                     try:

@@ -21,10 +21,13 @@ def detect_regular_prompts(
 ) -> DetectorOutput:
     """One case for each late thing; a calendar nobody can read starts nothing, so it is a case and never "fine"."""
     current = (now or datetime.now(UTC)).astimezone(UTC)
+    root = batch_state or batch_state_dir()
     try:
-        found = regular_prompts.problems(batch_state or batch_state_dir(), current)
-    except regular_prompts.CalendarError:
-        return DetectorOutput(spec.id, (SignalReading("calendar", ReadingStatus.BREACHED, "calendar_unusable", observed_at=current),))
-    readings = tuple(SignalReading(subject, ReadingStatus.BREACHED, reason, observed_at=current) for subject, reason in found)
+        found = regular_prompts.problems(root, current)
+    except regular_prompts.CalendarError:  # the open cases stay open: nobody can say that they are over
+        return DetectorOutput(spec.id, (
+            SignalReading("calendar", ReadingStatus.BREACHED, "calendar_unusable", observed_at=current),
+            *(SignalReading(name, ReadingStatus.UNKNOWN, "calendar_unusable", observed_at=current) for name in ("starter", "other", *regular_prompts.starter(root)[2]))))
+    readings = tuple(SignalReading(subject, ReadingStatus.BREACHED, reason, observed_at=current) for subject, reason in found.items())
     return DetectorOutput(spec.id, readings or (
         SignalReading("_all", ReadingStatus.CLEAR, "prompts_on_time", observed_at=current),))
