@@ -24,13 +24,14 @@ from lu_machinery.api import page_history as history
 from lu_machinery.api import page_life as life
 from lu_machinery.api.monitor_context import MonitorContext, production_context
 from lu_machinery.common import json_depth
+from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import project_interpreter
 from lu_machinery.dispatcher import queue
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
-from lu_machinery.orchestration.process_identity import run_command
-from lu_machinery.review.second_seat import concrete_family
+from lu_machinery.orchestration.process_identity import CommandResult, run_command
+from lu_machinery.review.second_seat import IdentityError, concrete_family
 from lu_machinery.telemetry import emit
 
 type Row = dict[str, Any]
@@ -167,7 +168,10 @@ def _proven(step: Row, attempt: Row, task: Row, review: Row | None = None) -> bo
     if proof["kind"] == "github_verdict":
         return _own_review(proof, task, review)
     if proof["kind"] == "source_check":
-        checkers = {concrete_family(m, what="checker") for m in proof["completed_checkers"]}
+        try:
+            checkers = {concrete_family(m, what="checker") for m in proof["completed_checkers"]}
+        except IdentityError:  # The receipt stays as it is, so waiting would not help.
+            return False
         if len(checkers) < max(2, proof["required_checkers"]):
             return False
     if not _COMMIT.fullmatch(proof.get("commit") or ""):
@@ -276,6 +280,11 @@ def _queued(batch: Path, name: str) -> Row | None:
     return next((row for row in queue.rows(batch / "tasks") if row["task_id"] == name), None)
 
 
+def _found(batch: Path, name: str) -> Row | None:
+    """What the dispatcher holds under this ID. A start leaves its queue once its record speaks for it, so the last look is at the records."""
+    return _task(batch, name) or _queued(batch, name) or _task(batch, name)
+
+
 def _over(task: Row) -> bool:
     return task["status"] in emit._terminal_statuses()
 
@@ -311,6 +320,7 @@ class Runner:
         self.ctx = ctx
         self.batch = ctx.roots.batch_state_dir
         self.faults: list[str] = []  # Each one held back one page only.
+        self.head = ""  # The content commit that the collected evidence contains at least.
 
     def tick(self) -> None:
         root = self.batch / history.DIR_NAME
@@ -340,11 +350,12 @@ class Runner:
                 damaged.add(page)  # Its slot stays taken. A lost record is not a free page.
                 self._fault(page, exc)
         pending = []
+        withdrawn = {o["request_id"] for o in orders if o["stop"]}
         for order in orders:
             if order["Page"] not in logs:
                 continue
             page, count = order["Page"], len(logs[order["Page"]])
-            run = self._run(order, logs[page])
+            run = self._run(order, logs[page], withdrawn)
             if run["state"] not in _FINISHED:
                 pending.append((order, run))
             if len(logs[page]) > count:
@@ -352,15 +363,17 @@ class Runner:
         for order, run in pending:
             if order["stop"]:  # Settle stops even if it is impossible to collect proofs.
                 self._each(order["Page"], run, logs, self._withdraw, order["Page"], run)
+        # A withdrawn run that is still ending keeps its page, also against a newer order.
+        visited = {o["Page"] for o, r in pending if o["stop"] and r["state"] == "running"}
         active = damaged | {page for page, runs in logs.items() if any(r["state"] == "running" for r in runs)}
         pending = [(o, r) for o, r in pending if not o["stop"] and o["Page"] not in unreadable]
         if not pending:
             return
 
+        self.head = self._git("rev-parse", "HEAD").stdout.strip()
         snapshot = life.collect_page_life_snapshot(self.ctx)
         if snapshot.get("availability") != "ok" or not snapshot.get("git_available"):
             raise ValueError("Current page evidence unavailable")
-        visited: set[str] = set()
         for order, run in pending:
             page = order["Page"]
             if run["state"] in _FINISHED or page in visited or (page not in active and len(active) >= MAX_PAGES):
@@ -388,18 +401,20 @@ class Runner:
         except (history.HistoryError, OSError) as exc:
             self._fault(page, exc)
 
-    def _run(self, order: Row, runs: list[Row]) -> Row:
-        """The saved run of this order. A second press for the same version is the same work, one for a newer version is not."""
+    def _run(self, order: Row, runs: list[Row], withdrawn: set[str]) -> Row:
+        """The saved run of this order. A second press of the same button for the same version is the same work."""
         token = order["request_id"]
         if known := next((r for r in runs if r["request_id"] == token), None):
             return known
         run: Row = {"request_id": token, "state": "waiting", "attempts": [], "steps": [],
-                    "ordered": order["revision"], "reason": "Waiting for a page slot"}
+                    "ordered": order["revision"], "action": order["action"], "step": order["step"],
+                    "reason": "Waiting for a page slot"}
         for other in runs:
-            if other["state"] in _FINISHED:
+            if other["state"] in _FINISHED or other["request_id"] in withdrawn:
                 continue
             if other.get("ordered") == order["revision"]:
-                _stop(run, "Already ordered for this page version")
+                if (other.get("action"), other.get("step")) == (order["action"], order["step"]):
+                    _stop(run, "Already ordered for this page version")
             elif not other["attempts"]:
                 _stop(other, "Replaced by an order for a newer page version")
         runs.append(run)
@@ -424,13 +439,20 @@ class Runner:
 
     def _identify(self, page: str, attempt: Row) -> tuple[Row | None, bool]:
         """The task of this attempt and whether it is still the run that was started."""
-        task = _task(self.batch, attempt["task_id"])
+        name = attempt["task_id"]
+        task = _found(self.batch, name)
         if task is None:
-            queued = _queued(self.batch, attempt["task_id"])
-            return queued, queued is not None
-        own = task.get("page") == page and task.get("repo") == "public"
+            return None, False
+        waits = "waiter_alive" in task
+        if "nonce" in attempt:
+            own = attempt["nonce"] == task["run_nonce"]
+        else:  # A place in the queue does not name the page yet.
+            own = waits or (task.get("page") == page and task.get("repo") == "public")
         if own:
-            own = attempt.setdefault("nonce", task["run_nonce"]) == task["run_nonce"]
+            attempt["nonce"] = task["run_nonce"]
+            if waits and task["status"] == "queued" and not task["waiter_alive"]:
+                self.settle(name, task["run_nonce"])
+                task = _found(self.batch, name) or task  # Still in the queue: it keeps its slot until it is settled.
         return task, own
 
     def _lost(self, attempt: Row) -> bool:
@@ -479,6 +501,9 @@ class Runner:
             if not finished or not collected or collected < finished:
                 run["reason"] = "Waiting for a fresh proof check"
                 return
+            if task.get("delivery_merge_sha") and not self._landed(task["delivery_merge_sha"]):
+                run["reason"] = "Waiting for the merged change to reach the checkout"
+                return
             if _changed_elsewhere(page, attempt, task):
                 _stop(run, "The page changed outside this task")
                 return
@@ -525,6 +550,9 @@ class Runner:
             _stop(run, f"An earlier step lacks proof for {key}")
             return
         number = 1 + sum(a["step"] == key for a in run["attempts"])
+        if number > MAX_TRIES:  # A later repair can reopen a step that was already done.
+            _stop(run, f"The two tries at {key} are used up")
+            return
         task_id = order["task_id"] if not run["attempts"] else f"{order['task_id']}-{key}-{number}"
         attempt = {"step": key, "try": number, "task_id": task_id, "before": _proof(step),
                    "state": "running", "inputs": _inputs(page), "handed_at": datetime.now(UTC).isoformat()}
@@ -560,13 +588,28 @@ class Runner:
             attempt["state"] = "stopped"
             _stop(run, outcome)
 
+    def _git(self, *args: str) -> CommandResult:
+        return run_command(["git", *args], cwd=life._resolve_content_root(self.ctx), env=sanitized_git_env())
+
+    def _landed(self, merge: str) -> bool:
+        """Whether the evidence was collected from a checkout that has this commit already."""
+        return bool(_COMMIT.fullmatch(merge) and _COMMIT.fullmatch(self.head)
+                    and not self._git("merge-base", "--is-ancestor", merge, self.head).returncode)
+
     def cancel(self, task_id: str, nonce: str) -> None:
+        self._dispatcher("cancel", task_id, nonce)
+
+    def settle(self, task_id: str, nonce: str) -> None:
+        """The process that held this queued start is gone. Asking for its status makes the dispatcher write its end."""
+        self._dispatcher("status", task_id, nonce)
+
+    def _dispatcher(self, verb: str, task_id: str, nonce: str) -> None:
         result = run_command(
-            [str(project_interpreter()), "-I", "-m", "lu_machinery.dispatch", "cancel", task_id, "--run-nonce", nonce],
+            [str(project_interpreter()), "-I", "-m", "lu_machinery.dispatch", verb, task_id, "--run-nonce", nonce],
             cwd=self.batch,
         )
         if result.returncode:
-            raise RuntimeError("The dispatcher could not confirm cancellation")
+            raise RuntimeError(f"The dispatcher could not confirm {verb}")
 
     def prepare(self, task_id: str, page: Row, step: Row) -> list[str] | str:
         """The starter's arguments, or why there are none. Only checked-in workflow data enters them."""
@@ -626,7 +669,7 @@ class Runner:
         result = run_command(args, cwd=self.batch, timeout_s=int(life.REFRESH_SECONDS))
         if result.returncode in {0, 124}:  # After a timeout the next ticks look for the record.
             return "started"
-        if _task(self.batch, task_id) or _queued(self.batch, task_id):
+        if _found(self.batch, task_id):
             return "started"
         return "hold" if result.returncode == 3 else f"The starter refused this task (exit {result.returncode})"
 

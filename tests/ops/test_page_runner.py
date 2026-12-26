@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
@@ -22,6 +23,7 @@ RECEIPT = "site/src/data/source-checks/bio/example.json"
 TUTOR = b"private tutor sample"
 WORKFLOW = "a" * 64
 LAUNCH = runner.Runner.launch
+LANDED = runner.Runner._landed
 SOURCE = "two independent checkers from different companies, then the repair editor"
 
 
@@ -72,6 +74,7 @@ class Timer:
         monkeypatch.setattr(runner.Runner, "prepare", lambda _, task_id, page, step: [page["slug"], step["id"]])
         monkeypatch.setattr(runner.Runner, "launch", lambda _, *args: self.start(*args))
         monkeypatch.setattr(runner.Runner, "cancel", lambda _, *args: self.cancel(*args))
+        monkeypatch.setattr(runner.Runner, "_landed", lambda _, merge: True)
 
     def meta(self, page, key):
         return {"Page": page, "action": "redo" if key else "repair", "request_id": uuid4().hex, "step": key,
@@ -108,7 +111,7 @@ class Timer:
     def age(self, page=PAGE):
         """The last start was handed over longer ago than a start can stay without a trace."""
         runs = self.runs(page)
-        runs[-1]["attempts"][-1]["handed_at"] = "2026-12-26T00:00:00Z"
+        runs[-1]["attempts"][-1]["handed_at"] = (datetime.now(UTC) - 2 * runner.LOST_AFTER).isoformat()
         runner._save(self.batch, page, runs)
 
     def runs(self, page=PAGE):
@@ -422,12 +425,135 @@ def test_queued_start_keeps_its_slot_and_can_be_withdrawn(timer, monkeypatch):
     timer.tick()
     timer.age()
     name = timer.runs()[0]["attempts"][0]["task_id"]
-    monkeypatch.setattr(runner.queue, "rows", lambda tasks: [{"task_id": name, "status": "queued", "run_nonce": "n"}])
+    monkeypatch.setattr(runner.queue, "rows", lambda tasks: [ticket(name)])
     timer.tick()
     assert timer.runs()[0]["state"] == "running"
     timer.order(stop=token)
     timer.tick()
     assert timer.cancelled == [(name, "n")] and timer.runs()[0]["state"] == "running"
+
+
+def ticket(name, alive=True):
+    return {"task_id": name, "status": "queued", "run_nonce": "n", "waiter_alive": alive}
+
+
+def test_start_that_leaves_the_queue_between_two_looks_is_not_lost(timer, monkeypatch):
+    """Defect class: a page released while its task runs, since the start moved from the queue to its record in between."""
+    token = timer.order()
+    monkeypatch.setattr(timer, "start", lambda *args: "started")
+    timer.tick()
+    timer.age()
+    name = timer.runs()[0]["attempts"][0]["task_id"]
+    monkeypatch.setattr(runner.queue, "rows", lambda tasks: timer.record(name) or [])
+    timer.order(stop=token)
+    timer.tick()
+    assert timer.cancelled == [(name, timer.task(name)["run_nonce"])] and timer.runs()[0]["state"] == "running"
+
+
+def test_queued_starts_whose_waiting_process_died_do_not_keep_both_slots(timer, monkeypatch):
+    """Defect class: after a restart two dead places in the queue hold every other page back for ever."""
+    line = {}
+    monkeypatch.setattr(timer, "start", lambda task, args: line.update({task: ticket(task)}) or "started")
+    monkeypatch.setattr(runner.queue, "rows", lambda tasks: list(line.values()))
+    timer.pages["life/second"] = sample("second")
+    timer.order()
+    timer.order("life/second")
+    timer.tick()
+    first = list(line)
+    for name in first:
+        line[name] = ticket(name, alive=False)
+
+    def settle(_, name, nonce):  # what the dispatcher writes for a start that never ran: no page
+        timer.task_file(name).parent.mkdir(exist_ok=True)
+        timer.task_file(name).write_text(json.dumps({"task_id": name, "run_nonce": nonce, "status": "failed", "pid": None,
+                                                     "finished_at": "2026-12-26T13:59:00Z"}))
+        del line[name]
+
+    monkeypatch.setattr(runner.Runner, "settle", settle)
+    timer.tick()
+    assert len(line) == 2 and not set(line) & set(first)  # each page uses its second try
+    assert timer.runs()[0]["attempts"][0]["state"] == "stopped" and timer.runs()[0]["state"] == "running"
+
+
+def test_dead_place_in_the_queue_that_cannot_be_settled_keeps_its_slot(timer, monkeypatch):
+    """Defect class: a second start while the dispatcher has not confirmed the end of the first."""
+    timer.order()
+    monkeypatch.setattr(timer, "start", lambda *args: "started")
+    timer.tick()
+    timer.age()
+    name = timer.runs()[0]["attempts"][0]["task_id"]
+    monkeypatch.setattr(runner.queue, "rows", lambda tasks: [ticket(name, alive=False)])
+    asked = []
+    monkeypatch.setattr(runner, "run_command", lambda args, **_: asked.append(args[3:]) or runner.CommandResult(1, "", ""))
+    assert timer.tick() == [f"{PAGE}: RuntimeError"]
+    assert ["lu_machinery.dispatch", "status", name, "--run-nonce", "n"] in asked
+    assert timer.runs()[0]["state"] == "running" and len(timer.runs()[0]["attempts"]) == 1
+
+
+def test_step_that_a_later_repair_reopens_never_gets_a_third_try(timer):
+    """Defect class: a limit that counts failures only, so a reopened step runs a third time."""
+    timer.order(key="language_check")
+    timer.tick()
+    timer.finish("failed", prove=False)
+    timer.tick()
+    timer.finish()
+    timer.tick()
+    assert [key for _, key in timer.starts] == ["language_check", "language_check", "source_check"]
+    timer.finish()
+    timer.pages[PAGE]["steps"][0]["status"] = "outdated"
+    timer.tick()
+    run, = timer.runs()
+    assert len(timer.starts) == 3 and run["state"] == "stopped" and "language_check" in run["reason"]
+
+
+def test_merged_step_waits_for_the_checkout_instead_of_running_again(timer, monkeypatch):
+    """Defect class: a step that landed judged by a checkout without its merge, and paid for a second time."""
+    timer.order()
+    timer.tick()
+    timer.finish()
+    proof = timer.pages[PAGE]["steps"][1].pop("proof")
+    with monkeypatch.context() as m:
+        m.setattr(runner.Runner, "_landed", lambda _, merge: False)
+        timer.tick()
+        assert len(timer.starts) == 1 and timer.runs()[0]["state"] == "running"
+    timer.pages[PAGE]["steps"][1]["proof"] = proof
+    timer.tick()
+    assert timer.runs()[0]["attempts"][0]["state"] == "done"
+
+
+def test_landed_asks_the_checkout_that_the_evidence_was_collected_from(tmp_path):
+    """Defect class: a merge that is only fetched, or not even that, taken for collected evidence."""
+    real_page(tmp_path)
+    old = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "docs/order.md").write_text("Write more.")
+    new = commit(tmp_path, "More (#71)")
+    client = runner.Runner(fixture_context(tmp_path))
+    client.head = old
+    assert client._landed(old) and not client._landed(new) and not client._landed("e" * 40)
+
+
+def test_press_after_a_stop_waits_for_the_old_task_and_then_runs(timer):
+    """Defect class: an order that was withdrawn, or one for another step, makes a fresh press count as a double."""
+    first = timer.order()
+    timer.tick()
+    timer.order(stop=first)
+    timer.order()
+    timer.order(key="teacher_read")
+    timer.tick()
+    assert [run["state"] for run in timer.runs()] == ["running", "waiting", "waiting"] and len(timer.starts) == 1
+    timer.finish("cancelled", prove=False)
+    timer.tick()
+    assert [run["state"] for run in timer.runs()] == ["stopped", "running", "waiting"] and len(timer.starts) == 2
+
+
+def test_checker_name_without_a_company_is_no_proof(timer):
+    """Defect class: a fault in a landed receipt taken for a read error that is tried again for ever."""
+    timer.order()
+    timer.tick()
+    timer.finish()
+    timer.pages[PAGE]["steps"][1]["proof"]["completed_checkers"] = ["sol", "gpt-6.2-sol"]
+    timer.tick()
+    assert timer.runs()[0]["attempts"][0]["state"] == "stopped" and len(timer.starts) == 2
 
 
 @pytest.mark.parametrize("code, state", [(124, "running"), (2, "stopped"), (3, "waiting")])
@@ -580,6 +706,7 @@ def test_real_collector_leads_from_the_draft_to_its_own_final_reading_and_no_fur
     timer = Timer(tmp_path, monkeypatch)
     monkeypatch.setattr(life, "collect_page_life_snapshot", collect)
     monkeypatch.setattr(runner, "with_plan", plan)
+    monkeypatch.setattr(runner.Runner, "_landed", LANDED)
     monkeypatch.setattr(runner.Runner, "prepare", lambda *a: ["example", a[3]["id"]] if isinstance(prepare(*a), list) else prepare(*a))
     monkeypatch.setenv("LU_PYTHON", sys.executable)
     timer.pages[PAGE] = collect(timer.ctx)["pages"][PAGE]
