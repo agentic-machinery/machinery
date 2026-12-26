@@ -44,8 +44,9 @@ _READERS = 4  # not-a-parameter: a few reads at a time spare GitHub
 _GITHUB_TIMEOUT_S = 20.0  # not-a-parameter: bound of one GitHub read
 _TEXT = (".json", ".md", ".mdx", ".ts", ".tsv", ".txt")  # what a step can read; pictures and sound prove nothing here
 _SHARED = ("plans/workflow/", "plans/a1-course/lessons.tsv", "site/src/data/language-checks/accepted.json")
-_BUDGET = github_client.CallerBudget(  # An hour of looks may not take the calls that landing and the collector need.
-    max_core_calls=1000, core_headroom_floor=github_client.DEFAULT_BACKGROUND_CORE_FLOOR, name="page_live")
+_CALLS_PER_HOUR = 1000  # not-a-parameter: looks may not take the calls that landing and the collector need
+_BUDGET = github_client.CallerBudget(
+    max_core_calls=_CALLS_PER_HOUR, core_headroom_floor=github_client.DEFAULT_BACKGROUND_CORE_FLOOR, name="page_live")
 _log = logging.getLogger(__name__)
 
 

@@ -192,7 +192,7 @@ async def get_page_live(
     kind: str,
     slug: str,
     request: Request,
-    known: str | None = Query(None, max_length=64, description="The revision the caller shows already."),
+    known: str | None = Query(None, description="The revision the caller shows already."),
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
     """Return one page as it is now, with its versions in open pull requests and the state of each source."""
