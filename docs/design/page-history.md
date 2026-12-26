@@ -25,6 +25,14 @@ A checked step keeps the time of the approval that the page's reading record lin
 the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
 recordings it names (`sound_sha256`).
 
+## Courses without a workflow
+
+A1 v1, A2, B1 and B2 show the checks with evidence. The original public list keeps a course page
+visible as **Public, not fully checked** even after a teacher reads it and its name leaves the list.
+The reading alone cannot establish publication. A review needs the Ukrainian profile, the page’s
+last pull request and matching text at the reviewed revision. An inaccessible revision cannot pass.
+These records have no release verdict or work orders. A workflow for the course takes precedence.
+
 ## Rules of the page
 
 - An unknown value shows its reason. A reason code without plain words shows the text of the record.

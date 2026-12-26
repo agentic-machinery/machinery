@@ -1,8 +1,7 @@
 """Content-driven page workflow tracker and snapshot collector (#2805).
 
 Workflow definitions live in the content repository under ``plans/workflow/*.json``
-(schema ``page-workflow.v1``). This module hardcodes no page kinds and no workflow
-steps for display. Only known work can be requested. Each workflow appears
+(schema ``page-workflow.v1``). Pages without workflows can show read-only evidence. Only known work can be requested. Each workflow appears
 automatically once the collector refreshes the stored snapshot.
 
 Every ``done`` step names explicit proof (file + git commit, structured check
@@ -2764,10 +2763,10 @@ def _update_histories(
     settled = telemetry_emit._terminal_statuses()
     # A task or a review may name a page that no workflow lists: its record is kept all the same.
     for page, verdicts in verdicts_by_page.items():
-        if page not in pages:
-            rows.setdefault(page, {})["verdicts"] = [page_history.verdict_row(verdict) for verdict in verdicts]
+        if page not in pages or pages[page].get("plan_status") == "legacy":
+            rows.setdefault(page, {}).setdefault("verdicts", []).extend(page_history.verdict_row(v) for v in verdicts)
     for task in all_tasks:
-        if (label := task.get("page")) and label not in pages and str(task.get("status")) in settled:
+        if (label := task.get("page")) and (label not in pages or pages[label].get("plan_status") == "legacy") and str(task.get("status")) in settled:
             rows.setdefault(label, {}).setdefault("tasks", []).append(
                 page_history.task_row(task, match_kind="page_label", matched_by=label))
     # A message to a prompt run keeps no text, so a run that is still going has to be known here as well.
@@ -3801,6 +3800,119 @@ def _release(versions: dict[str, Any] | None, checked: Mapping[str, Any], steps:
     }
 
 
+# These editions predate workflow files. A real plan takes precedence as soon as one exists.
+_OLDER_COURSES = ("a1-v1", "a2", "b1", "b2")
+_COURSE_FILE = "site/src/content/docs/{kind}/{slug}.mdx"
+
+
+def _original_public_pages(root: Path, first: Mapping[str, Any]) -> set[str]:
+    """The list only shrinks. Removing a page after reading it does not erase its publication."""
+    if not first:
+        return set()
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "show", f"{first['sha']}:{_DEFAULT_PUBLIC_BASELINE_PATH}"],
+            cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    data = _decode_json(result.stdout) if result.returncode == 0 else None
+    return {key for key, fp in data.items() if _fingerprint(fp)} if isinstance(data, dict) else set()
+
+
+def _reviewed_text(root: Path, rel: str, commit: Mapping[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Squash merges change the commit ID. Compare the page itself with the reviewed tree."""
+    candidates = [r for r in rows if r.get("review_profile") == "ukrainian"
+                  and r.get("pr") == commit.get("pr_number") and r.get("pr")]
+    latest = max(candidates, key=lambda r: (r.get("review_round") or 0, r.get("ts") or ""), default={})
+    sha = latest.get("reviewed_sha")
+    if latest.get("verdict") != "APPROVED" or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+        return {}
+    if sha != commit["sha"]:
+        try:
+            diff = subprocess.run(
+                ["git", "--no-optional-locks", "diff", "--quiet", "--no-ext-diff", sha, commit["sha"], "--", rel],
+                cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        if diff.returncode:
+            return {}
+    return {"proof": {"kind": "github_verdict", "pr": latest["pr"], "reviewed_sha": sha},
+            "when": latest.get("ts"), "who": [latest["model"]] if latest.get("model") else []}
+
+
+def _add_observations(pages: dict[str, dict[str, Any]], kinds: list[dict[str, Any]], *,
+                      kind: str, title: str, status: str, observations: list[dict[str, Any]]) -> None:
+    """Read-only checks share the existing list, gap filters and detail view. There is no order to run."""
+    if not observations:
+        return
+    checks = [{"id": s["id"], "title": s["title"]} for s in observations[0]["steps"]]
+    gaps = dict.fromkeys((step["id"] for step in checks), 0)
+    for row in observations:
+        missing = [s["id"] for s in row["steps"] if s["status"] != "done"]
+        for sid in missing:
+            gaps[sid] += 1
+        pages[f"{kind}/{row['slug']}"] = {
+            **row, "kind": kind, "kind_title": title, "plan_status": status, "tasks": [],
+            "total_steps": len(checks), "done_count": len(checks) - len(missing),
+            "missing_steps": missing, "missing_count": len(missing), "attention_steps": missing,
+        }
+    kinds.append({
+        "kind": kind, "title": title, "steps": checks, "missing_by_step": gaps, "plan_status": status,
+        "total_pages": len(observations), "published_pages": sum(row["published"] for row in observations),
+        "missing_pages": sum(any(s["status"] != "done" for s in row["steps"]) for row in observations),
+    })
+
+
+def _older_pages(
+    root: Path, kind: str, slugs: list[str], public: set[str], commits: Mapping[str, dict[str, Any]],
+    clean: bool, histories: dict[str, tuple[dict[str, Any], str | None]], batch_state: Path,
+    reviews: Mapping[int, list[dict[str, Any]]], repos: frozenset[str],
+    history_rows: dict[str, dict[str, list[dict[str, Any]]]],
+) -> list[dict[str, Any]]:
+    pages = []
+    # The index is in git log order, even when two edits have the same timestamp.
+    order = {path: i for i, path in enumerate(commits)}
+    for slug in slugs:
+        key = f"{kind}/{slug}"
+        title, readable, _, rel, exists = _read_page_meta(
+            root, {"page_file": _COURSE_FILE, "title_regex": r"""(?m)^title:\s*["']?(.+?)["']?\s*$"""},
+            kind=kind, slug=slug,
+        )
+        if not rel or not exists:
+            continue
+        commit = commits.get(rel, {})
+        path = f"plans/teacher-reads/{key}.json"
+        read = _evaluate_teacher_read(
+            root, {"path": path, "require_exact_fingerprint": True, "require_settled": False},
+            kind=kind, slug=slug, public_page=key, waiting_set={}, file_commits=commits, page_rel=rel,
+        )
+        current = clean and readable and commit
+        read_ok = current and read["proved"] and path in commits and (
+            commits[path]["sha"] == commit["sha"] or order[path] < order[rel])
+        record, fault = histories[key] = _load_history(batch_state, key)
+        live_reviews = reviews.get(commit.get("pr_number") or 0, [])
+        if live_reviews:
+            history_rows.setdefault(key, {})["verdicts"] = [page_history.verdict_row(v) for v in live_reviews]
+        matches = _with_recorded(live_reviews, _recorded_verdicts(record), ("pr", "reviewed_sha", "task_id", "review_round"))
+        review = _reviewed_text(root, rel, commit, [r for r in matches if r.get("repo") in repos]) if current and not fault else {}
+        live = key in public
+        pages.append({
+            "slug": slug, "title": title, "url": f"/{kind}/" if slug == "index" else f"/{key}/",
+            "published": live, "versions": _page_versions(root, key),
+            "places": {"repository": {"state": "present", "commit_date": commit.get("date")},
+                       "public_site": {"public": live, "state": "stale" if live else "not_confirmed"}},
+            "release": {"ready": False, "verdict": "unknown"},
+            "steps": [
+                {"id": "teacher_read", "title": "Teacher reading", "status": "done" if read_ok else "unknown",
+                 **({k: read[k] for k in ("who", "when", "proof", "points", "points_summary")} if read_ok else {})},
+                {"id": "ukrainian_review", "title": "Ukrainian review", "status": "done" if review else "unknown", **review},
+            ],
+        })
+    return pages
+
+
 def collect_page_life_snapshot(
     ctx: MonitorContext,
     *,
@@ -3814,7 +3926,9 @@ def collect_page_life_snapshot(
     root = _resolve_content_root(ctx, repo_root)
 
     workflows, workflow_errors, wf_reason = load_workflows(root, workflow_dir=workflow_dir)
-    if not workflows:
+    older = {kind: _discover_pattern_slugs(root, _COURSE_FILE, kind=kind) for kind in _OLDER_COURSES
+             if not any(w["kind"] == kind for w in workflows)}
+    if not workflows and not any(older.values()):
         return {
             "schema_version": SNAPSHOT_SCHEMA,
             "availability": "unavailable",
@@ -3828,6 +3942,8 @@ def collect_page_life_snapshot(
         }
 
     prefixes = _workflow_git_prefixes(workflows)
+    if any(older.values()):
+        prefixes.extend(["plans/teacher-reads", *(f"site/src/content/docs/{k}" for k in older)])
     head = _clean_head(root)
     earliest_commits: dict[str, dict[str, Any]] = {}
     git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes, out_earliest_commit=earliest_commits)
@@ -4860,6 +4976,14 @@ def collect_page_life_snapshot(
             },
         })
 
+    if any(older.values()):
+        public = _original_public_pages(root, earliest_commits.get(_DEFAULT_PUBLIC_BASELINE_PATH, {}))
+        public.update(k for k, fp in _get_waiting_list(_DEFAULT_PUBLIC_BASELINE_PATH).items() if _fingerprint(fp))
+        for kind, slugs in older.items():
+            observations = _older_pages(root, kind, slugs, public, file_commits, bool(head), histories,
+                                        ctx.roots.batch_state_dir, verdicts_by_pr, content_repos, history_rows)
+            _add_observations(pages_by_key, kinds_summary, kind=kind, title=kind.upper().replace("-V", " v"),
+                              status="legacy", observations=observations)
     _update_histories(
         ctx, pages_by_key, histories, history_rows,
         all_tasks=all_tasks, private_tasks=private_page_tasks, verdicts_by_page=verdicts_by_page,
@@ -5073,7 +5197,7 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
                       "versions": page["versions"], "release": page["release"]})
     result.update(pages=pages, row_states=states)
     result["kinds"] = [
-        {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step")},
+        {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step", "plan_status")},
          "plan_comparison": {key: (kind.get("plan_comparison") or {}).get(key) for key in (
              "plan_list_available", "planned_total", "planned_without_files", "unplanned_public_count",
              "merged_not_public_count",
@@ -5102,6 +5226,9 @@ def packed_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     pages = {}
     for key, page in snapshot["pages"].items():
+        if page.get("plan_status") == "legacy":
+            pages[key] = page
+            continue
         history = page.get("history")
         pages[key] = {
             **page,

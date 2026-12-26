@@ -3271,3 +3271,62 @@ def test_compact_list_keeps_public_address_separate_from_workflow_name_for_live_
     _git_commit_all(repo, "Story listed under the life workflow")
     snapshot = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
     assert page_life.project_dashboard_list(snapshot)["pages"][0]["url"] == "/bio/story/"
+
+
+def test_legacy_pages_keep_public_history_without_promoting_readings_to_release_or_deployment(tmp_path: Path) -> None:
+    root = tmp_path / "content"
+    _init_git_repo(root)
+    ctx = fixture_context(tmp_path)
+    fp = "a" * 64
+    baseline = root / "plans/teacher-reads/before-check.json"
+    _write_json(baseline, {"a2/index": fp, "a1-v1/index": fp, "b1/index": fp, "b2/index": fp})
+    for key in ("a2/index", "a1-v1/index", "b1/index", "b2/index", "a2/new"):
+        source = root / f"site/src/content/docs/{key}.mdx"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('---\ntitle: "Course page"\n---\n')
+    _git_commit_all(root, "first public pages (#81)")
+    _write_json(baseline, {"a1-v1/index": fp, "b1/index": fp, "b2/index": fp})
+    for key in ("a2/index", "a2/new"):
+        _write_json(root / f"plans/teacher-reads/{key}.json", {
+            "page": key, "fingerprint": fp, "model": "reader", "date": "2026-12-19",
+            "must": [], "tutor_sha256": "b" * 64,
+        })
+    _git_commit_all(root, "record readings (#82)")
+    snap = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
+    rows = page_life.project_dashboard_list(snap)
+    assert {k["kind"] for k in rows["kinds"]} == {"a1-v1", "a2", "b1", "b2"}
+    assert rows["total_pages"] == 5
+    assert all(p["release"]["ready"] is False for p in rows["pages"])
+    assert snap["pages"]["a2/new"]["places"]["public_site"]["public"] is False
+    response = page_life.project_detail_response(snap, kind="a2", slug="index")
+    assert response is not None
+    detail = response["page"]
+    assert detail["places"]["public_site"]["public"] is True
+    assert detail["url"] == "/a2/" and detail["title"] == "Course page"
+    assert detail["request_revision"] is None and detail.get("next_action") is None
+    assert [s["id"] for s in detail["steps"] if s["status"] == "done"] == ["teacher_read"]
+    (root / "site/src/content/docs/a2/index.mdx").write_text("edited")
+    changed = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["a2/index"]
+    assert not any(s["status"] == "done" for s in changed["steps"])
+
+
+def test_old_course_review_needs_matching_file_pr_profile_and_reviewed_text(tmp_path: Path) -> None:
+    root = tmp_path / "content"
+    _init_git_repo(root)
+    ctx = fixture_context(tmp_path)
+    source = root / "site/src/content/docs/b1/story.mdx"
+    source.parent.mkdir(parents=True)
+    source.write_text("before")
+    old = _git_commit_all(root, "before (#90)")
+    source.write_text("after")
+    current = _git_commit_all(root, "new page (#91)")
+    now = datetime.now(UTC)
+    for index, (pr, sha, profile) in enumerate([(90, current, "ukrainian"), (91, old, "ukrainian"),
+                                                 (91, current, "code"), (91, current, "ukrainian")]):
+        row = page_life.page_history.verdict_row({
+            "task_id": f"review-{index}", "repo": "public", "pr": pr, "reviewed_sha": sha,
+            "review_profile": profile, "review_round": index + 1, "verdict": "APPROVED", "ts": now.isoformat(),
+        })
+        page_life.page_history.add(ctx.roots.batch_state_dir, "b1/story", {"verdicts": [row]}, now=now)
+        page = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["b1/story"]
+        assert any(s["id"] == "ukrainian_review" and s["status"] == "done" for s in page["steps"]) == (index == 3)
