@@ -475,7 +475,7 @@ function overviewTile(page, group) {
     : gap || next ? stepName({id: gap || next}) : "Proof unverified";
   const link = isPublic(page) && content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url)
     ? `<a href="${escapeHtml(content.site + page.url)}" target="_blank" rel="noopener">Open live page ↗</a>` : "";
-  return `<li><a href="${escapeHtml(pageAddress(page))}"><b>${titleHtml(pageTitle(page))}</b>`
+  return `<li data-detail-key="tile:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}"><b>${titleHtml(pageTitle(page))}</b>`
     + `<small>${escapeHtml(version ? "v" + version : "Version unknown")} · ${escapeHtml(note)}</small></a>${link}</li>`;
 }
 
