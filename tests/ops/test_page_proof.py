@@ -1,0 +1,311 @@
+"""Publication must use the finished runs, including replies outside the dashboard window."""
+
+import base64
+import hashlib
+import json
+import subprocess
+
+import pytest
+
+from lu_machinery.api import page_history
+from lu_machinery.ops import page_proof as proof
+from lu_machinery.opsec import prepublish as gate
+from lu_machinery.publish import github as pub
+from tests.opsec_fixtures import CATALOG
+
+PAGE = "a1/lesson-05"
+PATH = "site/src/data/a1/lessons/lesson-05/lesson.ts"
+RECORD = f"plans/teacher-reads/{PAGE}.json"
+SOUND = "plans/a1-course/lessons/lesson-05/receipt.json"
+OLD, NEW = "a" * 64, "b" * 64
+BASE, HEAD = "c" * 40, "d" * 40
+MODEL = "gemini-4-neon-high"
+
+
+def stamp(n):
+    return f"2026-12-25T10:{n:02d}:00Z"
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(proof, "batch_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(proof, "product_root", lambda: tmp_path)
+    monkeypatch.setattr(proof, "SITE", "unit/public")
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    api = {}
+
+    def add(name, n, fp, reply):
+        prompt = f"Check {PAGE} {fp}"
+        run = dict(task_id=name, status="done", run_nonce=f"nonce-{name}", page=PAGE, repo="public",
+                   model=MODEL, started_at=stamp(n), finished_at=stamp(n+1), result_sha256=sha(reply), prompt_sha256=sha(prompt))
+        write(tasks / f"{name}.json", run)
+        (tasks / f"{name}.prompt").write_text(prompt)
+        (tasks / f"{name}.result").write_text(reply)
+        page_history.record_settled(run, tmp_path)
+
+    steps = ["sound", "teacher_read", "ukrainian_check", "teacher_repairs", "teacher_reread", "final_read"]
+    write(tmp_path / "plans/workflow/a1.json", {"steps": [
+        {"id": sid, "required_for_publish": True, "proof": {}} for sid in steps]})
+    sound = {"clip": {"word": "intro"}}
+    sound_hash = sha(json.dumps(sound, separators=(",", ":")))
+    check = dict(runner="sound", run_id="nonce-sound")
+    write(tmp_path / SOUND, dict(sound=sound, sound_check_run=dict(**check, recorded_at=stamp(1), sound_sha256=sound_hash)))
+    add("sound", 1, OLD, f"Sound run: nonce-sound {sound_hash}")
+    point = {"place": "1", "issue": "wrong", "quote": "old"}
+    inputs = dict(plan_sha256="e" * 64, tutor_sha256="f" * 64)
+    first = json.dumps(dict(**inputs, fingerprint=OLD, must=[point]))
+    last = json.dumps(dict(**inputs, fingerprint=NEW, must=[]))
+    add("first", 2, OLD, first)
+    add("last", 6, NEW, last)
+    response = f"{first}\n{last}"
+    record = dict(**inputs, page=PAGE, model="gemini-4-neon", task=["first", "last"], before_fingerprint=OLD, fingerprint=NEW,
+                  response=response, response_sha256=sha(response), must_count=1, sound_check_run=check, sound_sha256=sound_hash,
+                  must=[dict(point, status="repaired", proof="corrected word")], writer="claude-opus-5-6",
+                  editor="gpt-6.3-astra", reviewer=MODEL, verdicts={}, step_timestamps={})
+    for n, step, fp in [(4, "ukrainian_check", OLD), (8, "final_read", NEW)]:
+        url = f"https://github.com/unit/public/pull/42#issuecomment-{n}"
+        body = f"{PAGE} {step} {fp}\nVERDICT: APPROVED"
+        if n == 8:
+            body += f"\nSound run: nonce-sound {sound_hash}"
+        record["verdicts"][step] = url
+        record["step_timestamps"][step] = stamp(n)
+        api[f"issues/comments/{n}"] = dict(created_at=stamp(n), html_url=url, body=body)
+        add(step, n, fp, body)
+    write(tmp_path / RECORD, record)
+    monkeypatch.setattr(proof, "github", lambda *_: api.get)
+    return tmp_path, record, api
+
+
+@pytest.mark.parametrize(("fault", "step"), [
+    ("invented task", "teacher_read"), ("failed", "teacher_read"), ("model", "teacher_read"),
+    ("copied input", "teacher_read"), ("copied answer", "teacher_read"), ("altered hash", "teacher_read"),
+    ("invented repair", "teacher_repairs"), ("invented reread", "teacher_reread"),
+    ("invented verdict", "ukrainian_check"), ("no reviewer", "final_read"),
+    ("same family", "final_read"), ("sound nonce", "sound"), ("sound bytes", "sound"),
+])
+def test_invented_steps_cannot_be_proved_by_consistent_page_history(site, capsys, fault, step):
+    root, record, api = site
+    tasks = root / "tasks"
+    path = tasks / "first.json"
+    run = json.loads(path.read_text())
+    match fault:
+        case "invented task":
+            record["task"][0] = "absent"
+        case "failed":
+            run["status"] = "timeout"
+        case "model":
+            run["model"] = "gpt-6.3-astra"
+        case "copied input":
+            prompt = f"Check {PAGE} {NEW}"
+            run["prompt_sha256"] = sha(prompt)
+            (tasks / "first.prompt").write_text(prompt)
+        case "copied answer":
+            (tasks / "first.result").write_text("different")
+        case "altered hash":
+            record["response_sha256"] = OLD
+        case "invented repair":
+            record["must"].clear()
+        case "invented reread":
+            record["task"][1] = "first"
+        case "invented verdict":
+            del api["issues/comments/4"]
+        case "no reviewer":
+            (tasks / "final_read.json").unlink()
+        case "same family":
+            record["editor"] = "gemini-4-hydrogen-medium"
+        case "sound nonce":
+            write(tasks / "sound.json", dict(json.loads((tasks / "sound.json").read_text()), run_nonce="other"))
+        case "sound bytes":
+            receipt = json.loads((root / SOUND).read_text())
+            receipt["sound"]["clip"]["word"] = "new"
+            write(root / SOUND, receipt)
+    write(path, run)
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 1
+    assert f"{PAGE}  {step}  missing" in capsys.readouterr().out
+
+
+def test_archived_hash_lookup_does_not_depend_on_the_dashboard_or_modify_history(site, capsys):
+    root, record, _ = site
+    del record["task"]
+    write(root / RECORD, record)
+    history = root / "page-history" / f"{PAGE}.json"
+    history.unlink()
+    tasks = root / "tasks"
+    (tasks / "archive").mkdir()
+    for path in tasks.glob("first.*"):
+        path.rename(tasks / "archive" / path.name)
+    assert proof.main(["--page", PAGE]) == 0
+    assert "teacher_read  proved  first" in capsys.readouterr().out
+    assert not history.exists()
+
+
+@pytest.mark.parametrize("lost", ["github", "history", "task"])
+def test_unreadable_is_unknown_and_never_exposes_a_private_error(site, lost, capsys, monkeypatch):
+    root, _, _ = site
+    if lost == "github":
+        def offline(_):
+            raise OSError("private")
+        monkeypatch.setattr(proof, "github", lambda *_: offline)
+    else:
+        path = root / ("tasks/first.json" if lost == "task" else f"page-history/{PAGE}.json")
+        path.write_text("private")
+    assert proof.main(["--page", PAGE]) == 2
+    assert "private" not in capsys.readouterr().out
+
+
+def test_pr_reads_its_head_even_when_the_local_record_is_complete(site, capsys):
+    _, _, api = site
+    api["pulls/42"] = {"head": {"sha": HEAD}, "changed_files": 1}
+    api["pulls/42/files?per_page=100&page=1"] = [{"filename": PATH, "status": "modified"}]
+    api[f"contents/plans/workflow/a1.json?ref={HEAD}"] = {"content": base64.b64encode(
+        (site[0] / "plans/workflow/a1.json").read_bytes()).decode()}
+    assert proof.main(["--pr", "42"]) == 1
+    assert f"{PAGE}  teacher_read  missing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("path", "page"), [
+    ("site/src/data/bio/entries/person/entry.json", "bio/person"),
+    ("site/src/data/history/lessons/event/lesson.json", "hist/event"),
+    ("site/src/content/docs/a2/review.mdx", "a2/review"),
+    ("site/src/pages/a1/index.astro", "a1/index"),
+])
+def test_renamed_learner_page_is_not_treated_as_code(path, page):
+    assert proof.changed([{"filename": path, "status": "renamed"}]) == [page]
+
+
+@pytest.mark.parametrize("case", ["missing", "unknown", "code", "proved", "moved"])
+def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, case, monkeypatch, synthetic_opsec):
+    root, _, api = site
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    monkeypatch.setenv("GH_HOST", "github.com")
+    workflow = root / ".github/workflows/deploy-pages.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("on:\n  workflow_dispatch:\n")
+    api["commits/main"] = {"sha": HEAD}
+    api["deployments?environment=github-pages&per_page=100"] = [{"id": 2}, {"id": 1, "sha": BASE}]
+    api["deployments/2/statuses?per_page=100"] = [{"state": "failure"}]
+    api["deployments/1/statuses?per_page=100"] = [{"state": "success"}]
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
+        "status": "ahead", "files": [{"filename": "site/src/theme.css" if case == "code" else PATH, "status": "added"}]}
+    for path in [RECORD, SOUND, "plans/workflow/a1.json"]:
+        api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode((root / path).read_bytes()).decode()}
+    if case == "missing":
+        del api["issues/comments/8"]
+    if case == "unknown":
+        del api["deployments/1/statuses?per_page=100"]
+    sent = []
+
+    def get(endpoint):
+        result = api.get(endpoint)
+        if case == "moved" and endpoint == "commits/main":
+            api[endpoint] = {"sha": BASE}
+        return result
+
+    def send(args, **kwargs):
+        sent.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(proof, "github", lambda *_: get)
+    fields = dict(repo="unit/public", workflow="deploy-pages.yml", ref="main", runner=send)
+    if case in {"missing", "unknown", "moved"}:
+        with pytest.raises(gate.PublishBlocked, match=f"{PAGE}  final_read" if case == "missing" else "unknown"):
+            pub.publish("workflow-run", **fields)
+        assert not sent
+    else:
+        pub.publish("workflow-run", **fields)
+        assert len(sent) == 1 and sent[0][:4] == ["gh", "workflow", "run", "deploy-pages.yml"]
+        history = page_history.read(root, PAGE)
+        assert [row["publication_proof"]["head"] for row in history["tasks"] if "publication_proof" in row] == (
+            [HEAD] * 5 if case == "proved" else [])
+
+
+@pytest.mark.parametrize(("case", "page", "step"), [
+    ("N-01", PAGE, "teacher_read"),
+    ("N-02", PAGE, "teacher_read"),
+    ("N-05", PAGE, "final_read"),
+    ("N-09", PAGE, "sound"),
+    ("N-11", PAGE, "teacher_read"),
+    ("N-12", PAGE, "teacher_read"),
+    ("N-20a", "bio/bohdan-khmelnytskyi", "final_read"),
+    ("N-20b", "hist/baturyn-1708", "final_read"),
+])
+def test_gate_three_refuses_fabricated_evidence(site, case, page, step, capsys):
+    """The page, digests and comments agree but the independent run or reviewer does not."""
+    root, record, api = site
+    tasks = root / "tasks"
+    first, last = map(json.loads, record["response"].splitlines())
+
+    def replace(name, suffix, text):
+        (tasks / f"{name}.{suffix}").write_text(text)
+        task = tasks / f"{name}.json"
+        data = json.loads(task.read_text())
+        data[suffix + "_sha256"] = sha(text)
+        write(task, data)
+
+    match case:
+        case "N-01":
+            record.update(must=[], must_count=0)
+            for key in ("before_fingerprint", "task"):
+                del record[key]
+            record["response"] = json.dumps(last)
+            (tasks / "last.json").unlink()
+        case "N-02":
+            first["plan_sha256"] = "0" * 64
+            replace("first", "result", json.dumps(first))
+            record["response"] = json.dumps(first) + "\n" + json.dumps(last)
+        case "N-05":
+            comment = api["issues/comments/8"]
+            comment["body"] = "Authored by: claude-opus-5-6\n" + comment["body"]
+            replace("final_read", "result", comment["body"])
+        case "N-09":
+            replace("sound", "result", "Checked something else")
+        case "N-11":
+            replace("first", "prompt", f"Check a1/lesson-07 {'0' * 64}")
+            record["must"][0]["status"] = "declined"
+        case "N-12":
+            first["must"][0]["quote"] = "words nobody read"
+            record["response"] = json.dumps(first) + "\n" + json.dumps(last)
+        case "N-20a" | "N-20b":
+            for key in ("writer", "editor", "reviewer", "verdicts", "step_timestamps", "sound_check_run", "sound_sha256"):
+                del record[key]
+            record["page"] = page
+            for name in ("first", "last"):
+                task = tasks / f"{name}.json"
+                write(task, dict(json.loads(task.read_text()), page=page))
+    record["response_sha256"] = sha(record["response"])
+    write(root / f"plans/teacher-reads/{page}.json", record)
+    assert proof.main(["--page", page]) == 1
+    assert f"{page}  {step}  missing" in capsys.readouterr().out
+
+
+def test_truncated_github_difference_cannot_hide_a_late_page_change(tmp_path, monkeypatch):
+    """The first 300 files may all be ordinary code. Use both actual commits, even in a dirty checkout."""
+    monkeypatch.setattr(proof, "product_root", lambda: tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Unit", "-c", "user.email=unit@example.org", *args], cwd=tmp_path, text=True
+        ).strip()
+
+    git("init", "-q")
+    git("commit", "-qm", "base", "--allow-empty")
+    base = git("rev-parse", "HEAD")
+    write(tmp_path / PATH, {})
+    git("add", PATH)
+    git("commit", "-qm", "page")
+    head = git("rev-parse", "HEAD")
+    (tmp_path / PATH).unlink()
+    files = [{"filename": f"code/{n}", "status": "modified"} for n in range(300)]
+    assert proof.comparison(lambda _: {"status": "ahead", "files": files}, base, head) == [PAGE]

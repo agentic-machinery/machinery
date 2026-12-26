@@ -7303,6 +7303,14 @@ def publish(
         elif verb == "run-rerun":
             pass
         elif verb == "workflow-run":
+            if fields["workflow"] == "deploy-pages.yml":
+                from lu_machinery.ops import page_proof
+
+                if gh_repo.lower() == page_proof.SITE.lower():
+                    if fields["ref"] != "main":
+                        raise gate.PublishBlocked("Page proof requires main for publication.")
+                    if refusal := page_proof.publication(readiness_runner, cwd, environment):
+                        raise gate.PublishBlocked(refusal)
             if fields["workflow"] == _WORKSPACE_SMOKE:
                 _require_workspace_head(
                     dest, fields["ref"], fields["inputs"]["expected_head"], readiness_runner, cwd, environment,
