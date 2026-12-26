@@ -93,7 +93,7 @@ STAGE_MAIN = "main"
 _ACTIVE_REVIEW_STATUSES = frozenset({"spawning", "running"})
 _SUPPORTED_TIERS = frozenset({"trivial", "low", "medium", "high", "critical"})
 _READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
-_PR_HEAD_KEYS = ("head", "review_dispatched_head", "review_retry_head", "queued_head", "merge_state_waiting_head")
+_PR_HEAD_KEYS = ("head", "red_ci_head", "review_dispatched_head", "review_retry_head", "queued_head", "merge_state_waiting_head")
 # record_cf_verdict's refusal when it cannot read the reviewed repository's checkout.
 _CHECKOUT_UNREADABLE = "review repository checkout unavailable"
 _REQUIRED_ENV_CHECK = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
@@ -1594,8 +1594,8 @@ def _retry_record(exc: AdvanceRetryError, pending: object, now: dt.datetime) -> 
     return record, waited.total_seconds() < limits_section(None)["release_wait_s"]
 
 
-def _red_ci_repaired(ports: AdvancePorts, rel_state: Mapping[str, Any], step: str, version: str) -> bool:
-    """Whether the pull request a red-CI stop names has a new head whose checks are green.
+def _red_ci_repaired(ports: AdvancePorts, rel_state: Mapping[str, Any], step: str, version: str) -> PullRequestInfo | None:
+    """Return the same release PR at its new green head after a red-CI stop.
 
     Everything else, a failed read included, leaves the stop as it is; the next run looks again.
     """
@@ -1605,17 +1605,19 @@ def _red_ci_repaired(ports: AdvancePorts, rel_state: Mapping[str, Any], step: st
         tracked, repository = rel_state["post_release"], ports.machinery_repo
         branch = f"release/start-{release_cut.next_version(version)}"
     else:
-        return False
+        return None
     try:
         pr = next((pr for pr in ports.list_prs(repository, branch) if pr.number == tracked.get("pr")), None)
         if pr is None or pr.state == "CLOSED" or pr.head_sha.strip().lower() == tracked.get("head"):
-            return False
-        return release_ci_wait(
+            return None
+        if release_ci_wait(
             *ports.pr_checks_rollup(repository, pr.number), repository, pr.number, pr.head_sha.strip().lower(),
             step.removesuffix("_ci"), version, before_review=True,
-        ) is None
+        ) is None:
+            return pr
+        return None
     except AdvanceError:
-        return False
+        return None
 
 
 def _advance_pr(
@@ -1721,6 +1723,12 @@ def _advance_pr(
         )
 
     if verdict.state != "APPROVED" and tier != "trivial":
+        stale = verdict.state == "CF-stale"
+        red_head = pr_state.get("red_ci_head")
+        if stale and isinstance(red_head, str) and _SHA40_RE.fullmatch(red_head):
+            # An approval at the failed head permits fresh review only. Never reuse that approval.
+            prior = lookup_verdict(comments, red_head, login, low_tier=(tier == "low"), repository=repository)
+            stale = prior.state != "APPROVED"
         return _advance_pr_review(
             ports,
             state_dir,
@@ -1734,7 +1742,7 @@ def _advance_pr(
             branch=branch,
             pr_number=pr.number,
             head_sha=head_sha,
-            stale_verdict=(verdict.state == "CF-stale"),
+            stale_verdict=stale,
         )
 
     if waiting := release_ci_wait(
@@ -1883,19 +1891,21 @@ def _advance_pr_review(
             version=version,
         )
 
-    if not runs:
-        return dispatch("review_dispatched_head")
-
     exact_runs: list[ReviewRun] = []
     stale_runs: list[ReviewRun] = []
+    red_head = pr_state.get("red_ci_head")
     for run in runs:
         pinned, base = _run_head(run.record)
         if (pinned == head_sha and (base is None or base == head_sha)) or (pinned is None and base == head_sha):
             exact_runs.append(run)
+        elif isinstance(red_head, str) and _SHA40_RE.fullmatch(red_head) and (pinned or base) == red_head:
+            continue  # Only the failed head's earlier reviews are superseded by this repair.
         else:
             stale_runs.append(run)
 
     if not exact_runs:
+        if not stale_runs:
+            return dispatch("review_dispatched_head")
         sample = stale_runs[-1]
         pinned, base = _run_head(sample.record)
         observed = pinned or base or "missing"
@@ -1906,6 +1916,11 @@ def _advance_pr_review(
 
     active = [run for run in exact_runs if run.record.get("status") in _ACTIVE_REVIEW_STATUSES]
     if active:
+        # Remember a CI failure even if the parallel review has not returned yet.
+        release_ci_wait(
+            *ports.pr_checks_rollup(repository, pr_number), repository, pr_number, head_sha, step_prefix, version,
+            before_review=True,
+        )
         return AdvanceReport(
             status="waiting",
             step=f"{step_prefix}_review",
@@ -2078,7 +2093,8 @@ def advance_release(
         halted = rel_state.get("halted")
         if isinstance(halted, dict):
             halted_step = str(halted.get("step") or "")
-            if resume or _red_ci_repaired(ports, rel_state, halted_step, version):
+            repaired = _red_ci_repaired(ports, rel_state, halted_step, version)
+            if resume or repaired is not None:
                 rel_state["halted"] = None
                 rel_state["resume_generation"] = _resume_generation(rel_state) + 1
                 if halted_step.startswith(("canary_", "main_", "rollout_")):
@@ -2090,8 +2106,12 @@ def advance_release(
                 for stage_key in stages_to_clear:
                     stage_state = rel_state.get(stage_key)
                     if isinstance(stage_state, dict):
+                        old_head = stage_state.get("head")
                         for tracked_key in ("pr", *_PR_HEAD_KEYS):
                             stage_state.pop(tracked_key, None)
+                        if repaired is not None and halted_step == f"{stage_key}_ci":
+                            # Bind the exception to the observed PR and green replacement across deferred starts.
+                            stage_state.update(pr=repaired.number, head=repaired.head_sha.strip().lower(), red_ci_head=old_head)
                 if halted_step == "post_release_start" and isinstance(rel_state.get("post_release"), dict):
                     rel_state["post_release"].pop("started", None)
                 _save_state(resolved_state_dir, state)

@@ -77,6 +77,9 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      unverifiable rollup stops dispatch. The brief identifies pending CI and supplies the
      published wheel URL and digest. An incomplete first review can retry only once
      CI is green. Enqueue still requires a successful CI Gate.
+   - After a CI failure, a green replacement commit on the same PR gets its own
+     review. The previous approval cannot authorize enqueue. The saved `red_ci_head`
+     identifies the superseded run across retries. A recorded rejection still stops the release.
    - Waits while an exact-head review task is spawning or running. A finding-free reply
      with `overall.review_complete: false` publishes no verdict. One retry can run on the
      same green head. A second incomplete attempt stops advancement.

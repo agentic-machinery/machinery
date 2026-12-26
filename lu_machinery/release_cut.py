@@ -1137,7 +1137,9 @@ def _render_release_review_brief(
         security_line = ""
     ci_evidence = (
         f"- CI Gate: pending or incomplete at `{head_sha}`. Review and CI run in parallel. "
-        "Withhold approval if a material check is still needed. Enqueue requires green CI.\n"
+        "Withhold approval if a material check is still needed. If pending CI is the only evidence gap, "
+        'return `overall.correctness: "uncertain"`, `overall.review_complete: false` (JSON false) and '
+        "`findings: []`. Enqueue requires green CI.\n"
         if ci_pending else
         f"- CI Gate: SUCCESS at `{head_sha}`. {ci_run}No CI checks failed or remain pending.\n"
     )

@@ -4151,6 +4151,9 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     if pending:
         assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" not in brief
         assert "CI Gate: pending" in brief
+        # The recorder treats omitted review_complete as a terminal BLOCKED verdict.
+        assert '`overall.correctness: "uncertain"`' in brief
+        assert "`overall.review_complete: false`" in brief and "`findings: []`" in brief
     else:
         assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" in brief
         assert "1208" in brief and "may still be running" not in brief

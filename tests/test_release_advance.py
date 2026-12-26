@@ -3121,7 +3121,8 @@ def _red_adoption_stop(root: Path) -> tuple[ReplayPorts, tuple[str, str]]:
 
 
 @pytest.mark.parametrize("stage", ["adopt", "post_release"])
-def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Path, stage: str) -> None:
+@pytest.mark.parametrize("early", ["none", "running", "done", "approved", "late_rejection"])
+def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Path, stage: str, early: str) -> None:
     """Defect class (#3357): a repaired release pull request waits for a person to type ``advance --resume``."""
     ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
     post, new_head = stage == "post_release", "b" * 40
@@ -3132,8 +3133,24 @@ def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Pa
         ((MACHINERY_REPO, 2904), post_key, REL_134_POST_HEAD) if post
         else ((PRODUCT_REPO, 14041), adopt_key, REL_134_ADOPT_HEAD)
     )
-    ports.qstatus[pr_key], ports.rollups[pr_key] = _qstatus(head), _failing_rollup(head)
-    assert _advance_after(ports, tmp_path, 0).step == f"{stage}_ci"
+    ports.qstatus[pr_key], ports.rollups[pr_key] = _qstatus(head), _pending_rollup(head)
+    if early != "none":
+        assert _advance_after(ports, tmp_path, 0).step == f"{stage}_dispatch_review"
+        ports.runs[(*pr_key, list_key[1])] = [_write_review_task(
+            ports.task_root, task_id="early", repository=pr_key[0], pr_number=pr_key[1], branch=list_key[1],
+            head=head, status="running" if early in {"running", "late_rejection"} else "done",
+        )]
+        if early == "approved":
+            ports.comments[pr_key] = [_approved_comment(sha=head, task="early")]
+        elif early == "done":
+            assert _advance_after(ports, tmp_path, 1).step == f"{stage}_record_review"
+    ports.rollups[pr_key] = _failing_rollup(head)
+    assert _advance_after(ports, tmp_path, 2).step == f"{stage}_ci"
+    if early == "done":
+        ports.comments.clear()  # The old run is visible but its comment is not.
+    if early == "late_rejection":
+        ports.comments[pr_key] = [_approved_comment(sha=head, task="early", verdict="CHANGES_REQUESTED")]
+    ports.events.clear()
 
     ports.prs[list_key] = [dataclasses.replace(ports.prs[list_key][0], head_sha=new_head)]
     ports.qstatus[pr_key] = _qstatus(new_head)
@@ -3142,6 +3159,11 @@ def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Pa
         assert _advance_after(ports, tmp_path, 5).status == "stopped"
     ports.rollups[pr_key] = _green_rollup(new_head)
     report = _advance_after(ports, tmp_path, 10)
+    if early == "late_rejection":
+        assert (report.status, report.step) == ("stopped", f"{stage}_review")
+        assert [event for event, _ in ports.events] == ["notify"]
+        return
+    assert [event for event, _ in ports.events] == ["dispatch_review"]
     assert (report.status, report.step) == ("advanced", f"{stage}_dispatch_review")
     assert len(ports.messages) == 1
 
