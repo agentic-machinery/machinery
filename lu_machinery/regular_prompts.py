@@ -1,10 +1,8 @@
 """The calendar of the regular prompts: which prompt runs when, with which model, and what came of it (#3729).
 
-The coordinator's starter, the alarm and the Monitor page read one file, ``batch_state/regular-prompts/calendar.json``.
-The entries of ``list`` start in their order, then the prompts with a date. A name is offered only while neither the
-task store (archive included) nor the page history (``prompt/<id>``) knows it. Nothing is reserved: the dispatcher
-creates a name only once (``dispatcher.store.create``), so no restart or repeated call starts it twice. What cannot be
-read is never "not started".
+The starter, the alarm and the Monitor page read one file, ``batch_state/regular-prompts/calendar.json``. A name is offered
+only while neither the task store (archive included) nor the page history (``prompt/<id>``) knows it. Nothing is reserved:
+the dispatcher creates a name only once (``dispatcher.store.create``). What cannot be read is never "not started".
 """
 
 from __future__ import annotations
@@ -17,6 +15,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +23,7 @@ from lu_machinery.api import page_history
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import store
 from lu_machinery.state_paths import batch_state_dir
+from lu_machinery.telemetry import emit
 
 SCHEMA_VERSION = "regular-prompts-calendar.v1"
 DIR_NAME = "regular-prompts"
@@ -99,8 +99,8 @@ def validate(document: Any) -> dict[str, Any]:
                 [(unit, count)] = prompt["every"].items()
                 _need(unit in {"days", "months"} and type(count) is int and 1 <= count <= _MAX_STEP, "every")
                 _need(_date(prompt["next"]).year < 2100, "next")
-                _need(bool(prompt["families"] and prompt["order"] and prompt["start"]) and set(prompt["families"]) <= set(document["models"]),
-                      "families, order or start")
+                _need(bool(prompt["families"] and prompt["order"] and prompt["start"]), "families, order or start")
+                _need(set(prompt["families"]) <= set(document["models"]), "families")
             _unique([run["run"] for run in prompt.get("runs", ())], _TASK)
             for run in prompt.get("runs", ()):
                 _need(run.keys() <= RUN_FIELDS, "a field nobody knows")
@@ -109,6 +109,8 @@ def validate(document: Any) -> dict[str, Any]:
                 _moment(run.get("written_at") or run["day"])
                 _need(run.get("worth") in {None, "high", "medium", "low", "none"}, "worth")
                 _unique(run.get("tasks", []), _TASK)
+        where = "after"  # prompts that wait for each other in a circle would never start; CycleError is a ValueError
+        TopologicalSorter({prompt["id"]: prompt.get("after", ()) for prompt in document["prompts"]}).prepare()
         where = "list"
         _unique([entry["task"] for entry in document["list"]], _TASK)
         for entry in document["list"]:
@@ -161,9 +163,8 @@ def change(batch_state: Path, prompt_id: str, values: Mapping[str, Any], *, why:
         if prompt is None:
             raise CalendarError("unknown_prompt", prompt_id)
         if run is None:
-            prompt.setdefault("agreed", []).append({
-                "at": now.isoformat(timespec="seconds"), "why": why,
-                "before": {name: prompt.get(name) for name in values}, "after": dict(values)})
+            prompt.setdefault("agreed", []).append({"at": now.isoformat(timespec="seconds"), "why": why, "after": dict(values),
+                                                    "before": {name: prompt.get(name) for name in values}})
             prompt.update(values)
         else:
             runs = prompt.setdefault("runs", [])
@@ -171,9 +172,10 @@ def change(batch_state: Path, prompt_id: str, values: Mapping[str, Any], *, why:
             if row is None:
                 runs.append(row := {"run": run, "day": run if _DAY.fullmatch(run) else now.date().isoformat()})
             row.update(values)
-            if any(str(values.get(name) or "").strip() for name in ("short", "text")):  # only words are a result
+            if not (words := {name for name in ("short", "text") if str(row.get(name) or "").strip()}):  # only words are a result
+                row.pop("written_at", None)
+            elif words & values.keys():
                 row["written_at"] = now.isoformat(timespec="seconds")
-        document["updated_at"] = now.isoformat(timespec="seconds")
         data = json.dumps(document, ensure_ascii=False, indent=1) + "\n"
         _checked(data.encode())  # what no reader could use is never written
         _write(batch_state / DIR_NAME / "calendar.json", data)
@@ -239,13 +241,17 @@ def facts(batch_state: Path, document: Mapping[str, Any], now: datetime, *, keep
             history = {str(row.get("task_id")): row for row in page_history.read(batch_state, page)["tasks"]}
             runs = {name: "-".join(match.groups()[:3]) for name in [*history, *stored] if (match := dated.fullmatch(name))} | runs
             for task, run in runs.items():
-                if (row := history.get(task)) is None:
-                    if (record := store.read(task, missing_ok=True, tasks_root=batch_state / "tasks")) is None:
-                        continue
-                    row = {**page_history.settled_row(record, match_kind="calendar"), "task_id": task, "status": str(record["status"])}
-                    if keep and not is_live(row):
-                        page_history.add(batch_state, page, {"tasks": [row]})
-                known[task] = {**row, "run": run}
+                row = history.get(task, {})
+                if row.get("model") in (None, "unknown"):  # not in the history yet, or without its model
+                    if (record := store.read(task, missing_ok=True, tasks_root=batch_state / "tasks")) and not row:
+                        row = {**page_history.task_row(record, match_kind="calendar", private=emit.record_visibility(record) != emit.PUBLIC),
+                               "task_id": task, "status": str(record["status"])}
+                        if keep and not is_live(row):
+                            page_history.add(batch_state, page, {"tasks": [row]})
+                    if record and row.get("model") in (None, "unknown"):
+                        row = {**row, "model": str(record.get("model") or "")}
+                if row:
+                    known[task] = {**row, "run": run}
             found[prompt["id"]] = known
         except (OSError, ValueError, RecursionError, LookupError, TypeError, AttributeError, page_history.HistoryError):
             unreadable.append(prompt["id"])

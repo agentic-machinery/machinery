@@ -362,12 +362,8 @@ def record_settled(record: Mapping[str, Any], batch_state: Path) -> None:
     """Add a settled task to the record of the page it names; a task without a page has none. May raise."""
     page = emit.page_reference(record.get("page"))
     if page is not None:
-        add(batch_state, page, {"tasks": [settled_row(record, match_kind="page_label")]})
-
-
-def settled_row(record: Mapping[str, Any], *, match_kind: str) -> dict[str, Any]:
-    """The row of a task from its dispatcher record, private unless the record is public."""
-    return task_row(record, match_kind=match_kind, private=emit.record_visibility(record) != emit.PUBLIC)
+        private = emit.record_visibility(record) != emit.PUBLIC
+        add(batch_state, page, {"tasks": [task_row(record, match_kind="page_label", private=private)]})
 
 
 # --- Messages -------------------------------------------------------------------------------------------------------
