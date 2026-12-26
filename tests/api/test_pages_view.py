@@ -264,3 +264,51 @@ for (const input of [{pages}, compact]) {
   assert.match(renderList(data, {...none, state:'decision', text:'extra'}), /add the page to the plan/);
 }
 """)
+
+
+def test_page_orders_never_claim_mail_or_unrelated_work_as_a_started_step(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const order = {action: 'redo', request_id: 'a'.repeat(32), step: 'write', task_id: 'page-123',
+  created_at: '2026-12-25T02:15:51Z', delivery: 'running'};
+const show = (tasks, changes = {}) => visible(renderPage({page: page('lesson-01', {
+  orders: [{...order, ...changes}], tasks})}));
+const task = {task_id: order.task_id, match_kind: 'page_label', started_at: '2026-12-25T03:00:00Z'};
+assert.match(show([{...task, task_id: 'other', status: 'running'}]), /Ordered[\s\S]*25 Dec 2026, 02:15 UTC/);
+assert.match(show([{...task, status: 'queued'}]), /Ordered/);
+assert.match(show([{...task, status: 'running'}]), /Running[\s\S]*03:00 UTC/);
+assert.match(show([{...task, status: 'done', finished_at: '2026-12-25T03:05:00Z'}]), /Finished[\s\S]*03:05 UTC/);
+assert.doesNotMatch(show([{...task, status: 'failed'}]), /Finished/);
+assert.match(show([], {stop: 'withdrawn'}), /Withdrawn/);
+assert.match(show([{...task, status: 'running'}], {stop: 'requested'}), /Stop requested/);
+const repair = {...order, action: 'repair', step: null, steps: ['sound']};
+const lesson = page('lesson-01', {orders: [repair]});
+assert.match(visible(renderStep(lesson.steps[1], lesson)), /Ordered[\s\S]*25 Dec 2026, 02:15 UTC/);
+assert.doesNotMatch(visible(renderStep(lesson.steps[0], lesson)), /Ordered/);
+""")
+
+
+def test_retry_after_a_lost_receipt_must_not_reuse_a_withdrawn_order(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const storage = new Map(), sent = [];
+globalThis.crypto ??= require('node:crypto').webcrypto;
+const cancel = {}, send = {}, note = {value: ''}, alert = {};
+const dialog = {querySelectorAll: () => [cancel, send], querySelector: s => s === 'textarea' ? note : alert,
+  showModal() { this.open = true; }, close() { this.open = false; }};
+globalThis.document = {getElementById: () => dialog};
+Object.defineProperty(globalThis, 'sessionStorage', {value: {
+  getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)
+}});
+globalThis.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); throw new Error('answer lost'); };
+const open = orders => confirmRequest(page('lesson-01', {orders}), {dataset: {action:'redo', key:'write'}}, () => {});
+open([]);
+assert.equal(sent.length, 0);
+await send.onclick({});
+await send.onclick({});
+assert.equal(sent.length, 2);
+assert.equal(sent[0].request_id, sent[1].request_id);
+cancel.onclick();
+// After reloading, the receipt confirms that the first order was withdrawn.
+open([{...sent[0], stop: 'withdrawn'}]);
+await send.onclick({});
+assert.notEqual(sent[2].request_id, sent[0].request_id);
+""")

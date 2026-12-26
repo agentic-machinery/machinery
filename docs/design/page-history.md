@@ -1,8 +1,8 @@
 # Page history
 
 The Monitor page `/pages`, "How each page was made", shows every lesson, life and history lesson with the
-steps of its making: what is planned, what really happened, the difference and what comes next. It only
-reads. Card: agentic-machinery/machinery#2805.
+steps of its making: what is planned, what really happened, the difference and what comes next. A reader can ask the coordinator for work on one page.
+See agentic-machinery/machinery#2805.
 
 | Address | Shows |
 | --- | --- |
@@ -11,7 +11,7 @@ reads. Card: agentic-machinery/machinery#2805.
 | `/pages?view=steps` | The planned steps of each kind of page. |
 | `/pages?view=plan` | Where the plan, the files and the public site differ. |
 
-## The two calls
+## Workflow records
 
 - `GET /api/state/pages/v1` lists all pages. `?kind=` and `?missing=` filter it.
 - `GET /api/state/page/v1/{kind}/{slug}` gives one page with its orders, points and agent runs. It answers
@@ -28,3 +28,34 @@ actual state out from proofs. Nobody types it in.
 - The first view has no task names and no codes. They are under "Details".
 - A new step needs no change here: it shows the title from its step file. `STEP_NAMES` in
   `lu_machinery/api/dashboards/pages.html` only shortens names, and `REASONS` puts codes into plain words.
+
+
+## Requests on one page
+
+Choose **Do it again** beside a step, **Repair this page** for open work or **Report a fault**.
+Read the preview, add a note (required for a fault), then confirm or cancel. Escape closes the preview.
+The coordinator decides whether to start work. A request cannot publish, approve, accept an exception
+or record an owner reading.
+
+**Ordered** means Fleet Comms recorded the request at the time shown. The receipt is separate from the
+step's proof. Reading or acknowledging mail doesn't start a step. When taking the work, the coordinator
+checks the current plan and any withdrawal, then uses the task ID and page label in the message.
+Only that page-labelled task can show the request as running or finished. A failed task keeps its result.
+Completing a task does not replace the required workflow proof.
+
+**Stop** withdraws mail that nobody has claimed. Once the coordinator may have seen the request, Stop
+asks them to withdraw unstarted work or stop work safely. It never interrupts a task or undoes a change.
+
+### Request records
+
+- `GET /api/state/page-requests/v1/{kind}/{slug}` reads the page's Fleet receipts without message text.
+  Reloading the page sends nothing. The stored workflow and its evidence refresh independently.
+- `POST` to the same address accepts a JSON request with a random request ID. Retrying the same request
+  returns its receipt. Stop names the original ID. The separate Stop receipt links back to that request.
+  The limit is 20 new requests across all pages in a rolling hour, including Stop.
+- Both calls use the Monitor browser and local access checks. These cannot prove who sent a request.
+  The fixed recipient is `claude-cto`. The message identifies the sender as unverified and puts the
+  note in a JSON quotation. The note can contain up to 1,000 characters and grants no authority.
+- A missing or stale workflow prevents new work requests. Stop still works from the Fleet record.
+  Older snapshots without step eligibility cannot request those steps. If Fleet is unavailable the page
+  keeps its workflow and warns that it cannot confirm requests.
