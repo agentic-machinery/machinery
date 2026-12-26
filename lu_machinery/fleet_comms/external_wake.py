@@ -32,12 +32,12 @@ from lu_machinery.signals.notify import BOT_CONFIG_ENV, BOT_SCRIPT_ENV
 
 SETTINGS_ENV = "LU_FLEET_EXTERNAL_WAKE"
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-_BACKOFF = (5, 10, 20, 40, 60)
+_BACKOFF = (5, 10, 20, 40, 60)  # not-a-parameter: fixed per-recipient wake retry sequence (#2779)
 _REPLIES = ("accepted", "retryable", "auth_failed", "permanent_rejected")
 
 # Bound work per bot even if every queued delivery already has a receipt.
 # Use the delivery-order index and only look up message kind on a receipt miss.
-_PAGE = 1024
+_PAGE = 1024  # not-a-parameter: scan quantum measured against the 50 ms turn budget (#2779)
 _NEXT = """
     SELECT d.created_at, d.delivery_id,
            CASE WHEN (?, d.delivery_id) IN (SELECT namespace, idempotency_key FROM authority_idempotency)
@@ -89,7 +89,7 @@ def _wake(bot: str, did: str) -> str:
                 executable=interpreter, pass_fds=(script, config),
                 env={"PATH": str(interpreter.parent) + os.pathsep + os.defpath},
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=3, check=False,
+                timeout=3, check=False,  # not-a-parameter: reserve the rest of the ten-second turn for the peer
             )
     except (OSError, subprocess.SubprocessError):
         return "retryable"
