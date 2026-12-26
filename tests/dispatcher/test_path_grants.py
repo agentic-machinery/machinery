@@ -195,48 +195,12 @@ def test_live_owners_refuse(task, other, refusal):
     assert "other:" not in str(caught.value)
 
 
-@pytest.fixture
-def parsed_tasks(task, monkeypatch):
-    """Seed enough finished tasks for the index and count actual record parses."""
+def test_review_skips_unrelated_settled_tasks_without_losing_either_branch_or_id(task):
+    """A review reads every finished record or loses grants from one of the three author matches."""
     for i in range(task_record_store._TASK_INDEX_MIN_FILES):
         path = store.record_path(f"done-{i}")
         path.write_text(json.dumps({"task_id": path.stem, "status": "done"}))
         os.utime(path, (1, 1))
-    parsed = []
-    parse = store.parse_task_record
-
-    def counted(path, raw):
-        parsed.append(path.stem)
-        return parse(path, raw)
-
-    monkeypatch.setattr(store, "parse_task_record", counted)
-    return parsed
-
-
-def test_live_check_skips_settled_tasks_but_rechecks_changed_records(task, parsed_tasks):
-    """A full grant scan holds the lock for every old task, or a stale hit hides an owner or unreadable store."""
-    path_grants._check_live_owners(task, [PLAIN])
-    parsed_tasks.clear()
-    changed = store.record_path("done-0")
-    changed.write_text(json.dumps({**task, "task_id": changed.stem, "owned_paths": [PLAIN]}))
-    os.utime(changed, (1, 1))
-    with pytest.raises(path_grants.Refused, match="owned_by_another_live_task"):
-        path_grants._check_live_owners(task, [PLAIN])
-    warm_reads = parsed_tasks.copy()
-
-    for i, status in enumerate(("running", "done"), start=1):
-        damaged = store.record_path(f"done-{i}")
-        damaged.write_text(f'{{"task_id": "{damaged.stem}", "status": "{status}"')
-        with pytest.raises(path_grants.Refused, match="live_tasks_unreadable"):
-            path_grants._check_live_owners(task, [PLAIN])
-        damaged.unlink()
-    with patch("os.scandir", side_effect=PermissionError), pytest.raises(path_grants.Refused, match="live_tasks_unreadable"):
-        path_grants._check_live_owners(task, [PLAIN])
-    assert warm_reads == ["done-0", "worker"]
-
-
-def test_review_skips_unrelated_settled_tasks_without_losing_either_branch_or_id(task, parsed_tasks):
-    """A review reads every finished record or loses grants from one of the three author matches."""
     for name, fields in (("by-id", {}), ("by-publish", {"publish_branch": "topic"}),
                          ("by-worktree", {"worktree_branch": "topic"})):
         path = store.record_path(name)
@@ -245,10 +209,10 @@ def test_review_skips_unrelated_settled_tasks_without_losing_either_branch_or_id
                                         owned_path_grants=[grant], **fields)))
         os.utime(path, (1, 1))
     cold = path_grants.review_note("by-id", "topic", task["repo"])
-    parsed_tasks.clear()
-    assert path_grants.review_note("by-id", "topic", task["repo"]) == cold
+    with patch.object(store, "parse_task_record", wraps=store.parse_task_record) as parsed:
+        assert path_grants.review_note("by-id", "topic", task["repo"]) == cold
     assert all(f"task {name})" in cold for name in ("by-id", "by-publish", "by-worktree"))
-    assert parsed_tasks == ["by-id", "by-publish", "by-worktree", "worker"]
+    assert [call.args[0].stem for call in parsed.call_args_list] == ["by-id", "by-publish", "by-worktree", "worker"]
 
 
 def test_an_unreadable_task_record_refuses(task):

@@ -129,11 +129,8 @@ def _check_live_owners(record: dict, paths: list[str]) -> None:
     from lu_machinery.dispatcher import ownership, store
     from lu_machinery.guardrails.delegate_ownership import path_is_owned
 
-    # Keep tuple membership on parsed records: legacy status values need not be hashable.
-    active = tuple(store.ACTIVE)
     try:
-        live = store.list_tasks(strict=True, match_index=lambda row: row.status in active,
-                                match_record=lambda other: other.get("status") in active)
+        live = store.list_tasks(strict=True, match_record=lambda other: other.get("status") in tuple(store.ACTIVE))
     except (OSError, ValueError):
         raise Refused("live_tasks_unreadable") from None
     for other in live:
