@@ -265,7 +265,6 @@ def test_fresh_apply_reloads_containment_protection(inventory, monkeypatch, mode
 def test_shared_task_predicate_at_retention_boundaries(inventory, consumer, location, relationship):
     original = inventory.make()
     row = inventory.run()["rows"][0]
-    before = sweep.tree_fingerprint(original)
     quarantined = inventory.root / "holding" / original.name
     quarantined.parent.mkdir()
     original.rename(quarantined)
@@ -274,7 +273,7 @@ def test_shared_task_predicate_at_retention_boundaries(inventory, consumer, loca
         "task_id": "running", "status": "running", "cwd": str(reference),
     }))
     if consumer == "post_rename":
-        reason = sweep.quarantined_problem(quarantined, original, row, before, inventory.tasks)
+        reason = sweep.quarantined_task_problem(quarantined, original, row, inventory.tasks)
         assert reason == "quarantine_task_reference"
     else:
         entry = SimpleNamespace(original=original, location=quarantined)
@@ -710,14 +709,14 @@ def test_foreign_ownership_is_preserved(inventory, monkeypatch):
 
 def test_tree_read_error_is_unknown(inventory, monkeypatch):
     path = inventory.make()
-    original = Path.iterdir
+    original = os.listdir
 
-    def unreadable(self):
-        if self == path:
+    def unreadable(directory):
+        if directory == str(path):
             raise PermissionError("fixture")
-        return original(self)
+        return original(directory)
 
-    monkeypatch.setattr(Path, "iterdir", unreadable)
+    monkeypatch.setattr(sweep.os, "listdir", unreadable)
     assert sweep.tree_facts(path)[3] == "tree_unknown"
 
 
