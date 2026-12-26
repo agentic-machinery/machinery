@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import subprocess
-from datetime import UTC, datetime
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -38,9 +39,11 @@ class Site:
         self.pulls = {}
         self.texts = {}
         self.built, self.starts, self.outcomes, self.args = [], [], {}, {}
-        self.asked, self.comments = [], []
+        self.asked, self.comments, self.said, self.committed, self.born = [], [], [], {}, {}
+        self.clock = datetime.now(UTC) - timedelta(hours=1)
         self.diff = {"status": "ahead", "files": [{"filename": "site/src/data/bio/entries/example/entry.json"}]}
         monkeypatch.setattr(work, "prepare", self.prepare)
+        monkeypatch.setattr(work, "make_records", self.make_records)
         monkeypatch.setattr(work, "_PAUSE_S", 0.01)
         monkeypatch.setattr(work.Work, "launch", lambda _, *args: self.launch(*args))
         monkeypatch.setattr(work.Work, "publish", lambda _, args: self.comments.append(Path(args[args.index("--body-file") + 1]).read_text()))
@@ -69,9 +72,11 @@ class Site:
                     for n, p in self.pulls.items()]
         if name.startswith("compare/"):
             return self.diff
+        if name.startswith("contents/"):
+            return {"sha": blob} if (blob := self.committed.get(name.removeprefix("contents/"))) else None
         if name.startswith("issues/"):
             return [{"body": body.replace("\n", "\r\n"), "html_url": f"https://github.com/{proof.SITE}/pull/7#issuecomment-{n}",
-                     "created_at": life._isoformat_z(), "author_association": "OWNER"} for n, body in enumerate(self.comments, 1)]
+                     "created_at": self.born.setdefault(n, (self.clock + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")), "author_association": "OWNER"} for n, body in enumerate(self.comments, 1)]
         pull = self.pulls[int(name.split("/")[1])]
         if name.endswith("/files"):
             return [{"filename": f, "status": "modified"} for f in pull["files"]]
@@ -97,7 +102,18 @@ class Site:
         (out / "packet.json").write_text(json.dumps({
             "head": head, "agents": next(p for p in self.pulls.values() if p["head"] == head)["agents"],
             "fingerprint": self.answer(head)["fingerprint"], "plan_sha256": PLAN, "tutor_sha256": TUTOR, "parts": parts,
-            "sentences": text["ids"], "open": text["open"], "whole": text["whole"], "writers": text["writers"]}))
+            "sentences": text["ids"], "open": text["open"], "whole": text["whole"], "writers": text["writers"], "wrote": ["gemini-4-hydrogen"]}))
+
+    def make_records(self, root, page, number, head, tutor, out, said):
+        self.said.append(said)
+        out.mkdir(parents=True)
+        path = f"plans/teacher-reads/{page}.json"
+        (out / "teacher.json").write_text(json.dumps(said))
+        (out / "files.json").write_text(json.dumps({"teacher.json": {"path": path, "blob": self.blob(out / "teacher.json")}}))
+
+    @staticmethod
+    def blob(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
 
     def answer(self, head):
         print_ = self.texts[head].get("fingerprint", hashlib.sha256(head.encode()).hexdigest())
@@ -113,7 +129,7 @@ class Site:
         (self.tasks / f"{task_id}.prompt").write_bytes(prompt)
         self.write(task_id, status="running", page=args[args.index("--page") + 1], repo="public", pid=os.getpid(),
                    model=MODELS[args[args.index("--family") + 1]], prompt_sha256=hashlib.sha256(prompt).hexdigest(),
-                   started_at=life._isoformat_z(), run_nonce=hashlib.md5(task_id.encode(), usedforsecurity=False).hexdigest())
+                   started_at=self.clock.isoformat(), run_nonce=hashlib.md5(task_id.encode(), usedforsecurity=False).hexdigest())
         return "started"
 
     def write(self, task_id, **fields):
@@ -127,7 +143,8 @@ class Site:
         return task_id.split("-", 4)[4]
 
     def finish(self, *parts, status="done", reply=None):
-        """The named runs, or all, end with a complete answer in the right form."""
+        """The named runs, or all, end with a complete answer in the right form, a minute after those before them."""
+        self.clock += timedelta(minutes=1)
         for task_id in self.starts:
             record = json.loads((self.tasks / f"{task_id}.json").read_text())
             if record["status"] != "running" or (parts and self.part(task_id) not in parts):
@@ -136,9 +153,12 @@ class Site:
             ids = proof.ORDER_SENTENCE.findall(prompt)
             if reply is None and self.part(task_id).startswith("final"):
                 reply = self.verdict(prompt)
+            if self.part(task_id).startswith("records") and status == "done":
+                place = self.args[task_id][self.args[task_id].index("--path") + 1]
+                self.committed[place] = self.blob(self.tasks / f"{task_id}.inputs/teacher.json")
             text = reply if reply is not None else "\n".join(json.dumps({"id": i, "verdict": "ok"}) for i in ids) or prompt.splitlines()[-1]
             (self.tasks / f"{task_id}.result").write_text(text)
-            self.write(task_id, status=status, finished_at=life._isoformat_z(), duration_s=5, worktree_disposition="removed",
+            self.write(task_id, status=status, finished_at=self.clock.isoformat(), duration_s=5, worktree_disposition="removed",
                        result_sha256=hashlib.sha256(text.encode()).hexdigest())
 
     @staticmethod
@@ -156,12 +176,12 @@ class Site:
         return next(r for r in history.read(self.batch, page)["runner"] if r["request_id"] == f"pr-{number}")
 
     def parts(self, *, final=False):
-        """What was started, the last reading only on request."""
-        return sorted(p for p in map(self.part, self.starts) if p.startswith("final") == final)
+        """What was started without the commits of the records, the last reading only on request."""
+        return sorted(p for p in map(self.part, self.starts) if p.startswith("final") == final and not p.startswith("records"))
 
     def complete(self):
         """Every start ends well until nothing more begins."""
-        for _ in range(4):
+        for _ in range(5):
             self.run()
             self.finish()
         self.run()
@@ -184,7 +204,7 @@ def test_every_ready_reading_of_a_text_starts_in_one_run_and_only_once(site):
     site.complete()
     assert site.parts() == ALL and site.built == ["1"]
     assert (site.entry()["state"], site.entry()["reason"]) == ("done", work.FINISHED)
-    assert sum(a["duration_s"] for a in site.entry()["attempts"]) == 30
+    assert sum(a["duration_s"] for a in site.entry()["attempts"]) == 35
 
 
 def test_publication_check_finds_the_runs_that_were_started_here(site):
@@ -300,12 +320,12 @@ def test_last_reading_waits_for_all_others_and_its_approval_satisfies_the_public
     site.complete()
     site.complete()
     assert site.parts(final=True) == ["final-1"] and len(site.comments) == 1
-    args = site.args[site.starts[-1]]
+    args = next(site.args[t] for t in site.starts if site.part(t) == "final-1")
     assert "--review" in args and args[args.index("--pinned-head") + 1] == "1" * 40
     site.asked.clear()
     site.run()
     assert len(site.asked) == 1, "a finished page costs one call"
-    last = site.entry()["attempts"][-1]
+    last = site.entry()["attempts"][-2]
     comment = {**site.get("issues/7/comments")[0], "html_url": last["comment"], "created_at": life._isoformat_z()}
     record = {"fingerprint": last["fingerprint"], "verdicts": {"final_read": last["comment"]}, "reviewer": MODELS["gpt"],
               "writer": MODELS["gemini"], "editor": MODELS["gemini"], "step_timestamps": {"final_read": comment["created_at"]}}
@@ -322,7 +342,7 @@ def test_approval_that_was_posted_before_a_restart_is_not_posted_again(site):
     final, = [t for t in site.starts if site.part(t) == "final-1"]
     site.comments.append((site.tasks / f"{final}.result").read_text())
     site.run()
-    assert len(site.comments) == 1 and site.entry()["attempts"][-1]["comment"].endswith("-1")
+    assert len(site.comments) == 1 and next(a for a in site.entry()["attempts"] if a["task_id"] == final)["comment"].endswith("-1")
 
 
 def test_comment_that_does_not_appear_is_sent_once_in_a_run_and_looked_for_again(site, monkeypatch):
@@ -398,6 +418,126 @@ def test_last_answer_in_a_wrong_form_is_neither_posted_nor_read_again(site, chan
     assert not site.comments and site.parts(final=True) == ["final-1"] and "tool needs a repair" in site.entry()["reason"]
 
 
+def settled_page(site):
+    """A page whose readers found something in its first version, until its records are made."""
+    found(site)
+    site.push(head="2", parts={"1": ["one again"], "2": ["two"]}, ids=[*IDS[:1], "f" * 8, *IDS[2:]], open=["f" * 8])
+    for _ in range(4):
+        site.run()
+        site.finish()
+    site.run()
+    return site.said[-1]
+
+
+def test_records_hold_every_answer_in_the_form_that_the_publication_check_accepts(site):
+    """Defect class: records that lose, reorder or change what a reader said, so that no run proves the page."""
+    said = settled_page(site)
+    teacher = said["teacher"]
+    record = {"page": PUBLIC, "fingerprint": teacher["fingerprint"], "before_fingerprint": teacher["before"][0], "model": "gemini-4-neon",
+              "plan_sha256": PLAN, "tutor_sha256": TUTOR, "response": teacher["answers"], "must": teacher["must"], "must_count": 1,
+              "response_sha256": hashlib.sha256(teacher["answers"].encode()).hexdigest(), "step_timestamps": teacher["times"],
+              "verdicts": {"final_read": teacher["comment"]}, **{k: teacher[k] for k in ("writer", "editor", "reviewer")}}
+    runs = proof.Runs(site.batch, PUBLIC)
+    steps = [*proof.readings(PUBLIC, record, runs, {"teacher_read": {}, "teacher_reread": {}}),
+             proof.review(PUBLIC, "final_read", record, runs, lambda _: site.get("issues/7/comments")[0])]
+    assert len(steps) == 6 and not any(step.code for step in steps), steps
+    assert teacher["must"][0]["status"] == "repaired" and teacher["must"][0]["proof"] == "Note 4"
+    assert [(c["checker"], len(c["answer"].splitlines())) for c in said["comparisons"]] == [
+        ("gpt-6.2-sol", len(IDS)), ("claude-opus-5-6", len(IDS)), ("gpt-6.2-sol", 1)]
+    assert said["reasons"] == {"Other year": "Note 4"}
+    times = teacher["times"]
+    assert times["teacher_read"] < times["teacher_repairs"] < times["teacher_reread"] < times["final_read"] and times["source_check"] == times["teacher_reread"]
+    assert said["comparisons"][0]["head"] == "1" * 40 and said["comparisons"][2]["head"] == "2" * 40
+
+
+@pytest.mark.parametrize("writer, family, way", [("codex/one", "gpt", ["--effort", "medium"]), ("agy/one", "gemini", ["--mechanical"])])
+def test_records_are_committed_once_by_a_company_that_wrote_the_page(site, writer, family, way):
+    """Defect class: a commit by the last reader's company, which may then no longer review the pull request, or by a model
+    that may not touch Ukrainian text."""
+    site.push(agents=[writer], whole=["gemini", "claude"], open=[])
+    site.complete()
+    task, = [t for t in site.starts if site.part(t).startswith("records")]
+    args = site.args[task]
+    assert args[args.index("--family") + 1:][:1 + len(way)] == [family, *way] and "--ukrainian" not in args
+    assert site.entry()["reason"] == work.FINISHED and len(site.said) == 1
+    assert "private words" not in (site.tasks / f"{task}.prompt").read_text()
+
+
+def test_commit_that_differs_from_the_records_stops_the_page(site):
+    """Defect class: a record that the committing model corrected on its way."""
+    for _ in range(3):
+        site.run()
+        site.finish()
+    assert site.committed
+    site.committed = dict.fromkeys(site.committed, "other")
+    site.run()
+    assert "as it was made" in site.entry()["reason"] and site.entry()["state"] == "stopped"
+
+
+def test_comparison_goes_into_the_records_only_once(site):
+    """Defect class: the same comparison recorded twice, for which the publication check then looks for a second run."""
+    site.complete()
+    site.push(head="2", parts={"1": ["one again"], "2": ["two"]}, ids=[*IDS[:-1], "f" * 8], open=["f" * 8], whole=["gpt", "claude"])
+    site.complete()
+    assert [len(said["comparisons"]) for said in site.said] == [2, 1] and site.entry()["reason"] == work.FINISHED
+
+
+def test_records_that_the_site_refuses_are_made_twice_and_then_need_a_decision(site, monkeypatch):
+    """Defect class: a refused record that is made again every minute, or readings paid again for its form."""
+    calls = []
+
+    def refuse(*_args):
+        calls.append(1)
+        raise work.BuildError("python teacher_read ended with 1", "MUST #1 has no change")
+
+    monkeypatch.setattr(work, "make_records", refuse)
+    site.complete()
+    site.run()
+    assert len(calls) == 2 and "records could not be made" in site.entry()["reason"] and site.entry()["state"] == "stopped"
+    assert "MUST #1" in (site.batch / "page-history/packets/life-example/last-failure.log").read_text() and site.parts() == ALL
+
+
+def test_record_gets_the_day_of_the_reading_and_the_reason_of_every_open_fault(tmp_path, monkeypatch):
+    """Defect class: a comparison that no run proves because of its day, or a declined point that stays open for ever."""
+    tree = tmp_path / "work/tree"
+    sources, teachers = (tree / path.format(PUBLIC) for path in (work.SOURCES, work.TEACHERS))
+    for file in (sources, teachers):
+        file.parent.mkdir(parents=True)
+    old = {"checker": "a", "date": "2026-12-01", "faults": [{"why": "Old", "settled": "corrected"}]}
+    sources.write_text(json.dumps({"checks": [old]}))
+    (tree / work.RECORDS[2]).write_text("{}")
+    calls = []
+
+    def run(args, cwd, env):
+        args = [str(a) for a in args]
+        calls.append((args, env))
+        if "--checker" in args:
+            checks = json.loads(sources.read_text())["checks"]
+            sources.write_text(json.dumps({"checks": [*checks, {"checker": args[args.index("--checker") + 1], "date": "today", "faults": [
+                {"why": "Gone", "settled": "corrected"}, {"why": "Still there"}]}]}))
+        if "teacher_read" in args[2]:
+            teachers.write_text("{}")
+        return "blob\n"
+
+    @contextmanager
+    def built(*_args):
+        yield tree, tmp_path / "dist", {"HOME": "bare"}
+
+    monkeypatch.setattr(work, "_run", run)
+    monkeypatch.setattr(work, "built", built)
+    said = {"comparisons": [{"answer": "{}", "checker": name, "head": "1" * 40, "wrote": ["x"], "day": f"2026-12-2{n}"} for n, name in enumerate("bc")],
+            "reasons": {"Still there": "Note 4"},
+            "teacher": {"fingerprint": "f", "answers": "{}\n", "must": [], "could": 0, "before": [], "texts": [], "about_plan": [], "comment": "url",
+                        "times": {"teacher_read": "t"}, "writer": "w", "editor": "e", "reviewer": "r"}}
+    work.make_records(tmp_path, PUBLIC, 7, "2" * 40, tmp_path / "tutor.md", tmp_path / "packets/records-x", said)
+    assert [c["date"] for c in json.loads(sources.read_text())["checks"]] == ["2026-12-01", "2026-12-20", "2026-12-21"]
+    keep = next(args for args, _ in calls if "--keep" in args)
+    assert sorted(keep[n + 1] for n, arg in enumerate(keep) if arg == "--keep") == ["2.2=Note 4", "3.2=Note 4"]
+    files = json.loads((tmp_path / "packets/records-x/files.json").read_text())
+    assert sorted(f["path"] for f in files.values()) == sorted(path.format(PUBLIC) for path in (work.SOURCES, work.TEACHERS))
+    assert not any("GH_TOKEN" in env for _, env in calls)
+
+
 @pytest.mark.parametrize("writers, family", [(["codex/one"], "gpt"), (["claude/one"], "claude"), (["codex/one", "claude/two"], "claude"),
                                              (["agy/one"], "claude")])
 def test_repair_goes_to_a_company_that_wrote_the_page_but_never_to_the_teacher(site, writers, family):
@@ -416,7 +556,7 @@ def test_page_that_the_teacher_wrote_costs_no_reading_before_a_decision(site):
     site.push(agents=["agy/neon-writer"])
     site.run()
     assert not site.starts and "no teacher's reading by an author" in site.entry()["reason"]
-    site.list({"page": "bio/example", "writers": ["gemini"]})
+    site.list({"page": "bio/example", "writers": ["gemini-4-hydrogen"]})
     site.run()
     assert site.starts
 
@@ -595,8 +735,8 @@ def test_author_whose_company_is_not_known_is_never_passed_over(site, agent):
     site.push(agents=[agent])
     (site.tasks / "unknown-one.json").unlink(missing_ok=True)
     site.run()
-    assert not site.starts and "not known which company" in site.entry()["reason"]
-    site.list({"page": "bio/example", "writers": ["gpt"]})
+    assert not site.starts and "not known which model" in site.entry()["reason"]
+    site.list({"page": "bio/example", "writers": ["gpt-6.2-sol"]})
     site.run()
     assert [p for p in site.parts() if p[0] in "gc"] == ["claude-1", "gemini-1"]
 
@@ -804,7 +944,8 @@ def test_only_a_new_head_is_read_again_from_github(site):
     assert [e.split("?")[0] for e in site.asked] == ["pulls"]
 
 
-@pytest.mark.parametrize("pages", ["bio/example", {"page": "bio/example", "order": "yes"}, {"page": "a1/lesson-02"}, {"page": "bio/example", "publish": True}])
+@pytest.mark.parametrize("pages", ["bio/example", {"page": "bio/example", "order": "yes"}, {"page": "a1/lesson-02"}, {"page": "bio/example", "publish": True},
+                                   {"page": "bio/example", "writers": ["gpt"]}])
 def test_list_that_is_not_understood_starts_nothing(site, pages):
     """Defect class: a typing fault in the list read as permission."""
     (site.batch / work.LIST).write_text(json.dumps({"pages": pages if isinstance(pages, str) else [pages]}))
