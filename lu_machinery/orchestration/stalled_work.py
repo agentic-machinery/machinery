@@ -13,7 +13,7 @@ import math
 import os
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,7 +39,12 @@ from lu_machinery.orchestration.fleet_repos import (
 )
 from lu_machinery.orchestration.fleet_taxonomy import load_fleet_taxonomy
 from lu_machinery.orchestration.integration_sweep import GitHubAdapter, SweepError, lookup_verdict
-from lu_machinery.orchestration.task_record_store import iter_task_records, read_task_record
+from lu_machinery.orchestration.task_record_store import (
+    TaskInventory,
+    iter_indexed_task_records,
+    iter_task_records,
+    read_task_record,
+)
 from lu_machinery.orchestration.validate_fleet_taxonomy import (
     load_validated_assignments,
     validate_area_assignments_parity,
@@ -184,8 +189,26 @@ def abandoned(record: dict[str, Any]) -> bool:
     )
 
 
-def load_records(tasks: Path, now: datetime) -> tuple[list[stale.Candidate], list[str]]:
-    records, errors = [], []
+def _records(
+    tasks: Path, errors: list[str], turn_ids: set[str] | None,
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    if turn_ids is not None:
+        # A skipped hot record still shadows its archived namesake, even if damaged or too old.
+        def shadowed(path: Path) -> bool:
+            return path.parent != tasks and (tasks / path.name).is_file()
+
+        def damaged(path: Path, exc: OSError | ValueError) -> None:
+            if not shadowed(path):
+                errors.append(f"task record {path.name}: {type(exc).__name__}")
+
+        for path, indexed in iter_indexed_task_records(
+            tasks, include_archive=True, strict=False, inventory=TaskInventory(damaged),
+            match_index=lambda row: row.task_id in turn_ids,
+        ):
+            if not shadowed(path):
+                yield path, indexed
+        return
+
     seen = set()
     for path in iter_task_records(tasks, include_archive=True):
         # Hot slots win even when malformed or excluded by the lookback filter.
@@ -194,13 +217,25 @@ def load_records(tasks: Path, now: datetime) -> tuple[list[stale.Candidate], lis
         seen.add(path.name)
         try:
             record = read_task_record(path)
-            if record is None:
-                continue
-            if not isinstance(record, dict):
-                raise ValueError("not an object")
+        except (OSError, ValueError) as exc:
+            errors.append(f"task record {path.name}: {type(exc).__name__}")
+            continue
+        if record is not None:
+            yield path, record
+
+
+def load_records(
+    tasks: Path, now: datetime, *, turn_ids: set[str] | None = None,
+) -> tuple[list[stale.Candidate], list[str]]:
+    records: list[stale.Candidate] = []
+    errors: list[str] = []
+    for path, record in _records(tasks, errors, turn_ids):
+        try:
             status = record.get("status")
             if status is not None and not isinstance(status, str):
                 raise ValueError("malformed status")
+            if turn_ids is not None and (record.get("task_id") or path.stem) not in turn_ids:
+                continue
             stat = path.stat()
         except (OSError, ValueError) as exc:
             errors.append(f"task record {path.name}: {type(exc).__name__}")
@@ -327,16 +362,7 @@ def _record_turn_lease_digest(record: Mapping[str, Any]) -> str | None:
         return None
 
 
-def _held_turn_lease_rows(
-    candidates: list[stale.Candidate],
-    streams: list[dict[str, Any]],
-    *,
-    now: datetime,
-    errors: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Surface held dispatch-turn leases whose turn record is terminal, overdue, or missing (DRIVERS-1122)."""
-    by_task = {c.task_id: c for c in candidates}
-    found: list[dict[str, Any]] = []
+def _held_turns(streams: list[dict[str, Any]]) -> Iterator[tuple[str, dict[str, Any], Any]]:
     for entry in streams:
         stream_id = entry.get("stream_id")
         lease = entry.get("lease")
@@ -348,7 +374,21 @@ def _held_turn_lease_rows(
         holder = lease.get("holder")
         if not isinstance(holder, dict) or holder.get("harness") != TURN_HOLDER_HARNESS:
             continue
-        task_id = holder.get("task_id")
+        yield stream_id, lease, holder.get("task_id")
+
+
+def _held_turn_lease_rows(
+    candidates: list[stale.Candidate],
+    streams: list[dict[str, Any]],
+    *,
+    now: datetime,
+    errors: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Surface held dispatch-turn leases whose turn record is terminal, overdue, or missing (DRIVERS-1122)."""
+    by_task = {c.task_id: c for c in candidates}
+    found: list[dict[str, Any]] = []
+    for stream_id, lease, task_id in _held_turns(streams):
+        state = lease["state"]
         # Monitor publishes the exact envelope only as its digest; the turn record keeps the envelope it claimed.
         digest = lease.get("lease_digest")
         lease_digest = digest if isinstance(digest, str) and digest else None
@@ -875,16 +915,19 @@ def route(report: dict[str, Any], *, cycle: int, service: AuthorityService) -> l
 
 def _run_held_turn_leases_only(args, *, now: datetime) -> dict[str, Any]:
     """Check and optionally route Monitor held dispatch-turn leases without making GitHub calls."""
-    candidates, errors = load_records(args.tasks_dir, now)
-    rows: list[dict[str, Any]] = []
+    streams: list[dict[str, Any]] = []
+    monitor_error = None
     try:
         streams = _fetch_remote_streams()
     except RemoteUnreachableError as exc:
-        errors.append(f"monitor: turn lease state unavailable ({exc.reason_code})")
+        monitor_error = f"monitor: turn lease state unavailable ({exc.reason_code})"
     except (RemoteSupervisorError, RuntimeError, OSError, ValueError) as exc:
-        errors.append(f"monitor: turn lease state unavailable ({type(exc).__name__})")
-    else:
-        rows.extend(_held_turn_lease_rows(candidates, streams, now=now, errors=errors))
+        monitor_error = f"monitor: turn lease state unavailable ({type(exc).__name__})"
+    ids = {tid for _, _, tid in _held_turns(streams) if isinstance(tid, str) and tid}
+    candidates, errors = load_records(args.tasks_dir, now, turn_ids=ids)
+    if monitor_error:
+        errors.append(monitor_error)
+    rows = _held_turn_lease_rows(candidates, streams, now=now, errors=errors)
     rows.sort(key=lambda row: (row["lane"], row["task_id"], row["kind"]))
     report: dict[str, Any] = {
         "skipped": "github_rate_limited",

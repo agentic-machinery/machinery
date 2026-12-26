@@ -536,3 +536,51 @@ def test_reconcile_sweep_runs_git_children_without_optional_locks(
     expected = prior or "0"
     assert seen == {"settle": expected, "observe": expected}
     assert os.environ.get("GIT_OPTIONAL_LOCKS") == prior
+
+
+def test_sweep_skips_settled_reads_but_sees_new_and_changed_workers(tmp_path, monkeypatch):
+    from lu_machinery.orchestration import task_record_store as store
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    ledger = OwnershipLedger(tmp_path / "claims.sqlite3", task_state_dir=tasks)
+
+    def write(name, status):
+        path = tasks / f"{name}.json"
+        path.write_text(json.dumps({"task_id": name, "status": status, "pid": 999_999_999}))
+        os.utime(path, (1, 1))
+
+    for i in range(store._TASK_INDEX_MIN_FILES):
+        write(f"settled-{i}", "done")
+    write("changed", "done")
+    write("first", "running")
+    write("later", "done")
+    cold = reconcile_sweep.run_reconcile_sweep(task_dir=tasks, ledger=ledger, apply=True)
+    assert cold.zombie_tasks == ["first"]
+
+    write("changed", "spawning")
+    write("new", "running")
+    (tasks / "damaged.json").write_text("{")
+    (tasks / "legacy.json").write_text('{"agent":"codex","status":"running","pid":null}')
+    (tasks / "unknown.json").write_text('{"schema_version":2,"task_id":"unknown","status":"spawning"}')
+
+    def check_worker(record):
+        if record["task_id"] == "first":
+            write("later", "running")
+        return False
+
+    monkeypatch.setattr(reconcile_sweep, "worker_liveness", check_worker)
+    reads = []
+    original = store._read_regular_with_stat
+
+    def counted(path, *args, **kwargs):
+        reads.append(path.stem)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_read_regular_with_stat", counted)
+    report = reconcile_sweep.run_reconcile_sweep(task_dir=tasks, ledger=ledger)
+    assert report.scanned_tasks == cold.scanned_tasks + 4
+    assert report.zombie_tasks == ["changed", "first", "later", "new"]
+    assert report.unparseable_tasks == ["damaged", "legacy"]
+    assert report.unknown_tasks == ["unknown"]
+    assert reads == ["changed", "damaged", "first", "later", "legacy", "new", "unknown"]

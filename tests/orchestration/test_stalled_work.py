@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import subprocess
 import urllib.error
 import urllib.request
@@ -1345,3 +1346,44 @@ def test_stalled_work_caches_identity_once_per_scan_and_bounds_missing_or_far_re
     assert mod._rate_limit_backoff_until(None, now=NOW) == now_ts + mod.RATE_LIMIT_DEFAULT_BACKOFF_SECONDS
     assert mod._rate_limit_backoff_until(now_ts - 10, now=NOW) == now_ts + mod.RATE_LIMIT_DEFAULT_BACKOFF_SECONDS
     assert mod._rate_limit_backoff_until(now_ts + 999_999, now=NOW) == now_ts + mod.RATE_LIMIT_MAX_BACKOFF_SECONDS
+
+
+def test_backoff_skips_unrelated_settled_reads_without_losing_held_turn_errors(host, monkeypatch):
+    from lu_machinery.orchestration import task_record_store as store
+
+    archive = host.tasks / "archive"
+    archive.mkdir()
+    for i in range(store._TASK_INDEX_MIN_FILES):
+        for folder in (host.tasks, archive):
+            path = folder / f"{folder.name}-{i}.json"
+            path.write_text(json.dumps({"task_id": path.stem, "status": "done"}))
+            os.utime(path, (1, 1))
+    host.record("held", status="done").rename(archive / "held.json")
+    host.record("broken", status="done").rename(archive / "broken.json")
+    (host.tasks / "broken.json").write_text("{")
+    host.record("old", status="done", finished_at=(NOW - timedelta(days=30)).isoformat())
+    streams = [
+        {"stream_id": task, "lease": {"state": "expired",
+                                      "holder": {"harness": mod.TURN_HOLDER_HARNESS, "task_id": task}}}
+        for task in ("held", "broken", "old", "missing")
+    ]
+    args = argparse.Namespace(tasks_dir=host.tasks, route=False)
+    monkeypatch.setattr(mod, "_fetch_remote_streams", lambda: streams)
+    list(store.iter_indexed_task_records(host.tasks, include_archive=True, strict=False))
+    reads = []
+    original = store._read_regular_with_stat
+
+    def counted(path, *args, **kwargs):
+        reads.append(path.stem)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_read_regular_with_stat", counted)
+    report = mod._run_held_turn_leases_only(args, now=NOW)
+    assert report["errors"] == ["task record broken.json: JSONDecodeError"]
+    assert {row["task_id"]: row["reason"] for row in report["rows"]} == {
+        "held": "terminal_turn:done",
+        "broken": "missing_turn_record_expired",
+        "old": "missing_turn_record_expired",
+        "missing": "missing_turn_record_expired",
+    }
+    assert set(reads) == {"broken", "held", "old"}
