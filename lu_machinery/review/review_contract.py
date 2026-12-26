@@ -554,12 +554,18 @@ def validate_reviewer_payload(
     try:
         from jsonschema import Draft202012Validator
         from jsonschema.exceptions import SchemaError
+
+        from lu_machinery.common.schema_check import check_schema
     except ImportError as exc:  # pragma: no cover - venv always has jsonschema
         raise ContractError("jsonschema_unavailable", exit_code=EXIT_INVALID) from exc
 
     sch = schema if schema is not None else load_schema()
     try:
-        Draft202012Validator.check_schema(sch)
+        try:
+            check_schema(sch)
+        except SchemaError:
+            # The memoised check sorts the keys, which can change the error text. Raise the direct one.
+            Draft202012Validator.check_schema(sch)
     except SchemaError as exc:
         raise ContractError(
             f"schema_meta_invalid:{exc.message}",
