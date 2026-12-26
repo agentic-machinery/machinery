@@ -2408,8 +2408,7 @@ def _digest_changes(items: list[dict[str, Any]], since: datetime) -> str:
             new += 1
         if not _digest_overdue(item):
             continue
-        if item["overdue"] and timestamp(item["target_utc"]) < since:
-            continue
+        was_proven = False
         if item["category"] == "standing_step":
             check = item["standing_check"] or {}
             last_proof = item["proof"]["last_evidence_at"] if item["proof"]["qualifying_count"] else None
@@ -2417,6 +2416,10 @@ def _digest_changes(items: list[dict[str, Any]], since: datetime) -> str:
             period = check.get("period_hours", OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS)
             if start + timedelta(hours=period) <= since:
                 continue
+            # Fresh proof excluded the step from the previous list even with a past target.
+            was_proven = last_proof is not None and start <= since
+        if not was_proven and item["overdue"] and timestamp(item["target_utc"]) < since:
+            continue
         newly_overdue += 1
     return f"Since {_format_utc(since)[:16]}Z: {new} new, {newly_overdue} newly overdue."
 
@@ -2543,7 +2546,12 @@ def owner_orders_digest(
         )
     except subprocess.TimeoutExpired:
         raise ValueError("fleet_comms publish timed out") from None
-    if completed.returncode != 0:
+    # Fleet may have accepted the day's first body before an interrupted journal write.
+    recovered = (
+        completed.returncode == 3
+        and completed.stderr.strip() == b"idempotency_key_reused_with_different_payload"
+    )
+    if completed.returncode != 0 and not recovered:
         raise ValueError(f"fleet_comms publish failed with exit code {completed.returncode}")
 
     journal_args = argparse.Namespace(
@@ -2558,10 +2566,17 @@ def owner_orders_digest(
         source_item=None,
         corrects=None,
     )
+    if recovered:
+        # The conflict proves delivery, but gives neither its body nor its snapshot time.
+        # Use the earliest possible cutoff so the next digest cannot miss intervening work.
+        journal_args.occurred_at = timestamp(f"{digest['day']}T00:00:00Z")
+        journal_args.headline = f"Owner orders {digest['day']}: earlier delivery recovered"
+        journal_args.body = "Fleet already accepted a different digest. Snapshot time unknown, using UTC day start."
+        result["recovered"] = True
     with connect() as write_conn:
         journal_id = add_journal(write_conn, journal_args)
 
-    result["published"] = True
+    result["published"] = not recovered
     result["journal_id"] = journal_id
     return result
 

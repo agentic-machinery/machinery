@@ -69,6 +69,46 @@ def test_previous_digest_cutoff_distinguishes_new_and_newly_overdue(outbox):
     assert "3 overdue" in sent[1]
 
 
+def test_past_target_does_not_hide_expiry_of_previously_fresh_standing_proof(outbox):
+    conn, sent = outbox
+    ident = _watch_item(conn, 1, statement="Check every day", target_utc=conn.now - timedelta(days=3))
+    tracker.record_evidence(conn, ident, "Checked", "gh run view 123", "success")
+    assert tracker.owner_orders_digest(conn, publish=True)["counts"]["unproven_total"] == 0
+    conn.now += timedelta(days=1)
+    tracker.owner_orders_digest(conn, publish=True)
+    assert "1 newly overdue" in sent[1]
+
+
+def test_interrupted_journal_write_recovers_daily_key_without_resending(outbox, monkeypatch):
+    conn, sent = outbox
+    capture = tracker.subprocess.run
+    append = tracker.add_journal
+
+    def interrupt(*args):
+        raise OSError("journal unavailable")
+
+    def keyed_send(cmd, *, input, **kwargs):
+        assert cmd[-1] == "owner-orders-digest-2026-12-26"
+        if sent:
+            assert input != sent[0].encode()
+            return subprocess.CompletedProcess(cmd, 3, b"", b"idempotency_key_reused_with_different_payload\n")
+        return capture(cmd, input=input, **kwargs)
+
+    monkeypatch.setattr(tracker.subprocess, "run", keyed_send)
+    monkeypatch.setattr(tracker, "add_journal", interrupt)
+    with pytest.raises(OSError, match="journal unavailable"):
+        tracker.owner_orders_digest(conn, publish=True)
+    assert len(sent) == 1 and not conn.journal
+    monkeypatch.setattr(tracker, "add_journal", append)
+    conn.now += timedelta(hours=12)
+    result = tracker.owner_orders_digest(conn, publish=True)
+    assert result["published"] is False
+    assert len(sent) == len(conn.journal) == 1
+    assert conn.journal[0]["body"] != result["digest"]["fleet_body"]
+    assert conn.journal[0]["occurred_at"].date() == conn.now.date()
+    assert tracker.owner_orders_digest(conn, publish=True)["journal_id"] == result["journal_id"]
+
+
 def test_legacy_slot_journal_prevents_replaying_a_partial_digest(outbox):
     conn, sent = outbox
     conn.journal.append({
