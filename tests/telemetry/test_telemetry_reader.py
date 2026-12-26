@@ -106,6 +106,48 @@ def test_newest_public_event_skips_torn_and_overlong_tail(batch_state: Path) -> 
         "task-a", "task-b"]
 
 
+@pytest.mark.parametrize("event_type", [emit_mod.CI_EVENT, emit_mod.LANDING_EVENT, "ci.r\u00e9sult"])
+def test_write_once_check_skips_other_types_and_finds_every_spelling(
+    batch_state: Path, monkeypatch: pytest.MonkeyPatch, event_type: str,
+) -> None:
+    """Defect classes: the write-once check decodes the whole retained log to find one event type's few lines, or
+    a line it skips hides a recorded key (an escaped, spaced or non-ASCII spelling) and the result is written twice."""
+    monkeypatch.setattr(emit_mod, "EVENT_TYPES", emit_mod.EVENT_TYPES | {event_type})
+    monkeypatch.setitem(emit_mod._SCHEMAS, "ci.r\u00e9sult", emit_mod._SCHEMAS[emit_mod.CI_EVENT])
+    if event_type == emit_mod.LANDING_EVENT:
+        names = emit_mod.LANDING_KEY
+        base = emit_mod.pr_landed_event(repo="pub", visibility="public", pr=1, head_sha="a" * 40,
+                                        merged_at=NOW.isoformat(), timeline=None, attempts=None, now=NOW)
+    else:
+        names = emit_mod.CI_RESULT_KEY
+        base = emit_mod.ci_result_event(repo="pub", visibility="public", pr=1, pr_head_sha="a" * 40, runs=[{}],
+                                        tested_sha=None, jobs=None, jobs_attempt=None, owners=(), now=NOW)
+    recorded = [{**base, "event_type": event_type, "pr": pr} for pr in range(1, 6)]
+    compact = [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in recorded]
+    name = json.dumps(event_type)
+    escaped = "".join(f"\\u{ord(char):04X}" for char in event_type)
+    for n in range(20):
+        _emit(batch_state, f"task-{n}", "n1")
+    with _public_segment(batch_state).open("a", encoding="ascii") as stream:
+        for line in (
+            compact[0],
+            json.dumps(recorded[1], separators=(" , ", " : ")),
+            compact[2].replace(name, f'"{escaped}"'),
+            compact[3].replace('"event_type"', '"event\\u005ftype"'),
+            compact[4].replace(name, f'"x.{name[1:]}'),  # the name is only part of another one: never recorded
+        ):
+            stream.write(line + "\n")
+
+    decoded: list[bytes] = []
+    decode = reader._decode
+    monkeypatch.setattr(reader, "_decode", lambda line, limits: decoded.append(line) or decode(line, limits))
+    assert reader.event_keys(batch_state, "public", event_type, names, today=NOW) == {
+        emit_mod.event_key(event, names) for event in recorded[:4]}
+    assert [line for line in decoded if b"task.settled" in line] == []
+    assert [emit_mod.append_event(batch_state, event, now=NOW, unique_key=names) for event in recorded] == [
+        *["duplicate"] * 4, "written"]
+
+
 def _row(task_id: str, repo: str | None, finished: datetime, **extra) -> str:
     """A model-stats row as the writer stores it, ``visibility`` classified from the same fields."""
     row = {"schema": "model-stats-row.v1", "task_id": task_id, "repo": repo, "status": "done",
