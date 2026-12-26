@@ -401,6 +401,20 @@ def problems(batch_state: Path, now: datetime) -> dict[str, str]:
     return late
 
 
+def _export(batch_state: Path, out: Path, now: datetime) -> None:
+    """The page for a phone that cannot reach the Monitor. Without a readable calendar the file says exactly that."""
+    from lu_machinery.api import prompts_router  # lazy-ok: the starter's minute needs no web framework
+    from lu_machinery.common.repo_root import machinery_path  # lazy-ok: only this command reads the page
+
+    try:
+        answer = prompts_router.view(batch_state, now, links=True)
+    except CalendarError:
+        answer = None
+    template = machinery_path("api/dashboards/prompts.html").read_text(encoding="utf-8")
+    page_history.replace_file(out.resolve().parent, out.name, prompts_router.export_page(template, answer).encode())
+    print("written" if answer else "written, but the calendar cannot be read and the page says so")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="regular_prompts", description="The calendar of the regular prompts.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -412,6 +426,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     put.add_argument("values", help='JSON object, for example {"next": "2027-02-02"}')
     put.add_argument("--run", help="the values belong to this run")
     put.add_argument("--why", required=True, help="who decided it, and why")
+    page = commands.add_parser("export-page", help="write the Monitor page with today's data as one file for the owner")
+    page.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     root, now = batch_state_dir(), datetime.now(UTC)
     try:
@@ -423,6 +439,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "set":
             change(root, args.prompt, given, why=args.why, now=now, run=args.run)
             print("entered")
+        elif args.command == "export-page":
+            _export(root, args.out, now)
         else:
             print(json.dumps({"problems": problems(root, now)}, ensure_ascii=False))
     except (CalendarError, page_history.HistoryError, OSError, ValueError, RecursionError) as exc:

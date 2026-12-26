@@ -132,6 +132,7 @@ from .product_contribution import (
     product_file,
 )
 from .project_state_router import router as project_state_router
+from .prompts_router import router as prompts_router
 from .releases_router import router as releases_router
 from .repository_authority import build_repository_authority, cwd_role
 from .resilience import get_resilience_snapshot, resilience_middleware, route_template
@@ -2885,6 +2886,7 @@ def create_app(
     factory_app.include_router(owner_waits_router, prefix="/api/state/owner-waits/v1", tags=["state"])
     factory_app.include_router(owner_orders_router, prefix="/api/state/owner-orders/v1", tags=["state"])
     factory_app.include_router(page_life_router, prefix="/api/state", tags=["state"])
+    factory_app.include_router(prompts_router, prefix="/api/state", tags=["state"])
     factory_app.include_router(seat_view_router, prefix="/api/state", tags=["state"])
     factory_app.include_router(knowledge_router, prefix="/api/knowledge", tags=["knowledge"])
     factory_app.include_router(rules_router, prefix="/api/rules", tags=["rules"])
