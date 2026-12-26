@@ -35,20 +35,20 @@ files moved. It writes nothing: the collection of all pages keeps the permanent 
 - GitHub is read every 30 seconds in the background, and only while somebody looks. The answer never waits for it.
 - `sources` names our files, the task records, the messages and GitHub, each with the time of its last good read.
   The page names a late or silent source with its age and keeps the last answer from it.
-- A page without a step file (an older course, KubeDojo) has no live view. The page then shows the stored records.
+- A page without a step file (KubeDojo) has no live view. The page then shows the stored records.
 
 A checked step keeps the time of the approval that the page's reading record links for it. A later approval of
 the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
 recordings it names (`sound_sha256`). Then it may also be older than a repeated final reading. Every other step keeps
 the order of the plan, and the publication follows them all.
 
-## Courses without a workflow
+## Which pages are here
 
-A1 v1, A2, B1 and B2 show the checks with evidence. The original public list keeps a course page
-visible as **Public, not fully checked** even after a teacher reads it and its name leaves the list.
-The reading alone cannot establish publication. A review needs the Ukrainian profile, the page’s
-last pull request and matching text at the reviewed revision. An inaccessible revision cannot pass.
-These records have no release verdict or work orders. A workflow for the course takes precedence.
+The lives, the lessons of the history course, the lessons of the new A1 course and the KubeDojo modules. The
+courses from before this workflow will be retired and are not shown or counted. For A1,
+`plans/a1-course/lessons.tsv` names the lessons. The old A1 course has the same address, so a public page or a
+receipt never adds a lesson. If the list cannot be read, the lessons with files in the new course remain. Any
+other page answers 404.
 
 ## KubeDojo
 

@@ -300,6 +300,8 @@ tests/api/test_ops_incidents_route.py
 tests/api/test_tool_readiness_route.py
 tests/ops/test_page_browser.py
 tests/ops/test_page_proof.py
+tests/ops/test_page_runner.py
+tests/ops/test_page_truth.py
 tests/ops/test_health_round.py
 tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
@@ -1051,6 +1053,10 @@ tests/fixtures/product_tree/.gitignore
 tests/dispatcher/fixtures/product.mcp.json
 tests/fixtures/product_tree/agents_extensions/shared/curriculum-lifecycle/config/coordinator.v1.yaml
 tests/fixtures/product_tree/agents_extensions/shared/curriculum-lifecycle/schema/coordinator-config.v1.schema.json
+tests/fixtures/page_truth/README.md
+tests/fixtures/page_truth/broken_cases.json
+tests/fixtures/page_truth/good_synthetic.json
+tests/fixtures/page_truth/public_pages.json
 
 # [held]
 # tests/test_launcher_interactive_scope.py: 101 tests list the product's root start-*.sh wrappers through product_root(), which needs the product checkout (ProductRootError: no product is configured; LU_PRODUCT_ROOT names none).

@@ -894,12 +894,12 @@ def test_quarantine_creation_and_renames_are_synced_before_they_are_recorded(
         "rename",  # into quarantine
         root,
         quarantine,
-        ledger,  # "quarantined"
-        ledger,  # "quarantine" record of "second"
+        ledger,  # "quarantine" record of "second", moved in the same batch
         "rename",
         root,
         quarantine,
-        "rename",  # the re-check found something: back out
+        ledger,  # "quarantined"
+        "rename",  # the re-check of "second" found something: back out
         quarantine,
         root,
         ledger,  # "returned"

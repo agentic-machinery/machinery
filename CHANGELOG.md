@@ -9,6 +9,28 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.159"></a>
+## [0.1.159] - 2026-12-26
+
+### Added
+
+- One calendar for the regular prompts, with an alarm when one is late ([#3747](https://github.com/agentic-machinery/machinery/pull/3747))
+- Keep what a prompt run used, never its message texts ([#3753](https://github.com/agentic-machinery/machinery/pull/3753))
+- Show page versions and use the publication verdict for release proof ([#3756](https://github.com/agentic-machinery/machinery/pull/3756))
+- A page for the regular prompts, also as one file ([#3751](https://github.com/agentic-machinery/machinery/pull/3751))
+- Group page history by live status and release readiness ([#3761](https://github.com/agentic-machinery/machinery/pull/3761))
+
+### Changed
+
+- Page history finds the recipients of new messages without reading the whole store ([#3749](https://github.com/agentic-machinery/machinery/pull/3749))
+- Negotiate missing commits from the last known main (#3655) ([#3752](https://github.com/agentic-machinery/machinery/pull/3752))
+
+### Fixed
+
+- Show dated publication, older proofs and unfinished readings ([#3754](https://github.com/agentic-machinery/machinery/pull/3754))
+- The page of the prompts hides every account name of the Monitor ([#3760](https://github.com/agentic-machinery/machinery/pull/3760))
+- Send one bounded owner-order digest per UTC day ([#3758](https://github.com/agentic-machinery/machinery/pull/3758))
+
 <a id="v0.1.158"></a>
 ## [0.1.158] - 2026-12-26
 
@@ -3969,7 +3991,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.158...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.159...HEAD
+[0.1.159]: https://github.com/agentic-machinery/machinery/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/agentic-machinery/machinery/compare/v0.1.157...v0.1.158
 [0.1.157]: https://github.com/agentic-machinery/machinery/compare/v0.1.156...v0.1.157
 [0.1.156]: https://github.com/agentic-machinery/machinery/compare/v0.1.155...v0.1.156

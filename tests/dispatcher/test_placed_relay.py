@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
-from lu_machinery.dispatcher import cli, git, ownership, placement, store
+from lu_machinery.dispatcher import cli, git, ownership, path_grants, placement, store
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import record_cf_verdict as recorder
@@ -150,8 +150,15 @@ def test_placed_task_gets_a_listed_path_from_main_and_nothing_else(placed, monke
     assert json.loads(ask(listed, nonce="d" * 32)[1])["error"] == "relay_task_run_mismatch"
     code, refusal = ask("lu_machinery/dispatcher/store.py")
     assert code == 3 and json.loads(refusal) == {
-        "error": "path_grant_needs_coordinator", "content_included": False, "reason": "not_on_the_allowlist"}
-    assert json.loads(ask("tests/../x.py")[1])["error"] == "relay_path_request_refused"
+        "error": "path_grant_needs_coordinator", "content_included": False, "reason": "not_on_the_allowlist",
+        "next": path_grants.Refused("not_on_the_allowlist").next_step}
+    assert ask("tests/../x.py")[0] == 2
+    # Main's worktree has a plain file there; in the checkout the worker edits it is a link (#2950).
+    link = Path(os.environ[ownership.PLACED_WORKTREE_ENV]) / listed
+    link.parent.mkdir(parents=True)
+    link.symlink_to("conftest.py")
+    assert ask(listed)[0] == 2
+    link.unlink()
     assert placed.path.read_bytes() == before
     code, receipt = ask(listed)
     assert code == 0 and str(placed.root) not in receipt

@@ -2131,13 +2131,16 @@ def _validate_path_grants(data: Any, file_path: Path) -> None:
         for name, entry in _require_dict(repository["rules"], file_path, f"{key}.rules").items():
             prefix = f"{key}.rules.{name}"
             rule = _require_dict(entry, file_path, prefix)
-            kind = frozenset({"files"} if "files" in rule else {"directories", "prefix", "suffix"})
-            _check_keys(rule, file_path, prefix, required=kind, allowed=kind)
-            for path in _require_str_list(rule.get("files", rule.get("directories")), file_path, prefix):
+            place = next((name for name in ("files", "trees") if name in rule), "directories")
+            kind = frozenset({place} if place == "files" else {place, "prefix", "suffix"})
+            _check_keys(rule, file_path, prefix, required=kind, allowed=kind | {"approved"})
+            if "approved" in rule:
+                _require_bool(rule["approved"], file_path, f"{prefix}.approved")
+            for path in _require_str_list(rule[place], file_path, prefix):
                 if any(part in {"", ".", ".."} for part in path.split("/")) or any(char in path for char in "*?[\\"):
                     _fail(file_path, prefix, "expected literal repository-relative paths")
-            if "suffix" in rule and rule["suffix"] not in {".py", ".test.ts"}:
-                _fail(file_path, f"{prefix}.suffix", "expected .py or .test.ts")
+            if "suffix" in rule and rule["suffix"] not in {".md", ".py", ".test.ts", ".test.tsx"}:
+                _fail(file_path, f"{prefix}.suffix", "expected .md, .py, .test.ts or .test.tsx")
 
 
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:

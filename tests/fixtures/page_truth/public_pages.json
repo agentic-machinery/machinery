@@ -1,0 +1,4006 @@
+{
+  "schema": "page-truth-public.v1",
+  "source_repo": "learn-ukrainian/learn-ukrainian.github.io",
+  "source_commit": "70b36e0084f2430dcbcba41bd8aa7838dcfb524a",
+  "derived_by": "independent raw-record audit (not copied from page_life, page_proof, or page_versions)",
+  "counts": {
+    "total": 57,
+    "bio": 41,
+    "hist": 15,
+    "a1": 1
+  },
+  "cases": [
+    {
+      "id": "public-bio-anna-yaroslavna",
+      "page": "bio/anna-yaroslavna",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "anna-yaroslavna",
+      "published_at": "2026-12-24T00:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:9qwy-BwZDEYtYbTMWV2-GS75N8T1mBiZbIFat1yZUPc",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/anna-yaroslavna/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/anna-yaroslavna-sources/sources.md",
+          "scenes": null,
+          "draft": "plans/bio-drafts/anna-yaroslavna/draft.md",
+          "fact_check": "plans/bio-drafts/anna-yaroslavna/fact-check.md",
+          "edit": "plans/bio-drafts/anna-yaroslavna/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1017,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "scenes",
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-bohdan-khmelnytskyi",
+      "page": "bio/bohdan-khmelnytskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "bohdan-khmelnytskyi",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:HstFPFrLR0F8Mv19aX0C2iBwOu5SPFq-uc8jqLcu1BA",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/bohdan-khmelnytskyi/entry.json",
+        "page_commit_date": "2026-12-24T18:55:22Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/bohdan-khmelnytskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/bohdan-khmelnytskyi/scenes.md",
+          "draft": "plans/bio-drafts/bohdan-khmelnytskyi/draft.md",
+          "fact_check": "plans/bio-drafts/bohdan-khmelnytskyi/fact-check.md",
+          "edit": "plans/bio-drafts/bohdan-khmelnytskyi/changes.md",
+          "additions": "plans/bio-drafts/bohdan-khmelnytskyi/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T18:55:22Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1194,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:55:22Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-danylo-romanovych",
+      "page": "bio/danylo-romanovych",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "danylo-romanovych",
+      "published_at": "2026-12-18T14:48:52Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:0CxqnfnZED89cMrpkUyV0PsYw-RfJM_1Dtw3zyK1kuM",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/danylo-romanovych/entry.json",
+        "page_commit_date": "2026-12-24T10:03:42Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1631,
+          "uncompared_sentences": 1631,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-dmytro-vyshnevetskyi",
+      "page": "bio/dmytro-vyshnevetskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "dmytro-vyshnevetskyi",
+      "published_at": "2026-12-24T06:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:KAaj2MsD4PiL3wqttMU8ZsVyUtzpjyl4BvhspahV0aM",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/dmytro-vyshnevetskyi/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/dmytro-vyshnevetskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/dmytro-vyshnevetskyi/scenes.md",
+          "draft": "plans/bio-drafts/dmytro-vyshnevetskyi/draft.md",
+          "fact_check": "plans/bio-drafts/dmytro-vyshnevetskyi/fact-check.md",
+          "edit": "plans/bio-drafts/dmytro-vyshnevetskyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1175,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-hryhorii-skovoroda",
+      "page": "bio/hryhorii-skovoroda",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "hryhorii-skovoroda",
+      "published_at": "2026-12-20T09:54:43Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:ko2-sTSccw5SruO4u9QNEQ4wyUPdFPZKqghV9KG-SlM",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/hryhorii-skovoroda/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": true
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1648,
+          "uncompared_sentences": 1648,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-iov-boretskyi",
+      "page": "bio/iov-boretskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "iov-boretskyi",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:ugHU9Foa0QR1niWgxJJ1iQH4vHq1MKIU4610QdkZlXM",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/iov-boretskyi/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/iov-boretskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/iov-boretskyi/scenes.md",
+          "draft": "plans/bio-drafts/iov-boretskyi/draft.md",
+          "fact_check": "plans/bio-drafts/iov-boretskyi/fact-check.md",
+          "edit": "plans/bio-drafts/iov-boretskyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 980,
+          "uncompared_sentences": 980,
+          "page_changed_after_check": true,
+          "commit_date": "2026-12-24T11:58:24Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-ivan-bohun",
+      "page": "bio/ivan-bohun",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "ivan-bohun",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:olL-kuiO2H5D9FQ0Kt2iDkJKySOxUtaSelf4Mw3dPhw",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/ivan-bohun/entry.json",
+        "page_commit_date": "2026-12-24T18:55:22Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/ivan-bohun-sources/sources.md",
+          "scenes": "plans/bio-drafts/ivan-bohun/scenes.md",
+          "draft": "plans/bio-drafts/ivan-bohun/draft.md",
+          "fact_check": "plans/bio-drafts/ivan-bohun/fact-check.md",
+          "edit": "plans/bio-drafts/ivan-bohun/changes.md",
+          "additions": "plans/bio-drafts/ivan-bohun/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T18:55:22Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1076,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:55:22Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-ivan-franko",
+      "page": "bio/ivan-franko",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "ivan-franko",
+      "published_at": "2026-12-19T15:26:57Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:OU-d_NW_e2QHnDwrtXyB6djxw6X7cMTnmdSAaQ-WBs4",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/ivan-franko/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1893,
+          "uncompared_sentences": 1893,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-ivan-mazepa",
+      "page": "bio/ivan-mazepa",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "ivan-mazepa",
+      "published_at": "2026-12-24T17:54:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:LGfanGyjrQtXJFpJbyeKcXOMBxusJZij5RCoMnS6HpI",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/ivan-mazepa/entry.json",
+        "page_commit_date": "2026-12-24T20:48:01Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/ivan-mazepa-sources/sources.md",
+          "scenes": "plans/bio-drafts/ivan-mazepa/scenes.md",
+          "draft": "plans/bio-drafts/ivan-mazepa/draft.md",
+          "fact_check": "plans/bio-drafts/ivan-mazepa/fact-check.md",
+          "edit": "plans/bio-drafts/ivan-mazepa/changes.md",
+          "additions": "plans/bio-drafts/ivan-mazepa/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:01Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1284,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:01Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-ivan-sirko",
+      "page": "bio/ivan-sirko",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "ivan-sirko",
+      "published_at": "2026-12-20T11:41:01Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:yOTBTd9D5rlfrqzaqQwwTThFAQmN2mSfqQ9ZOnhnjbE",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/ivan-sirko/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1119,
+          "uncompared_sentences": 1119,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-ivan-vyhovskyi",
+      "page": "bio/ivan-vyhovskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "ivan-vyhovskyi",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:97Ef-W8aZugsFyqGNkGQlISClYucRmbsdp4Bjamt-ro",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/ivan-vyhovskyi/entry.json",
+        "page_commit_date": "2026-12-24T18:55:22Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/ivan-vyhovskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/ivan-vyhovskyi/scenes.md",
+          "draft": "plans/bio-drafts/ivan-vyhovskyi/draft.md",
+          "fact_check": "plans/bio-drafts/ivan-vyhovskyi/fact-check.md",
+          "edit": "plans/bio-drafts/ivan-vyhovskyi/changes.md",
+          "additions": "plans/bio-drafts/ivan-vyhovskyi/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T18:55:22Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1198,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:55:22Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-kost-hordiyenko",
+      "page": "bio/kost-hordiyenko",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "kost-hordiyenko",
+      "published_at": "2026-12-20T20:03:51Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:A7ALu9yKWc-ClxUEiYsfN7IIj5UOndH8_Ez3qNjDA5k",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/kost-hordiyenko/entry.json",
+        "page_commit_date": "2026-12-24T10:03:42Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/kost-hordiyenko-sources/sources.md",
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 923,
+          "uncompared_sentences": 923,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-kostiantyn-ostrozkyi",
+      "page": "bio/kostiantyn-ostrozkyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "kostiantyn-ostrozkyi",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:0B-BenQyWKrNxZq6TMORUUPi6STEHH3fui4l7IoyDpE",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/kostiantyn-ostrozkyi/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/kostiantyn-ostrozkyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/kostiantyn-ostrozkyi/scenes.md",
+          "draft": "plans/bio-drafts/kostiantyn-ostrozkyi/draft.md",
+          "fact_check": "plans/bio-drafts/kostiantyn-ostrozkyi/fact-check.md",
+          "edit": "plans/bio-drafts/kostiantyn-ostrozkyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 982,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-25T02:39:34Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-kostiantyn-vasyl-ostrozkyi",
+      "page": "bio/kostiantyn-vasyl-ostrozkyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "kostiantyn-vasyl-ostrozkyi",
+      "published_at": "2026-12-24T06:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:Y7HMB3aY4ZIrmbuG7epIFn6ze9zULg-cX264kiqN5Cw",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/kostiantyn-vasyl-ostrozkyi/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/kostiantyn-vasyl-ostrozkyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/kostiantyn-vasyl-ostrozkyi/scenes.md",
+          "draft": "plans/bio-drafts/kostiantyn-vasyl-ostrozkyi/draft.md",
+          "fact_check": "plans/bio-drafts/kostiantyn-vasyl-ostrozkyi/fact-check.md",
+          "edit": "plans/bio-drafts/kostiantyn-vasyl-ostrozkyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1098,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-kryshtof-kosynskyi",
+      "page": "bio/kryshtof-kosynskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "kryshtof-kosynskyi",
+      "published_at": "2026-12-24T06:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:ggbNc5qXB0pT3ZhoHuvBWTa5f-mtiqoNefxYBaW1B2w",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/kryshtof-kosynskyi/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/kryshtof-kosynskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/kryshtof-kosynskyi/scenes.md",
+          "draft": "plans/bio-drafts/kryshtof-kosynskyi/draft.md",
+          "fact_check": "plans/bio-drafts/kryshtof-kosynskyi/fact-check.md",
+          "edit": "plans/bio-drafts/kryshtof-kosynskyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1074,
+          "uncompared_sentences": 1074,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-lev-danylovych",
+      "page": "bio/lev-danylovych",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "lev-danylovych",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:URu0weVLxnHHywNrPpG1I4PPAt_vC_pHoFfGeJw78fs",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/lev-danylovych/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/lev-danylovych-sources/sources.md",
+          "scenes": "plans/bio-drafts/lev-danylovych/scenes.md",
+          "draft": "plans/bio-drafts/lev-danylovych/draft.md",
+          "fact_check": "plans/bio-drafts/lev-danylovych/fact-check.md",
+          "edit": "plans/bio-drafts/lev-danylovych/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1182,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-meletii-smotrytskyi",
+      "page": "bio/meletii-smotrytskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "meletii-smotrytskyi",
+      "published_at": "2026-12-24T16:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:v6-T0S1cXo4ylNFB8ckjFbV-_h45wclLl2sb8Gxlv1c",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/meletii-smotrytskyi/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/meletii-smotrytskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/meletii-smotrytskyi/scenes.md",
+          "draft": "plans/bio-drafts/meletii-smotrytskyi/draft.md",
+          "fact_check": "plans/bio-drafts/meletii-smotrytskyi/fact-check.md",
+          "edit": "plans/bio-drafts/meletii-smotrytskyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1186,
+          "uncompared_sentences": 1186,
+          "page_changed_after_check": true,
+          "commit_date": "2026-12-24T14:43:09Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-monomakh",
+      "page": "bio/monomakh",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "monomakh",
+      "published_at": "2026-12-24T00:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:jEHPZKR44-4lrAugo4yQCmnCz5KOr1Ugbf_SOHZq87s",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/monomakh/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/monomakh-sources/sources.md",
+          "scenes": "plans/bio-drafts/monomakh/scenes.md",
+          "draft": "plans/bio-drafts/monomakh/draft.md",
+          "fact_check": "plans/bio-drafts/monomakh/fact-check.md",
+          "edit": "plans/bio-drafts/monomakh/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1296,
+          "uncompared_sentences": 1296,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-mykhailo-chernihivskyi",
+      "page": "bio/mykhailo-chernihivskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "mykhailo-chernihivskyi",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:gH9tMueX7vRGnicXr3zwdD9tiiweDjBh6luY9gOXOlQ",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/mykhailo-chernihivskyi/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/mykhailo-chernihivskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/mykhailo-chernihivskyi-sources/scenes.md",
+          "draft": "plans/bio-drafts/mykhailo-chernihivskyi/draft.md",
+          "fact_check": "plans/bio-drafts/mykhailo-chernihivskyi/fact-check.md",
+          "edit": "plans/bio-drafts/mykhailo-chernihivskyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1120,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-nestor",
+      "page": "bio/nestor",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "nestor",
+      "published_at": "2026-12-24T00:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:wypDZpmTDvCLT0iOpxsJKj3UDVB7hRrqD6W0U3wte9o",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/nestor/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/nestor-sources/sources.md",
+          "scenes": "plans/bio-drafts/nestor/scenes.md",
+          "draft": "plans/bio-drafts/nestor/draft.md",
+          "fact_check": "plans/bio-drafts/nestor/fact-check.md",
+          "edit": "plans/bio-drafts/nestor/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1071,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-oleksa-dovbush",
+      "page": "bio/oleksa-dovbush",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "oleksa-dovbush",
+      "published_at": "2026-12-25T04:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:R9Toda3ARiTtdEBODaKxUp4U7WBencEkBcb92DMvsKQ",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/oleksa-dovbush/entry.json",
+        "page_commit_date": "2026-12-25T05:17:41Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/oleksa-dovbush-sources/sources.md",
+          "scenes": "plans/bio-drafts/oleksa-dovbush/scenes.md",
+          "draft": "plans/bio-drafts/oleksa-dovbush/draft.md",
+          "fact_check": "plans/bio-drafts/oleksa-dovbush/fact-check.md",
+          "edit": "plans/bio-drafts/oleksa-dovbush/changes.md",
+          "additions": "plans/bio-drafts/oleksa-dovbush/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T05:17:41Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1099,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-25T05:17:41Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-olena-stepaniv",
+      "page": "bio/olena-stepaniv",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "olena-stepaniv",
+      "published_at": "2026-12-20T09:56:51Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:jhBWtKOI-YTdSVBM5e2f1Au2F9rX49M-d94udxC7tTw",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/olena-stepaniv/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 2062,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-olha-kyivska",
+      "page": "bio/olha-kyivska",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "olha-kyivska",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:oq73MHPDwnwiV57AwpzDsYDqhmzFjv7LyYWmvpEMBQM",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/olha-kyivska/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 937,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-ostafii-dashkevych",
+      "page": "bio/ostafii-dashkevych",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "ostafii-dashkevych",
+      "published_at": "2026-12-24T06:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:FirxC3g7sr5LYICp7AQD-JjGo8-ux0uzK1Izn2k2p2U",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/ostafii-dashkevych/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/ostafii-dashkevych-sources/sources.md",
+          "scenes": "plans/bio-drafts/ostafii-dashkevych/scenes.md",
+          "draft": "plans/bio-drafts/ostafii-dashkevych/draft.md",
+          "fact_check": "plans/bio-drafts/ostafii-dashkevych/fact-check.md",
+          "edit": "plans/bio-drafts/ostafii-dashkevych/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1053,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-petro-doroshenko",
+      "page": "bio/petro-doroshenko",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "petro-doroshenko",
+      "published_at": "2026-12-24T17:54:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:SLKLboYOhnjovZbXJ-tDm1ysj49gS7Ziuruv8xztv3Q",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/petro-doroshenko/entry.json",
+        "page_commit_date": "2026-12-24T20:48:01Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/petro-doroshenko-sources/sources.md",
+          "scenes": "plans/bio-drafts/petro-doroshenko/scenes.md",
+          "draft": "plans/bio-drafts/petro-doroshenko/draft.md",
+          "fact_check": "plans/bio-drafts/petro-doroshenko/fact-check.md",
+          "edit": "plans/bio-drafts/petro-doroshenko/changes.md",
+          "additions": "plans/bio-drafts/petro-doroshenko/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:01Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1158,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:01Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-petro-kalnyshevskyi",
+      "page": "bio/petro-kalnyshevskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "petro-kalnyshevskyi",
+      "published_at": "2026-12-25T04:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:-N8MMSnH3MFhVxsieJxZ361X8LhF5Nfv_isHrkONKAg",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/petro-kalnyshevskyi/entry.json",
+        "page_commit_date": "2026-12-25T05:17:41Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/petro-kalnyshevskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/petro-kalnyshevskyi/scenes.md",
+          "draft": "plans/bio-drafts/petro-kalnyshevskyi/draft.md",
+          "fact_check": "plans/bio-drafts/petro-kalnyshevskyi/fact-check.md",
+          "edit": "plans/bio-drafts/petro-kalnyshevskyi/changes.md",
+          "additions": "plans/bio-drafts/petro-kalnyshevskyi/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T05:17:41Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1087,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-25T05:17:41Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-petro-mohyla",
+      "page": "bio/petro-mohyla",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "petro-mohyla",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:IIk_bJ-S4NrWtGjUF6q1oI2_z4kyaprZ3jp64wwDy0k",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/petro-mohyla/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/petro-mohyla-sources/sources.md",
+          "scenes": "plans/bio-drafts/petro-mohyla/scenes.md",
+          "draft": "plans/bio-drafts/petro-mohyla/draft.md",
+          "fact_check": "plans/bio-drafts/petro-mohyla/fact-check.md",
+          "edit": "plans/bio-drafts/petro-mohyla/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 987,
+          "uncompared_sentences": 987,
+          "page_changed_after_check": true,
+          "commit_date": "2026-12-24T11:58:24Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-petro-sahaidachnyi",
+      "page": "bio/petro-sahaidachnyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "petro-sahaidachnyi",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:K-XG3VBA_3SIyVNwjILmppCW1LFLJDCAY8qjItCcUsE",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/petro-sahaidachnyi/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/petro-sahaidachnyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/petro-sahaidachnyi/scenes.md",
+          "draft": "plans/bio-drafts/petro-sahaidachnyi/draft.md",
+          "fact_check": "plans/bio-drafts/petro-sahaidachnyi/fact-check.md",
+          "edit": "plans/bio-drafts/petro-sahaidachnyi/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1188,
+          "uncompared_sentences": 1188,
+          "page_changed_after_check": true,
+          "commit_date": "2026-12-24T11:58:24Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-pylyp-orlyk",
+      "page": "bio/pylyp-orlyk",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "pylyp-orlyk",
+      "published_at": "2026-12-24T17:54:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:548igUV-v3cIafmxje9zzBMGX4ZSNRGEVIot-iDywWM",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/pylyp-orlyk/entry.json",
+        "page_commit_date": "2026-12-24T20:48:01Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/pylyp-orlyk-sources/sources.md",
+          "scenes": "plans/bio-drafts/pylyp-orlyk/scenes.md",
+          "draft": "plans/bio-drafts/pylyp-orlyk/draft.md",
+          "fact_check": "plans/bio-drafts/pylyp-orlyk/fact-check.md",
+          "edit": "plans/bio-drafts/pylyp-orlyk/changes.md",
+          "additions": "plans/bio-drafts/pylyp-orlyk/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:01Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1202,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:01Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-roksolana",
+      "page": "bio/roksolana",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "roksolana",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:aI8Osybwb8v9HyjE39co8HtEeljAxzU-BgHLmB63ics",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/roksolana/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/roksolana-sources/sources.md",
+          "scenes": "plans/bio-drafts/roksolana/scenes.md",
+          "draft": "plans/bio-drafts/roksolana/draft.md",
+          "fact_check": "plans/bio-drafts/roksolana/fact-check.md",
+          "edit": "plans/bio-drafts/roksolana/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1064,
+          "uncompared_sentences": 1064,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-roman-mstyslavych",
+      "page": "bio/roman-mstyslavych",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "roman-mstyslavych",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:v7SmNaaQ06Gn2tcOeux-S_BQAMSxFKfrcv4AWYUwaE4",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/roman-mstyslavych/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/roman-mstyslavych-sources/sources.md",
+          "scenes": "plans/bio-drafts/roman-mstyslavych/scenes.md",
+          "draft": "plans/bio-drafts/roman-mstyslavych/draft.md",
+          "fact_check": "plans/bio-drafts/roman-mstyslavych/fact-check.md",
+          "edit": "plans/bio-drafts/roman-mstyslavych/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1252,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-semen-palii",
+      "page": "bio/semen-palii",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "semen-palii",
+      "published_at": "2026-12-24T21:11:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:XOtnimA5XXkWD5QlFyuwrple9-Uxiv75rLRIS5pTw-s",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/semen-palii/entry.json",
+        "page_commit_date": "2026-12-24T22:44:10Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/semen-palii-sources/sources.md",
+          "scenes": "plans/bio-drafts/semen-palii/scenes.md",
+          "draft": "plans/bio-drafts/semen-palii/draft.md",
+          "fact_check": "plans/bio-drafts/semen-palii/fact-check.md",
+          "edit": "plans/bio-drafts/semen-palii/changes.md",
+          "additions": "plans/bio-drafts/semen-palii/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T22:44:10Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1049,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T22:44:10Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-severyn-nalyvaiko",
+      "page": "bio/severyn-nalyvaiko",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "severyn-nalyvaiko",
+      "published_at": "2026-12-24T16:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:AsNaDJAXVs8AHP_rNWZ1FvXr2btq6vL-7jVrINsxW20",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/severyn-nalyvaiko/entry.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/severyn-nalyvaiko-sources/sources.md",
+          "scenes": "plans/bio-drafts/severyn-nalyvaiko/scenes.md",
+          "draft": "plans/bio-drafts/severyn-nalyvaiko/draft.md",
+          "fact_check": "plans/bio-drafts/severyn-nalyvaiko/fact-check.md",
+          "edit": "plans/bio-drafts/severyn-nalyvaiko/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1065,
+          "uncompared_sentences": 1065,
+          "page_changed_after_check": true,
+          "commit_date": "2026-12-24T14:43:09Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-sviatoslav",
+      "page": "bio/sviatoslav",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "sviatoslav",
+      "published_at": "2026-12-24T00:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:myirNpdNN3_xTpIHliCgigQBxes9gLGP51AJZJNeaU8",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/sviatoslav/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/sviatoslav-sources/sources.md",
+          "scenes": null,
+          "draft": "plans/bio-drafts/sviatoslav/draft.md",
+          "fact_check": "plans/bio-drafts/sviatoslav/fact-check.md",
+          "edit": "plans/bio-drafts/sviatoslav/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1089,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "scenes",
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-vasyl-stus",
+      "page": "bio/vasyl-stus",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "vasyl-stus",
+      "published_at": "2026-12-18T18:42:45Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:RIp-qUA1_9o3i-8B6PZJvfOTh-Vgq8MOb5ASzFaBjPI",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/vasyl-stus/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1667,
+          "uncompared_sentences": 1667,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-viktoriia-amelina",
+      "page": "bio/viktoriia-amelina",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "viktoriia-amelina",
+      "published_at": "2026-12-20T09:51:51Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:c0O-se5FVwXdz_xZy_x1GbdfsbZwcfRIeT31C6ceTdA",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/viktoriia-amelina/entry.json",
+        "page_commit_date": "2026-12-24T10:03:42Z",
+        "draft_files": {
+          "sources": null,
+          "scenes": null,
+          "draft": null,
+          "fact_check": null,
+          "edit": null,
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 1160,
+          "uncompared_sentences": 1160,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-volodymyr",
+      "page": "bio/volodymyr",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "volodymyr",
+      "published_at": "2026-12-24T00:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:NWGY6CjJYexH3zeGxv1LpXRGFtwyuH3rhmVxVbyJgCU",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/volodymyr/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/volodymyr-sources/sources.md",
+          "scenes": null,
+          "draft": "plans/bio-drafts/volodymyr/draft.md",
+          "fact_check": "plans/bio-drafts/volodymyr/fact-check.md",
+          "edit": "plans/bio-drafts/volodymyr/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1120,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "scenes",
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-yaroslav",
+      "page": "bio/yaroslav",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "yaroslav",
+      "published_at": "2026-12-24T00:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:-IDBf6u7UAuLRWC9E6T8JOAY_3MkhayvwdUZxCJ5WDE",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/yaroslav/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/yaroslav-sources/sources.md",
+          "scenes": null,
+          "draft": "plans/bio-drafts/yaroslav/draft.md",
+          "fact_check": "plans/bio-drafts/yaroslav/fact-check.md",
+          "edit": "plans/bio-drafts/yaroslav/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1134,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "scenes",
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-yurii-khmelnytskyi",
+      "page": "bio/yurii-khmelnytskyi",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "yurii-khmelnytskyi",
+      "published_at": "2026-12-24T17:54:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:LQLQQsv31-OIDUs9dhYsszx-NMAU0Hoc_r40Ztas7Q0",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/yurii-khmelnytskyi/entry.json",
+        "page_commit_date": "2026-12-24T20:48:01Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/yurii-khmelnytskyi-sources/sources.md",
+          "scenes": "plans/bio-drafts/yurii-khmelnytskyi/scenes.md",
+          "draft": "plans/bio-drafts/yurii-khmelnytskyi/draft.md",
+          "fact_check": "plans/bio-drafts/yurii-khmelnytskyi/fact-check.md",
+          "edit": "plans/bio-drafts/yurii-khmelnytskyi/changes.md",
+          "additions": "plans/bio-drafts/yurii-khmelnytskyi/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:01Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1118,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:01Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-yurii-lvovych",
+      "page": "bio/yurii-lvovych",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "yurii-lvovych",
+      "published_at": "2026-12-24T01:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:Ji_cheV2lytL0CW2Gmg7ZKulp-JoQm4wAojDn4-Xbls",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/yurii-lvovych/entry.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/yurii-lvovych-sources/sources.md",
+          "scenes": "plans/bio-drafts/yurii-lvovych-sources/scenes.md",
+          "draft": "plans/bio-drafts/yurii-lvovych/draft.md",
+          "fact_check": "plans/bio-drafts/yurii-lvovych/fact-check.md",
+          "edit": "plans/bio-drafts/yurii-lvovych/changes.md",
+          "additions": null
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1249,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-bio-yurii-nemyrych",
+      "page": "bio/yurii-nemyrych",
+      "kind": "life",
+      "route_kind": "bio",
+      "slug": "yurii-nemyrych",
+      "published_at": "2026-12-24T12:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:I955K5j-mqrYKfhf32MkPR_gFbvUWCF2lfp-f5dxN1w",
+      "raw_evidence": {
+        "page_file": "site/src/data/bio/entries/yurii-nemyrych/entry.json",
+        "page_commit_date": "2026-12-24T18:55:22Z",
+        "draft_files": {
+          "sources": "plans/bio-drafts/yurii-nemyrych-sources/sources.md",
+          "scenes": "plans/bio-drafts/yurii-nemyrych/scenes.md",
+          "draft": "plans/bio-drafts/yurii-nemyrych/draft.md",
+          "fact_check": "plans/bio-drafts/yurii-nemyrych/fact-check.md",
+          "edit": "plans/bio-drafts/yurii-nemyrych/changes.md",
+          "additions": "plans/bio-drafts/yurii-nemyrych/additions.md"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 1164,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:55:22Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-baturyn-1708",
+      "page": "hist/baturyn-1708",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "baturyn-1708",
+      "published_at": "2026-12-24T19:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:veIgQq4SloF5qTNKH9O6hd0Ij3k619eDqAerr_kaMAk",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/baturyn-1708/lesson.json",
+        "page_commit_date": "2026-12-24T20:48:06Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/baturyn-1708-sources/sources.md",
+          "scenes": "plans/history-drafts/baturyn-1708/scenes.md",
+          "draft": "plans/history-drafts/baturyn-1708/draft.md",
+          "fact_check": "plans/history-drafts/baturyn-1708/fact-check.md",
+          "edit": "plans/history-drafts/baturyn-1708/changes.md",
+          "additions": "plans/history-drafts/baturyn-1708/additions.md",
+          "render": "plans/history-drafts/baturyn-1708/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:06Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 618,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:06Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-chornobyl-1986",
+      "page": "hist/chornobyl-1986",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "chornobyl-1986",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:YYvumgMviNs5_AHaOyE3__BAC7DW-WV0WkUkZ2KtEfw",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/chornobyl-1986/lesson.json",
+        "page_commit_date": "2026-12-24T06:40:34Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/chornobyl-1986/sources.md",
+          "scenes": "plans/history-drafts/chornobyl-1986/scenes.md",
+          "draft": "plans/history-drafts/chornobyl-1986/draft.md",
+          "fact_check": "plans/history-drafts/chornobyl-1986/fact-check.md",
+          "edit": "plans/history-drafts/chornobyl-1986/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/chornobyl-1986/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 564,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-dignity-2014",
+      "page": "hist/dignity-2014",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "dignity-2014",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:quwyFBJDZjiFnyzuXr6NPvpTY96mrAWcnYaXMwunpQw",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/dignity-2014/lesson.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/dignity-2014/sources.md",
+          "scenes": "plans/history-drafts/dignity-2014/scenes.md",
+          "draft": "plans/history-drafts/dignity-2014/draft.md",
+          "fact_check": "plans/history-drafts/dignity-2014/fact-check.md",
+          "edit": "plans/history-drafts/dignity-2014/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/dignity-2014/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": true
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 592,
+          "uncompared_sentences": 592,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-granite-1990",
+      "page": "hist/granite-1990",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "granite-1990",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:OurGsEmIo4rXwT7t0fqDYiZPemSgr0y6o1-1QuNF5gk",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/granite-1990/lesson.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/granite-1990/sources.md",
+          "scenes": "plans/history-drafts/granite-1990/scenes.md",
+          "draft": "plans/history-drafts/granite-1990/draft.md",
+          "fact_check": "plans/history-drafts/granite-1990/fact-check.md",
+          "edit": "plans/history-drafts/granite-1990/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/granite-1990/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": true
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 568,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-khreshchennia-988",
+      "page": "hist/khreshchennia-988",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "khreshchennia-988",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:MiC95Ebx28xutlJnjsSu0nOFa3kbu8oRaXZEn-HFVdo",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/khreshchennia-988/lesson.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/khreshchennia-988/sources.md",
+          "scenes": "plans/history-drafts/khreshchennia-988/scenes.md",
+          "draft": "plans/history-drafts/khreshchennia-988/draft.md",
+          "fact_check": "plans/history-drafts/khreshchennia-988/fact-check.md",
+          "edit": "plans/history-drafts/khreshchennia-988/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/khreshchennia-988/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 578,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-konotop-1659",
+      "page": "hist/konotop-1659",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "konotop-1659",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:SQ78XavC31QaQr_RI87rwYS8ztgYLwBnFJ8B3YUgfgM",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/konotop-1659/lesson.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/konotop-1659/sources.md",
+          "scenes": "plans/history-drafts/konotop-1659/scenes.md",
+          "draft": "plans/history-drafts/konotop-1659/draft.md",
+          "fact_check": "plans/history-drafts/konotop-1659/fact-check.md",
+          "edit": "plans/history-drafts/konotop-1659/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/konotop-1659/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 593,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-kruty-1918",
+      "page": "hist/kruty-1918",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "kruty-1918",
+      "published_at": "2026-12-24T19:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:qQRFyXVa8vkD3_HeCtBBxTsn0Pnlelff_ZC1_6lCSl4",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/kruty-1918/lesson.json",
+        "page_commit_date": "2026-12-24T20:48:06Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/kruty-1918-sources/sources.md",
+          "scenes": "plans/history-drafts/kruty-1918/scenes.md",
+          "draft": "plans/history-drafts/kruty-1918/draft.md",
+          "fact_check": "plans/history-drafts/kruty-1918/fact-check.md",
+          "edit": "plans/history-drafts/kruty-1918/changes.md",
+          "additions": "plans/history-drafts/kruty-1918/additions.md",
+          "render": "plans/history-drafts/kruty-1918/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:06Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 649,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:06Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-kyiv-1240",
+      "page": "hist/kyiv-1240",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "kyiv-1240",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:p5pvIdoySunuo5GPUVY29X2GBmRa9lPJ0TIBMLg5zQE",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/kyiv-1240/lesson.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/kyiv-1240/sources.md",
+          "scenes": "plans/history-drafts/kyiv-1240/scenes.md",
+          "draft": "plans/history-drafts/kyiv-1240/draft.md",
+          "fact_check": "plans/history-drafts/kyiv-1240/fact-check.md",
+          "edit": "plans/history-drafts/kyiv-1240/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/kyiv-1240/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 565,
+          "uncompared_sentences": 565,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-orange-2004",
+      "page": "hist/orange-2004",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "orange-2004",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:heLoa0zqUqWToygC9YcJ8mdMKCy9KW2We3Hg-L5NGak",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/orange-2004/lesson.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/orange-2004/sources.md",
+          "scenes": "plans/history-drafts/orange-2004/scenes.md",
+          "draft": "plans/history-drafts/orange-2004/draft.md",
+          "fact_check": "plans/history-drafts/orange-2004/fact-check.md",
+          "edit": "plans/history-drafts/orange-2004/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/orange-2004/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 525,
+          "uncompared_sentences": 525,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-orsha-1514",
+      "page": "hist/orsha-1514",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "orsha-1514",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:79UJYXOJw9kdYeYNzmSgYM1VSUDFxsjJdKf9qplNrrw",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/orsha-1514/lesson.json",
+        "page_commit_date": "2026-12-24T06:40:34Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/orsha-1514/sources.md",
+          "scenes": "plans/history-drafts/orsha-1514/scenes.md",
+          "draft": "plans/history-drafts/orsha-1514/draft.md",
+          "fact_check": "plans/history-drafts/orsha-1514/fact-check.md",
+          "edit": "plans/history-drafts/orsha-1514/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/orsha-1514/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T16:24:51Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 573,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-pereiaslav-1654",
+      "page": "hist/pereiaslav-1654",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "pereiaslav-1654",
+      "published_at": "2026-12-24T19:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:ZyNCbr5LNkmzmNaT8xL_U-mcusoWHXAj-0ocfo7bu4s",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/pereiaslav-1654/lesson.json",
+        "page_commit_date": "2026-12-24T20:48:06Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/pereiaslav-1654-sources/sources.md",
+          "scenes": "plans/history-drafts/pereiaslav-1654/scenes.md",
+          "draft": "plans/history-drafts/pereiaslav-1654/draft.md",
+          "fact_check": "plans/history-drafts/pereiaslav-1654/fact-check.md",
+          "edit": "plans/history-drafts/pereiaslav-1654/changes.md",
+          "additions": "plans/history-drafts/pereiaslav-1654/additions.md",
+          "render": "plans/history-drafts/pereiaslav-1654/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T20:48:06Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 709,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T20:48:06Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-rusalka-dnistrova-1837",
+      "page": "hist/rusalka-dnistrova-1837",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "rusalka-dnistrova-1837",
+      "published_at": "2026-12-24T21:11:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:sMAXCVikAZNroCDZfqUa0sLVw_lUfKihiRVr2156dIM",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/rusalka-dnistrova-1837/lesson.json",
+        "page_commit_date": "2026-12-24T22:44:10Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/rusalka-dnistrova-1837-sources/sources.md",
+          "scenes": "plans/history-drafts/rusalka-dnistrova-1837/scenes.md",
+          "draft": "plans/history-drafts/rusalka-dnistrova-1837/draft.md",
+          "fact_check": "plans/history-drafts/rusalka-dnistrova-1837/fact-check.md",
+          "edit": "plans/history-drafts/rusalka-dnistrova-1837/changes.md",
+          "additions": "plans/history-drafts/rusalka-dnistrova-1837/additions.md",
+          "render": "plans/history-drafts/rusalka-dnistrova-1837/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T22:44:10Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 625,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T22:44:10Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-sich-1775",
+      "page": "hist/sich-1775",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "sich-1775",
+      "published_at": "2026-12-24T21:11:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:mZBWHFoljCrMh76oKYZPUuXbNJ703m0i5wlXoCO6mrM",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/sich-1775/lesson.json",
+        "page_commit_date": "2026-12-24T22:44:10Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/sich-1775-sources/sources.md",
+          "scenes": "plans/history-drafts/sich-1775/scenes.md",
+          "draft": "plans/history-drafts/sich-1775/draft.md",
+          "fact_check": "plans/history-drafts/sich-1775/fact-check.md",
+          "edit": "plans/history-drafts/sich-1775/changes.md",
+          "additions": "plans/history-drafts/sich-1775/additions.md",
+          "render": "plans/history-drafts/sich-1775/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T22:44:10Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 2,
+          "whole_checkers": [
+            "gemini-4-neon",
+            "gpt-6-2-sol"
+          ],
+          "whole_families": [
+            "google",
+            "openai"
+          ],
+          "open_faults": 0,
+          "total_sentences": 720,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T22:44:10Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-sofia-walls",
+      "page": "hist/sofia-walls",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "sofia-walls",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:1K6dvd9sXNTI75Duey5m3MgJIPRQZp3fbs6zoYSgW9w",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/sofia-walls/lesson.json",
+        "page_commit_date": "2026-12-25T02:39:34Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/sofia-walls-team/sources.md",
+          "scenes": null,
+          "draft": "plans/history-drafts/sofia-walls-team/draft.md",
+          "fact_check": "plans/history-drafts/sofia-walls-team/fact-check.md",
+          "edit": "plans/history-drafts/sofia-walls-team/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/sofia-walls-team/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-25T02:39:34Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": false,
+          "required_checkers": 1,
+          "whole_checkers": [],
+          "whole_families": [],
+          "open_faults": 0,
+          "total_sentences": 569,
+          "uncompared_sentences": 569,
+          "page_changed_after_check": false,
+          "commit_date": null
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "scenes",
+          "additions",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-hist-trypillia",
+      "page": "hist/trypillia",
+      "kind": "history",
+      "route_kind": "hist",
+      "slug": "trypillia",
+      "published_at": "2026-12-24T07:00:00Z",
+      "in_before_check": true,
+      "before_check_fingerprint": "sha256-v2-b64:JWcbbQbztYYsGq5uYaMOQYPnZMtPH2KeShnIMX_C2J8",
+      "raw_evidence": {
+        "page_file": "site/src/data/history/lessons/trypillia/lesson.json",
+        "page_commit_date": "2026-12-24T18:54:15Z",
+        "draft_files": {
+          "sources": "plans/history-drafts/trypillia/sources.md",
+          "scenes": "plans/history-drafts/trypillia/scenes.md",
+          "draft": "plans/history-drafts/trypillia/draft.md",
+          "fact_check": "plans/history-drafts/trypillia/fact-check.md",
+          "edit": "plans/history-drafts/trypillia/changes.md",
+          "additions": null,
+          "render": "plans/history-drafts/trypillia/render/draft.html"
+        },
+        "language_check": {
+          "present": true,
+          "open_faults": 0,
+          "commit_date": "2026-12-24T19:33:19Z",
+          "page_changed_after_check": false
+        },
+        "source_check": {
+          "present": true,
+          "required_checkers": 1,
+          "whole_checkers": [
+            "gemini-4-neon"
+          ],
+          "whole_families": [
+            "google"
+          ],
+          "open_faults": 0,
+          "total_sentences": 606,
+          "uncompared_sentences": 0,
+          "page_changed_after_check": false,
+          "commit_date": "2026-12-24T18:54:15Z"
+        },
+        "teacher_read_present": false,
+        "live_check_present": false,
+        "page_version_index_present": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_for_1_0": [
+          "additions",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    },
+    {
+      "id": "public-a1-lesson-01",
+      "page": "a1/lesson-01",
+      "kind": "a1",
+      "route_kind": "a1",
+      "slug": "lesson-01",
+      "published_at": null,
+      "in_before_check": false,
+      "before_check_fingerprint": null,
+      "raw_evidence": {
+        "page_file": "site/src/data/a1/lessons/lesson-01/lesson.ts",
+        "page_commit_date": "2026-12-26T20:11:34Z",
+        "draft_files": {
+          "sources": "plans/a1-course/sources/unit-01.md",
+          "plan": "plans/a1-course/lessons/lesson-01/plan.md",
+          "write": "site/src/data/a1/lessons/lesson-01/lesson.ts",
+          "edit": "plans/a1-course/lessons/lesson-01/edit-notes.md"
+        },
+        "a1_receipt": {
+          "present": true,
+          "ukrainian_sha256_present": true,
+          "russianisms": 0,
+          "sound_total": 71,
+          "sound_complete_new_format": 71,
+          "sound_check_run_present": true
+        },
+        "teacher_read_present": true,
+        "owner_read_present": true,
+        "live_check_present": false,
+        "page_version_index_present": true,
+        "owner_read_has_sound_sha256": true
+      },
+      "expected": {
+        "version": "0.9",
+        "release_ready": false,
+        "may_be_published_new_change": false,
+        "may_stay_public_as_0_9": true,
+        "proven_steps": [
+          "sources",
+          "plan",
+          "write",
+          "edit",
+          "auto_checks",
+          "sound",
+          "teacher_read"
+        ],
+        "missing_for_1_0": [
+          "ukrainian_check",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "owner_read",
+          "publish"
+        ]
+      }
+    }
+  ]
+}

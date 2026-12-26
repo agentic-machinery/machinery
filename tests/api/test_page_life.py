@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
@@ -1748,7 +1749,7 @@ def test_a1_unit_is_looked_up_per_lesson_for_proof_and_input_without_guessing(tm
     _write_json(repo / "plans/workflow/a1.json", wf)
     course = repo / "plans/a1-course"
     (course / "sources").mkdir(parents=True)
-    (course / "lessons.tsv").write_text("lesson\tunit\ttitle\n1\t2\tFirst\n2\t3\tSecond\n3\t1\tA\n3\t2\tB\n")
+    (course / "lessons.tsv").write_text("lesson\tunit\ttitle\n1\t2\tFirst\n2\t3\tSecond\n3\t1\tA\n3\t2\tB\n4\t\tC\n")
     for number in ("01", "02", "03", "04"):
         plan = course / "lessons" / f"lesson-{number}" / "plan.md"
         plan.parent.mkdir(parents=True)
@@ -2335,7 +2336,7 @@ def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_an
     repo = tmp_path / "content"
     _init_git_repo(repo)
 
-    # 1. A1 workflow + lessons.tsv (lessons 1 and 2 planned; lesson-01 exists, lesson-02 has no files; lesson-99 is unplanned public).
+    # 1. A1 workflow + lessons.tsv (lessons 1 and 2 planned; lesson-01 exists, lesson-02 has no files; lesson-99 is not listed).
     _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
     (repo / "plans/a1-course").mkdir(parents=True)
     (repo / "plans/a1-course/lessons.tsv").write_text(
@@ -2401,9 +2402,9 @@ def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_an
     listing = page_life.project_list_response(snap)
     kinds = {k["kind"]: k for k in listing["kinds"]}
 
-    # A1 comparison: lesson-02 planned without files; lesson-99 & legacy-extra unplanned public.
+    # A1 comparison: lesson-02 planned without files. A lesson outside the course list is not part of the page history.
     assert kinds["a1"]["plan_comparison"]["planned_without_files_slugs"] == ["lesson-02"]
-    assert kinds["a1"]["plan_comparison"]["unplanned_public_slugs"] == ["legacy-extra", "lesson-99"]
+    assert {key for key in snap["pages"] if key.startswith("a1/")} == {"a1/lesson-01", "a1/lesson-02"}
     l2_detail = page_life.project_detail_response(snap, kind="a1", slug="lesson-02")
     assert l2_detail is not None
     assert l2_detail["page"]["plan_status"] == "planned_without_files"
@@ -2413,12 +2414,9 @@ def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_an
     assert l2_detail["page"]["summary"]["done_with_proof"] == 0
     assert l2_detail["page"]["summary"]["next"]["step_id"] == "plan"
 
-    legacy_detail = page_life.project_detail_response(snap, kind="a1", slug="legacy-extra")
-    assert legacy_detail is not None
-    assert legacy_detail["page"]["plan_status"] == "unplanned_public"
-    assert legacy_detail["page"]["places"]["plan"]["state"] == "not_in_plan"
-    assert legacy_detail["page"]["places"]["public_site"]["state"] == "public"
-    assert legacy_detail["page"]["summary"]["next"]["needs_decision"] is True
+    stray = snap["pages"]["hist/stray-hist"]
+    assert stray["places"]["plan"]["state"] == "not_in_plan"
+    assert stray["summary"]["next"]["needs_decision"] is True
 
     # Bio comparison: person-2 planned without files; stray-person unplanned public; olha matched by person=1.
     assert kinds["bio"]["plan_comparison"]["planned_without_files_slugs"] == ["person-2"]
@@ -2430,7 +2428,7 @@ def test_planned_pages_without_files_and_unplanned_public_pages_across_a1_bio_an
     assert kinds["hist"]["plan_comparison"]["planned_without_files_slugs"] == ["kruty-1918"]
     assert kinds["hist"]["plan_comparison"]["unplanned_public_slugs"] == ["stray-hist"]
     assert listing["plan_comparison"]["planned_without_files_count"] == 3
-    assert listing["plan_comparison"]["unplanned_public_count"] == 4
+    assert listing["plan_comparison"]["unplanned_public_count"] == 2
 
 
 def test_three_places_merged_but_not_public_and_stale_public_baseline(
@@ -3287,65 +3285,6 @@ def test_compact_list_keeps_public_address_separate_from_workflow_name_for_live_
     assert page_life.project_dashboard_list(snapshot)["pages"][0]["url"] == "/bio/story/"
 
 
-def test_legacy_pages_keep_public_history_without_promoting_readings_to_release_or_deployment(tmp_path: Path) -> None:
-    root = tmp_path / "content"
-    _init_git_repo(root)
-    ctx = fixture_context(tmp_path)
-    fp = "a" * 64
-    baseline = root / "plans/teacher-reads/before-check.json"
-    _write_json(baseline, {"a2/index": fp, "a1-v1/index": fp, "b1/index": fp, "b2/index": fp})
-    for key in ("a2/index", "a1-v1/index", "b1/index", "b2/index", "a2/new"):
-        source = root / f"site/src/content/docs/{key}.mdx"
-        source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_text('---\ntitle: "Course page"\n---\n')
-    _git_commit_all(root, "first public pages (#81)")
-    _write_json(baseline, {"a1-v1/index": fp, "b1/index": fp, "b2/index": fp})
-    for key in ("a2/index", "a2/new"):
-        _write_json(root / f"plans/teacher-reads/{key}.json", {
-            "page": key, "fingerprint": fp, "model": "reader", "date": "2026-12-19",
-            "must": [], "tutor_sha256": "b" * 64,
-        })
-    _git_commit_all(root, "record readings (#82)")
-    snap = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
-    rows = page_life.project_dashboard_list(snap)
-    assert {k["kind"] for k in rows["kinds"]} == {"a1-v1", "a2", "b1", "b2"}
-    assert rows["total_pages"] == 5
-    assert all(p["release"]["ready"] is False for p in rows["pages"])
-    assert snap["pages"]["a2/new"]["places"]["public_site"]["public"] is False
-    response = page_life.project_detail_response(snap, kind="a2", slug="index")
-    assert response is not None
-    detail = response["page"]
-    assert detail["places"]["public_site"]["public"] is True
-    assert detail["url"] == "/a2/" and detail["title"] == "Course page"
-    assert detail["request_revision"] is None and detail.get("next_action") is None
-    assert [s["id"] for s in detail["steps"] if s["status"] == "done"] == ["teacher_read"]
-    (root / "site/src/content/docs/a2/index.mdx").write_text("edited")
-    changed = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["a2/index"]
-    assert not any(s["status"] == "done" for s in changed["steps"])
-
-
-def test_old_course_review_needs_matching_file_pr_profile_and_reviewed_text(tmp_path: Path) -> None:
-    root = tmp_path / "content"
-    _init_git_repo(root)
-    ctx = fixture_context(tmp_path)
-    source = root / "site/src/content/docs/b1/story.mdx"
-    source.parent.mkdir(parents=True)
-    source.write_text("before")
-    old = _git_commit_all(root, "before (#90)")
-    source.write_text("after")
-    current = _git_commit_all(root, "new page (#91)")
-    now = datetime.now(UTC)
-    for index, (pr, sha, profile) in enumerate([(90, current, "ukrainian"), (91, old, "ukrainian"),
-                                                 (91, current, "code"), (91, current, "ukrainian")]):
-        row = page_life.page_history.verdict_row({
-            "task_id": f"review-{index}", "repo": "public", "pr": pr, "reviewed_sha": sha,
-            "review_profile": profile, "review_round": index + 1, "verdict": "APPROVED", "ts": now.isoformat(),
-        })
-        page_life.page_history.add(ctx.roots.batch_state_dir, "b1/story", {"verdicts": [row]}, now=now)
-        page = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["b1/story"]
-        assert any(s["id"] == "ukrainian_review" and s["status"] == "done" for s in page["steps"]) == (index == 3)
-
-
 def test_kubedojo_coverage_binds_each_language_to_its_own_page_sources_and_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3416,3 +3355,35 @@ def test_kubedojo_coverage_binds_each_language_to_its_own_page_sources_and_smoke
     monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
     offline = collect()
     assert set(offline) == set(pages) and not any(p["release"]["ready"] for p in offline.values())
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_page_of_the_old_courses_never_comes_back_into_the_page_history(tmp_path: Path, listed: bool) -> None:
+    """Defect class: a retired page returns through the public baseline, its public file or an unreadable course list."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    plan = repo / "plans/a1-course/lessons/lesson-01/plan.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("# Plan 1\n", encoding="utf-8")
+    if listed:
+        (repo / "plans/a1-course/lessons.tsv").write_text("lesson\tunit\ttitle\n1\t1\tHello!\n", encoding="utf-8")
+    old = ("a1/a1-finale", "a1-v1/index", "a2/index", "b1/index", "b2/index")
+    _write_json(repo / "plans/teacher-reads/before-check.json", dict.fromkeys(old, "a" * 64))
+    for key in old:
+        source = repo / f"site/src/content/docs/{key}.mdx"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("---\ntitle: Old page\n---\n", encoding="utf-8")
+    _git_commit_all(repo, "new lesson beside the old public pages")
+    ctx = fixture_context(tmp_path)
+    snapshot = page_life.collect_page_life_snapshot(ctx, repo_root=repo)
+    listing = page_life.project_dashboard_list(snapshot)
+    assert [(page["kind"], page["slug"]) for page in listing["pages"]] == [("a1", "lesson-01")]
+    assert [(kind["kind"], kind["total_pages"]) for kind in snapshot["kinds"]] == [("a1", 1)]
+    page_life_router.cache_set(page_life_router.snapshot_cache_key(ctx), snapshot)
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(page_life_router.router, prefix="/api/state")
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    assert client.get("/api/state/page/v1/a1/lesson-01").status_code == 200
+    assert [client.get(f"/api/state/page/v1/{key}").status_code for key in old] == [404] * len(old)

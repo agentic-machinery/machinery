@@ -313,8 +313,7 @@ const placeState = (page, place) => object(object(page.places)?.[place])?.state 
 const mergedNotPublic = page => object(page.places)?.merged_not_public === true;
 const openSteps = page => list(page.steps).filter(step => !settled(step));
 const isCoverage = page => page.plan_status === "coverage";
-const readOnlyChecks = page => page.plan_status === "legacy" || isCoverage(page);
-const isComplete = page => page.plan_status !== "legacy" && (!isCoverage(page) || page.release?.ready === true) && list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
+const isComplete = page => (!isCoverage(page) || page.release?.ready === true) && list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
 const isAccepted = step => step?.status === "accepted_without_step";
 const completeText = page => page.release?.ready === false && list(page.steps).some(step => predates(step) || isAccepted(step))
   ? "Historical work is settled. Release proof is incomplete."
@@ -409,7 +408,6 @@ function reasonLine(page) {
     const gaps = openSteps(page).map(stepName);
     return gaps.length ? `Not verified: ${gaps.join(", ")}.` : page.release?.ready ? "All checks passed." : "Proof unverified.";
   }
-  if (page.plan_status === "legacy") return isPublic(page) ? "Public, not fully checked" : "Publication unconfirmed";
   if (page.plan_status === "unplanned_public") {
     const decide = page.next_action?.decision_reason === "unplanned_public_page";
     const where = isPublic(page) ? "The page is public" : "Our files say that the page is public, but nobody has recorded a look at it";
@@ -431,8 +429,7 @@ function versionHistory(page) {
   if (!selected) missing.push("version record");
   if (!release || release.verdict === "unknown") missing.push("publication check unverified");
   if (selected?.version === "0.9") missing.push("release version");
-  const note = page.plan_status === "legacy" ? "No list of steps was kept for this course."
-    : release?.ready ? "Release checks passed" : `For 1.0: ${names(missing) || "proof unknown"}`;
+  const note = release?.ready ? "Release checks passed" : `For 1.0: ${names(missing) || "proof unknown"}`;
   return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}`
     + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
 }
@@ -498,7 +495,7 @@ function overviewTile(page, group) {
   const version = page.versions?.selected?.version;
   const gap = list(page.release?.missing)[0];
   const next = page.next_action?.step_id;
-  const note = page.plan_status === "legacy" ? reasonLine(page) : group === "ready" ? "All steps proven" : isWorking(page) ? "Work in progress"
+  const note = group === "ready" ? "All steps proven" : isWorking(page) ? "Work in progress"
     : publicSite(page)?.state === "stale" ? "Current edition unconfirmed"
     : page.plan_status === "planned_without_files" ? "Planned"
     : gap || next ? stepName(list(page.steps).find(step => step.id === (gap || next)) || {id: gap || next}) : "Proof unverified";
@@ -819,7 +816,7 @@ function renderStep(step, page) {
   const same = action && object(page.next_action)?.id === action.id;
   const next = action ? `<dt>Next</dt><dd>${escapeHtml(`${same ? "This is the next step of the page. " : ""}${startText(action, step)}`)}</dd>` : "";
   return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}: ${escapeHtml(label.toLowerCase())}${older}</h4>`
-    + '<dl class="pl-facts">' + (page.plan_status === "legacy" ? "" : `<dt>Planned</dt><dd>${escapeHtml(object(step.planned)?.title || step.title || "Not known")}</dd>`)
+    + `<dl class="pl-facts"><dt>Planned</dt><dd>${escapeHtml(object(step.planned)?.title || step.title || "Not known")}</dd>`
     + `<dt>Actual</dt><dd>${actualHtml(step)}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(step, list(page.steps)))}</dd>${next}</dl>`
     + `${renderPoints(step)}${stepDetails(step)}${stepActions(page, step)}</div></li>`;
 }
@@ -912,7 +909,7 @@ function renderPage(data) {
   const earlier = steps.filter(predates).length;
   const address = publicAddress(page);
   const link = isPublic(page) && address ? ` · <a data-detail-key="public" href="${escapeHtml(address)}">Open the public page</a>` : "";
-  const summary = isCoverage(page) ? reasonLine(page) : page.plan_status === "legacy" ? `${reasonLine(page)}. ${done} of ${steps.length} checks have proof for this text.`
+  const summary = isCoverage(page) ? reasonLine(page)
     : steps.length
     ? `${count(steps.length, "step is", "steps are")} planned. ${done} ${done === 1 ? "is" : "are"} done, with proof.`
       + (earlier ? ` The page predates record keeping for ${count(earlier, "step", "steps")}.` : "")
@@ -922,8 +919,8 @@ function renderPage(data) {
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${isCoverage(page) ? "" : page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
     + renderVersions(page, list(data.work).filter(object)) + `<p>${escapeHtml(summary)}</p>`
-    + (readOnlyChecks(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
-    + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${readOnlyChecks(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
+    + (isCoverage(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
+    + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${isCoverage(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
 }
 
@@ -932,14 +929,13 @@ function renderPage(data) {
 function renderSteps(data) {
   const kinds = list(data.kinds).filter(object);
   if (!kinds.length) return "<p>Not known: no list of steps can be read.</p>";
-  return kinds.map(kind => `<h3 class="pl-group">${escapeHtml(kind.title || kind.kind)}</h3>`
-    + (kind.plan_status === "legacy" ? "<p>No list of steps was kept. Each page shows the checks with records.</p>" : table(
+  return kinds.map(kind => `<h3 class="pl-group">${escapeHtml(kind.title || kind.kind)}</h3>` + table(
     ["Step", "What is planned", "Who", "Needed to go public", "Pages without valid proof"],
     list(kind.steps).filter(object).map((step, index) => [
       text(`${index + 1}. ${stepName(step)}`), text(step.title), text(roleName(step.who) || "not recorded"),
       text(step.required_for_publish === true ? "yes" : step.required_for_publish === false ? "no" : "not known"),
       text(object(kind.missing_by_step)?.[step.id] ?? "not known"),
-    ]), true))).join("");
+    ]), true)).join("");
 }
 
 function renderPlan(data) {
@@ -988,7 +984,7 @@ function failureText(error, isPage) {
   const message = String(error?.message || error);
   const status = Number(/HTTP (\d{3})/.exec(message)?.[1] || 0);
   if (status === 404) {
-    return isPage ? "The Monitor has no record of this page. The address may be wrong, or the records cannot be read at the moment."
+    return isPage ? "This page is not part of the page history. The address may be wrong, or the records cannot be read at the moment."
       : "This Monitor does not have the list of pages yet.";
   }
   if (status === 400) return "This address is not written correctly.";
