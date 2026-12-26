@@ -563,6 +563,14 @@ assert.match(runs, /Sound: the page runner waits, try 2\. Reason: no capacity/);
 assert.match(runs, /merge queue, place 2, since/);
 const asks = {what: 'runner', state: 'decision', reason: 'May it run again?', since: at, pr: 7};
 assert.match(plain(renderRunning({...data, running: [asks]})), /Nothing runs now\. The new version cannot go on: The page runner needs a decision: May it run again\?, since/);
+// A question of the runner is no work: the page must not say both.
+assert.doesNotMatch(plain(renderPage({...data, running: [asks], page: page('lesson-01')})), /Somebody is working|Work is going on/);
+assert.match(runningText({what: 'publication', state: 'deploy'}), /^It is in our files and waits to reach the public site$/);
+assert.equal(changeText({what: 'published', at}), 'This version reached the public site.');
+const deployed = since => plain(renderPage({changes: [], page: page('lesson-01', {places: {repository: {state: 'merged_published'},
+  public_site: {state: 'deployed', public: true, since}, merged_not_public: false}})}));
+assert.match(deployed(at), /This version is public since 26 Dec 2026, 21:14 UTC[\s\S]*Yes, its publication succeeded/);
+assert.match(deployed(null), /This version is public /);
 assert.match(runningText({what: 'runner', step: 'source_check', part: 'gemini', state: 'running', try: 1}), /, part gemini: the page runner runs/);
 assert.match(runs, /“Links &lt;b&gt;” runs/);
 assert.match(held, /“Frontend” failed, since 26 Dec/);

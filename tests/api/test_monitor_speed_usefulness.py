@@ -1467,7 +1467,8 @@ Date.now = realNow;
 
 
 def test_overview_blocked_issue_is_not_labelled_as_a_blocker():
-    """Defect class: home mounts a duplicate /api/state/owner-waits/v1 poll or fails to show/expire the zero-decision lead."""
+    """Defect class: home mounts a duplicate /api/state/owner-waits/v1 poll or fails to show/expire the zero-decision lead,
+    or an old reading warns although nothing waits, or stays silent although something does."""
     _node(r"""
 const assert = require('node:assert/strict');
 const calls = [];
@@ -1525,8 +1526,24 @@ try {
   // Once the owner-waits reading expires without a reload, the zero-decision lead is withdrawn.
   Date.now = () => now + 70000;
   ticks.find(t => t.ms === 1000).fn();
-  assert.match(statusEl.textContent, /Owner waits are stale/);
+  // An old reading of an empty list warns nobody; its age stays.
+  assert.equal(statusEl.textContent, '');
+  assert.match(inserted.querySelector('.owner-waits-age').textContent, /Source observed 1 min/);
   assert.doesNotMatch(leadEl.innerHTML, /Running out: Codex a/);
+  // With somebody waiting, the same old reading still warns.
+  leadEl.querySelector('.owner-wait-meta').insertAdjacentHTML = () => {};
+  Date.now = () => now;
+  Machinery.updateOwnerWaitsFromBrief({
+    data: {
+      response_schema_version: 'owner_waits.v1', availability: 'available', as_of: new Date(now).toISOString(), total: 1,
+      items: [{id: 'C-0001', lane: 'infra', what: 'Approve the plan', since: new Date(now - 60000).toISOString(),
+        blocks: {items: [], public: [], private_count: 0}, resolved_at: null}],
+    },
+    ageHeader: '10', boundHeader: '60', dateHeader: new Date(now).toUTCString(), state: 'fresh', receivedAt: now,
+  });
+  Date.now = () => now + 70000;
+  ticks.find(t => t.ms === 1000).fn();
+  assert.match(statusEl.textContent, /Owner waits are stale.*Showing the last confirmed waits/);
 } finally {
   Date.now = savedNow;
   globalThis.setInterval = savedSetInterval;

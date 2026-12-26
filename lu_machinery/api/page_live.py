@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import logging
 import subprocess
@@ -67,9 +68,19 @@ class Pull:
     merge_sha: str | None = None
 
 
+@dataclass(frozen=True)
+class Deployment:
+    """One publication of the whole site. ``at`` is when it succeeded, None when it ended without that."""
+
+    number: int
+    sha: str
+    at: str | None
+
+
 @dataclass
 class _GitHub:
     pulls: tuple[Pull, ...] = ()
+    deployments: tuple[Deployment, ...] = ()  # the newest first
     contents: Mapping[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = field(default_factory=dict)
     gates: Mapping[int, dict[str, Any]] = field(default_factory=dict)  # what each looked version waits for on GitHub
     # What happened to each looked version, also after it left the list of open pull requests.
@@ -195,6 +206,11 @@ class Live:
             queue = self._queue(sorted(looked)) if looked else {}
         except _GITHUB_FAULTS as fault:  # its own limit at GitHub: the versions and checks are good without it
             silent_queue = fault
+        deployments, silent_site = self._github.deployments, None
+        try:
+            deployments = self._deployments()
+        except _GITHUB_FAULTS as fault:
+            silent_site = fault
         gates = {}
         for number, pull in looked.items():
             checks, tries = self._checks(pull.head)
@@ -206,11 +222,34 @@ class Live:
         with self._lock:
             state = self._github
             state.contents, state.gates, state.events, state.pulls = contents, gates, events, tuple(found)
-            if silent_queue is None or state.read_at is None:  # else the kept place is as old as the last whole reading
+            state.deployments = deployments
+            if silent_queue is silent_site is None or state.read_at is None:  # else the kept place is as old as the last whole reading
                 state.read_at = self._clock()
             state.main, state.main_at = str(main["sha"]), str(main["commit"]["committer"]["date"])
-        if silent_queue:  # the page names GitHub as not fully read
-            raise silent_queue
+        unread = silent_queue or silent_site
+        if unread:  # the page names GitHub as not fully read
+            raise unread
+
+    def _deployments(self) -> tuple[Deployment, ...]:
+        """The last publications of the site that ended. One that ended is not asked about again."""
+        known = {row.number: row for row in self._github.deployments}
+        found = []
+        for row in self._get("deployments?environment=github-pages&per_page=10"):
+            if row["id"] not in known:
+                states = {status["state"]: status["created_at"] for status in self._get(f"deployments/{row['id']}/statuses?per_page=100")}
+                if not states.keys() & {"success", "failure", "error", "inactive"}:
+                    continue  # it still runs
+                known[row["id"]] = Deployment(row["id"], row["sha"], states.get("success"))
+            found.append(known[row["id"]])
+        return tuple(found)
+
+    def _public_since(self, commit: str, github: _GitHub) -> tuple[bool, str | None] | None:
+        """Whether the public site has this commit, and since when if that is known. None: nobody can say."""
+        done = [row for row in github.deployments if row.at]
+        if not done or not self._is_here(done[0].sha):
+            return None
+        having = list(itertools.takewhile(lambda row: self._has(row.sha, commit), done))
+        return bool(having), having[-1].at if having and len(having) < len(done) else None
 
     def _checks(self, head: str) -> tuple[list[dict[str, Any]], dict[tuple[Any, ...], dict[str, Any]]]:
         """The checks that still run or did not pass, by the newest run of each name, and every try of one that failed."""
@@ -299,7 +338,10 @@ class Live:
         return result.stdout.strip()
 
     def _is_here(self, sha: str) -> bool:
-        return self._git("merge-base", "--is-ancestor", sha, "HEAD").returncode == 0
+        return self._has("HEAD", sha)
+
+    def _has(self, head: str, sha: str) -> bool:
+        return self._git("merge-base", "--is-ancestor", sha, head).returncode == 0
 
     def _marks(self, page: str, head: str, github: _GitHub) -> tuple[Any, ...]:
         """What moves when the task store, a review, a message, the page's record, our files or GitHub change."""
@@ -326,7 +368,7 @@ class Live:
                        all((pull.head, path) in github.contents for path in self._needed(pull, page)),
                        repr(github.gates.get(pull.number)))
                       for pull in github.pulls if self._touches(pull, page))
-        return head, tuple(marks), pulls, repr(self._events(page, github))
+        return head, tuple(marks), pulls, repr(self._events(page, github)), github.deployments
 
     def _events(self, page: str, github: _GitHub) -> list[dict[str, Any]]:
         """What GitHub said about each version of the page since the Monitor looks at it."""
@@ -359,6 +401,18 @@ class Live:
         pages = [detail["page"], *(found for _, found in versions if found)]
         work = [row for row, _ in versions]
         running, changes = _running(pages, work, runs), _changes(pages, work, runs, self._events(page, github))
+        places = detail["page"].get("places") or {}
+        repository, site = places.get("repository") or {}, places.get("public_site") or {}
+        if repository.get("state") == "merged_published" and repository.get("commit") and site.get("state") != "public" and (
+                public := self._public_since(str(repository["commit"]), github)):
+            # The publication is no look at the page: the step for that look keeps its own proof.
+            if public[0]:
+                site.update(state="deployed", public=True, since=public[1])
+                places["merged_not_public"] = False
+                changes += [{"what": "published", "at": public[1], "pr": None}] if public[1] else []
+                changes.sort(key=lambda row: page_life._parse_utc_ts(row["at"]) or now, reverse=True)
+            else:
+                running.append({"what": "publication", "state": "deploy", "since": repository["commit_date"], "pr": repository["pr_number"]})
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
         body = [said, work, running, changes]
         return {"detail": detail, "work": work, "running": running, "changes": changes, "whole": whole,

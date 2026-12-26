@@ -41,6 +41,8 @@ files moved. It writes nothing: the collection of all pages keeps the permanent 
 - `changes` lists the changes of state, the newest first, each with its time and author. A failed or repeated try,
   also in the merge queue, stays in the list with its reason. What GitHub said about a pull request stays there
   after it was merged or closed, for two days or until the Monitor starts again.
+- The open page reads the last publications of the site. When one of them has the commit of the page, the page says
+  since when this version is public. That is no look at the public page: the step `live_check` keeps its own proof.
 - A new version shows its own number when its files carry one (`site/page-versions`).
 - A page without a step file (KubeDojo) has no live view. The page then shows the stored records.
 

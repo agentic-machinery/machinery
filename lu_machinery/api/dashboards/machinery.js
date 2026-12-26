@@ -590,9 +590,11 @@
         unavailable: "The owner-wait feed is unavailable.",
         refused: "The current owner-wait read was refused.",
       }[clocks.state];
+      // An old reading of an empty list asks nobody for anything. Its age stands beside it.
+      const quiet = clocks.state.endsWith("-stale") && !count && latest.items?.length === 0;
       const deferredNotice = "A newer reading is ready. It will appear when you leave the wait details.";
       const caption = clocks.state === "fresh" ? (deferred ? deferredNotice : message)
-        : [message, count ? "Showing the last confirmed waits." : "", deferred ? deferredNotice : ""]
+        : [quiet ? "" : message, count ? "Showing the last confirmed waits." : "", deferred ? deferredNotice : ""]
           .filter(Boolean).join(" ");
       if (status.textContent !== caption) status.textContent = caption;
       section.dataset.waitState = clocks.state;

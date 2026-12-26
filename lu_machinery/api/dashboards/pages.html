@@ -388,6 +388,10 @@ function tags(page) {
     const open = openSteps(page).map(stepName);
     if (open.length) out.push(`Still open: ${open.join(", ")}`);
   }
+  if (placeState(page, "public_site") === "deployed") {
+    const since = day(page.places.public_site.since);
+    out.push(since ? `This version is public since ${since}` : "This version is public");
+  }
   if (isWorking(page)) out.push("Work is going on now");
   if (page.plan_status === "unplanned_public") out.push("Not in the plan");
   if (page.plan_status === "planned_without_files") out.push("No files yet");
@@ -566,6 +570,7 @@ const PLACE_WORDS = {
   },
   public_site: {
     public: "Yes", stale: "Yes, but not confirmed for the version in our files",
+    deployed: "Yes, its publication succeeded. Nobody has recorded a look at the public page yet",
     not_confirmed: "Not known: nobody has recorded a look at the public page", not_public: "No",
   },
 };
@@ -901,7 +906,7 @@ function runningText(row) {
     return `${nameOf(row.step) || "The next step"}${partOf(row)}: the page runner ${said(RUN_STATES, row.state)}${row.try > 1 ? `, try ${row.try}` : ""}${row.reason ? `. Reason: ${words(row.reason)}` : ""}`;
   }
   if (row.what === "queue") return `It waits in the merge queue${Number.isSafeInteger(row.position) ? `, place ${row.position}` : ""}`;
-  if (row.what === "publication") return "It is merged and waits to reach our files and the public site";
+  if (row.what === "publication") return `It is ${row.state === "deploy" ? "in our files" : "merged"} and waits to reach ${row.state === "deploy" ? "" : "our files and "}the public site`;
   return `The check “${row.name}” ${said(CHECK_STATES, row.state)}`;
 }
 
@@ -925,6 +930,7 @@ function changeText(row) {
   if (row.what === "attempt") return `${nameOf(row.step) || "A step"}${partOf(row)}, try ${row.try ?? "not known"}: ${said(RUN_STATES, row.state)}.${why}`;
   if (row.what === "step") return `${nameOf(row.step)}: ${STATUSES[statusOf({status: row.state})][1].toLowerCase()}${who ? `, by ${names(String(row.who).split(", ").map(modelName))}` : ""}.${why}`;
   if (row.what === "files") return "The files of the new version changed.";
+  if (row.what === "published") return "This version reached the public site.";
   if (row.what === "merged") return "The new version was merged.";
   if (row.what === "closed") return "The new version was given up: its pull request was closed.";
   if (row.what === "queue") return row.state === "removed" ? `The new version left the merge queue.${why}` : "The new version entered the merge queue.";
@@ -972,7 +978,7 @@ function liveHtml(live, silent = null, now = Date.now()) {
 // The records of the public page do not know who works on a new version. The live answer does.
 function withWork(data) {
   const page = object(data.page);
-  const busy = list(data.running).some(row => ["task", "private_task", "runner"].includes(row?.what));
+  const busy = list(data.running).some(row => ["task", "private_task", "runner"].includes(row?.what) && row.state !== "decision");
   const told = action => (object(action) ? {...action, in_progress: true} : action);
   return page && busy ? {...page, next_action: told(page.next_action),
     steps: list(page.steps).map(step => (object(step) ? {...step, next_action: told(step.next_action)} : step))} : page;
