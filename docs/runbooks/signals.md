@@ -44,6 +44,20 @@ to inspect the underlying subject and evidence reference.
   3. Follow the Monitor service recovery procedure in the private infrastructure repository.
   4. Confirm the next tick records `verified` and `resolved` and reassesses child signals.
 
+## Monitor page list
+
+`monitor-pages-stale` tells the Monitor lane when `GET /api/state/pages/v1` stops
+returning a fresh, usable list. A live collector heartbeat can coexist with a stalled job.
+The first check with a list older than seven minutes triggers the normal `act-now` escalation.
+Only the escalation sends a message. The proposal handler stays in observe mode.
+A Monitor API outage suppresses duplicate child alerts.
+
+1. Acknowledge the case with a follow-through deadline using `signals ack`.
+2. Compare the list's `collected_at`, `age_s` and `stale` with the last successful
+   `state:pages:v1` collection. Check for timeouts, an unavailable source or an empty list.
+3. Restore publication and confirm that a fresh list with page identities resolves the case
+   on the next tick. A successful health check alone cannot clear it.
+
 ## Retro decisions overdue
 
 - **Signal ID:** `retro-decisions-overdue` (`this-week`, owner `cto`, `propose` mode)
