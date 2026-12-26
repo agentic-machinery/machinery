@@ -59,7 +59,7 @@ const row = slug => visible(html.split(`page:a1/${slug}"`)[1].split('</li>')[0])
 const order = [...html.matchAll(/page:a1\/([a-z-]+)"/g)].map(match => match[1]);
 assert.deepEqual(order, ['open', 'merged', 'unplanned', 'no-files', 'complete']);
 assert.match(row('unplanned'), /Not in the plan[\s\S]*add the page to the plan, or take it offline/);
-assert.match(row('open'), /Sound\. There is no record that this was done\. It starts by itself/);
+assert.match(row('open'), /Sound\. There is no record that this was done\. Nobody has started this yet/);
 assert.match(row('merged'), /Merged, but not public/);
 assert.match(row('no-files'), /No files yet[\s\S]*First: Plan/);
 for (const [state, slug] of [['unplanned', 'unplanned'], ['hidden', 'merged'], ['planned', 'no-files'], ['decision', 'unplanned']]) {
@@ -311,4 +311,21 @@ cancel.onclick();
 open([{...sent[0], stop: 'withdrawn'}]);
 await send.onclick({});
 assert.notEqual(sent[2].request_id, sent[0].request_id);
+""")
+
+
+def test_public_date_and_unrecorded_reading_points_do_not_look_like_missing_work(tmp_path: Path) -> None:
+    """An old task must not be presented as an unread page, a settled reading, or an automatic start."""
+    _run(tmp_path, r"""
+const steps = [step('sources', 'before_recording'), step('teacher_read', 'read', {
+  when: '2026-12-25T18:00:00Z', reason: 'points_not_recorded',
+}), step('publish', 'done')];
+const item = page('story', {steps, published_at: '2026-12-19T15:26:57Z', next_action: act({step_id: 'teacher_read'})});
+for (const html of [renderRow(item), renderPage({page: item})]) {
+  const says = visible(html);
+  assert.match(says, /Public since 19 Dec 2026/);
+  assert.match(says, /Teacher reading[\s\S]*points.*not.*recorded/i);
+  assert.doesNotMatch(says, /starts by itself|Every step is done|0 points/);
+}
+assert.match(visible(renderPage({page:item})), /made before this step was recorded/i);
 """)
