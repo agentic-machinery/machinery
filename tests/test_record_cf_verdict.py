@@ -7071,3 +7071,332 @@ def test_incomplete_exception_cannot_discard_rejections(monkeypatch, tmp_path, c
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state
     assert result["verdict"] in {"BLOCKED", "CHANGES_REQUESTED"}
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+def test_shortened_long_verify_words_reply_recovers_safe_offloaded_output_and_fails_closed_otherwise(
+    monkeypatch, tmp_path,
+):
+    """Defect class (#3003 AC-01, cto-life-sviatoslav-rv2b): when a provider offloads or truncates a long
+    ~60-word ``verify_words`` reply to a file and keeps only a shortened preview in its stream, the recorder
+    either loses the full JSON/text result and falsely refuses ``verify_words found ...`` as
+    ``claim_not_in_captured_output``, or fails to distinguish truncated/out-of-bounds captures cleanly.
+    """
+    from lu_machinery.review.review_contract import (
+        captured_sources_events,
+        validate_ukrainian_reply_claims,
+    )
+
+    conv_id = "11111111-1111-1111-1111-111111111111"
+    batch_60 = ["слово" + "а" * i for i in range(60)]
+    twelve = batch_60[:12]
+    found_59 = [word for idx, word in enumerate(batch_60) if idx != 55]
+    prose_60, structured_60 = _verify_words_result(batch_60, found_59)
+    full_mcp_json = json.dumps(
+        {"content": [{"type": "text", "text": prose_60}], "structuredContent": structured_60, "isError": False},
+        ensure_ascii=False,
+    )
+    claim_12 = "verify_words found " + ", ".join(twelve) + "."
+    claim_missing_55 = f"verify_words found {batch_60[55]}."
+
+    def agy_step(output, *, step_index=4, args=None, extra_info=None):
+        info = {
+            "name": "call_mcp_tool",
+            "parameters": {
+                "ServerName": "sources",
+                "ToolName": "verify_words",
+                "Arguments": {"words": batch_60} if args is None else args,
+            },
+        }
+        if output is not None:
+            info["output"] = output
+        if extra_info:
+            info.update(extra_info)
+        return json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": conv_id,
+                "state": "DONE",
+                "step_index": step_index,
+                "tool_name": "call_mcp_tool",
+                "tool_info": info,
+            },
+        }, ensure_ascii=False) + "\n"
+
+    def agy_preview(uri: str) -> str:
+        return (
+            "The tool's output was truncated due to being too long. "
+            f"You can find the full output in a file at {uri}.\n\n"
+            "Here is a preview with the middle of the output truncated:\n"
+            f"Batch verification: 60 words\n\nFound: 59/60\n\n- **{batch_60[0]}** — FOUND\n"
+            "<truncated 14200 of 18400 bytes from the middle of the output>\n"
+            f"- **{batch_60[-1]}** — FOUND"
+        )
+
+    # 1. End-to-end recorder recovery from this task's own per-task capture dir (AGY shortened preview).
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path / "rec-dir")
+    task_capture_dir = tasks / "logs" / "review-one.tool-results"
+    task_capture_dir.mkdir(parents=True)
+    offloaded_file = task_capture_dir / "step-4-output.txt"
+    offloaded_file.write_text(
+        "Created At: 2026-12-23T10:00:00Z\nCompleted At: 2026-12-23T10:00:01Z\n" + full_mcp_json,
+        encoding="utf-8",
+    )
+    (tasks / "logs" / "review-one.stdout.log").write_text(
+        agy_step(agy_preview(offloaded_file.as_uri())), encoding="utf-8",
+    )
+    reply_ok = "VERDICT: APPROVE\n```json\n" + json.dumps(
+        {"summary": claim_12, "sources": "none"}, ensure_ascii=False,
+    ) + "\n```\n"
+    write_task(tasks, reply=reply_ok, review_profile="ukrainian", sources_mcp_call_count=1)
+    published = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks-dir")
+    assert published["verdict"] == "APPROVED"
+    assert len(comments) == 1 and calls == {"posts": 1, "statuses": 1}
+
+    # Word #55 was NOT FOUND in the recovered 60-word result: must still be refused as claim_not_in_captured_output.
+    events_recovered = captured_sources_events(
+        (tasks / "logs" / "review-one.stdout.log").read_text(encoding="utf-8"),
+        allowed_output_roots=(task_capture_dir,),
+    )
+    _, miss_res = validate_ukrainian_reply_claims(_rev5e_reply(claim_missing_55), tool_events=events_recovered)
+    assert miss_res.claims_unsupported == 1
+    assert [d["reason"] for d in miss_res.dropped_claims] == ["claim_not_in_captured_output"]
+
+    # 2. End-to-end recorder recovery from retained <task-id>.tool-results.json (both JSON and Markdown text).
+    for saved_body in (full_mcp_json, prose_60):
+        tasks_tr, comments_tr, calls_tr = setup_record(monkeypatch, tmp_path / f"rec-tr-{len(saved_body)}")
+        (tasks_tr / "logs").mkdir(exist_ok=True)
+        (tasks_tr / "logs" / "review-one.stdout.log").write_text(
+            agy_step(agy_preview("file:///outside/sandbox/steps/4/output.txt")), encoding="utf-8",
+        )
+        (tasks_tr / "review-one.tool-results.json").write_text(
+            json.dumps({
+                "schema": "agy-tool-results.v1",
+                "calls": [{"conversation_id": conv_id, "step_index": 4, "output": saved_body}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        write_task(tasks_tr, reply=reply_ok, review_profile="ukrainian", sources_mcp_call_count=1)
+        published_tr = recorder.record(
+            "review-one", pr_number=42, task_root=tasks_tr, lock_root=tmp_path / f"locks-tr-{len(saved_body)}",
+        )
+        assert published_tr["verdict"] == "APPROVED"
+        assert len(comments_tr) == 1 and calls_tr == {"posts": 1, "statuses": 1}
+
+    # 3. Claude <persisted-output> offloaded inside this task's own capture dir recovers cleanly.
+    claude_file = task_capture_dir / "claude-toolu-1.json"
+    claude_file.write_text(full_mcp_json, encoding="utf-8")
+    claude_preview = (
+        f"<persisted-output>\nOutput too large (42.5KB). Full output saved to: {claude_file}\n\n"
+        f"Preview (first 2KB):\n- **{batch_60[0]}** — FOUND\n</persisted-output>"
+    )
+    claude_stream = "\n".join([
+        json.dumps({"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_60", "name": "mcp__sources__verify_words", "input": {"words": batch_60},
+        }]}}, ensure_ascii=False),
+        json.dumps({"type": "user", "message": {"content": [{
+            "type": "tool_result", "tool_use_id": "toolu_60", "content": claude_preview, "is_error": False,
+        }]}}, ensure_ascii=False),
+    ]) + "\n"
+    claude_events = captured_sources_events(claude_stream, allowed_output_roots=(task_capture_dir,))
+    _, claude_ok = validate_ukrainian_reply_claims(_rev5e_reply(claim_12), tool_events=claude_events)
+    assert claude_ok.claims_unsupported == 0, claude_ok.dropped_claims
+
+    # 4. Security & fail-closed diagnostics: never read arbitrary host paths, traversal, symlinks, or oversized files.
+    outside_secret = tmp_path / "outside-valid.json"
+    outside_secret.write_text(full_mcp_json, encoding="utf-8")
+    other_task_log = tasks / "logs" / "other-task.stdout.log"
+    other_task_log.write_text(full_mcp_json, encoding="utf-8")
+    symlink_escape = task_capture_dir / "escape.json"
+    symlink_escape.symlink_to(outside_secret)
+    oversized_file = task_capture_dir / "oversized.json"
+    oversized_file.write_bytes(b" " * (2 * 1024 * 1024 + 16))
+    missing_file = task_capture_dir / "deleted.json"
+    traversal_uri = f"{task_capture_dir.as_uri()}/../other-task.stdout.log"
+
+    fail_cases = [
+        ("outside-host-path", agy_step(agy_preview(outside_secret.as_uri())), "offloaded_outside_allowed_roots"),
+        ("shared-logs-sibling", agy_step(agy_preview(other_task_log.as_uri())), "offloaded_outside_allowed_roots"),
+        ("dotdot-traversal", agy_step(agy_preview(traversal_uri)), "offloaded_outside_allowed_roots"),
+        ("symlink-escape", agy_step(agy_preview(symlink_escape.as_uri())), "offloaded_file_unreadable"),
+        ("missing-file", agy_step(agy_preview(missing_file.as_uri())), "offloaded_file_missing"),
+        ("oversized-file", agy_step(agy_preview(oversized_file.as_uri())), "offloaded_file_too_large"),
+        (
+            "in-stream-truncated",
+            agy_step(prose_60[:200] + "\n\n[agy tool result truncated at 1000000 bytes]"),
+            "captured_output_truncated",
+        ),
+        (
+            "output-missing-marker",
+            agy_step(None, extra_info={"output_missing": "file_removed"}),
+            "offloaded_file_missing",
+        ),
+    ]
+    for case_name, stream, expected_subreason in fail_cases:
+        events_bad = captured_sources_events(stream, allowed_output_roots=(task_capture_dir,))
+        assert events_bad[0]["result"] is None and events_bad[0]["structured"] == (), case_name
+        assert events_bad[0]["output_truncated_or_offloaded"] == expected_subreason, case_name
+        _, res_bad = validate_ukrainian_reply_claims(_rev5e_reply(claim_12), tool_events=events_bad)
+        assert res_bad.claims_unsupported == 1, case_name
+        assert res_bad.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded", case_name
+        assert res_bad.dropped_claims[0]["truncated_events"][0]["reason"] == expected_subreason, case_name
+
+    # End-to-end recorder refuses out-of-bounds offloaded file with the distinct diagnostic code.
+    tasks_fail, comments_fail, calls_fail = setup_record(monkeypatch, tmp_path / "rec-fail")
+    (tasks_fail / "logs").mkdir(exist_ok=True)
+    (tasks_fail / "logs" / "review-one.stdout.log").write_text(
+        agy_step(agy_preview(outside_secret.as_uri())), encoding="utf-8",
+    )
+    write_task(tasks_fail, reply=reply_ok, review_profile="ukrainian", sources_mcp_call_count=1)
+    with pytest.raises(recorder.RecordError, match="captured_output_truncated_or_offloaded"):
+        recorder.record("review-one", pr_number=42, task_root=tasks_fail, lock_root=tmp_path / "locks-fail")
+    assert comments_fail == [] and calls_fail == {"posts": 0, "statuses": 0}
+
+    # 5. A truncated verify_words call alongside a clean verify_words call still fails closed (cannot hide a miss).
+    clean_small = agy_step(
+        json.dumps({
+            "content": [{"type": "text", "text": _verify_words_result(["вода"], ["вода"])[0]}],
+            "structuredContent": _verify_words_result(["вода"], ["вода"])[1],
+            "isError": False,
+        }, ensure_ascii=False),
+        step_index=3,
+        args={"words": ["вода"]},
+    )
+    mixed_events = captured_sources_events(
+        clean_small + agy_step(agy_preview(outside_secret.as_uri()), step_index=4),
+        allowed_output_roots=(task_capture_dir,),
+    )
+    _, mixed_res = validate_ukrainian_reply_claims(_rev5e_reply("verify_words found вода."), tool_events=mixed_events)
+    assert mixed_res.claims_unsupported == 1
+    assert mixed_res.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded"
+
+    # An unrelated truncated search_text call does not mask a clean verify_words miss.
+    unrelated_trunc = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": conv_id,
+            "state": "DONE",
+            "step_index": 5,
+            "tool_name": "call_mcp_tool",
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "output": agy_preview(outside_secret.as_uri()),
+                "parameters": {"ServerName": "sources", "ToolName": "search_text", "Arguments": {"query": "хліб"}},
+            },
+        },
+    }) + "\n"
+    unrelated_events = captured_sources_events(clean_small + unrelated_trunc, allowed_output_roots=(task_capture_dir,))
+    _, unrelated_res = validate_ukrainian_reply_claims(
+        _rev5e_reply("verify_words found хліб."), tool_events=unrelated_events,
+    )
+    assert unrelated_res.claims_unsupported == 1
+    assert unrelated_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_boundaries(monkeypatch, tmp_path):
+    """Defect class (#3003 AC-02, F14): literal-excerpt matching fails on JSON-escaped captured Sources output
+    (``\\uXXXX`` Cyrillic escapes, ``\\"``, ``\\\\``, or AGY JSON-serialized MCP envelopes), while exact-excerpt
+    guarantees must still refuse fabricated text, altered spacing, JSON-member spoofs inside strings, and
+    fragments borrowed across words or calls.
+    """
+    from lu_machinery.review.review_contract import (
+        _ClaimMatcher,
+        captured_sources_events,
+        validate_ukrainian_reply_claims,
+    )
+
+    payload = {
+        "word": "щодня",
+        "gloss": 'Вживається як "прислівник"\\примітка',
+        "matches": [
+            {"lemma": "щодня", "pos": "adv", "tags": "adv"},
+            {"lemma": "кращий", "pos": "adj", "tags": "adj:m:v_naz"},
+        ],
+    }
+    ascii_indented_json = json.dumps(payload, indent=2, ensure_ascii=True)
+    assert "\\u0449\\u043e\\u0434\\u043d\\u044f" in ascii_indented_json
+
+    # Positive 1: \uXXXX JSON fragment and escaped quote/backslash prose match through _ClaimMatcher and record().
+    matcher = _ClaimMatcher()
+    assert matcher('"lemma": "щодня", "pos": "adv"', ascii_indented_json) is True
+    assert matcher('Вживається як "прислівник"\\примітка', ascii_indented_json) is True
+    assert matcher('"gloss": "Вживається як \\"прислівник\\"\\\\примітка"', ascii_indented_json) is True
+
+    result, expected, comments, calls = _record_formatted_excerpt(
+        monkeypatch, tmp_path / "rec-u-frag", ascii_indented_json, '"lemma": "щодня", "pos": "adv"',
+    )
+    assert not isinstance(result, Exception), result
+    assert result["verdict"] == "APPROVED" and len(comments) == 1 and calls == {"posts": 1, "statuses": 1}
+    assert expected.claims_unsupported == 0
+
+    result_q, expected_q, comments_q, calls_q = _record_formatted_excerpt(
+        monkeypatch, tmp_path / "rec-quote-bs", ascii_indented_json, 'Вживається як "прислівник"\\примітка',
+    )
+    assert not isinstance(result_q, Exception), result_q
+    assert result_q["verdict"] == "APPROVED" and len(comments_q) == 1 and calls_q == {"posts": 1, "statuses": 1}
+    assert expected_q.claims_unsupported == 0
+
+    # Positive 2: AGY JSON-serialized MCP envelope wrapping ensure_ascii=True JSON output.
+    agy_envelope = json.dumps(
+        {"content": [{"type": "text", "text": ascii_indented_json}], "isError": False},
+        ensure_ascii=True,
+    )
+    result_env, expected_env, _, _ = _record_formatted_excerpt(
+        monkeypatch, tmp_path / "rec-agy-env", agy_envelope, '"lemma": "щодня", "pos": "adv"',
+    )
+    assert not isinstance(result_env, Exception), result_env
+    assert result_env["verdict"] == "APPROVED" and expected_env.claims_unsupported == 0
+
+    # Positive 3: Relay capture with ensure_ascii=True JSON text block matches verbatim Ukrainian JSON fragment.
+    relay_trace = json.dumps({
+        "tool": "verify_words",
+        "arguments": {"words": ["щодня"]},
+        "result": {"content": [{"type": "text", "text": ascii_indented_json}], "isError": False},
+    }, ensure_ascii=True) + "\n"
+    relay_events = captured_sources_events(relay_trace, trusted_relay=True)
+    relay_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+        {"summary": "Looks good.", "sources": '"lemma": "щодня", "pos": "adv"'}, ensure_ascii=False,
+    ) + "\n```\n"
+    _, relay_res = validate_ukrainian_reply_claims(relay_reply, tool_events=relay_events)
+    assert relay_res.claims_unsupported == 0, relay_res.dropped_claims
+
+    # Negative: fabricated excerpts, altered spacing, cross-word/cross-call borrowing, double-escaped literal \u,
+    # and JSON-member spoofs hidden inside JSON string values (including \u0022) must all remain refused.
+    assert matcher('"lemma": "щоденно", "pos": "adv"', ascii_indented_json) is False
+    assert matcher('Вживається як "іменник"\\примітка', ascii_indented_json) is False
+    assert matcher('"lemma":"щодня","pos":"adv"', ascii_indented_json) is False
+    assert matcher('"lemma": "щодня", "pos": "adj"', ascii_indented_json) is False
+    assert matcher("щодня кращий", ascii_indented_json) is False
+    assert matcher("щодня adj", ascii_indented_json) is False
+
+    spoof_raw = json.dumps({"word": "щодня", "note": '"pos": "noun"'}, indent=2, ensure_ascii=False)
+    spoof_unicode_quote = '{"word": "\\u0449\\u043e\\u0434\\u043d\\u044f", "note": "\\u0022pos\\u0022: \\u0022noun\\u0022"}'
+    assert matcher('"pos": "noun"', spoof_raw) is False
+    assert matcher('"pos": "noun"', spoof_unicode_quote) is False
+
+    literal_backslash_u = '{"note": "\\\\u0432\\\\u043e\\\\u0434\\\\u0430"}'
+    assert matcher("вода", literal_backslash_u) is False
+
+    # Cross-call fragment borrowing stays refused across two JSON-escaped calls.
+    two_calls = (
+        json.dumps({
+            "tool": "verify_words",
+            "arguments": {"words": ["вода"]},
+            "result": {"content": [{"type": "text", "text": json.dumps({"lemma": "вода", "pos": "noun"}, ensure_ascii=True)}]},
+        }) + "\n"
+        + json.dumps({
+            "tool": "verify_words",
+            "arguments": {"words": ["кращий"]},
+            "result": {"content": [{"type": "text", "text": json.dumps({"lemma": "кращий", "pos": "adj"}, ensure_ascii=True)}]},
+        }) + "\n"
+    )
+    two_events = captured_sources_events(two_calls, trusted_relay=True)
+    for bad_excerpt in ('"lemma": "вода", "pos": "adj"', "вода кращий"):
+        bad_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+            {"summary": "Looks good.", "sources": bad_excerpt}, ensure_ascii=False,
+        ) + "\n```\n"
+        _, bad_res = validate_ukrainian_reply_claims(bad_reply, tool_events=two_events)
+        assert bad_res.claims_unsupported == 1, bad_excerpt
+        assert bad_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", bad_excerpt
+

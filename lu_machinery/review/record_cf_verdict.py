@@ -5609,6 +5609,93 @@ def _retained_relay_sources(
     return events
 
 
+_MAX_SAVED_TOOL_RESULTS_BYTES = 16 * 1024 * 1024
+
+
+def _safe_subdir(base: Path, rel: str) -> Path | None:
+    """Return ``base / rel`` only when every component from ``base`` down is a non-symlink directory we own."""
+    parts = PurePosixPath(rel).parts
+    if not parts or ".." in parts:
+        return None
+    uid = os.geteuid()
+    cur_fd: int | None = None
+    try:
+        cur_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if os.fstat(cur_fd).st_uid != uid:
+            return None
+        for part in parts:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if os.fstat(cur_fd).st_uid != uid:
+                return None
+        return base.joinpath(*parts)
+    except OSError:
+        return None
+    finally:
+        if cur_fd is not None:
+            os.close(cur_fd)
+
+
+def _task_allowed_sources_roots(task_root: Path, task_id: str) -> tuple[Path, ...]:
+    """Per-task capture directories allowed for offloaded Sources outputs (never shared ``logs/`` or host dirs)."""
+    if not TASK_ID.fullmatch(task_id) or ".." in PurePosixPath(task_id).parts:
+        return ()
+    roots: list[Path] = []
+    for base in (task_root, task_root / ARCHIVE_DIR_NAME):
+        for rel in (
+            f"logs/{task_id}.tool-results",
+            f"{task_id}.tool-results",
+            f"{task_id}.artifacts",
+        ):
+            safe_dir = _safe_subdir(base, rel)
+            if safe_dir is not None:
+                roots.append(safe_dir)
+    return tuple(roots)
+
+
+def _read_saved_tool_results(task_root: Path, task_id: str) -> tuple[dict[str, Any], ...]:
+    """Safely read this task's retained ``<task-id>.tool-results.json`` export, if present."""
+    if not TASK_ID.fullmatch(task_id) or ".." in PurePosixPath(task_id).parts:
+        return ()
+    parts = PurePosixPath(f"{task_id}.tool-results.json").parts
+    uid = os.geteuid()
+    for base in (task_root, task_root / ARCHIVE_DIR_NAME):
+        cur_fd: int | None = None
+        try:
+            cur_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            if os.fstat(cur_fd).st_uid != uid:
+                continue
+            for part in parts[:-1]:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                if os.fstat(cur_fd).st_uid != uid:
+                    raise OSError("unowned directory")
+            file_fd = safe_open_below(cur_fd, parts[-1], os.O_RDONLY)
+            with os.fdopen(file_fd, "rb") as handle:
+                raw = handle.read(_MAX_SAVED_TOOL_RESULTS_BYTES + 1)
+        except OSError:
+            continue
+        finally:
+            if cur_fd is not None:
+                os.close(cur_fd)
+        if len(raw) > _MAX_SAVED_TOOL_RESULTS_BYTES:
+            return ()
+        try:
+            payload = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return ()
+        if (
+            isinstance(payload, dict)
+            and payload.get("schema") == "agy-tool-results.v1"
+            and isinstance(payload.get("calls"), list)
+        ):
+            return tuple(item for item in payload["calls"] if isinstance(item, dict))
+        return ()
+    return ()
+
+
 def _require_ukrainian_claim_support(
     task: Mapping[str, Any], reply: str, task_id: str, task_root: Path,
 ) -> None:
@@ -5633,8 +5720,14 @@ def _require_ukrainian_claim_support(
         retained = _retained_relay_sources(task, task_id, task_root)
         if retained is None:
             path = _hot_or_archived(task_root, f"logs/{task_id}.stdout.log")
+            allowed_roots = _task_allowed_sources_roots(task_root, task_id)
+            saved_outputs = _read_saved_tool_results(task_root, task_id)
             try:
-                events = captured_sources_events(path.read_text(encoding="utf-8"))
+                events = captured_sources_events(
+                    path.read_text(encoding="utf-8"),
+                    allowed_output_roots=allowed_roots,
+                    saved_step_outputs=saved_outputs,
+                )
             except (OSError, UnicodeError):
                 events = ()
         else:

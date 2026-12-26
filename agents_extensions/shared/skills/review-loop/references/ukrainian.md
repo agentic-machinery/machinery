@@ -61,10 +61,15 @@ each id in the packet's coverage set. Each row has four string fields.
   captured Sources output.
 
 The recorder trims each semicolon-separated clause; an evidence `quote` or `expected` text is used
-whole. The excerpt must then occur in the captured output as written, with one allowance. On both
-sides, a line break with the spaces and tabs around it counts as one space. A captured line break and
-its indentation may therefore be written as one space. Copy JSON with its spacing as captured, for
-example `"lemma": "щодня", "pos": "adv"` from indented output.
+whole. The excerpt must then occur in the captured output as written, with two narrow allowances.
+First, on both sides, a line break with the spaces and tabs around it counts as one space, so a
+captured line break and its indentation may be written as one space. Copy JSON with its spacing as
+captured, for example `"lemma": "щодня", "pos": "adv"` from indented output. Second, when captured
+Sources output is JSON-serialized with escapes (`\uXXXX`, `\"`, `\\`), Unicode escapes inside JSON
+string literals are decoded without changing JSON structure, spacing or syntax escapes, and a
+non-member verbatim excerpt may match inside a single decoded JSON string value without joining
+across fields, words or calls. A JSON member fragment (such as `"pos": "noun"`) still matches only
+actual JSON structure, never text hidden inside a string value.
 
 Two edge rules apply to the excerpt. First, a `sources` clause, a source-naming clause, and a `quote`
 or `expected` that names a source term cannot have a Unicode alphanumeric character or underscore
@@ -104,6 +109,12 @@ of the review, not only the receipts a row cites:
 Words are compared in composed form and without stress marks, case or apostrophe differences,
 against each call's own JSON result (its `structuredContent` or a text block that is one JSON object),
 whichever seat captured the call. Any other wording needs a literal excerpt, and `sources` excerpts are always literal.
+When a provider writes a long Sources reply to a file and leaves only a shortened preview in its
+stream, the recorder reads the full reply only from this review run's verified relay capture, its
+retained `.tool-results.json` export, or its own per-task capture directory (within a bounded size
+limit, never following symlinks or reading arbitrary host paths). If a required Sources reply is
+truncated, unreadable, oversized, or outside those bounds, the recorder fails closed with
+`captured_output_truncated_or_offloaded` rather than accepting a partial preview.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
