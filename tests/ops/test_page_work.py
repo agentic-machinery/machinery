@@ -21,6 +21,7 @@ PAGE, PUBLIC = "life/example", "bio/example"
 IDS = [f"{n:08x}" for n in range(1, 7)]
 PLAN, TUTOR = "a" * 64, "b" * 64
 ORDER = "# Compare every sentence with its source\n\nAnswer every number.\n\n## The page: {page}\n\n"
+HARNESS = {"agy": "gemini", "codex": "gpt", "claude": "claude"}
 MODELS = {"gpt": "gpt-6.2-sol", "gemini": "gemini-4-neon-high", "claude": "claude-opus-5-6"}
 
 
@@ -47,24 +48,31 @@ class Site:
     def list(self, *pages):
         (self.batch / work.LIST).write_text(json.dumps({"pages": pages}))
 
-    def push(self, number=7, head="1", *, slug="example", files=("entry.json",), agents=("agy/first-writer",), fork=False, **text):
+    def push(self, number=7, head="1", *, slug="example", files=("entry.json",), agents=("agy/first-writer",), fork=False, base="main", **text):
         """A new head. ``text`` says what its orders look like."""
         self.pulls[number] = {"head": head * 40, "files": [
-            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork}
+            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base}
+        for harness, name in (agent.split("/") for agent in agents if agent):
+            if harness in HARNESS and not (self.tasks / f"{name}.json").exists():
+                self.write(name, status="done", run_nonce="n", model=MODELS[HARNESS[harness]])
         self.texts[head * 40] = {"parts": {"1": ["one"], "2": ["two"]}, "ids": IDS, "open": IDS, "whole": [], "writers": [], **text}
 
     def get(self, endpoint):
         self.asked.append(endpoint)
         name = endpoint.split("?")[0]
         if name == "pulls":
-            return [{"number": n, "head": {"sha": p["head"], "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
+            return [{"number": n, "base": {"ref": p["base"]},
+                     "head": {"sha": p["head"], "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
                     for n, p in self.pulls.items()]
         if name.startswith("compare/"):
             return self.diff
         pull = self.pulls[int(name.split("/")[1])]
         if name.endswith("/files"):
             return [{"filename": f, "status": "modified"} for f in pull["files"]]
-        return [{"commit": {"message": f"Change\n\nX-Agent: {a}\n"}} for a in pull["agents"]]
+        if name.endswith("/commits"):
+            return [{"sha": "c" * 40, "parents": [{}], "commit": {"message": f"Change\n\nX-Agent: {a}\n" if a else "Change"}}
+                    for a in pull["agents"]]
+        return {"head": {"sha": pull["head"]}, "changed_files": len(pull["files"]), "commits": len(pull["agents"]), **pull.get("now", {})}
 
     def prepare(self, root, page, number, head, tutor, out):
         self.built.append(head[0])
@@ -299,6 +307,113 @@ def test_new_pictures_and_sounds_of_the_page_do_not_stop_it(site):
     assert site.parts() == ALL
 
 
+@pytest.mark.parametrize("change", [{"base": "codex/scripts"}, {"now": {"head": {"sha": "9" * 40}}}])
+def test_files_that_do_not_belong_to_this_commit_and_main_prove_nothing(site, change):
+    """Defect class: a program of a branch runs, because the file list came from another base or a later commit."""
+    site.push(**{k: v for k, v in change.items() if k == "base"})
+    site.pulls[7].update(change)
+    site.run()
+    assert not site.built
+
+
+def test_list_of_files_that_github_cuts_off_stops_the_page(site):
+    """Defect class: a program hidden behind the last file that GitHub lists."""
+    site.pulls[7]["now"] = {"changed_files": 3001}
+    site.run()
+    assert not site.built and "more files" in site.entry()["reason"]
+
+
+@pytest.mark.parametrize("agent", ["opencode/unknown-one", "agy/unknown-one", "cursor-agent/unknown-one", ""])
+def test_author_whose_company_is_not_known_is_never_passed_over(site, agent):
+    """Defect class: a company that compares its own page, because the page's author was not recognised."""
+    site.push(agents=[agent])
+    (site.tasks / "unknown-one.json").unlink(missing_ok=True)
+    site.run()
+    assert not site.starts and "not known which company" in site.entry()["reason"]
+    site.list({"page": "bio/example", "writers": ["gpt"]})
+    site.run()
+    assert [p for p in site.parts() if p[0] in "gc"] == ["claude-1", "gemini-1"]
+
+
+def test_company_is_read_from_the_model_and_not_from_the_program_that_ran_it(site):
+    """Defect class: a page by GPT compared by GPT, because it was written through another program."""
+    site.write("through-another", status="done", run_nonce="n", model="gemini-4-neon", resolved_model="gpt-6.2-sol")
+    site.push(agents=["opencode/through-another"])
+    site.run()
+    assert [p for p in site.parts() if p[0] in "gc"] == ["claude-1", "gemini-1"]
+
+
+def test_rest_of_a_comparison_comes_from_the_text_that_its_checker_had(site):
+    """Defect class: a half comparison that can never become a whole one, because a sentence was repaired meanwhile."""
+    site.run()
+    site.finish("gpt-1", reply="\n".join(json.dumps({"id": i, "verdict": "ok"}) for i in IDS[:4]))
+    site.finish()
+    site.push(head="2", ids=[*IDS[:5], "f" * 8], open=["f" * 8])
+    site.run()
+    rest = next(t for t in site.starts if site.part(t) == "gpt-2")
+    assert proof.ORDER_SENTENCE.findall((site.tasks / f"{rest}.prompt").read_text()) == IDS[4:]
+    assert "changed-1" in site.parts()
+
+
+def test_checker_whose_company_writes_meanwhile_does_not_finish_its_comparison(site):
+    """Defect class: half a comparison that its own company completes after it changed the page."""
+    site.run()
+    site.finish("claude-1", reply="\n".join(json.dumps({"id": i, "verdict": "ok"}) for i in IDS[:4]))
+    site.finish()
+    site.push(head="2", agents=["agy/first-writer", "claude/repair-editor"], open=[])
+    site.run()
+    assert site.parts() == ALL and "No second company" in site.entry()["reason"]
+
+
+def test_part_that_was_held_back_is_read_when_only_a_picture_changed(site):
+    """Defect class: a page called finished although one part was never read again."""
+    site.run()
+    site.finish()
+    site.push(head="2")
+    site.outcomes = {"2-2": "hold"}
+    site.run()
+    assert "2-2" not in site.parts() and "1-2" in site.parts()
+    site.outcomes = {}
+    site.run()
+    assert "2-2" in site.parts()
+
+
+@pytest.mark.parametrize("change", ["closed", "unlisted"])
+def test_page_that_leaves_while_its_orders_are_made_does_not_keep_the_program_busy(site, monkeypatch, change):
+    """Defect class: a loop without a pause that asks GitHub for ever about a build nobody takes."""
+    build = site.prepare
+
+    def leave(*args):
+        build(*args)
+        site.pulls.clear() if change == "closed" else site.list()
+
+    monkeypatch.setattr(work, "prepare", leave)
+    seen = []
+    monkeypatch.setattr(work.Work, "_pass", lambda self, pool, act=work.Work._pass: (seen.append(1), len(seen) < 50 or pytest.fail("endless"), act(self, pool)))
+    site.run()
+    assert not site.starts and len(seen) < 50
+
+
+def test_readings_of_an_earlier_pull_request_still_end_and_free_the_place(site):
+    """Defect class: a page place that is lost for ever when a second pull request takes over the page."""
+    site.run()
+    site.pulls.clear()
+    site.push(8, head="2")
+    site.run()
+    assert site.parts() == ALL and site.entry(number=7)["state"] == "running"
+    site.finish()
+    site.run()
+    assert site.entry(number=7)["state"] == "waiting" and len(site.starts) == 10
+
+
+def test_second_run_beside_the_first_does_nothing(site):
+    """Defect class: two runs that build into one folder and delete each other's orders."""
+    with work.runner.turn(site.batch / "page-history/packets") as mine:
+        assert mine
+        site.run()
+        assert not site.asked and not site.built
+
+
 def test_foreign_branch_is_never_looked_at(site):
     """Defect class: a stranger's pull request that names a listed page starts readings."""
     site.push(fork=True)
@@ -342,6 +457,33 @@ def test_build_that_fails_is_tried_twice_and_another_page_goes_on(site):
     site.run()
     assert site.built.count("1") == 2 and site.entry()["state"] == "stopped" and "build-fixture.mjs" in site.entry()["reason"]
     assert site.entry("life/second", 8)["state"] == "running"
+
+
+def test_failed_build_of_an_older_text_is_no_try_of_the_new_one(site, monkeypatch):
+    """Defect class: a page that asks too early, because a fault of the text before it was counted."""
+    build = site.prepare
+    fault = work.BuildError("node build.mjs ended with 1", "")
+
+    def moved(*args):
+        if args[3][0] == "1":
+            site.push(head="2", fault=fault)
+        build(*args)
+
+    monkeypatch.setattr(work, "prepare", moved)
+    site.push(fault=fault)
+    site.run()
+    assert site.built == ["1", "2", "2"] and "could not be made" in site.entry()["reason"]
+
+
+def test_branch_that_goes_back_to_an_earlier_commit_uses_its_orders_again(site):
+    """Defect class: a page that can never go on, because the folder of its text is there already."""
+    site.run()
+    site.finish()
+    site.push(head="2")
+    site.diff["files"] = [{"filename": "plans/teacher-reads/bio/example.json"}]
+    site.run()
+    site.push(head="1")
+    assert site.run() == [] and site.entry()["state"] == "done" and site.built == ["1"]
 
 
 def test_unlisted_page_starts_nothing_and_its_running_readings_are_still_settled(site):

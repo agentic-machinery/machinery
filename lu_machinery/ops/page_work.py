@@ -43,12 +43,12 @@ _BUILD_S = 600  # not-a-parameter: guard of one build step, a page takes about 2
 _KINDS = {"bio": "life", "life": "life", "hist": "history", "history": "history"}
 _BUILDS = {"bio": "src/trail-post/bio/build-fixture.mjs", "hist": "src/trail-post/history/build-fixture.ts"}
 _FAMILIES = {"openai": "gpt", "anthropic": "claude", "google": "gemini"}
-_HARNESS = {"codex": "gpt", "claude": "claude", "agy": "gemini", "opencode": "gemini"}
+_HARNESS = {"codex": "gpt", "claude": "claude"}  # The others run models of several companies.
 # What a page's pull request may change. The build runs the scripts of its branch, so nothing else is built here.
 _DATA = re.compile(r"(plans|docs|tests|site/(public|page-versions|tests|e2e))/.+|site/src/data/.+\.(json|webp|png|jpg|mp3|ogg)")
 # The reader sees none of these, so a commit that changes nothing else keeps the text.
 _RECORDS = re.compile(r"plans/teacher-reads/.+|site/src/data/(source|language)-checks/.+|site/page-versions/.+")
-_AGENT = re.compile(r"(?m)^X-Agent:[ \t]*([a-z]+)/([\w.-]+)[ \t]*$")
+_AGENT = re.compile(r"(?m)^X-Agent:[ \t]*([a-z][a-z0-9-]*/[\w.-]+)[ \t]*$")
 _ITEM = re.compile(r"(?m)^(?=- \[[0-9a-f]{8}\] )")
 
 
@@ -78,8 +78,9 @@ def listed(batch: Path) -> dict[str, Row]:
     for item in _json(raw)["pages"]:
         row = {"page": item} if isinstance(item, str) else dict(item)
         kind, slug = str(row["page"]).split("/")
-        if (kind not in _KINDS or not life.valid_slug(slug) or row.keys() - {"page", "order", "runs"}
-                or type(row.setdefault("order", False)) is not bool or type(row.setdefault("runs", MAX_RUNS)) is not int):
+        if (kind not in _KINDS or not life.valid_slug(slug) or row.keys() - {"page", "order", "runs", "writers"}
+                or type(row.setdefault("order", False)) is not bool or type(row.setdefault("runs", MAX_RUNS)) is not int
+                or not set(row.setdefault("writers", [])) <= set(_FAMILIES.values())):
             raise ValueError("The page list holds an entry that is not understood")
         pages[f"{_KINDS[kind]}/{slug}"] = row
     return pages
@@ -105,14 +106,22 @@ def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
         number, head = pull["number"], pull["head"]["sha"]
         if (pull["head"].get("repo") or {}).get("full_name") != proof.SITE or not proof.SHA.fullmatch(head):
             continue  # A foreign branch is never built here.
+        if pull["base"]["ref"] != "main":
+            continue  # Its files are compared with a branch that nobody has reviewed.
         if (row := known.get(number)) is None or row["head"] != head:
             files = _pages(get, f"pulls/{number}/files")
             pages = sorted({*proof.changed(files), *proof.recorded(files)})
             commits = _pages(get, f"pulls/{number}/commits") if pages else []
+            now = get(f"pulls/{number}")
+            if now["head"]["sha"] != head:
+                continue  # A push came in between, so the files may be those of another commit. The next run reads again.
+            whole = len(files) == now["changed_files"] and (not pages or len(commits) == now["commits"])
             row = {
                 "number": number, "head": head, "pages": pages,
-                "foreign": next((f["filename"] for f in files if not _DATA.fullmatch(f["filename"])), None),
-                "agents": sorted({"/".join(m) for c in commits for m in _AGENT.findall(c["commit"]["message"])}),
+                "foreign": next((f["filename"] for f in files if not _DATA.fullmatch(f["filename"])),
+                                None if whole else "more files or commits than GitHub lists"),
+                "agents": sorted({agent for c in commits for agent in _AGENT.findall(c["commit"]["message"])
+                                  or ([] if len(c["parents"]) > 1 else [f"unknown/{c['sha'][:7]}"])}),
             }
         rows.append(row)
     if rows != list(known.values()):
@@ -216,18 +225,25 @@ class Work(runner.Runner):
         self.get, self.root, self.private = get, root, tutor
         self.folder = self.batch / history.DIR_NAME
         self.builds: dict[str, Future[None]] = {}
+        self.ended: dict[str, Future[None]] = {}
 
     def run(self) -> None:
-        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with runner.turn(self.folder / "packets") as alone:  # A second run would build into the same folders.
+            if alone:
+                self._work()
+
+    def _work(self) -> None:
         with ThreadPoolExecutor(runner.MAX_PAGES) as pool:
             while True:
-                with runner.turn(self.batch, wait=True):
+                with runner.turn(self.folder, wait=True):
                     self._pass(pool)
                 if not self.builds:
                     return
                 wait(self.builds.values(), timeout=_PAUSE_S, return_when=FIRST_COMPLETED)
 
     def _pass(self, pool: ThreadPoolExecutor) -> None:
+        # Taken out here, whatever becomes of the page meanwhile, or the loop above would never wait again.
+        self.ended = {page: self.builds.pop(page) for page, build in list(self.builds.items()) if build.done()}
         wanted = listed(self.batch)
         working = runner.working(self.batch)
         if not wanted and not working:
@@ -268,6 +284,10 @@ class Work(runner.Runner):
                 attempt.update(state="done" if task["status"] == "done" else "stopped", why=f"Task {task['status']}")
 
     def _page(self, page: str, item: Row | None, mine: list[Row], entry: Row, runs: list[Row], pool: ThreadPoolExecutor) -> None:
+        earlier = [r for r in runs if "pr" in r and r is not entry and r["state"] == "running"]
+        for old in earlier:  # Its tasks still end, and until then they keep the page's place.
+            self._refresh(page, old)
+            _show(old, "Another pull request took over this page")
         self._refresh(page, entry)
         try:
             why = self._next(page, item, mine, entry, runs, pool) if item else "No longer on the list"
@@ -285,8 +305,8 @@ class Work(runner.Runner):
         pull = mine[0]
         if pull["foreign"]:
             raise NeedsDecision(f"The pull request also changes {pull['foreign']}, so its page is not built here")
-        if any("pr" not in run and run["state"] == "running" for run in runs):
-            return "An order from the page history is running"
+        if any(run is not entry and run["state"] == "running" for run in runs):
+            return "An order from the page history or an earlier pull request is still running"
         for agent in pull["agents"]:  # Somebody who still writes would change the text under the readers.
             name = agent.split("/")[1]
             if proof.TASK.fullmatch(name) and (task := runner._found(self.batch, name)) and not runner._over(task):
@@ -296,7 +316,7 @@ class Work(runner.Runner):
         packet = self._packet(page, pull, entry, pool)
         if isinstance(packet, str):
             return packet
-        needs = self._needs(packet, entry, {_HARNESS[a.split("/")[0]] for a in pull["agents"] if a.split("/")[0] in _HARNESS})
+        needs = self._needs(packet, entry, self._authors(pull, item["writers"]))
         entry["steps"] = sorted({need["step"] for need in needs} | {a["step"] for a in entry["attempts"] if a["state"] == "running"})
         for need in needs:
             count = sum((a["step"], a["part"]) == (need["step"], need["part"]) for a in entry["attempts"])
@@ -313,23 +333,37 @@ class Work(runner.Runner):
             return "Readings are running"
         return "Waiting for account pace or capacity" if needs else FINISHED
 
+    def _authors(self, pull: Row, told: Sequence[str]) -> set[str]:
+        """The companies that wrote this pull request, by the model in the task record. Who is not known may not be passed over."""
+        families = set(told)
+        for agent in pull["agents"]:
+            harness, name = agent.split("/")
+            task = runner._task(self.batch, name) if proof.TASK.fullmatch(name) else None
+            try:
+                families.add(_family(str((task or {}).get("resolved_model") or (task or {}).get("model"))))
+            except (runner.IdentityError, KeyError):
+                if harness in _HARNESS:
+                    families.add(_HARNESS[harness])
+                elif not told:
+                    raise NeedsDecision(f"It is not known which company wrote as {agent}. Name the writers in the list") from None
+        return families
+
     def _packet(self, page: str, pull: Row, entry: Row, pool: ThreadPoolExecutor) -> Row | str:
         folder = self.folder / "packets" / page.replace("/", "-")
-        if done := self.builds.get(page):
-            if not done.done():
-                return "Preparing the reading orders"
-            del self.builds[page]
-            if fault := done.exception():
-                self._fault(page, fault if isinstance(fault, Exception) else RuntimeError())
-                if isinstance(fault, BuildError):  # The reason names the command, its own words stand beside the orders.
-                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    history.replace_file(folder, "last-failure.log", fault.said.encode())
-                tries = entry["failed"]["tries"] if entry.get("failed", {}).get("head") == pull["head"] else 0
-                entry["failed"] = {"head": pull["head"], "tries": tries + 1,
-                                   "why": str(fault) if isinstance(fault, BuildError) else type(fault).__name__}
+        if page in self.builds:
+            return "Preparing the reading orders"
+        done = self.ended.get(page) if entry.get("head") == pull["head"] else None  # A fault of an older text is over.
+        if fault := done and done.exception():
+            self._fault(page, fault if isinstance(fault, Exception) else RuntimeError())
+            if isinstance(fault, BuildError):  # The reason names the command, its own words stand beside the orders.
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                history.replace_file(folder, "last-failure.log", fault.said.encode())
+            tries = entry["failed"]["tries"] if entry.get("failed", {}).get("head") == pull["head"] else 0
+            entry["failed"] = {"head": pull["head"], "tries": tries + 1,
+                               "why": str(fault) if isinstance(fault, BuildError) else type(fault).__name__}
         head = entry.get("head")
         if head != pull["head"]:
-            if head and (folder / head).exists() and self._same_text(head, pull["head"]):
+            if head and (folder / head).exists() and not (folder / pull["head"]).exists() and self._same_text(head, pull["head"]):
                 os.symlink(os.path.realpath(folder / head), folder / pull["head"])
             entry["head"] = pull["head"]
         ready = folder / pull["head"]
@@ -358,27 +392,33 @@ class Work(runner.Runner):
             if attempt["state"] == "done" and not self._teacher_form(attempt):
                 raise NeedsDecision(f"The answer of {attempt['task_id']} is not in the form of a reading, the tool needs a repair")
         read = {unit for a in teacher for unit in a["units"]}
-        fresh = any(a["fingerprint"] == packet["fingerprint"] for a in teacher)
         parts = [p for p in packet["parts"] if not read.issuperset(p["units"])]
-        if not parts and not fresh:  # Something outside the words changed, a picture for example.
-            parts = [p for p in packet["parts"] if p["part"] != "all"]
+        before = {unit for a in teacher if a["fingerprint"] != packet["fingerprint"] for unit in a["units"]}
+        if all(before.issuperset(p["units"]) for p in packet["parts"]):  # No word changed, but a picture for example.
+            now = {a["part"] for a in teacher if a["fingerprint"] == packet["fingerprint"]}
+            parts = [p for p in packet["parts"] if p["part"] not in {"all", *now}]
         needs += [{"step": "teacher_read", "part": p["part"], "family": "gemini", "units": p["units"], "packet": p} for p in parts]
 
         text, compared = packet["sentences"], [a for a in live if a["step"] == "source_check"]
         done = {a["task_id"]: self._compared(a) for a in compared}
-        readers = list(dict.fromkeys(a["family"] for a in compared if a["part"] != "changed"))
         outside = [f for f in ("gpt", "gemini", "claude") if f not in authors.union(packet["writers"])]
+        rests: dict[str, list[str]] = {}  # What a checker who stopped early has not answered.
+        whole = {a["family"]: a for a in compared if a["part"] != "changed"}
+        for family in whole:
+            own = [a for a in compared if a["part"] == family]
+            asked = [i for a in own for i in a["ids"]]
+            if rest := [i for i in dict.fromkeys(asked) if not any(i in done[a["task_id"]] for a in own)]:
+                rests[family] = rest
+        # Who wrote on the page meanwhile can no longer finish a comparison, so it does not count.
+        readers = [family for family in whole if family not in rests or family in outside]
         lacking = 2 - len({*packet["whole"], *readers})
         added = [f for f in outside if f not in packet["whole"] and f not in readers][:max(lacking, 0)]
         if len(added) < lacking:
             raise NeedsDecision("No second company is left that did not write this page, so nobody may compare it whole")
         # One order for the whole page: the publication check knows a whole reading by its unbroken list of sentences.
         needs += [{"step": "source_check", "part": family, "family": family, "ids": text} for family in added]
-        for family in readers:  # A checker who stopped early gets the rest, as far as those sentences still stand.
-            own = [a for a in compared if a["part"] == family]
-            asked = {i for a in own for i in a["ids"]}.difference(*(done[a["task_id"]] for a in own))
-            if rest := [i for i in text if i in asked]:
-                needs.append({"step": "source_check", "part": family, "family": family, "ids": rest})
+        needs += [{"step": "source_check", "part": family, "family": family, "ids": rests[family], "head": whole[family]["head"]}
+                  for family in readers if family in rests]  # From the order it had, or its reading would never be a whole one.
         planned = {i for ids in done.values() for i in ids} | {i for n in needs for i in n.get("ids", ())}
         if left := [i for i in packet["open"] if i not in planned]:
             if not outside:
@@ -421,7 +461,7 @@ class Work(runner.Runner):
             attempt: Row = {"step": need["step"], "part": need["part"], "try": need["try"], "family": need["family"], "task_id": task_id,
                        "state": "running", "handed_at": datetime.now(UTC).isoformat(),
                        **{key: packet[key] for key in ("fingerprint", "plan_sha256", "tutor_sha256")},
-                       **{key: need[key] for key in ("units", "ids") if key in need}}
+                       **{key: need[key] for key in ("units", "ids") if key in need}, "head": need.get("head", pull["head"])}
             starts.append((attempt, self._order(page, item, packet, need, task_id)))
         entry["attempts"] += [attempt for attempt, _ in starts]
         _show(entry, "Starting the readings")
@@ -446,7 +486,8 @@ class Work(runner.Runner):
             for name in part["inputs"]:
                 extra += ["--input", os.path.realpath(packet["folder"] / name)]
         else:
-            text = cut((packet["folder"] / "sentences.md").read_text(encoding="utf-8"), need["ids"], task_id)
+            order = packet["folder"].with_name(need.get("head", packet["folder"].name)) / "sentences.md"
+            text = cut(order.read_text(encoding="utf-8"), need["ids"], task_id)
         if item["order"]:
             args.append("--order")
         briefs = self.folder / "briefs"

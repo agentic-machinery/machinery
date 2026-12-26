@@ -268,9 +268,8 @@ def working(batch: Path) -> set[str]:
 
 
 @contextmanager
-def turn(batch: Path, *, wait: bool = False) -> Iterator[bool]:
-    """Only one program at a time decides about pages. False when another one is deciding."""
-    root = batch / history.DIR_NAME
+def turn(root: Path, *, wait: bool = False) -> Iterator[bool]:
+    """Only one program at a time works under this folder. False when another one does."""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
     try:
@@ -392,7 +391,7 @@ class Runner:
         self.head = ""  # The content commit that the collected evidence contains at least.
 
     def tick(self) -> None:
-        with turn(self.batch) as mine:
+        with turn(self.batch / history.DIR_NAME) as mine:
             if mine:
                 self._tick()
 
