@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -1392,6 +1393,64 @@ def test_sre_timers_routine_reports_filed_while_alerts_wake(
     assert payload2["event"] == "mail"
     assert payload2["mail"]["message_id"] == tricky.message_id
     assert _delivery_row(plane, tricky.delivery_ids[0])["state"] == "queued"
+
+
+def test_watcher_does_not_reread_unchanged_state_or_replay_peer_reports(
+    isolated_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plane, tasks, _ = isolated_env
+    state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
+    _write_task(tasks, "worker")
+    watcher = seat_wait._WorkerWatcher(tasks, state_path=state)
+    peer = seat_wait._WorkerWatcher(tasks, state_path=state)
+    reads = 0
+    read = Path.read_text
+
+    def count_read(path: Path, **kwargs: Any) -> str:
+        nonlocal reads
+        if path == state:
+            reads += 1
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", count_read)
+    assert watcher.poll_ended() == []
+    assert reads == 0
+    _write_task(tasks, "worker", status="done")
+    assert peer.poll_ended() == [{"task_id": "worker", "run_nonce": "a" * 32, "status": "done"}]
+    assert watcher.poll_ended() == []
+    assert reads == 1
+    state.write_text("{", encoding="utf-8")
+    with pytest.raises(seat_wait.WorkerWatcherError, match="watcher_state_malformed"):
+        watcher.poll_ended()
+    state.unlink()
+    assert watcher.poll_ended() == [{"task_id": "worker", "run_nonce": "a" * 32, "status": "done"}]
+
+
+def test_watcher_does_not_rewrite_state_for_foreign_progress_but_saves_worker_end(
+    isolated_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plane, tasks, _ = isolated_env
+    state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
+    _write_task(tasks, "worker")
+    _write_task(tasks, "foreign", initiator="devops")
+    watcher = seat_wait._WorkerWatcher(tasks, state_path=state)
+    writes = 0
+    replace = os.replace
+
+    def count_replace(src: Path, dst: Path) -> None:
+        nonlocal writes
+        if dst == state:
+            writes += 1
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", count_replace)
+    _write_task(tasks, "foreign", status="done", initiator="devops")
+    assert watcher.poll_ended() == []
+    assert writes == 0
+    _write_task(tasks, "worker", status="done")
+    assert watcher.poll_ended() == [{"task_id": "worker", "run_nonce": "a" * 32, "status": "done"}]
+    assert writes == 1
+    assert seat_wait._WorkerWatcher(tasks, state_path=state).poll_ended() == []
 
 
 def test_worker_watcher_lock_free_scan_fingerprint_cache_and_typed_error_controls(

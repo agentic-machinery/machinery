@@ -871,6 +871,7 @@ class _WorkerWatcher:
         self._reported_set: set[tuple[str, str]] = set()
         self._watched: set[tuple[str, str]] = set()
         self._settled_fingerprints: dict[str, tuple[int, int, int]] = {}
+        self._state_identity: tuple[int, ...] | None = None
         self._initialize()
 
     @contextlib.contextmanager
@@ -992,17 +993,24 @@ class _WorkerWatcher:
             parsed[name] = (values[0], values[1], values[2])
         return parsed
 
+    def _state_file_identity(self) -> tuple[int, ...]:
+        st = self._state_path.stat()
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
     def _load_persisted(self) -> bool:
+        # Both lock acquisitions must notice a peer's commit, including during a scan.
         try:
-            exists = self._state_path.exists()
-        except OSError as exc:
-            raise WorkerWatcherError("watcher_state_io_error") from exc
-        if not exists:
+            identity = self._state_file_identity()
+        except FileNotFoundError:
+            self._state_identity = None
             self._reported = []
             self._reported_set = set()
             self._watched = set()
             self._settled_fingerprints = {}
             return False
+        if identity == self._state_identity:
+            return True
+        self._state_identity = None
         try:
             raw = self._state_path.read_text(encoding="utf-8")
         except OSError as exc:
@@ -1019,9 +1027,12 @@ class _WorkerWatcher:
         self._settled_fingerprints = (
             self._parse_fingerprints(data.get("settled_fingerprints")) if data.get("version") == 2 else {}
         )
+        self._state_identity = identity
         return True
 
     def _save_persisted(self, hot_keys: set[tuple[str, str]], present_files: set[str]) -> None:
+        # A failed write must never make an uncommitted report suppress a retry.
+        self._state_identity = None
         # Keep every reported entry still present in hot tasks plus the most recent historical entries.
         in_hot = [
             pair for pair in self._reported if pair in hot_keys or f"{pair[0]}.json" in present_files
@@ -1044,6 +1055,7 @@ class _WorkerWatcher:
             tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
             tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(tmp_path, self._state_path)
+            self._state_identity = self._state_file_identity()
         except OSError as exc:
             raise WorkerWatcherError("watcher_state_io_error") from exc
 
@@ -1159,9 +1171,9 @@ class _WorkerWatcher:
             disappeared_statuses[key] = self._lookup_disappeared(key[0], key[1])
 
         with self._state_lock():
-            self._load_persisted()
+            existed = self._load_persisted()
             ended: dict[tuple[str, str], str] = {}
-            changed = False
+            changed = not existed
             for key, (name, fp, rec) in hot_by_key.items():
                 status = rec.get("status")
                 if status in task_store.ACTIVE:
@@ -1183,9 +1195,9 @@ class _WorkerWatcher:
                         self._reported.append(key)
                         self._reported_set.add(key)
                 changed = True
-            if next_settled != self._settled_fingerprints:
-                self._settled_fingerprints = next_settled
-                changed = True
+            # Fingerprints are hints. A restart validates stale entries against the
+            # store. Flush them with the next durable watched/reported change.
+            self._settled_fingerprints = next_settled
             if changed:
                 self._save_persisted(set(hot_by_key), present_files)
             return [
