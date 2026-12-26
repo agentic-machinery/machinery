@@ -6,7 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import unquote
 
 import yaml
@@ -58,7 +58,7 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
     if not role and not task_id and not record.get("trial_label"):
         return {}
 
-    def refuse():
+    def refuse() -> NoReturn:
         raise model_pause.ModelRoleRefused("MODEL_ROLE_TRIAL_REFUSED: a labelled, qualified matching shadow is required")
 
     if not role or not task_id or record.get("mode") != "read-only":
@@ -75,7 +75,9 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
     now = model_pause.datetime.now(model_pause.UTC)
     if not any(model_pause._names(model).intersection(model_pause._names(entry["model"]))
                and role in {model_pause.normalize_role(item) for item in entry["roles"]}
-               and model_pause._utc(entry["start"]) <= now < model_pause._utc(entry["review_date"])
+               and (start := model_pause._utc(entry["start"])) is not None
+               and (review_date := model_pause._utc(entry["review_date"])) is not None
+               and start <= now < review_date
                for entry in policy["trials"]):
         refuse()
     qualified = store.read(task_id, missing_ok=True)
@@ -367,9 +369,9 @@ def advisory_binding(args, prompt: bytes) -> tuple[dict, str, str]:
 def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
     """Apply the legacy bounded-worker policy before creating a worktree or starting a provider."""
     try:
-        model = canonical_model_id(_normalize_native_claude_alias(args.agent, model))
+        canonical = canonical_model_id(_normalize_native_claude_alias(args.agent, model))
         requirement = advisory.bounded_requirement(
-            model, mode=args.mode, task_family=args.research_task_family, review_profile=args.review_profile,
+            canonical, mode=args.mode, task_family=args.research_task_family, review_profile=args.review_profile,
             owned_paths=[*args.owned_path, *args.research_owned_path], repo_root=repo,
         )
         task = args.advisory_task
@@ -379,7 +381,7 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
             return {}
         bound, prompt_sha, binding = advisory_binding(args, prompt)
         if task is None:
-            if model in advisory.driver_brief_models() and args.research_task_family in {
+            if canonical is not None and canonical in advisory.driver_brief_models() and args.research_task_family in {
                 "bounded_implementation", "readonly_recon", "mechanical_classification",
             }:
                 try:
@@ -389,7 +391,7 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
                         advisory.DRIVER_BRIEF_REFUSED, "the bound driver brief is not valid UTF-8",
                     ) from None
                 owned = advisory.validate_driver_brief(
-                    bound, repo_root=repo, brief_sha256=prompt_sha, model_id=model, brief_text=brief_text,
+                    bound, repo_root=repo, brief_sha256=prompt_sha, model_id=canonical, brief_text=brief_text,
                 )
                 return {"driver_brief": dict(advisory_args=bound, prompt_sha256=prompt_sha,
                                              dispatch_args_sha256=binding, owned_paths=owned)}
@@ -838,7 +840,7 @@ def check_branch_author_families(
     if low_tier:
         return author_task_id
     scope = facts
-    if facts.mixed_family and args.review_profile in {"code", "infra"}:
+    if facts.mixed_family and args.review_profile in {"code", "infra"} and reviewer:
         try:
             if reviewer in facts.excluded_families or not facts.shared_commit:
                 scope = facts.reviewer_scope(reviewer)

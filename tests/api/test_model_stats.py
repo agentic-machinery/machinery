@@ -4055,6 +4055,7 @@ def test_no_deliverable_counts_closed_cause_labels_from_settled_records(tmp_path
     for task, reason, extra in (
         ("outside", "outside_owned_paths: /private/escaped-path", {}), ("scope", "scope-breaker stop: note", {}),
         ("empty", "no_commits_or_unknown", {}), ("unknown", None, {}),
+        ("zero", "no_commits_no_changes", {}), ("unreadable", "commit_count_unknown: escaped-path", {}),
         ("deadline", None, {"error": "process deadline exceeded"}),
         ("other", "worktree_dirty_or_unknown", {}),
     ):
@@ -4073,9 +4074,10 @@ def test_no_deliverable_counts_closed_cause_labels_from_settled_records(tmp_path
         response = client.get("/api/fleet/model-stats?window=7d&view=page")
     assert response.status_code == 200 and "escaped-path" not in response.text
     model = _row(response.json(), "gpt-6.1-sol", "write")
-    assert model["status"]["no_deliverable"] == 6
+    assert model["status"]["no_deliverable"] == sum(model["no_deliverable_causes"].values()) == 8
     assert model["no_deliverable_causes"] == model["by_effort"][0]["no_deliverable_causes"] == {
         "outside_owned_paths": 1, "scope_breaker_stop": 1, "no_commits_or_unknown": 2, "deadline": 1, "other": 1,
+        "no_commits_no_changes": 1, "commit_count_unknown": 1,
     }
 
 
@@ -5031,6 +5033,8 @@ def test_only_lost_work_is_token_waste_and_each_loss_has_its_cause(tmp_path):
         "open-pr": ({**write, "status": "failed", "opened_prs": [9]}, "undecided"),
         "prs-unread": ({**write, "status": "failed", "opened_prs": None}, "undecided"),
         "report-only": ({**write, **ended, "settle_cause": "no_commits_or_unknown"}, "undecided"),
+        "zero-commits": ({**write, **ended, "settle_cause": "no_commits_no_changes"}, "undecided"),
+        "unknown-count": ({**write, **ended, "settle_cause": "commit_count_unknown"}, "undecided"),
         "no-event": (None, "undecided"),
         # lost
         "unpushed": ({**write, **ended, "settle_cause": "work_not_pushed_or_unknown"}, "not_pushed"),
@@ -6926,7 +6930,7 @@ const Machinery = {
   plainAge: (s) => s === null ? null : `${Math.floor(s / 60)} min old`,
   snapshotClockStamp: () => 0,
 };
-const api = new Function("Machinery", trimmed + "\nreturn {load, paintModelAge, openTargetForHash, neverStarted, neverStartedAnswer};")(Machinery);
+const api = new Function("Machinery", trimmed + "\nreturn {load, paintModelAge, openTargetForHash, neverStarted, neverStartedAnswer, deliveryAnswer, deliveryCauses};")(Machinery);
 
 // 1. Direct hash links open ancestor <details> disclosures and scroll into view.
 assert.equal(partWork.open, false);
@@ -6952,6 +6956,14 @@ const refusedModels = [{model: "gpt-6.2-sol", role: "write", never_started_reaso
 assert.match(api.neverStarted(refusedModels), /Admission capacity/);
 assert.doesNotMatch(api.neverStarted(refusedModels), /admission_capacity/);
 assert.match(api.neverStartedAnswer(refusedModels), /admission capacity \(4\)/);
+
+// A new cause must not disappear from the totals or let a less frequent legacy cause win.
+const deliveries = [{model: "gpt-6.2-sol", status: {no_deliverable: 6},
+  no_deliverable_causes: {no_commits_no_changes: 3, commit_count_unknown: 2, no_commits_or_unknown: 1}}];
+assert.match(api.deliveryAnswer(deliveries), /no change.*\(3\)/i);
+assert.match(api.deliveryCauses(deliveries), /could not.*change/i);
+deliveries[0].no_deliverable_causes = {no_commits_or_unknown: 6};
+assert.match(api.deliveryAnswer(deliveries), /no commits or unknown.*\(6\)/i);
 
 // 4. Error branches (refused 403, unavailable 503, malformed JSON) mark all four glance cards unknown.
 (async () => {

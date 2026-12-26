@@ -1435,8 +1435,10 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
     except ownership.TaskBaseError as exc:
         delivery["push_state_reason"] = str(exc)
     # RecursionError: submodules nested past the interpreter's limit leave the tree unknown, never clean.
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError, TaskScratchError):
-        pass
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError, TaskScratchError) as exc:
+        # A later status or remote lookup failure cannot invalidate a completed comparison.
+        if spec.mode == "workspace-write" and delivery["commits_ahead"] is None:
+            delivery["commit_count_reason"] = "git_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "git_failed"
     if spec.mode != "read-only" and delivery["worktree_dirty_on_exit"]:
         delivery["push_state"] = "unpushed"
         delivery["push_state_reason"] = "dirty_worktree"

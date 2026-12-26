@@ -57,7 +57,7 @@ const pages = [
 const html = renderList({pages}, none);
 const row = slug => visible(html.split(`page:a1/${slug}"`)[1].split('</li>')[0]);
 const order = [...html.matchAll(/page:a1\/([a-z-]+)"/g)].map(match => match[1]);
-assert.deepEqual(order, ['unplanned', 'open', 'merged', 'no-files', 'complete']);
+assert.deepEqual(order, ['open', 'merged', 'unplanned', 'no-files', 'complete']);
 assert.match(row('unplanned'), /Not in the plan[\s\S]*add the page to the plan, or take it offline/);
 assert.match(row('open'), /Sound\. There is no record that this was done\. It starts by itself/);
 assert.match(row('merged'), /Merged, but not public/);
@@ -240,3 +240,27 @@ def test_the_served_page_names_the_content_repository_of_the_registry() -> None:
     """Defect class: the placeholder reaches the reader, so every proof loses its link."""
     served = TestClient(app).get("/pages").text
     assert f'data-repository="{resolve_active_fleet_repo("public").active_github}"' in served
+
+
+def test_release_switch_keeps_search_decisions_and_progress_for_both_list_shapes(tmp_path: Path) -> None:
+    """Defect class: the dashboard loses filter matches or step marks when the list format changes."""
+    _run(tmp_path, r"""
+const working = page('now', {title: 'First steps', next_action: act({in_progress: true})});
+const extra = page('extra', {plan_status: 'unplanned_public', next_action: act({
+  step_id: null, needs_decision: true, decision_reason: 'unplanned_public_page',
+})});
+const pages = [working, extra];
+const compact = {pages: [], row_states: []};
+for (const {kind, title, slug, ...state} of pages) {
+  compact.pages.push({kind, title, slug, row_state: compact.row_states.length});
+  compact.row_states.push(state);
+}
+for (const input of [{pages}, compact]) {
+  const data = expandList(input);
+  const html = renderList(data, none);
+  assert.ok(html.indexOf('page:a1/now') < html.indexOf('page:a1/extra'));
+  assert.match(visible(html), /decision is still open/i);
+  assert.match(renderList(data, {...none, state:'working', text:'STEPS'}), /1 of 2 steps are done/);
+  assert.match(renderList(data, {...none, state:'decision', text:'extra'}), /add the page to the plan/);
+}
+""")

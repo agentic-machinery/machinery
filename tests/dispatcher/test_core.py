@@ -1669,6 +1669,56 @@ def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_f
     assert sandbox.settle(("lost-shell", found["run_nonce"]))["status"] == "done"
 
 
+@pytest.mark.parametrize("detail", ["git_failed", "git_timeout"])
+def test_failed_git_comparison_before_status_does_not_blame_a_dirty_tree_or_rescue(spec, monkeypatch, detail):
+    """A failed rev-list leaves both observations missing. Preserve its reason without exposing Git output."""
+    spec = dataclasses.replace(spec, mode="workspace-write")
+    run_git(spec.worktree, "init", "-q")
+    run_git(spec.worktree, "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+            "commit", "--allow-empty", "-qm", "start")
+    if detail == "git_timeout":
+        execute = git.execution_safe_git
+
+        def timeout(args, **kwargs):
+            if args[0] == "rev-list":
+                raise subprocess.TimeoutExpired(args, 30, stderr="private diagnostic")
+            return execute(args, **kwargs)
+
+        monkeypatch.setattr(git, "execution_safe_git", timeout)
+    record = dict(task_id="comparison", mode=spec.mode, status="done", worktree_base_sha="a" * 40)
+    record.update(git.snapshot_delivery(spec, record))
+    assert record["commits_ahead"] is None and record["worktree_dirty_on_exit"] is None
+    worker._enforce_delivery(record)
+    assert record["status"] == "no_deliverable"
+    assert record["error"] == record["no_deliverable_reason"] == f"commit_count_unknown: {detail}"
+    assert "merged_delivery_recheck_until" not in record
+
+
+@pytest.mark.parametrize(("ahead", "expected"), [
+    (0, "no_commits_no_changes"),
+    (None, "commit_count_unknown: count_missing"),
+])
+def test_empty_comparison_is_not_missing_evidence_and_both_keep_pr_rescue(monkeypatch, ahead, expected):
+    """A missing count must not accuse the worker of doing nothing or lose either delivery lookup."""
+    record = dict(task_id="comparison", mode="workspace-write", status="done", worktree_dirty_on_exit=False,
+                  commits_ahead=ahead, pr_scope=["42"])
+    merged = Mock(return_value=None)
+    scoped = Mock(return_value=None)
+    monkeypatch.setattr(git, "merged_delivery", merged)
+    monkeypatch.setattr(git, "open_scoped_pr_delivery", scoped)
+    worker._enforce_delivery(record)
+    assert record["status"] == "no_deliverable"
+    assert record["error"] == record["no_deliverable_reason"] == expected
+    merged.assert_called_once_with(record)
+    scoped.assert_called_once_with(record)
+    assert "merged_delivery_recheck_until" in record
+    scoped.return_value = {"repo": "example/project", "number": 42, "paths": ["file"]}
+    record.update(status="done")
+    worker._enforce_delivery(record)
+    assert record["status"] == "done" and "no_deliverable_reason" not in record
+    assert record["delivery_pr"] == "example/project#42"
+
+
 @pytest.mark.parametrize("case", [
     "valid",
     "updated_from_newer_main",
@@ -1682,7 +1732,7 @@ def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_f
 def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, monkeypatch, case):
     """Defect class (#3167 / #3494 / #3505 R1-F2, R3-F9, cto-opus56-livesfix): a write task given explicit --pr-scope
     numbers that pushes X-Agent commits to those open PRs and exits on a clean worktree settles as no_deliverable
-    (no_commits_or_unknown), refuses valid work when another mid-run accepted scoped PR is left unchanged, or
+    (no_commits_no_changes), refuses valid work when another mid-run accepted scoped PR is left unchanged, or
     fails to enforce owned_paths across unattributed post-start commits and all scoped PRs."""
     identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
 
@@ -1825,7 +1875,7 @@ def test_open_pr_scope_delivery_settles_done_and_enforces_owned_paths(tmp_path, 
         assert record["error"] == "outside_owned_paths: sneaky-unowned.txt"
     else:
         assert record["status"] == "no_deliverable"
-        assert record["error"] == "no_commits_or_unknown"
+        assert record["error"] == "no_commits_no_changes"
 
 
 def test_a_review_takes_the_page_of_the_change_it_reads_but_keeps_its_own(tmp_path, monkeypatch):

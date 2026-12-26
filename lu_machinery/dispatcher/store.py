@@ -1334,6 +1334,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
             raise ValueError("caller task ancestry contains a cycle")
         seen.add(ancestor)
         parent = read(ancestor)
+        if parent is None:
+            raise FileNotFoundError(f"caller task record missing: {ancestor}")
         ancestor = parent.get("parent_task_id")
     path = record_path(task_id)
     snapshot = read(task_id, run_nonce)
@@ -1341,6 +1343,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
     root, normalized = _grant_paths_validated(snapshot, paths)
     with task_state_lock(path), _path_grant_lock():
         record = read(task_id, run_nonce)
+        if record is None:
+            raise FileNotFoundError(f"task record missing: {task_id}")
         if _grant_worktree(record) != root:
             raise ValueError("task worktree changed during grant validation")
         ownership.effective_scope(record)

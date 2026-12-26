@@ -122,7 +122,7 @@ def test_delivery_only_counts_exact_heads_on_authorized_branches(
     else:
         Path(record["prompt_file"]).with_suffix(".release").touch()
     delivery_error = (
-        "worktree_dirty_or_unknown" if dirty else "no_commits_or_unknown" if not commits
+        "worktree_dirty_or_unknown" if dirty else "no_commits_no_changes" if not commits
         else "work_not_pushed_or_unknown" if expected != "pushed" else None
     )
     observed = sandbox.settle(task, expected=1 if crash or delivery_error else 0)

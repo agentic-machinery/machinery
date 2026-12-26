@@ -1712,7 +1712,7 @@ def test_write_dispatch_launches_the_provider_directly_with_its_own_login(sandbo
     worker.supervise(path, {}, 30)
     settled = json.loads(path.read_text())
     # The provider ran and committed nothing, so settlement reached the delivery check (a boundary refusal fails).
-    assert (settled["status"], settled.get("error")) == ("no_deliverable", "no_commits_or_unknown")
+    assert (settled["status"], settled.get("error")) == ("no_deliverable", "no_commits_no_changes")
     assert settled["resolved_model"] == "claude-opus-5-5"
     assert wrapped == [] and "write_boundary" not in settled
     seen = json.loads(capture.read_text())

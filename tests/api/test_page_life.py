@@ -2506,3 +2506,81 @@ def test_older_v1_snapshot_projection_stays_backwards_compatible() -> None:
     assert detail is not None
     assert detail["page"]["summary"]["planned"] == 1
     assert detail["page"]["older_plan_steps"] == []
+
+
+@pytest.mark.parametrize("mode", ["legacy", "snapshot"])
+def test_listing_hundreds_of_pages_does_not_repeat_detail_or_drop_searchable_titles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    ctx = fixture_context(tmp_path).with_roots(project_root=repo)
+    snap = page_life.collect_page_life_snapshot(ctx)
+    source = snap["pages"]["bio/oleksa-dovbush"]
+    # A preceding collector has no history. A new one has full proof and history.
+    for i in range(600):
+        copy = {**source, "slug": f"entry-{i}", "title": f"An entry in the plan {i}"}
+        copy.pop("history")
+        snap["pages"][f"bio/entry-{i}"] = copy
+    monkeypatch.setattr(page_life, "collect_page_life_snapshot", lambda ctx: snap)
+    if mode == "snapshot":
+        spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+        collector = SnapshotCollector(ctx, db_path=snapshot_db_path(ctx), specs=(spec,))
+        try:
+            assert asyncio.run(collector.collect_one(spec))
+        finally:
+            collector.close()
+    else:
+        page_life_router.warm_page_life(ctx, force=True)
+    app = api_main.create_app(ctx, snapshot_mode=mode, collector_mode="external", disable_background_loops=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    response = client.get("/api/state/pages/v1")
+    assert response.status_code == 200
+    assert len(response.content) <= 200_000
+    rows = response.json()["pages"]
+    assert {f"{p['kind']}/{p['slug']}": p["title"] for p in rows} == {
+        key: p["title"] for key, p in snap["pages"].items()
+    }
+    assert "plan_version" not in response.text
+    for slug in ("oleksa-dovbush", "entry-599"):
+        detail = client.get(f"/api/state/page/v1/bio/{slug}").json()["page"]
+        assert detail["steps"][0]["proof"] == source["steps"][0]["proof"]
+
+
+def test_page_refresh_reuses_task_inventory_without_losing_grants_or_private_work(
+    tmp_path: Path,
+) -> None:
+    """A second store pass slows refresh, or the inventory omits settled paths, prompt names or private guards."""
+    from lu_machinery.api.snapshot_collector import _project_task
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    ctx = fixture_context(tmp_path)
+    root = ctx.roots.resolved_tasks_dir
+    path = "plans/bio-drafts/oleksa-dovbush/draft.md"
+    _write_json(root / "writer.json", {
+        "task_id": "writer", "repo": "public", "status": "done", "agent": "codex", "run_nonce": "a" * 32,
+        "owned_path_grants": [{"owned_paths": [path]}], "options": {"prompt_file": "orders/write.md"},
+        "pr_scope": {"number": 123}, "result_sha256": "b" * 64,
+    })
+    _write_json(root / "private.json", {
+        "task_id": "private", "repo": "public", "status": "running", "agent": "codex",
+        "ticket_source_private": True, "page": "bio/oleksa-dovbush",
+    })
+    # The reference read gets its own history so it cannot backfill a missing task in the test.
+    reference = fixture_context(tmp_path / "reference")
+    for record in root.glob("*.json"):
+        _write_json(reference.roots.resolved_tasks_dir / record.name, json.loads(record.read_text()))
+    expected = page_life.collect_page_life_snapshot(reference, repo_root=repo)["pages"]["bio/oleksa-dovbush"]
+    assert expected["tasks"][0]["prompt_name"] == "write.md"
+    assert expected["next_action"]["in_progress"]
+    batch = CollectorTaskBatch(CollectorTaskIndex(root, _project_task))
+    with batch.use():
+        batch.directories()
+        # A concurrent replacement after the inventory must wait for the next refresh.
+        _write_json(root / "writer.json", {})
+        _write_json(root / "private.json", {})
+        current = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/oleksa-dovbush"]
+    assert current["tasks"] == expected["tasks"]
+    assert current["next_action"] == expected["next_action"]

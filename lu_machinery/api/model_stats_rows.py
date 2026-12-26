@@ -115,7 +115,8 @@ MAX_SAMPLE_SCAN_BYTES = 16 * 1024
 ACTIVE = frozenset({"spawning", "running"})
 VERDICTS = ("correct", "incorrect", "uncertain", "unparsed")
 UNPARSED_REASONS = ("missing_result", "too_big", "bad_format", "bad_fields")
-NO_DELIVERABLE_CAUSES = ("outside_owned_paths", "scope_breaker_stop", "no_commits_or_unknown", "deadline", "other")
+COMMIT_COUNT_CAUSES = ("no_commits_no_changes", "commit_count_unknown", "no_commits_or_unknown")
+NO_DELIVERABLE_CAUSES = ("outside_owned_paths", "scope_breaker_stop", *COMMIT_COUNT_CAUSES, "deadline", "other")
 _RECORDED_VERDICTS = {"APPROVED": "correct", "CHANGES_REQUESTED": "incorrect", "BLOCKED": "uncertain"}
 PRIORITIES = ("P0", "P1", "P2", "P3")
 _ESCAPE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
@@ -1272,7 +1273,7 @@ def _no_deliverable_cause(record: Mapping[str, Any]) -> str | None:
         return "scope_breaker_stop"
     if code in {"deadline", "hard_deadline", "deadline_exceeded", "process_deadline_exceeded"}:
         return "deadline"
-    if code in {"outside_owned_paths", "no_commits_or_unknown"}:
+    if code in NO_DELIVERABLE_CAUSES:
         return code
     return "other"
 

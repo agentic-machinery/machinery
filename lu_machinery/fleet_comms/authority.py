@@ -216,6 +216,7 @@ _SUPERVISORY_RECIPIENT_RE = re.compile(r"supervisor:epic:[1-9][0-9]*")
 _SUPERVISORY_REQUEST_KIND = "supervisory-request"
 _SUPERVISORY_CLAIM_PREDICATE = "(? OR m.kind <> ?)"
 NOTICE_DIGEST_KIND = "notice-digest"
+EXTERNAL_WAKE_NAMESPACE = "external-wake"
 _NOTICE_DIGEST_SENDER = "fleet-comms"  # not-a-parameter: this component's own name on its messages
 _NOTICE_DIGEST_HEAD = "Notices. None needs an action within the hour. Oldest first; the Monitor has the details."
 RecipientStanding = Literal["registered", "live_task", "settled_task", "not_registered", "unknown"]
@@ -1215,6 +1216,16 @@ class AuthorityService:
             if self._check_idempotency_tx("cto-effect", did, digest) is None:
                 self._insert_idempotency_tx("cto-effect", did, digest, digest)
             return digest
+
+    def record_external_wake(self, did: str, outcome: str) -> None:
+        """Remember a terminal gateway reply even if the bot already drained the delivery."""
+        if outcome not in {"accepted", "permanent_rejected"}:
+            raise AuthorityServiceError("invalid_external_wake_outcome")
+        digest = _sha256_json({"outcome": outcome})
+        with self._write_transaction():
+            self._require_delivery_tx(did)
+            if self._check_idempotency_tx(EXTERNAL_WAKE_NAMESPACE, did, digest) is None:
+                self._insert_idempotency_tx(EXTERNAL_WAKE_NAMESPACE, did, digest, outcome)
 
     def enqueue_supervisory_request(
         self,

@@ -87,8 +87,10 @@ own mode plus whether its worktree is dirty — not a judgement about intent.
 - **`done`** — the worker completed successfully. Write tasks also passed Git delivery verification;
   independently verify the pushed branch, open PR and CI, or the merged PR required above.
 - **`no_deliverable`** — a write task failed delivery verification. In `lu_machinery/dispatcher/worker.py`,
-  dirty or unknown worktree state gives `worktree_dirty_or_unknown`, zero or unknown commits gives
-  `no_commits_or_unknown`, and unpushed or unknown push state gives `work_not_pushed_or_unknown`.
+  an empty commit comparison gives `no_commits_no_changes`. A failed comparison gives
+  `commit_count_unknown` with the reason. Older records used `no_commits_or_unknown` for both.
+  A dirty or unverified worktree gives `worktree_dirty_or_unknown`. Unpushed or unverified commits
+  give `work_not_pushed_or_unknown`.
   Owned-path violations or unverifiable ownership also fail delivery. Inspect the task record and
   worktree before recovery; uncommitted or unpushed work may remain.
 - **`failed`, `timeout`, `rate_limited`, `cancelled`, `crashed`** — unsuccessful terminal statuses.

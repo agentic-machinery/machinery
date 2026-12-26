@@ -1141,7 +1141,7 @@ class _OrderFakeConn:
                 "item_id": item_id, "what": what, "to_value": to_value, "reason": reason, "utc": self.now,
             })
             return _OrderFakeCursor()
-        if q.startswith("SELECT kind, statement, done_when FROM driver_state.item WHERE id=%s"):
+        if q.startswith("SELECT kind, statement, done_when, lane, source_ref, alias FROM driver_state.item WHERE id=%s"):
             row = self.items.get(params[0])
             return _OrderFakeCursor(row)
         if q.startswith("SELECT kind, status FROM driver_state.item WHERE id=%s FOR UPDATE"):
@@ -1162,21 +1162,9 @@ class _OrderFakeConn:
                 self.items[ident]["status"] = status
                 return _OrderFakeCursor(rowcount=1)
             return _OrderFakeCursor(rowcount=0)
-        if "SELECT id, lane, kind, created_utc, statement, done_when FROM driver_state.item WHERE created_utc >= %s" in q:
-            cutoff = params[0]
-            rows = [
-                row for row in self.items.values()
-                if row["created_utc"] >= cutoff
-                and row["kind"] in {"operator_order", "decision", "standing_order", "goal", "owner_wait"}
-            ]
-            return _OrderFakeCursor(rows=rows)
-        if "FROM driver_state.item WHERE status NOT IN ('done', 'dropped') AND kind IN ('operator_order', 'decision', 'standing_order')" in q:
+        if "FROM driver_state.item WHERE created_utc <= %s" in q:
             rows = sorted(
-                [
-                    row for row in self.items.values()
-                    if row["status"] not in {"done", "dropped"}
-                    and row["kind"] in {"operator_order", "decision", "standing_order"}
-                ],
+                (row for row in self.items.values() if row["created_utc"] <= params[0]),
                 key=lambda r: (r["created_utc"], r["id"]),
             )
             return _OrderFakeCursor(rows=rows)
@@ -1189,7 +1177,7 @@ class _OrderFakeConn:
             return _OrderFakeCursor(rows=rows)
         if "FROM driver_state.event WHERE item_id = ANY(%s)" in q:
             ids = set(params[0])
-            whats = {params[1], params[2]}
+            whats = set(params[1:])
             rows = sorted(
                 [e for e in self.events if e["item_id"] in ids and e["what"] in whats],
                 key=lambda r: r["utc"],
@@ -1320,6 +1308,12 @@ def test_order_close_requires_qualifying_proof_and_fresh_standing_proof(monkeypa
     assert tracker.main(["status", "C-0001", "done", "--reason", "Seen working live"]) == 0
     assert conn.items["C-0001"]["status"] == "done"
 
+    # A recorded decision is not exempt from proof just because its goal sounds passive.
+    conn.items["C-0001"].update(kind="decision", status="open", done_when="recorded")
+    conn.evidence.clear()
+    assert tracker.main(["status", "C-0001", "done", "--reason", "Recorded"]) == 2
+    assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
+
     # Standing step with proof older than its period refuses close until fresh proof is recorded.
     assert tracker.main([
         "add", "--lane", "cto", "--kind", "decision", "--owner", "claude-cto",
@@ -1331,7 +1325,7 @@ def test_order_close_requires_qualifying_proof_and_fresh_standing_proof(monkeypa
     assert tracker.main([
         "evidence", "C-0002",
         "--claim", "Checked once two days ago",
-        "--command", "verify teacher review receipts",
+        "--command", "gh run view 1234",
         "--excerpt", "2 pages verified",
     ]) == 0
     capsys.readouterr()
@@ -1343,7 +1337,7 @@ def test_order_close_requires_qualifying_proof_and_fresh_standing_proof(monkeypa
     assert tracker.main([
         "evidence", "C-0002",
         "--claim", "Checked today",
-        "--command", "verify teacher review receipts",
+        "--command", "gh run view 1234",
         "--excerpt", "all live pages verified",
     ]) == 0
     capsys.readouterr()
@@ -1373,7 +1367,7 @@ def test_owner_orders_list_counts_reduces_joins_and_turns_stale_standing_step_re
         "reason": "registered", "utc": now - timedelta(days=4),
     })
     conn.evidence.append({
-        "item_id": "C-0001", "claim": "Done once", "command": "verify-teacher-reads",
+        "item_id": "C-0001", "claim": "Done once", "command": "gh run view 1201",
         "excerpt": "ok", "excerpt_sha256": hashlib.sha256(b"ok").hexdigest(),
         "utc": now - timedelta(hours=48),
     })
@@ -1386,12 +1380,12 @@ def test_owner_orders_list_counts_reduces_joins_and_turns_stale_standing_step_re
         "reason": "registered", "utc": now - timedelta(days=10),
     })
     conn.evidence.append({
-        "item_id": "C-0002", "claim": "Fresh check", "command": "daily-audit",
+        "item_id": "C-0002", "claim": "Fresh check", "command": "gh run view 1200",
         "excerpt": "all green", "excerpt_sha256": hashlib.sha256(b"all green").hexdigest(),
         "utc": now - timedelta(hours=6),
     })
 
-    # 3. Passive standing rule -> standing_rules_apart.
+    # 3. An unverified standing order must remain visible.
     seed("C-0003", kind="standing_order", age_days=20, statement="Keep names list untouched", done_when="never reopened")
     # 4. Non-actionable routing card decision -> non_actionable_decisions.
     seed("C-0004", kind="decision", age_days=5, statement="ROUTING_CARD_V1 task-a", done_when="Recorded")
@@ -1418,10 +1412,11 @@ def test_owner_orders_list_counts_reduces_joins_and_turns_stale_standing_step_re
     report = tracker.owner_orders_list(conn, scan_owner_messages=False)
     counts = report["counts"]
     disp = counts["dispositions"]
+    assert counts["unproven_total"] == len(conn.items) - 3  # Two proven rows and a routing card.
     assert counts["total_active"] == len(conn.items)
     assert disp["red_standing_steps"] == 1
     assert disp["proven_standing_steps"] == 1
-    assert disp["standing_rules_apart"] == 1
+    assert disp["standing_rules_apart"] == 0
     assert disp["non_actionable_decisions"] == 1
     assert disp["recent_under_3d"] == 1
     assert disp["proven_pending_close"] == 1
@@ -1460,6 +1455,9 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
             "created_utc": now - timedelta(days=5 + idx), "updated_utc": now - timedelta(days=5 + idx),
         }
 
+    conn.items["C-0011"]["parent_id"] = "C-0010"
+    for idx in (1, 2):
+        conn.items[f"C-{idx:04d}"]["source_ref"] = "machinery#3024"
     published: list[tuple[list[str], str]] = []
     seen_keys: dict[str, str] = {}
 
@@ -1468,8 +1466,9 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
         key = cmd[cmd.index("--idempotency-key") + 1]
         if key in seen_keys and seen_keys[key] != body_text:
             return MagicMock(returncode=3, stdout=b"", stderr=b"idempotency_key_reused_with_different_payload")
-        seen_keys[key] = body_text
-        published.append((list(cmd), body_text))
+        if key not in seen_keys:
+            seen_keys[key] = body_text
+            published.append((list(cmd), body_text))
         return MagicMock(returncode=0, stdout=b'{"message_id":"msg-1"}', stderr=b"")
 
     monkeypatch.setattr(tracker.subprocess, "run", fake_run)
@@ -1477,7 +1476,7 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
     assert res["published"] is True
     assert res["journal_id"] == 1
-    assert len(published) == 1
+    assert len(published) == 2
     cmd, body = published[0]
     assert "--recipient" in cmd and "claude-cto" in cmd
     assert "--idempotency-key" in cmd and "owner-orders-digest-2026-12-25-morning" in cmd
@@ -1485,7 +1484,11 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     # 1 header line + at most 10 numbered item lines.
     assert len(lines) == 11
     assert sum(1 for line in lines[1:] if line[0].isdigit()) == 10
-    assert "overflow 4" in lines[0]
+    assert len(published[1][1].splitlines()) == 5
+    assert len(seen_keys) == 2
+    assert [line.split()[1] for _, part in published for line in part.splitlines()[1:]] == [
+        f"C-{n:04d}" for n in range(14, 0, -1)
+    ]
     assert conn.journal[0]["type"] == "escalation"
     assert conn.journal[0]["source_key"] == "owner-orders-digest:2026-12-25:morning"
 
@@ -1493,10 +1496,18 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     conn.now = now + timedelta(seconds=60)
     retry_res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
     assert retry_res["published"] is True
-    assert retry_res["already_published"] is True
+    assert len(seen_keys) == 2
     assert retry_res["journal_id"] == 1
     assert len(conn.journal) == 1
-    assert len(published) == 1
+    assert len(published) == 2
+
+    # A partial delivery followed by a changed list cannot splice two versions together.
+    lost, _ = published.pop()
+    del seen_keys[lost[lost.index("--idempotency-key") + 1]]
+    tracker.record_evidence(conn, "C-0014", "checked", "gh run view 123", "success")
+    with pytest.raises(ValueError, match="page 1"):
+        tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
+    assert len(conn.journal) == 1 and len(published) == 1
 
 
 def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_evening(tmp_path, monkeypatch):
@@ -1519,7 +1530,7 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
     conn.items["C-12563"] = {
         "id": "C-12563", "alias": None, "lane": "cto", "kind": "decision", "parent_id": None,
         "statement": "independent reader review is now a fixed workflow step: after each content deploy on each changed live page",
-        "source_ref": None, "owner": "claude-cto", "target_utc": None,
+        "source_ref": "MSG-20261221-0836", "owner": "claude-cto", "target_utc": None,
         "done_when": "first run after next deploy", "status": "open",
         "created_utc": datetime(2026, 12, 21, 8, 36, tzinfo=UTC),
         "updated_utc": datetime(2026, 12, 21, 8, 36, tzinfo=UTC),
@@ -1537,7 +1548,7 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
     conn.items["C-12599"] = {
         "id": "C-12599", "alias": None, "lane": "cto", "kind": "operator_order", "parent_id": None,
         "statement": "Verify mobile layout before shipping home page banner",
-        "source_ref": None, "owner": "claude-cto", "target_utc": None,
+        "source_ref": "MSG-20261221-2350", "owner": "claude-cto", "target_utc": None,
         "done_when": "Screenshot verified at 390px", "status": "open",
         "created_utc": datetime(2026, 12, 22, 0, 2, tzinfo=UTC),
         "updated_utc": datetime(2026, 12, 22, 0, 2, tzinfo=UTC),
@@ -1545,7 +1556,7 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
     # Done ONCE at 2026-12-21 14:00Z.
     conn.evidence.append({
         "item_id": "C-12563", "claim": "Teacher read Stepaniv live page",
-        "command": "run-teacher-review --page /biographies/stepaniv",
+        "command": "curl -fsS https://example.org/biographies/stepaniv",
         "excerpt": "teacher review completed with 0 blocking issues",
         "excerpt_sha256": hashlib.sha256(b"teacher review completed with 0 blocking issues").hexdigest(),
         "utc": datetime(2026, 12, 21, 14, 0, tzinfo=UTC),
@@ -1569,6 +1580,10 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
         for slot in slots
     }
 
+    assert "MSG-20261221-0836" not in {i["id"] for i in results[slots[2]]["items"]}
+    conn.items["C-12599"]["source_ref"] = None
+    unmatched = tracker.owner_orders_list(conn, as_of=slots[-1], owner_messages_dir=msg_dir)
+    assert "MSG-20261221-2350" in {i["id"] for i in unmatched["items"]}
     # Before 24h elapses after the 14:00Z Dec 21 run, C-12563 is proven (not in red list).
     assert "C-12563" not in [i["id"] for i in results[datetime(2026, 12, 21, 18, 30, tzinfo=UTC)]["items"]]
     assert "C-12563" not in [i["id"] for i in results[datetime(2026, 12, 22, 6, 30, tzinfo=UTC)]["items"]]
@@ -1628,8 +1643,160 @@ def test_nonlead_order_covers_one_message_but_unattributed_goal_does_not(tmp_pat
         "12:00Z Always check the second page after release.\n", encoding="utf-8",
     )
     tracked = [
-        {"id": "C-0001", "lane": "other", "kind": kind, "statement": "Verify first page", "created_utc": now - timedelta(hours=16)},
+        {"id": "C-0001", "lane": "other", "kind": kind, "statement": "Verify first page", "source_ref": "MSG-20261224-0800", "created_utc": now - timedelta(hours=16)},
         {"id": "C-0002", "lane": "other", "kind": "goal", "statement": "Verify second page", "created_utc": now - timedelta(hours=12)},
     ]
     missing, _ = tracker._scan_unentered_owner_messages(tmp_path, tracked, now)
     assert [entry["id"] for entry in missing] == ["MSG-20261224-1200"]
+    tracked[0]["source_ref"] = "MSG-20261224-1200"
+    remaining, _ = tracker._scan_unentered_owner_messages(tmp_path, tracked, now)
+    assert [entry["id"] for entry in remaining] == ["MSG-20261224-0800"]
+
+
+def _watch_item(conn, number, *, kind="operator_order", age=5, **fields):
+    ident = f"C-{number:04d}"
+    created = conn.now - timedelta(days=age)
+    conn.items[ident] = {
+        "id": ident, "alias": None, "lane": "cto", "kind": kind, "parent_id": None,
+        "statement": f"Inspect release {number}", "source_ref": None, "owner": "claude-cto",
+        "target_utc": None, "done_when": "Recorded", "status": "open",
+        "created_utc": created, "updated_utc": created, **fields,
+    }
+    return ident
+
+
+@pytest.mark.parametrize("kind", ["next_action", "decision", "goal", "blocker", "commitment", "standing_order",
+                                  "inflight", "handoff_note"])
+def test_cto_order_cannot_hide_behind_kind_or_recorded_goal(kind):
+    conn = _OrderFakeConn()
+    ident = _watch_item(conn, 1, kind=kind, source_ref="owner MSG-20261215-1100")
+    _watch_item(conn, 2, kind="next_action", lane="other")
+    _watch_item(conn, 3, kind="handoff_note")
+    report = tracker.owner_orders_list(conn, scan_owner_messages=False)
+    assert [item["id"] for item in report["items"]] == [ident]
+    with pytest.raises(ValueError, match=tracker.ORDER_PROOF_REQUIRED_ERROR):
+        tracker.change_status(conn, ident, "done", "Recorded")
+
+
+@pytest.mark.parametrize("command", ["echo ok", "curl https://example.org || true"])
+def test_unsupported_proof_cannot_clear_a_watch_or_permit_close(command):
+    conn = _OrderFakeConn()
+    ident = _watch_item(conn, 1)
+    tracker.record_evidence(conn, ident, "success", command, "ok")
+    report = tracker.owner_orders_list(conn, scan_owner_messages=False)
+    assert [item["id"] for item in report["items"]] == [ident]
+    with pytest.raises(ValueError, match=tracker.ORDER_PROOF_REQUIRED_ERROR):
+        tracker.change_status(conn, ident, "done", "Done")
+    conn.items[ident]["status"] = "done"  # Already closed under the old evidence rule.
+    assert tracker.owner_orders_list(conn, scan_owner_messages=False)["counts"]["unproven_total"] == 1
+
+
+def test_tampered_receipt_must_not_hide_order_and_valid_run_or_file_can_clear_it():
+    conn = _OrderFakeConn()
+    for number, (command, output) in enumerate([
+        ("gh run view 123", "success"), ("sha256sum page.html", "a" * 64 + "  page.html"),
+        ("curl -fsS https://example.org/page", "visible"),
+    ], 1):
+        ident = _watch_item(conn, number)
+        tracker.record_evidence(conn, ident, "verified", command, output)
+        row = conn.evidence[-1]
+        assert not tracker.qualifying_order_evidence({**row, "excerpt": "different"})
+        assert tracker.qualifying_order_evidence(row)
+    assert tracker.owner_orders_list(conn, scan_owner_messages=False)["items"] == []
+
+
+@pytest.mark.parametrize("body", [
+    "Sol should look at the new page.", "Sol must read it too.", "Could Sol read it too?",
+    "From now on every change must have a second reader before publication.",
+])
+def test_directive_needs_its_own_reference_even_with_nearby_cto_work(tmp_path, body):
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    (tmp_path / "2026-12-24.md").write_text(f"08:00Z {body}\n", encoding="utf-8")
+    nearby = _watch_item(conn, 1, created_utc=now - timedelta(hours=15), statement="Schedule meeting at 08:00Z")
+    report = tracker.owner_orders_list(conn, owner_messages_dir=tmp_path)
+    assert "MSG-20261224-0800" in {item["id"] for item in report["items"]}
+    assert body not in json.dumps(report)
+    conn.items[nearby]["source_ref"] = "MSG-20261224-0800"
+    assert tracker.owner_orders_list(conn, owner_messages_dir=tmp_path)["counts"]["dispositions"]["not_entered_owner_messages"] == 0
+
+
+def test_same_minute_and_old_messages_keep_distinct_names_until_explicitly_tracked(tmp_path):
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    (tmp_path / "2026-10-24.md").write_text("08:00Z Check one\n08:00Z Check two\n08:01Z Check three\n")
+    missing, _ = tracker._scan_unentered_owner_messages(tmp_path, [], now)
+    assert [item["id"] for item in missing] == ["MSG-20261024-0800", "MSG-20261024-0800-2", "MSG-20261024-0801"]
+    tracked = [{"id": "C-0001", "lane": "cto", "kind": "decision", "statement": "MSG-20261024-0800-2",
+                "created_utc": now}]
+    remaining, _ = tracker._scan_unentered_owner_messages(tmp_path, tracked, now)
+    assert [item["id"] for item in remaining] == ["MSG-20261024-0800", "MSG-20261024-0801"]
+
+
+def test_morning_reminder_keeps_oldest_and_each_unanswered_question_even_without_orders(monkeypatch, tmp_path):
+    conn = _OrderFakeConn(now=datetime(2026, 12, 25, 6, 30, tzinfo=UTC))
+    monkeypatch.setenv(tracker.OWNER_MESSAGES_DIR_ENV, str(tmp_path))
+    _watch_item(conn, 1, kind="owner_wait", age=20, lane="other")
+    _watch_item(conn, 2, kind="owner_wait", age=3)
+    _watch_item(conn, 3, kind="owner_wait", status="done")
+    first = tracker.owner_orders_digest(conn, slot="morning")
+    line = first["digest"]["fleet_body"].splitlines()[0]
+    assert "C-0001" in line and "2026-12-05" in line and "C-0002" in line and "2026-12-22" in line
+    assert "C-0003" not in line and first["counts"]["unproven_total"] == 0
+    _watch_item(conn, 4, age=10)
+    _watch_item(conn, 5, age=5, status="blocked")
+    second = tracker.owner_orders_digest(conn, slot="morning")
+    line = second["digest"]["fleet_body"].splitlines()[0]
+    assert "C-0004" in line and "2026-12-15" in line and second["counts"]["unproven_total"] == 2
+    assert "C-0001" not in tracker.owner_orders_digest(conn, slot="evening")["digest"]["fleet_body"]
+
+
+def test_first_standing_period_stays_visible_without_a_premature_overdue_alarm():
+    conn = _OrderFakeConn()
+    ident = _watch_item(conn, 1, kind="standing_order", age=0, statement="Check the report every morning")
+    conn.events.append({
+        "item_id": ident, "what": tracker.STANDING_CHECK_EVENT, "utc": conn.now,
+        "to_value": json.dumps({"check": "verify reports", "period_hours": 24}),
+    })
+    report = tracker.owner_orders_list(conn, scan_owner_messages=False)
+    assert report["items"][0]["id"] == ident
+    assert report["counts"]["dispositions"]["red_standing_steps"] == 0
+    conn.now += timedelta(hours=24)
+    due = tracker.owner_orders_list(conn, scan_owner_messages=False)
+    assert due["items"][0]["id"] == ident and "standing_proof_missing" in due["items"][0]["red_flags"]
+
+
+def test_false_success_or_help_cannot_qualify_as_a_run_or_page_receipt():
+    conn = _OrderFakeConn()
+    for command in ("gh run view 123 --version", "curl https://api.github.com/repos/example/site/pulls/9"):
+        tracker.record_evidence(conn, "C-0001", "checked", command, "ok")
+        assert not tracker.qualifying_order_evidence(conn.evidence[-1])
+
+
+def test_handoff_inventory_cannot_consume_unentered_messages(tmp_path):
+    conn = _OrderFakeConn()
+    (tmp_path / "2026-12-20.md").write_text("09:10Z Check one\n10:00Z Check two\n")
+    names = ["MSG-20261220-0910", "MSG-20261220-1000"]
+    note = _watch_item(conn, 1, kind="handoff_note", status="done", statement="Unentered " + ", ".join(names))
+    report = tracker.owner_orders_list(conn, owner_messages_dir=tmp_path, include_all=True)
+    assert [row["id"] for row in report["items"]] == names
+    conn.items[note]["source_ref"] = names[0]
+    linked = tracker.owner_orders_list(conn, owner_messages_dir=tmp_path, include_all=True)
+    assert {row["id"] for row in linked["items"]} == {note, names[1]}
+
+
+def test_learning_ledger_closes_without_mistaking_an_internal_correction_for_a_directive():
+    conn = _OrderFakeConn()
+    ident = _watch_item(conn, 1, kind="commitment", alias="ML-example")
+    tracker.record_evidence(conn, ident, "landed", "gh pr view 9 --json state,mergeCommit", "MERGED abc1234")
+    tracker.change_status(conn, ident, "done", "Fixed")
+    assert tracker.owner_orders_list(conn, scan_owner_messages=False)["items"] == []
+    conn.items[ident]["source_ref"] = "MSG-20261220-0300"
+    assert tracker.owner_orders_list(conn, scan_owner_messages=False)["items"][0]["id"] == ident
+
+
+def test_run_receipt_with_repository_and_output_flags_after_id_is_not_lost():
+    conn = _OrderFakeConn()
+    ident = _watch_item(conn, 1)
+    tracker.record_evidence(conn, ident, "run succeeded", "gh run view 55 -R org/repo --json conclusion --jq .conclusion", "success")
+    tracker.change_status(conn, ident, "done", "verified")
+    assert conn.items[ident]["status"] == "done"

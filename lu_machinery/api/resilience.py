@@ -315,7 +315,10 @@ async def resilience_middleware(request: Request, call_next):
     waits: list[tuple[float, float]] = []
     token = _planned_waits.set(waits)
     start = time.perf_counter()
-    deadline = asyncio.timeout(request_timeout_s())
+    # Only the in-process snapshot collector sets this ASGI scope value.
+    # Neither a probe header nor a loopback caller can extend an HTTP request.
+    timeout_s = request.scope.get("snapshot_timeout_s", request_timeout_s())
+    deadline = asyncio.timeout(timeout_s)
     try:
         async with deadline:
             response = await call_next(request)
@@ -328,7 +331,7 @@ async def resilience_middleware(request: Request, call_next):
             status_code=504,
             content={
                 "error": "request_timeout",
-                "detail": f"Request exceeded {request_timeout_s():.1f}s",
+                "detail": f"Request exceeded {timeout_s:.1f}s",
             },
         )
     finally:

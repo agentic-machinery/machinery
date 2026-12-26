@@ -99,7 +99,13 @@ def windows(pool: str, budget: Mapping | None, now: float, config: Mapping, prio
     row = budget["pools"][pool]
     observed = _reading(row, now)
     model = config["subscription_pools"].get(pool, {})
-    if (row.get("spend_down", False) is not model.get("spend_down", False)
+    # Monitor switches a marked subscription back to weekly pacing only on
+    # measured depletion. Old snapshots without that evidence still fail closed.
+    expected_spend_down = model.get("spend_down", False)
+    if (expected_spend_down and row.get("spend_down") is False and row.get("credit_used_up") is True
+            and _number(row.get("credit_balance")) == 0 and row.get("headroom_source") == "plan"):
+        expected_spend_down = False
+    if (row.get("spend_down", False) is not expected_spend_down
             or (model.get("owner_reserve_pct") is not None
                 and row.get("owner_reserve_pct") != model["owner_reserve_pct"])):
         raise _Hold("policy_mismatch")

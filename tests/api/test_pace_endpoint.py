@@ -1294,6 +1294,56 @@ assert.match(verdictOut, /Unknown/);
     assert res.returncode == 0, res.stderr
 
 
+@pytest.mark.parametrize(("balance", "used"), [(0, 0), (-1, 25)])
+def test_depleted_credit_does_not_replace_the_weekly_verdict(tmp_path, monkeypatch, balance, used):
+    """Spent credits must not hide an unused week or keep the dispatcher on the credit route."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    cache = _write_multi_account_fixture(tmp_path, monkeypatch)
+    payload = json.loads(cache.read_text())
+    report = payload["pools"]["Codex a"]["usage"]
+    report["credits"] = {"remaining": balance, "balanceReadSucceeded": True}
+    report["usage"]["secondary"]["usedPercent"] = used
+    cache.write_text(json.dumps(payload))
+    snapshot = subscriptions.subscriptions_snapshot(now=_NOW)
+    config = subscriptions.read_pace_config()
+    pool = "codex:a"
+    marked = subscriptions.pool_statuses(snapshot, plans={}, config=config, now=_NOW)[pool]
+    config["subscription_pools"][pool]["spend_down"] = False
+    weekly = subscriptions.pool_statuses(snapshot, plans={}, config=config, now=_NOW)[pool]
+    assert weekly["spend_allowed"] is True
+    assert marked == {**weekly, "credit_used_up": True}
+
+    pools = state_router._pool_view({"pools": {pool: marked}, "subscriptions": snapshot}, {}, now=_NOW)
+    probe = state_router._codex_account_probe_row(
+        {"freshness": "fresh", "age_s": 60, "weekly_used_pct": used, "credit_balance": balance},
+        label="sub", spent=None, cap=0, resets_at=marked["weekly_resets_at"], current_time=_NOW,
+        usage_dir=tmp_path, is_stale=False, in_flight=0,
+    )
+    budget = state_router._public_routing_budget(
+        {"generated_at": _iso(_NOW), "pools": pools, "codex_accounts": {pool: probe}})
+    assert dispatch_admission._meter_defer(pool, budget, _NOW) == ("fresh", None)
+    assert budget["pools"][pool]["credit_used_up"] is True
+    assert budget["pools"][pool]["route"] == {"agent": "codex", "account": "sub"}
+
+
+@pytest.mark.parametrize(("setting", "reason"), [({"cto_reserve_pct": 10}, "cto_reserve"), ({"conserve": True}, "conserve")])
+def test_spent_credit_cannot_mask_a_weekly_hold(setting, reason):
+    """Falling back from credits must enforce the bound weekly reserve and conservation rules."""
+    reset = _iso(_NOW + timedelta(hours=60))
+    row = subscriptions._cache_account({
+        "read_at": _iso(_NOW),
+        "usage": {"credits": {"remaining": 0}, "usage": {
+            "secondary": {"usedPercent": 90, "resetsAt": reset, "windowMinutes": 10080}}},
+    }, _NOW, provider="claude")
+    pool = "claude:a"
+    model = subscriptions.read_pace_config()["subscription_pools"][pool]
+    plan = subscriptions._parse_drain_plan({"window_resets_at": reset, **setting}, pool)
+    result = subscriptions.pool_status(row, pool=pool, model={**model, "spend_down": True},
+                                       plans={pool: plan}, now=_NOW)
+    assert (result["status"], result["pace_reason"], result["spend_allowed"]) == ("near_cap", reason, False)
+
+
 def test_pace_endpoint_exposes_codex_a_credits_left_and_unknown_when_unreadable_or_stale(tmp_path, monkeypatch):
     """Defect class (#3009): /api/state/pace/v1 and /api/monitor/brief/v1 omit Codex a credits_left,
     guess or fabricate a balance when unreadable/missing, or leak stale balances across snapshot aging."""

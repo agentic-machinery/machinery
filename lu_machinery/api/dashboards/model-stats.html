@@ -1222,21 +1222,25 @@ function risks(authors, size) {
     "Blocking findings per PR", "Serious findings per PR"], rows, [0, 1])
     : '<p class="muted">No PR with a published review in this selection.</p>') + note;
 }
+const deliveryLabels = {
+  outside_owned_paths: "Outside owned paths", scope_breaker_stop: "Scope-breaker stop",
+  no_commits_no_changes: "The worker made no change", commit_count_unknown: "Could not tell whether there was a change",
+  no_commits_or_unknown: "No commits or unknown", deadline: "Deadline", other: "Other recorded cause",
+};
 function deliveryCauses(writes) {
-  const causes = ["outside_owned_paths", "scope_breaker_stop", "no_commits_or_unknown", "deadline", "other"];
   const rows = writes.filter((m) => keepModel(m.model) && m.status.no_deliverable && m.no_deliverable_causes)
     .map((m) => `<tr><td>${named(m)}</td>${cell(num(m.status.no_deliverable))}`
-      + causes.map((cause) => cell(num(m.no_deliverable_causes[cause]))).join("") + "</tr>");
-  return rows.length ? table(["Model", "No deliverable", "Outside owned paths", "Scope-breaker stop",
-    "No commits or unknown", "Deadline", "Other recorded cause"], rows) : '<p class="muted">No delivery causes in this selection.</p>';
+      + Object.keys(deliveryLabels).map((cause) => cell(num(m.no_deliverable_causes[cause]))).join("") + "</tr>");
+  return rows.length ? table(["Model", "No deliverable", ...Object.values(deliveryLabels)], rows)
+    : '<p class="muted">No delivery causes in this selection.</p>';
 }
 function deliveryAnswer(writes) {
-  const causes = ["outside_owned_paths", "scope_breaker_stop", "no_commits_or_unknown", "deadline", "other"];
+  const causes = Object.keys(deliveryLabels);
   const shown = writes.filter((m) => keepModel(m.model) && m.status.no_deliverable && m.no_deliverable_causes);
   const total = shown.reduce((sum, m) => sum + m.status.no_deliverable, 0);
   if (!total) return "No write task ended with nothing to deliver in this selection.";
   const [cause, count] = causes.map((c) => [c, shown.reduce((sum, m) => sum + (m.no_deliverable_causes[c] || 0), 0)]).sort((a, b) => b[1] - a[1])[0];
-  return `${plural(total, "write task")} ended with nothing to deliver; the most common recorded cause was ${cause.replaceAll("_", " ")} (${num(count)}).`;
+  return `${plural(total, "write task")} ended with nothing to deliver. The most common recorded cause was “${deliveryLabels[cause]}” (${num(count)}).`;
 }
 function reworkRate(data) {
   const rows = (data.post_merge_rework_proxy || []).filter((a) => keepAuthor(a.model)).map((a) =>

@@ -192,13 +192,15 @@ _TASK_FIELDS = (
     "provider_terminal_status", "provider_terminal_error_code", "provider_terminal_error", "error", "stderr_excerpt",
     "resolved_model", "resolved_model_known", "review_language_lane", "language_lane", "research_task_family",
     "task_family", *REVIEW_TASK_FLAG_FIELDS,
+    "page", "running_at", "admitted_at", "result_sha256", "review_profile", "pr", "prs", "opened_prs",
 )
 _LIVE_FIELDS = (
     "owned_paths", "owned_path_grants", "server", "placement", "harness", "epic", "admission_hold",
     "worktree_prep", "process_start", "worker_identity",
 )
 _NESTED_FIELDS = {
-    "options": ("repo", "repository", "repository_id", "data_class"),
+    "options": ("repo", "repository", "repository_id", "data_class", "review_profile"),
+    "pr_scope": ("paths", "number"),
     "dor_preflight": ("issues", "issue_repositories"),
     "account_choice": ("source", "default_source"),
     "admission": (
@@ -220,6 +222,16 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
         value = record.get(key)
         if isinstance(value, dict):
             result[key] = {field: value[field] for field in fields if field in value}
+    # Page history also links settled tasks by path. Retain the paths, never
+    # the grant deliberation or the location of a prompt on the host.
+    if "owned_paths" in record:
+        result["owned_paths"] = record["owned_paths"]
+    grants = record.get("owned_path_grants")
+    if isinstance(grants, list) and "owned_path_grants" not in result:
+        result["owned_path_grants"] = [{"owned_paths": g.get("owned_paths")} for g in grants if isinstance(g, dict)]
+    options = record.get("options")
+    if isinstance(options, dict) and isinstance(prompt := options.get("prompt_file"), str):
+        result["options"]["prompt_file"] = Path(prompt).name
     if ORCHESTRATOR_KEY in record:
         orch = record[ORCHESTRATOR_KEY]
         result[ORCHESTRATOR_KEY] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
@@ -307,6 +319,7 @@ async def invoke_asgi_get(
     target: str,
     *,
     trusted: bool = True,
+    timeout_s: float | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Execute one GET request directly against an ASGI app without network I/O."""
     path, _, query = target.partition("?")
@@ -329,6 +342,8 @@ async def invoke_asgi_get(
         "client": client,
         "server": ("127.0.0.1", 8765),
     }
+    if timeout_s is not None:
+        scope["snapshot_timeout_s"] = timeout_s
     status_code = 500
     raw_headers: list[tuple[bytes, bytes]] = []
     chunks: list[bytes] = []
@@ -475,7 +490,8 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
             try:
                 batch.check(reader)
                 response = await asyncio.wait_for(
-                    invoke_asgi_get(app, spec.request_target, trusted=proof is None), spec.timeout_s,
+                    invoke_asgi_get(app, spec.request_target, trusted=proof is None, timeout_s=spec.timeout_s),
+                    spec.timeout_s,
                 )
                 output.send((key, observed, response))
             except Exception as exc:
@@ -491,7 +507,8 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
                 try:
                     prepare = (partial(telemetry_router.prepare_public_report, ctx) if proof
                                else telemetry_router._process_report_snapshot(ctx).refresh)
-                    await asyncio.wait_for(asyncio.to_thread(prepare), 45.0)
+                    report = "telemetry:process-report:public" if proof else "telemetry:process-report:trusted"
+                    await asyncio.wait_for(asyncio.to_thread(prepare), SNAPSHOT_SPECS_BY_KEY[report].timeout_s)
                     output.send((prep, started, None))
                 except Exception as exc:
                     output.send((prep, started, type(exc).__name__))
@@ -1121,7 +1138,7 @@ class SnapshotCollector:
         app = self._ensure_app()
         trusted = not spec.key.endswith(":public")
         with github_client.caller_budget_scope(self.github_caller_budget):
-            return await invoke_asgi_get(app, spec.request_target, trusted=trusted)
+            return await invoke_asgi_get(app, spec.request_target, trusted=trusted, timeout_s=spec.timeout_s)
 
     def _task_observed_at(self, started_epoch: float) -> float:
         """Charge task-backed views for time since the shared scan, even across startup waves."""
