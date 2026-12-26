@@ -71,6 +71,19 @@ A Monitor API outage suppresses duplicate child alerts.
      or a justified new `review_by` per `#2897`.
   3. Acknowledge the case if remediation is in progress, then confirm the case resolves on the next tick.
 
+## Monitor dashboard reports
+
+The five-minute loop checks the trusted and public process reports separately. Monitor gets an
+act-now notice for each affected view. The proposal handler stays in observe mode to avoid a
+duplicate. The daily CTO publication and the weekly completeness check serve different purposes.
+
+Check the affected job's last successful output, including both parent timeouts and child
+errors with TimeoutError. Check public visibility confirmation before diagnosing public HTTP 503.
+The trusted job has a 300-second freshness budget. The API can flag an ordinary refresh after
+120 seconds, so the loop checks generation time. The public endpoint also enforces its shorter
+visibility deadline. A missing, empty, unreadable or wrong-scope response cannot clear the case.
+Confirm a current report with measures in the affected view before closing the incident.
+
 ## Telemetry completeness
 
 - **Signal ID:** `telemetry-completeness` (`this-week`, owner `monitor`, `propose` mode)
