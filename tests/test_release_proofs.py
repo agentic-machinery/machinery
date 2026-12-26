@@ -109,6 +109,47 @@ def _passing_shard_receipts(tmp_path: Path, plan: dict[str, Any]) -> list[dict[s
     return receipts
 
 
+def test_verify_receipts_excludes_only_the_downloaded_plan_and_rejects_bad_shards(tmp_path: Path) -> None:
+    """Earlier in-memory aggregation tests omitted the plan from the downloaded receipt tree."""
+    artifacts = tmp_path / "artifacts"
+    plan_path = artifacts / "release-proof-bundle" / "shard-plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan = _make_plan(tmp_path, ["tests/test_a.py", "tests/test_b.py"], shards=2)
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    for receipt in _passing_shard_receipts(tmp_path, plan):
+        shard = receipt["shard"]
+        path = artifacts / f"release-proof-shard-{shard}" / f"shard-{shard}.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    junit = tmp_path / "product-key-tests.xml"
+    _write_junit(junit, [("tests/test_key.py", "test_ok", "passed")])
+    consumer = release_proofs.build_consumer_receipt(
+        plan=plan, observed_wheel_sha256=WHEEL_SHA, snapshot_sha256="",
+        collection_exit_code=0, collection_summary="1 test collected",
+        key_tests_junit=junit, key_tests_exit_code=0, key_tests_files=["tests/test_key.py"],
+        agent_deploy_exit_code=0,
+    )
+    consumer_path = artifacts / "release-proof-consumer-acceptance" / "consumer-acceptance.json"
+    consumer_path.parent.mkdir()
+    consumer_path.write_text(json.dumps(consumer), encoding="utf-8")
+
+    out = tmp_path / "release-proof-receipt.json"
+    args = [
+        "verify-receipts", "--plan", str(plan_path), "--receipts-dir", str(artifacts),
+        "--repository", REPO, "--run-id", "51889924223", "--require-consumer-acceptance", "--out", str(out),
+    ]
+    assert release_proofs.main(args) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["shards_verified"] == [1, 2]
+
+    # Even with full coverage, another plan-shaped file or a damaged receipt must fail.
+    extra = artifacts / "release-proof-shard-1" / "shard-foreign.json"
+    extra.write_text(json.dumps(plan), encoding="utf-8")
+    assert release_proofs.main(args) != 0
+    extra.write_text("[]", encoding="utf-8")
+    assert release_proofs.main(args) != 0
+
+
 def test_shard_plan_partitions_exactly_and_pins_history_tests_to_shard_one(tmp_path: Path) -> None:
     """Defect class: shard planning drops/duplicates a test file or places a history test on a shallow shard."""
     files = [f"tests/test_mod_{i}.py" for i in range(9)]
