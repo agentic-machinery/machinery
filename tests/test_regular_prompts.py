@@ -12,6 +12,7 @@ import pytest
 
 from lu_machinery import regular_prompts as rp
 from lu_machinery.api import page_history
+from lu_machinery.dispatcher.cli import _dispatch_page
 from lu_machinery.signals.detectors.regular_prompts import WATCHER_OUTCOMES, detect_regular_prompts
 from lu_machinery.signals.registry import load_registry
 from lu_machinery.signals.types import ReadingStatus
@@ -38,7 +39,7 @@ def root(tmp_path: Path) -> Path:
     (tmp_path / rp.DIR_NAME / "orders").mkdir(parents=True)
     for name in ("walk", "silent"):
         (tmp_path / rp.DIR_NAME / "orders" / f"{name}.md").write_text(
-            "Card: a/b#1\nX-Agent: AGENT/{{task}}\nTask-ID: {{task}}\nAfter {{last_task}}, run {{run}}\n")
+            "Card: a/b#1\nX-Agent: AGENT/{{task}}\nTask-ID: {{task}}\nAfter {{last_task}}, run {{run}}\nPage: old/one")
     _save(tmp_path, {"schema_version": rp.SCHEMA_VERSION, "models": {
         "gpt": "gpt-6.3-astra", "claude": "claude-opus-5-6", "gemini": "gemini-4-neon-high"},
         "prompts": [_dated("walk", runs=[{"run": "2026-12-26", "day": "2026-12-26", "models": ["gpt-6.3-astra"], "short": "11"}]),
@@ -77,11 +78,11 @@ def test_the_list_keeps_its_order_and_waits_for_its_hour(root: Path) -> None:
 @pytest.mark.parametrize("status", ["spawning", "running", "done", "failed"])
 def test_a_started_task_never_starts_again_even_when_its_record_was_archived(root: Path, status: str) -> None:
     """Defect class: a restart of the starter, a failed run or the archiving of a task record starts a task twice."""
-    record = _task(root, "cto-first", status, finished_at=None if status in rp.LIVE else "2026-12-27T00:25:00Z")
+    record = _task(root, "cto-first", status, finished_at=None if status in ("spawning", "running") else "2026-12-27T00:25:00Z")
     (root / "tasks" / "archive").mkdir()
     record.rename(root / "tasks" / "archive" / record.name)  # archived while nobody looked
     assert _ready(root, NIGHT) == ["cto-repair", "cto-second"]
-    if status not in rp.LIVE:
+    if status not in ("spawning", "running"):
         (root / "tasks" / "archive" / record.name).unlink()  # and later only the history knows it
         assert _ready(root, NIGHT) == ["cto-repair", "cto-second"]
 
@@ -105,7 +106,7 @@ def test_a_dated_run_gets_its_own_order_and_another_family(root: Path) -> None:
     assert entry["task"] == "prompt-walk-20270102"
     assert [args[args.index("--family") + 1] for args in entry["tries"]] == ["gemini", "claude"]
     order = Path(entry["tries"][0][-1]).read_text(encoding="utf-8")
-    assert "\nPage: prompt/walk\n" in order and "Task-ID: prompt-walk-20270102\n" in order
+    assert _dispatch_page(None, order) == "prompt/walk" and "Task-ID: prompt-walk-20270102\n" in order
     assert "After prompt-walk-20261219, run 2027-01-02" in order
     (root / rp.DIR_NAME / "orders" / "silent.md").write_text("Task-ID: {{task}}\nRead {{report}}\n")
     answer = rp.tick(root, {}, NEW_YEAR)
@@ -114,15 +115,15 @@ def test_a_dated_run_gets_its_own_order_and_another_family(root: Path) -> None:
 
 
 @pytest.mark.parametrize(("every", "first", "today", "expected"), [
-    ({"days": 7}, "2026-12-26", "2027-01-08", (["2026-12-26", "2027-01-02"], "2027-01-09")),
-    ({"months": 1}, "2026-12-26", "2027-01-26", (["2026-12-26", "2027-01-26"], "2027-02-26")),
-    ({"months": 1}, "2026-12-31", "2027-03-01", (["2027-01-31", "2027-02-28"], "2027-03-31")),
-    ({"months": 3}, "2027-03-26", "2027-01-01", ([], "2027-03-26")),
+    ({"days": 7}, "2026-12-26", "2027-01-08", ("2027-01-02", "2027-01-09")),
+    ({"months": 1}, "2026-12-26", "2027-01-26", ("2027-01-26", "2027-02-26")),
+    ({"months": 1}, "2026-12-31", "2027-03-01", ("2027-02-28", "2027-03-31")),
+    ({"months": 3}, "2027-03-26", "2027-01-01", (None, "2027-03-26")),
 ])
-def test_dates_over_the_year_and_short_months(every: dict[str, int], first: str, today: str, expected: tuple[list[str], str]) -> None:
+def test_dates_over_the_year_and_short_months(every: dict[str, int], first: str, today: str, expected: tuple[str | None, str]) -> None:
     """Defect class: a run is lost or doubled at the change of the year, or moves after a short month."""
-    came, following = rp.dates({"next": first, "every": every}, date.fromisoformat(today))
-    assert ([day.isoformat() for day in came], following.isoformat()) == expected
+    newest, following, _ = rp.dates({"next": first, "every": every}, date.fromisoformat(today))
+    assert (newest and newest.isoformat(), following.isoformat()) == expected
 
 
 def test_prompts_that_exclude_each_other_and_a_prompt_that_waits_for_another(root: Path) -> None:
@@ -135,6 +136,15 @@ def test_prompts_that_exclude_each_other_and_a_prompt_that_waits_for_another(roo
     _task(root, "cto-first")
     assert rp.tick(root, {}, NEW_YEAR)["waiting"] == {
         "prompt-walk-20270102": "other_prompt", "prompt-silent-20270102": "other_prompt"}
+
+
+def test_a_listed_order_gets_the_label_of_its_prompt(root: Path) -> None:
+    """Defect class: a run from the list has no page label, so while it goes its messages are kept with their text."""
+    (root / "brief.md").write_text("Card: a/b#1", encoding="utf-8")
+    _save(root, {**rp.read(root), "list": [_listed(task, prompt, args=["--task", task, "--brief", str(root / "brief.md")])
+                                          for task, prompt in (("cto-first", "diet"), ("cto-repair", None))]})
+    first, repair = (Path(one["tries"][0][3]).read_text(encoding="utf-8") for one in rp.tick(root, {}, NIGHT)["start_one_of"])
+    assert (_dispatch_page(None, first), _dispatch_page(None, repair)) == ("prompt/diet", None)
 
 
 def test_a_failed_run_is_repeated_only_on_order(root: Path) -> None:
@@ -160,43 +170,51 @@ def test_a_wrong_or_secret_entry_changes_nothing(root: Path) -> None:
     """Defect class: one bad entry damages the calendar for every reader, or puts a secret into it."""
     before = (root / rp.DIR_NAME / "calendar.json").read_bytes()
     for prompt, values, code in (("walk", {"every": {"weeks": 1}}, "calendar_damaged"), ("walk", {"next": "soon"}, "calendar_damaged"),
-                                 ("walk", {"again": 2}, "calendar_damaged"), ("walk", {"every": {"days": 10**9}}, "calendar_damaged"),
-                                 ("walk", {"runs": [{"run": "x", "day": "2027-01-02", "models": None}]}, "calendar_damaged"),
-                                 ("walk", {"id": "other"}, "calendar_damaged"), ("walk", {"what": "x" * 5_000_000}, "calendar_damaged"),
+                                 ("walk", {"again": {"run": "20270102", "shift": 2}}, "calendar_damaged"), ("walk", {"every": {"days": 10**9}}, "calendar_damaged"),
+                                 ("walk", {"runs": []}, "entry_refused"), ("walk", {}, "entry_refused"),
+                                 ("walk", {"nxt": "2027-01-09"}, "calendar_damaged"), ("walk", {"what": "x" * 5_000_000}, "calendar_damaged"),
                                  ("nobody", {"next": "2027-01-02"}, "unknown_prompt"),
                                  ("walk", {"rhythm": "ghp_" + "a1B2" * 9}, "text_refused")):
         with pytest.raises(rp.CalendarError) as refused:
             rp.change(root, prompt, values, why="test", now=NIGHT)
         assert refused.value.code == code
+    with pytest.raises(rp.CalendarError, match="nobody knows"):
+        rp.change(root, "walk", {"shrt": "11 mistakes"}, why="test", now=NIGHT, run="2027-01-02")
     assert (root / rp.DIR_NAME / "calendar.json").read_bytes() == before
 
 
-def _readings(root: Path, now: datetime) -> dict[str, tuple[ReadingStatus, str]]:
-    spec = next(signal for signal in load_registry().signals if signal.id == "regular-prompts-late")
-    return {one.subject: (one.status, one.reason_code) for one in detect_regular_prompts(spec, now=now, batch_state=root).readings}
+def _readings(root: Path, now: datetime) -> dict[str, str]:
+    """What rings, and with a question mark what is unknown; nothing when all is well."""
+    specs = [signal for signal in load_registry().signals if signal.id.startswith("regular-prompts-")]
+    return {one.subject + "?" * (one.status is ReadingStatus.UNKNOWN): one.reason_code
+            for spec in specs for one in detect_regular_prompts(spec, now=now, batch_state=root).readings
+            if one.status is not ReadingStatus.CLEAR}
 
 
 def test_the_alarm_names_what_is_late_and_is_silent_otherwise(root: Path) -> None:
     """Defect class: a prompt never starts, the starter dies or a result is never written down, and nobody hears it."""
     _save(root, {**rp.read(root), "list": []})
-    assert _readings(root, NIGHT) == {"_all": (ReadingStatus.CLEAR, "prompts_on_time")}
+    assert _readings(root, NIGHT) == {}
     rp.tick(root, {"prompt-walk-20270102": "meter_unreadable"}, NEW_YEAR)
     assert rp.starter(root)[1]["prompt-walk-20270102"] == "meter_unreadable"
-    assert "_all" in _readings(root, NEW_YEAR + timedelta(minutes=50))
-    assert _readings(root, NEW_YEAR + timedelta(hours=2)) == {"starter": (ReadingStatus.BREACHED, "starter_silent")}
+    assert _readings(root, NEW_YEAR + timedelta(minutes=50)) == {}
+    assert _readings(root, NEW_YEAR + timedelta(hours=2)) == {"starter": "starter_silent"}
 
     late = NEW_YEAR + timedelta(days=1, hours=2)
     for day in (late, late + timedelta(days=7)):  # still late when the next date has come
-        assert _readings(root, day)["walk"] == _readings(root, day)["silent"] == (ReadingStatus.BREACHED, "prompt_late")
+        assert _readings(root, day)["walk"] == _readings(root, day)["silent"] == "prompt_late"
     for name in ("walk", "silent"):
         _task(root, f"prompt-{name}-20270102", "done", finished_at=(late - timedelta(days=1, hours=1)).isoformat())
-        assert _readings(root, late)[name] == _readings(root, late + timedelta(days=6))[name] == (ReadingStatus.BREACHED, "result_missing")
+        assert _readings(root, late)[name] == _readings(root, late + timedelta(days=6))[name] == "result_missing"
     for prompt in ("walk", "silent"):
-        rp.change(root, prompt, {"short": "3 repairs"}, why="report read", now=late, run="2027-01-02")
-    assert "_all" in _readings(root, late)
+        rp.change(root, prompt, {"short": " ", "models": ["gpt-6.3-astra"]}, why="no words yet", now=late, run="2027-01-02")
+        assert _readings(root, late)[prompt] == "result_missing"
+        reported = rp.change(root, prompt, {"short": "3 repairs"}, why="report read", now=late, run="2027-01-02")
+        assert [one["runs"][-1]["day"] for one in reported["prompts"] if one["id"] == prompt] == ["2027-01-02"]  # not the day of the report
+    assert _readings(root, late) == {}
     rp.change(root, "walk", {"again": {"run": "2027-01-02", "shift": 2}}, why="one more try", now=late)
     _task(root, "prompt-walk-20270102-s2", "done", finished_at=(late + timedelta(hours=1)).isoformat())
-    assert _readings(root, late + timedelta(days=2)) == {"walk": (ReadingStatus.BREACHED, "result_missing")}
+    assert _readings(root, late + timedelta(days=2)) == {"walk": "result_missing"}
 
 
 def test_a_run_that_is_still_going_holds_back_the_next_date(root: Path) -> None:
@@ -206,6 +224,10 @@ def test_a_run_that_is_still_going_holds_back_the_next_date(root: Path) -> None:
     answer = rp.tick(root, {}, NEW_YEAR + timedelta(days=7))
     assert answer["live"] == ["prompt-walk-20270102"]
     assert answer["waiting"]["prompt-walk-20270109"] == "still_running"
+    rp.change(root, "walk", {"next": "2027-01-23", "every": {"days": 1}}, why="another day", now=NEW_YEAR)
+    moved = rp.tick(root, {}, NEW_YEAR + timedelta(days=30))
+    assert (moved["live"], moved["waiting"]["prompt-walk-20270201"]) == (["prompt-walk-20270102"], "still_running")
+    assert _readings(root, NEW_YEAR + timedelta(days=30))["walk"] == "prompt_late"  # since the 23rd, not since today
 
 
 def test_an_open_case_stays_open_while_its_proof_cannot_be_read(root: Path) -> None:
@@ -214,12 +236,11 @@ def test_an_open_case_stays_open_while_its_proof_cannot_be_read(root: Path) -> N
     _task(root, "prompt-walk-20270102", "done", finished_at="2027-01-02T01:00:00Z")
     rp.tick(root, {}, NEW_YEAR)
     later = NEW_YEAR + timedelta(days=2)
-    assert _readings(root, later)["walk"][1] == "result_missing"
+    assert _readings(root, later)["walk"] == "result_missing"
     (root / "page-history/prompt/walk.json").write_text("{", encoding="utf-8")
-    assert _readings(root, later)["walk"] == (ReadingStatus.BREACHED, "history_unreadable")
+    assert _readings(root, later)["walk"] == "history_unreadable"
     (root / rp.DIR_NAME / "calendar.json").write_text("{", encoding="utf-8")
-    assert {name: status for name, (status, _) in _readings(root, later).items() if name in ("walk", "calendar")} == {
-        "walk": ReadingStatus.UNKNOWN, "calendar": ReadingStatus.BREACHED}
+    assert _readings(root, later) == {"calendar": "calendar_unusable", "calendar?": "calendar_unusable"}  # only unknown: the loop keeps all
 
 
 @pytest.mark.parametrize("content", [None, "{", '{"schema_version": "other"}'])
@@ -229,5 +250,5 @@ def test_a_missing_or_damaged_calendar_starts_nothing_and_rings(root: Path, cont
     path.unlink() if content is None else path.write_text(content, encoding="utf-8")
     with pytest.raises(rp.CalendarError):
         rp.tick(root, {}, NIGHT)
-    assert _readings(root, NIGHT)["calendar"] == (ReadingStatus.BREACHED, "calendar_unusable")
+    assert _readings(root, NIGHT)["calendar"] == "calendar_unusable"
     assert set(WATCHER_OUTCOMES) == {"prompt_late", "starter_silent", "result_missing", "history_unreadable"}

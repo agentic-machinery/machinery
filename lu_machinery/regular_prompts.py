@@ -1,26 +1,21 @@
 """The calendar of the regular prompts: which prompt runs when, with which model, and what came of it (#3729).
 
-One file, ``batch_state/regular-prompts/calendar.json``, is read by the coordinator's starter, the alarm and the
-Monitor page, so they cannot disagree. It is local state outside Git and stands in ``config/backup-allowlist.json``.
-
-The entries of ``list`` start in their order, then the prompts with a date, whose task names hold that date. A name is
-offered only while neither the task store (archive included) nor the page history (``prompt/<id>``) knows it. Nothing is
-reserved: until its task exists a run is offered again, and the dispatcher creates a name only once
-(``dispatcher.store.create``), so no restart, repeated call or second starter starts it twice. What cannot be read is
-never "not started".
+The coordinator's starter, the alarm and the Monitor page read one file, ``batch_state/regular-prompts/calendar.json``.
+The entries of ``list`` start in their order, then the prompts with a date. A name is offered only while neither the
+task store (archive included) nor the page history (``prompt/<id>``) knows it. Nothing is reserved: the dispatcher
+creates a name only once (``dispatcher.store.create``), so no restart or repeated call starts it twice. What cannot be
+read is never "not started".
 """
 
 from __future__ import annotations
 
 import argparse
 import calendar as months
-import fcntl
 import json
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -32,14 +27,16 @@ from lu_machinery.state_paths import batch_state_dir
 
 SCHEMA_VERSION = "regular-prompts-calendar.v1"
 DIR_NAME = "regular-prompts"
-LIVE = ("queued", "spawning", "running")
-WHEN = frozenset({"date", "reason", "hand", "stopped"})
-WORTH = frozenset({"high", "medium", "low", "none"})
 STARTER_SILENT = timedelta(hours=1)  # not-a-parameter: agreed limit of the plan (#3729, point 11)
 PATIENCE = timedelta(days=3)  # not-a-parameter: agreed limit of the plan (#3729, point 11)
 PATIENCE_WEEKLY = timedelta(days=1)  # not-a-parameter: agreed limit of the plan (#3729, point 11)
 WEEKLY = {"days": 7}  # not-a-parameter: what "every week" means
 RESULT_MISSING = timedelta(days=1)  # not-a-parameter: agreed limit of the plan (#3729, point 11)
+PROMPT_FIELDS = frozenset(("id", "name", "what", "issue", "rhythm", "when", "every", "next", "next_words", "families", "order", "start",
+                           "not_with", "after", "again", "agreed", "runs", "no_pull_request"))
+RUN_FIELDS = frozenset(("run", "day", "tasks", "models", "status", "short", "text", "text_share", "agents", "findings", "worth",
+                        "worth_words", "title", "project", "private", "lang", "verdict", "link", "written_at"))
+_DAY = re.compile(r"\d{4}-\d\d-\d\d")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _TASK = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 _MAX_BYTES = 4 * 1024 * 1024  # not-a-parameter: structural read guard of one local file
@@ -58,6 +55,11 @@ class CalendarError(RuntimeError):
 def _moment(value: str) -> datetime:
     moment = datetime.fromisoformat(value)
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _date(value: str) -> date:
+    _need(bool(_DAY.fullmatch(value)), "a date is not written as 2027-01-02")
+    return date.fromisoformat(value)
 
 
 def _need(wanted: bool, what: str) -> None:
@@ -87,23 +89,25 @@ def validate(document: Any) -> dict[str, Any]:
         _unique([*ids, "other"], _ID)  # "other" is the place of a listed task without a prompt
         for prompt in document["prompts"]:
             where = prompt["id"]
+            _need(prompt.keys() <= PROMPT_FIELDS, "a field nobody knows")
             _typed(prompt, ("name", "rhythm", "what", "next", "next_words", "order"), ("not_with", "after", "families", "start"))
-            _need(bool(prompt["name"] and prompt["rhythm"]) and prompt["when"] in WHEN, "name, rhythm or when")
+            _need(bool(prompt["name"] and prompt["rhythm"]) and prompt["when"] in {"date", "reason", "hand", "stopped"}, "name, rhythm or when")
             _need({*prompt.get("not_with", ()), *prompt.get("after", ())} <= set(ids), "a rule names an unknown prompt")
             if (again := prompt.get("again")) is not None:
-                _need(type(again["shift"]) is int and bool(date.fromisoformat(again["run"])), "again")
+                _need(type(again["shift"]) is int and bool(_date(again["run"])), "again")
             if prompt["when"] == "date":
                 [(unit, count)] = prompt["every"].items()
                 _need(unit in {"days", "months"} and type(count) is int and 1 <= count <= _MAX_STEP, "every")
-                _need(date.fromisoformat(prompt["next"]).year < 2100, "next")
+                _need(_date(prompt["next"]).year < 2100, "next")
                 _need(bool(prompt["families"] and prompt["order"] and prompt["start"]) and set(prompt["families"]) <= set(document["models"]),
                       "families, order or start")
             _unique([run["run"] for run in prompt.get("runs", ())], _TASK)
             for run in prompt.get("runs", ()):
+                _need(run.keys() <= RUN_FIELDS, "a field nobody knows")
                 _typed(run, ("status", "short", "text", "title", "project", "verdict", "link"), ("tasks", "models"))
-                date.fromisoformat(run["day"])
+                _date(run["day"])
                 _moment(run.get("written_at") or run["day"])
-                _need(run.get("worth") in {None, *WORTH}, "worth")
+                _need(run.get("worth") in {None, "high", "medium", "low", "none"}, "worth")
                 _unique(run.get("tasks", []), _TASK)
         where = "list"
         _unique([entry["task"] for entry in document["list"]], _TASK)
@@ -116,37 +120,26 @@ def validate(document: Any) -> dict[str, Any]:
     return calendar
 
 
-def _read_json(path: Path) -> Any:
-    with open(path, "rb") as stream:
-        return _parse(stream.read(_MAX_BYTES + 1))
-
-
 def _parse(raw: bytes) -> Any:
     if len(raw) > _MAX_BYTES:
         raise ValueError("the file is too large")
     return json_depth.loads(raw, max_depth=_MAX_DEPTH)
 
 
+def _checked(raw: bytes) -> dict[str, Any]:
+    try:
+        return validate(_parse(raw))
+    except (ValueError, RecursionError) as exc:
+        raise CalendarError("calendar_damaged", "no JSON, too large or too deep") from exc
+
+
 def read(batch_state: Path) -> dict[str, Any]:
     try:
-        document = _read_json(batch_state / DIR_NAME / "calendar.json")
-    except FileNotFoundError as exc:
-        raise CalendarError("calendar_missing") from exc
+        with open(batch_state / DIR_NAME / "calendar.json", "rb") as stream:
+            raw = stream.read(_MAX_BYTES + 1)
     except OSError as exc:
-        raise CalendarError("calendar_unreadable") from exc
-    except (ValueError, RecursionError) as exc:
-        raise CalendarError("calendar_damaged") from exc
-    return validate(document)
-
-
-@contextmanager
-def _locked(directory: Path) -> Iterator[None]:
-    fd = os.open(directory / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+        raise CalendarError("calendar_missing" if isinstance(exc, FileNotFoundError) else "calendar_unreadable") from exc
+    return _checked(raw)
 
 
 def _write(path: Path, data: str) -> None:
@@ -157,10 +150,12 @@ def _write(path: Path, data: str) -> None:
 def change(batch_state: Path, prompt_id: str, values: Mapping[str, Any], *, why: str, now: datetime,
            run: str | None = None) -> dict[str, Any]:
     """Enter new values of a prompt (kept with date, reason, before and after) or of one of its runs, in one step."""
+    if not values or values.keys() & {"id", "agreed", "runs", "run", "written_at"}:
+        raise CalendarError("entry_refused", "it is empty or names a field that is kept by itself")
     text = json.dumps([values, why], ensure_ascii=False)
     if page_history.clean_text(text)[0] != text:
         raise CalendarError("text_refused", "it holds a secret, a server detail or private text")
-    with _locked(batch_state / DIR_NAME):
+    with page_history.locked(batch_state / DIR_NAME, page_history.LOCK_WAIT_S):
         document = read(batch_state)
         prompt = next((item for item in document["prompts"] if item["id"] == prompt_id), None)
         if prompt is None:
@@ -174,15 +169,13 @@ def change(batch_state: Path, prompt_id: str, values: Mapping[str, Any], *, why:
             runs = prompt.setdefault("runs", [])
             row = next((item for item in runs if item["run"] == run), None)
             if row is None:
-                runs.append(row := {"run": run, "day": now.date().isoformat()})
-            row.update(values, written_at=now.isoformat(timespec="seconds"))
+                runs.append(row := {"run": run, "day": run if _DAY.fullmatch(run) else now.date().isoformat()})
+            row.update(values)
+            if any(str(values.get(name) or "").strip() for name in ("short", "text")):  # only words are a result
+                row["written_at"] = now.isoformat(timespec="seconds")
         document["updated_at"] = now.isoformat(timespec="seconds")
         data = json.dumps(document, ensure_ascii=False, indent=1) + "\n"
-        validate(document)
-        try:
-            _parse(data.encode())
-        except (ValueError, RecursionError) as exc:
-            raise CalendarError("calendar_damaged", "too large or too deep") from exc
+        _checked(data.encode())  # what no reader could use is never written
         _write(batch_state / DIR_NAME / "calendar.json", data)
     return document
 
@@ -196,12 +189,13 @@ def _step(prompt: Mapping[str, Any], turn: int) -> date:
     return date(year, month + 1, min(first.day, months.monthrange(year, month + 1)[1]))
 
 
-def dates(prompt: Mapping[str, Any], today: date) -> tuple[list[date], date]:
-    """The last two dates of a dated prompt that have come, and the one after them."""
-    turn = 0
-    while _step(prompt, turn) <= today:
-        turn += 1
-    return [_step(prompt, one) for one in range(max(0, turn - 2), turn)], _step(prompt, turn)
+def dates(prompt: Mapping[str, Any], today: date, ran: str = "") -> tuple[date | None, date, date | None]:
+    """The newest date of a dated prompt that has come, the one after it, and since when it is due if ``ran`` ran last."""
+    newest, since, turn = None, None, 0
+    while (day := _step(prompt, turn)) <= today:
+        since = since or (day if day.isoformat() > ran else None)
+        newest, turn = day, turn + 1
+    return newest, day, since or newest
 
 
 def task_name(prompt: Mapping[str, Any], day: date) -> str:
@@ -211,11 +205,16 @@ def task_name(prompt: Mapping[str, Any], day: date) -> str:
     return f"prompt-{prompt['id']}-{day:%Y%m%d}" + (f"-s{shift}" if shift > 1 else "")
 
 
-def _run_of(document: Mapping[str, Any], prompt: Mapping[str, Any], today: date) -> dict[str, str]:
+def is_live(row: Mapping[str, Any]) -> bool:
+    """Whether a task may still work: every status that is not one of the ends, also a damaged one."""
+    return str(row.get("status")) not in store.TERMINAL
+
+
+def _named(document: Mapping[str, Any], prompt: Mapping[str, Any], today: date) -> dict[str, str]:
     """The run of every task the calendar names for a prompt; ``other`` stands for a listed task without one."""
     runs = {task: run["run"] for run in prompt.get("runs", ()) for task in run.get("tasks", ())}
-    if prompt.get("when") == "date":  # the last run can still be going when the next date comes
-        runs |= {task_name(prompt, day): day.isoformat() for day in dates(prompt, today)[0]}
+    if prompt.get("when") == "date" and (day := dates(prompt, today)[0]):
+        runs[task_name(prompt, day)] = day.isoformat()
     return runs | {entry["task"]: entry["run"] for entry in document["list"] if (entry["prompt"] or "other") == prompt["id"]}
 
 
@@ -223,27 +222,30 @@ def facts(batch_state: Path, document: Mapping[str, Any], now: datetime, *, keep
           ) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
     """The tasks of each prompt by name, each with its ``run``, and the prompts whose tasks cannot be read.
 
-    They come from the permanent history, and from the task store while a task is not in it yet. ``keep`` writes a
-    named task that has ended into the history, because task records are archived. A helper of a run is left out.
-    """
+    A task the history does not have yet comes from the task store: the names of the calendar, and every dated name,
+    because the dates may have moved on while a run still goes. ``keep`` writes one that has ended into the history."""
     found: dict[str, dict[str, dict[str, Any]]] = {}
     unreadable = []
-    for prompt in [*document["prompts"], {"id": "other"}]:
-        page, runs = f"prompt/{prompt['id']}", _run_of(document, prompt, now.date())
+    prompts = [*document["prompts"], {"id": "other"}]
+    try:
+        stored = [name[:-5] for name in os.listdir(batch_state / "tasks") if name.startswith("prompt-") and name.endswith(".json")]
+    except OSError:
+        return {}, [prompt["id"] for prompt in prompts]
+    for prompt in prompts:
+        page, runs = f"prompt/{prompt['id']}", _named(document, prompt, now.date())
         dated = re.compile(rf"prompt-{re.escape(prompt['id'])}-(\d{{4}})(\d\d)(\d\d)(-s\d+)?")
         try:
             known = {}
-            for row in page_history.read(batch_state, page)["tasks"]:
-                name = str(row.get("task_id"))
-                if (run := runs.get(name) or ("-".join(match.groups()[:3]) if (match := dated.fullmatch(name)) else None)):
-                    known[name] = {**row, "run": run}
-            for task in runs.keys() - known.keys():
-                if (record := store.read(task, missing_ok=True, tasks_root=batch_state / "tasks")) is None:
-                    continue
-                row = {**page_history.settled_row(record, match_kind="calendar"), "task_id": task, "status": str(record["status"])}
-                if keep and row["status"] not in LIVE:
-                    page_history.add(batch_state, page, {"tasks": [row]})
-                known[task] = {**row, "run": runs[task]}
+            history = {str(row.get("task_id")): row for row in page_history.read(batch_state, page)["tasks"]}
+            runs = {name: "-".join(match.groups()[:3]) for name in [*history, *stored] if (match := dated.fullmatch(name))} | runs
+            for task, run in runs.items():
+                if (row := history.get(task)) is None:
+                    if (record := store.read(task, missing_ok=True, tasks_root=batch_state / "tasks")) is None:
+                        continue
+                    row = {**page_history.settled_row(record, match_kind="calendar"), "task_id": task, "status": str(record["status"])}
+                    if keep and not is_live(row):
+                        page_history.add(batch_state, page, {"tasks": [row]})
+                known[task] = {**row, "run": run}
             found[prompt["id"]] = known
         except (OSError, ValueError, RecursionError, LookupError, TypeError, AttributeError, page_history.HistoryError):
             unreadable.append(prompt["id"])
@@ -268,18 +270,16 @@ def due(document: Mapping[str, Any], found: Mapping[str, Mapping[str, Mapping[st
         now: datetime) -> list[dict[str, Any]]:
     """What should have started by now and has not, the list first; ``blocked`` says what holds an entry back."""
     prompts = {prompt["id"]: prompt for prompt in document["prompts"]}
-    live = {name for name, rows in found.items() if any(row.get("status") in LIVE for row in rows.values())}
-    open_: list[dict[str, Any]] = [
-        {"task": entry["task"], "prompt": entry["prompt"], "run": entry["run"], "since": _moment(entry["not_before"]),
-         "args": entry["args"]}
-        for entry in document["list"] if _moment(entry["not_before"]) <= now]
+    live = {name for name, rows in found.items() if any(is_live(row) for row in rows.values())}
+    open_: list[dict[str, Any]] = [{**entry, "since": _moment(entry["not_before"])} for entry in document["list"]
+                                   if _moment(entry["not_before"]) <= now]
     for prompt in document["prompts"]:
-        if prompt["when"] == "date" and (came := dates(prompt, now.date())[0]):
-            # Only the newest date runs. One that never started stays late when the next date comes.
-            missed = [day for day in came if task_name(prompt, day) not in found.get(prompt["id"], {})]
-            since, day = missed[0] if missed == came else came[-1], came[-1]
-            open_.append({"task": task_name(prompt, day), "prompt": prompt["id"], "run": day.isoformat(),
-                          "since": datetime(since.year, since.month, since.day, tzinfo=UTC), "args": None})
+        if prompt["when"] == "date":
+            ran = max((row["run"] for row in found.get(prompt["id"], {}).values() if _DAY.fullmatch(row["run"])), default="")
+            day, _, since = dates(prompt, now.date(), ran)
+            if day and since:  # only the newest date runs, but it is late since the first one that was missed
+                open_.append({"task": task_name(prompt, day), "prompt": prompt["id"], "run": day.isoformat(),
+                              "since": _moment(since.isoformat()), "args": None})
     waiting = [entry for entry in open_ if entry["task"] not in found.get(entry["prompt"] or "other", {})]
     for entry in waiting:
         prompt = prompts.get(entry["prompt"], {"id": "other"})
@@ -292,29 +292,38 @@ def due(document: Mapping[str, Any], found: Mapping[str, Mapping[str, Mapping[st
     return waiting
 
 
-def _prepare(batch_state: Path, document: Mapping[str, Any], prompt: Mapping[str, Any], entry: Mapping[str, Any],
+def _labelled(batch_state: Path, entry: Mapping[str, Any], text: str) -> str:
+    """Write the order with exactly one ``Page:`` line, so that every reader knows the task as one of its prompt."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("Page:")]
+    made = batch_state / DIR_NAME / "made" / f"{entry['task']}.md"
+    _write(made, "\n".join([*lines[:1], f"Page: prompt/{entry['prompt']}", *lines[1:]]) + "\n")
+    return str(made)
+
+
+def _prepare(batch_state: Path, document: Mapping[str, Any], entry: Mapping[str, Any], prompt: Mapping[str, Any] | None,
              rows: Mapping[str, Mapping[str, Any]]) -> list[list[str]]:
-    """Write the order of a dated run and return the start arguments for each family, in the order to try them."""
-    root = batch_state / DIR_NAME
+    """Write the order of a run and return the start arguments: as listed, or one try for each family, best first."""
+    args = entry["args"]
+    if prompt is None or (args is not None and "--brief" not in args):  # an entry with a date always has its prompt
+        return [args]
+    if args is not None:
+        at = args.index("--brief") + 1
+        return [[*args[:at], _labelled(batch_state, entry, Path(args[at]).read_text(encoding="utf-8")), *args[at + 1:]]]
     ended = [row for row in rows.values() if ended_well(prompt, row.get("status"))]
     last = max(ended, key=lambda row: str(row.get("finished_at") or ""), default={}).get("task_id", "none")
-    text = (root / prompt["order"]).read_text(encoding="utf-8")
+    text = (batch_state / DIR_NAME / prompt["order"]).read_text(encoding="utf-8")
     for name, value in {"task": entry["task"], "run": entry["run"], "last_task": last}.items():
         text = text.replace("{{" + name + "}}", value)
     if "{{" in text or entry["task"] not in text:
         raise ValueError("the order has a gap that nobody fills, or does not name its task")
-    text = re.sub(r"^[ \t]*Page:.*\n", "", text, flags=re.MULTILINE).replace("\n", f"\nPage: prompt/{prompt['id']}\n", 1)
-    made = root / "made" / f"{entry['task']}.md"
-    _write(made, text)
-    return [["--task", entry["task"], "--family", name, "--model", document["models"][name], *prompt["start"], "--brief", str(made)]
+    made = _labelled(batch_state, entry, text)
+    return [["--task", entry["task"], "--family", name, "--model", document["models"][name], *prompt["start"], "--brief", made]
             for name in next_families(prompt, rows)]
 
 
 def tick(batch_state: Path, held: Mapping[str, str], now: datetime) -> dict[str, Any]:
-    """One minute of the starter: note that it lives and why it holds a run, and answer what may start.
-
-    ``start_one_of`` is in order: the starter starts the first one it has room for and asks again, because that start
-    can hold back the others."""
+    """One minute of the starter: note that it lives and why it holds a run, and answer what may start. It starts the first
+    of ``start_one_of`` that it has room for and asks again, because that start can hold back the others."""
     document = read(batch_state)
     found, unreadable = facts(batch_state, document, now, keep=True)
     prompts = {prompt["id"]: prompt for prompt in document["prompts"]}
@@ -322,25 +331,24 @@ def tick(batch_state: Path, held: Mapping[str, str], now: datetime) -> dict[str,
     for entry in due(document, found, unreadable, now):
         if entry["blocked"] is None:
             try:
-                tries = [entry["args"]] if entry["args"] else _prepare(
-                    batch_state, document, prompts[entry["prompt"]], entry, found[entry["prompt"]])
-                ready.append({"task": entry["task"], "tries": tries})
-            except (OSError, ValueError):
+                ready.append({"task": entry["task"], "tries": _prepare(
+                    batch_state, document, entry, prompts.get(entry["prompt"]), found.get(entry["prompt"], {}))})
+            except (OSError, ValueError, IndexError):
                 entry["blocked"] = "order_unusable"
         waiting[entry["task"]] = entry["blocked"] or held.get(entry["task"], "no_turn_yet")
     _write(batch_state / DIR_NAME / "starter.json",
-           json.dumps({"at": now.isoformat(timespec="seconds"), "waiting": waiting, "prompts": list(prompts)}, indent=1) + "\n")
-    live = sorted(task for rows in found.values() for task, row in rows.items() if row.get("status") in LIVE)
-    return {"start_one_of": ready, "waiting": waiting, "live": live, "unreadable": unreadable}
+           json.dumps({"at": now.isoformat(timespec="seconds"), "waiting": waiting}, indent=1) + "\n")
+    return {"start_one_of": ready, "waiting": waiting, "unreadable": unreadable,
+            "live": sorted(task for rows in found.values() for task, row in rows.items() if is_live(row))}
 
 
-def starter(batch_state: Path) -> tuple[datetime | None, dict[str, str], list[str]]:
-    """When the starter last looked, why it holds each run, and the prompts it knew; empty when that cannot be read."""
+def starter(batch_state: Path) -> tuple[datetime | None, dict[str, str]]:
+    """When the starter last looked, and why it holds each run; empty when that cannot be read."""
     try:
-        state = _read_json(batch_state / DIR_NAME / "starter.json")
-        return _moment(state["at"]), dict(state["waiting"]), list(state["prompts"])
+        state = _parse((batch_state / DIR_NAME / "starter.json").read_bytes())
+        return _moment(state["at"]), dict(state["waiting"])
     except (OSError, ValueError, RecursionError, LookupError, TypeError, AttributeError):
-        return None, {}, []
+        return None, {}
 
 
 def patience(prompt: Mapping[str, Any] | None) -> timedelta:
@@ -348,14 +356,12 @@ def patience(prompt: Mapping[str, Any] | None) -> timedelta:
 
 
 def problems(batch_state: Path, now: datetime) -> dict[str, str]:
-    """What the coordinator has to look at: a reason for each prompt or part. ``CalendarError`` without a calendar.
-
-    One entry for each prompt, so a case stays open while its reason changes or its runs cannot be read."""
+    """What the coordinator has to look at: a reason for each prompt or part. ``CalendarError`` without a calendar."""
     document = read(batch_state)
     found, unreadable = facts(batch_state, document, now)
     prompts = {prompt["id"]: prompt for prompt in document["prompts"]}
     waiting = due(document, found, unreadable, now)
-    late = dict.fromkeys(unreadable, "history_unreadable")
+    late = dict.fromkeys(unreadable, "history_unreadable")  # one reason for each prompt: a case stays open while it changes
     for entry in waiting:
         if now - entry["since"] > patience(prompts.get(entry["prompt"])):
             late.setdefault(entry["prompt"] or "other", "prompt_late")
@@ -364,11 +370,10 @@ def problems(batch_state: Path, now: datetime) -> dict[str, str]:
         late["starter"] = "starter_silent"
     for name, prompt in prompts.items():
         written = {run["run"]: _moment(run["written_at"]) for run in prompt.get("runs", ()) if run.get("written_at")}
-        runs: dict[str, list[Mapping[str, Any]]] = {}
-        for row in found.get(name, {}).values():
-            runs.setdefault(row["run"], []).append(row)
-        for run, rows in runs.items():
-            ends = [str(row.get("finished_at") or "") for row in rows]
+        rows = [(row["run"], "" if is_live(row) else str(row.get("finished_at") or row.get("started_at") or "2000-01-01"))
+                for row in found.get(name, {}).values()]
+        for run in dict(rows):
+            ends = [end for one, end in rows if one == run]
             # A later try of the same run makes an earlier note old.
             if all(ends) and now - (end := _moment(max(ends))) > RESULT_MISSING and (run not in written or written[run] < end):
                 late.setdefault(name, "result_missing")
@@ -399,7 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("entered")
         else:
             print(json.dumps({"problems": problems(root, now)}, ensure_ascii=False))
-    except (CalendarError, OSError, ValueError, RecursionError) as exc:
+    except (CalendarError, page_history.HistoryError, OSError, ValueError, RecursionError) as exc:
         print(f"regular_prompts: {exc}", file=sys.stderr)
         return 1
     return 0

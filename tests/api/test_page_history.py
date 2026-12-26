@@ -297,26 +297,6 @@ def test_a_record_and_its_calls_hold_no_secret_server_path_tutor_text_or_private
         "None", "private_task", "private_tutor_text"]
 
 
-def test_a_prompt_run_keeps_its_allowance_and_start_but_never_a_message_text(
-    ctx: MonitorContext, tmp_path: Path, seats: None,
-) -> None:
-    """Defect class: an open security hole that a run reports to its coordinator is stored for good, or what a run
-    used and started from is gone when its task record is archived (#3729)."""
-    page, reading = "prompt/security-hunt", {"remaining_pct": 50.0, "at": "2026-12-25T09:00:00Z"}
-    path = store.record_path("codex")
-    for status in ("running", "done"):
-        store.replace({**_record("codex", repo="machinery", page=page), "status": status, "worktree_start_sha": "ab" * 20,
-                       "allowance": {"pool": "claude:b", "start": reading, "finish": "unknown"}}, path)
-        # The first message comes while the run is going, and it names a page of its own.
-        _send(tmp_path, f"{status}: the door of {PAGE} is open", sender="claude-cto", recipient="codex")
-        messages = _page(ctx, tmp_path)["history"]["messages"]
-    record = page_history.read(ctx.roots.batch_state_dir, page)
-    assert record["tasks"][0]["start_sha"] == "ab" * 20
-    assert record["tasks"][0]["allowance"] == {"pool": "claude:b", "start": reading}
-    assert [message["text_withheld"] for message in [*record["fleet_messages"], *messages]] == ["prompt_run"] * 4
-    assert "door" not in json.dumps([record, messages])
-
-
 def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorContext, tmp_path: Path) -> None:
     """Defect class: a page looks as if it had no orders although the message store could not be read, or the
     refresh fails and every page goes stale."""

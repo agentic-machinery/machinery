@@ -39,9 +39,6 @@ from lu_machinery.telemetry import emit
 
 SCHEMA_VERSION = "page-history.v1"
 DIR_NAME = "page-history"
-# The runs of a regular prompt (lu_machinery/regular_prompts.py). Their messages can name an open security hole, so
-# a message that belongs to one is kept without its text, for good.
-PROMPT_KIND = "prompt/"
 LOCK_NAME = ".lock"
 # A settlement never waits longer for the lock; the collector's next refresh adds a row it skipped.
 LOCK_WAIT_S = 5.0  # not-a-parameter: structural bound of one lock wait
@@ -182,8 +179,6 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "pr": pulls[0] if pulls else None,
         "prs": pulls,
         "head_sha": _text(task.get("head_sha"), _SHA),
-        "start_sha": _text(task.get("worktree_start_sha"), _SHA),
-        "allowance": _allowance(task.get("allowance")),
         "owned_paths": task_paths(task),
         "match_kind": match_kind,
         "matched_by": matched_by if isinstance(matched_by, str) else None,
@@ -193,15 +188,6 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "result_sha256": _text(task.get("result_sha256"), _SHA),
         "private": private,
     })
-
-
-def _allowance(value: object) -> dict[str, Any] | None:
-    """The weekly allowance of a task's account at its start and end; a side the meter did not tell stays out."""
-    if not isinstance(value, Mapping):
-        return None
-    sides = {side: {"remaining_pct": left, "at": _when(reading.get("at"))} for side in ("start", "finish")
-             if isinstance(reading := value.get(side), Mapping) and (left := _number(reading.get("remaining_pct"))) is not None}
-    return {"pool": _text(value.get("pool"), _LABEL), **sides} if sides else None
 
 
 def verdict_row(verdict: Mapping[str, Any]) -> dict[str, Any]:
@@ -287,7 +273,7 @@ def read(batch_state: Path, page: str) -> dict[str, Any]:
 
 
 @contextmanager
-def _locked(directory: Path, wait_s: float) -> Iterator[None]:
+def locked(directory: Path, wait_s: float) -> Iterator[None]:
     fd = os.open(directory / LOCK_NAME, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         deadline = time.monotonic() + wait_s
@@ -339,7 +325,7 @@ def add(batch_state: Path, page: str, rows: Mapping[str, Sequence[Mapping[str, A
     root = batch_state / DIR_NAME
     try:
         (root / kind).mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _locked(root, wait_s):
+        with locked(root, wait_s):
             current = read(batch_state, page)
             document = merged(current, rows)
             if document == current:
@@ -427,7 +413,6 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 parties = [sender, *([recipient] if recipient else recipients.get(message_id, []))]
                 text_hint = inline if inline and any(prefix in inline for prefix in prefixes) else ""
                 links = _links(provenance, text_hint, parties, pages, pages_of_task)
-                prompt_run = any(page.startswith(PROMPT_KIND) for page in links)
                 links = {page: link for page, link in links.items() if message_id not in known.get(page, ())}
                 if not links:
                     continue
@@ -437,8 +422,6 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 }
                 if any(is_private(name) for name in parties):
                     message.update(private=True, text_withheld="private_task")
-                elif prompt_run:
-                    message.update(text_withheld="prompt_run")
                 else:
                     try:
                         body, whole = store.read_bytes(artifact_id).decode("utf-8", "replace"), True
