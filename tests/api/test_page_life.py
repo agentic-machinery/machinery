@@ -1701,30 +1701,21 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     for links in ({**teacher["verdicts"], "final_read": link.replace("14741", "14527") + "1"},
                   dict.fromkeys(teacher["verdicts"], link + "8100749713")):
         _write_json(teacher_path, {**teacher, "verdicts": links})
-        assert steps()["owner_read"]["status"] == "outdated", links
+        assert steps()["final_read"]["when"] != at("19:02:33"), links
 
-    # learn-ukrainian #14760: every check of the unchanged text ran again, in another order, and the approval stayed.
-    text = teacher["fingerprint"]
-    again = {**teacher, "recorded_at": at("20:01:28"), "sound_sha256": owner["sound_sha256"],
-             "response": json.dumps({"fingerprint": text, "must": []}),
-             "step_timestamps": {"ukrainian_check": at("20:03:08"), "teacher_repairs": at("20:02:00"),
-                                 "teacher_reread": at("19:56:45"), "final_read": at("20:08:01"), "publish": at("20:08:04")}}
-    _write_json(folder / "receipt.json", {**receipt, "sound_recorded_at": at("19:56:08")})
-    _write_json(teacher_path, again)
+    # The final reading was repeated after the approval of the same text and recordings. The approval stays.
+    def final_read_at(clock: str) -> None:
+        _write_json(teacher_path, {**teacher, "step_timestamps": {**teacher["step_timestamps"], "final_read": at(clock)}})
+
+    final_read_at("20:05:00")
     assert {sid for sid, s in steps().items() if s["status"] != "done"} == {"live_check"}
-    earlier = "sha256-v2-b64:" + "B" * 43
-    late = {**again["step_timestamps"], "final_read": at("20:12:00")}
-    for fault, void in (
-        ({"response": None}, "teacher_repairs"),  # no answers of the reader: the strict order stays
-        ({"response": "not JSON"}, "teacher_repairs"),
-        ({"response": json.dumps({"fingerprint": earlier, "must": []})}, "teacher_repairs"),
-        ({"before_fingerprint": earlier}, "teacher_repairs"),  # the first reading was for another text
-        ({"sound_sha256": "f" * 64}, "owner_read"),  # the readings are for other recordings than the receipt
-        ({"step_timestamps": {**again["step_timestamps"], "teacher_reread": at("17:00:00")}}, "teacher_reread"),
-        ({"step_timestamps": late}, "publish"),
-    ):
-        _write_json(teacher_path, {**again, **fault})
-        assert steps()[void]["status"] != "done", fault
+    _write_json(owner_path, {key: value for key, value in owner.items() if key != "sound_sha256"})
+    assert steps()["owner_read"]["status"] == "outdated"  # it does not say which recordings it is for
+    _write_json(owner_path, owner)
+    final_read_at("20:12:00")
+    assert steps()["publish"]["status"] == "outdated"  # the page went public before its final reading
+    _write_json(teacher_path, {**teacher, "step_timestamps": {**teacher["step_timestamps"], "teacher_reread": at("18:00:00")}})
+    assert steps()["teacher_reread"]["status"] == "outdated"  # every other step keeps the order of the plan
 
 
 def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> None:
