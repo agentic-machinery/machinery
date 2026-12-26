@@ -26,10 +26,11 @@ from lu_machinery.api.monitor_context import MonitorContext, production_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import project_interpreter
-from lu_machinery.dispatcher import queue
+from lu_machinery.dispatcher import queue, worker
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
 from lu_machinery.orchestration.dead_worker_state import worker_liveness
+from lu_machinery.orchestration.dispatch_admission import is_admission_hold_record
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.process_identity import CommandResult, run_command
 from lu_machinery.review.second_seat import IdentityError, concrete_family
@@ -44,7 +45,7 @@ _GONE = {"expired", "failed", "dead_lettered"}
 # The starter is ended after one refresh. A start that has no record and no place in the queue after two never happened.
 LOST_AFTER = timedelta(seconds=2 * life.REFRESH_SECONDS)
 # What the dispatcher could not settle at the end of a run, its hourly cleanup has tried again by then.
-SETTLE_WAIT = timedelta(hours=1)  # not-a-parameter: one round of the hourly cleanup
+SETTLE_WAIT = timedelta(hours=2)  # not-a-parameter: a full round of the hourly cleanup, whenever the run ended
 _DIGEST = re.compile("[0-9a-f]{64}")
 _COMMIT = re.compile("[0-9a-f]{40}")
 _TOKEN = re.compile("[0-9a-f]{32}")
@@ -293,13 +294,27 @@ def _over(task: Row) -> bool:
 
 
 def _settled(task: Row) -> bool:
-    """The dispatcher says "done" first and adds the merge, the pull requests and the verdict in a second step."""
-    if not _over(task):
+    """Whether the result is final. The dispatcher says "done" first, adds the merge and the verdict later, and sometimes has to look again."""
+    if not _over(task) or _maybe_alive(task) or (task.get("verdict_record") or {}).get("state") == "pending":
         return False
-    finished = life._parse_utc_ts(task.get("finished_at"))
-    if task.get("pid") is None or (finished and datetime.now(UTC) - finished > SETTLE_WAIT):
+    if task.get("pid") is None or task.get("delivery_merge_sha"):
         return True
-    return task.get("worktree_disposition") is not None and (task.get("verdict_record") or {}).get("state") != "pending"
+    return not worker._unsettled(task) and not str(task.get("merged_delivery_lookup") or "").startswith("error:")
+
+
+def _maybe_alive(task: Row) -> bool:
+    """The record can be final while the provider that it started still works on the page."""
+    return task.get("worktree_disposition_reason") in worker.LIVENESS_REASONS
+
+
+def _given_up(task: Row) -> bool:
+    """Nobody will settle this task any more. Whether its step landed stays unknown, so it is never repeated."""
+    finished = life._parse_utc_ts(task.get("finished_at"))
+    return _over(task) and not _maybe_alive(task) and bool(finished and datetime.now(UTC) - finished > SETTLE_WAIT)
+
+
+def _closed(task: Row) -> bool:
+    return _settled(task) or _given_up(task)
 
 
 def _public(page: str) -> str:
@@ -450,8 +465,8 @@ class Runner:
             if task is None and not self._lost(attempt):
                 run["reason"] = "Stop requested, waiting for the launch record"
                 return
-            if task and not _over(task):
-                if own and not attempt.get("cancel_requested"):
+            if task and not _closed(task):
+                if own and not _over(task) and not attempt.get("cancel_requested"):
                     run["reason"] = "Stop requested, the task could not be stopped yet"
                     self.cancel(task["task_id"], task["run_nonce"])
                     attempt["cancel_requested"] = True
@@ -469,7 +484,8 @@ class Runner:
         if "nonce" in attempt:
             own = attempt["nonce"] == task["run_nonce"]
         elif task.get("page") is None:  # A place in the queue, or a start that ended there, does not name the page.
-            own = "waiter_alive" in task or (task.get("pid") is None and "admission_queue" in task)
+            own = "waiter_alive" in task or is_admission_hold_record(task) or (
+                task.get("pid") is None and "admission_queue" in task)
         else:
             own = task["page"] in {page, _public(page)} and task.get("repo") == "public"
         if own:
@@ -505,7 +521,7 @@ class Runner:
                 or page.get("workflow_sha256") != run.setdefault("workflow", page["workflow_sha256"])):
             if run["state"] == "running":
                 task, _ = self._identify(name, run["attempts"][-1])
-                if task and not _over(task):
+                if task and not _closed(task):
                     run["reason"] = "The page disappeared or the plan changed, waiting for the task to end"
                     return
             _stop(run, "The page disappeared or the plan changed")
@@ -537,6 +553,8 @@ class Runner:
                 return
             if not attempt.get("settled"):
                 run["reason"] = "Waiting for the dispatcher to settle the task"
+                if _given_up(task):
+                    _stop(run, "The dispatcher could not settle the task, so somebody has to look whether the step landed")
                 return
             if task.get("delivery_merge_sha") and not self._landed(task["delivery_merge_sha"]):
                 run["reason"] = "Waiting for the merged change to reach the checkout"

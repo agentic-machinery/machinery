@@ -561,7 +561,7 @@ def test_checker_name_without_a_company_is_no_proof(timer):
 @pytest.mark.parametrize("line, record", [
     ([{"waiter_alive": False}], {"status": "spawning", "pid": None}),  # died after the dispatcher wrote its hold
     ([], {"status": "spawning", "pid": None}),
-    ([], {"status": "running", "pid": 2**22 + 1}),  # above the highest number that Linux gives a process
+    ([], {"status": "running"}),
 ])
 def test_run_whose_process_is_gone_is_settled_wherever_it_stopped(timer, monkeypatch, line, record):
     """Defect class: a record left by an interrupted start holds a page slot for ever."""
@@ -573,25 +573,31 @@ def test_run_whose_process_is_gone_is_settled_wherever_it_stopped(timer, monkeyp
     timer.task_file(name).write_text(json.dumps(task))
     monkeypatch.setattr(runner.queue, "rows", lambda tasks: [{**ticket(name), "run_nonce": task["run_nonce"], **t} for t in line])
     monkeypatch.setattr(runner.Runner, "settle", lambda _, *args: settled.append(args))
+    monkeypatch.setattr(runner, "worker_liveness", lambda task: False)
     timer.age()
     timer.tick()
     assert (name, task["run_nonce"]) in settled and timer.runs()[0]["state"] == "running"
 
 
-def test_start_that_ended_in_the_queue_before_the_first_look_uses_the_second_try(timer):
+@pytest.mark.parametrize("why", [{"admission_queue": {"tries": 1}}, {"admission_hold": {"run_nonce": "n"}}])
+def test_start_that_ended_before_it_ran_uses_the_second_try(timer, monkeypatch, why):
     """Defect class: our own start taken for another run, since a start that never ran names no page."""
     timer.order()
     timer.tick()
     name = timer.starts[0][0]
-    timer.task_file(name).write_text(json.dumps({
-        "task_id": name, "run_nonce": "n", "status": "failed", "pid": None, "admission_queue": {"tries": 1},
-        "finished_at": "2026-12-26T13:59:00Z"}))
+    start = {"task_id": name, "run_nonce": "n", "status": "spawning", "pid": None, **why}
+    ended = json.dumps({**start, "status": "crashed", "finished_at": "2026-12-26T13:59:00Z"})
+    timer.task_file(name).write_text(json.dumps(start) if "admission_hold" in why else ended)
+    monkeypatch.setattr(runner.Runner, "settle", lambda *_: timer.task_file(name).write_text(ended))
+    timer.age()
     timer.tick()
     assert len(timer.starts) == 2 and timer.runs()[0]["state"] == "running"
 
 
 @pytest.mark.parametrize("later", [{"delivery_merge_sha": "e" * 40, "worktree_disposition": "removed"},
-                                   {"verdict_record": {"state": "recorded"}}])
+                                   {"verdict_record": {"state": "recorded"}},
+                                   {"status": "done", "delivery_merge_sha": "e" * 40, "merged_delivery_lookup": "merged",
+                                    "worktree_disposition_reason": "merged"}])
 def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypatch, later):
     """Defect class: a step repeated in the seconds between "done" and the record of its merge or verdict."""
     timer.order()
@@ -599,8 +605,12 @@ def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypa
     timer.finish(finished_at=life._isoformat_z())
     file = timer.task_file(timer.starts[0][0])
     whole = {**json.loads(file.read_text()), **later}
-    early = {**whole, "verdict_record": {"state": "pending"}} if "verdict_record" in later else {
-        k: v for k, v in whole.items() if k not in later}
+    early = {k: v for k, v in whole.items() if k not in later}
+    if "verdict_record" in later:
+        early["verdict_record"] = {"state": "pending"}
+    if "status" in later:  # GitHub refused the question whether the change was merged. The dispatcher asks again later.
+        early.update(status="no_deliverable", worktree_disposition="retained", worktree_disposition_reason="clean",
+                     merged_delivery_lookup="error:rate_limited")
     file.write_text(json.dumps(early))
     timer.tick()
     assert len(timer.starts) == 1
@@ -621,13 +631,26 @@ def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypa
     assert timer.runs()[0]["attempts"][0]["state"] == "done"
 
 
-def test_task_that_the_dispatcher_never_settles_does_not_hold_its_page_for_ever(timer):
-    """Defect class: an endless wait for a settlement that a crash took away."""
+def test_task_that_the_dispatcher_never_settles_ends_the_order_and_is_not_repeated(timer):
+    """Defect class: an endless wait, or a step paid for twice because nobody knows whether it landed."""
     timer.order()
     timer.tick()
-    timer.finish(worktree_disposition=None)
+    timer.finish(worktree_disposition=None, delivery_merge_sha=None)
     timer.tick()
-    assert timer.runs()[0]["attempts"][0]["state"] == "done"
+    assert timer.runs()[0]["state"] == "stopped" and len(timer.starts) == 1
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_page_stays_taken_while_a_provider_outlives_its_ended_task(timer, stop):
+    """Defect class: a second worker on a page whose first one still writes, since its record already says that it ended."""
+    token = timer.order()
+    timer.tick()
+    timer.finish("crashed", prove=False, delivery_merge_sha=None, worktree_disposition="retained",
+                 worktree_disposition_reason="provider_processes_alive")
+    if stop:
+        timer.order(stop=token)
+    timer.tick()
+    assert len(timer.starts) == 1 and timer.runs()[0]["state"] == "running"
 
 
 @pytest.mark.parametrize("code, state", [(124, "running"), (2, "stopped"), (3, "waiting")])
