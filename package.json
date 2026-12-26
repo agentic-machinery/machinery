@@ -1,6 +1,6 @@
 {
   "name": "lu-machinery-acp",
-  "version": "0.1.153",
+  "version": "0.1.154",
   "private": true,
   "engines": {
     "node": "26.x"

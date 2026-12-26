@@ -12,8 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-25 to learn-ukrainian/learn-ukrainian.github.io#14593 for GraphQL batch remote branch cleanup tests (machinery#3164).
-commit 7e7695807919f135cd2a149e4af97ff58f91c2d0
+# Pinned 2026-12-26 by release cut v0.1.153 (verified merged adoption commit for learn-ukrainian/learn-ukrainian.github.io#14650; uv.lock verified).
+commit be418d2ce925863a6c8d4a9d5d72c03b909f3d6b
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

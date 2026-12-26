@@ -9,6 +9,67 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.153"></a>
+## [0.1.153] - 2026-12-26
+
+### Added
+
+- Show planned and actual page life, plan versions, and three places ([#3577](https://github.com/agentic-machinery/machinery/pull/3577))
+- Generate and verify workflow-step tables in place ([#3578](https://github.com/agentic-machinery/machinery/pull/3578))
+- Deliver onboarding page and runbooks with matching write orders ([#3591](https://github.com/agentic-machinery/machinery/pull/3591))
+- Unify account verdict, 36h fallback rule, and transition alerts ([#3590](https://github.com/agentic-machinery/machinery/pull/3590))
+- Add --project-config to Ruff ratchet for external repositories ([#3601](https://github.com/agentic-machinery/machinery/pull/3601))
+- Name the content page on messages and traces ([#3602](https://github.com/agentic-machinery/machinery/pull/3602))
+- Show how each page was made, planned beside actual ([#3598](https://github.com/agentic-machinery/machinery/pull/3598))
+- Watch every Gemini, Codex and Claude sign-in on both servers ([#3609](https://github.com/agentic-machinery/machinery/pull/3609))
+- Run affected product tests in parallel on GitHub with exact wheel binding ([#3603](https://github.com/agentic-machinery/machinery/pull/3603))
+- Keep the history of a content page for good ([#3610](https://github.com/agentic-machinery/machinery/pull/3610))
+- Tell a known end of a sign-in a day and two hours before ([#3615](https://github.com/agentic-machinery/machinery/pull/3615))
+- Add unified per-seat view /api/state/seat/v1 and wire CTO cycle ([#3604](https://github.com/agentic-machinery/machinery/pull/3604))
+- Store and sweep prepared work for expiring allowance ([#3599](https://github.com/agentic-machinery/machinery/pull/3599))
+- Reuse verified pre-cut GitHub proof and canary receipts before cut ([#3621](https://github.com/agentic-machinery/machinery/pull/3621))
+- Show shared full account table on /machinery and open at top of /subscriptions (#3608) ([#3612](https://github.com/agentic-machinery/machinery/pull/3612))
+- Give the account watch a timer of its own, which also releases prepared work ([#3624](https://github.com/agentic-machinery/machinery/pull/3624))
+
+### Changed
+
+- The debt list after the first day, 416 to 219 (#3170) ([#3583](https://github.com/agentic-machinery/machinery/pull/3583))
+- Add 2026-12-25 incident replay tests ([#3586](https://github.com/agentic-machinery/machinery/pull/3586))
+- Use CSafeLoader when available with SafeLoader fallback ([#3588](https://github.com/agentic-machinery/machinery/pull/3588))
+- Defer closeout/resolver imports, cache catalog expansion, and bound ledger scan ([#3597](https://github.com/agentic-machinery/machinery/pull/3597))
+- The list on the evening of 25 December, 218 open entries ([#3605](https://github.com/agentic-machinery/machinery/pull/3605))
+- Unify all model prices in model_prices.yaml (S06) ([#3623](https://github.com/agentic-machinery/machinery/pull/3623))
+
+### Fixed
+
+- Tighten follow-up link matching, bound _links, and deduplicate carried approvals ([#3582](https://github.com/agentic-machinery/machinery/pull/3582))
+- Handle AWK regexp after division and operator-continued newlines ([#3585](https://github.com/agentic-machinery/machinery/pull/3585))
+- Replace 18 hardcoded window dates with relative UTC timestamps ([#3581](https://github.com/agentic-machinery/machinery/pull/3581))
+- Require workers to read stop orders before review and landing ([#3566](https://github.com/agentic-machinery/machinery/pull/3566))
+- Keep keyboard focus on repeated links during refresh ([#3565](https://github.com/agentic-machinery/machinery/pull/3565))
+- A dead release no longer holds back new starts ([#3589](https://github.com/agentic-machinery/machinery/pull/3589))
+- Batch remote branch discovery and defer excess removals ([#3569](https://github.com/agentic-machinery/machinery/pull/3569))
+- A dead socket no longer keeps a finished task's scratch ([#3592](https://github.com/agentic-machinery/machinery/pull/3592))
+- Limit batch retries before leasing new deliveries ([#3595](https://github.com/agentic-machinery/machinery/pull/3595))
+- Replace 23 baselined test waits with event and bounded helper waits ([#3594](https://github.com/agentic-machinery/machinery/pull/3594))
+- Retry failed or late Claude usage probes before TTL expiry ([#3600](https://github.com/agentic-machinery/machinery/pull/3600))
+- A settled task's scratch goes within the hour, and collected files stay (#3169) ([#3606](https://github.com/agentic-machinery/machinery/pull/3606))
+- A release refused for a passing reason waits and tries again (#3191) ([#3596](https://github.com/agentic-machinery/machinery/pull/3596))
+- Record a finished verdict even while the statistics are being written ([#3611](https://github.com/agentic-machinery/machinery/pull/3611))
+- Old message bodies are cleaned without stopping the message service ([#3613](https://github.com/agentic-machinery/machinery/pull/3613))
+- Only the installed service sends sign-in alarms, and they arrive ([#3616](https://github.com/agentic-machinery/machinery/pull/3616))
+- A copy of the main checkout's data no longer keeps a finished worktree (#3169) ([#3614](https://github.com/agentic-machinery/machinery/pull/3614))
+- Declare TYPE_CHECKING re-exports on runtime forwarding shims ([#3617](https://github.com/agentic-machinery/machinery/pull/3617))
+- Keep damaged records from stopping cleanup and selection ([#3619](https://github.com/agentic-machinery/machinery/pull/3619))
+- Keep Claude tasks running across verified login renewal ([#3618](https://github.com/agentic-machinery/machinery/pull/3618))
+- Recover a posted rejection when its ledger write timed out ([#3625](https://github.com/agentic-machinery/machinery/pull/3625))
+- Let placed workers record a finding class ([#3626](https://github.com/agentic-machinery/machinery/pull/3626))
+- Type coverage_ref manifest/report structures and efficiency_metrics buckets ([#3628](https://github.com/agentic-machinery/machinery/pull/3628))
+
+### Removed
+
+- Remove trusted_core_context compatibility alias ([#3587](https://github.com/agentic-machinery/machinery/pull/3587))
+
 <a id="v0.1.152"></a>
 ## [0.1.152] - 2026-12-25
 
@@ -3773,7 +3834,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.152...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.153...HEAD
+[0.1.153]: https://github.com/agentic-machinery/machinery/compare/v0.1.152...v0.1.153
 [0.1.152]: https://github.com/agentic-machinery/machinery/compare/v0.1.151...v0.1.152
 [0.1.151]: https://github.com/agentic-machinery/machinery/compare/v0.1.150...v0.1.151
 [0.1.150]: https://github.com/agentic-machinery/machinery/compare/v0.1.149...v0.1.150
