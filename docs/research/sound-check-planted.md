@@ -4,12 +4,12 @@ Date: 2026-12-26 (UTC). For `claude-cto`, for [#3535](https://github.com/agentic
 
 **Result:** mostly yes. Of 81 recordings with a planted fault, the check of a lesson stopped 71 and let 10 through. Another word, one changed sound, silence, two words and a very low volume were always stopped. It misses two things:
 
-- **An end that is cut and then faded out:** 6 of 10 got through. The check hears a hard cut only because the file stops at full volume.
+- **An end that is cut and then faded out:** 6 of 10 got through. Of the 10 hard cuts the models themselves noticed 3; the other 7 were stopped only because the file ends loudly.
 - **A wrong stress:** 4 of 17 got through.
 
 Of 43 good recordings it questioned 2 and called none wrong. A person had already settled both.
 
-**Recommendation:** add the ending rule (repair 1) now. It stops all 44 planted cut ends in two sets; today's check stops 22. It also points at three recordings prepared for lesson 3 that a person should hear. Add the stress rule (repair 2) after a person has heard the ten missed stress cases.
+**Recommendation:** add the ending rule (repair 1) now. It stops all 44 planted cut ends in two sets; today's check stops 22. It also points at three recordings prepared for lesson 3 that a person should hear. Do not decide on the stress rule (repair 2) yet. First a person must confirm that the ten missed stress cases sound wrong. Even then its fair test is small: on natural words it found 3 of the 6 wrong stresses that today's check missed.
 
 ## How the check works
 
@@ -58,7 +58,7 @@ Then the unchanged code listened and judged. Each case took the place of its rec
 - **`вода`/`вона` is only doubtful,** in both directions. The list of near sounds has no д/н, so only the general comparison catches it.
 - **One wrong stress was stopped for another reason:** the check read `та́то` as two words. The stress rule itself found 12 of the 17.
 
-**Time and cost.** 124 recordings took 111 seconds in three parallel parts, about 2 seconds of listening each, and 444 seconds of processor time. The second set of 34 took 31 seconds. No paid model was used: 0 euros.
+**Time and cost.** 124 recordings took 111 seconds in three parallel parts, with 444 seconds of processor time. Once the models are loaded, one part needs about 2 seconds for a recording. The second set of 34 took 31 seconds. No paid model was used: 0 euros.
 
 ## Repairs, each with its measured effect
 
@@ -77,7 +77,7 @@ A voice dies away; a cut does not. For words that end in a vowel or in в, й, �
 | New alarms, lessons 2 to 4 with such an ending | | 3 of 60 |
 
 - **The three from lessons 2 to 4 may be real faults.** `odne.mp3`, `dvi.mp3` and `odna.mp3`, on the branch of lesson 3, stop only 33 to 46 dB below their loudest moment, while the voice is still fading. A person should hear them.
-- **The limit moved once.** I fixed 50 ms before making the second set. It caught the same cuts but also raised 10 of 220 and 9 of 60 alarms, so I propose 40 ms.
+- **The limit moved once.** I fixed 50 ms before making the second set. It caught the same cuts but also raised 10 of 220 and 9 of 60 alarms, so I propose 40 ms. The alarm counts in the table are therefore not an independent test of 40 ms: six of the 60 recordings from lessons 2 to 4 lie just above it, at 50 ms.
 - **Limit of the rule:** it weakens with long fades. In eight test words it caught 7 fades of 150 ms, 5 of 200 ms and 2 of 300 ms.
 
 ### 2. Compare the strength of the vowels (for stress): promising, hear the cases first
@@ -91,7 +91,7 @@ The stress model knows many words and tends to hear the usual stress. In the sec
 | Natural words, mark moved to another vowel | 81 of 87 | 83 of 87 | **84 of 87** |
 | Natural words, right mark, questioned | 5 of 66 | 11 of 66 | **5 of 66** |
 
-**Do not read the first two rows as proof.** I planted those stresses by changing length and loudness, which is what the rule measures. The natural words are the fair test: the rule found 3 of the 6 that the model missed, without a new alarm. Alone it finds only 34 of 87, so it can only support the model. Lowering the limit of the model instead doubles the false alarms.
+**Do not read the first two rows as proof.** I planted those stresses by changing length and loudness, which is what the rule measures. The natural words are the fair test: the rule found 3 of the 6 that the model missed, without a new alarm. Alone it finds only 34 of 87, so it can only support the model. Lowering the limit of the model instead doubles the false alarms. The raw downloads could not test this rule, because nobody has marked their stress.
 
 ### 3. Measure in the list check too
 
@@ -101,10 +101,11 @@ The list check never calls `measure()`, so 23 faults look good there. The lesson
 | --- | ---: |
 | Today | 23 |
 | Hard cut and late start | 15 |
-| Also volume | 10 |
-| Also repair 1 | 4 |
+| Also repair 1 | 9 |
 
-None of these adds an alarm on the 43 good cases. Print the volume only as a note, "level this file first": 115 of the 274 raw downloads differ by more than 5 dB from the lesson, and that is normal before levelling.
+Neither adds an alarm on the 43 good cases. The 9 are four wrong stresses and the five quiet files.
+
+**Print the volume only as a note,** "level this file first". It would point at all five quiet files, but also at 115 of the 274 raw downloads, which are not levelled yet. As a reason to stop it would be wrong there.
 
 ### What both rules change in the receipts
 
@@ -113,7 +114,7 @@ Both add a number for each recording. Old receipts do not have it, so the lesson
 ## What this does not prove
 
 - **No person has listened to the planted files.** I built them by measured cuts and edits. Some missed cases may not sound wrong, above all the changed stresses. `missed-to-hear.html` plays the 32 cases missed in both sets, with one question each.
-- **The numbers are small.** With 5 to 17 cases of a kind, "none missed" does not mean "never misses".
+- **The numbers are small.** With 5 to 16 cases of a kind, "none missed" does not mean "never misses".
 - **Only recordings of this course were tested,** most of them by one speaker. The check still does not hear an unnatural tune or a strange voice.
 - **The pair rule** (`кіт`/`кит` in one exercise) was not needed: each swapped file was already wrong by itself.
 
