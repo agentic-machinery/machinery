@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -136,19 +137,19 @@ class Timer:
         file = self.task_file(task_id)
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(json.dumps({"task_id": task_id, "status": "running", "run_nonce": uuid4().hex,
-                                    "page": "life/" + slug, "repo": "public", "model": "claude-opus-5-6"}))
+                                    "pid": os.getpid(), "page": "bio/" + slug, "repo": "public", "model": "claude-opus-5-6"}))
 
     def finish(self, status="done", *, prove=True, **fields):
         task_id, key = self.starts[-1]
         file = self.task_file(task_id)
         task = json.loads(file.read_text())
-        task.update(status=status, finished_at="2026-12-26T13:59:00Z", duration_s=8, delivery_merge_sha="e" * 40,
+        task.update(status=status, finished_at="2026-12-26T13:59:00Z", duration_s=8, delivery_merge_sha="e" * 40, worktree_disposition="removed",
                     head_sha="d" * 40, allowance={"pool": "example", "start": {"remaining_pct": 50},
                                                 "finish": {"remaining_pct": 49}})
         task.update(fields)
         file.write_text(json.dumps(task))
         if prove:
-            step = next(s for s in self.pages[task["page"]]["steps"] if s["id"] == key)
+            step = next(s for s in self.pages[task["page"].replace("bio/", "life/")]["steps"] if s["id"] == key)
             step["status"] = "done"
             step["proof"] = ({"kind": "github_verdict", "task_id": task_id, "verdict": "APPROVED",
                               "reviewed_sha": task["head_sha"]} if key == "final_read" else {
@@ -316,7 +317,7 @@ def test_starter_never_inherits_a_pace_override_or_writes_outside_the_page(tmp_p
     args = client.prepare("page-first", page, step)
     assert not starter.with_suffix(".ran").exists()
     assert client.launch("page-first", args) == "hold" and starter.with_suffix(".ran").exists()
-    assert "--order" not in args and args[args.index("--page") + 1] == PAGE
+    assert "--order" not in args and args[args.index("--page") + 1] == "bio/example"
     assert {args[i + 1] for i, flag in enumerate(args) if flag == "--path"} == {RECEIPT, TEXT}
     step["output"] = "site/src/data/source-checks/bio/another.json"
     assert isinstance(client.prepare("page-second", page, step), str)
@@ -336,6 +337,7 @@ def test_private_tutor_is_pinned_and_never_part_of_a_brief(tmp_path, monkeypatch
     args = client.prepare("page-read", page, step)
     assert args[args.index("--family") + 1] == "gemini" and "--private" in args
     assert args[args.index("--input") + 1] == str(tutor)
+    assert args[args.index("--page") + 1] == "bio/example"  # the publication check accepts no other name
     with open(args[args.index("--brief") + 1], "rb") as brief:
         assert TUTOR not in brief.read()
 
@@ -556,6 +558,78 @@ def test_checker_name_without_a_company_is_no_proof(timer):
     assert timer.runs()[0]["attempts"][0]["state"] == "stopped" and len(timer.starts) == 2
 
 
+@pytest.mark.parametrize("line, record", [
+    ([{"waiter_alive": False}], {"status": "spawning", "pid": None}),  # died after the dispatcher wrote its hold
+    ([], {"status": "spawning", "pid": None}),
+    ([], {"status": "running", "pid": 2**22 + 1}),  # above the highest number that Linux gives a process
+])
+def test_run_whose_process_is_gone_is_settled_wherever_it_stopped(timer, monkeypatch, line, record):
+    """Defect class: a record left by an interrupted start holds a page slot for ever."""
+    settled = []
+    timer.order()
+    timer.tick()
+    name = timer.starts[0][0]
+    task = {**timer.task(name), **record}
+    timer.task_file(name).write_text(json.dumps(task))
+    monkeypatch.setattr(runner.queue, "rows", lambda tasks: [{**ticket(name), "run_nonce": task["run_nonce"], **t} for t in line])
+    monkeypatch.setattr(runner.Runner, "settle", lambda _, *args: settled.append(args))
+    timer.age()
+    timer.tick()
+    assert (name, task["run_nonce"]) in settled and timer.runs()[0]["state"] == "running"
+
+
+def test_start_that_ended_in_the_queue_before_the_first_look_uses_the_second_try(timer):
+    """Defect class: our own start taken for another run, since a start that never ran names no page."""
+    timer.order()
+    timer.tick()
+    name = timer.starts[0][0]
+    timer.task_file(name).write_text(json.dumps({
+        "task_id": name, "run_nonce": "n", "status": "failed", "pid": None, "admission_queue": {"tries": 1},
+        "finished_at": "2026-12-26T13:59:00Z"}))
+    timer.tick()
+    assert len(timer.starts) == 2 and timer.runs()[0]["state"] == "running"
+
+
+@pytest.mark.parametrize("later", [{"delivery_merge_sha": "e" * 40, "worktree_disposition": "removed"},
+                                   {"verdict_record": {"state": "recorded"}}])
+def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypatch, later):
+    """Defect class: a step repeated in the seconds between "done" and the record of its merge or verdict."""
+    timer.order()
+    timer.tick()
+    timer.finish(finished_at=life._isoformat_z())
+    file = timer.task_file(timer.starts[0][0])
+    whole = {**json.loads(file.read_text()), **later}
+    early = {**whole, "verdict_record": {"state": "pending"}} if "verdict_record" in later else {
+        k: v for k, v in whole.items() if k not in later}
+    file.write_text(json.dumps(early))
+    timer.tick()
+    assert len(timer.starts) == 1
+    # The task is settled while the evidence is being collected, so this collection may still lack the proof.
+    page = timer.pages[PAGE]["steps"][1]
+    proof = page.pop("proof")
+
+    def collect(ctx):
+        file.write_text(json.dumps(whole))
+        return timer.snapshot
+
+    with monkeypatch.context() as m:
+        m.setattr(life, "collect_page_life_snapshot", collect)
+        timer.tick()
+    assert len(timer.starts) == 1
+    page["proof"] = proof
+    timer.tick()
+    assert timer.runs()[0]["attempts"][0]["state"] == "done"
+
+
+def test_task_that_the_dispatcher_never_settles_does_not_hold_its_page_for_ever(timer):
+    """Defect class: an endless wait for a settlement that a crash took away."""
+    timer.order()
+    timer.tick()
+    timer.finish(worktree_disposition=None)
+    timer.tick()
+    assert timer.runs()[0]["attempts"][0]["state"] == "done"
+
+
 @pytest.mark.parametrize("code, state", [(124, "running"), (2, "stopped"), (3, "waiting")])
 def test_starter_exit_decides_whether_a_start_may_still_exist(timer, monkeypatch, code, state):
     """Defect class: a start that timed out repeated blindly, or a refused one waited for."""
@@ -578,7 +652,7 @@ def test_unreadable_saved_state_keeps_its_slot_and_other_pages_go_on(timer):
         timer.pages["life/" + slug] = sample(slug)
         timer.order("life/" + slug)
     assert timer.tick()
-    assert [task["page"] for task in timer.tasks()] == [PAGE, "life/second"]
+    assert [task["page"] for task in timer.tasks()] == ["bio/example", "bio/second"]
 
 
 def test_failed_cancellation_holds_back_its_own_page_only(timer, monkeypatch):
@@ -647,7 +721,7 @@ def test_malformed_receipt_blocks_its_page_and_no_other(timer, damage):
     timer.mail(PAGE, damage(timer.meta(PAGE, "source_check")), uuid4().hex)
     timer.order(other)
     assert timer.tick() == [f"{PAGE}: unreadable request"]
-    assert [task["page"] for task in timer.tasks()] == [other]
+    assert [task["page"] for task in timer.tasks()] == ["bio/second"]
 
 
 @pytest.mark.parametrize("meta", [None, [], "text", 7])

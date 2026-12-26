@@ -29,6 +29,7 @@ from lu_machinery.common.repo_root import project_interpreter
 from lu_machinery.dispatcher import queue
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
+from lu_machinery.orchestration.dead_worker_state import worker_liveness
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.process_identity import CommandResult, run_command
 from lu_machinery.review.second_seat import IdentityError, concrete_family
@@ -42,6 +43,8 @@ _FINISHED = ("done", "stopped")
 _GONE = {"expired", "failed", "dead_lettered"}
 # The starter is ended after one refresh. A start that has no record and no place in the queue after two never happened.
 LOST_AFTER = timedelta(seconds=2 * life.REFRESH_SECONDS)
+# What the dispatcher could not settle at the end of a run, its hourly cleanup has tried again by then.
+SETTLE_WAIT = timedelta(hours=1)
 _DIGEST = re.compile("[0-9a-f]{64}")
 _COMMIT = re.compile("[0-9a-f]{40}")
 _TOKEN = re.compile("[0-9a-f]{32}")
@@ -281,12 +284,28 @@ def _queued(batch: Path, name: str) -> Row | None:
 
 
 def _found(batch: Path, name: str) -> Row | None:
-    """What the dispatcher holds under this ID. A start leaves its queue once its record speaks for it, so the last look is at the records."""
-    return _task(batch, name) or _queued(batch, name) or _task(batch, name)
+    """What the dispatcher holds under this ID. A start keeps its place in the queue until its record speaks for it, so the queue comes first."""
+    return _queued(batch, name) or _task(batch, name)
 
 
 def _over(task: Row) -> bool:
     return task["status"] in emit._terminal_statuses()
+
+
+def _settled(task: Row) -> bool:
+    """The dispatcher says "done" first and adds the merge, the pull requests and the verdict in a second step."""
+    if not _over(task):
+        return False
+    finished = life._parse_utc_ts(task.get("finished_at"))
+    if task.get("pid") is None or (finished and datetime.now(UTC) - finished > SETTLE_WAIT):
+        return True
+    return task.get("worktree_disposition") is not None and (task.get("verdict_record") or {}).get("state") != "pending"
+
+
+def _public(page: str) -> str:
+    """The name in task records and proofs, which is the public address: a life is ``bio/…`` there."""
+    kind, slug = page.split("/")
+    return f"{_KINDS.get(kind, kind)}/{slug}"
 
 
 def _stop(run: Row, why: str) -> None:
@@ -336,7 +355,8 @@ class Runner:
             os.close(fd)
 
     def _fault(self, page: str, exc: Exception) -> None:
-        self.faults.append(f"{page}: {type(exc).__name__}")
+        if (line := f"{page}: {type(exc).__name__}") not in self.faults:
+            self.faults.append(line)
 
     def _tick(self) -> None:
         orders, unreadable = _orders(self.ctx)
@@ -370,6 +390,9 @@ class Runner:
         if not pending:
             return
 
+        for order, run in pending:
+            if run["state"] == "running":
+                self._each(order["Page"], run, logs, self._watch, order["Page"], run)
         self.head = self._git("rev-parse", "HEAD").stdout.strip()
         snapshot = life.collect_page_life_snapshot(self.ctx)
         if snapshot.get("availability") != "ok" or not snapshot.get("git_available"):
@@ -443,17 +466,33 @@ class Runner:
         task = _found(self.batch, name)
         if task is None:
             return None, False
-        waits = "waiter_alive" in task
         if "nonce" in attempt:
             own = attempt["nonce"] == task["run_nonce"]
-        else:  # A place in the queue does not name the page yet.
-            own = waits or (task.get("page") == page and task.get("repo") == "public")
+        elif task.get("page") is None:  # A place in the queue, or a start that ended there, does not name the page.
+            own = "waiter_alive" in task or (task.get("pid") is None and "admission_queue" in task)
+        else:
+            own = task["page"] in {page, _public(page)} and task.get("repo") == "public"
         if own:
             attempt["nonce"] = task["run_nonce"]
-            if waits and task["status"] == "queued" and not task["waiter_alive"]:
+            if self._interrupted(attempt, task):
                 self.settle(name, task["run_nonce"])
-                task = _found(self.batch, name) or task  # Still in the queue: it keeps its slot until it is settled.
+                task = _found(self.batch, name) or task  # Whatever is not settled yet keeps its slot.
         return task, own
+
+    def _interrupted(self, attempt: Row, task: Row) -> bool:
+        """The process that would have to end this start or run is gone, after a restart for example."""
+        if "waiter_alive" in task:
+            return task["status"] == "queued" and not task["waiter_alive"]
+        if _over(task):
+            return False
+        return self._lost(attempt) if task.get("pid") is None else worker_liveness(task) is False
+
+    def _watch(self, page: str, run: Row) -> None:
+        """Evidence counts only when its collection began after the dispatcher had settled the task."""
+        attempt = run["attempts"][-1]
+        task, own = self._identify(page, attempt)
+        if task and own and _settled(task):
+            attempt["settled"] = True
 
     def _lost(self, attempt: Row) -> bool:
         started = life._parse_utc_ts(attempt["handed_at"])
@@ -496,10 +535,8 @@ class Runner:
             if not own:
                 _stop(run, "Another run took the place of this task")
                 return
-            finished = life._parse_utc_ts(task.get("finished_at"))
-            collected = life._parse_utc_ts(snapshot["collected_at"])
-            if not finished or not collected or collected < finished:
-                run["reason"] = "Waiting for a fresh proof check"
+            if not attempt.get("settled"):
+                run["reason"] = "Waiting for the dispatcher to settle the task"
                 return
             if task.get("delivery_merge_sha") and not self._landed(task["delivery_merge_sha"]):
                 run["reason"] = "Waiting for the merged change to reach the checkout"
@@ -600,7 +637,7 @@ class Runner:
         self._dispatcher("cancel", task_id, nonce)
 
     def settle(self, task_id: str, nonce: str) -> None:
-        """The process that held this queued start is gone. Asking for its status makes the dispatcher write its end."""
+        """Asking for the status makes the dispatcher write the end of a start or run whose process is gone."""
         self._dispatcher("status", task_id, nonce)
 
     def _dispatcher(self, verb: str, task_id: str, nonce: str) -> None:
@@ -624,10 +661,10 @@ class Runner:
         if not prompt or not _DIGEST.fullmatch(prompt.get("sha256") or ""):
             return "The planned prompt is unavailable"
         label = f"{kind}/{slug}"
-        public = f"{_KINDS[kind]}/{slug}"
+        public = _public(label)
         args = [str(project_interpreter()), "-I", str(starter), "--task", task_id, "--repo", "public",
                 "--family", family, "--ukrainian"]
-        extra = ["--page", label]
+        extra = ["--page", public]
         if prompt.get("private"):
             if role != "teacher-reader" or not self.tutor or sha256(self.tutor.read_bytes()).hexdigest() != prompt["sha256"]:
                 return "The private reading input is unavailable or changed"
@@ -645,7 +682,7 @@ class Runner:
         source = prompt.get("path") or "the private tutor input"
         brief = (
             f"Card: {load_fleet_repos()['machinery'].github}#2805\nDelivery: {'report only' if review else 'full-send'}\n"
-            f"Task-ID: {task_id}\nX-Agent: AGENT/{task_id}\nPage: {label}\n\n"
+            f"Task-ID: {task_id}\nX-Agent: AGENT/{task_id}\nPage: {public}\n\n"
             f"Perform only {key} as {role} for {public} under {page['workflow_file']} "
             f"(SHA-256 {page['workflow_sha256']}). Follow {source} (SHA-256 {prompt['sha256']}) "
             f"and docs/runbooks/new-page.md. Verify these inputs before work: {json.dumps(_inputs(page))}. "
