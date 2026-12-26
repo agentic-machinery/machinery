@@ -542,7 +542,7 @@ def test_life_with_finished_source_readings_is_proved(life, capsys):
 
 
 @pytest.mark.parametrize("fault", [
-    "nothing read", "invented", "another page", "older text", "another model", "another day", "failed", "stopped early",
+    "nothing read", "wrong number", "invented", "another page", "older text", "another model", "another day", "failed", "stopped early",
     "order edited later", "answer edited later", "invented correction", "no record", "record of another page",
 ])
 def test_source_reading_without_its_finished_run_is_refused(life, capsys, fault):
@@ -553,6 +553,8 @@ def test_source_reading_without_its_finished_run_is_refused(life, capsys, fault)
         case "nothing read":
             for check in sources["checks"][:2]:
                 check.update(read=0, of=0)
+        case "wrong number":
+            whole.update(read=3, of=3)
         case "invented":
             (root / "tasks/source-sol.json").unlink()
         case "another page":
@@ -600,32 +602,63 @@ def test_time_of_a_reading_must_be_that_of_its_run(life, capsys, step, minute):
 
 
 def test_correction_belongs_to_the_model_that_compared_it(life, capsys):
-    """Defect class: a correction is credited to a model that never read it, and the readings of others on that day hide it."""
+    """Defect class: a correction is credited to a model that never read it, and another check, also one without a run, hides it."""
     *_, sources, compare, check, prove = life
     sources["checks"][2]["checker"] = "gemini-4-neon"
-    assert "source_check  missing  1 of 2 sentences have no finished comparison" in prove(capsys)[1]
+    assert "source_check  missing  1 of 2 sentences have no finished comparison: 00000003, see check 3 of" in prove(capsys)[1]
     sources["checks"][2]["checker"] = "gpt-6-2-sol"
     sources["sentences"]["story"] += " 00000004"
-    compare("source-more", SOL, ["00000004"])
+    compare("source-more", SOL, ["00000004"], minute=5)
+    check("gpt-6-2-sol", ["00000001"], 1, day="2026-12-23")
     check("gemini-4-neon", ["00000001", "00000003", "00000004"], 1)
-    assert "source_check  missing" in prove(capsys)[1]
-    compare("source-both", MODEL, ["00000004"])
+    assert "source_check  missing  1 of 3 sentences" in prove(capsys)[1]
+    sources["checks"][4]["checker"] = "gpt-6-2-sol"
     assert prove(capsys)[0] == 0
-    (life[0] / "tasks/source-both.json").unlink()
-    sources["checks"][3]["checker"] = "gpt-6-2-sol"
+    compare("source-more", SOL, ["00000003", "00000004"], minute=5)
+    assert "source_check  missing  1 of 3 sentences" in prove(capsys)[1]
+    compare("source-more", SOL, ["00000004"], minute=5)
+    del sources["checks"][3:]
+    assert "source_check  missing  1 of 3 sentences" in prove(capsys)[1]
+    sources["checks"][2].update(read=2, of=3)
     assert prove(capsys)[0] == 0
+    sources["checks"][2].update(checker="gemini-4-neon", read=1)
+    compare("source-sol", SOL, ["00000001", "00000002", "00000003", "00000004"])
+    assert "source_check  missing  2 of 3 sentences" in prove(capsys)[1]
 
 
-def test_time_of_a_comparison_that_proves_nothing_is_refused(life, capsys):
-    """Defect class: the time comes from the comparison of a dropped draft, or from none at all."""
+@pytest.mark.parametrize("dropped", [["00000009"], ["00000001", "00000009"], ["00000001", "00000002", "00000009"]])
+def test_time_of_a_comparison_that_proves_nothing_is_refused(life, capsys, dropped):
+    """Defect class: the time comes from the comparison of a dropped draft that shares sentences with the page, or from none at all."""
     root, record, api, _, compare, _, prove = life
-    compare("source-dropped", SOL, ["00000009"], minute=40)
+    compare("source-dropped", SOL, dropped, minute=40)
     record["step_timestamps"]["source_check"] = "2026-12-25T10:40:30Z"
     assert f"{PERSON}  source_check  missing  2026-12-25T10:40:30Z is not the time" in prove(capsys)[1]
+    record["step_timestamps"]["source_check"] = "2026-12-25T10:00:30Z"
+    code, out = prove(capsys)
+    assert code == 0 and "source_check  proved  source-sol" in out
+    record["step_timestamps"]["source_check"] = "2026-12-25T10:40:30Z"
     api[f"contents/{LIFE}?ref={BASE}"] = {"content": base64.b64encode(b'{"published": true}').decode()}
+    write(root / f"plans/teacher-reads/{PERSON}.json", record)
     (root / SOURCES).unlink()
     assert proof.main(["--page", PERSON]) == 1
     assert f"{PERSON}  source_check  missing  2026-12-25T10:40:30Z is not the time" in capsys.readouterr().out
+
+
+def test_correction_of_a_public_page_does_not_answer_for_its_old_text(life, capsys):
+    """Defect class: an unfinished old reading of public text counts against an honest correction and closes the page."""
+    root, _, api, sources, compare, check, prove = life
+    for name in ("source-neon", "source-sol", "source-repair"):
+        (root / f"tasks/{name}.json").unlink()
+    for path, data in ((LIFE, {"published": True}), (SOURCES, sources)):
+        api[f"contents/{path}?ref={BASE}"] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+    compare("source-unrecorded", SOL, ["00000001"], day="2026-12-26")
+    compare("source-new", SOL, ["00000004"], day="2026-12-26", minute=5)
+    sources["sentences"]["story"] += " 00000004"
+    check("gpt-6-2-sol", ["00000001", "00000003", "00000004"], 1, day="2026-12-26")
+    code, out = prove(capsys)
+    assert code == 0, out
+    del api["deployments/1/statuses?per_page=100"]
+    assert prove(capsys)[0] == 2
 
 
 @pytest.mark.parametrize("corrected", [False, True])

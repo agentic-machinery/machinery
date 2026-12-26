@@ -288,7 +288,7 @@ def whole_readings(rec):
     return [check for check in rec["checks"] if check.get("of") and check.get("read") == check["of"]]
 
 
-def source_check(page, rec, claim, runs, needed, last_public):
+def source_check(page, rec, claim, runs, needed, public):
     """Every present sentence needs a finished comparison, and enough companies must have read the whole page.
 
     A check that no run proves does not count and does not block, so a repeated reading always opens a page.
@@ -296,50 +296,45 @@ def source_check(page, rec, claim, runs, needed, last_public):
     """
     step = "source_check"
     present = set(" ".join((rec or {}).get("sentences", {}).values()).split())
-    if rec is None and last_public() == {}:
+    if rec is None and public == {}:
         return wrong_time(page, step, claim, []) or [Step(page, step, 0, "nothing claimed, public before this check and record still to come")]
     if not present or rec.get("page") != page:
         return [Step(page, step, 1, "page record")]
     checks = [(check, date.fromisoformat(check["date"])) for check in rec["checks"]]
     found = list(runs.comparisons({day - timedelta(days=n) for _, day in checks for n in range(3)}))
-    compared, families, rows, spans, unproved, partial = set(), set(), [], [], [], {}
+    known = set(" ".join((public or {}).get("sentences", {}).values()).split())
+    compared, families, rows, spans, unproved, used = set(), set(), [], [], [], []
     for number, (check, day) in enumerate(checks, 1):
         # The site dates a check when the answer is recorded, at times just after midnight.
-        mine = [c for c in found if c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1]
-        answered = set().union(*(c.answered for c in mine))
-        # One order asked for the whole text, or this model read it in parts, one after the other.
-        mine.sort(key=lambda c: c.start)
-        texts = [*(c.asked for c in found), *([i for c in mine[first:last] for i in c.asked]
-                 for first in range(len(mine)) for last in range(first + 2, len(mine) + 1))]
-        whole = next((set(ids) for ids in texts if digest(" ".join(ids).encode())[:8] == check.get("text")), set())
-        if whole and whole <= answered and check.get("read") == check.get("of") == len(whole):
-            families.add(concrete_family(check["checker"], what="checker"))
-            compared |= whole
-            used = [c for c in mine if c.answered & whole]
-            spans.extend((c.start, c.end) for c in used)
-            last = max(used, key=lambda c: c.end)
-            rows.append(Step(page, step, 0, run_name(last.run), last.run))
-        elif check in whole_readings(rec):
+        mine = sorted((c for c in found if c not in used and c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1),
+                      key=lambda c: c.start)
+        # A check holds the answers of one run, or of several one after the other. Each run belongs to one check.
+        parts = [mine[first:first + n] for n in range(1, len(mine) + 1) for first in range(len(mine) - n + 1)]
+        whole = set()
+        if check in whole_readings(rec):
+            texts = [*(c.asked for c in found), *([i for c in part for i in c.asked] for part in parts)]
+            whole = next((set(ids) for ids in texts if digest(" ".join(ids).encode())[:8] == check.get("text")), {""})
+        fits = [(part, answers) for part in parts if (answers := set().union(*(c.answered for c in part)))
+                and (len(whole) == check["read"] and whole <= answers if whole else len(answers) == check.get("read"))]
+        if not fits:
             unproved.append(str(number))
-        else:
-            claimed, runs_of = partial.get(check["checker"], (0, []))
-            partial[check["checker"]] = claimed + check["read"], runs_of + mine
-    corrected = {name: present & set().union(*(c.answered for c in mine)) - compared for name, (_, mine) in partial.items()}
-    for name, (claimed, mine) in partial.items():
-        # A sentence that only this model answered belongs to its own checks. More of them than those name is another's claim.
-        others = set().union(*(ids for other, ids in corrected.items() if other != name))
-        if len(corrected[name] - others) <= claimed:
-            compared |= corrected[name]
-            spans.extend((c.start, c.end) for c in mine if c.answered & present)
-    if (len(families) < needed or present - compared) and (public := last_public()):
+            continue
+        part, answers = max(fits, key=lambda fit: (-len(fit[0]), len(fit[1] & present - compared - known)))
+        used.extend(part)
+        compared |= whole or answers
+        spans.extend((c.start, c.end) for c in part)
+        if whole:
+            families.add(concrete_family(check["checker"], what="checker"))
+            rows.append(Step(page, step, 0, run_name(part[-1].run), part[-1].run))
+    hint = f", see check {', '.join(unproved)} of the record" if unproved else ""
+    if (len(families) < needed or present - compared) and public:
         families.update(concrete_family(check["checker"], what="checker") for check in whole_readings(public))
-        compared.update(" ".join(public["sentences"].values()).split())
+        compared |= known
         rows.append(Step(page, step, 0, "text and readings of the last publication"))
     if len(families) < needed:
-        hint = f", see check {', '.join(unproved)} of the record" if unproved else ""
         return [Step(page, step, 1, f"{len(families)} of {needed} whole readings have a finished run{hint}")]
     if missing := sorted(present - compared):
-        return [Step(page, step, 1, f"{len(missing)} of {len(present)} sentences have no finished comparison by a checker of the record: {' '.join(missing[:3])}")]
+        return [Step(page, step, 1, f"{len(missing)} of {len(present)} sentences have no finished comparison: {' '.join(missing[:3])}{hint}")]
     return wrong_time(page, step, claim, spans) or rows
 
 
@@ -489,12 +484,10 @@ def prove(page, read, get, pr=None, target_sha=None):
             needed = 1 if page_life._published_by(published, spec.get("one_checker_until")) else spec.get("min_checkers", page_life._DEFAULT_MIN_CHECKERS)
             sources = read(path(step, SOURCES))
 
-            def last_public():
-                base = contents(get, deployment(get))
-                entry = base(SWITCH[kind].format(slug)) or {}
-                return (base(path(step, SOURCES)) or {}) if entry.get("published") is True else None
-
-            yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, last_public)
+            base = contents(get, deployment(get))
+            was_public = (base(SWITCH[kind].format(slug)) or {}).get("published") is True
+            public = (base(path(step, SOURCES)) or {}) if was_public else None
+            yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public)
         if "owner_read" in required:
             step = "owner_read"
             # Whether this lesson needs the owner is the site's rule. It refuses a missing record.

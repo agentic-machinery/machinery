@@ -22,8 +22,9 @@ in the sound answer and final verdict. Record independent Ukrainian approval on 
 - **Source readings of lives and history lessons.** Send the output of the site's `source:order` as the brief, unchanged. The
   page line and sentence numbers in it bind the run to the page and its text. Record the answer on the day the run ends
   or the next. Every sentence of the page needs an answer from a finished run by the named model. Each whole reading needs one too.
-  The answer of a failed or cancelled run does not count. A model that answered more new sentences than its own checks
-  name gets none of them: another model's name stands on one of its corrections.
+  The answer of a failed or cancelled run does not count. Record all lines of an answer, with
+  `--at <commit>` when the page has changed since. The number of sentences in a check must be that of its own run, or of
+  several runs of its model one after the other. Each run counts for one check.
 - **Text of the last publication.** Its recorded sentences and whole readings stay accepted. Only new or changed sentences need a run.
 
 ## Pages from before these records
