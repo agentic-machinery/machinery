@@ -75,13 +75,13 @@ def _send(tmp_path: Path, body: str, *, sender: str = "claude-cto", recipient: s
 def test_a_page_keeps_tasks_reviews_and_orders_after_telemetry_and_messages_are_deleted(
     ctx: MonitorContext, tmp_path: Path, seats: None,
 ) -> None:
-    """Defect class: a task, an earlier run of the same task, a review or an order disappears from its page once
+    """Defect class: a task, an earlier run of the same task or why it failed, a review or an order disappears from its page once
     telemetry, the task record and the messages are past their retention."""
     writer = _record("write-dovbush", page=PAGE)
     review = _record("review-dovbush", pr=14558)
     _telemetry(
         ctx,
-        emit.settlement_event({**writer, "run_nonce": "e" * 32, "status": "failed"}, now=NOW),
+        emit.settlement_event({**writer, "run_nonce": "e" * 32, "status": "timeout", "kill_reason": "hard_timeout"}, now=NOW),
         emit.settlement_event(writer, now=NOW),
         emit.settlement_event(review, now=NOW),
         emit.review_round_event(review, pr=14558, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=NOW),
@@ -94,14 +94,14 @@ def test_a_page_keeps_tasks_reviews_and_orders_after_telemetry_and_messages_are_
     }
     _send(tmp_path, "Another page, bio/oleksa-dovbush-two, waits")
 
-    def seen() -> tuple[set[tuple[str, str]], list[str], set[str], str]:
+    def seen() -> tuple[set[tuple[str, str, str | None]], list[str], set[str], str]:
         page = _page(ctx, tmp_path)
         verdicts = [row["verdict"] for pull in page["pull_requests"] for row in pull["verdicts"]]
-        return ({(task["task_id"], task["run_nonce"]) for task in page["tasks"]}, verdicts,
+        return ({(task["task_id"], task["run_nonce"], task.get("cause")) for task in page["tasks"]}, verdicts,
                 {message["message_id"] for message in page["history"]["messages"]}, page["history"]["state"])
 
-    expected = ({("write-dovbush", "d" * 32), ("write-dovbush", "e" * 32), ("review-dovbush", "d" * 32)}, ["APPROVED"],
-                orders, "ok")
+    expected = ({("write-dovbush", "d" * 32, None), ("write-dovbush", "e" * 32, "process_deadline_timeout"), ("review-dovbush", "d" * 32, None)},
+                ["APPROVED"], orders, "ok")
     assert seen() == expected
     written = (ctx.roots.batch_state_dir / "page-history/bio/oleksa-dovbush.json").read_bytes()
     assert seen() == expected
