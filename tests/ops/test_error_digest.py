@@ -586,6 +586,55 @@ def test_full_journal_table_survives_write_interruption(journal, destinations, m
     assert len(second_notes.keys() - first_notes.keys()) == 2
 
 
+def _xino_warning(path):
+    return f"overlayfs: fs on '{path}' does not support file handles, falling back to xino=off."
+
+
+def _kernel(message, priority="4"):
+    return _entry("", PRIORITY=priority, _TRANSPORT="kernel", SYSLOG_IDENTIFIER="kernel", MESSAGE=message)
+
+
+def test_pytest_xino_warnings_do_not_inflate_kernel_counts_before_or_after_pivot_root(journal):
+    directory = journal([
+        _kernel(_xino_warning("/var/tmp/lu/pytest-runs/runs/test/upper")),
+        _kernel(_xino_warning("/oldroot/var/tmp/lu/pytest-runs/runs/test/upper")),
+    ])
+    assert _run(directory) == 0
+    report = json.loads((directory / f"error-digest-{_DAY}.json").read_bytes())
+    assert report["journal"]["entries"] == 2
+    assert report["totals"]["warning"] == 0
+    assert report["kinds"] == []
+
+
+def test_pytest_xino_filter_preserves_other_warnings_and_kernel_errors(journal):
+    path = "/var/tmp/lu/pytest-runs/runs/test/upper"
+    warning = _xino_warning(path)
+    other = f"overlayfs: fs on '{path}' does not support d_type."
+    oom = "Memory cgroup out of memory: Killed process 1234"
+    directory = journal([
+        _kernel(warning),
+        _kernel(_xino_warning("/var/tmp/lu/production/upper")),
+        _kernel(_xino_warning("/var/tmp/lu/pytest-runs/../production/upper")),
+        _kernel(_xino_warning("/var/tmp/lu/pytest-runs-old/upper")),
+        _kernel(other),
+        _kernel(warning, priority="3"),
+        _kernel(oom, priority="3"),
+        _entry(PRIORITY="4", SYSLOG_IDENTIFIER="kernel", MESSAGE=warning),
+    ])
+    assert _run(directory) == 0
+    report = json.loads((directory / f"error-digest-{_DAY}.json").read_bytes())
+    kernel = next(unit for unit in report["journal"]["units"] if unit["family"] == "ident:kernel")
+    assert kernel["warning"] == 4
+    assert kernel["error"] == 2
+    assert {(kind["source"], kind["severity"], kind["template"]): kind["count"] for kind in report["kinds"]} == {
+        ("host", "warning", _xino_warning("<path>")): 3,
+        ("host", "warning", other.replace(path, "<path>")): 1,
+        ("host", "error", _xino_warning("<path>")): 1,
+        ("host", "error", oom.replace("1234", "<n>")): 1,
+        ("journal", "warning", _xino_warning("<path>")): 1,
+    }
+
+
 def test_host_notices_are_separate_from_application_errors(journal, destinations):
     """Host kernel and system notices can inflate application error counts."""
     directory = journal([
