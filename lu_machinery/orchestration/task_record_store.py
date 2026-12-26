@@ -765,6 +765,14 @@ class _IndexCursor:
         self.line = self.name = self.sig = self.status = self.rest = ""
 
 
+@dataclass(frozen=True, slots=True)
+class TaskInventory:
+    """Report every record claim, even legacy files identified only by filename."""
+
+    on_record_error: Callable[[Path, OSError | ValueError], None]
+    include_sidecars: bool = False
+
+
 def iter_indexed_task_records(
     tasks_dir: Path,
     *,
@@ -775,6 +783,7 @@ def iter_indexed_task_records(
     match_index: Callable[[TaskIndexRow], bool] | None = None,
     not_before: float | None = None,
     on_error: Callable[[Path, OSError], None] | None = None,
+    inventory: TaskInventory | None = None,
     parse_record: Callable[[Path, bytes], dict[str, Any] | None] = parse_task_record,
 ) -> Generator[tuple[Path, dict[str, Any]]]:
     """Stream task records matching index filters via a stat-validated sorted merge-join.
@@ -784,11 +793,18 @@ def iter_indexed_task_records(
     matches the sorted index, it predates the settle guard, and the index filter excludes it.
     Missing, stale, corrupt, non-regular, symlinked, active, foreign, misnamed, or damaged
     entries always read and validate from disk.
+
+    Inventory callers receive parse and read errors in scan order, including for records
+    without IDs. ``on_error`` covers listing and file types. Neither relaxes strict mode.
     """
     global _SCAN_DEPTH
     with _FOREIGN_LOCK:
         _SCAN_DEPTH += 1
     relocated: set[Path] = set()
+    include_sidecars = inventory is not None and inventory.include_sidecars
+    # Inventories release the archive lock before inspecting a tree. A mover can
+    # therefore place a file we already read into the second directory we list.
+    hot_files: set[tuple[int, int, int, int]] = set()
     now_s = time.time()
     now_ns = time.time_ns()
     settle_cutoff = now_s - _TASK_INDEX_SETTLE_S
@@ -805,7 +821,8 @@ def iter_indexed_task_records(
                     names = [
                         name
                         for entry in entries
-                        if (name := entry.name)[-5:] == ".json" and not name.endswith(_JSON_SIDECAR_SUFFIXES)
+                        if (name := entry.name)[-5:] == ".json"
+                        and (include_sidecars or not name.endswith(_JSON_SIDECAR_SUFFIXES))
                     ]
                 names.sort()
             except OSError as exc:
@@ -914,25 +931,36 @@ def iter_indexed_task_records(
                         )
                         if path != listed:
                             relocated.add(path)
-                            if not include_archive:
+                            if not include_archive and inventory is None:
                                 continue
+                        if inventory is not None and include_archive and not is_symlink and opened_st.st_nlink == 1:
+                            # A rename changes ctime and may add a collision stamp to the name.
+                            identity = (opened_st.st_dev, opened_st.st_ino, opened_st.st_mtime_ns, opened_st.st_size)
+                            if is_archive and identity in hot_files:
+                                continue
+                            if not is_archive:
+                                hot_files.add(identity)
                         record = parse_record(path, raw)
-                        if record is None or "task_id" not in record:
+                        if record is None or (inventory is None and "task_id" not in record):
                             if can_write and old_line is not None:
                                 updates[name] = None
                             continue
                     except TaskIdentityMismatch as exc:
                         if can_write and old_line is not None:
                             updates[name] = None
+                        if inventory is not None:
+                            inventory.on_record_error(listed, exc)
                         if strict and not is_identical_copy(exc):
                             raise ValueError(
                                 f"unreadable task record {exc.path}; review attempt reuse cannot be excluded; "
                                 f"{misnamed_record_refusal(exc.path)}"
                             ) from None
                         continue
-                    except (OSError, ValueError):
+                    except (OSError, ValueError) as exc:
                         if can_write and old_line is not None:
                             updates[name] = None
+                        if inventory is not None:
+                            inventory.on_record_error(listed, exc)
                         if strict:
                             raise ValueError(
                                 f"unreadable task record {listed}; review attempt reuse cannot be excluded"

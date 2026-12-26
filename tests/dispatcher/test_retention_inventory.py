@@ -68,7 +68,7 @@ def test_inventory_uses_dispatcher_retention_classification(tmp_path, monkeypatc
     stale = dict(record)
     if case == "stale":
         stale.pop("worktree_retention_hold")
-        monkeypatch.setattr(cleanup, "read_task_record", lambda _path: dict(stale))
+        monkeypatch.setattr(cleanup, "iter_indexed_task_records", lambda *_args, **_kwargs: iter([(path, dict(stale))]))
     if case == "unreadable":
         real_read = Path.read_text
 
