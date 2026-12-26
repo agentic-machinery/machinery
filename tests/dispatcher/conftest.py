@@ -10,6 +10,7 @@ import time
 import venv
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -225,6 +226,15 @@ def discard(task_id):
 """
 
 
+@lru_cache(maxsize=1)
+def _sandbox_catalog(source: str, seat: str, aliases: tuple[str, ...]) -> str:
+    """Reuse only rendered YAML within this pytest worker. Each sandbox reads and writes its own copy."""
+    catalog = yaml.safe_load(source)
+    model = catalog["models"][seat]
+    model["aliases"] = [*(model.get("aliases") or []), *aliases]
+    return yaml.safe_dump(catalog, sort_keys=False)
+
+
 @pytest.fixture
 def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, monkeypatch):
     repo, tasks = tmp_path / "public", tmp_path / "tasks"
@@ -267,11 +277,9 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
             }
         )
     )
-    shutil.copy(SOURCE / "lu_machinery/config/model_catalog.yaml", config / "model_catalog.yaml")
-    catalog_copy = yaml.safe_load((config / "model_catalog.yaml").read_text())
-    sol = catalog_copy["models"][CURRENT_SOL]
-    sol["aliases"] = [*(sol.get("aliases") or []), *STUB_MODELS]
-    (config / "model_catalog.yaml").write_text(yaml.safe_dump(catalog_copy, sort_keys=False))
+    catalog_path = config / "model_catalog.yaml"
+    shutil.copy(SOURCE / "lu_machinery/config/model_catalog.yaml", catalog_path)
+    catalog_path.write_text(_sandbox_catalog(catalog_path.read_text(), CURRENT_SOL, STUB_MODELS))
     shutil.copy(SOURCE / "lu_machinery/config/credit_lanes.yaml", config / "credit_lanes.yaml")
     # Sandbox runs against hermetic_monitor (unreachable Monitor, no routing-budget snapshot).
     # Disable codex:a spend_down in the sandbox copy of pool_pace.yaml so non-spend-down
