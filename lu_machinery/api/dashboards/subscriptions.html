@@ -44,7 +44,7 @@
 const {
   escapeHtml, toDate, utc, span, plainAge, relative, validPct, pct, table, text, unknown,
   readingState, freshnessCell, subscriptionChips, PLAN_PROBLEMS, createPanelRunner, poolDisplayLabel,
-  accountPanel,
+  accountPanel, renderPaceTable, fetchJson, replaceHtmlPreservingFocus,
 } = Machinery;
 
 const UNIFIED_VERDICT_META = {
@@ -421,6 +421,47 @@ function renderPoolBurn(budget) {
     + `<ul class="limits-list">${items.join("")}</ul></div>`;
 }
 
+const OWN_REPORTS_URL = "/api/fleet/seats?view=own-computers";
+const OWN_ACCOUNT = /^(claude|codex):[a-z]$/;
+
+function reportedTokenText(totals) {
+  const count = key => Number.isSafeInteger(totals[key]) ? LIMITS_NUMBER.format(totals[key]) : "unknown";
+  return `${count("input")} input · ${count("output")} output · ${count("cache_read")} cache read · ${count("cache_write")} cache write`;
+}
+
+function renderOwnComputerUsage(model, report) {
+  if (!Array.isArray(report?.computers)) {
+    return report === undefined ? '<p class="muted">Reading computer reports…</p>'
+      : '<p class="muted">Computer reports unavailable.</p>';
+  }
+  const {accounts, computers} = report;
+  const hasReadings = computers.some(computer => computer.availability !== "unavailable");
+  const shown = new Set();
+  for (const row of model.rows) {
+    if (typeof row.account !== "string") continue;
+    const account = row.account.toLowerCase().replace(" ", ":");
+    if (!OWN_ACCOUNT.test(account)) continue;
+    shown.add(account);
+    row.ownComputerUsage = accounts?.[account] ? reportedTokenText(accounts[account])
+      : hasReadings ? "No tokens reported for this account" : "Unavailable";
+  }
+  const notes = [];
+  for (const computer of computers) {
+    const name = {"own-mac": "Mac", "own-windows": "Windows"}[computer.computer];
+    if (!name || computer.availability === "available") continue;
+    const status = {missing: "no report file yet", partial: "partial reports", unavailable: "reports unavailable"};
+    notes.push(`${name} · ${status[computer.availability] ?? "reports unavailable"}.`);
+  }
+  const rows = Object.entries(accounts ?? {}).filter(([key]) => OWN_ACCOUNT.test(key) && !shown.has(key))
+    .map(([key, totals]) => {
+      const [tool, letter] = key.split(":");
+      return [text(`${tool === "claude" ? "Claude" : "Codex"} ${letter}`), text(reportedTokenText(totals))];
+    });
+  const extraAccounts = rows.length
+    ? "<h3>Other reported accounts</h3>" + table(["Account", "Computer-reported tokens in the last 7 days"], rows, true) : "";
+  return extraAccounts + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
+}
+
 const detailState = {extra: false};
 function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.now(), pace = null) {
   if (typeof document === "object" && document && typeof document.getElementById === "function") {
@@ -486,7 +527,28 @@ function tickLimitAges(now = Date.now()) {
   }
 }
 
-const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"]);
+let ownReports;
+let readingOwnReports = false;
+
+async function refreshOwnReports() {
+  if (readingOwnReports) return;
+  readingOwnReports = true;
+  // The journal read gets the normal request timeout. Quota rendering can finish first.
+  const reading = await fetchJson(OWN_REPORTS_URL).catch(() => null);
+  readingOwnReports = false;
+  ownReports = reading?.data?.own_computers ?? null;
+  const content = document.getElementById("brief-pace-content");
+  if (content && accounts.ok) {
+    const readings = accounts.readings;
+    replaceHtmlPreservingFocus(content, accounts.render(readings[0].data, readings[1].data, readings, Date.now()));
+  }
+}
+
+const accounts = accountPanel(["/api/state/pace/v1", "/api/ai-accounts/v1"],
+  (pace, reading, now, credits, creditReading) => renderPaceTable(
+    pace, reading, now, credits, creditReading, model => renderOwnComputerUsage(model, ownReports)));
+accounts.onData = refreshOwnReports;
+accounts.onError = () => { ownReports = undefined; };
 const PANELS = [
   accounts,
   {

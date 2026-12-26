@@ -2337,7 +2337,8 @@
       const meta = accountVerdictMeta(row.verdict) || accountVerdictMeta("unknown");
       const label = poolDisplayLabel(row.account);
       const nameHtml = `<strong>${escapeHtml(label)}</strong>`
-        + (row.watchOnly ? '<div class="acct-sub muted">watch only</div>' : "");
+        + (row.watchOnly ? '<div class="acct-sub muted">watch only</div>' : "")
+        + (row.ownComputerUsage ? `<div class="acct-sub muted">Own computers · 7 days<br>${escapeHtml(row.ownComputerUsage)}</div>` : "");
       const cells = [
         td(nameHtml, "acct-name"),
         renderAccountVerdictCell(row, now),
@@ -2365,7 +2366,7 @@
     return Math.max(0, age - original, reading._elapsedS);
   }
 
-  function renderPaceTable(pace, reading, now, credits, creditReading) {
+  function renderPaceTable(pace, reading, now, credits, creditReading, renderDetails = null) {
     if (!Array.isArray(pace?.accounts)) return unknown("subscription account snapshot unavailable");
     const elapsed = paceElapsed(pace, reading, now);
     const creditElapsed = panelAgeSeconds(creditReading, now);
@@ -2378,7 +2379,8 @@
     const model = accountRowsFromBriefPace(section, reading, now, elapsed ?? 0, creditElapsed ?? Infinity);
     const notice = model.snapshotStale ? '<p class="warn">Stale reading — account numbers withheld until refreshed.</p>'
       : pace.state === "partial" ? '<p class="warn">Partial account readings.</p>' : "";
-    return notice + renderAccountTable(model, now);
+    const details = renderDetails ? renderDetails(model) : "";
+    return notice + renderAccountTable(model, now) + details;
   }
 
   function accountPanel(urls, render = renderPaceTable) {

@@ -309,12 +309,13 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/fleet/seats",
         "exact",
         "http",
-        "Configured Fleet Comms seats with queued delivery counts and last activity, and the cloud test sessions of this server.",
+        "Configured Fleet Comms seats, cloud tests, and an independent live view of reports from the owner's computers.",
         "Driver and external recipient registries, SQLite Fleet Comms deliveries, live session-stream leases, the "
-        "gateway's last contact per external coordinator, and the records cloud_test_run keeps in the scratch root.",
-        "Per-request read-only snapshot. Snapshot headers report unavailable sources.",
-        ("fleet.html", "comms.html", "operators", "agents"),
-        "Seat ids also filter the Fleet delivery projection.",
+        "gateway's last external contacts and own-report.v1 files, and the records cloud_test_run keeps in the scratch root.",
+        "The bare path serves stored seats. ?view=own-computers is a live read with bounded session and usage rows.",
+        ("fleet.html", "subscriptions.html", "comms.html", "operators", "agents"),
+        "Seat ids also filter Fleet deliveries. The query view reads the latest report per session and sums seven days "
+        "of received reports for display, independently of subscription limits and the routing budget.",
         "medium if unavailable sources are mistaken for no queued mail or no live lease",
         "keep as the read-only seat projection",
         locality="cluster_authoritative",
@@ -1164,7 +1165,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "Subscriptions: the same open account table as the brief, with weekly and 5-hour windows, credit, plan and sign-in. "
         "Other limits, pool usage and folded Cursor and API details follow it.",
         "GET /api/state/pace/v1 and /api/ai-accounts/v1 for the table. GET /api/state/routing-budget?include_subscriptions=true "
-        "and /api/runtime/logins for the summary, diagnostics and details.",
+        "and /api/runtime/logins for the summary, diagnostics and details. "
+        "GET /api/fleet/seats?view=own-computers for the computer-reported tokens beside each account.",
         "HTTP reads every 30 seconds with a local one-second age clock; stale, lower-bound or unverified readings stay unknown with their reason.",
         ("humans", "operators"),
         "Primary limits view; /ai-accounts links here for subscription quota and keeps prepaid API credits.",
@@ -1191,11 +1193,12 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "/fleet",
         "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
         "and status, and server reporting distinguishing fresh, stale, and missing Infra reports), then "
-        "recently finished dispatches, external coordinators and the cloud sessions our tools started; folded keep/close decisions, Fleet Comms counters, seats, a link to "
+        "recently finished dispatches, owner-computer reports, external coordinators and the cloud sessions our tools started; "
+        "folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",
         "GET /api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
-        "optional /api/git/pull-requests, "
+        "/api/fleet/seats?view=own-computers, optional /api/git/pull-requests, "
         "and on-demand /api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
         "HTTP reads every 30 seconds for live panels. Load and polling make zero transcript requests. "
         "Opening Discussions loads the ACP list, and selecting a conversation opens its transcript using no-store "

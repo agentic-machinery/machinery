@@ -475,6 +475,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/state/routing-budget",
             "/api/runtime/logins",
             "/api/ai-accounts/v1",
+            "/api/fleet/seats",
         },
         "ai-accounts.html": {"/api/ai-accounts/v1"},
         "fleet.html": {

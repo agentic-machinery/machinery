@@ -49,17 +49,20 @@ process.stdout.write(render(machinery)({hosts}, null, snapshotState));
     ).stdout
 
 
-def _render_outside(payload: dict) -> str:
+def _render_outside(payload: dict, *, own: bool = False) -> str:
     return subprocess.run(
         ["node", "-e", """
 const fs = require("node:fs");
 const machinery = require("./machinery.js");
 const html = fs.readFileSync("fleet.html", "utf8");
 const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
-const render = new Function("Machinery", script.split("const runner = ")[0] + "return renderOutside;");
-process.stdout.write(render(machinery)(JSON.parse(fs.readFileSync(0, "utf8"))));
+const render = new Function("Machinery", script.split("const runner = ")[0] + "return {renderOutside, renderOwnComputers};");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const {renderOutside, renderOwnComputers} = render(machinery);
+process.stdout.write(input.own ? renderOwnComputers(input.payload, null, Date.now()) : renderOutside(input.payload));
 """],
-        cwd=machinery_path("api/dashboards"), input=json.dumps(payload), check=True, capture_output=True, text=True, timeout=10,
+        cwd=machinery_path("api/dashboards"), input=json.dumps({"payload": payload, "own": own}),
+        check=True, capture_output=True, text=True, timeout=10,
     ).stdout
 
 
@@ -121,6 +124,21 @@ def test_external_coordinators_show_contact_silence_and_waiting_messages() -> No
         "state": "running", "result": None, "counts": {}}]}
     html = _render_outside({**payload, "external_roster": "unavailable", "cloud_sessions": cloud})
     assert "unavailable" in html and len(_cells(html)) == 1
+
+
+def test_own_computers_render_silence_and_escape_report_labels() -> None:
+    """Defect class: a stale session looks open, or an external label becomes executable markup."""
+    project = '<img src=x onerror="alert(1)">'
+    row = {"tool": "codex", "model": "gpt-6.2-sol", "account": "b", "project": project,
+           "received": "2026-12-24T11:00:00Z", "start": "2026-12-24T10:59:00Z", "state": "no_news"}
+    html = _render_outside({"computers": [
+        {"computer": "own-mac", "availability": "partial", "sessions": [row], "usage": []},
+        {"computer": "own-windows", "availability": "missing", "sessions": [], "usage": []},
+    ]}, own=True)
+    assert "<img" not in html
+    assert "&lt;img" in html
+    assert _cells(html)[project][3][0] == "No news since 2026-12-24 11:00Z"
+    assert "No report file yet" in html
 
 
 def test_live_worker_shown_without_its_server() -> None:
