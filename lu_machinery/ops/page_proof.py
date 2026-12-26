@@ -77,8 +77,9 @@ def wrong_time(page, step, claim, spans):
 
     Authors note the time when the answer reaches them, on the first 21 pages up to four minutes after the end.
     """
+    arrival = timedelta(minutes=10)  # not-a-parameter: part of what a recorded reading time means
     at = page_life._parse_utc_ts(claim)
-    if not claim or (at and any(start <= at <= end + timedelta(minutes=10) for start, end in spans)):
+    if not claim or (at and any(start <= at <= end + arrival for start, end in spans)):
         return []
     ended = f", which ended {max(end for _, end in spans):%Y-%m-%dT%H:%M:%SZ}" if spans else ""
     return [Step(page, step, 1, f"{claim} is not the time of its run{ended}")]
@@ -470,7 +471,7 @@ def prove(page, read, get, pr=None, target_sha=None):
         if "source_check" in required:
             step = "source_check"
             spec = required[step]
-            needed = 1 if page_life._published_by(published, spec.get("one_checker_until")) else spec.get("min_checkers", 2)
+            needed = 1 if page_life._published_by(published, spec.get("one_checker_until")) else spec.get("min_checkers", page_life._DEFAULT_MIN_CHECKERS)
             sources = read(path(step, SOURCES))
 
             def last_public():
