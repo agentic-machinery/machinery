@@ -19,6 +19,7 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.ops import page_runner as runner
 from lu_machinery.ops import page_work as work
+from lu_machinery.orchestration.process_identity import CommandResult
 
 PAGE, PUBLIC = "life/example", "bio/example"
 IDS = [f"{n:08x}" for n in range(1, 7)]
@@ -43,6 +44,10 @@ class Site:
         self.asked, self.comments, self.said, self.committed, self.born = [], [], [], {}, {}
         self.without = set()  # Heads on which the commit of the records is missing.
         self.clock = datetime.now(UTC) - timedelta(hours=1)
+        self.checks = [{"id": 1, "status": "completed", "conclusion": "success"}]
+        self.rows, self.questions = [], []
+        monkeypatch.setattr(proof, "target", lambda _get, _head, pages, _pr: self.rows or [proof.Step(p, proof.HIDDEN, 0, "") for p in pages])
+        monkeypatch.setattr(work, "run_command", self.command)
         self.diff = {"status": "ahead", "files": [{"filename": "site/src/data/bio/entries/example/entry.json"}]}
         monkeypatch.setattr(work, "prepare", self.prepare)
         monkeypatch.setattr(work, "make_records", self.make_records)
@@ -51,6 +56,12 @@ class Site:
         monkeypatch.setattr(work.Work, "publish", lambda _, args: self.comments.append(Path(args[args.index("--body-file") + 1]).read_text()))
         self.list("bio/example")
         self.push()
+
+    def command(self, args, **_kwargs):
+        """The only program that a run starts in these tests is the one that sends a question."""
+        assert args[3:7] == ["lu_machinery.fleet_comms", "channel", "publish", "cto"] and args[args.index("--recipient") + 1] == "claude-cto"
+        self.questions.append(args[7])
+        return CommandResult(0, "", "")
 
     def list(self, *pages):
         (self.batch / work.LIST).write_text(json.dumps({"pages": pages}))
@@ -74,6 +85,8 @@ class Site:
                     for n, p in self.pulls.items()]
         if name.startswith("compare/"):
             return self.diff
+        if name.startswith("commits/"):
+            return {"check_runs": self.checks}
         if name.startswith("contents/"):
             blob = self.committed.get(name.removeprefix("contents/"))
             return {"sha": blob} if blob and endpoint.split("ref=")[1] not in self.without else None
@@ -103,7 +116,7 @@ class Site:
         (out / "tutor.md").write_bytes(tutor.read_bytes())
         (out / "page.txt").write_text("# Example\nThe words of the page.\n")
         (out / "packet.json").write_text(json.dumps({
-            "head": head, "agents": next(p for p in self.pulls.values() if p["head"] == head)["agents"],
+            "head": head, "agents": text.get("by") or next(p for p in self.pulls.values() if p["head"] == head)["agents"],
             "fingerprint": self.answer(head)["fingerprint"], "plan_sha256": PLAN, "tutor_sha256": TUTOR, "parts": parts,
             "sentences": text["ids"], "open": text["open"], "whole": text["whole"],
             "lacking": text.get("lacking", 0 if len(text["whole"]) > 1 else 2), "writers": text["writers"], "wrote": ["gemini-4-hydrogen"]}))
@@ -131,7 +144,8 @@ class Site:
         self.args[task_id] = args
         prompt = Path(args[args.index("--brief") + 1]).read_bytes()
         (self.tasks / f"{task_id}.prompt").write_bytes(prompt)
-        self.write(task_id, status="running", page=args[args.index("--page") + 1], repo="public", pid=os.getpid(),
+        about = {"page": args[args.index("--page") + 1]} if "--page" in args else {"pr": int(args[args.index("--pr") + 1])}
+        self.write(task_id, status="running", **about, repo="public", pid=os.getpid(),
                    model=MODELS[args[args.index("--family") + 1]], prompt_sha256=hashlib.sha256(prompt).hexdigest(),
                    started_at=self.clock.isoformat(), run_nonce=hashlib.md5(task_id.encode(), usedforsecurity=False).hexdigest())
         return "started"
@@ -155,7 +169,11 @@ class Site:
                 continue
             prompt = (self.tasks / f"{task_id}.prompt").read_text()
             ids = proof.ORDER_SENTENCE.findall(prompt)
-            given = self.verdict(prompt) if reply is None and self.part(task_id).startswith("final") else reply
+            given = reply
+            if reply is None and self.part(task_id).startswith("final"):
+                given = self.verdict(prompt)
+            if reply is None and self.part(task_id).startswith("review"):
+                given = 'VERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"}\n```\n'
             if self.part(task_id).startswith("records") and status == "done":
                 place = self.args[task_id][self.args[task_id].index("--path") + 1]
                 self.committed[place] = self.blob(self.tasks / f"{task_id}.inputs/teacher.json")
@@ -179,12 +197,12 @@ class Site:
         return next(r for r in history.read(self.batch, page)["runner"] if r["request_id"] == f"pr-{number}")
 
     def parts(self, *, final=False):
-        """What was started without the commits of the records, the last reading only on request."""
-        return sorted(p for p in map(self.part, self.starts) if p.startswith("final") == final and not p.startswith("records"))
+        """The readings and repairs that were started, the last reading only on request."""
+        return sorted(p for p in map(self.part, self.starts) if p.startswith("final") == final and not p.startswith(("records", "review")))
 
     def complete(self):
         """Every start ends well until nothing more begins."""
-        for _ in range(5):
+        for _ in range(6):
             self.run()
             self.finish()
         self.run()
@@ -207,7 +225,7 @@ def test_every_ready_reading_of_a_text_starts_in_one_run_and_only_once(site):
     site.complete()
     assert site.parts() == ALL and site.built == ["1"]
     assert (site.entry()["state"], site.entry()["reason"]) == ("done", work.FINISHED)
-    assert sum(a["duration_s"] for a in site.entry()["attempts"]) == 35
+    assert sum(a["duration_s"] for a in site.entry()["attempts"]) == 40
 
 
 def test_publication_check_finds_the_runs_that_were_started_here(site):
@@ -249,8 +267,9 @@ def test_record_of_the_answers_does_not_ask_for_a_new_reading(site):
     site.complete()
     site.push(head="2", parts={"1": ["never built"]})
     site.diff["files"] = [{"filename": "plans/teacher-reads/bio/example.json"}, {"filename": "site/src/data/source-checks/bio/example.json"}]
-    site.run()
+    site.complete()
     assert site.built == ["1"] and site.parts() == ALL and site.entry()["state"] == "done"
+    assert reviews(site) == ["review-gpt-1", "review-gpt-2"], "the approval belongs to one exact commit"
 
 
 def test_picture_without_a_changed_word_is_read_again(site):
@@ -328,7 +347,7 @@ def test_last_reading_waits_for_all_others_and_its_approval_satisfies_the_public
     site.asked.clear()
     site.run()
     assert len(site.asked) == 1, "a finished page costs one call"
-    last = site.entry()["attempts"][-2]
+    last = next(a for a in site.entry()["attempts"] if a["step"] == "final_read")
     comment = {**site.get("issues/7/comments")[0], "html_url": last["comment"], "created_at": life._isoformat_z()}
     record = {"fingerprint": last["fingerprint"], "verdicts": {"final_read": last["comment"]}, "reviewer": MODELS["gpt"],
               "writer": MODELS["gemini"], "editor": MODELS["gemini"], "step_timestamps": {"final_read": comment["created_at"]}}
@@ -697,6 +716,119 @@ def test_record_gets_the_day_of_the_reading_and_the_reason_of_every_open_fault(t
         work.make_records(tmp_path, PUBLIC, 7, "2" * 40, tmp_path / "tutor.md", tmp_path / "packets/records-z", said)
 
 
+def reviews(site):
+    return [site.part(t) for t in site.starts if site.part(t).startswith("review")]
+
+
+@pytest.mark.parametrize("agents, families", [(["codex/one"], ["gemini"]), (["agy/one"], ["gpt"]), (["claude/one"], ["gemini", "gpt"]),
+                                              (["agy/pack", "codex/one"], ["claude"])])
+def test_hidden_page_is_approved_by_as_many_other_companies_as_the_queue_wants(site, agents, families):
+    """Defect class: a pull request that the merge queue never takes, or whose author approves it."""
+    site.push(agents=agents, whole=["gpt", "claude"], open=[])
+    site.complete()
+    assert reviews(site) == [f"review-{family}-1" for family in families]
+    args = site.args[site.starts[-1]]
+    assert args[args.index("--pinned-head") + 1] == "1" * 40 and args[args.index("--review-profile") + 1] == "ukrainian" and "--page" not in args
+    assert site.entry()["state"] == "done" and not site.questions
+    del site.pulls[7]
+    site.run()
+    assert site.entry()["state"] == "done"
+
+
+@pytest.mark.parametrize("agents, asked", [(["agy/neon-pack", "codex/one"], ["review-claude-1"]), (["agy/neon-pack", "claude/two", "codex/one"], [])])
+def test_everybody_with_a_commit_on_the_branch_is_out_as_its_approver(site, agents, asked):
+    """Defect class: an approval by a company that collected the sources, or a page stopped because the teacher collected them."""
+    site.write("neon-pack", status="done", run_nonce="n", model="gemini-4-neon-high")
+    site.push(agents=agents, by=["codex/one"], whole=["gemini", "claude"], open=[])
+    site.complete()
+    assert reviews(site) == asked and (bool(asked) or "nobody may approve" in site.entry()["reason"])
+
+
+def test_page_that_would_become_public_stops_before_its_approval_with_one_question(site):
+    """Defect class: a page made public by the merge queue before the coordinator allowed it, or a question every minute."""
+    site.rows = [proof.Step(PUBLIC, "teacher_read", 0, "run"), proof.Step(PUBLIC, "ukrainian_review", 1, "no final approval")]
+    site.complete()
+    site.run()
+    assert not reviews(site) and site.entry()["state"] == "stopped" and "become public" in site.entry()["reason"]
+    assert len(site.questions) == 1 and site.questions[0].startswith("bio/example, pull request #7: ")
+
+
+def test_page_that_the_publication_check_refuses_is_not_approved(site):
+    """Defect class: an approval paid for a page whose records nobody can prove, or a fault of an hour ago that stops it for ever."""
+    site.rows = [proof.Step(PUBLIC, "source_check", 1, "1 of 2 whole readings")]
+    site.complete()
+    assert not reviews(site) and "does not accept" in site.entry()["reason"] and "1 of 2 whole readings" in site.entry()["reason"]
+    site.rows = []
+    site.run()
+    assert not reviews(site)
+    entry = history.read(site.batch, PAGE)["runner"]
+    entry[-1]["failed"]["at"] = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    runner._save(site.batch, PAGE, entry)
+    site.run()
+    assert reviews(site) == ["review-gpt-1"]
+
+
+def test_failed_checks_of_the_pull_request_ask_and_running_ones_do_not_hold_the_approval(site):
+    """Defect class: a page that waits in silence for a queue that never takes it."""
+    site.checks = [{"id": 2, "status": "completed", "conclusion": "failure"}, {"id": 1, "status": "completed", "conclusion": "success"}]
+    site.complete()
+    assert not reviews(site) and "ended with failure" in site.entry()["reason"]
+    site.checks = [{"id": 3, "status": "in_progress", "conclusion": None}]
+    site.run()
+    assert reviews(site) == ["review-gpt-1"]
+
+
+def test_objection_of_the_approver_goes_to_a_repair_and_a_declined_one_to_the_coordinator(site):
+    """Defect class: a page that lands although its reviewer found an untrue record."""
+    for _ in range(3):
+        site.run()
+        site.finish()
+    site.run()
+    site.finish(reply="VERDICT: REQUEST_CHANGES\n```json\n{}\n```\n")
+    site.run()
+    repair = site.starts[-1]
+    assert site.part(repair) == "repair-1" and "REQUEST_CHANGES" in (site.tasks / f"{repair}.prompt").read_text()
+    site.finish(reply=json.dumps({"point": f"{site.starts[-2]}#1", "status": "declined", "proof": "Note 4"}))
+    site.run()
+    assert "does not approve" in site.entry()["reason"] and reviews(site) == ["review-gpt-1"]
+
+
+def test_blocked_reviewer_is_no_approval(site):
+    """Defect class: a verdict that nobody gave."""
+    for _ in range(3):
+        site.run()
+        site.finish()
+    site.run()
+    site.finish(reply="VERDICT: BLOCKED\n")
+    site.run()
+    assert "holds no verdict" in site.entry()["reason"] and site.entry()["state"] == "stopped"
+
+
+def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
+    """Defect class: an approval of a pull request whose other page still changes, or one approval for each page."""
+    site.push(files=("entry.json", "site/src/data/bio/entries/other/entry.json"))
+    site.list("bio/example", "bio/other")
+    for _ in range(4):
+        site.run()
+        site.finish(*[site.part(t) for t in site.starts if f"-{hashlib.sha256(PAGE.encode()).hexdigest()[:4]}-" in t])
+    assert not reviews(site) and "bio/other of the same pull request is not" in site.entry()["reason"]
+    site.complete()
+    site.complete()
+    assert reviews(site) == ["review-gpt-1"] and site.entry()["state"] == "done"
+    assert site.entry("life/other")["reason"] == "Ready. The last steps of the pull request stand at bio/example"
+
+
+def test_question_that_could_not_be_sent_is_sent_by_the_next_run(site, monkeypatch):
+    """Defect class: a page that waits for a decision of which nobody knows."""
+    site.push(files=("entry.json", "scripts/x.py"))
+    monkeypatch.setattr(work, "run_command", lambda *_args, **_kwargs: CommandResult(1, "", "no store"))
+    assert site.run()
+    monkeypatch.setattr(work, "run_command", site.command)
+    site.run()
+    site.run()
+    assert len(site.questions) == 1
+
+
 @pytest.mark.parametrize("writers, family", [(["codex/one"], "gpt"), (["claude/one"], "claude"), (["codex/one", "claude/two"], "claude"),
                                              (["agy/one"], "claude")])
 def test_repair_goes_to_a_company_that_wrote_the_page_but_never_to_the_teacher(site, writers, family):
@@ -808,6 +940,7 @@ def test_records_of_two_pages_of_one_branch_are_committed_one_after_the_other(si
     for _ in range(2):
         site.run()
         site.finish()
+    site.without.add("1" * 40)
     for _ in range(2):  # Also when the first commit has ended and GitHub still shows the old head.
         site.run()
         assert [site.part(t) for t in site.starts].count("records-1") == 1
@@ -1101,7 +1234,7 @@ def test_branch_that_goes_back_to_an_earlier_commit_uses_its_orders_again(site):
     site.complete()
     site.push(head="2")
     site.diff["files"] = [{"filename": "plans/teacher-reads/bio/example.json"}]
-    site.run()
+    site.complete()
     assert site.entry()["state"] == "done"
     site.push(head="1")
     site.without.add("1" * 40)
@@ -1129,7 +1262,7 @@ def test_records_are_compared_again_on_every_new_commit_but_the_shared_list_only
     site.committed[shared] = "second"
     site.diff["files"] = [{"filename": shared}]
     site.push(head="2")
-    site.run()
+    site.complete()
     assert site.entry()["state"] == "done"
     site.committed = {shared: "second", work.TEACHERS.format(PUBLIC): "changed by hand"}
     site.push(head="3")
