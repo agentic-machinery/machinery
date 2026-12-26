@@ -684,6 +684,21 @@ def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
     return scope
 
 
+def _scope_reply(record: Mapping[str, Any], unread_stop: Any) -> dict[str, Any]:
+    """Main's ``scope`` reply; priority sits beside ``status`` so ``SCOPE_FIELDS`` stays unchanged across releases."""
+    from lu_machinery.dispatcher import queue
+
+    payload: dict[str, Any] = {
+        "scope": _scope(record), "status": record["status"], "worker_mail": True,
+        "unread_stop": unread_stop, "content_included": False,
+    }
+    if record.get("priority") == queue.OWNER_PRIORITY:
+        payload["priority"] = queue.OWNER_PRIORITY
+        if isinstance(reason := record.get("priority_reason"), str) and reason.strip():
+            payload["priority_reason"] = reason.strip()
+    return payload
+
+
 def _request_paths(request: Mapping[str, Any], record: Mapping[str, Any]) -> int:
     """Apply the automatic path-grant rule to the placed task's own request.
 
@@ -2245,8 +2260,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             if request["verb"] == "scope":
                 from lu_machinery.fleet_comms.authority import unread_stop
 
-                print(json.dumps({"scope": _scope(record), "status": record["status"], "worker_mail": True,
-                                  "unread_stop": unread_stop(request["task"]), "content_included": False}))
+                print(json.dumps(_scope_reply(record, unread_stop(request["task"]))))
                 code = 0
             elif request["verb"] == "request-paths":
                 try:
@@ -2418,11 +2432,18 @@ def task_scope(alias: str, task: str, *, include_status: bool = False, include_s
     if include_stop:
         scope = {**scope, "unread_stop": reply.get("unread_stop")}
     if include_status:
-        from lu_machinery.dispatcher import store
+        from lu_machinery.dispatcher import queue, store
 
         if reply.get("status") not in store.ACTIVE:
             raise ValueError("relay_scope_invalid")
-        return {**scope, "status": reply["status"]}
+        out: dict[str, Any] = {**scope, "status": reply["status"]}
+        if reply.get("priority") == queue.OWNER_PRIORITY:
+            out["priority"] = queue.OWNER_PRIORITY
+            if isinstance(reason := reply.get("priority_reason"), str) and reason.strip():
+                out["priority_reason"] = reason.strip()
+        elif "priority" in reply and reply["priority"] is not None:
+            raise ValueError("relay_scope_invalid")
+        return out
     return dict(scope)
 
 

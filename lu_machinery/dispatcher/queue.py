@@ -56,6 +56,11 @@ from lu_machinery.orchestration.task_record_store import task_state_lock
 
 TICKET_ENV = "LU_ADMISSION_TICKET"
 DIRECTORY = "admission-queue"
+OWNER_PRIORITY = "owner"
+MAX_OWNER_TASKS = 4  # not-a-parameter: fixed four-task fast-lane invariant from #3622 AC-03
+_PRIORITY_RANK = {OWNER_PRIORITY: 0, "review": 1, "ordinary": 2}
+# Additional non-worker seats permitted to grant ``--priority owner`` (e.g. add ``"family"`` once it uses dispatch).
+_EXTRA_OWNER_PRIORITY_SEATS: frozenset[str] = frozenset()
 # The limits another job's end can clear. One of them queues a start, unless a hard limit also stops it.
 _HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "write_workers", "test_slots",
                           "queue_order"})
@@ -82,8 +87,9 @@ _SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_me
 # The options that do not say what runs: names, reasons and how to start. A repeat that differs in one of these joins the
 # first start; in any other option, also one added later, it is another job. ``bind`` adds account and brief as resolved.
 _NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initiator", "account_reason", "model_reason",
-                          "force_admission", "no_queue", "pace_override", "dry_run", "print_advisory_binding",
-                          "claude_account", "codex_account", "agy_account", "when", "deadline", "job_kind"})
+                          "force_admission", "no_queue", "pace_override", "priority", "priority_reason",
+                          "dry_run", "print_advisory_binding", "claude_account", "codex_account", "agy_account",
+                          "when", "deadline", "job_kind"})
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
@@ -111,8 +117,9 @@ class Queued(Exception):
         if self.again:
             return os.EX_TEMPFAIL
         task_id = self.ticket["task_id"]
+        priority_note = ", priority: owner" if _priority(self.ticket) == OWNER_PRIORITY else ""
         print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {view(self.ticket)['position']} "
-              f"(limit hit: {', '.join(self.ticket['limits'])}){_line_text(self.ticket)}; {task_id} starts by itself when "
+              f"(limit hit: {', '.join(self.ticket['limits'])}{priority_note}){_line_text(self.ticket)}; {task_id} starts by itself when "
               f"capacity frees; "
               f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
@@ -175,10 +182,99 @@ def _save(ticket: Ticket) -> None:
     placement._write_json(directory() / ticket["file"], ticket, root=tasks_dir())
 
 
-def _order(ticket: Ticket) -> tuple[bool, bool, bool, str]:
+def _priority(ticket: Mapping[str, Any]) -> str:
+    if ticket.get("priority") == OWNER_PRIORITY:
+        return OWNER_PRIORITY
+    return "review" if ticket.get("review") else "ordinary"
+
+
+def _order(ticket: Ticket) -> tuple[bool, int, bool, str]:
     queued_at = ticket["queued_at"]  # None: a start that has not joined, which is behind all of its priority that have
-    # Prepared work sorts last behind reviews and ordinary starts (#3584).
-    return bool(ticket.get("prepared_file")), not ticket["review"], queued_at is None, queued_at or ""
+    # Prepared work sorts last behind owner, review and ordinary starts (#3584, #3622).
+    return bool(ticket.get("prepared_file")), _PRIORITY_RANK[_priority(ticket)], queued_at is None, queued_at or ""
+
+
+def owner_priority_allowed(environment: Mapping[str, str], initiator: str | None = None) -> bool:
+    """Only the CTO seat (and any seat in ``_EXTRA_OWNER_PRIORITY_SEATS``), outside dispatched workers, may grant ``--priority owner``."""
+    from lu_machinery import cto_safe_mode
+
+    if any(marker in environment for marker in cto_safe_mode._WORKER_MARKERS):
+        return False
+    if cto_safe_mode.is_cto_caller(environment, initiator):
+        return True
+    if not _EXTRA_OWNER_PRIORITY_SEATS:
+        return False
+    if (environment.get("SESSION_SEAT") or "").strip() in _EXTRA_OWNER_PRIORITY_SEATS:
+        return True
+    name = " ".join(str(initiator or "").split())
+    return any(name == seat or name.startswith(f"{seat}-") for seat in _EXTRA_OWNER_PRIORITY_SEATS)
+
+
+def active_owner_tasks(
+    *,
+    tasks: Path | None = None,
+    exclude_task_id: str | None = None,
+    exclude_file: str | None = None,
+) -> list[str]:
+    """Top-level ``--priority owner`` tasks that are currently live or queued.
+
+    Inherited children (reviews and helpers started by an owner task) carry ``priority_inherited=True`` and do not
+    consume a separate slot of the four-task fast lane.
+    """
+    from lu_machinery.orchestration import dispatch_admission
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
+    from lu_machinery.orchestration.task_record_store import iter_task_records, parse_task_record
+
+    root = tasks or tasks_dir()
+    found: set[str] = set()
+    if root.is_dir():
+        active_records: list[dict[str, Any]] = []
+        if tasks is None:
+            active_records.extend(store.iter_tasks(active_only=True, statuses=frozenset(store.ACTIVE)))
+        else:
+            for path in iter_task_records(root, include_archive=False):
+                with contextlib.suppress(OSError, ValueError):
+                    parsed = parse_task_record(path, path.read_bytes())
+                    if (isinstance(parsed, dict) and isinstance(status := parsed.get("status"), str)
+                            and status in store.ACTIVE):
+                        active_records.append(parsed)
+        for record in active_records:
+            tid = record.get("task_id")
+            if (not isinstance(tid, str) or not tid or tid == exclude_task_id
+                    or record.get("priority") != OWNER_PRIORITY or record.get("priority_inherited")):
+                continue
+            if dispatch_admission.is_placed(record):
+                found.add(tid)
+            elif record.get("pid") is not None:
+                if worker_liveness(record) is not False:
+                    found.add(tid)
+            elif not dispatch_admission.is_orphaned_pidless_record(record):
+                found.add(tid)
+    for ticket in tickets(root):
+        tid = ticket.get("task_id")
+        if (not isinstance(tid, str) or not tid or tid == exclude_task_id
+                or (exclude_file is not None and ticket.get("file") == exclude_file)
+                or _priority(ticket) != OWNER_PRIORITY or ticket.get("priority_inherited")
+                or ticket.get("cancelling")):
+            continue
+        if _own_record(ticket, root) is None and _alive(ticket):
+            found.add(tid)
+    return sorted(found)
+
+
+def check_owner_cap(
+    *,
+    tasks: Path | None = None,
+    exclude_task_id: str | None = None,
+    exclude_file: str | None = None,
+) -> None:
+    """Refuse a fifth simultaneous top-level ``--priority owner`` start."""
+    active = active_owner_tasks(tasks=tasks, exclude_task_id=exclude_task_id, exclude_file=exclude_file)
+    if len(active) >= MAX_OWNER_TASKS:
+        raise Conflict(
+            f"priority_cap_reached: at most {MAX_OWNER_TASKS} --priority owner tasks may be live or queued at once "
+            f"(active: {', '.join(active)})"
+        )
 
 
 def tickets(tasks: Path | None = None) -> list[Ticket]:
@@ -252,14 +348,20 @@ def taken(task_id: str) -> bool:
 
 def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
-    return {
+    priority = _priority(ticket)
+    shown: dict[str, Any] = {
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
                                            "brief_sha256", "queued_at", "limits", "tries", "cancelling")},
-        "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
+        "status": "queued", "waiter_alive": _alive(ticket), "priority": priority,
         "position": (len(_ahead(ticket, ticket["servers"], tasks))
                      + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1),
         "writer_run": ticket.get("writer_run"), "line": ticket.get("line"),
     }
+    if priority == OWNER_PRIORITY:
+        shown["priority_reason"] = ticket.get("priority_reason")
+        if ticket.get("priority_inherited"):
+            shown["priority_inherited"] = True
+    return shown
 
 
 def rows(tasks: Path) -> list[dict[str, Any]]:
@@ -312,6 +414,11 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         "provider_pgid": None, "usage": None, "error": error,
         "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run")},
     }
+    if _priority(ticket) == OWNER_PRIORITY:
+        record["priority"] = OWNER_PRIORITY
+        record["priority_reason"] = ticket.get("priority_reason")
+        if ticket.get("priority_inherited"):
+            record["priority_inherited"] = True
     if status == "failed":
         bucket = StartRefusal(ticket["never_started_reason"])
         record.update(never_started_reason=bucket, error=store._format_refusal_error(bucket, error))
@@ -398,13 +505,13 @@ def retire(previous: dict[str, Any]) -> None:
     worker.retire_unspawned_run(previous)
 
 
-def unclaimed(task_id: str) -> contextlib.AbstractContextManager[None] | None:
+def unclaimed(task_id: str, *, owner_cap: bool = False) -> contextlib.AbstractContextManager[None] | None:
     """Around the publication of a start that never waits: its id may not be a queued one's. None when nothing can wait."""
-    return _unclaimed(task_id) if enabled() or directory().is_dir() else None
+    return _unclaimed(task_id, owner_cap=owner_cap) if owner_cap or enabled() or directory().is_dir() else None
 
 
 @contextlib.contextmanager
-def _unclaimed(task_id: str) -> Iterator[None]:
+def _unclaimed(task_id: str, *, owner_cap: bool = False) -> Iterator[None]:
     from lu_machinery.dispatcher import prepared_work
 
     with _locked():
@@ -412,6 +519,8 @@ def _unclaimed(task_id: str) -> Iterator[None]:
             raise ValueError(_ID_TAKEN)
         if prepared_work.find_prepared(task_id) is not None:
             raise ValueError(_ID_TAKEN)
+        if owner_cap:
+            check_owner_cap(exclude_task_id=task_id)
         yield
 
 
@@ -533,7 +642,8 @@ class Submission:
             raise
 
     def bind(self, args: argparse.Namespace, agent: str, repo: str, task_id: str, brief: bytes,
-             account: str | None = None) -> None:
+             account: str | None = None, *, priority: str | None = None, priority_reason: str | None = None,
+             priority_inherited: bool = False) -> None:
         """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs.
 
         ``account``: the one the caller pinned, None for one that dispatch chose, which may choose another next time.
@@ -555,6 +665,9 @@ class Submission:
             "server": server, "servers": [server or placement.MAIN],
             "write": args.mode in dispatch_admission.WRITE_CAPABLE_MODES,
             "review": dispatch_admission.is_read_only_review(vars(args)),
+            "priority": OWNER_PRIORITY if priority == OWNER_PRIORITY else None,
+            "priority_reason": priority_reason if priority == OWNER_PRIORITY else None,
+            "priority_inherited": bool(priority_inherited) if priority == OWNER_PRIORITY else False,
             "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "writer_run": self.writer_run,
             "queued_at": None, "tries": 0, "ticket": _public_card(args, repo, brief),
             "cancelling": False, "waits_for": [], "unfit": {}, "meter": None,
@@ -576,6 +689,10 @@ class Submission:
                     raise Conflict(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
                 if self.at_once or (self.overrides_pace and _held_by_line(ticket)):
                     raise Conflict(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
+                if _priority(request) == OWNER_PRIORITY and _priority(ticket) != OWNER_PRIORITY:
+                    raise Conflict(
+                        f"start_already_queued: cancel {ticket['task_id']} before starting the same job with --priority owner"
+                    )
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
                 raise Conflict(_ID_TAKEN)
@@ -694,6 +811,8 @@ class Submission:
                 self._join(request)
             else:
                 self._own()
+            if _priority(request) == OWNER_PRIORITY and not request.get("priority_inherited"):
+                check_owner_cap(exclude_task_id=request["task_id"], exclude_file=request["file"])
             self._in_order(target)
             self._in_turn(meter)
             yield
@@ -786,6 +905,8 @@ class Submission:
                 raise Conflict(str(exc)) from None
         with _locked():
             self._join(ticket)
+            if _priority(ticket) == OWNER_PRIORITY and not ticket.get("priority_inherited"):
+                check_owner_cap(exclude_task_id=ticket["task_id"], exclude_file=ticket["file"])
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
                 raise Conflict(_ID_SPENT)

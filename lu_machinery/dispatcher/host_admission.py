@@ -1238,7 +1238,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
-            gate=None, on_published=None, write_scope=None, keeps_line=False):
+            gate=None, on_published=None, write_scope=None, keeps_line=False, priority_fields=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1317,6 +1317,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     hold = dict(schema_version=2, task_id=task_id, agent=agent, run_nonce=nonce, status="spawning", pid=None,
                                 mode=mode, started_at=owner["admitted_at"], finished_at=None, admission_hold=owner,
                                 **(linkage or {}))
+                    if priority_fields:
+                        hold.update(priority_fields)
                     if write_scope is not None:
                         hold.update(repo=write_scope[0], owned_paths=write_scope[1])
                     if is_review:

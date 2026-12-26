@@ -132,9 +132,15 @@ def _task_observations(task: dict[str, Any]) -> dict[str, Any]:
         "schema_version", "finished_at", "returncode", "head_sha", "remote_head_sha",
         "push_state", "commits_ahead", "worktree_dirty_on_exit",
         "claude_account", "codex_account", "agy_account", "delivery_pr", "research_role",
-        "owner", "deputy",
+        "owner", "deputy", "priority",
     )
     result = {key: task[key] for key in fields if key in task}
+    if "priority" in result:
+        priority = panel_values.choice(result["priority"], {queue.OWNER_PRIORITY})
+        if priority is None:
+            result.pop("priority")
+        else:
+            result["priority"] = priority
     if type(task.get("change_audit_alert")) is bool:
         result["change_audit_alert"] = task["change_audit_alert"]
     if "agy_account" in result:
@@ -1555,6 +1561,8 @@ def _panel_task(
     })
     pr = row.get("delivery_pr")
     out["delivery_pr"] = pr if isinstance(pr, str) and re.fullmatch(r"#[1-9][0-9]{0,8}", pr) else None
+    if panel_values.choice(row.get("priority"), {queue.OWNER_PRIORITY}) == queue.OWNER_PRIORITY:
+        out["priority"] = queue.OWNER_PRIORITY
     return out
 
 
@@ -1589,7 +1597,7 @@ def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
         "task_id": panel_values.task_reference(row["task_id"]),
         "agent": panel_values.choice(row["agent"], panel_values.AGENTS, "unknown"),
         "model": panel_values.model(row["model"]),
-        "priority": row["priority"],
+        "priority": panel_values.choice(row["priority"], {queue.OWNER_PRIORITY, "review", "ordinary", "prepared"}, "ordinary"),
         **panel_values.scalars(row, numbers=("position", "tries"), flags=("waiter_alive", "cancelling"), times=("queued_at",)),
         "age_s": panel_values.observation_age_s(row["queued_at"]),
         "limits": [limit for limit in row["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)],  # codes, never free text
