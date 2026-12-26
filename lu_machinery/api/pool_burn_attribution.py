@@ -54,8 +54,6 @@ PRIVATE_TASK = "private task"
 
 _ACTIVE = frozenset({"running", "spawning"})
 _CONSUMER_WINDOW = timedelta(seconds=WINDOWS["1h"])
-# Over a day of samples, far more than the longest window needs.
-_HISTORY_TAIL_BYTES = 1024 * 1024
 # A running record this far past its own deadline belongs to a process that died without settling.
 _DEADLINE_SLACK_S, _DEFAULT_DEADLINE_S = 900.0, 86400.0
 # Session files grow to hundreds of megabytes. One pass over all of them reads at most this much; the next continues.
@@ -68,26 +66,6 @@ _LOG = logging.getLogger(__name__)
 
 
 # --- burn ---------------------------------------------------------------------------------------------
-
-
-def recent_samples(path: Path) -> list[dict[str, Any]]:
-    """The newest quota-history samples; the append-only file is never read whole."""
-    try:
-        with path.open("rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, size - _HISTORY_TAIL_BYTES))
-            lines = handle.read().split(b"\n")
-    except OSError:
-        return []
-    samples = []
-    for line in lines[1:] if size > _HISTORY_TAIL_BYTES else lines:
-        try:
-            sample = quota_history._validate(json_depth.loads(line, max_depth=8))
-        except (TypeError, ValueError, RecursionError):
-            continue
-        if sample is not None:
-            samples.append(sample)
-    return samples
 
 
 _Point = tuple[datetime, float, datetime | None]
@@ -565,7 +543,11 @@ def collect(
     """Burn and consumers of every pool the routing budget lists. One failed half leaves the other readable."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     pools = [pool for pool in panel_values.mapping(budget.get("pools")) if pool in POOL_HISTORY_SLOT]
-    samples = recent_samples(history_path or quota_history.default_path())
+    try:  # a window's baseline lies at most one and a half windows before a reading that is itself minutes old
+        samples = quota_history.load_since(history_path or quota_history.default_path(),
+                                           now - timedelta(seconds=2 * max(WINDOWS.values())))
+    except OSError:
+        samples = []
     result = pool_readings(budget, samples, pools, now=now)
     consumer_start = now - _CONSUMER_WINDOW
     burn_windows: dict[str, tuple[datetime, datetime]] = {}

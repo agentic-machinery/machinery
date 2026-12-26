@@ -815,7 +815,9 @@ def tick(
     watch_cfg = (config or {}).get("account_watch")
     enabled = isinstance(watch_cfg, Mapping) and watch_cfg.get("enabled") is True and config is not None
     budget = fetch_cached_budget(base_url) if budget is None else budget
-    samples, _ = quota_history.load(history_path or quota_history.default_path())
+    # The forecast's burn is the only reader of the samples. One hour more than it needs, for overlapping collections.
+    samples = quota_history.load_since(history_path or quota_history.default_path(),
+                                       now - dt.timedelta(hours=TRAILING_BURN_HOURS + 1.0))
     report: dict[str, Any] = {
         "evaluated_at": _utc(now), "enabled": enabled, "dry_run": dry_run, "snapshot_error": None, "pools": {},
         "credit_pools": {p: dict(zip(("auto_drain_allowed", "reason"), credit_pool_auto_drain_allowed(p, config), strict=True))

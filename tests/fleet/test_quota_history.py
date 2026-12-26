@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -393,6 +394,55 @@ def test_load_rejects_malformed_and_foreign_lines(tmp_path: Path) -> None:
     samples, malformed = qh.load(path)
     assert len(samples) == 1 and malformed == len(bad)
     assert qh.load(tmp_path / "missing.jsonl") == ([], 0)
+
+
+def _history(path: Path, step_s: int, count: int, *, damaged: Callable[[int], bool] = lambda _index: False) -> Path:
+    """``count`` codex samples ``step_s`` apart, the last one at NOW; a damaged line keeps its length."""
+    lines = []
+    for index in range(count):
+        at = qh._utc((NOW - dt.timedelta(seconds=step_s * (count - 1 - index))).isoformat())
+        line = json.dumps(_sample("codex", at, 40.0, None, at))
+        lines.append("x" * len(line) if damaged(index) else line)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("step_s", "count", "damaged"),
+    [
+        pytest.param(600, 5, lambda _index: False, id="file-smaller-than-the-first-read"),
+        pytest.param(600, 400, lambda _index: False, id="first-read-covers-the-time"),
+        pytest.param(10, 1500, lambda _index: False, id="dense-samples"),
+        pytest.param(10, 1500, lambda index: index > 700, id="damaged-tail"),
+    ],
+)
+def test_load_since_never_misses_a_sample_of_the_asked_time(
+    tmp_path: Path, monkeypatch, step_s: int, count: int, damaged: Callable[[int], bool]
+) -> None:
+    """Fault: a tail bounded by bytes alone is shorter than the asked time, so the forecast loses its older readings."""
+    monkeypatch.setattr(qh, "_TAIL_BYTES", 10_000)
+    path = _history(tmp_path / "h.jsonl", step_s, count, damaged=damaged)
+    since = NOW - dt.timedelta(hours=3)
+    everything = qh.load(path)[0]
+    samples = qh.load_since(path, since)
+    needed = [sample for sample in everything if dt.datetime.fromisoformat(sample["observed_at"]) >= since]
+    assert needed and samples[-len(needed):] == needed
+    assert samples == everything[-len(samples):]  # nothing invented from the cut first line, nothing out of order
+
+
+def test_load_since_stops_reading_once_the_time_is_covered(tmp_path: Path) -> None:
+    """Fault: the reader parses the whole append-only history, so each run costs more as the file grows."""
+    path = _history(tmp_path / "h.jsonl", 600, 12_000)
+    assert path.stat().st_size > 2 * qh._TAIL_BYTES
+    samples = qh.load_since(path, NOW - dt.timedelta(hours=7))
+    assert 0 < len(samples) < 6_000
+
+
+def test_load_since_treats_only_a_missing_file_as_an_empty_history(tmp_path: Path) -> None:
+    """Fault: an unreadable history passes for an empty one, and the watch forecasts without any burn."""
+    assert qh.load_since(tmp_path / "missing.jsonl", NOW) == []
+    with pytest.raises(IsADirectoryError):
+        qh.load_since(tmp_path, NOW)
 
 
 def test_unicode_line_separators_and_invalid_utf8_never_split_or_admit_a_record(tmp_path: Path) -> None:
