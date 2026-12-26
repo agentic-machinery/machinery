@@ -1249,6 +1249,14 @@ class SnapshotCollector:
             if spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial":
                 # One repository's failed read: every row states its own gap, so the view is stored with its real age.
                 unavailable = False
+            if status_code >= 500 or (
+                unavailable and spec.key != "coordinators:public" and self.writer.has_good_snapshot(spec.key)
+            ):
+                stated = parsed if isinstance(parsed, dict) else {}
+                logger.warning(
+                    "snapshot collector threw a collection away: key=%s status=%s reason=%.240r",
+                    spec.key, status_code, stated.get("detail") or stated.get("reason"),
+                )
             if status_code >= 500:
                 telemetry_unavailable = (
                     status_code == 503 and _event_window(spec.key) and parsed == {"detail": "telemetry_unavailable"}

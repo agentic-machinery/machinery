@@ -1976,6 +1976,32 @@ def test_new_private_reading_revokes_every_stored_public_view_before_rebuild(
         collector.close()
 
 
+@pytest.mark.parametrize(("status", "body", "reason"), [
+    (502, b'{"detail":"response exceeds sanitization limit"}', "response exceeds sanitization limit"),
+    (200, b'{"availability":"unavailable","reason":"workflow_dir_missing"}', "workflow_dir_missing"),
+])
+def test_a_collection_thrown_away_names_its_job_and_reason_in_the_journal(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, status: int, body: bytes, reason: str,
+) -> None:
+    """The page list stood still for an hour while the journal showed no fault (#3731)."""
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    answers = [(200, b'{"availability":"ok"}'), (status, body)]
+
+    async def render(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        code, content = answers.pop(0)
+        return code, {"content-type": "application/json"}, content
+
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=(spec,), job_runner=render, include_metrics=False)
+    try:
+        assert asyncio.run(collector.collect_one(spec))
+        assert not caplog.records
+        assert not asyncio.run(collector.collect_one(spec))
+    finally:
+        collector.close()
+    [line] = [record.getMessage() for record in caplog.records if record.name == snapshot_collector.__name__]
+    assert spec.key in line and reason in line
+
+
 @pytest.mark.parametrize("failure", ["missing", "unreadable", "missing_row", "wrong_slug", "changed_during_render"])
 def test_failed_or_changed_reading_cannot_replace_the_last_good_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
