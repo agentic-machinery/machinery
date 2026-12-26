@@ -21,8 +21,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery import regular_prompts as calendar
-from lu_machinery.api import page_history
-from lu_machinery.api.journal_router import owner_waits_reading
+from lu_machinery.api import page_history, subscriptions
+from lu_machinery.api.journal_router import _is_private_repo, owner_waits_reading
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import cache_get_or_compute, ctx_scoped_ttl_key
@@ -37,9 +37,9 @@ SURPRISE = "surprise-me"
 MAX_RUNS = 20  # not-a-parameter: the newest runs of a prompt in one answer; ``older_runs`` counts the rest
 CACHE_S = 30.0  # not-a-parameter: agreed age of one answer (#3729, point 8)
 MAX_BYTES = 256 * 1024  # not-a-parameter: structural bound of the answer, which is refused and never cut off silently
-# The names of accounts, also in a sentence: "claude:b", "account b", "b-sub".
-_ACCOUNT = re.compile(r"\b(?:claude|codex|agy|gemini|antigravity|grok)(?::[a-z0-9_]+)+|\baccounts? (?:[a-z]|kk|szb|(?:b-)?sub)\b|\bb-sub\b", re.I)
-_TASK = re.compile(r"(?<![\w-])(?:cto|prompt)-[a-z0-9-]*\d[a-z0-9-]*", re.I)  # one the calendar does not know, like a helper
+# Tasks the calendar does not know, like helpers, and accounts named in words.
+_TASK = re.compile(r"(?<![\w-])(?:(?:cto|prompt)-[a-z0-9-]*\d[a-z0-9-]*|child-[0-9a-f]+)", re.I)
+_ACCOUNT = re.compile(r"\baccounts? (?:[a-z]|kk|szb|(?:b-)?sub)\b|\bb-sub\b", re.I)
 # The meter's name for a pool of the dispatcher, where the two differ.
 _SLOTS = {"gemini": "antigravity", "gemini:b": "agy:gemini:b",  # not-a-parameter: fixed names of two of our own records
           "agy_claude": "agy:claude_gpt", "agy_claude:b": "agy:claude_gpt:b"}  # not-a-parameter: as above
@@ -62,28 +62,29 @@ def _readings(row: Mapping[str, Any]) -> tuple[str, str, str]:
 
 
 def _compare_weeks(found: Mapping[str, Mapping[str, Mapping[str, Any]]], now: datetime) -> None:
-    """Whether the allowance of each run was renewed while it ran, from the hourly readings before and after it.
-
-    The balance alone cannot tell. An answer never changes, so each run is asked once."""
-    asked = {key for rows in found.values() for row in rows.values() if all(key := _readings(row)) and key not in _ONE_WEEK}
-    if not asked:
-        return
+    """Whether each run began and ended in one weekly allowance, by the hourly readings; only recent answers are asked again."""
+    asked = {key for rows in found.values() for row in rows.values() if all(key := _readings(row))
+             and (key not in _ONE_WEEK or now - calendar.moment(key[2]) <= _NO_SAMPLES)}
     try:
-        samples = quota_history.load_since(quota_history.default_path(), min(calendar.moment(key[1]) for key in asked) - _NO_SAMPLES)
+        samples = quota_history.load_since(quota_history.default_path(), min(calendar.moment(key[1]) for key in asked) - _NO_SAMPLES) if asked else []
     except OSError:
         return
+    plans = subscriptions.read_drain_plans()
     for key in asked:
         pool, start, finish = key
-        known = [row for row in samples if row["slot"] == _SLOTS.get(pool, pool) and row["window"] == "weekly" and row["status"] == "known"]
+        slot = _SLOTS.get(pool, pool)
+        known = sorted((row for row in samples if row["slot"] == slot and row["window"] == "weekly" and row["status"] == "known"),
+                       key=lambda row: str(row["source_observed_at"]))
         before = [at for at, row in enumerate(known) if row["resets_at"] and row["source_observed_at"] <= start]
         after = [at for at, row in enumerate(known) if row["resets_at"] and row["source_observed_at"] >= finish]
-        if before and after:
-            span = known[before[-1]:after[0] + 1]
-            ends = [calendar.moment(row["resets_at"]) for row in (span[0], span[-1])]
-            _ONE_WEEK[key] = abs(ends[1] - ends[0]) <= _JITTER and all(
-                later["used_percent"] > one["used_percent"] - 1 for one, later in pairwise(span))
-        elif now - calendar.moment(finish) > _NO_SAMPLES:
-            _ONE_WEEK[key] = False
+        span = known[before[-1]:after[0] + 1] if before and after else []
+        name = subscriptions.POOL_IDS["AGY Gemini"] if slot == "antigravity" else slot
+        early = (plan.get("reset_at") if (plan := plans[name]) else "") if name in plans else None  # noted by the operator; "" is unreadable
+        _ONE_WEEK[key] = bool(span) and (
+            abs(calendar.moment(span[-1]["resets_at"]) - calendar.moment(span[0]["resets_at"])) <= _JITTER
+            and all(later["used_percent"] >= one["used_percent"] for one, later in pairwise(span))
+            and early != "" and not (early and calendar.moment(span[0]["source_observed_at"]) <= calendar.moment(str(early))
+                     <= calendar.moment(span[-1]["source_observed_at"])))
 
 
 def _cost(document: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -92,8 +93,7 @@ def _cost(document: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> list[di
     Not known without both readings, or unless both are proven to be of the same weekly allowance."""
     costs = []
     for row in rows:
-        allowance = row.get("allowance") or {}
-        start, finish = ((allowance.get(side) or {}).get("remaining_pct") for side in ("start", "finish"))
+        start, finish = (((row.get("allowance") or {}).get(side) or {}).get("remaining_pct") for side in ("start", "finish"))
         lost = None if start is None or finish is None or not _ONE_WEEK.get(_readings(row)) else round((start - finish) * 10, 6)
         costs.append({"models": _names(document, [row.get("model")]),
                       "at_most_points": math.ceil(lost) / 10 if lost is not None and lost >= 0 else None})
@@ -110,12 +110,12 @@ def _run(document: Mapping[str, Any], prompt: Mapping[str, Any], key: str, note:
     last = [row for row in rows if row is rows[-1] or str(row.get("finished_at") or "") > str(rows[-1].get("started_at") or "")]
     well = any(calendar.ended_well(prompt, row.get("status")) for row in last)
     # A note is about the tries that had ended when it was written; a later try makes all of it old.
-    ended = [calendar.moment(end) for end in ends if end]
-    current = bool(note.get("written_at")) and not running and all(calendar.moment(note["written_at"]) >= end for end in ended)
+    current = bool(note.get("written_at")) and not running and all(
+        calendar.moment(note["written_at"]) >= calendar.moment(end) for end in ends if end)
     status = "running" if running else (note.get("status") if current else None) or (
         None if not rows else "finished" if well else "did_not_finish")
     return {
-        "run": key, "day": note.get("day") or str(rows[0].get("started_at") or key)[:10] if rows else note.get("day"),
+        "run": key, "day": str(rows[-1].get("started_at") or note.get("day") or key)[:10] if rows else note.get("day"),
         "status": status, "why": _ENDS.get(str(rows[-1].get("status"))) if rows and status == "did_not_finish" else None,
         "models": _names(document, [row.get("model") for row in rows if row.get("model")] or note.get("models", [])),
         "started_at": rows[-1].get("started_at") if rows else None, "finished_at": max(ends) if rows and all(ends) else None,
@@ -127,12 +127,12 @@ def _run(document: Mapping[str, Any], prompt: Mapping[str, Any], key: str, note:
 
 def _runs(document: Mapping[str, Any], prompt: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The runs that began, newest first. A note alone counts once it names a task or a result."""
-    notes = {note["run"]: note for note in prompt.get("runs", ()) if note.get("tasks") or note.get("written_at")}
+    notes = {note["run"]: note for note in prompt.get("runs", ())}
     by_run: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows.values():
         by_run.setdefault(row["run"], []).append(row)
-    every = {note["run"]: note for note in prompt.get("runs", ())}
-    runs = [_run(document, prompt, key, every.get(key, {}), by_run.get(key, [])) for key in {*notes, *by_run}]
+    began = {*by_run, *(key for key, note in notes.items() if note.get("tasks") or note.get("written_at"))}
+    runs = [_run(document, prompt, key, notes.get(key, {}), by_run.get(key, [])) for key in began]
     return sorted(runs, key=lambda run: (run["status"] == "running", str(run["started_at"] or run["day"])), reverse=True)
 
 
@@ -177,8 +177,9 @@ def _surprises(document: Mapping[str, Any], prompt: Mapping[str, Any], rows: Map
         note = notes.get(run["run"], {})
         private, reported = note.get("private") is True, run["written"]
         shown.append({
-            "reported": reported, "title": note.get("title") if reported and not private else None, "lang": note.get("lang", "en"), "day": run["day"], "models": run["models"],
-            "project": None if private else note.get("project"), "private": private, "status": run["status"], "verdict": note.get("verdict") if reported else None,
+            "reported": reported, "title": note.get("title") if reported and not private else None, "lang": note.get("lang", "en"),
+            **{name: run[name] for name in ("day", "models", "status")}, "private": private,
+            "project": None if private else note.get("project"), "verdict": note.get("verdict") if reported else None,
             "link": note.get("link") if links and reported and not private and str(note.get("link")).startswith("https://") else None})
     ordered = [notes.get(entry["run"], {}) for entry in document["list"] if entry["prompt"] == prompt["id"] and entry["task"] not in (rows or {})]
     return {"readable": rows is not None, "shown": shown, "ordered": {
@@ -188,10 +189,6 @@ def _surprises(document: Mapping[str, Any], prompt: Mapping[str, Any], rows: Map
 
 def _waits(document: Mapping[str, Any], reading: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     """The owner's open decisions that block a ticket of the prompts; None when the list could not be read."""
-    try:
-        load_fleet_repos()  # without it the reading has no ticket numbers, and "none" would be a guess
-    except FleetRepoError:
-        return None
     if reading.get("availability") != "available":
         return None
     tickets = {prompt["issue"] for prompt in document["prompts"] if prompt.get("issue")}
@@ -231,18 +228,28 @@ def _names_to_hide(document: Mapping[str, Any], found: Mapping[str, Mapping[str,
     """What a sentence written by hand may not show, and the words that stand there instead."""
     try:
         servers = placement.PlacementConfiguration.load().servers
-    except placement.PlacementError as exc:  # without the names nobody can tell whether a text has one
-        raise calendar.CalendarError("server_names_unreadable") from exc
+        repos = [repo for repo in load_fleet_repos().values() if _is_private_repo(repo)]
+    except (placement.PlacementError, FleetRepoError) as exc:  # without the names nobody can tell whether a text has one
+        raise calendar.CalendarError("names_unreadable") from exc
     notes = [note for prompt in document["prompts"] for note in prompt.get("runs", ())]
-    names = {str(note[key]): "a private project" for note in notes if note.get("private") is True for key in ("project", "title") if note.get(key)}
-    names |= {str(note["link"]).partition("://")[2] or str(note["link"]): "a link" for note in notes if note.get("link")}
-    names |= dict.fromkeys([*(task for note in notes for task in note.get("tasks", ())), *(task for rows in found.values() for task in rows),
-                            *(entry["task"] for entry in document["list"])], "a run")
-    hosts = {socket.gethostname(), *servers, *(entry.host_key_alias for entry in servers.values())} - {""}
+    private = {str(note[key]) for note in notes if note.get("private") is True for key in ("project", "title") if note.get(key)}
+    for repo in repos:
+        private |= {repo.key, repo.local_name, *(part for slug in (repo.github, repo.alternate_github or "") for part in (slug, slug.partition("/")[2]))}
+    tasks = {*(task for note in notes for task in note.get("tasks", ())), *(task for rows in found.values() for task in rows),
+             *(entry["task"] for entry in document["list"])}
+    names = {**dict.fromkeys((name for name in (*subscriptions.POOL_IDS, *subscriptions.POOL_IDS.values(), *_SLOTS, *_SLOTS.values())
+                              if re.search(r"[ :_]", name)), "an account"),
+             **dict.fromkeys([socket.gethostname(), *servers, *(entry.host_key_alias for entry in servers.values())], "a server"),
+             **dict.fromkeys(tasks, "a run"), **dict.fromkeys(private, "a private project"),
+             **{str(note["link"]).rpartition("://")[2]: "a link" for note in notes if note.get("link")}}
     return [(re.compile(r"https?://\S+", re.I), "a link"),
-            *((re.compile(re.escape(name), re.I), instead) for name, instead in sorted(names.items(), key=lambda item: -len(item[0]))),
-            *((re.compile(rf"(?<![\w-]){re.escape(host)}(?![\w-])", re.I), "a server") for host in sorted(hosts, key=len, reverse=True)),
+            *((_spelled(name), instead) for name, instead in sorted(names.items(), key=lambda item: -len(item[0])) if name),
             (_TASK, "a run"), (_ACCOUNT, "an account")]
+
+
+def _spelled(name: str) -> re.Pattern[str]:
+    """A name in every spelling: "claude:b" is also "Claude b" and "claude_b", but no part of a longer word."""
+    return re.compile(r"(?<![^\W_])" + r"[-_ :]?".join(map(re.escape, re.split(r"[-_ :]+", name))) + r"(?![^\W_])", re.I)
 
 
 def _clean(value: Any, hidden: list[tuple[re.Pattern[str], str]]) -> Any:
