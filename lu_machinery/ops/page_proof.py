@@ -149,7 +149,7 @@ def readings(page, rec, runs, required):
         yield Step(page, "teacher_read", 1, "answer hash differs")
         return
     lines = [line for line in response.split("\n") if line.strip()]
-    answers = [json_depth.loads(line, max_depth=32) for line in lines]
+    answers = [json_depth.loads(line, max_depth=page_life._MAX_JSON_DEPTH) for line in lines]
     fp = rec["fingerprint"]
     before = rec.get("before_fingerprint", fp)
     if not canonical_model_id(rec.get("model")) or any(
@@ -319,12 +319,12 @@ def github(reader, cwd, env):
 
     def get(endpoint):
         result = reader(["gh", "api", "--method", "GET", f"repos/{SITE}/{endpoint}"],
-                        cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=10)
+                        cwd=cwd, env=env, text=True, capture_output=True, check=False, timeout=page_life._GIT_TIMEOUT_S)
         if result.returncode:
             if is_not_found_result(result):
                 return None
             raise OSError
-        return json_depth.loads(result.stdout, max_depth=64)
+        return json_depth.loads(result.stdout, max_depth=page_life._MAX_JSON_DEPTH)
 
     return get
 
@@ -337,7 +337,7 @@ def target(get, head, pages):
         data = get(f"contents/{path}?ref={head}")
         if data is None:
             return None
-        return json_depth.loads(base64.b64decode(data["content"]), max_depth=32)
+        return json_depth.loads(base64.b64decode(data["content"]), max_depth=page_life._MAX_JSON_DEPTH)
 
     for page in pages:
         yield from prove(page, read, get)
@@ -352,7 +352,7 @@ def comparison(get, base, head):
     if len(diff["files"]) >= 300:  # GitHub truncates the file list.
         paths = subprocess.check_output(
             ["git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", base, head, "--"],
-            cwd=product_root(), timeout=10, stderr=subprocess.DEVNULL,
+            cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
         ).decode().split("\0")
         return changed({"filename": path, "status": "modified"} for path in paths if path)
     return changed(diff["files"])
@@ -415,7 +415,7 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
 
             def read(path):
                 try:
-                    return json_depth.loads(store.read_regular_bytes(product_root() / path), max_depth=32)
+                    return json_depth.loads(store.read_regular_bytes(product_root() / path), max_depth=page_life._MAX_JSON_DEPTH)
                 except FileNotFoundError:
                     return None
 
