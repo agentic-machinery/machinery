@@ -1,0 +1,149 @@
+"""Owner-order digest through the CLI with an isolated journal and a captured outbox."""
+
+import json
+import subprocess
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from lu_machinery.control_plane import driver_tracker as tracker
+from tests.test_driver_tracker import _OrderFakeConn, _watch_item
+
+
+@pytest.fixture
+def outbox(monkeypatch, tmp_path):
+    conn = _OrderFakeConn(now=datetime(2026, 12, 26, 6, 30, tzinfo=UTC))
+    sent = []
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setenv(tracker.OWNER_MESSAGES_DIR_ENV, str(tmp_path))
+
+    def capture(cmd, *, input, **kwargs):
+        sent.append(input.decode())
+        return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
+
+    monkeypatch.setattr(tracker.subprocess, "run", capture)
+    return conn, sent
+
+
+def test_large_digest_never_fans_out_or_resends_in_the_evening(outbox, capsys):
+    conn, sent = outbox
+    for number in range(1, 5001):
+        _watch_item(conn, number, age=number)
+    for number in range(5001, 5101):
+        _watch_item(conn, number, kind="owner_wait")
+    _watch_item(conn, 1, age=1, target_utc=conn.now - timedelta(hours=1))
+    _watch_item(conn, 2, age=2, target_utc=conn.now - timedelta(hours=1))
+
+    args = ["owner-orders", "digest", "--publish", "--sender", "devops"]
+    assert tracker.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert len(sent) == 1
+    assert result["digest"]["messages"] == sent
+    lines = sent[0].splitlines()
+    assert len(lines) <= 25
+    assert "5000" in sent[0] and "100" in sent[0]
+    assert "lu-driver-state owner-orders list --all --json" in sent[0]
+    assert [line.split()[1] for line in lines if line[0].isdigit()] == [
+        "C-0002", "C-0001", *(f"C-{n}" for n in range(5000, 4992, -1))
+    ]
+    assert len(conn.journal) == 1 and len(conn.journal[0]["body"]) <= 2000
+
+    conn.now += timedelta(hours=12)
+    _watch_item(conn, 5101, age=0)
+    assert tracker.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["published"] is False
+    assert len(sent) == len(conn.journal) == 1
+
+
+def test_previous_digest_cutoff_distinguishes_new_and_newly_overdue(outbox):
+    conn, sent = outbox
+    _watch_item(conn, 1, age=10, target_utc=conn.now - timedelta(days=1))
+    _watch_item(conn, 2, age=9, target_utc=conn.now + timedelta(hours=1))
+    _watch_item(conn, 3, age=0, statement="Check every day")
+    tracker.owner_orders_digest(conn, publish=True)
+    conn.now += timedelta(days=1)
+    _watch_item(conn, 4, age=0)
+    tracker.owner_orders_digest(conn, publish=True)
+    assert len(sent) == 2
+    assert "1 new" in sent[1] and "2 newly overdue" in sent[1]
+    assert "3 overdue" in sent[1]
+
+
+@pytest.mark.parametrize(("hours", "renewed"), [(24, False), (12, True), (24, True)])
+def test_past_target_does_not_hide_expiry_of_previously_fresh_standing_proof(outbox, hours, renewed):
+    conn, sent = outbox
+    ident = _watch_item(conn, 1, statement="Check every day", target_utc=conn.now - timedelta(days=3))
+    conn.events.append({
+        "item_id": ident, "what": tracker.STANDING_CHECK_EVENT, "utc": conn.now,
+        "to_value": json.dumps({"check": "verify release", "period_hours": hours}),
+    })
+    tracker.record_evidence(conn, ident, "Checked", "gh run view 123", "success")
+    assert tracker.owner_orders_digest(conn, publish=True)["counts"]["unproven_total"] == 0
+    if renewed:
+        conn.now += timedelta(hours=1)
+        tracker.record_evidence(conn, ident, "Rechecked", "gh run view 124", "success")
+        if hours == 24:
+            conn.now += timedelta(days=1)
+    conn.now += timedelta(days=1)
+    tracker.owner_orders_digest(conn, publish=True)
+    assert "1 newly overdue" in sent[1]
+
+
+def test_interrupted_journal_write_recovers_daily_key_without_resending(outbox, monkeypatch):
+    conn, sent = outbox
+    capture = tracker.subprocess.run
+    append = tracker.add_journal
+
+    def interrupt(*args):
+        raise OSError("journal unavailable")
+
+    def keyed_send(cmd, *, input, **kwargs):
+        assert cmd[-1] == "owner-orders-digest-2026-12-26"
+        if sent:
+            assert input != sent[0].encode()
+            return subprocess.CompletedProcess(cmd, 3, b"", b"idempotency_key_reused_with_different_payload\n")
+        return capture(cmd, input=input, **kwargs)
+
+    monkeypatch.setattr(tracker.subprocess, "run", keyed_send)
+    monkeypatch.setattr(tracker, "add_journal", interrupt)
+    with pytest.raises(OSError, match="journal unavailable"):
+        tracker.owner_orders_digest(conn, publish=True)
+    assert len(sent) == 1 and not conn.journal
+    monkeypatch.setattr(tracker, "add_journal", append)
+    conn.now += timedelta(hours=12)
+    result = tracker.owner_orders_digest(conn, publish=True)
+    assert result["published"] is False
+    assert len(sent) == len(conn.journal) == 1
+    assert conn.journal[0]["body"] != result["digest"]["fleet_body"]
+    assert conn.journal[0]["occurred_at"].date() == conn.now.date()
+    assert tracker.owner_orders_digest(conn, publish=True)["journal_id"] == result["journal_id"]
+
+
+def test_legacy_slot_journal_prevents_replaying_a_partial_digest(outbox):
+    conn, sent = outbox
+    conn.journal.append({
+        "id": 1, "occurred_at": conn.now, "source_key": "owner-orders-digest:2026-12-26:morning",
+    })
+    conn.now += timedelta(hours=12)
+    tracker.owner_orders_digest(conn, publish=True)
+    assert sent == []
+    assert len(conn.journal) == 1
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_fleet_send_does_not_consume_the_day(outbox, monkeypatch, timeout):
+    conn, sent = outbox
+    capture = tracker.subprocess.run
+
+    def fail(cmd, **kwargs):
+        if timeout:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return subprocess.CompletedProcess(cmd, 3, b"", b"")
+
+    monkeypatch.setattr(tracker.subprocess, "run", fail)
+    with pytest.raises(ValueError, match="fleet_comms publish"):
+        tracker.owner_orders_digest(conn, publish=True)
+    assert not conn.journal
+    monkeypatch.setattr(tracker.subprocess, "run", capture)
+    tracker.owner_orders_digest(conn, publish=True)
+    assert len(sent) == len(conn.journal) == 1

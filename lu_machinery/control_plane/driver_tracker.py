@@ -15,7 +15,7 @@ import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -2091,6 +2091,7 @@ def owner_orders_list(
     as_of: datetime | None = None,
     owner_messages_dir: Path | None = None,
     scan_owner_messages: bool = True,
+    standing_proofs: dict[str, list[datetime]] | None = None,
 ) -> dict[str, Any]:
     """Return a grouped Monitor preview or every unproven item in chronological order."""
     from psycopg import IsolationLevel
@@ -2227,6 +2228,9 @@ def owner_orders_list(
                 dispositions["proven_standing_steps"] += 1
                 continue
             dispositions["red_standing_steps"] += 1
+            if standing_proofs is not None:
+                # Digest-only history, excluded from the list and Monitor payloads.
+                standing_proofs[ident] = [ev["utc"] for ev in qualifying]
             red_flags: list[str] = []
             if registered_sc is None:
                 red_flags.append("standing_check_unregistered")
@@ -2393,8 +2397,47 @@ def owner_orders_line(counts: Mapping[str, Any]) -> str:
     )
 
 
-def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = None) -> dict[str, Any]:
-    """Format the complete report as independently retryable ten-item messages."""
+def _digest_overdue(item: Mapping[str, Any]) -> bool:
+    return bool(item["overdue"] or item["category"] == "standing_step")
+
+
+def _digest_changes(
+    items: list[dict[str, Any]], since: datetime, standing_proofs: Mapping[str, list[datetime]],
+) -> str:
+    """Count current items that entered the list or crossed their first due date since the last snapshot."""
+    new = newly_overdue = 0
+    for item in items:
+        created = timestamp(item["created_utc"])
+        if item["category"] == "not_entered":
+            created += timedelta(hours=OWNER_ORDERS_NOT_ENTERED_GRACE_HOURS)
+        if created > since:
+            new += 1
+        if not _digest_overdue(item):
+            continue
+        was_proven = False
+        if item["category"] == "standing_step":
+            check = item["standing_check"] or {}
+            proofs = standing_proofs.get(item["id"])
+            if proofs is None:
+                proof = item["proof"]
+                proofs = [timestamp(proof["last_evidence_at"])] if proof["qualifying_count"] else []
+            last_proof = next((when for when in proofs if when <= since), None)
+            period = check.get("period_hours", OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS)
+            if (last_proof or created) + timedelta(hours=period) <= since:
+                continue
+            # Fresh proof excluded the step from the previous list even with a past target.
+            was_proven = last_proof is not None
+        if not was_proven and item["overdue"] and timestamp(item["target_utc"]) < since:
+            continue
+        newly_overdue += 1
+    return f"Since {_format_utc(since)[:16]}Z: {new} new, {newly_overdue} newly overdue."
+
+
+def format_owner_orders_digest(
+    report: Mapping[str, Any], *, slot: str | None = None, since: datetime | None = None,
+    standing_proofs: Mapping[str, list[datetime]] | None = None,
+) -> dict[str, Any]:
+    """Summarize the full list once, with overdue items first and oldest first within each group."""
     from lu_machinery.api.opsec_scan import scan_text
 
     as_of = str(report.get("as_of") or _format_utc(datetime.now(UTC)))
@@ -2408,14 +2451,23 @@ def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = 
     unproven_total = counts["unproven_total"]
     if len(items) != unproven_total:
         raise ValueError("digest needs the complete ungrouped owner-orders list (--all)")
-    red_steps = disp["red_standing_steps"]
+    overdue = sum(_digest_overdue(item) for item in items)
+    waits = counts["waiting"]
     headline = (
-        f"Owner orders {day} {slot}: {unproven_total} unproven "
-        f"({red_steps} overdue checks, {disp['not_entered_owner_messages']} not entered)"
+        f"Owner orders {day} {slot}: {unproven_total} unproven, {overdue} overdue "
+        f"({disp['red_standing_steps']} checks), {disp['not_entered_owner_messages']} not entered, "
+        f"{len(waits)} awaiting answers"
     )
     lines = []
+    if slot == "morning":
+        # Preserve the oldest reminder, but bound the list of unanswered questions too.
+        reminder = owner_orders_line({**counts, "waiting": waits[:3]})
+        lines.append(f"For the owner — {reminder}" + (" …" if len(waits) > 3 else ""))
+    lines.append(headline)
+    lines.append(_digest_changes(items, since, standing_proofs or {}) if since else "First digest — no previous snapshot.")
+    ranked = sorted(items, key=lambda item: (not _digest_overdue(item), timestamp(item["created_utc"]), item["id"]))
     public_keys = _public_repo_keys() or set()
-    for idx, item in enumerate(items, start=1):
+    for idx, item in enumerate(ranked[:OWNER_ORDERS_MAX_LINES], start=1):
         issues = item["issues"]
         issue = next((ref for ref in issues if ref.partition("#")[0] in public_keys), "")
         label = issue or ("private issue" if issues else item["category"].replace("_", " "))
@@ -2423,25 +2475,20 @@ def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = 
         if item["summary_withheld"] or _QUOTE_MARKS.intersection(summary) or scan_text(summary):
             summary = "Details withheld"
         flags = ", ".join(flag.replace("_", " ") for flag in item["red_flags"] if flag != "unproven_over_3d")
-        lines.append(f"{idx}. {item['id']} {item['created_utc'][:10]} {summary} [{label}{', ' + flags if flags else ''}]")
+        line = f"{idx}. {item['id']} {item['created_utc'][:10]} {summary} [{label}{', ' + flags if flags else ''}]"
+        lines.append(" ".join(line.splitlines()))
 
-    pages = list(batched(lines, OWNER_ORDERS_MAX_LINES, strict=False)) or [()]
-    messages = []
-    for page, chunk in enumerate(pages, 1):
-        header = f"{headline} · {page}/{len(pages)}"
-        if page == 1 and slot == "morning":
-            header = f"For the owner — {owner_orders_line(counts)}"
-        messages.append("\n".join((header, *chunk)))
-    fleet_body = "\n".join(messages)
+    lines.append("Full list: lu-driver-state owner-orders list --all --json")
+    fleet_body = "\n".join(lines)
     return {
         "day": day,
         "slot": slot,
-        "idempotency_key": f"owner-orders-digest-{day}-{slot}",
-        "source_key": f"owner-orders-digest:{day}:{slot}",
+        "idempotency_key": f"owner-orders-digest-{day}",
+        "source_key": f"owner-orders-digest:{day}",
         "journal_type": "escalation" if unproven_total > 0 else "note",
         "headline": headline,
         "fleet_body": fleet_body,
-        "messages": messages,
+        "messages": [fleet_body],
         "journal_body": fleet_body[:2000],
     }
 
@@ -2455,12 +2502,21 @@ def owner_orders_digest(
     min_age_days: float = 0,
     limit: int = OWNER_ORDERS_MAX_LINES,
 ) -> dict[str, Any]:
-    """Build and optionally publish the twice-daily Fleet Comms + journal digest."""
+    """Publish at most once per UTC day, including days with a legacy slot entry."""
     resolved_sender = sender if sender is not None else _default_digest_sender()
     if not resolved_sender or not resolved_sender.strip() or any(not ch.isprintable() for ch in resolved_sender):
         raise ValueError("--sender must be a non-empty printable seat name")
-    report = owner_orders_list(conn, min_age_days=min_age_days, limit=limit, include_all=True)
-    digest = format_owner_orders_digest(report, slot=slot)
+    standing_proofs: dict[str, list[datetime]] = {}
+    report = owner_orders_list(
+        conn, min_age_days=min_age_days, limit=limit, include_all=True, standing_proofs=standing_proofs,
+    )
+    previous = conn.execute(
+        "SELECT id, occurred_at FROM driver_state.journal_entries "
+        "WHERE project = 'fleet' AND source_key LIKE 'owner-orders-digest:%' "
+        "ORDER BY occurred_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    since = previous["occurred_at"].astimezone(UTC) if previous else None
+    digest = format_owner_orders_digest(report, slot=slot, since=since, standing_proofs=standing_proofs)
     result: dict[str, Any] = {
         "schema": "owner_orders_digest.v1",
         "published": False,
@@ -2470,23 +2526,11 @@ def owner_orders_digest(
     }
     if not publish:
         return result
+    if previous and since and since.date() == timestamp(report["as_of"]).date():
+        result["journal_id"] = previous["id"]
+        return result
 
-    # One journal entry per slot. Fleet deduplicates each unchanged page independently.
-    journal_args = argparse.Namespace(
-        occurred_at=None,
-        project="fleet",
-        type=digest["journal_type"],
-        headline=digest["headline"],
-        body=digest["journal_body"],
-        link=[],
-        author_seat=resolved_sender,
-        source_key=digest["source_key"],
-        source_item=None,
-        corrects=None,
-    )
-    with connect() as write_conn:
-        journal_id = add_journal(write_conn, journal_args)
-
+    # Fleet's daily key also covers overlapping runs. A failed send must not consume the day.
     lead_lane, lead_recipient = _lead_lane_and_recipient()
     cmd = [
         sys.executable,
@@ -2503,24 +2547,49 @@ def owner_orders_digest(
         "--kind",
         "report",
         "--idempotency-key",
+        digest["idempotency_key"],
     ]
-    for page, message in enumerate(digest["messages"], 1):
-        key = digest["idempotency_key"] if page == 1 else f"{digest['idempotency_key']}-{page}"
+    try:
         completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [*cmd, key],
-            input=message.encode("utf-8"),
+            cmd,
+            input=digest["fleet_body"].encode("utf-8"),
             capture_output=True,
             timeout=60,  # not-a-parameter: CLI egress safety cap
             check=False,
         )
-        if completed.returncode != 0:
-            diag = (completed.stderr or b"") + (completed.stdout or b"")
-            if completed.returncode == 3 and b"idempotency_key_reused_with_different_payload" in diag:
-                # A changed list shifts page boundaries. Never splice it onto an earlier delivery.
-                raise ValueError(f"digest changed within this slot on page {page}. Delivery incomplete")
-            raise ValueError(f"fleet_comms publish failed on page {page} with exit code {completed.returncode}")
+    except subprocess.TimeoutExpired:
+        raise ValueError("fleet_comms publish timed out") from None
+    # Fleet may have accepted the day's first body before an interrupted journal write.
+    recovered = (
+        completed.returncode == 3
+        and completed.stderr.strip() == b"idempotency_key_reused_with_different_payload"
+    )
+    if completed.returncode != 0 and not recovered:
+        raise ValueError(f"fleet_comms publish failed with exit code {completed.returncode}")
 
-    result["published"] = True
+    journal_args = argparse.Namespace(
+        occurred_at=timestamp(report["as_of"]),
+        project="fleet",
+        type=digest["journal_type"],
+        headline=digest["headline"],
+        body=digest["journal_body"],
+        link=[],
+        author_seat=resolved_sender,
+        source_key=digest["source_key"],
+        source_item=None,
+        corrects=None,
+    )
+    if recovered:
+        # The conflict proves delivery, but gives neither its body nor its snapshot time.
+        # Use the earliest possible cutoff so the next digest cannot miss intervening work.
+        journal_args.occurred_at = timestamp(f"{digest['day']}T00:00:00Z")
+        journal_args.headline = f"Owner orders {digest['day']}: earlier delivery recovered"
+        journal_args.body = "Fleet already accepted a different digest. Snapshot time unknown, using UTC day start."
+        result["recovered"] = True
+    with connect() as write_conn:
+        journal_id = add_journal(write_conn, journal_args)
+
+    result["published"] = not recovered
     result["journal_id"] = journal_id
     return result
 
@@ -2528,7 +2597,7 @@ def owner_orders_digest(
 def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
     group = subs.add_parser(
         "owner-orders",
-        help="List unproven owner orders/decisions, register standing checks, and publish twice-daily digests.",
+        help="List unproven owner orders/decisions, register standing checks, and publish daily digests.",
     )
     commands = group.add_subparsers(dest="owner_orders_verb", required=True)
 
@@ -2542,7 +2611,7 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
 
     listing = commands.add_parser(
         "list",
-        description="Rank unproven orders for Monitor. Use --all to see the full digest order.",
+        description="Rank unproven orders for Monitor. Use --all to see the full list oldest first.",
         epilog=epilog("list --json", "Print one owner_orders.v1 JSON object to stdout."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -2585,7 +2654,7 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
 
     digest = commands.add_parser(
         "digest",
-        description="Format or publish all unproven orders in ten-item messages and one journal entry.",
+        description="Summarize unproven orders in one message with up to ten items. Publish once per UTC day.",
         epilog=epilog("digest --publish --sender devops", "Print owner_orders_digest.v1 JSON (or text without --json)."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
