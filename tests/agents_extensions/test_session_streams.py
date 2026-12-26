@@ -33,6 +33,7 @@ from lu_machinery.session_streams.model import (
     HolderKind,
     LeaseHolder,
     SessionState,
+    StreamDigest,
     isoformat_z,
     parse_timestamp,
 )
@@ -593,6 +594,62 @@ def test_pinned_entries_precede_bounded_recent_tail(tmp_path: Path) -> None:
             idempotency_key="order-1",
             now=NOW + timedelta(seconds=20),
         )
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("limited_binds", [False, True])
+def test_digest_avoids_per_entry_ref_reads_without_reordering_refs(
+    tmp_path: Path, remote: bool, limited_binds: bool
+) -> None:
+    statements: list[str] = []
+
+    class TracedDatabase(SessionStreamDatabase):
+        def connect(self, *, read_only: bool = False, now: datetime | None = None) -> sqlite3.Connection:
+            connection = super().connect(read_only=read_only, now=now)
+            if read_only:
+                if limited_binds:
+                    connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6)
+                connection.set_trace_callback(statements.append)
+            return connection
+
+    store = SessionStreamStore(TracedDatabase(tmp_path / "digest.sqlite3"))
+    lease = _open(store)
+
+    def append(kind: EntryType, key: str, refs: tuple[EntryRef, ...] = ()):
+        return store.append_entry(lease, entry_type=kind, body=key, idempotency_key=key, refs=refs, now=NOW).entry
+
+    order = append(EntryType.BINDING_ORDER, "order", (EntryRef(kind="source", uri="urn:order"),))
+    target = EntryRef(kind="related", target_entry_id=order.entry_id)
+    required = (
+        append(EntryType.STATE, "state", (target,)),
+        append(EntryType.DECISION, "decision"),
+        append(EntryType.NEXT_ACTION, "action", (target,)),
+    )
+    pins = [order]
+    notes = []
+    for index in range(20):
+        uri = f"urn:note:{index}"
+        refs = (EntryRef(kind="source", uri=uri), target, EntryRef(kind="copy", uri=uri))
+        notes.append(append(EntryType.NOTE, f"note-{index}", refs if index % 2 else ()))
+        if limited_binds and index % 2:
+            pins.append(append(EntryType.NEGATIVE_CONSTRAINT, f"pin-{index}", (target,)))
+
+    # With a larger tail, two required entries also occur in the remote selection.
+    limit = 22 if limited_binds else 20
+    expected = StreamDigest(
+        stream_id=lease.stream_id,
+        limit=limit,
+        pinned=tuple(pins),
+        recent=(*required, *notes) if remote else (*required, *notes)[-limit:],
+        high_water_entry_id=max(pins[-1].entry_id, notes[-1].entry_id),
+    )
+    load = store.load_remote_digest if remote else store.load_digest
+    digest = load(lease.stream_id, limit=limit)
+    assert digest == expected
+    assert digest.digest_sha256 == expected.digest_sha256
+    reads = sum("entry_refs" in sql.lower() for sql in statements)
+    print(load.__name__, len(digest.entries), digest.digest_sha256, reads, len(statements))
+    assert reads <= 1
 
 
 def test_digest_uses_one_wal_snapshot_during_concurrent_pinned_append(tmp_path: Path) -> None:

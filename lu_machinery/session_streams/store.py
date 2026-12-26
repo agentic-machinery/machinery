@@ -13,6 +13,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import lru_cache
+from itertools import batched, chain
 from pathlib import Path
 from typing import Any
 
@@ -2012,13 +2013,7 @@ class SessionStreamStore:
                     (stream_id,),
                 ).fetchone()[0]
             )
-            return StreamDigest(
-                stream_id=stream_id,
-                limit=limit,
-                pinned=tuple(self._entry_from_row(connection, row) for row in pinned_rows),
-                recent=tuple(self._entry_from_row(connection, row) for row in recent_rows),
-                high_water_entry_id=high_water,
-            )
+            return self._digest_from_rows(connection, stream_id, limit, pinned_rows, recent_rows, high_water)
 
     def load_remote_digest(self, stream_id: str, *, limit: int) -> StreamDigest:
         """Load a bounded remote digest with latest state/decision/action entries."""
@@ -2064,11 +2059,34 @@ class SessionStreamStore:
                 (stream_id,),
             ).fetchone()[0]
         )
+        return self._digest_from_rows(connection, stream_id, limit, pinned_rows, recent, high_water)
+
+    def _digest_from_rows(
+        self,
+        connection: sqlite3.Connection,
+        stream_id: str,
+        limit: int,
+        pinned: Sequence[sqlite3.Row],
+        recent: Sequence[sqlite3.Row],
+        high_water: int,
+    ) -> StreamDigest:
+        # Pins are unbounded. Bound the ID payload and use one bind even on
+        # connections with a reduced SQLite variable limit.
+        entries: list[Entry] = []
+        for batch in batched(chain(pinned, recent), 512, strict=False):
+            refs: dict[int, list[sqlite3.Row]] = {}
+            for ref in connection.execute(
+                "SELECT entry_id, kind, target_entry_id, uri FROM entry_refs "
+                "WHERE entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id, ordinal",
+                (canonical_json([row["entry_id"] for row in batch]),),
+            ):
+                refs.setdefault(ref["entry_id"], []).append(ref)
+            entries.extend(self._entry_with_refs(row, refs.get(row["entry_id"], ())) for row in batch)
         return StreamDigest(
             stream_id=stream_id,
             limit=limit,
-            pinned=tuple(self._entry_from_row(connection, row) for row in pinned_rows),
-            recent=tuple(self._entry_from_row(connection, row) for row in recent),
+            pinned=tuple(entries[: len(pinned)]),
+            recent=tuple(entries[len(pinned) :]),
             high_water_entry_id=high_water,
         )
 
@@ -2669,16 +2687,21 @@ class SessionStreamStore:
 
     @staticmethod
     def _entry_from_row(connection: sqlite3.Connection, row: sqlite3.Row) -> Entry:
+        ref_rows = connection.execute(
+            "SELECT kind, target_entry_id, uri FROM entry_refs WHERE entry_id = ? ORDER BY ordinal",
+            (row["entry_id"],),
+        ).fetchall()
+        return SessionStreamStore._entry_with_refs(row, ref_rows)
+
+    @staticmethod
+    def _entry_with_refs(row: sqlite3.Row, ref_rows: Sequence[sqlite3.Row]) -> Entry:
         refs = tuple(
             EntryRef(
                 kind=str(ref["kind"]),
                 target_entry_id=int(ref["target_entry_id"]) if ref["target_entry_id"] is not None else None,
                 uri=str(ref["uri"]) if ref["uri"] is not None else None,
             )
-            for ref in connection.execute(
-                "SELECT kind, target_entry_id, uri FROM entry_refs WHERE entry_id = ? ORDER BY ordinal",
-                (row["entry_id"],),
-            ).fetchall()
+            for ref in ref_rows
         )
         return Entry(
             entry_id=int(row["entry_id"]),
