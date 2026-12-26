@@ -17,6 +17,8 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import yaml
+
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
 from lu_machinery.common import json_depth
@@ -33,12 +35,29 @@ from lu_machinery.telemetry import emit
 SITE = load_fleet_repos()["public"].github
 UNKNOWN = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, LookupError, TypeError, AttributeError)
 RECORD = "plans/teacher-reads/{kind}/{slug}.json"
+BEFORE_CHECK = "plans/teacher-reads/before-check.json"
 SOURCES = "site/src/data/source-checks/{kind}/{slug}.json"
+NEW_WORKFLOWS = frozenset({"a1", "bio", "hist"})
 # Lives and lessons with a "published" switch. The lesson site builds nothing from one that says false.
 SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/data/history/lessons/{}/lesson.json"}
 HIDDEN = "hidden, not checked"
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SHA = re.compile(r"[a-f0-9]{40}")
+FINGERPRINT = re.compile(r"sha256-(?:v2-)?b64:[\w-]{43}|[a-f0-9]{64}", re.ASCII)
+FRONTMATTER = re.compile(r"^\ufeff?---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
+# Same exercise-form normalization as learn-ukrainian's scripts/review/teacher_read.py (_exercise_forms).
+_UI_LANGUAGE = r"(?: isUkrainian=\{(?P<%s>true|false)\})?"
+_EXERCISE_RE = re.compile(
+    r"^<MarkTheWords client:only='react'" + _UI_LANGUAGE % "frozen_ui" + r">\n"
+    r"  <MarkTheWordsActivity(?P<words> instruction=\"(?P<instruction>[^\"\n]*)\" text=\"(?P<text>[^\"\n]*)\")"
+    r" correctWords=\{JSON\.parse\(`(?P<answers>[^`\n]*)`\)\} />\n</MarkTheWords>$"
+    r"|^<MarkTheWords client:only='react'" + _UI_LANGUAGE % "mark_ui" + r"(?P<mark> instruction=.*) />$"
+    r"|^<Unjumble client:only='react'(?P<order> .*?)" + _UI_LANGUAGE % "order_ui" + r" />$",
+    re.MULTILINE,
+)
+_FROZEN_IMPORT = "import { MarkTheWordsActivity } from '@site/src/components/MarkTheWords';\n"
+_LEADING_IMPORTS = re.compile(r"^(?:[ \t]*\n|import [^\n]+;\n)+")
+_FROZEN_IMPORT_LINE = re.compile(rf"(?m)^{re.escape(_FROZEN_IMPORT)}")
 # The lesson site's `source:order` prints these lines and nobody else does.
 ORDER_PAGE = re.compile(r"(?m)^## The page: (\S+)$")
 ORDER_SENTENCE = re.compile(r"(?m)^- \[([0-9a-f]{8})\] ")
@@ -451,12 +470,92 @@ def head_review(page, runs, get, path, pr, target_sha):
     return rows or [Step(page, step, 1, "no review run")]
 
 
-def prove(page, read, get, pr=None, target_sha=None):
+def _strip_frozen_import(mdx):
+    """Strip the unused MarkTheWordsActivity import at most once, only inside the leading import block."""
+    front = FRONTMATTER.match(mdx)
+    if not front:
+        return mdx
+    rest = mdx[front.end():]
+    imports = _LEADING_IMPORTS.match(rest)
+    if not imports:
+        return mdx
+    return mdx[:front.end()] + _FROZEN_IMPORT_LINE.sub("", imports.group(0), count=1) + rest[imports.end():]
+
+
+def exercise_form(mdx):
+    """Normalize repaired exercise forms so only learner words, answers and surrounding text remain."""
+    def one_form(match):
+        name = "Unjumble" if match["order"] is not None else "MarkTheWords"
+        props = match["mark"] or match["order"]
+        if match["words"] is not None:
+            props = f"{match['words']} answers={{JSON.parse(`{match['answers']}`)}}"
+        return f"<{name} client:only='react'{props} />"
+
+    return _EXERCISE_RE.sub(one_form, _strip_frozen_import(mdx))
+
+
+def mdx_published(text):
+    """True only when a docs page has valid mapping frontmatter that does not hide it."""
+    match = FRONTMATTER.match(text)
+    if not match:
+        return False
+    try:
+        data = yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
+        return False
+    return (
+        isinstance(data, dict)
+        and (data.get("draft") is None or data.get("draft") is False)
+        and (data.get("published") is None or data.get("published") is True)
+    )
+
+
+def doc_source(page, read):
+    found = [
+        (suffix, raw)
+        for suffix in (".md", ".mdx")
+        if (raw := read.raw(f"site/src/content/docs/{page}{suffix}")) is not None
+    ]
+    return found[0] if len(found) == 1 else (None, None)
+
+
+def form_only_repair(page, alias, read, base):
+    """Prove a pre-check docs page changed only in exercise form since the live deployment."""
+    waiting = base(BEFORE_CHECK)
+    if waiting is None:
+        return False
+    if not isinstance(waiting, dict):
+        raise ValueError
+    entry = waiting.get(page)
+    if not isinstance(entry, str) or not FINGERPRINT.fullmatch(entry):
+        return False
+    if base.raw(f"{page_life.WORKFLOW_DIR_REL}/{alias}.json") is not None:
+        return False
+    kind, slug = page.split("/")
+    if base.raw(RECORD.format(kind=kind, slug=slug)) is not None:
+        return False
+    base_suffix, base_raw = doc_source(page, base)
+    target_suffix, target_raw = doc_source(page, read)
+    if not base_suffix or base_suffix != target_suffix or base_raw is None or target_raw is None:
+        return False
+    before, after = base_raw.decode("utf-8"), target_raw.decode("utf-8")
+    return mdx_published(before) and exercise_form(before) == exercise_form(after)
+
+
+def prove(page, read, get, pr=None, target_sha=None, public=None):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
         alias = {"bio": "life", "hist": "history"}.get(kind, kind)
-        workflow = read(f"{page_life.WORKFLOW_DIR_REL}/{alias}.json")
+        workflow_path = f"{page_life.WORKFLOW_DIR_REL}/{alias}.json"
+        workflow = read(workflow_path)
+        base = public if public is not None else public_reader(get)
+        if read.raw(workflow_path) is None and kind not in NEW_WORKFLOWS and read.raw(RECORD.format(kind=kind, slug=slug)) is None:
+            step = "before_check"
+            if form_only_repair(page, alias, read, base):
+                yield Step(page, step, 0, "exercise form only")
+                return
+            step = "teacher_read"
         if not workflow and kind not in {"bio", "hist", "a2"}:
             yield Step(page, "workflow", 1, "no plan")
             return
@@ -476,17 +575,16 @@ def prove(page, read, get, pr=None, target_sha=None):
             return page_life._expand_template(required.get(sid, {}).get("path", default), kind=kind, slug=slug)
 
         rec = read(path(step, RECORD))
-        if not rec or rec.get("page") != page or not re.fullmatch(
-            r"sha256-(?:v2-)?b64:[\w-]{43}|[a-f0-9]{64}", rec.get("fingerprint", ""), re.ASCII
-        ):
+        fp = rec.get("fingerprint") if isinstance(rec, dict) else None
+        if not rec or rec.get("page") != page or not isinstance(fp, str) or not FINGERPRINT.fullmatch(fp):
             yield Step(page, step, 1, "page record or fingerprint")
             return
         published = None
         if kind in SWITCH:
             published = ((read(SWITCH[kind].format(slug)) or {}).get("whats_new") or {}).get("published")
-            public = page_life._parse_utc_ts(published)
+            public_at = page_life._parse_utc_ts(published)
             # The site refuses an announcement older than the steps that a page owes, so the day can be trusted.
-            if public and public.date().isoformat() < steps.get("teacher_reread", {}).get("required_since", ""):
+            if public_at and public_at.date().isoformat() < steps.get("teacher_reread", {}).get("required_since", ""):
                 del required["teacher_reread"]
         runs = Runs(batch_state_dir(), page)
         yield from readings(page, rec, runs, required)
@@ -502,10 +600,9 @@ def prove(page, read, get, pr=None, target_sha=None):
             needed = 1 if page_life._published_by(published, spec.get("one_checker_until")) else spec.get("min_checkers", page_life._DEFAULT_MIN_CHECKERS)
             sources = read(path(step, SOURCES))
 
-            base = contents(get, deployment(get))
             was_public = (base(SWITCH[kind].format(slug)) or {}).get("published") is True
-            public = (base(path(step, SOURCES)) or {}) if was_public else None
-            yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public)
+            public_sources = (base(path(step, SOURCES)) or {}) if was_public else None
+            yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public_sources)
         if "owner_read" in required:
             step = "owner_read"
             # Whether this lesson needs the owner is the site's rule. It refuses a missing record.
@@ -568,31 +665,63 @@ def hidden(page, read):
     try:
         # A course page at the same address stays readable, whatever the switch says.
         return kind in SWITCH and read(SWITCH[kind].format(slug))["published"] is False and all(
-            read(f"site/src/content/docs/{page}{suffix}") is None for suffix in (".md", ".mdx"))
+            read.raw(f"site/src/content/docs/{page}{suffix}") is None for suffix in (".md", ".mdx"))
     except UNKNOWN:
         return False
+
+
+class Reader:
+    """Read JSON or raw bytes from one commit or checkout, caching each path once."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._cache = {}
+
+    def raw(self, path):
+        if path not in self._cache:
+            self._cache[path] = self._raw(path)
+        return self._cache[path]
+
+    def __call__(self, path):
+        data = self.raw(path)
+        return None if data is None else json_depth.loads(data, max_depth=page_life._MAX_JSON_DEPTH)
 
 
 def contents(get, commit):
     if not SHA.fullmatch(commit):
         raise ValueError
 
-    def read(path):
+    def fetch(path):
         data = get(f"contents/{path}?ref={commit}")
         if data is None:
             return None
-        return json_depth.loads(base64.b64decode(data["content"]), max_depth=page_life._MAX_JSON_DEPTH)
+        if not isinstance(data, dict) or data.get("encoding") not in (None, "base64"):
+            raise ValueError
+        return base64.b64decode(data["content"])
 
-    return read
+    return Reader(fetch)
 
 
-def target(get, head, pages, pr=None):
+def public_reader(get):
+    reader = None
+
+    def fetch(path):
+        nonlocal reader
+        if reader is None:
+            reader = contents(get, deployment(get))
+        return reader.raw(path)
+
+    return Reader(fetch)
+
+
+def target(get, head, pages, pr=None, public=None):
     read = contents(get, head)
+    base = public if public is not None else public_reader(get)
     for page in pages:
         if hidden(page, read):
             yield Step(page, HIDDEN, 0, "")
         else:
-            yield from prove(page, read, get, pr, head)
+            yield from prove(page, read, get, pr, head, base)
 
 
 def comparison(get, base, head):
@@ -626,8 +755,10 @@ def publication(reader, cwd, env):
     refusals = []
     try:
         head = get("commits/main")["sha"]
-        for page in comparison(get, deployment(get), head):
-            rows = list(target(get, head, [page]))
+        base_sha = deployment(get)
+        public = contents(get, base_sha)
+        for page in comparison(get, base_sha, head):
+            rows = list(target(get, head, [page], public=public))
             if failed := next((row for row in rows if row.code), None):
                 refusals.append(str(failed))
                 continue
@@ -640,7 +771,8 @@ def publication(reader, cwd, env):
                     task = page_history.task_row(row.run, match_kind="page_proof", private=row.reason == "private run")
                     task["publication_proof"] = {"step": row.step, "head": head}
                     tasks.append(task)
-            page_history.add(batch_state_dir(), page, {"tasks": tasks})
+            if tasks:
+                page_history.add(batch_state_dir(), page, {"tasks": tasks})
         if head != get("commits/main")["sha"]:
             refusals.append("Page proof unknown because main moved")
     except UNKNOWN:
@@ -671,13 +803,13 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
             if not page_life.parse_page_ref(args.page) or args.page != args.page.strip():
                 parser.error("expected kind/slug")
 
-            def read(path):
+            def local(path):
                 try:
-                    return json_depth.loads(store.read_regular_bytes(product_root() / path), max_depth=page_life._MAX_JSON_DEPTH)
+                    return store.read_regular_bytes(product_root() / path)
                 except FileNotFoundError:
                     return None
 
-            rows = list(prove(args.page, read, get))
+            rows = list(prove(args.page, Reader(local), get))
         else:
             pr = get(f"pulls/{args.pr}")
             head = pr["head"]["sha"]
