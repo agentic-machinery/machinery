@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -227,6 +229,33 @@ def test_product_defaults_control_shards_guards_and_stack_names(
                 "--event-path", str(tmp_path / "absent-event.json"))
     assert size.returncode == 0, size.stderr
     assert json.loads(size.stdout.splitlines()[0])["status"] == "unknown"
+
+
+def test_pytest_build_cannot_install_unlocked_wheels_or_pollute_test_env() -> None:
+    """A missing hash, a source fallback or an unscoped install changes what the shard tests."""
+    steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]
+    project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    pins = set(project["dependency-groups"]["build"])
+    lock = tomllib.loads((REPO / "uv.lock").read_text(encoding="utf-8"))
+    expected = {
+        f"{package['name']}=={package['version']}": {wheel["hash"] for wheel in package["wheels"]}
+        for package in lock["package"]
+        if f"{package['name']}=={package['version']}" in pins
+    }
+    assert expected.keys() == pins
+    for job in ("pytest", "repository-invariants"):
+        build, = (step["run"] for step in steps[job]["steps"] if "build --sdist --wheel" in step.get("run", ""))
+        script = build.replace("\\\n", " ")
+        requirements = script.split("<<'REQUIREMENTS'\n", 1)[1].split("\nREQUIREMENTS\n", 1)[0]
+        rows = [shlex.split(line) for line in requirements.splitlines()]
+        assert len(rows) == len(pins)
+        for pin, digest in rows:
+            assert digest.startswith("--hash=") and digest.removeprefix("--hash=") in expected[pin]
+        assert {row[0] for row in rows} == pins
+        install, = (shlex.split(line) for line in script.splitlines() if "pip install" in line)
+        assert "--require-hashes" in install and "--only-binary=:all:" in install
+        assert install[install.index("--requirement") + 1] == "build-requirements.txt"
+        assert install[install.index("--python") + 1] == "build-venv/bin/python"
 
 
 def test_tracked_test_missing_from_all_manifest_sections_fails_ci(tmp_path: Path) -> None:
