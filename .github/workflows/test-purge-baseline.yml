@@ -15,9 +15,8 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        # Checkout failed before pytest on repetition 6, shard 1.
-        # Run only that missing part and one complete post-change comparison.
-        repetition: [6, 11]
+        # One full comparison after recalibrating the shard weights.
+        repetition: [12]
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
     with:
       baseline_run: ${{ matrix.repetition }}
