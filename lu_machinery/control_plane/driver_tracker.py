@@ -15,7 +15,7 @@ import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -63,46 +63,18 @@ OWNER_ORDERS_MAX_LINES = 10  # not-a-parameter: fixed ten-line digest contract (
 OWNER_ORDERS_OVERDUE_DAYS = 3.0  # not-a-parameter: three-day grace window from #3024 contract
 OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS = 24.0  # not-a-parameter: one-day repeating check period
 OWNER_ORDERS_NOT_ENTERED_GRACE_HOURS = 12.0  # not-a-parameter: half-day digest cycle cadence
-OWNER_ORDERS_MESSAGES_LOOKBACK_DAYS = 30  # not-a-parameter: monthly private message scan window
 OWNER_ORDERS_CHECK_MAX = 300  # not-a-parameter: CLI string validation bound
 OWNER_ORDERS_SUMMARY_MAX = 120  # not-a-parameter: one-line summary display width
 OWNER_MESSAGES_DIR_ENV = "LU_OWNER_MESSAGES_DIR"
-_ORDER_PLACEHOLDER_COMMANDS = frozenset({
-    "",
-    "-",
-    "assumed",
-    "chat",
-    "done",
-    "human",
-    "manual",
-    "n/a",
-    "na",
-    "none",
-    "note",
-    "ok",
-    "self",
-    "tbd",
-    "verbal",
-})
 _ORDER_PLACEHOLDER_EXCERPTS = frozenset({"", "-", "n/a", "na", "none", "tbd"})
-_MERGE_ONLY_COMMAND_RE = re.compile(
-    r"(?i)^(?:gh\s+pr\s+(?:view|merge|checks|status)\b|git\s+(?:merge|log|show|rev-parse|push)\b"
-    r"|(?:[^\s]*python[^\s]*\s+(?:-[A-Za-z]+\s+)*-m\s+)?lu_machinery\.(?:publish\s+pr-merge|hygiene\.merge_closeout)\b)"
-)
 _MERGE_ONLY_CLAIM_RE = re.compile(
     r"(?i)^(?:pr\s*#?\d+\s+)?merged(?:\s+(?:on\s+main|pr\b(?:\s*#?\d+)?|sha\b|at\b|as\b)\s*[0-9a-f]{0,40}|\s+[0-9a-f]{7,40})?\.?$"
 )
-_GH_GLOBAL_VALUE_FLAGS = frozenset({"-R", "--repo", "--hostname"})
-_GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
-_GH_MERGE_SUBCOMMANDS = frozenset({"view", "merge", "checks", "status", "list", "diff"})
-_GIT_MERGE_SUBCOMMANDS = frozenset({"merge", "log", "show", "rev-parse", "push", "status", "branch", "fetch"})
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_SHELL_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;)\s*")
-_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_OWNER_MSG_ID_RE = re.compile(r"(?<![\w-])MSG-[0-9]{8}-[0-9]{4}(?:-[0-9]+)?(?![\w-])")
 _OWNER_MSG_LINE_RE = re.compile(r"^([0-9]{2}:[0-9]{2})Z\s+(.*)$")
 _OWNER_MSG_FILE_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\.md$")
 _OWNER_MSG_DIRECTIVE_RE = re.compile(
-    r"(?i)(?:\b(?:must|always|never|from\s+now\s+on|make\s+sure|add\s+it\s+to|fixed\s+workflow|workflow\s+step|"
+    r"(?i)(?:\b(?:should|must|always|never|from\s+now\s+on|make\s+sure|add\s+it\s+to|fixed\s+workflow|workflow\s+step|"
     r"every\s+(?:page|lesson|bio|biography|deploy|cycle|morning|evening|day|week|pr)|"
     r"do\s+not|don't|stop\s+|start\s+|switch\s+to|use\s+only|keep\s+|leave\s+|hide\s+|show\s+|"
     r"fix\s+|build\s+|create\s+|implement\s+|check\s+|run\s+|require\s+|block\s+|enforce\s+|approve[d]?|standing)\b)"
@@ -123,12 +95,6 @@ _STANDING_STEP_RE = re.compile(
     r"|\b(?:periodic(?:ally)?|every\s+(?:cycle|morning|evening|day|week|deploy|deployment))\b[^\n.;]{0,60}\b(?:check|read|review|report|verify|audit|sweep|run)\b"
     r"|\b(?:check|read|review|report|verify|audit|sweep|run)\b[^\n.;]{0,60}\b(?:every\s+(?:cycle|morning|evening|day|week|deploy|deployment)|on\s+every\s+(?:page|deploy|pr|lesson|biography)|after\s+each\s+(?:content\s+)?deploy)\b"
     r")"
-)
-_STANDING_RULE_RE = re.compile(
-    r"(?i)(?:\bstanding\s+(?:order|rule|go|decision|policy)\b"
-    r"|\bnever\s+reopen"
-    r"|\breplaced\s+by\s+a\s+newer\s+order\b"
-    r"|\buntil\s+superseded\b)"
 )
 _PASSIVE_DECISION_DW_RE = re.compile(
     r"(?i)^(?:recorded(?:\s+for\s+handoff)?|absorbed\s+into\b.*|standing(?:\s+(?:order|rule|decision))?"
@@ -549,9 +515,10 @@ def record_evidence(
     command: str,
     excerpt: str,
 ) -> None:
+    excerpt = excerpt[:500]  # The stored excerpt must be enough to reproduce its digest.
     conn.execute(
         "INSERT INTO driver_state.evidence (item_id,claim,command,excerpt,excerpt_sha256) VALUES (%s,%s,%s,%s,%s)",
-        (ident, claim, command, excerpt[:500], hashlib.sha256(excerpt.encode()).hexdigest()),
+        (ident, claim, command, excerpt, hashlib.sha256(excerpt.encode()).hexdigest()),
     )
     record_event(conn, ident, "evidence", "", claim)
 
@@ -1622,78 +1589,75 @@ def _requires_order_issue_link(kind: Any, statement: str, done_when: str) -> boo
     return kind == "decision" and decision_requires_action(statement, done_when)
 
 
-def _is_merge_only_segment(segment: str) -> bool | None:
-    """Return True if segment is PR/git merge metadata only, None if shell boilerplate (cd/export/echo), else False."""
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        tokens = segment.split()
-    idx = 0
-    while idx < len(tokens) and (_ENV_ASSIGN_RE.match(tokens[idx]) or tokens[idx] == "env"):
-        idx += 1
-    if idx >= len(tokens):
-        return None
-    exe = Path(tokens[idx]).name.lower()
-    args = tokens[idx + 1 :]
-    if exe in {"cd", "export", "true", "set", "unset"}:
-        return None
-    if exe == "gh":
-        pos = 0
-        while pos < len(args) and args[pos].startswith("-"):
-            flag = args[pos]
-            pos += 2 if flag in _GH_GLOBAL_VALUE_FLAGS else 1
-        if pos >= len(args):
-            return True
-        sub = args[pos].lower()
-        if sub == "pr" and pos + 1 < len(args) and args[pos + 1].lower() in _GH_MERGE_SUBCOMMANDS:
-            return True
-        return sub == "api" and any("/pulls/" in tok.lower() or "/commits/" in tok.lower() for tok in args[pos + 1 :])
-    if exe == "git":
-        pos = 0
-        while pos < len(args) and args[pos].startswith("-"):
-            flag = args[pos]
-            pos += 2 if flag in _GIT_GLOBAL_VALUE_FLAGS else 1
-        if pos >= len(args):
-            return True
-        return args[pos].lower() in _GIT_MERGE_SUBCOMMANDS
-    if exe.startswith("python"):
-        for pos, tok in enumerate(args):
-            if tok == "-m" and pos + 1 < len(args):
-                mod = args[pos + 1]
-                rest = args[pos + 2 :]
-                if mod == "lu_machinery.hygiene.merge_closeout":
-                    return True
-                if mod == "lu_machinery.publish" and rest and rest[0] in {"pr-merge", "pr-view", "read"}:
-                    return True
-                break
+def qualifying_order_evidence(row: Mapping[str, Any]) -> bool:
+    """Check the stored receipt and its inspectable target without running recorded commands."""
+    command = str(row.get("command") or "")
+    excerpt = str(row.get("excerpt") or "")
+    if excerpt.strip().lower() in _ORDER_PLACEHOLDER_EXCERPTS or _MERGE_ONLY_CLAIM_RE.match(str(row.get("claim") or "").strip()):
         return False
+    if hashlib.sha256(excerpt.encode()).hexdigest() != row.get("excerpt_sha256"):
+        return False
+    # Accept a single observation, never shell wrappers, compound commands or a merge claim alone.
+    if re.search(r"[;|\n\r`$<>&]", command):
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    exe, *args = tokens
+    if Path(exe).name == "curl" and args and not any(ch.isspace() for ch in args[-1]):
+        try:
+            page = urlsplit(args[-1])
+            if page.hostname in {"github.com", "www.github.com", "api.github.com"} and re.search(
+                r"/(?:pulls?|commits?)/", unquote(page.path), re.IGNORECASE
+            ):
+                return False
+            return bool(page.scheme in {"http", "https"} and page.hostname and all(
+                re.fullmatch(r"-[fsSLi]+|--(?:fail|silent|show-error|location)", flag) for flag in args[:-1]
+            ))
+        except ValueError:
+            return False
+    if Path(exe).name == "gh":
+        if args and args[0] in {"-R", "--repo"}:
+            args = args[2:]
+        if args[:2] != ["run", "view"] or len(args) < 3 or not re.fullmatch(r"[1-9][0-9]*", args[2]):
+            return False
+        options = iter(args[3:])
+        for flag in options:
+            if flag == "--log":
+                continue
+            if flag not in {"-R", "--repo", "--json", "--jq", "-q"} or next(options, "-").startswith("-"):
+                return False
+        return True
+    if Path(exe).name == "sha256sum" and len(args) == 1 and not args[0].startswith("-"):
+        return bool(re.fullmatch(r"[a-f0-9]{64} [ *]" + re.escape(args[0]), excerpt.strip()))
     return False
 
 
-def _is_merge_only_command(command: str) -> bool:
-    if _MERGE_ONLY_COMMAND_RE.match(command):
+def _owner_work(row: Mapping[str, Any], lead_lane: str) -> bool:
+    """Include lead work by default. Bookkeeping needs explicit attribution."""
+    kind = row["kind"]
+    if kind == "owner_wait":
+        return False
+    if kind in {"operator_order", "standing_order"}:
         return True
-    segments = [seg.strip() for seg in _SHELL_SEGMENT_SPLIT_RE.split(command) if seg.strip()]
-    verdicts = [v for seg in segments if (v := _is_merge_only_segment(seg)) is not None]
-    return bool(verdicts) and all(verdicts)
-
-
-def qualifying_order_evidence(row: Mapping[str, Any]) -> bool:
-    """Return True only when an evidence row records observed working proof (not a merged PR alone)."""
-    command = " ".join(str(row.get("command") or "").strip().split())
-    excerpt = " ".join(str(row.get("excerpt") or "").strip().split())
-    claim = " ".join(str(row.get("claim") or "").strip().split())
-    digest = str(row.get("excerpt_sha256") or "").strip()
-    if command.lower() in _ORDER_PLACEHOLDER_COMMANDS or len(command) < 3:
+    statement = row.get("statement") or ""
+    source = row.get("source_ref") or ""
+    # A handoff can inventory many still-unentered IDs. Only its source assigns work.
+    if kind == "handoff_note":
+        return bool(_OWNER_MSG_ID_RE.search(source) or re.search(r"(?i)\b(?:operator|owner|user)\b", source))
+    if _OWNER_MSG_ID_RE.search(source) or _OWNER_MSG_ID_RE.search(statement):
+        return True
+    if row["lane"] != lead_lane:
         return False
-    if excerpt.lower() in _ORDER_PLACEHOLDER_EXCERPTS:
+    if re.search(r"(?i)\b(?:operator|owner|user)\b", source) or re.match(r"(?i)^(?:operator|owner|user)\b", statement):
+        return True
+    # The CTO learning ledger uses ML- commitments for internal process corrections.
+    if kind == "commitment" and (row.get("alias") or "").startswith("ML-"):
         return False
-    if not _SHA256_RE.fullmatch(digest):
-        return False
-    # A merged PR or commit SHA alone does not prove the order works in production/live behavior.
-    if _is_merge_only_command(command) or _MERGE_ONLY_CLAIM_RE.match(claim):
-        return False
-    return bool(re.search(r"[A-Za-z0-9_./:-]{3,}", command))
+    return kind != "inflight" and not _ROUTING_CARD_RE.match(statement.strip())
 
 
 def parse_standing_check_event(event: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1720,15 +1684,15 @@ def parse_standing_check_event(event: Mapping[str, Any]) -> dict[str, Any] | Non
 
 def _require_order_close_proof(conn: psycopg.Connection[DictRow], ident: str) -> None:
     row = conn.execute(
-        "SELECT kind, statement, done_when FROM driver_state.item WHERE id=%s",
+        "SELECT kind, statement, done_when, lane, source_ref, alias FROM driver_state.item WHERE id=%s",
         (ident,),
     ).fetchone()
     if row is None:
         return
     kind = row.get("kind")
-    if not isinstance(kind, str) or kind not in {"operator_order", "standing_order", "decision"}:
-        return
-    if kind == "decision" and not decision_requires_action(row.get("statement") or "", row.get("done_when") or ""):
+    if not _owner_work(row, _lead_lane_and_recipient()[0]) and not (
+        kind == "decision" and decision_requires_action(row["statement"], row["done_when"])
+    ):
         return
     ev_rows = conn.execute(
         "SELECT claim, command, excerpt, excerpt_sha256, utc FROM driver_state.evidence "
@@ -1739,7 +1703,7 @@ def _require_order_close_proof(conn: psycopg.Connection[DictRow], ident: str) ->
     if not qualifying:
         raise ValueError(
             f"{ORDER_PROOF_REQUIRED_ERROR}: closing {ident} ({kind}) requires recorded observed working proof "
-            "(live-check command, output excerpt, and SHA-256 digest); a merged PR alone does not prove an order is done"
+            "(curl URL, gh run view ID or sha256sum FILE with matching output). A merge alone is insufficient"
         )
     sc_row = conn.execute(
         "SELECT to_value, utc FROM driver_state.event "
@@ -1754,7 +1718,7 @@ def _require_order_close_proof(conn: psycopg.Connection[DictRow], ident: str) ->
                 now_row = conn.execute("SELECT now() AS now").fetchone()
                 now = now_row["now"] if now_row and isinstance(now_row.get("now"), datetime) else datetime.now(UTC)
                 age_hours = (now - latest_utc).total_seconds() / 3600.0
-                if age_hours > spec["period_hours"]:
+                if age_hours >= spec["period_hours"]:
                     raise ValueError(
                         f"{STANDING_PROOF_STALE_ERROR}: standing step {ident} proof is {age_hours:.1f}h old "
                         f"(period {spec['period_hours']:g}h); record fresh proof before closing"
@@ -1937,35 +1901,21 @@ def _scan_unentered_owner_messages(
     """
     if messages_dir is None:
         return [], 0
-    cutoff_start = now - timedelta(days=OWNER_ORDERS_MESSAGES_LOOKBACK_DAYS)
     lead_lane, lead_recipient = _lead_lane_and_recipient()
-    # Explicit order kinds carry attribution on every lane. Other non-lead items need attribution in text.
-    eligible_items: list[dict[str, Any]] = []
-    for item in tracked_items:
-        created = item.get("created_utc")
-        if not isinstance(created, datetime) or created > now + timedelta(minutes=90):  # not-a-parameter: post-message entry window
-            continue
-        stmt = item.get("statement") or ""
-        dw = item.get("done_when") or ""
-        if _ROUTING_CARD_RE.match(stmt.strip()):
-            continue
-        if item.get("kind") == "decision" and not decision_requires_action(stmt, dw):
-            continue
-        if (
-            item.get("kind") not in ("operator_order", "standing_order")
-            and item.get("lane") != lead_lane
-            and not re.search(r"(?i)\b(?:owner|operator)\b", stmt)
-        ):
-            continue
-        eligible_items.append(item)
-    eligible_items.sort(key=lambda r: (r["created_utc"], r.get("id", "")))
+    referenced = {
+        ref
+        for item in tracked_items
+        if item["created_utc"] <= now and _owner_work(item, lead_lane)
+        for field in (("source_ref",) if item["kind"] == "handoff_note" else ("source_ref", "statement"))
+        for ref in _OWNER_MSG_ID_RE.findall(item.get(field) or "")
+    }
 
     try:
         files = sorted(messages_dir.iterdir(), key=lambda p: p.name)
     except OSError:
         return [], 0
 
-    candidates: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
     files_scanned = 0
     for path in files:
         match = _OWNER_MSG_FILE_RE.fullmatch(path.name)
@@ -1976,7 +1926,7 @@ def _scan_unentered_owner_messages(
             file_date = datetime.fromisoformat(f"{day}T00:00:00+00:00")
         except ValueError:
             continue
-        if file_date > now or file_date + timedelta(days=1) < cutoff_start:  # not-a-parameter: one calendar day
+        if file_date > now:
             continue
         try:
             if path.is_symlink() or not path.is_file():
@@ -1999,7 +1949,9 @@ def _scan_unentered_owner_messages(
         if cur_hm is not None:
             entries.append((cur_hm, " ".join(cur_buf)))
 
+        occurrences: Counter[str] = Counter()
         for hm, body in entries:
+            occurrences[hm] += 1
             try:
                 msg_dt = datetime.fromisoformat(f"{day}T{hm}:00+00:00")
             except ValueError:
@@ -2009,90 +1961,43 @@ def _scan_unentered_owner_messages(
             age_hours = (now - msg_dt).total_seconds() / 3600.0
             if age_hours < OWNER_ORDERS_NOT_ENTERED_GRACE_HOURS:
                 continue
-            if len(body) < 35:
+            if not (_OWNER_MSG_DIRECTIVE_RE.search(body) or body.rstrip().endswith("?")):
                 continue
-            if body.rstrip().endswith("?") and not is_standing_step_text(body, ""):
+            ident = f"MSG-{day.replace('-', '')}-{hm.replace(':', '')}"
+            if occurrences[hm] > 1:
+                ident += f"-{occurrences[hm]}"
+            if ident in referenced:
                 continue
-            if not _OWNER_MSG_DIRECTIVE_RE.search(body):
-                continue
-            candidates.append({
-                "day": day,
-                "hm": hm,
-                "dt": msg_dt,
+            flags = ["not_entered"]
+            if is_standing_step_text(body, ""):
+                flags.append("standing_step_candidate")
+            unmatched.append({
+                "id": ident,
+                "alias": None,
+                "kind": "owner_message",
+                "category": "not_entered",
+                "lane": lead_lane,
+                "owner": lead_recipient,
+                "status": "not_entered",
+                "parent_id": None,
+                "created_utc": _format_utc(msg_dt),
+                "_created_dt": msg_dt,
                 "age_days": round(age_hours / 24.0, 1),
-                "standing_hint": is_standing_step_text(body, ""),
-                "id": f"MSG-{day.replace('-', '')}-{hm.replace(':', '')}",
+                "target_utc": None,
+                "overdue": False,
+                "summary": f"Owner message of {day} {hm}Z was not entered in the tracker",
+                "summary_withheld": True,
+                "issues": [],
+                "issue_state": "missing",
+                "red_flags": flags,
+                "missing": f"not entered in the tracker (check private owner-messages/{day}.md at {hm}Z)",
+                "standing_check": None,
+                "proof": {"evidence_count": 0, "qualifying_count": 0, "last_evidence_at": None},
+                "joined_ids": [],
+                "_tier": 1,
+                "_fingerprint": "",
             })
-
-    # One-to-one correlation across UTC midnight: each eligible tracker item accounts for at most one
-    # owner directive (nearest timestamp within [-5m, +90m] or explicit HH:MM mention within 24h).
-    used_item_ids: set[str] = set()
-    raw_unmatched: list[dict[str, Any]] = []
-    for entry in sorted(candidates, key=lambda r: (r["dt"], r["id"])):
-        msg_dt = entry["dt"]
-        hm = entry["hm"]
-        best_id: str | None = None
-        best_key: tuple[int, float, str] | None = None
-        for it in eligible_items:
-            it_id = str(it.get("id") or "")
-            if it_id in used_item_ids:
-                continue
-            delta_m = (it["created_utc"] - msg_dt).total_seconds() / 60.0
-            exact_hm = (hm in (it.get("statement") or "")) and (-60.0 <= delta_m <= 1440.0)  # not-a-parameter: 24h timestamp mention window
-            in_window = -5.0 <= delta_m <= 90.0  # not-a-parameter: message-to-entry correlation window
-            if not (exact_hm or in_window):
-                continue
-            rank = (0 if exact_hm else 1, abs(delta_m), it_id)
-            if best_key is None or rank < best_key:
-                best_key = rank
-                best_id = it_id
-        if best_id is not None:
-            used_item_ids.add(best_id)
-            continue
-        raw_unmatched.append(entry)
-
-    # Collapse consecutive unmatched messages within 30 minutes into one burst entry.
-    grouped: list[dict[str, Any]] = []
-    for entry in sorted(raw_unmatched, key=lambda r: (r["dt"], r["id"])):
-        if grouped and (entry["dt"] - grouped[-1]["_last_dt"]).total_seconds() <= 1800:  # not-a-parameter: burst grouping window (30 min)
-            if entry["id"] != grouped[-1]["id"] and entry["id"] not in grouped[-1]["joined_ids"]:
-                grouped[-1]["joined_ids"].append(entry["id"])
-            grouped[-1]["_last_dt"] = entry["dt"]
-            if entry["standing_hint"] and "standing_step_candidate" not in grouped[-1]["red_flags"]:
-                grouped[-1]["red_flags"].append("standing_step_candidate")
-            continue
-        flags = ["not_entered"]
-        if entry["standing_hint"]:
-            flags.append("standing_step_candidate")
-        day, hm = entry["day"], entry["hm"]
-        grouped.append({
-            "id": entry["id"],
-            "alias": None,
-            "kind": "owner_message",
-            "category": "not_entered",
-            "lane": lead_lane,
-            "owner": lead_recipient,
-            "status": "not_entered",
-            "parent_id": None,
-            "created_utc": _format_utc(entry["dt"]),
-            "_created_dt": entry["dt"],
-            "_last_dt": entry["dt"],
-            "age_days": entry["age_days"],
-            "target_utc": None,
-            "overdue": False,
-            "summary": f"Owner message of {day} {hm}Z was not entered in the tracker",
-            "summary_withheld": True,
-            "issues": [],
-            "issue_state": "missing",
-            "red_flags": flags,
-            "missing": f"not entered in the tracker (check private owner-messages/{day}.md at {hm}Z)",
-            "standing_check": None,
-            "proof": {"evidence_count": 0, "qualifying_count": 0, "last_evidence_at": None},
-            "joined_ids": [],
-            "_tier": 1,
-            "_fingerprint": "",
-        })
-    return grouped, files_scanned
+    return unmatched, files_scanned
 
 
 def _describe_missing(
@@ -2133,256 +2038,7 @@ def _describe_missing(
     return "; ".join(parts)
 
 
-def owner_orders_list(
-    conn: psycopg.Connection[DictRow],
-    *,
-    min_age_days: float = OWNER_ORDERS_OVERDUE_DAYS,
-    limit: int = OWNER_ORDERS_MAX_LINES,
-    include_all: bool = False,
-    as_of: datetime | None = None,
-    owner_messages_dir: Path | None = None,
-    scan_owner_messages: bool = True,
-) -> dict[str, Any]:
-    """Count and rank unproven owner orders, actionable decisions, standing steps, and unentered owner messages."""
-    from psycopg import IsolationLevel
-
-    conn.isolation_level = IsolationLevel.REPEATABLE_READ
-    conn.read_only = True
-    if as_of is not None:
-        now = as_of.astimezone(UTC)
-    else:
-        as_of_row = conn.execute("SELECT now() AS as_of").fetchone()
-        if as_of_row is None:
-            raise ValueError("clock query returned no row")
-        now = as_of_row["as_of"]
-
-    items_rows = conn.execute(
-        "SELECT id, alias, lane, kind, parent_id, statement, source_ref, owner, target_utc, "
-        "done_when, status, created_utc, updated_utc "
-        "FROM driver_state.item "
-        "WHERE status NOT IN ('done', 'dropped') AND kind IN ('operator_order', 'decision', 'standing_order') "
-        "ORDER BY created_utc ASC, id ASC"
-    ).fetchall()
-    if as_of is not None:
-        items_rows = [row for row in items_rows if row["created_utc"] <= now]
-    item_ids = [row["id"] for row in items_rows]
-    links_by_item: dict[str, list[dict[str, Any]]] = {ident: [] for ident in item_ids}
-    ev_by_item: dict[str, list[dict[str, Any]]] = {ident: [] for ident in item_ids}
-    sc_by_item: dict[str, dict[str, Any]] = {}
-    sr_items: set[str] = set()
-    if item_ids:
-        for row in conn.execute(
-            "SELECT item_id, kind, ref FROM driver_state.link WHERE item_id = ANY(%s) ORDER BY added_utc ASC, ref ASC",
-            (item_ids,),
-        ).fetchall():
-            links_by_item[row["item_id"]].append(row)
-        for row in conn.execute(
-            "SELECT item_id, claim, command, excerpt, excerpt_sha256, utc FROM driver_state.evidence "
-            "WHERE item_id = ANY(%s) ORDER BY utc DESC",
-            (item_ids,),
-        ).fetchall():
-            if as_of is not None and isinstance(row.get("utc"), datetime) and row["utc"] > now:
-                continue
-            ev_by_item[row["item_id"]].append(row)
-        for row in conn.execute(
-            "SELECT item_id, what, to_value, utc FROM driver_state.event "
-            "WHERE item_id = ANY(%s) AND what IN (%s, %s) ORDER BY utc ASC",
-            (item_ids, STANDING_CHECK_EVENT, STANDING_RULE_EVENT),
-        ).fetchall():
-            if as_of is not None and isinstance(row.get("utc"), datetime) and row["utc"] > now:
-                continue
-            if row["what"] == STANDING_CHECK_EVENT:
-                parsed = parse_standing_check_event(row)
-                if parsed is not None:
-                    sc_by_item[row["item_id"]] = parsed
-            elif row["what"] == STANDING_RULE_EVENT:
-                sr_items.add(row["item_id"])
-
-    # Scan private owner-messages/<date>.md for directives never entered in the tracker.
-    not_entered_entries: list[dict[str, Any]] = []
-    owner_messages_files = 0
-    if scan_owner_messages:
-        msg_dir = _resolve_owner_messages_dir(owner_messages_dir)
-        if msg_dir is not None:
-            cutoff_msg = now - timedelta(days=OWNER_ORDERS_MESSAGES_LOOKBACK_DAYS + 1)
-            recent_tracked = conn.execute(
-                "SELECT id, lane, kind, created_utc, statement, done_when FROM driver_state.item "
-                "WHERE created_utc >= %s AND kind IN ('operator_order', 'decision', 'standing_order', 'goal', 'owner_wait')",
-                (cutoff_msg,),
-            ).fetchall()
-            not_entered_entries, owner_messages_files = _scan_unentered_owner_messages(msg_dir, recent_tracked, now)
-
-    repo_maps = _fleet_repo_maps()
-    public_keys = _public_repo_keys()
-    age_buckets = ("<1d", "1-3d", "3-7d", "7-14d", "14-30d", ">=30d")
-    by_kind: dict[str, int] = {"operator_order": 0, "decision": 0, "standing_order": 0}
-    by_kind_and_age: dict[str, dict[str, int]] = {
-        k: dict.fromkeys(age_buckets, 0) for k in ("operator_order", "decision", "standing_order")
-    }
-    dispositions: dict[str, int] = {
-        "red_standing_steps": 0,
-        "proven_standing_steps": 0,
-        "unproven_action_over_3d": 0,
-        "recent_under_3d": 0,
-        "proven_pending_close": 0,
-        "standing_rules_apart": 0,
-        "non_actionable_decisions": 0,
-        "joined_duplicates_and_children": 0,
-        "not_entered_owner_messages": 0,
-    }
-
-    red_candidates: dict[str, dict[str, Any]] = {}
-    for row in items_rows:
-        ident = row["id"]
-        kind = row["kind"]
-        created_utc: datetime = row["created_utc"]
-        age_hours = max(0.0, (now - created_utc).total_seconds() / 3600.0)
-        age_days = age_hours / 24.0
-        by_kind[kind] += 1
-        by_kind_and_age[kind][_order_age_bucket(age_days)] += 1
-
-        stmt = row["statement"] or ""
-        dw = (row["done_when"] or "").strip()
-        target_utc: datetime | None = row["target_utc"]
-        overdue_target = target_utc is not None and target_utc < now
-        ev_rows = ev_by_item[ident]
-        qualifying = [ev for ev in ev_rows if qualifying_order_evidence(ev)]
-        latest_ev_utc: datetime | None = qualifying[0]["utc"] if qualifying else (ev_rows[0]["utc"] if ev_rows else None)
-        latest_qual_utc: datetime | None = qualifying[0]["utc"] if qualifying else None
-
-        registered_sc = sc_by_item.get(ident)
-        step_by_text = is_standing_step_text(stmt, dw)
-        is_standing_step = registered_sc is not None or step_by_text
-
-        issues: list[str] = []
-        seen_issues: set[str] = set()
-        for link_row in links_by_item[ident]:
-            if link_row["kind"] == "issue":
-                for ref in _extract_qualified_issues(link_row["ref"], repo_maps):
-                    if ref not in seen_issues:
-                        seen_issues.add(ref)
-                        issues.append(ref)
-        for source_text in (row.get("source_ref") or "", stmt, dw):
-            for ref in _extract_qualified_issues(source_text, repo_maps):
-                if ref not in seen_issues:
-                    seen_issues.add(ref)
-                    issues.append(ref)
-
-        if is_standing_step:
-            period_h = registered_sc["period_hours"] if registered_sc is not None else OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS
-            proof_age_h = (now - latest_qual_utc).total_seconds() / 3600.0 if latest_qual_utc is not None else None
-            if proof_age_h is not None and proof_age_h <= period_h:
-                dispositions["proven_standing_steps"] += 1
-                continue
-            if proof_age_h is None and age_hours < period_h and not overdue_target:
-                dispositions["recent_under_3d"] += 1
-                continue
-            dispositions["red_standing_steps"] += 1
-            red_flags: list[str] = []
-            if registered_sc is None:
-                red_flags.append("standing_check_unregistered")
-            red_flags.append("standing_proof_missing" if proof_age_h is None else "standing_proof_stale")
-            if overdue_target:
-                red_flags.append("overdue_target")
-            if row["status"] == "blocked":
-                red_flags.append("blocked")
-            sc_obj = (
-                {
-                    "check": registered_sc["check"],
-                    "period_hours": period_h,
-                    "last_proven_at": _format_utc(latest_qual_utc) if latest_qual_utc is not None else None,
-                    "age_hours": round(proof_age_h, 1) if proof_age_h is not None else None,
-                    "stale": True,
-                }
-                if registered_sc is not None
-                else None
-            )
-            category = "standing_step"
-            tier = 0
-        elif kind == "standing_order" or ident in sr_items or (
-            bool(_PASSIVE_DECISION_DW_RE.match(dw)) and bool(_STANDING_RULE_RE.search(f"{stmt} {dw}"))
-        ):
-            dispositions["standing_rules_apart"] += 1
-            continue
-        elif kind == "decision" and not decision_requires_action(stmt, dw):
-            dispositions["non_actionable_decisions"] += 1
-            continue
-        elif qualifying:
-            dispositions["proven_pending_close"] += 1
-            continue
-        elif age_days < min_age_days and not overdue_target:
-            dispositions["recent_under_3d"] += 1
-            continue
-        else:
-            dispositions["unproven_action_over_3d"] += 1
-            red_flags = ["unproven_over_3d"] if age_days >= min_age_days else []
-            if not issues:
-                red_flags.append("missing_issue")
-            if overdue_target:
-                red_flags.append("overdue_target")
-            if row["status"] == "blocked":
-                red_flags.append("blocked")
-            sc_obj = None
-            category = "decision" if kind == "decision" else "order"
-            tier = 2 if (overdue_target or row["status"] == "blocked") else 3
-
-        summary, withheld = sanitize_public_order_summary(
-            stmt, item_id=ident, alias=row.get("alias"), public_keys=public_keys
-        )
-        safe_alias = row.get("alias") if not withheld and row.get("alias") else None
-        if safe_alias is not None:
-            from lu_machinery.api.opsec_scan import scan_text
-
-            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias) or _contains_non_public_repo_ref(safe_alias, public_keys):
-                safe_alias = None
-        if sc_obj and _contains_non_public_repo_ref(sc_obj["check"], public_keys):
-            sc_obj["check"] = "check withheld"
-        missing_text = _describe_missing(
-            is_standing_step=is_standing_step,
-            standing_check=sc_obj,
-            issues=issues,
-            overdue_target=overdue_target,
-            status=row["status"],
-            red_flags=red_flags,
-        )
-        red_candidates[ident] = {
-            "id": ident,
-            "alias": safe_alias,
-            "kind": kind,
-            "category": category,
-            "lane": row["lane"],
-            "owner": row["owner"],
-            "status": row["status"],
-            "parent_id": row.get("parent_id"),
-            "created_utc": _format_utc(created_utc),
-            "_created_dt": created_utc,
-            "age_days": round(age_days, 1),
-            "target_utc": _format_utc(target_utc) if target_utc is not None else None,
-            "overdue": overdue_target,
-            "summary": summary,
-            "summary_withheld": withheld,
-            "issues": issues,
-            "issue_state": "linked" if issues else "missing",
-            "red_flags": red_flags,
-            "missing": missing_text,
-            "standing_check": sc_obj,
-            "proof": {
-                "evidence_count": len(ev_rows),
-                "qualifying_count": len(qualifying),
-                "last_evidence_at": _format_utc(latest_ev_utc) if latest_ev_utc is not None else None,
-            },
-            "joined_ids": [],
-            "_tier": tier,
-            "_fingerprint": _order_fingerprint(stmt),
-        }
-
-    # Add not-entered owner messages (from private owner-messages/<date>.md, zero owner words).
-    for entry in not_entered_entries:
-        red_candidates[entry["id"]] = entry
-    dispositions["not_entered_owner_messages"] = len(not_entered_entries) + sum(
-        len(entry["joined_ids"]) for entry in not_entered_entries
-    )
-
+def _group_order_preview(red_candidates: dict[str, dict[str, Any]]) -> int:
     # Join child items into their active red parent so one program does not consume multiple top-10 slots.
     joined_into: dict[str, str] = {}
     for ident, entry in list(red_candidates.items()):
@@ -2423,10 +2079,254 @@ def owner_orders_list(
             del red_candidates[ident]
         dup_joined += 1
 
-    dispositions["joined_duplicates_and_children"] = len(joined_into) + dup_joined
+    return len(joined_into) + dup_joined
 
-    # Compute deterministic cost/impact score and sort oldest + most expensive first.
+
+def owner_orders_list(
+    conn: psycopg.Connection[DictRow],
+    *,
+    min_age_days: float = 0,
+    limit: int = OWNER_ORDERS_MAX_LINES,
+    include_all: bool = False,
+    as_of: datetime | None = None,
+    owner_messages_dir: Path | None = None,
+    scan_owner_messages: bool = True,
+) -> dict[str, Any]:
+    """Return a grouped Monitor preview or every unproven item in chronological order."""
+    from psycopg import IsolationLevel
+
+    conn.isolation_level = IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    if as_of is not None:
+        now = as_of.astimezone(UTC)
+    else:
+        as_of_row = conn.execute("SELECT now() AS as_of").fetchone()
+        if as_of_row is None:
+            raise ValueError("clock query returned no row")
+        now = as_of_row["as_of"]
+
     lead_lane, lead_recipient = _lead_lane_and_recipient()
+    tracked = conn.execute(
+        "SELECT id, alias, lane, kind, parent_id, statement, source_ref, owner, target_utc, "
+        "done_when, status, created_utc, updated_utc "
+        "FROM driver_state.item "
+        "WHERE created_utc <= %s AND (lane = %s OR kind IN ('operator_order', 'decision', 'standing_order', 'owner_wait') "
+        "OR source_ref LIKE '%%MSG-%%' OR statement LIKE '%%MSG-%%') "
+        "ORDER BY created_utc ASC, id ASC",
+        (now, lead_lane),
+    ).fetchall()
+    waiting = [
+        {"id": row["id"], "since": _format_utc(row["created_utc"])}
+        for row in tracked if row["kind"] == "owner_wait" and row["status"] not in {"done", "dropped"}
+    ]
+    # Re-check earlier closures against the same proof rule as new ones.
+    items_rows = [
+        row for row in tracked if row["status"] != "dropped" and (
+            _owner_work(row, lead_lane) or (row["kind"] == "decision" and row["status"] != "done")
+        )
+    ]
+    item_ids = [row["id"] for row in items_rows]
+    links_by_item: dict[str, list[dict[str, Any]]] = {ident: [] for ident in item_ids}
+    ev_by_item: dict[str, list[dict[str, Any]]] = {ident: [] for ident in item_ids}
+    sc_by_item: dict[str, dict[str, Any]] = {}
+    if item_ids:
+        for row in conn.execute(
+            "SELECT item_id, kind, ref FROM driver_state.link WHERE item_id = ANY(%s) ORDER BY added_utc ASC, ref ASC",
+            (item_ids,),
+        ).fetchall():
+            links_by_item[row["item_id"]].append(row)
+        for row in conn.execute(
+            "SELECT item_id, claim, command, excerpt, excerpt_sha256, utc FROM driver_state.evidence "
+            "WHERE item_id = ANY(%s) ORDER BY utc DESC",
+            (item_ids,),
+        ).fetchall():
+            if as_of is not None and isinstance(row.get("utc"), datetime) and row["utc"] > now:
+                continue
+            ev_by_item[row["item_id"]].append(row)
+        for row in conn.execute(
+            "SELECT item_id, what, to_value, utc FROM driver_state.event "
+            "WHERE item_id = ANY(%s) AND what=%s ORDER BY utc ASC",
+            (item_ids, STANDING_CHECK_EVENT),
+        ).fetchall():
+            if as_of is not None and isinstance(row.get("utc"), datetime) and row["utc"] > now:
+                continue
+            parsed = parse_standing_check_event(row)
+            if parsed is not None:
+                sc_by_item[row["item_id"]] = parsed
+
+    msg_dir = _resolve_owner_messages_dir(owner_messages_dir) if scan_owner_messages else None
+    not_entered_entries, owner_messages_files = _scan_unentered_owner_messages(msg_dir, tracked, now)
+
+    repo_maps = _fleet_repo_maps()
+    public_keys = _public_repo_keys()
+    age_buckets = ("<1d", "1-3d", "3-7d", "7-14d", "14-30d", ">=30d")
+    by_kind = dict.fromkeys((kind for kind in KINDS if kind != "owner_wait"), 0)
+    by_kind_and_age = {k: dict.fromkeys(age_buckets, 0) for k in by_kind}
+    dispositions: dict[str, int] = {
+        "red_standing_steps": 0,
+        "proven_standing_steps": 0,
+        "unproven_action_over_3d": 0,
+        "recent_under_3d": 0,
+        "proven_pending_close": 0,
+        "standing_rules_apart": 0,
+        "non_actionable_decisions": 0,
+        "joined_duplicates_and_children": 0,
+        "not_entered_owner_messages": 0,
+    }
+
+    red_candidates: dict[str, dict[str, Any]] = {}
+    for row in items_rows:
+        ident = row["id"]
+        kind = row["kind"]
+        created_utc: datetime = row["created_utc"]
+        age_hours = max(0.0, (now - created_utc).total_seconds() / 3600.0)
+        age_days = age_hours / 24.0
+        if row["status"] != "done":
+            by_kind[kind] += 1
+            by_kind_and_age[kind][_order_age_bucket(age_days)] += 1
+
+        stmt = row["statement"] or ""
+        dw = (row["done_when"] or "").strip()
+        target_utc: datetime | None = row["target_utc"]
+        overdue_target = target_utc is not None and target_utc < now
+        ev_rows = ev_by_item[ident]
+        qualifying = [ev for ev in ev_rows if qualifying_order_evidence(ev)]
+        if row["status"] == "done" and qualifying:
+            continue
+        latest_ev_utc: datetime | None = qualifying[0]["utc"] if qualifying else (ev_rows[0]["utc"] if ev_rows else None)
+        latest_qual_utc: datetime | None = qualifying[0]["utc"] if qualifying else None
+
+        registered_sc = sc_by_item.get(ident)
+        step_by_text = is_standing_step_text(stmt, dw)
+        is_standing_step = registered_sc is not None or step_by_text
+        if not _owner_work(row, lead_lane) and not is_standing_step and not decision_requires_action(stmt, dw):
+            dispositions["non_actionable_decisions"] += 1
+            continue
+
+        issues: list[str] = []
+        seen_issues: set[str] = set()
+        for link_row in links_by_item[ident]:
+            if link_row["kind"] == "issue":
+                for ref in _extract_qualified_issues(link_row["ref"], repo_maps):
+                    if ref not in seen_issues:
+                        seen_issues.add(ref)
+                        issues.append(ref)
+        for source_text in (row.get("source_ref") or "", stmt, dw):
+            for ref in _extract_qualified_issues(source_text, repo_maps):
+                if ref not in seen_issues:
+                    seen_issues.add(ref)
+                    issues.append(ref)
+
+        period_h = registered_sc["period_hours"] if registered_sc is not None else OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS
+        # A first check still within its period is open, but not overdue.
+        if latest_qual_utc is None and age_hours < period_h and not overdue_target:
+            is_standing_step = False
+        if is_standing_step:
+            proof_age_h = (now - latest_qual_utc).total_seconds() / 3600.0 if latest_qual_utc is not None else None
+            if proof_age_h is not None and proof_age_h < period_h:
+                dispositions["proven_standing_steps"] += 1
+                continue
+            dispositions["red_standing_steps"] += 1
+            red_flags: list[str] = []
+            if registered_sc is None:
+                red_flags.append("standing_check_unregistered")
+            red_flags.append("standing_proof_missing" if proof_age_h is None else "standing_proof_stale")
+            if overdue_target:
+                red_flags.append("overdue_target")
+            if row["status"] == "blocked":
+                red_flags.append("blocked")
+            sc_obj = (
+                {
+                    "check": registered_sc["check"],
+                    "period_hours": period_h,
+                    "last_proven_at": _format_utc(latest_qual_utc) if latest_qual_utc is not None else None,
+                    "age_hours": round(proof_age_h, 1) if proof_age_h is not None else None,
+                    "stale": True,
+                }
+                if registered_sc is not None
+                else None
+            )
+            category = "standing_step"
+            tier = 0
+        elif qualifying:
+            dispositions["proven_pending_close"] += 1
+            continue
+        elif age_days < min_age_days and not overdue_target:
+            dispositions["recent_under_3d"] += 1
+            continue
+        else:
+            overdue_age = age_days >= OWNER_ORDERS_OVERDUE_DAYS
+            dispositions["unproven_action_over_3d" if overdue_age else "recent_under_3d"] += 1
+            red_flags = ["unproven_over_3d"] if overdue_age else []
+            if not issues:
+                red_flags.append("missing_issue")
+            if overdue_target:
+                red_flags.append("overdue_target")
+            if row["status"] == "blocked":
+                red_flags.append("blocked")
+            sc_obj = None
+            category = "decision" if kind == "decision" else "order"
+            tier = 2 if (overdue_target or row["status"] == "blocked") else 3
+
+        summary, withheld = sanitize_public_order_summary(
+            "" if kind == "handoff_note" else stmt, item_id=ident, alias=row.get("alias"), public_keys=public_keys
+        )
+        safe_alias = row.get("alias") if not withheld and row.get("alias") else None
+        if safe_alias is not None:
+            from lu_machinery.api.opsec_scan import scan_text
+
+            if _QUOTE_MARKS.intersection(safe_alias) or scan_text(safe_alias) or _contains_non_public_repo_ref(safe_alias, public_keys):
+                safe_alias = None
+        if sc_obj and _contains_non_public_repo_ref(sc_obj["check"], public_keys):
+            sc_obj["check"] = "check withheld"
+        missing_text = _describe_missing(
+            is_standing_step=is_standing_step,
+            standing_check=sc_obj,
+            issues=issues,
+            overdue_target=overdue_target,
+            status=row["status"],
+            red_flags=red_flags,
+        )
+        red_candidates[ident] = {
+            "id": ident,
+            "alias": safe_alias,
+            "kind": kind,
+            "category": category,
+            "lane": row["lane"],
+            "owner": row["owner"] or row["lane"],
+            "status": row["status"],
+            "parent_id": row.get("parent_id"),
+            "created_utc": _format_utc(created_utc),
+            "_created_dt": created_utc,
+            "age_days": round(age_days, 1),
+            "target_utc": _format_utc(target_utc) if target_utc is not None else None,
+            "overdue": overdue_target,
+            "summary": summary,
+            "summary_withheld": withheld,
+            "issues": issues,
+            "issue_state": "linked" if issues else "missing",
+            "red_flags": red_flags,
+            "missing": missing_text,
+            "standing_check": sc_obj,
+            "proof": {
+                "evidence_count": len(ev_rows),
+                "qualifying_count": len(qualifying),
+                "last_evidence_at": _format_utc(latest_ev_utc) if latest_ev_utc is not None else None,
+            },
+            "joined_ids": [],
+            "_tier": tier,
+            "_fingerprint": _order_fingerprint(stmt),
+        }
+
+    # Add not-entered owner messages (from private owner-messages/<date>.md, zero owner words).
+    for entry in not_entered_entries:
+        red_candidates[entry["id"]] = entry
+    dispositions["not_entered_owner_messages"] = len(not_entered_entries)
+    unproven_total = len(red_candidates)
+    oldest = min(red_candidates.values(), key=lambda item: (item["_created_dt"], item["id"]), default=None)
+    if not include_all:
+        dispositions["joined_duplicates_and_children"] = _group_order_preview(red_candidates)
+
     ranked: list[dict[str, Any]] = []
     for entry in red_candidates.values():
         entry["joined_ids"] = sorted(dict.fromkeys(entry["joined_ids"]))
@@ -2443,20 +2343,20 @@ def owner_orders_list(
         entry["cost_score"] = cost_score
         ranked.append(entry)
 
-    ranked.sort(key=lambda item: (item["_tier"], -item["cost_score"], item["_created_dt"], len(item["id"]), item["id"]))
+    if include_all:
+        ranked.sort(key=lambda item: (item["_created_dt"], item["id"]))
+    else:
+        ranked.sort(key=lambda item: (item["_tier"], -item["cost_score"], item["_created_dt"], len(item["id"]), item["id"]))
     groups_total = len(ranked)
     selected = ranked if include_all else ranked[: max(0, limit)]
     cleaned_items = [
         {k: v for k, v in item.items() if not k.startswith("_") and k != "parent_id"}
         for item in selected
     ]
-    unproven_total = (
-        dispositions["red_standing_steps"]
-        + dispositions["unproven_action_over_3d"]
-        + dispositions["not_entered_owner_messages"]
-    )
     counts = {
-        "total_active": len(items_rows),
+        "total_active": sum(by_kind.values()),
+        "waiting": waiting,
+        "oldest": {"id": oldest["id"], "since": oldest["created_utc"]} if oldest else None,
         "by_kind": by_kind,
         "by_kind_and_age": by_kind_and_age,
         "dispositions": dispositions,
@@ -2473,17 +2373,28 @@ def owner_orders_list(
         "limit": limit,
         "counts": counts,
         "reduction_method": (
-            "Passive standing rules, non-actionable routing/record decisions, proven items, and <3d grace items "
-            "are counted separately; child, duplicate, and burst owner-message items are joined into joined_ids; "
-            "overdue repeating checks, not-entered owner messages, and unproven orders/decisions are ranked by "
-            f"urgency, cost score, and oldest first, capped at {limit} lines with overflow reported."
+            "All unproven orders, oldest first." if include_all else
+            f"Top {limit} groups ranked by urgency, cost and age. Use --all for every order, oldest first."
         ),
         "items": cleaned_items,
     }
 
 
-def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = None) -> dict[str, str]:
-    """Render one <=10-line claude-cto digest and one typed journal entry (OPSEC-safe, zero LLM)."""
+def owner_orders_line(counts: Mapping[str, Any]) -> str:
+    """Name the oldest order and pending asks without quoting private messages or question text."""
+    def describe(ref: Mapping[str, str]) -> str:
+        return f"{ref['id']} since {ref['since'][:10]}"
+
+    oldest = counts["oldest"]
+    waits = ", ".join(describe(ref) for ref in counts["waiting"])
+    return (
+        f"{counts['unproven_total']} open order{'s' if counts['unproven_total'] != 1 else ''} · oldest {describe(oldest) if oldest else 'none'}"
+        f" · waiting for your answer {waits or 'none'}"
+    )
+
+
+def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = None) -> dict[str, Any]:
+    """Format the complete report as independently retryable ten-item messages."""
     from lu_machinery.api.opsec_scan import scan_text
 
     as_of = str(report.get("as_of") or _format_utc(datetime.now(UTC)))
@@ -2491,66 +2402,37 @@ def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = 
     if slot is None:
         hour = int(as_of[11:13]) if len(as_of) >= 13 and as_of[11:13].isdigit() else 0
         slot = "morning" if hour < 12 else "evening"  # not-a-parameter: UTC noon splits morning/evening
-    counts = report.get("counts") or {}
-    disp = counts.get("dispositions") or {}
-    by_kind = counts.get("by_kind") or {}
-    items = list(report.get("items") or [])[:OWNER_ORDERS_MAX_LINES]
-    unproven_total = int(counts.get("unproven_total") or 0)
-    groups_total = int(counts.get("groups_total") or 0)
-    overflow = int(counts.get("overflow") or 0)
-    red_steps = int(disp.get("red_standing_steps") or 0)
-    not_entered = int(disp.get("not_entered_owner_messages") or 0)
-
-    header = (
-        f"Owner orders digest ({day} {slot}, as_of {as_of}): "
-        f"{unproven_total} unproven ({red_steps} overdue repeating checks, {not_entered} not entered, "
-        f"{groups_total} groups, showing {len(items)}, overflow {overflow}) | active: "
-        f"operator_order={by_kind.get('operator_order', 0)}, "
-        f"decision={by_kind.get('decision', 0)}, "
-        f"standing_order={by_kind.get('standing_order', 0)} | "
-        f"apart: standing_rules={disp.get('standing_rules_apart', 0)}, "
-        f"non_actionable={disp.get('non_actionable_decisions', 0)}, "
-        f"proven={disp.get('proven_pending_close', 0) + disp.get('proven_standing_steps', 0)}, "
-        f"under_3d={disp.get('recent_under_3d', 0)}, "
-        f"joined={disp.get('joined_duplicates_and_children', 0)}"
-    )
-    public_keys = _public_repo_keys()
-    item_lines: list[str] = []
-    for idx, item in enumerate(items, start=1):
-        joined = item.get("joined_ids") or []
-        join_suffix = f" (+{len(joined)} joined)" if joined else ""
-        issues = item.get("issues") or []
-        public_issues = [
-            ref for ref in issues
-            if isinstance(ref, str) and "#" in ref and public_keys is not None and ref.split("#", 1)[0] in public_keys
-        ]
-        private_issues = len(issues) - len(public_issues)
-        if public_issues:
-            issue_tag = f" {public_issues[0]}" + (f" (+{private_issues} private)" if private_issues else "")
-        elif private_issues:
-            issue_tag = f" {private_issues} private"
-        else:
-            issue_tag = " no-issue"
-        line = (
-            f"{idx}. {item['id']} [{item['category']}, {item['age_days']}d, "
-            f"{item['lane']}/{item['owner']}{issue_tag}{join_suffix}] "
-            f"{item['summary']} — missing: {item['missing']}"
-        )
-        if _QUOTE_MARKS.intersection(line) or scan_text(line):
-            line = (
-                f"{idx}. {item['id']} [{item['category']}, {item['age_days']}d, "
-                f"{item['lane']}/{item['owner']}{issue_tag}{join_suffix}] "
-                f"Details withheld — missing: {item['missing']}"
-            )
-        item_lines.append(line)
-
-    body_lines = [header, *item_lines] if item_lines else [header, "0 unproven owner orders or stale standing steps."]
-    fleet_body = "\n".join(body_lines)
+    counts = report["counts"]
+    disp = counts["dispositions"]
+    items = report["items"]
+    unproven_total = counts["unproven_total"]
+    if len(items) != unproven_total:
+        raise ValueError("digest needs the complete ungrouped owner-orders list (--all)")
+    red_steps = disp["red_standing_steps"]
     headline = (
         f"Owner orders {day} {slot}: {unproven_total} unproven "
-        f"({red_steps} red standing steps, {groups_total} groups)"
-    )[:140]
-    journal_body = fleet_body[:2000]
+        f"({red_steps} overdue checks, {disp['not_entered_owner_messages']} not entered)"
+    )
+    lines = []
+    public_keys = _public_repo_keys() or set()
+    for idx, item in enumerate(items, start=1):
+        issues = item["issues"]
+        issue = next((ref for ref in issues if ref.partition("#")[0] in public_keys), "")
+        label = issue or ("private issue" if issues else item["category"].replace("_", " "))
+        summary = item["summary"]
+        if item["summary_withheld"] or _QUOTE_MARKS.intersection(summary) or scan_text(summary):
+            summary = "Details withheld"
+        flags = ", ".join(flag.replace("_", " ") for flag in item["red_flags"] if flag != "unproven_over_3d")
+        lines.append(f"{idx}. {item['id']} {item['created_utc'][:10]} {summary} [{label}{', ' + flags if flags else ''}]")
+
+    pages = list(batched(lines, OWNER_ORDERS_MAX_LINES, strict=False)) or [()]
+    messages = []
+    for page, chunk in enumerate(pages, 1):
+        header = f"{headline} · {page}/{len(pages)}"
+        if page == 1 and slot == "morning":
+            header = f"For the owner — {owner_orders_line(counts)}"
+        messages.append("\n".join((header, *chunk)))
+    fleet_body = "\n".join(messages)
     return {
         "day": day,
         "slot": slot,
@@ -2559,7 +2441,8 @@ def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = 
         "journal_type": "escalation" if unproven_total > 0 else "note",
         "headline": headline,
         "fleet_body": fleet_body,
-        "journal_body": journal_body,
+        "messages": messages,
+        "journal_body": fleet_body[:2000],
     }
 
 
@@ -2569,14 +2452,14 @@ def owner_orders_digest(
     publish: bool = False,
     sender: str | None = None,
     slot: str | None = None,
-    min_age_days: float = OWNER_ORDERS_OVERDUE_DAYS,
+    min_age_days: float = 0,
     limit: int = OWNER_ORDERS_MAX_LINES,
 ) -> dict[str, Any]:
     """Build and optionally publish the twice-daily Fleet Comms + journal digest."""
     resolved_sender = sender if sender is not None else _default_digest_sender()
     if not resolved_sender or not resolved_sender.strip() or any(not ch.isprintable() for ch in resolved_sender):
         raise ValueError("--sender must be a non-empty printable seat name")
-    report = owner_orders_list(conn, min_age_days=min_age_days, limit=min(limit, OWNER_ORDERS_MAX_LINES))
+    report = owner_orders_list(conn, min_age_days=min_age_days, limit=limit, include_all=True)
     digest = format_owner_orders_digest(report, slot=slot)
     result: dict[str, Any] = {
         "schema": "owner_orders_digest.v1",
@@ -2588,7 +2471,7 @@ def owner_orders_digest(
     if not publish:
         return result
 
-    # Write the idempotent journal entry FIRST so a Fleet Comms retry conflict never leaves the journal missing.
+    # One journal entry per slot. Fleet deduplicates each unchanged page independently.
     journal_args = argparse.Namespace(
         occurred_at=None,
         project="fleet",
@@ -2620,24 +2503,22 @@ def owner_orders_digest(
         "--kind",
         "report",
         "--idempotency-key",
-        digest["idempotency_key"],
     ]
-    completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        cmd,
-        input=digest["fleet_body"].encode("utf-8"),
-        capture_output=True,
-        timeout=60,  # not-a-parameter: CLI egress safety cap
-        check=False,
-    )
-    if completed.returncode != 0:
-        diag = (
-            (completed.stderr or b"").decode("utf-8", errors="ignore")
-            + (completed.stdout or b"").decode("utf-8", errors="ignore")
+    for page, message in enumerate(digest["messages"], 1):
+        key = digest["idempotency_key"] if page == 1 else f"{digest['idempotency_key']}-{page}"
+        completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [*cmd, key],
+            input=message.encode("utf-8"),
+            capture_output=True,
+            timeout=60,  # not-a-parameter: CLI egress safety cap
+            check=False,
         )
-        if completed.returncode == 3 and "idempotency_key_reused_with_different_payload" in diag:
-            result["already_published"] = True
-        else:
-            raise ValueError(f"fleet_comms publish failed with exit code {completed.returncode}")
+        if completed.returncode != 0:
+            diag = (completed.stderr or b"") + (completed.stdout or b"")
+            if completed.returncode == 3 and b"idempotency_key_reused_with_different_payload" in diag:
+                # A changed list shifts page boundaries. Never splice it onto an earlier delivery.
+                raise ValueError(f"digest changed within this slot on page {page}. Delivery incomplete")
+            raise ValueError(f"fleet_comms publish failed on page {page} with exit code {completed.returncode}")
 
     result["published"] = True
     result["journal_id"] = journal_id
@@ -2661,7 +2542,7 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
 
     listing = commands.add_parser(
         "list",
-        description="Count open owner orders, actionable decisions, and standing steps; rank top unproven items.",
+        description="Rank unproven orders for Monitor. Use --all to see the full digest order.",
         epilog=epilog("list --json", "Print one owner_orders.v1 JSON object to stdout."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -2670,8 +2551,8 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
     listing.add_argument(
         "--min-age-days",
         type=float,
-        default=OWNER_ORDERS_OVERDUE_DAYS,
-        help=f"Minimum age in days for non-standing unproven orders (default {OWNER_ORDERS_OVERDUE_DAYS:g})",
+        default=0,
+        help="Filter out newer orders by age in days (default 0, e.g. 3)",
     )
     listing.add_argument(
         "--limit",
@@ -2679,7 +2560,7 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
         default=OWNER_ORDERS_MAX_LINES,
         help=f"Maximum ranked items to return (default {OWNER_ORDERS_MAX_LINES})",
     )
-    listing.add_argument("--all", action="store_true", help="Return all ranked unproven groups instead of top N")
+    listing.add_argument("--all", action="store_true", help="Return every unproven item separately, oldest first")
     listing.add_argument("--as-of", metavar="UTC", help="Evaluate at an explicit UTC timestamp (for replay tests)")
     listing.add_argument("--owner-messages-dir", type=Path, help="Override private owner-messages directory")
 
@@ -2704,7 +2585,7 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
 
     digest = commands.add_parser(
         "digest",
-        description="Format or publish the twice-daily <=10-line claude-cto digest and typed journal entry.",
+        description="Format or publish all unproven orders in ten-item messages and one journal entry.",
         epilog=epilog("digest --publish --sender devops", "Print owner_orders_digest.v1 JSON (or text without --json)."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -2716,8 +2597,8 @@ def owner_orders_parser(subs: argparse._SubParsersAction) -> None:
     digest.add_argument(
         "--min-age-days",
         type=float,
-        default=OWNER_ORDERS_OVERDUE_DAYS,
-        help=f"Minimum age in days for non-standing unproven orders (default {OWNER_ORDERS_OVERDUE_DAYS:g})",
+        default=0,
+        help="Filter out newer orders by age in days (default 0, e.g. 3)",
     )
 
     for command in (listing, set_check, digest):
@@ -2868,7 +2749,7 @@ def parser() -> argparse.ArgumentParser:
         "add": "add --lane infra --kind goal --owner infra --statement 'Track work' "
         "--done-when 'All items have owners'",
         "link": "link C-0001 task task-example",
-        "evidence": "evidence C-0001 --claim 'Test passed' --command 'pytest -q test_example.py' --excerpt '1 passed'",
+        "evidence": "evidence C-0001 --claim 'Tests passed' --command 'gh run view 123' --excerpt 'Tests passed'",
         "status": "status C-0001 in_progress --reason 'Task started'",
         "note": "note C-0001 'Waiting for review'",
         "list": "list --lane infra --overdue --json",
@@ -2927,7 +2808,7 @@ def parser() -> argparse.ArgumentParser:
                 ("owner", True, "Accountable driver, e.g. infra"),
                 ("done-when", True, "Acceptance condition, e.g. 'Affected tests pass'"),
                 ("alias", False, "Optional unique alias, e.g. sample-order; default none"),
-                ("source", False, "Source reference, e.g. issue:123; default none"),
+                ("source", False, "Source reference, e.g. MSG-20261224-0800 for an owner message or issue:123; default none"),
                 ("parent", False, "Parent item ID or alias, e.g. C-0001; default none"),
                 ("target", False, "Due UTC instant, e.g. 2026-10-22T12:00Z; default none"),
             ):
@@ -2974,7 +2855,10 @@ def parser() -> argparse.ArgumentParser:
                 sub.add_argument(
                     f"--{flag}",
                     required=True,
-                    help=f"Evidence {flag}; excerpt stores first 500 characters",
+                    help=(
+                        "Order proof needs a single curl URL, gh run view ID or sha256sum FILE observation"
+                        if flag == "command" else f"Evidence {flag}. The first 500 excerpt characters are stored and hashed"
+                    ),
                 )
         if name == "status":
             sub.add_argument("status", choices=STATUSES, help="New status, e.g. in_progress")

@@ -398,8 +398,10 @@ function renderBriefOwnerOrders(section, reading = null, now = Date.now()) {
     ? section.counts.dispositions.not_entered_owner_messages : 0;
   const staleNote = st.state === "stale" ? '<p class="warn">Old reading — order checks may have changed.</p>' : "";
   if (total === null) return staleNote + '<p class="muted">Could not check your orders: count missing.</p>' + sectionMetaFooter(section, st);
+  const ownerLine = section?.counts?.owner_line;
+  const daily = ownerLine ? `<p>${escapeHtml(ownerLine)}</p>` : "";
   if (total === 0 && !items.length) {
-    return staleNote + '<p class="ok">Every tracked order and repeating check is proven.</p>' + sectionMetaFooter(section, st);
+    return staleNote + daily + '<p class="ok">Every tracked order and repeating check is proven.</p>' + sectionMetaFooter(section, st);
   }
   const bits = [];
   if (redSteps > 0) bits.push(`<strong class="bad">${redSteps}</strong> overdue repeating check${redSteps === 1 ? "" : "s"}`);
@@ -434,7 +436,7 @@ function renderBriefOwnerOrders(section, reading = null, now = Date.now()) {
       + ` — <span class="muted">missing: ${escapeHtml(item.missing || "proof that it works")}</span></li>`;
   }).join("");
   const more = overflow > 0 ? `<span class="brief-meta">and ${overflow} more unproven groups</span>` : "";
-  return staleNote + head + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
+  return staleNote + daily + head + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
 }
 
 function renderBriefBlocked(section, reading = null, now = Date.now()) {

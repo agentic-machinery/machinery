@@ -31,7 +31,7 @@ from lu_machinery.api.state_helpers import (
     ctx_scoped_ttl_key,
 )
 from lu_machinery.common import json_depth
-from lu_machinery.control_plane.driver_tracker import contains_non_public_github_url
+from lu_machinery.control_plane.driver_tracker import KINDS, contains_non_public_github_url, owner_orders_line
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos
 
 router = APIRouter()
@@ -50,12 +50,13 @@ _MISSING_MAX = 400  # not-a-parameter: wire display string width bound
 _CHECK_MAX = 300  # not-a-parameter: wire display string width bound
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
-_ITEM_ID_RE = re.compile(r"(?:C-[0-9]{4,}|MSG-[0-9]{8}-[0-9]{4})")
+_ITEM_ID_RE = re.compile(r"(?:C-[0-9]{4,}|MSG-[0-9]{8}-[0-9]{4}(?:-[0-9]+)?)")
 _REPO_REF_RE = re.compile(r"([a-z0-9][a-z0-9.-]{0,99})#([1-9][0-9]{0,9})")
 _QUOTE_MARKS = frozenset('"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u300c\u300d\u300e\u300f\uff02')
-_ALLOWED_KINDS = frozenset({"operator_order", "decision", "standing_order", "owner_message"})
+_ORDER_KINDS = frozenset(KINDS) - {"owner_wait"}
+_ALLOWED_KINDS = _ORDER_KINDS | {"owner_message"}
 _ALLOWED_CATEGORIES = frozenset({"standing_step", "order", "decision", "not_entered"})
-_ALLOWED_STATUSES = frozenset({"open", "in_progress", "blocked", "not_entered"})
+_ALLOWED_STATUSES = frozenset({"open", "in_progress", "blocked", "done", "not_entered"})
 _ALLOWED_RED_FLAGS = frozenset({
     "standing_proof_stale",
     "standing_proof_missing",
@@ -242,13 +243,14 @@ def _validate_counts(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw_by_kind, dict) or not isinstance(raw_by_kind_age, dict) or not isinstance(raw_disp, dict):
         return None
     by_kind: dict[str, int] = {}
-    for kind in ("operator_order", "decision", "standing_order"):
+    kinds = {"operator_order", "decision", "standing_order"} | (_ORDER_KINDS & raw_by_kind.keys())
+    for kind in kinds:
         val = _nonneg_int(raw_by_kind.get(kind))
         if val is None:
             return None
         by_kind[kind] = val
     by_kind_and_age: dict[str, dict[str, int]] = {}
-    for kind in ("operator_order", "decision", "standing_order"):
+    for kind in kinds:
         buckets = raw_by_kind_age.get(kind)
         if not isinstance(buckets, dict):
             return None
@@ -277,7 +279,7 @@ def _validate_counts(raw: Any) -> dict[str, Any] | None:
         if val is None:
             return None
         dispositions[key] = val
-    return {
+    counts: dict[str, Any] = {
         "total_active": total_active,
         "by_kind": by_kind,
         "by_kind_and_age": by_kind_and_age,
@@ -287,6 +289,23 @@ def _validate_counts(raw: Any) -> dict[str, Any] | None:
         "shown": shown,
         "overflow": overflow,
     }
+    # Old v1 snapshots lack both fields. Never pass a free-text line through the CLI boundary.
+    if "waiting" in raw or "oldest" in raw:
+        waits, oldest = raw.get("waiting"), raw.get("oldest")
+        if not isinstance(waits, list) or "oldest" not in raw or (oldest is None) != (unproven_total == 0):
+            return None
+        refs = []
+        for ref in [*waits, *([oldest] if oldest is not None else [])]:
+            if not isinstance(ref, dict) or not isinstance(ref.get("id"), str) or not _ITEM_ID_RE.fullmatch(ref["id"]):
+                return None
+            since = panel_values.timestamp(ref.get("since"))
+            if since is None:
+                return None
+            refs.append({"id": ref["id"], "since": since})
+        counts["oldest"] = refs.pop() if oldest is not None else None
+        counts["waiting"] = refs
+        counts["owner_line"] = owner_orders_line(counts)
+    return counts
 
 
 def _parse_cli_payload(
