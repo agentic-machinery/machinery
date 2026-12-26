@@ -101,7 +101,8 @@ def test_every_other_path_refuses_the_whole_request(task, path, reason):
 @pytest.mark.parametrize("name", [
     "test_CIHook.py", "test_XSSGuard.py", "test_APIAuth.py", "test_ciStatus.py", "test_guards.py", "test_hooks.py",
     "test_secrets.py", "test_dispatcher.py", "test_reviewer.py", "test_publisher.py", "test_guardrails.py",
-    "test_authorization.py", "test_pathguard.py", "test_contracts.py", "test_preflight.py",
+    "test_authorization.py", "test_pathguard.py", "test_contracts.py", "test_preflight.py", "test_redacted_env.py",
+    "test_opsec_scan.py", "test_full_restore.py", "test_self_symlinks.py", "test_lint_waits.py",
 ])
 def test_every_form_of_a_protected_word_refuses(task, name):
     """Defect class: a plural, derived, joined or mixed-case guard word gets a guard test past the name check."""
@@ -122,14 +123,15 @@ SITE = ["site/package.json", "scripts/ci/check_x.ts", "scripts/ci/gates/index.ts
     ("P = os.path.join(ROOT, 'dispatcher', 'store.py')", True), ("P = f'{pkg}/dispatcher/store.py'", True),
     (f"P = './{STORE}'", True), (f"P = '{STORE}:12'", True), ("P = ROOT / 'services.sh'", True),
     ("P = 'pyproject.toml'", True), ("ROOT = Path(__file__).parents[2]", True), ("R = Path.cwd()", True),
-    ("import sys\nsys.path.insert(0, 'x')", True),
+    ("import sys\nsys.path.insert(0, 'x')", True), ("from tests.launcher_sandbox import run", True),
+    ("from tests.lib import test_launcher_contract", True), ("from tests.helpers.pages import page", False),
     ("from lu_machinery.api import news_router\nstore = news_router.store('a/b', 'x.json')", False),
 ])
 def test_an_existing_python_test_that_reaches_a_protected_file_refuses(source, covers):
     """Defect class: a spelling of an import or path hides the protected file an existing test covers."""
     files = [STORE, "lu_machinery/dispatcher/__init__.py", "lu_machinery/api/news_router.py", "services.sh",
              "pyproject.toml", ".gitattributes"]
-    assert path_grants._may_cover(PLAIN, source, files, "agentic-machinery/machinery") is covers
+    assert path_grants._may_cover(PLAIN, source, files, "agentic-machinery/machinery", ["launch"]) is covers
 
 
 @pytest.mark.parametrize(("source", "covers"), [
@@ -142,7 +144,7 @@ def test_an_existing_python_test_that_reaches_a_protected_file_refuses(source, c
 def test_an_existing_site_test_that_reaches_a_protected_file_refuses(monkeypatch, source, covers):
     """Defect class: an import without extension, by alias or by a computed name hides the protected file."""
     monkeypatch.setattr(path_grants, "_tier", lambda path, slug: "medium" if "src/lib" in path else "high")
-    assert path_grants._may_cover("site/tests/unit/a.test.ts", source, SITE, "org/site") is covers
+    assert path_grants._may_cover("site/tests/unit/a.test.ts", source, SITE, "org/site", []) is covers
 
 
 def test_the_tasks_own_commit_does_not_clear_a_protected_test(task):
@@ -298,8 +300,13 @@ def test_the_real_checkout_refuses_a_link_that_main_cannot_see(tmp_path):
     (tmp_path / "secret.py").write_text("")
     (tmp_path / "tests/test_link.py").symlink_to("../secret.py")
     (tmp_path / "docs").symlink_to("tests")
-    path_grants.check_checkout(tmp_path, ["tests/test_new.py"])
-    for path, reason in (("tests/test_link.py", "not_a_regular_file"), ("docs/test_new.py", "not_a_regular_file"),
+    (tmp_path / "tests/test_self.py").symlink_to("test_self.py")
+    (tmp_path / "tests/loop").symlink_to("pool")
+    (tmp_path / "tests/pool").symlink_to("loop")
+    (tmp_path / "tests/plain.py").write_text("")
+    path_grants.check_checkout(tmp_path, ["tests/test_new.py", "tests/plain.py", "tests/new/test_new.py"])
+    for path, reason in (("tests/test_self.py", "not_a_regular_file"), ("tests/loop/test_x.py", "not_a_regular_file"),
+                         ("tests/plain.py/test_x.py", "not_a_regular_file"), ("tests/test_link.py", "not_a_regular_file"), ("docs/test_new.py", "not_a_regular_file"),
                          ("tests", "not_a_regular_file"), ("tests/../secret.py", "not_a_literal_file")):
         with pytest.raises(path_grants.Refused, match=reason):
             path_grants.check_checkout(tmp_path, ["tests/test_new.py", path])
@@ -315,9 +322,13 @@ def test_a_refusal_tells_the_worker_what_to_do_next(task):
         ask(NEW)
     with pytest.raises(path_grants.Refused) as code:
         ask("lu_machinery/api/news_router.py")
-    steps = [caught.value.next_step for caught in (owned, taken, code)]
-    assert len(set(steps)) == 3 and "coordinator" not in steps[0] and "coordinator" in steps[2]
-    assert all(caught.value.next_step in str(caught.value) for caught in (owned, taken, code))
+    store.replace({**task, "owned_paths": []})
+    with pytest.raises(path_grants.Refused) as unlimited:
+        ask(PLAIN)
+    refusals = [caught.value for caught in (owned, unlimited, taken, code)]
+    steps = [refusal.next_step for refusal in refusals]
+    assert len(set(steps)) == 4 and "coordinator" not in steps[0] + steps[1] and "coordinator" in steps[3]
+    assert all(refusal.next_step in str(refusal) for refusal in refusals)
 
 
 def test_an_unreadable_task_record_refuses(task):
@@ -373,7 +384,7 @@ def test_command_serves_only_the_task_itself(task, monkeypatch, capsys):
     monkeypatch.setenv(ownership.TASK_ID_ENV, "worker")
     with monkeypatch.context() as brokered:
         brokered.setenv("LU_AGY_REVIEW_BROKER", "broker.sock")
-        assert cli.main(args) == 2 and "needs_coordinator" in capsys.readouterr().err
+        assert cli.main(args) == 2 and "Next: " in capsys.readouterr().err
     assert "owned_path_grants" not in store.read("worker")
     assert cli.main([*args[:-1], "two\nlines"]) == 2
     capsys.readouterr()

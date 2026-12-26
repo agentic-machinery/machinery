@@ -15,10 +15,11 @@ max_paths_per_task: 6
 
 # A path with one of these words in its file or folder name needs the coordinator, even in a listed place. A word of
 # four letters or more counts anywhere in a name (`hook` also stops `test_webhooks.py`); a shorter one alone.
-protected_words: [access, account, admission, auth, boundary, ci, confinement, contract, credential, csp, cutover,
-                  delegate, deploy, dispatch, fixture, gate, guard, hook, isolation, launch, lock, login, ownership,
-                  permission, policy, preflight, provenance, publish, purity, redaction, registry, release, review,
-                  routing, rules, safe, sandbox, sanitize, secret, security, signin, token, withholding, workflow, xss]
+protected_words: [access, account, admission, auth, backup, boundary, ci, confinement, contract, credential, csp,
+                  cutover, delegate, deploy, dispatch, fixture, gate, guard, hook, integrity, isolation, launch, lint,
+                  lock, login, nofollow, opsec, ownership, permission, policy, preflight, provenance, publish, purity,
+                  recover, redact, registry, release, restore, review, routing, rules, safe, sandbox, sanitize, secret,
+                  security, signin, symlink, token, withholding, workflow, xss]
 
 repositories:
   machinery:

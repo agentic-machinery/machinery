@@ -2936,16 +2936,14 @@ def main(
             print(json.dumps(result, indent=2))
             return 0
         if args.command == "request-paths":
-            from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+            from lu_machinery.dispatcher import path_grants
+            from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV, TASK_ID_ENV
 
             if agy_broker:
-                raise ValueError("path_grant_needs_coordinator: this task cannot reach the task store yet")
+                raise path_grants.Refused("this_task_cannot_reach_the_task_store")
             if os.environ.get(TASK_ID_ENV) != args.task_id:
                 raise ValueError("request-paths serves only the running task itself; a coordinator uses grant-paths")
             if placed:
-                from lu_machinery.dispatcher import path_grants
-                from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV
-
                 # Only this server has the checkout the worker edits; main checks everything else (#2950).
                 path_grants.check_checkout(Path(os.environ[PLACED_WORKTREE_ENV]), args.owned_path)
                 return peer_relay.forward(os.environ.get(peer_relay.RELAY_ENV, ""), {

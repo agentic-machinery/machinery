@@ -8,6 +8,7 @@ decision. The rule guards an honest but mistaken worker; review, CI and the merg
 
 import ast
 import re
+import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,7 @@ _ASK = ("Send the coordinator one `question:` message with the task ID, run nonc
 _RETRY = "Ask once more in a minute. If it refuses again: " + _ASK
 _NEXT = {
     "not_a_literal_file": "Name each file by its exact path. For anything else: " + _ASK,
+    "task_scope_is_unrestricted": "Edit it: the task has no path limit.",
     "already_owned_by_this_task": "Edit it: the task owns it. Ask again for the other paths alone.",
     "owned_by_another_live_task": "Leave the path to its owner. If your change cannot land without it: " + _ASK,
     "default_branch_unreadable": _RETRY, "live_tasks_unreadable": _RETRY, "live_owner_unknown": _RETRY,
@@ -47,6 +49,12 @@ def automatic(record: dict) -> list[dict]:
             ] if isinstance(grants, list) else []
 
 
+def _protected(name: str, words: list[str]) -> bool:
+    """Whether a file, folder or module name holds a protected word: a short word alone, a longer one anywhere."""
+    tokens = re.split(r"[^a-z0-9]+", re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])", " ", name).lower())
+    return any(word in tokens or (len(word) > 3 and word in token) for word in words for token in tokens)
+
+
 def _rule(path: str, repository: dict, words: list[str]) -> str:
     """The first approved allowlist rule that names ``path``, a literal file."""
     if not _LITERAL.fullmatch(path):
@@ -67,8 +75,7 @@ def _rule(path: str, repository: dict, words: list[str]) -> str:
     if matched is None:
         raise Refused("not_on_the_allowlist", path)
     # The folders count too: below a tree, `tests/githooks/test_x.py` tests a hook whatever its file is called.
-    tokens = re.split(r"[^a-z0-9]+", re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])", " ", path).lower())
-    if any(word in tokens or (len(word) > 3 and word in token) for word in words for token in tokens):
+    if _protected(path, words):
         raise Refused("protected_name", path)
     return matched
 
@@ -83,15 +90,15 @@ def _tier(path: str, slug: str) -> str:
     return classify_pr_files([{"filename": path, "status": "modified"}], repository=slug)
 
 
-def _may_cover(path: str, source: str, files: list[str], slug: str) -> bool:
-    """Whether an existing test names a High file of the default branch, or computes what it loads.
+def _may_cover(path: str, source: str, files: list[str], slug: str, words: list[str]) -> bool:
+    """Whether an existing test names a High file or a protected test helper, or computes what it loads.
 
     It compares names, not resolved paths, so every spelling of a path counts and a shared name refuses too.
     """
     if _COMPUTED.search(source):
         return True
-    words = {word.rstrip(".") for word in re.findall(r"[\w@.-]+", source)}
-    modules = {".".join(word.split(".")[:end]) for word in words for end in range(2, word.count(".") + 2)}
+    named_words = {word.rstrip(".") for word in re.findall(r"[\w@.-]+", source)}
+    modules = {".".join(word.split(".")[:end]) for word in named_words for end in range(2, word.count(".") + 2)}
     stems: set[str] = set()
     if path.endswith(".py"):
         for node in ast.walk(ast.parse(source)):
@@ -107,11 +114,13 @@ def _may_cover(path: str, source: str, files: list[str], slug: str) -> bool:
         stem = name.split(".")[0]
         if stem == "index":
             stem = PurePosixPath(folder).name
-        return ((name in words if "." in name else f"{PurePosixPath(folder).name}/{name}".lstrip("/") in source)
+        return ((name in named_words if "." in name else f"{PurePosixPath(folder).name}/{name}".lstrip("/") in source)
                 or (stem != "" and stem in stems)
                 or (name.endswith(".py") and file[:-3].replace("/", ".").removesuffix(".__init__") in modules))
 
-    return any(named(file) and _tier(file, slug) == "high" for file in files if file != path)
+    # A helper such as `tests.launcher_sandbox` is itself Low, but the test that uses it covers what it is named for.
+    return (any(module.startswith("tests.") and _protected(module, words) for module in modules)
+            or any(named(file) and _tier(file, slug) == "high" for file in files if file != path))
 
 
 def check_checkout(root: Path, paths: list[str]) -> None:
@@ -122,11 +131,20 @@ def check_checkout(root: Path, paths: list[str]) -> None:
     for path in paths:
         if not _LITERAL.fullmatch(path):
             raise Refused("not_a_literal_file")
-        if (root / path).resolve() != root.resolve() / path or (root / path).is_dir():
-            raise Refused("not_a_regular_file", path)
+        # Each part by itself, never `resolve()`: Python 3.14 returns a link that points to itself unchanged.
+        parts = path.split("/")
+        for depth in range(1, len(parts) + 1):
+            try:
+                mode = root.joinpath(*parts[:depth]).lstat().st_mode
+            except FileNotFoundError:
+                break  # a new file; nothing is below a part that does not exist
+            except OSError:
+                raise Refused("not_a_regular_file", path) from None
+            if not (stat.S_ISREG(mode) if depth == len(parts) else stat.S_ISDIR(mode)):
+                raise Refused("not_a_regular_file", path)
 
 
-def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: str) -> None:
+def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: str, words: list[str]) -> None:
     """Judge the paths by the fetched default branch, which the task's own commits cannot change."""
     from lu_machinery.dispatcher import git
 
@@ -150,7 +168,7 @@ def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: s
             raise Refused("guard_test", path)
         if path in sources and path.endswith((".py", ".ts", ".tsx")):  # a page or a list only names files
             try:
-                covered = _may_cover(path, sources[path], files, slug)
+                covered = _may_cover(path, sources[path], files, slug, words)
             except (SyntaxError, ValueError, RecursionError):
                 covered = True
             if covered:
@@ -207,7 +225,7 @@ def check(record: dict, root: Path, paths: list[str]) -> dict[str, str]:
         if _tier(path, slug) not in {"trivial", "low"}:
             raise Refused("protected_path", path)
     check_checkout(root, paths)
-    _check_default_branch(root, paths, repository["guard_list"], slug)
+    _check_default_branch(root, paths, repository["guard_list"], slug, rule["protected_words"])
     _check_live_owners(record, paths)
     return rules
 
