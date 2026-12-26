@@ -28,11 +28,11 @@ the order of the plan, and the publication follows them all.
 
 ## Which pages are here
 
-Decided by the owner on 26 December 2026: the lives, the lessons of the history course, the lessons of the new A1
-course and the KubeDojo modules. The courses from before this workflow will be retired and are not shown or counted.
-For A1, `plans/a1-course/lessons.tsv` names the lessons. The old A1 course has the same address, so a public page
-or a receipt never adds a lesson. If the list cannot be read, the lessons with files in the new course remain.
-Any other page answers 404.
+The lives, the lessons of the history course, the lessons of the new A1 course and the KubeDojo modules. The
+courses from before this workflow will be retired and are not shown or counted. For A1,
+`plans/a1-course/lessons.tsv` names the lessons. The old A1 course has the same address, so a public page or a
+receipt never adds a lesson. If the list cannot be read, the lessons with files in the new course remain. Any
+other page answers 404.
 
 ## KubeDojo
 
