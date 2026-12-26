@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import pytest
 
 from lu_machinery.api import page_history
+from lu_machinery.api.page_life import collect_git_file_index
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration.stale_task_records import archive_terminal
@@ -87,14 +88,15 @@ def site(tmp_path, monkeypatch):
     add("independent", 9, NEW, "VERDICT: APPROVE")
     task = tasks / "independent.json"
     write(task, dict(json.loads(task.read_text()), page=None, worktree_base_sha=HEAD, pr=42, review_profile="ukrainian"))
-    api["pulls/42"] = {"head": {"sha": HEAD}, "merge_commit_sha": BASE}
+    api["pulls/42"] = {"number": 42, "head": {"sha": HEAD}, "merge_commit_sha": BASE}
+    api[f"commits/{BASE}/pulls"] = [api["pulls/42"]]
     marker = (f"### Cross-family review\nReview profile: ukrainian\nSources MCP calls: 1\nhead: {HEAD}\n"
               "Reviewer family: google\nVERDICT: APPROVED\nReviewer model: gemini-4-neon-high\nReviewer effort: high\n"
               "Authored by: gpt-6.3-astra\nTask id: independent\n\n"
               f"<!-- cf-verdict v1 sha={HEAD} task=independent started={stamp(9)[:-1]}.000000Z verdict=APPROVED "
               "model=gemini-4-neon-high family=google review_profile=ukrainian sources_calls=1 effort=high -->")
     comment = dict(body=marker, user={"login": "seat"}, author_association="MEMBER",
-                   created_at=stamp(11), updated_at=stamp(11), id=999)
+                   created_at=stamp(11), updated_at=stamp(11), id=999, html_url="https://github.com/unit/public/pull/42#issuecomment-999")
     monkeypatch.setattr(closeout_cli, "load_pull_request_comments", lambda *_: ([comment], "seat"))
     monkeypatch.setattr(proof.page_life, "collect_git_file_index", lambda _, files: (
         True, {files[0]: {"pr_number": 42, "sha": BASE}}, {}))
@@ -363,5 +365,32 @@ def test_a2_teacher_answers_cannot_replace_the_final_head_ukrainian_review(site,
 
 def test_new_lesson_changes_cannot_reuse_a_previous_publication_review(site, monkeypatch, capsys):
     monkeypatch.setattr(proof, "local_changes", lambda *_: [PATH])
+    assert proof.main(["--page", PAGE]) == 1
+    assert "ukrainian_review  missing" in capsys.readouterr().out
+
+
+def test_issue_in_squash_title_cannot_hide_the_actual_publication_pr(site, monkeypatch):
+    root, _, api = site
+    monkeypatch.setattr(proof.page_life, "collect_git_file_index", collect_git_file_index)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Unit", "-c", "user.email=unit@example.org", *args], cwd=root, text=True
+        ).strip()
+
+    git("init", "-q")
+    git("add", RECORD)
+    git("commit", "-qm", "publish lesson (#14271) (#42)")
+    commit = git("rev-parse", "HEAD")
+    api[f"commits/{commit}/pulls"] = [dict(api["pulls/42"], merge_commit_sha=commit)]
+    assert proof.main(["--page", PAGE]) == 0
+
+
+def test_last_approval_cannot_stand_in_for_an_absent_contributing_review(site, monkeypatch, capsys):
+    comments, login = closeout_cli.load_pull_request_comments(site[0], proof.SITE, 42)
+    other = dict(comments[0], id=998, created_at=stamp(10), updated_at=stamp(10),
+                 body=comments[0]["body"].replace("independent", "earlier").replace("10:09:", "10:08:"),
+                 html_url="https://github.com/unit/public/pull/42#issuecomment-998")
+    monkeypatch.setattr(closeout_cli, "load_pull_request_comments", lambda *_: ([other, *comments], login))
     assert proof.main(["--page", PAGE]) == 1
     assert "ukrainian_review  missing" in capsys.readouterr().out

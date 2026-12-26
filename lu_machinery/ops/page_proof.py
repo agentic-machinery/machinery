@@ -55,8 +55,7 @@ class Runs:
 
     def __init__(self, state, page):
         self.root = state / "tasks"
-        self.page = page
-        self.history = page_history.read(state, page)
+        self.page, self.history = page, page_history.read(state, page)
         self.used = set()
         self.names = {self.root: os.listdir(self.root)}
         archive = self.root / store.ARCHIVE_DIR_NAME
@@ -251,24 +250,28 @@ def head_review(page, runs, get, path, pr, target_sha):
         ok, commits, _ = page_life.collect_git_file_index(product_root(), [path])
         if not ok:
             raise OSError
-        number = commits.get(path, {}).get("pr_number")
-        pull = get(f"pulls/{number}") if number else None
-        if not pull or pull["merge_commit_sha"] != commits[path]["sha"]:
-            return Step(page, step, 1, "no matching publication PR")
-        paths = local_changes(commits[path]["sha"], target_sha)
+        sha = commits[path]["sha"]
+        pull = next((p for p in get(f"commits/{sha}/pulls") if p["merge_commit_sha"] == sha), None)
+        if not pull:
+            return [Step(page, step, 1, "no matching publication PR")]
+        paths = local_changes(sha, target_sha)
         if path in paths or page in changed_paths(paths):
-            return Step(page, step, 1, "changed since review")
-        pr = number, pull["head"]["sha"]
+            return [Step(page, step, 1, "changed since review")]
+        pr = pull["number"], pull["head"]["sha"]
     number, head = pr
     comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), SITE, number)
-    verdict = integration_sweep.lookup_verdict(comments, head, login, learner_content=True)
-    if verdict.state != "APPROVED" or not verdict.task or verdict.family not in verdict.ukrainian_seats:
-        return Step(page, step, 2 if verdict.state == "unknown" else 1, "no final approval")
-    row = runs.find(step, verdict.task, model=verdict.model)
-    if row.run and (row.run.get("worktree_base_sha") != head
-                    or page_life._parse_utc_ts(row.run["started_at"]) != verdict.started):
-        return Step(page, step, 1, "wrong reviewed head")
-    return row
+    approval = integration_sweep.contributing_ukrainian_chunks(comments, head, login)
+    if reason := approval["refused"]:
+        return [Step(page, step, 2 if reason in integration_sweep.UNKNOWN_REASONS else 1, "no final approval")]
+    rows = []
+    for seat in approval["seats"]:
+        for chunk in seat["chunks"]:
+            row = runs.find(step, chunk["task"], model=chunk["model"])
+            if row.run and (row.run.get("worktree_base_sha") != head or
+                            page_life._parse_utc_ts(row.run["started_at"]) != page_life._parse_utc_ts(chunk["started"])):
+                row = Step(page, step, 1, "wrong reviewed head")
+            rows.append(row)
+    return rows or [Step(page, step, 1, "no review run")]
 
 
 def prove(page, read, get, pr=None, target_sha=None):
@@ -304,11 +307,11 @@ def prove(page, read, get, pr=None, target_sha=None):
         for step in ("ukrainian_check", "final_read"):
             if step in required or step in rec.get("verdicts", {}):
                 yield review(page, step, rec, runs, get)
-        step = "sound"
-        if step in required or "sound_check_run" in rec:
+        if "sound" in required or "sound_check_run" in rec:
+            step = "sound"
             yield sound_check(page, rec, runs, read(path(step, "plans/a1-course/lessons/{slug}/receipt.json")))
         step = "ukrainian_review"
-        yield head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
+        yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
     except UNKNOWN:
         yield Step(page, step, 2, "cannot read evidence")
 
@@ -395,8 +398,7 @@ def publication(reader, cwd, env):
     get = github(reader, cwd, env)
     try:
         head = get("commits/main")["sha"]
-        pages = comparison(get, deployment(get), head)
-        for page in pages:
+        for page in comparison(get, deployment(get), head):
             rows = list(target(get, head, [page]))
             for row in rows:
                 if row.code:
