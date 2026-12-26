@@ -77,8 +77,8 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         ("step language_check expected done, got 'does not count'",),
     ),
     "good-a1-release-1-0": (
-        "#14750: page_life._release blocks 1.0 on optional live_check (required_for_publish=false) and rejects sound_sha256 in A1 owner_read receipt",
-        ("page_life release.ready=False, expected True", "step owner_read expected done"),
+        "#14750: page_life._release blocks 1.0 on optional post-publish live_check (required_for_publish=false)",
+        ("page_life release.ready=False, expected True",),
     ),
     "good-bio-release-1-0": (
         "#14750: page_life._release blocks 1.0 on optional post-publish live_check (required_for_publish=false)",
@@ -236,16 +236,11 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "page_proof accepted a broken page (expected refusal at teacher_read)",
             "page_life marked a broken page release-ready",
-            "disagreement — page_life rejected teacher_read",
         ),
     ),
     "broken-53-future-record-source-check": (
-        "#14750: page_life._evaluate_source_check accepts future source-check dates",
-        (
-            "page_proof accepted a broken page (expected refusal at source_check)",
-            "page_life marked a broken page release-ready",
-            "disagreement — page_proof refused source_check",
-        ),
+        "#14750: page_life._evaluate_source_check accepts future source-check dates before publication verdict",
+        ("disagreement — page_proof refused source_check",),
     ),
     "broken-56-two-faults-future-date-and-unknown-field": (
         "#14750: page_life._page_versions and page_proof accept future date + unknown field",
@@ -259,8 +254,6 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
     "broken-57-switch-back-never-public-waiting-unread": (
         "#14750: page_life._page_versions accepts selecting an unread waiting edition",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
@@ -319,7 +312,7 @@ _NEW_FP = "b" * 64
 _PLAN_SHA = "e" * 64
 _TUTOR_SHA = "f" * 64
 _REVIEWER_MODEL = "gemini-4-neon-high"
-_BASE_COMMIT_DATE = "2026-12-25T10:00:00Z"
+_BASE_COMMIT_DATE = "2026-12-25T10:12:30Z"
 _LATER_COMMIT_DATE = "2026-12-25T14:00:00Z"
 _ORIG_COLLECT_GIT = page_life.collect_git_file_index
 
@@ -1617,6 +1610,11 @@ def _assert_truth_errors(
         if unexpected:
             raise RuntimeError(
                 f"{case_id}: unexpected regression outside known failure(s): " + "; ".join(unexpected)
+            )
+        stale = [marker for marker in expected_markers if not any(marker in err for err in wrong)]
+        if stale:
+            raise RuntimeError(
+                f"{case_id}: stale known-failure marker(s) matched no actual error: " + "; ".join(stale)
             )
     assert not wrong, "\n".join(wrong)
 
