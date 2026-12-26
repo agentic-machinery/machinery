@@ -514,6 +514,7 @@ def test_recent_finished_tasks_skips_formatting_discarded_history_and_attaches_p
     app = FastAPI()
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
+    delegate_router.recent_snapshot(ctx).refresh()
     with _loopback_client(app) as client:
         resp = client.get("/api/delegate/recent")
         assert resp.status_code == 200
@@ -593,6 +594,7 @@ def test_recent_endpoint_withholds_private_and_hidden_repository_local_names(tmp
     app = FastAPI()
     app.state.ctx = ctx
     app.include_router(delegate_router.router, prefix="/api/delegate")
+    delegate_router.recent_snapshot(ctx).refresh()
     with _loopback_client(app) as client:
         resp = client.get("/api/delegate/recent")
         assert resp.status_code == 200
