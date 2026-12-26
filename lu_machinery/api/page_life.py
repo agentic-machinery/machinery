@@ -51,6 +51,7 @@ WORKFLOW_SCHEMA = "page-workflow.v1"
 SNAPSHOT_SCHEMA = "page-life-snapshot.v1"
 LIST_SCHEMA = "page-life-list.v1"
 DETAIL_SCHEMA = "page-life-detail.v1"
+_SHARED_REF = "$shared"  # {"$shared": 3} in a packed page stands for the fourth value of the snapshot's "shared"
 
 WORKFLOW_DIR_REL = "plans/workflow"
 FRESHNESS_NOTE = "Refreshes every 3 minutes; healthy data is at most 7 minutes old. Older data and missing sources are marked."
@@ -4852,6 +4853,58 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
     return result
 
 
+def packed_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """The collected form: a task, message, prompt or input list that many steps and pages repeat is written once.
+
+    The response sanitizer refuses a body over its limit, and the collector then keeps the old list.
+    ``project_detail_response`` puts the values back; the list and the page requests read none of them.
+    """
+    shared: list[Any] = []
+    indexes: dict[str, int] = {}
+
+    def once(value: Any) -> Any:
+        if not value:
+            return value
+        index = indexes.setdefault(json.dumps(value, ensure_ascii=False), len(shared))
+        if index == len(shared):
+            shared.append(value)
+        return {_SHARED_REF: index}
+
+    pages = {}
+    for key, page in snapshot["pages"].items():
+        history = page.get("history")
+        pages[key] = {
+            **page,
+            "tasks": [once(task) for task in page["tasks"]],
+            "history": history and {**history, "messages": [once(message) for message in history["messages"]]},
+            "steps": [
+                {
+                    **step,
+                    "tasks": [once(task) for task in step["tasks"]],
+                    "inputs": once(step["inputs"]),
+                    "prompt": once(step["prompt"]),
+                    "planned": {
+                        **step["planned"],
+                        "inputs": once(step["planned"]["inputs"]),
+                        "prompt": once(step["planned"]["prompt"]),
+                    },
+                }
+                for step in page["steps"]
+            ],
+        }
+    return {**snapshot, "pages": pages, "shared": shared}
+
+
+def _unpacked(value: Any, shared: Sequence[Any]) -> Any:
+    if isinstance(value, Mapping):
+        if value.keys() == {_SHARED_REF}:
+            return shared[value[_SHARED_REF]]
+        return {key: _unpacked(child, shared) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_unpacked(child, shared) for child in value]
+    return value
+
+
 def project_detail_response(
     snapshot: Mapping[str, Any],
     *,
@@ -4869,6 +4922,8 @@ def project_detail_response(
     raw_page = pages_map.get(f"{kind}/{slug}")
     if not isinstance(raw_page, Mapping):
         return None
+    if "shared" in snapshot:
+        raw_page = _unpacked(raw_page, snapshot["shared"])
     raw_prompts = snapshot.get("prompts")
     prompt_store: Mapping[str, Any] = raw_prompts if isinstance(raw_prompts, Mapping) else {}
 
