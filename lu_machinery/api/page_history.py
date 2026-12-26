@@ -373,10 +373,11 @@ SELECT m.message_id, m.kind, m.sender, m.recipient, m.created_at, m.body_inline,
 FROM comms_messages m LEFT JOIN authority_message_metadata meta ON meta.message_id = m.message_id
 WHERE m.created_at >= ? ORDER BY m.created_at, m.message_id
 """
-# A message to several recipients has no recipient of its own; its deliveries name them.
+# A message to several recipients has no recipient of its own; its deliveries name them. CROSS JOIN makes SQLite take
+# the messages first: from the deliveries it would look up the message of each one ever sent, only to drop it by date.
 _RECIPIENTS = """
-SELECT m.message_id, d.recipient FROM authority_deliveries d JOIN comms_messages m ON m.message_id = d.message_id
-WHERE m.recipient IS NULL AND m.created_at >= ? ORDER BY d.recipient
+SELECT m.message_id, d.recipient FROM comms_messages m CROSS JOIN authority_deliveries d
+WHERE d.message_id = m.message_id AND m.recipient IS NULL AND m.created_at >= ? ORDER BY d.recipient
 """
 
 
