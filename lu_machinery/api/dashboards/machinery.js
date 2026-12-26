@@ -3,6 +3,7 @@
 (function initMachinery(root) {
   const API_TIMEOUT_MS = 8000;
   const REFRESH_MS = 30000;
+  const DISPLAY_CLOCK_MS = 1000;
   const OPTIONAL_WAIT_MS = 1500;
   const RETRY_LIMIT = 10;
   const THEME_KEY = "machinery-theme";
@@ -652,7 +653,7 @@
       load();
       setInterval(load, REFRESH_MS);
     }
-    setInterval(paint, 1000);
+    setInterval(paint, DISPLAY_CLOCK_MS);
     return section;
   }
 
@@ -1642,7 +1643,7 @@
       refreshAll();
       setInterval(refreshAll, REFRESH_MS);
       // This clock advances even if a refresh stalls or the network disappears. It makes no requests.
-      setInterval(tickPanels, 1000);
+      setInterval(tickPanels, DISPLAY_CLOCK_MS);
     }
 
     return {panels, latest, loadPanel, retryPanel, refreshAll, tickPanels, start};
@@ -2431,6 +2432,7 @@
   const Machinery = {
     API_TIMEOUT_MS,
     REFRESH_MS,
+    DISPLAY_CLOCK_MS,
     OPTIONAL_WAIT_MS,
     RETRY_LIMIT,
     FRESHNESS_LABELS,

@@ -1408,7 +1408,7 @@ function startBrief() {
     paintBrief(now);
     if (briefReading?.data) void refreshJournal24h(briefReading.data, briefReading, now);
     for (const key of Object.keys(FOLD_PANELS)) paintFoldAge(key, now);
-  }, 1000);
+  }, Machinery.DISPLAY_CLOCK_MS);
 }
 
 startBrief();
