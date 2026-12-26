@@ -21,20 +21,25 @@ from lu_machinery.agent_runtime.runner import InterAgentTransportError, validate
 from lu_machinery.agent_runtime.target_admission import COMPAT_TARGETS
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, product_root, state_root
+from lu_machinery.config_layer.agent_defaults import (
+    agent_default_model,
+    bridge_effort,
+    grok_default_model,
+    wire_models,
+)
 
-from ._ask_contract import EFFORT_CHOICES
+from ._ask_contract import effort_choices
 from ._config import BRIDGE_ENTRY, DISPATCH_ENTRY, MACHINERY_PACKAGE
 from ._dispatch_wrappers import (
     REVIEW_DEEP_INSTRUCTIONS,
     handle_review_deep,
 )
-from ._model import GROK_BUILD_DEFAULT_MODEL, check_model
+from ._model import check_model
 from ._opencode import (
-    GEMMA_MODEL,
-    GLM_MODEL,
-    OPENCODE_DEFAULT_MODEL,
     POOL_DEFAULT_VARIANT,
-    POOL_MODEL,
+    gemma_model,
+    glm_model,
+    pool_model,
 )
 from ._prompts import require_core_or_exit
 
@@ -266,12 +271,13 @@ def _build_codex_usage_report(window: str, entrypoint: str) -> dict:
 
     from lu_machinery.agent_runtime.usage import has_headroom
 
+    codex_model = agent_default_model("codex")
     unreadable_headroom = {"files": 0, "lines": 0, "records": 0}
-    has_room, headroom_reason = has_headroom("codex", "gpt-6.2-sol", unreadable=unreadable_headroom)
+    has_room, headroom_reason = has_headroom("codex", codex_model, unreadable=unreadable_headroom)
     if any(unreadable_headroom.values()):
         logging.getLogger(__name__).warning(
             "Codex headroom check for %s: unreadable usage records %s",
-            "gpt-6.2-sol",
+            codex_model,
             unreadable_headroom,
         )
     return {
@@ -285,7 +291,7 @@ def _build_codex_usage_report(window: str, entrypoint: str) -> dict:
         "by_account": dict(sorted(by_account.items())),
         "recent_rate_limits": sorted(recent_rate_limits),
         "headroom": {
-            "model": "gpt-6.2-sol",
+            "model": codex_model,
             # The account this process runs on; headroom counts only its limits.
             "codex_account": runtime_usage.current_codex_account() or "unattributed",
             "has_headroom": has_room,
@@ -435,7 +441,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_claude_parser.add_argument(
         "--type",
         default="query",
-        help="Message type (default: query; use advisory to pin claude-opus-5-6)",
+        help=f"Message type (default: query; use advisory to pin {agent_default_model('claude')})",
     )
     ask_claude_parser.add_argument("--data", help="Path to data file to attach")
     ask_claude_parser.add_argument(
@@ -596,7 +602,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_opencode_parser.add_argument("--data", help="Path to data file to attach")
     ask_opencode_parser.add_argument(
         "--model",
-        help=f"Deprecated alias for --to-model (default {OPENCODE_DEFAULT_MODEL})",
+        help=f"Deprecated alias for --to-model (default {agent_default_model('opencode')})",
     )
     ask_opencode_parser.add_argument("--from", dest="from_llm", help="Sender agent family")
     ask_opencode_parser.add_argument("--from-model", dest="from_model", help="Exact sender model")
@@ -606,7 +612,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # ask-deepseek (first-party DeepSeek v4 Flash via the opencode ACP seat; ⚠️ China-hosted, LOCAL-ONLY)
     ask_deepseek_parser = subparsers.add_parser(
         "ask-deepseek",
-        help="Send message AND invoke first-party DeepSeek (deepseek-v4.1-flash) via the opencode ACP seat (#6805). LOCAL-ONLY: data egresses to China, never in CI (use '-' for stdin)",
+        help=f"Send message AND invoke first-party DeepSeek ({agent_default_model('deepseek')}) via the opencode ACP seat (#6805). LOCAL-ONLY: data egresses to China, never in CI (use '-' for stdin)",
     )
     ask_deepseek_parser.add_argument("content", help="Message content (use '-' to read from stdin)")
     ask_deepseek_parser.add_argument("--task-id", required=True, help="Task ID")
@@ -620,7 +626,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # ask-pool (poolside.ai laguna-s-2.1 — cross-family CODE + web-verify specialist)
     ask_pool_parser = subparsers.add_parser(
         "ask-pool",
-        help="Send message AND invoke poolside.ai (laguna-s-2.1) via the opencode router (use '-' for stdin)",
+        help=f"Send message AND invoke poolside.ai ({pool_model()}) via the opencode router (use '-' for stdin)",
     )
     ask_pool_parser.add_argument("content", help="Message content (use '-' to read from stdin)")
     ask_pool_parser.add_argument("--task-id", required=True, help="Task ID")
@@ -633,7 +639,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Reasoning effort (default {POOL_DEFAULT_VARIANT}; use high/max for harder tasks)",
     )
     ask_pool_parser.add_argument(
-        "--model", default=None, help=f"Deprecated alias for --to-model (default {POOL_MODEL})"
+        "--model", default=None, help=f"Deprecated alias for --to-model (default {pool_model()})"
     )
     ask_pool_parser.add_argument("--from", dest="from_llm", help="Sender agent family")
     ask_pool_parser.add_argument("--from-model", dest="from_model", help="Exact sender model")
@@ -643,7 +649,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # ask-glm (Zhipu glm-5.3 — cross-family CODE + review; ⚠️ China-hosted, LOCAL-ONLY)
     ask_glm_parser = subparsers.add_parser(
         "ask-glm",
-        help="Send message AND invoke Zhipu GLM (glm-5.3) via opencode. LOCAL-ONLY: data egresses to China, never in CI (use '-' for stdin)",
+        help=f"Send message AND invoke Zhipu GLM ({glm_model()}) via opencode. LOCAL-ONLY: data egresses to China, never in CI (use '-' for stdin)",
     )
     ask_glm_parser.add_argument("content", help="Message content (use '-' to read from stdin)")
     ask_glm_parser.add_argument("--task-id", required=True, help="Task ID")
@@ -652,7 +658,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_glm_parser.add_argument(
         "--model",
         default=None,
-        help=f"Deprecated alias for --to-model (default {GLM_MODEL}; e.g. zai/glm-5.3-flash or zai-coding-plan/glm-5.3)",
+        help=f"Deprecated alias for --to-model (default {glm_model()}; one of {', '.join(wire_models('glm').values())})",
     )
     ask_glm_parser.add_argument("--from", dest="from_llm", help="Sender agent family")
     ask_glm_parser.add_argument("--from-model", dest="from_model", help="Exact sender model")
@@ -671,7 +677,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_gemma_parser.add_argument(
         "--model",
         default=None,
-        help=f"Deprecated alias for --to-model (default {GEMMA_MODEL} — $0 via Google AI Studio direct; e.g. google-ais/gemma-4-26b-a4b-it, or the PAID openrouter/google/gemma-4-31b-it fallback)",
+        help=f"Deprecated alias for --to-model (default {gemma_model()} — $0 via Google AI Studio direct)",
     )
     ask_gemma_parser.add_argument("--from", dest="from_llm", help="Sender agent family")
     ask_gemma_parser.add_argument("--from-model", dest="from_model", help="Exact sender model")
@@ -714,7 +720,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ask_grok_build_parser.add_argument(
         "--model",
-        help=f"Deprecated alias for --to-model (default {GROK_BUILD_DEFAULT_MODEL})",
+        help=f"Deprecated alias for --to-model (default {grok_default_model()})",
     )
     ask_grok_build_parser.add_argument("--from", dest="from_llm", help="Sender agent family")
     ask_grok_build_parser.add_argument("--from-model", dest="from_model", help="Exact sender model")
@@ -760,7 +766,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "Omit --effort for ordinary ACP asks. "
                     "Native reviews use the selected model's supported efforts."
                 )
-            ask_parser.add_argument("--effort", choices=EFFORT_CHOICES, help=effort_help)
+            ask_parser.add_argument("--effort", choices=effort_choices(), help=effort_help)
         ask_parser.description = (
             "Send an ordinary ask through ACP; use review intent for toolful code review.\n"
             "Provider delays are allowed: no inactivity deadline, only a 24-hour hang guard."
@@ -866,9 +872,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review_deep_parser.add_argument(
         "--effort",
-        default="xhigh",
-        choices=["low", "medium", "high", "xhigh", "max"],
-        help="Claude effort level (default: xhigh).",
+        default=bridge_effort("deep_review_effort"),
+        choices=effort_choices(),
+        help="Claude effort level (default: %(default)s).",
     )
     review_deep_parser.add_argument(
         "--dry-run",

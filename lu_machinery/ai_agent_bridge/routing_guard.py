@@ -23,6 +23,8 @@ from __future__ import annotations
 import os
 import re
 
+from lu_machinery.config_layer.agent_defaults import agent_default_model
+
 from ._config import DISPATCH_ENTRY
 
 _QWEN_RE = re.compile(r"(?:^|[/:_-])qwen", re.IGNORECASE)
@@ -69,7 +71,7 @@ _OX_ALPHA_RETIRED_RE = re.compile(
     re.IGNORECASE,
 )
 _OVERRIDE_ENV = "LU_ROUTING_GUARD_OVERRIDE"
-SAVANT_MODEL = "subq-savant-1.4"
+SAVANT_FAMILY = "subquadratic"
 SAVANT_PROVIDER = "subq"
 
 
@@ -77,11 +79,28 @@ class RoutingGuardError(RuntimeError):
     """A model invocation violates routing policy."""
 
 
+def savant_model() -> str:
+    """The catalog's one Savant model. The family, not an endpoint setting, decides what is restricted."""
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    models = [name for name, row in load_model_catalog()["models"].items() if row["family"] == SAVANT_FAMILY]
+    if len(models) != 1:
+        raise RoutingGuardError(f"model_catalog.yaml: expected one {SAVANT_FAMILY} model, found {models}")
+    return str(models[0])
+
+
+def __getattr__(name: str) -> str:
+    # The dispatcher still imports the name; S03b moves it to savant_model().
+    if name == "SAVANT_MODEL":
+        return savant_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def savant_request_store(data_class: str | None) -> bool:
     """Resolve an explicitly admitted class to its per-request storage policy."""
     from lu_machinery.review.model_catalog import load_model_catalog
 
-    classes = load_model_catalog()["models"][SAVANT_MODEL].get("data_classes")
+    classes = load_model_catalog()["models"][savant_model()].get("data_classes")
     store = classes.get(data_class) if isinstance(classes, dict) and data_class is not None else None
     if not isinstance(store, bool):
         raise RoutingGuardError(
@@ -108,8 +127,9 @@ def assert_model_routing_allowed(
     if refusal := retired_model_refusal(model, catalog):
         raise RoutingGuardError(f"{context}: {refusal}")
     text = str(model or "").strip()
-    if canonical_model_id(text, catalog) == SAVANT_MODEL:
-        if transport != f"opencode/{SAVANT_PROVIDER}" or text != SAVANT_MODEL:
+    identity = canonical_model_id(text, catalog)
+    if identity is not None and catalog["models"][identity]["family"] == SAVANT_FAMILY:
+        if transport != f"opencode/{SAVANT_PROVIDER}" or text != identity:
             raise RoutingGuardError(f"{context}: savant_transport_refused: use the pinned native OpenCode SubQ route")
         try:
             savant_request_store(data_class)
@@ -124,7 +144,7 @@ def assert_model_routing_allowed(
             f"{context}: {text!r} is the retired OpenRouter stealth ox-alpha pin "
             "(delisted 2026-08-26). z.ai GLM subscription is retired "
             "(operator 2026-09-03). Default Flash/code workhorse: "
-            f"`{DISPATCH_ENTRY} dispatch --agent codex --model gpt-6.2-sol --effort high`. OpenRouter glm only with "
+            f"`{DISPATCH_ENTRY} dispatch --agent codex --model {agent_default_model('codex')} --effort high`. OpenRouter glm only with "
             f"explicit operator ask + {_OVERRIDE_ENV}=1."
         )
     if _QWEN_RE.search(text):
@@ -155,7 +175,7 @@ def assert_model_routing_allowed(
             f"{context}: {text!r} routes GLM through OpenRouter. "
             "z.ai GLM subscription is retired (operator 2026-09-03); do not "
             "dispatch `--agent glm`. Default Flash/code workhorse: "
-            f"`{DISPATCH_ENTRY} dispatch --agent codex --model gpt-6.2-sol --effort high`. OpenRouter glm only with "
+            f"`{DISPATCH_ENTRY} dispatch --agent codex --model {agent_default_model('codex')} --effort high`. OpenRouter glm only with "
             f"explicit operator ask + {_OVERRIDE_ENV}=1."
         )
     if _DEEPSEEK_RETIRED_PREFIX_RE.match(text):
@@ -185,7 +205,6 @@ def assert_model_routing_allowed(
     if ais_prefix:
         # Fail closed (C-4967): google-ais carries only a Gemma model the catalog names and whose
         # catalog row admits routing. The catalog row decides; no model id is hard-coded here.
-        identity = canonical_model_id(text, catalog)
         if identity is None:
             raise RoutingGuardError(f"{context}: {unknown_model_refusal(text)}")
         if catalog["models"][identity]["lifecycle"] not in {"active", "fallback"}:

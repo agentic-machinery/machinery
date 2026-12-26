@@ -24,7 +24,7 @@ def source(tmp_path):
         'default_subagent_model = "gpt-6.1-terra"\n'
         'default_subagent_reasoning_effort = "high"\n'
     )
-    for name, (model, effort, sandbox) in deployer.PROFILE_ROLES.items():
+    for name, (model, effort, sandbox) in deployer.profile_roles().items():
         (root / f"agents/{name}.toml").write_text(
             f'name = "{name}"\nmodel = "{model}"\n'
             'description = "Bounded role"\ndeveloper_instructions = "Stay within owned paths."\n'
@@ -92,9 +92,9 @@ def test_read_only_clean_install(source):
     assert deployer.deploy(source, home, check=True) == 1
     assert not home.exists()
     assert deployer.deploy(source, home) == 0
-    assert tomllib.loads((home / "config.toml").read_text()) == deployer.EXPECTED
+    assert tomllib.loads((home / "config.toml").read_text()) == deployer.approved_config()
     assert (home / "AGENTS.md").read_bytes() == (source / "AGENTS.md").read_bytes()
-    for name in deployer.PROFILE_ROLES:
+    for name in deployer.profile_roles():
         assert (home / f"agents/{name}.toml").is_file()
     before = snapshot(home)
     (source / "AGENTS.md").write_text("changed")
@@ -271,7 +271,7 @@ def test_partial_failure_retains_recovery(source, monkeypatch):
     assert json.loads((run / "receipt.json").read_text())["status"] == "partial_failure"
 
 
-@pytest.mark.parametrize("name", deployer.PROFILE_ROLES)
+@pytest.mark.parametrize("name", deployer.profile_roles())
 @pytest.mark.parametrize("field", ["model", "model_reasoning_effort", "sandbox_mode"])
 def test_role_matrix_cannot_be_swapped(source, name, field):
     profile = source / f"agents/{name}.toml"
@@ -375,7 +375,32 @@ def test_merge_config_keeps_unicode_separators_inside_strings(separator):
     merged = deployer.merge_config(data)
 
     parsed = tomllib.loads(merged.decode())
-    assert parsed["model"] == deployer.EXPECTED["model"]
+    assert parsed["model"] == deployer.approved_config()["model"]
     assert parsed["note"] == f'x{separator}model = "forged"'
-    assert parsed["agents"] == deployer.EXPECTED["agents"]
+    assert parsed["agents"] == deployer.approved_config()["agents"]
     assert merged.count(b"\r\n") == 1
+
+
+def test_approved_settings_follow_the_configuration_override(source, monkeypatch):
+    """Defect class: literals in the deployer keep approving the packaged models after an operator changes them."""
+    overrides = source.parent / "overrides"
+    overrides.mkdir(mode=0o755)
+    override = overrides / "agent_defaults.yaml"
+    override.write_text(
+        "codex_home:\n  config:\n    model: gpt-6.2-sol\n  profiles:\n    terra_coder_high:\n      effort: medium\n"
+    )
+    override.chmod(0o644)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(overrides))
+    home = source.parent / "home"
+
+    with pytest.raises(deployer.DeployError, match="four approved settings"):
+        deployer.deploy(source, home)
+    config = source / "config.toml"
+    config.write_text(config.read_text().replace('model = "gpt-6.1-terra"', 'model = "gpt-6.2-sol"', 1))
+    with pytest.raises(deployer.DeployError, match="approved model, effort, and sandbox"):
+        deployer.deploy(source, home)
+    profile = source / "agents/terra_coder_high.toml"
+    profile.write_text(profile.read_text().replace('model_reasoning_effort = "high"', 'model_reasoning_effort = "medium"'))
+
+    assert deployer.deploy(source, home) == 0
+    assert tomllib.loads((home / "config.toml").read_text())["model"] == "gpt-6.2-sol"

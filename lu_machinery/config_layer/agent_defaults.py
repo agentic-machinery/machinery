@@ -168,6 +168,22 @@ def claude_model_ladder() -> tuple[str, ...]:
     return tuple(str(m) for m in load_agent_defaults()["ai_llm"]["claude_model_ladder"])
 
 
+def ai_llm_claude_effort() -> str:
+    """Return the ai_llm default effort for Claude calls."""
+    return str(load_agent_defaults()["ai_llm"]["claude_effort"])
+
+
+def bridge_effort(field: str) -> str:
+    """Return one ``bridge`` effort default, such as ``deep_review_effort``."""
+    return str(load_agent_defaults()["bridge"][field])
+
+
+def codex_home_settings() -> dict[str, Any]:
+    """Return the approved Codex home: its ``config`` settings and ``profiles`` roles."""
+    settings: dict[str, Any] = load_agent_defaults()["codex_home"]
+    return settings
+
+
 def agy_gemini_model() -> str:
     """Return the ai_llm primary AGY Gemini model."""
     return str(load_agent_defaults()["ai_llm"]["agy_gemini_model"])

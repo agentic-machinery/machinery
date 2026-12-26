@@ -7,10 +7,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import load_agent_defaults
 
-EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max")
 
-
+def effort_choices() -> tuple[str, ...]:
+    """The configured effort levels, lowest first."""
+    return tuple(load_agent_defaults()["efforts"])
 
 
 def resolve_model_selection(

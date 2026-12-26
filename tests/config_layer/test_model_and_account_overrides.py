@@ -319,7 +319,7 @@ def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_r
             "ukrainian_seats.anthropic_model",
         ),
         (
-            "merge_mode: replace\nschema_version: 1\naccounts:\n  claude:\n    default: a\n    subscription_labels: [a]\n    api_key_labels: [kk]\n  codex:\n    default: sub\n    bound_accounts: [b-sub]\n    subscription_accounts: [sub, b-sub]\n    aliases: {}\n  agy:\n    default: a\n    bound_accounts: [b]\nagents:\n  claude:\n    default_model: claude-opus-5-5\nopencode:\n  default_endpoint: deepseek\n  models:\n    deepseek: deepseek/deepseek-flash\n  openrouter_providers: [fireworks/us]\n  openrouter_variant: high\n  savant_default_effort: high\nukrainian_seats:\n  anthropic_model: claude-opus-5-5\nai_llm:\n  claude_model_ladder: [claude-opus-5-5]\n  agy_gemini_model: gemini-4-hydrogen-medium\nagent_aliases: {}\n",
+            "merge_mode: replace\nschema_version: 1\naccounts:\n  claude:\n    default: a\n    subscription_labels: [a]\n    api_key_labels: [kk]\n  codex:\n    default: sub\n    bound_accounts: [b-sub]\n    subscription_accounts: [sub, b-sub]\n    aliases: {}\n  agy:\n    default: a\n    bound_accounts: [b]\nagents:\n  claude:\n    default_model: claude-opus-5-5\nopencode:\n  default_endpoint: deepseek\n  models:\n    deepseek: deepseek/deepseek-flash\n  openrouter_providers: [fireworks/us]\n  openrouter_variant: high\n  savant_default_effort: high\nukrainian_seats:\n  anthropic_model: claude-opus-5-5\nai_llm:\n  claude_model_ladder: [claude-opus-5-5]\n  agy_gemini_model: gemini-4-hydrogen-medium\nbridge: {}\ncodex_home: {}\nagent_aliases: {}\n",
             "agents",
         ),
     ],
@@ -539,3 +539,128 @@ def test_agy_display_alias_refreshes_without_reimport_and_cannot_unretire_a_mode
         AgyAdapter.resolve_model_slug("Old Selector")
     path.unlink()
     assert AgyAdapter.resolve_model_slug(label) is None
+
+
+def test_bridge_and_ai_llm_defaults_follow_overrides_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a model or effort literal in the bridge or ai_llm ignores agent_defaults.yaml."""
+    from lu_machinery.ai_agent_bridge import _cli, _dispatch_wrappers, _opencode, routing_guard
+    from lu_machinery.ai_llm import claude_call, codex_call, fallback
+
+    override_dir = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    _write_override(
+        override_dir,
+        "agent_defaults.yaml",
+        (
+            "agents:\n"
+            "  codex: {default_model: gpt-6.3-astra, default_effort: low}\n"
+            "  claude: {default_model: claude-opus-5-5}\n"
+            "acpx:\n"
+            "  acpx-pool-shadow: {default_model: poolside/laguna-xs-2.1}\n"
+            "  acpx-glm-shadow: {default_model: glm-5.3-flash}\n"
+            "  acpx-gemma-shadow: {default_model: google-ais/gemma-test}\n"
+            "opencode:\n"
+            "  effort_variants: {low: high}\n"
+            "ai_llm: {claude_effort: medium, agy_gemini_model: gemini-4-neon-high}\n"
+            "bridge: {deep_review_effort: low, glm_advisory_effort: low}\n"
+        ),
+    )
+
+    assert _cli._build_parser().parse_args(["review-deep", "1"]).effort == "low"
+    monkeypatch.setattr(_dispatch_wrappers, "product_root", lambda: tmp_path)
+    command = _dispatch_wrappers.build_review_deep_command(
+        "1", tmp_path / "prompt.md", "low", pr={"headRefName": "topic", "headRefOid": "a" * 40}
+    )
+    assert command[command.index("--model") + 1] == "claude-opus-5-5"
+    assert _opencode.pool_model() == "poolside/poolside/laguna-xs-2.1"
+    assert _opencode.glm_model() == "zai/glm-5.3-flash"
+    assert _opencode.gemma_model() == "google-ais/gemma-test"
+    assert _opencode._resolve_opencode_effort(lane="ask-gemma", effort="low")[0] == "high"
+    with monkeypatch.context() as patched:
+        # The catalog refuses every GLM name first; reach the guard's own hint.
+        patched.setattr("lu_machinery.review.model_catalog.retired_model_refusal", lambda *_args, **_kwargs: None)
+        with pytest.raises(routing_guard.RoutingGuardError, match=r"--model gpt-6\.3-astra"):
+            routing_guard.assert_model_routing_allowed("openrouter/z-ai/glm-9", context="test")
+
+    assert fallback.AGY_GEMINI_MODEL == "gemini-4-neon-high"
+    assert [(rung.model, rung.cli) for rung in fallback.build_gemini_ladder()] == [("gemini-4-neon-high", "agy-cli")]
+    efforts: dict[str, Any] = {}
+    for module, call in (
+        (claude_call, claude_call.call_claude_with_fallback),
+        (codex_call, codex_call.call_codex_with_fallback),
+    ):
+        monkeypatch.setattr(
+            module, "call_agent_with_fallback", lambda **kwargs: efforts.update({kwargs["agent_name"]: kwargs["effort"]})
+        )
+        call("prompt", task_name="test")
+    assert efforts == {"claude": "medium", "codex": "low"}
+
+
+def test_glm_advisory_ask_uses_the_configured_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the GLM advisory default is a literal, or it leaks into ordinary asks."""
+    from lu_machinery.ai_agent_bridge import _opencode
+    from lu_machinery.config_layer import agent_defaults
+
+    config = agent_defaults.load_agent_defaults()
+    monkeypatch.setattr(
+        agent_defaults,
+        "load_agent_defaults",
+        lambda: {**config, "bridge": {**config["bridge"], "glm_advisory_effort": "low"}},
+    )
+    monkeypatch.setattr(_opencode, "require_core_or_exit", lambda _verb: None)
+    monkeypatch.setattr(_opencode, "_assert_glm_egress_allowed", lambda: None)
+    monkeypatch.setattr(_opencode, "resolve_model_selection", lambda **_kwargs: "admitted-model")
+    variants: list[str] = []
+    monkeypatch.setattr(
+        _opencode, "_enqueue_opencode_ask", lambda *_args, variant, **_kwargs: variants.append(variant) or "job"
+    )
+    for msg_type in ("advisory", "query"):
+        _opencode.ask_glm("question", "t", msg_type=msg_type)
+    assert variants == ["minimal", _opencode.GLM_DEFAULT_VARIANT]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "bridge.deep_review_effort",
+        "bridge.glm_advisory_effort",
+        "ai_llm.claude_effort",
+        "codex_home.config.model",
+        "codex_home.config.agents.default_subagent_reasoning_effort",
+        "codex_home.profiles.sol_coder_high.sandbox",
+    ],
+)
+def test_complete_replacement_without_a_required_setting_names_it(
+    key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a setting missing from the configuration is replaced by a value in code."""
+    from lu_machinery.config_layer import agent_defaults
+
+    data = yaml.safe_load(machinery_path("config/agent_defaults.yaml").read_text(encoding="utf-8"))
+    *parents, leaf = key.split(".")
+    row = data
+    for parent in parents:
+        row = row[parent]
+    del row[leaf]
+    override_dir = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    _write_override(override_dir, "agent_defaults.yaml", yaml.safe_dump({"merge_mode": "replace", **data}))
+    with pytest.raises(ConfigOverrideError) as error:
+        agent_defaults.load_agent_defaults()
+    assert error.value.key_path == key
+
+
+def test_savant_restriction_follows_the_catalog_not_the_endpoint_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: pointing the SubQ endpoint at another model lifts the data restriction from Savant."""
+    from lu_machinery.ai_agent_bridge import routing_guard
+
+    savant = routing_guard.savant_model()
+    override_dir = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    _write_override(override_dir, "agent_defaults.yaml", "opencode:\n  models:\n    subq: subq/another-model\n")
+    with pytest.raises(routing_guard.RoutingGuardError, match="savant_transport_refused"):
+        routing_guard.assert_model_routing_allowed(savant, context="test", transport="opencode/openrouter")
+    with pytest.raises(routing_guard.RoutingGuardError, match="savant_data_class_refused"):
+        routing_guard.assert_model_routing_allowed(savant, context="test", transport="opencode/subq")

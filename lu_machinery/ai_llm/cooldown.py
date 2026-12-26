@@ -77,7 +77,7 @@ def set_api_cooldown(duration_s: int = DEFAULT_COOLDOWN_S) -> float:
         "expires_at": expires_at,
         "set_at": now,
         "duration_s": duration_s,
-        "reason": "gemini-api-429",
+        "reason": "gemini-api-429",  # not-a-parameter: names the HTTP 429 cause, not a model
     }
     # Atomic write: write to temp, rename. Avoids readers seeing a
     # partial file under concurrent writes.

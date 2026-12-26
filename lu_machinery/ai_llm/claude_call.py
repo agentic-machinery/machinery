@@ -7,15 +7,13 @@ from pathlib import Path
 from .agent_runtime_call import call_agent_with_fallback
 from .fallback import CallResult
 
-CLAUDE_MODEL_LADDER = ("claude-opus-5-6",)
-
 
 def call_claude_with_fallback(
     prompt: str,
     *,
     task_name: str,
     preferred_model: str | None = None,
-    effort: str | None = "xhigh",
+    effort: str | None = None,
     per_rung_timeout_s: int | None = None,
     overall_timeout_s: int | None = None,
     max_retries: int = 3,
@@ -24,8 +22,8 @@ def call_claude_with_fallback(
     logger: Callable[[str], None] | None = None,
     sleep_fn: Callable[[int, str], None] | None = None,
 ) -> CallResult:
-    """Call Claude Code through the agent_runtime adapter."""
-    from lu_machinery.config_layer.agent_defaults import claude_model_ladder
+    """Call Claude Code through the agent_runtime adapter. Omitted effort uses ``ai_llm.claude_effort``."""
+    from lu_machinery.config_layer.agent_defaults import ai_llm_claude_effort, claude_model_ladder
 
     ladder = claude_model_ladder()
     return call_agent_with_fallback(
@@ -34,7 +32,7 @@ def call_claude_with_fallback(
         task_name=task_name,
         preferred_model=preferred_model if preferred_model is not None else ladder[0],
         fallback_models=ladder,
-        effort=effort,
+        effort=effort if effort is not None else ai_llm_claude_effort(),
         per_rung_timeout_s=per_rung_timeout_s,
         overall_timeout_s=overall_timeout_s,
         max_retries=max_retries,
