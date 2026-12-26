@@ -154,10 +154,13 @@ def violations(source: str, *, embedded: bool = True) -> list[tuple[int, str]]:
     return sorted(found)
 
 
-def check(root: Path) -> list[str]:
+def check(root: Path, files: list[Path] | None = None) -> list[str]:
     """Scan one machinery package directory, failing closed on missing/unreadable source."""
-    paths = sorted(root.rglob("*.py"))
-    if not root.is_dir() or not paths or not (root / _HELPER).is_file():
+    triggers = {root / "lint/json_readers.py", root / _HELPER}
+    # The hook also passes its own configuration outside the package.
+    full = not files or any(p in triggers or not p.is_relative_to(root) or ".." in p.parts for p in files)
+    paths = sorted(root.rglob("*.py")) if full else sorted({p for p in files or () if p.match("*.py")})
+    if not root.is_dir() or (full and not paths) or not (root / _HELPER).is_file():
         return [f"{root}: json_reader_scan_incomplete: package or bounded helper missing"]
     errors: list[str] = []
     for path in paths:
@@ -184,8 +187,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=Path("lu_machinery"),
                         help="Machinery package directory to scan, e.g. lu_machinery (default: lu_machinery)")
+    parser.add_argument("--files", nargs="*", type=Path,
+                        help="Check listed paths (e.g. lu_machinery/example.py). Omit for a full scan.")
     args = parser.parse_args(argv)
-    errors = check(args.root)
+    errors = check(args.root, args.files)
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

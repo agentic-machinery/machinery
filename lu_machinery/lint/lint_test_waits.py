@@ -479,9 +479,25 @@ def _ini_rows(name: str, text: str) -> list[WaitFinding]:
 def collect(root: Path) -> tuple[list[WaitFinding], list[str]]:
     """Census Python tests under ``root`` plus pytest rerun options in its config."""
 
+    findings, fatal, _ = _collect(root, None)
+    return findings, fatal
+
+
+def _collect(root: Path, files: Sequence[str] | None) -> tuple[list[WaitFinding], list[str], set[str]]:
     paths, fatal = _python_tests(root)
+    # Pre-commit supplies no argument for a removed or renamed pytest config.
+    if files is not None and (root / ".git").exists() and subprocess.run(
+        ["git", "diff", "--cached", "--quiet", "--no-renames", "--diff-filter=D", "--", "pyproject.toml", *_INI_FILES],
+        cwd=root, timeout=_GIT_TIMEOUT_SECONDS, check=False,
+    ).returncode:
+        files = None
+    # Exempt only *present* unselected tests. Deleted and renamed paths
+    # must still compare stale, even if an untracked copy remains on disk.
+    unchanged = set(paths).difference(files) if files is not None else set()
     findings: list[WaitFinding] = []
     for rel in paths:
+        if rel in unchanged:
+            continue
         try:
             source = (root / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
@@ -495,7 +511,7 @@ def collect(root: Path) -> tuple[list[WaitFinding], list[str]]:
     config, config_fatal = _config_findings(root)
     fatal.extend(config_fatal)
     findings.extend(config)
-    return findings, fatal
+    return findings, fatal, unchanged
 
 
 def _entries_from_rows(rows: object, where: str) -> list[WaitFinding]:
@@ -712,6 +728,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Rewrite the baseline from the current census and exit. Example: --write-baseline.",
     )
+    parser.add_argument(
+        "--files", nargs="*", metavar="PATH",
+        help="Limit checks to listed tests (e.g. tests/test_example.py) and missing rows. "
+             "Omit for a full scan. Rule changes and baseline writes always scan all tests.",
+    )
     args = parser.parse_args(argv)
     try:
         root = (args.root if args.root is not None else _default_root()).resolve()
@@ -726,12 +747,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_baseline(baseline, findings)
             print(f"Wrote {len(findings)} test-wait sites")
             return 0
-        current, fatal = collect(root)
+        files = args.files
+        if files is not None and any(not name.startswith("tests/") for name in files):
+            files = None  # The hook also passes changed rules, config and baseline.
+        current, fatal, unchanged = _collect(root, files)
         if fatal:
             print("\n".join(fatal), file=sys.stderr)
             return 1
         entries = load_entries(baseline)
-        violations = compare(current, entries)
+        violations = compare(current, (item for item in entries if item.path not in unchanged))
         violations.extend(shrink_violations(root, baseline, entries))
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError, tomllib.TOMLDecodeError) as exc:
         print(f"test wait lint could not run: {exc}", file=sys.stderr)
@@ -739,7 +763,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if violations:
         print("\n".join(violations), file=sys.stderr)
         return 1
-    print(f"OK: test wait lint matches the baseline ({len(current)} frozen)")
+    print(f"OK: test wait lint matches the baseline ({len(entries)} frozen)")
     return 0
 
 
