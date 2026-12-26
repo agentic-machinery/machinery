@@ -111,7 +111,7 @@ def diagnose_handoff(
 ) -> HandoffStatus:
     """Return a portable diagnosis; never mutates the stream."""
     current = now or utc_now()
-    dump = store.dump_stream(stream_id)
+    dump = store.dump_live_session(stream_id)
     sessions = dump.get("sessions") or []
     lease = dump.get("lease")  # current projection (one row per stream)
     live = [s for s in sessions if s.get("state") in {"open", "rolling"}]
