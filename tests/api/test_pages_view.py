@@ -538,3 +538,48 @@ count = asked.length;
 await tick(LIVE_EVERY_MS);
 assert.equal(asked.length, count);
 """)
+
+
+def test_the_page_says_in_plain_words_what_runs_what_holds_it_and_what_changed(tmp_path: Path) -> None:
+    """Defect class: silence about a running step reads as "nothing runs", a cause stays a code, or old tries disappear."""
+    _run(tmp_path, r"""
+const at = '2026-12-26T21:14:00Z', plain = html => visible(html).replace(/\s+/g, ' ');
+const data = {page: page('lesson-01', {next_action: act({needs_decision: true, decision_reason: 'owner_approval'})}), running: [], changes: []};
+assert.match(plain(renderRunning(data)), /What runs now Nothing runs now\. It waits for a person\. The owner has to read it/);
+assert.equal(renderRunning({...data, running: undefined}), '');   // the stored records do not know it, so they say nothing
+
+data.page = page('lesson-01');
+data.running = [
+  {what: 'task', step: 'final_read', who: 'gemini-4-neon-high', mode: 'read-only', state: 'running', since: at, pr: 7},
+  {what: 'runner', step: 'sound', state: 'waiting', try: 2, reason: 'no_capacity', since: null},
+  {what: 'queue', position: 2, since: at, pr: 7},
+  {what: 'check', name: 'Links <b>', state: 'running', since: at, pr: 7},
+  {what: 'check', name: 'Frontend', state: 'failure', since: at, pr: 7},
+];
+const [runs, held] = plain(renderRunning(data)).split('The new version cannot go on:');
+assert.match(runs, /Final reading: Gemini 4 Neon reads and checks it, since 26 Dec 2026, 21:14 UTC · pull request 7/);
+assert.match(runs, /Sound: the page runner waits, try 2\. Reason: no capacity/);
+assert.match(runs, /merge queue, place 2, since/);
+assert.match(runs, /“Links &lt;b&gt;” runs/);
+assert.match(held, /“Frontend” failed, since 26 Dec/);
+assert.doesNotMatch(runs + held, /Nothing runs/);
+// "No task is active" stood on a page while an agent and a reviewer worked on its new version.
+assert.match(plain(renderPage({...data, page: page('lesson-01')})), /Somebody is working on this page now/);
+assert.doesNotMatch(plain(renderPage({...data, page: page('lesson-01')})), /No task is active|Nobody has started/);
+
+const failed = {what: 'task', at, who: 'claude-opus-5-6', mode: 'workspace-write', state: 'timeout', reason: 'process_deadline_timeout'};
+data.changes = [
+  {what: 'review', at, who: 'gpt-6.2-sol', state: 'CHANGES_REQUESTED', pr: 7},
+  {what: 'step', at, who: 'gemini-4-neon, gpt-6.2-sol', step: 'sound', state: 'does not count', reason: 'too_early'},
+  {what: 'attempt', at, step: 'sound', try: 1, state: 'failed', reason: null}, {what: 'merged', at, pr: 7},
+  {what: 'files', at, pr: 7}, {what: 'queue', at, pr: 7}, failed,
+];
+const html = renderChanges(data);
+assert.match(plain(html), /21:14 UTC GPT 6\.2 Sol asked for changes\. · pull request 7/);
+assert.match(plain(html), /Sound: does not count, by Gemini 4 Neon and GPT 6\.2 Sol\. It was done before an earlier step was finished/);
+assert.match(plain(html), /Sound, try 1: failed\./);
+assert.equal(changeText({what: 'queue', at, state: 'queued', reason: null}), 'The new version entered the merge queue.');
+assert.equal(changeText({what: 'queue', at, state: 'removed', reason: 'failed_checks'}), 'The new version left the merge queue. Reason: failed checks.');
+assert.match(html, /1 earlier change<\/summary>[\s\S]*Claude Opus 5\.6 \(writing\) ran out of time\. Reason: process deadline timeout/);
+assert.match(plain(renderChanges({changes: []})), /No change is recorded/);
+""")

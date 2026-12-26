@@ -28,7 +28,7 @@ from urllib.parse import quote
 
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.monitor_context import MonitorContext
-from lu_machinery.common import github_client
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
@@ -39,6 +39,7 @@ STALE_AFTER_S = 60.0  # not-a-parameter: an answer that nobody renewed for this 
 GITHUB_LATE_S = 120.0  # not-a-parameter: four missed reads
 _COLLECT_EVERY_S = 3.0  # not-a-parameter: a busy task store cannot make one look collect without a pause
 _RECENT = timedelta(days=2)  # not-a-parameter: older events are in the page's permanent record
+_MAX_CHANGES = 200  # not-a-parameter: the newest changes; the records keep all
 _MAX_LOOKS = 16  # not-a-parameter: pages kept in memory
 _READERS = 4  # not-a-parameter: a few reads at a time spare GitHub
 _GITHUB_TIMEOUT_S = 20.0  # not-a-parameter: bound of one GitHub read
@@ -70,6 +71,7 @@ class Pull:
 class _GitHub:
     pulls: tuple[Pull, ...] = ()
     contents: Mapping[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = field(default_factory=dict)
+    gates: Mapping[int, dict[str, Any]] = field(default_factory=dict)  # what each looked version waits for on GitHub
     main: str | None = None
     main_at: str | None = None
     read_at: float | None = None
@@ -89,15 +91,21 @@ class _Page:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
+# What a reading of GitHub can end with: no answer, a refusal, or an answer of another form.
+_GITHUB_FAULTS = (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError)
 Get = Callable[[str], Any]
+Queue = Callable[[list[int]], dict[int, dict[str, Any]]]
 
 
 class Live:
-    """The looks of one Monitor process. ``get`` reads one GitHub REST endpoint of the content repository."""
+    """The looks of one Monitor process. ``get`` reads one GitHub REST endpoint of the content repository, ``queue``
+    what its merge queue did with pull requests, which REST does not show."""
 
-    def __init__(self, ctx: MonitorContext, get: Get | None = None, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, ctx: MonitorContext, get: Get | None = None, queue: Queue | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
         self._ctx = ctx
         self._get = get or _github_get
+        self._queue = queue or _github_queue
         self._clock = clock
         self._lock = threading.Lock()
         self._github = _GitHub()
@@ -123,7 +131,7 @@ class Live:
             reason = None
         except github_client.GitHubRateLimited:
             reason = "github_rate_limited"
-        except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
+        except _GITHUB_FAULTS:
             _log.info("page live: GitHub not read", exc_info=True)
         finally:
             with self._lock:
@@ -164,21 +172,44 @@ class Live:
                 found.append(pull)
         heads = {pull.head for pull in found}
         contents = {key: value for key, value in self._github.contents.items() if key[0] in heads}
+        looked: dict[int, Pull] = {}
         for page in list(self._pages):
             for pull in found:
                 if self._touches(pull, page):
                     self._load(pull, page, contents)
+                    if pull.merged_at is None:
+                        looked[pull.number] = pull
+        places: dict[int, dict[str, Any]] = {}
+        silent_queue: Exception | None = None
+        try:
+            places = self._queue(sorted(looked)) if looked else {}
+        except _GITHUB_FAULTS as fault:  # its own limit at GitHub: the versions and checks are good without it
+            silent_queue = fault
+        gates = {number: {"checks": self._checks(pull.head), "queue": places.get(number)} for number, pull in looked.items()}
         with self._lock:
             state = self._github
-            state.contents = contents
+            state.contents, state.gates = contents, gates
             state.pulls, state.read_at = tuple(found), self._clock()
             state.main, state.main_at = str(main["sha"]), str(main["commit"]["committer"]["date"])
+        if silent_queue:  # the page names GitHub as not fully read
+            raise silent_queue
 
-    def _pages_of(self, endpoint: str) -> list[dict[str, Any]]:
+    def _checks(self, head: str) -> list[dict[str, Any]]:
+        """The checks that still run or did not pass. Only the newest run of a name counts."""
+        newest: dict[str, dict[str, Any]] = {}
+        for run in self._pages_of(f"commits/{head}/check-runs", "check_runs"):
+            if run["conclusion"] != "skipped" and run["id"] > newest.get(run["name"], {"id": 0})["id"]:
+                newest[run["name"]] = run
+        return [{"name": page_life._safe_text(name), "state": run["conclusion"] or "running",
+                 "since": run["completed_at"] or run["started_at"]}
+                for name, run in sorted(newest.items()) if run["conclusion"] not in ("success", "neutral")]
+
+    def _pages_of(self, endpoint: str, name: str | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         mark = "&" if "?" in endpoint else "?"
         for number in range(1, 31):  # GitHub lists at most 3000 files of a pull request
             part = self._get(f"{endpoint}{mark}per_page=100&page={number}")
+            part = part if name is None else part[name]
             rows += part
             if len(part) < 100:
                 break
@@ -195,7 +226,8 @@ class Live:
 
     def _paths(self, pull: Pull, page: str) -> list[str]:
         exact, folders = self._page_paths(page)
-        return [path for path in pull.files if path in exact or path.startswith(tuple(folders))]
+        own_folders = (*folders, f"site/page-versions/{page}/")
+        return [path for path in pull.files if path in exact or path.startswith(own_folders)]
 
     def _touches(self, pull: Pull, page: str) -> bool:
         return bool(self._paths(pull, page))
@@ -270,7 +302,8 @@ class Live:
             except OSError:
                 marks.append((path.name, 0, 0))
         pulls = tuple((pull.number, pull.head, pull.title, pull.draft, pull.merged_at,
-                       all((pull.head, path) in github.contents for path in self._needed(pull, page)))
+                       all((pull.head, path) in github.contents for path in self._needed(pull, page)),
+                       repr(github.gates.get(pull.number)))
                       for pull in github.pulls if self._touches(pull, page))
         return head, tuple(marks), pulls
 
@@ -289,27 +322,38 @@ class Live:
         detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug, age_s=0.0)
         if detail is None:
             raise PageNotFound(page)
-        work = [self._version(pull, page, root, look, github, now) for pull in github.pulls if self._touches(pull, page)]
+        versions = [self._version(pull, page, root, look, github, now) for pull in github.pulls if self._touches(pull, page)]
         history = detail["page"].get("history") or {}
         whole = look.head is not None and not history.get("messages_reason") and history.get("state") != "fault"
+        try:
+            runs = page_history.read(self._ctx.roots.batch_state_dir, page).get("runner") or []
+        except page_history.HistoryError:  # the history of the page says so
+            runs = []
+        # Who reviews or repairs a pull request belongs to the version, not to the public page. Both are named.
+        pages = [detail["page"], *(found for _, found in versions if found)]
+        work = [row for row, _ in versions]
+        running, changes = _running(pages, work, runs), _changes(pages, work, runs)
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
-        revision = hashlib.sha256(json.dumps([said, work], sort_keys=True, default=str).encode()).hexdigest()[:16]
-        return {"detail": detail, "work": work, "revision": revision, "whole": whole}
+        body = [said, work, running, changes]
+        return {"detail": detail, "work": work, "running": running, "changes": changes, "whole": whole,
+                "revision": hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:16]}
 
     def _version(self, pull: Pull, page: str, root: Path, look: page_life.Look, github: _GitHub,
-                 now: datetime) -> dict[str, Any]:
+                 now: datetime) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """The row of one pull request, and the page as its files make it, when they are here."""
         row: dict[str, Any] = {
             "number": pull.number, "title": page_life._safe_text(pull.title), "url": pull.url, "head": pull.head,
             "draft": pull.draft, "merged_at": pull.merged_at, "changed_at": None,
+            "gate": github.gates.get(pull.number), "versions": None,
             "steps": None, "done_count": None, "total_steps": None, "reason": None,
         }
         needed = self._needed(pull, page)
         files = {path: github.contents[pull.head, path] for path in needed if (pull.head, path) in github.contents}
         # A count from half of the files would be wrong, so there is none until all are here.
         if len(files) < len(needed):
-            return {**row, "reason": "version_not_read_yet"}
+            return {**row, "reason": "version_not_read_yet"}, None
         if any(body is None for body, _ in files.values()):
-            return {**row, "reason": "version_unreadable"}
+            return {**row, "reason": "version_unreadable"}, None
         row["changed_at"] = max((commit["date"] for _, commit in files.values()), default=None)
         removed = frozenset(path for path, status in pull.files.items() if status == "removed")
         with tempfile.TemporaryDirectory(prefix="page-live-") as folder:
@@ -329,17 +373,17 @@ class Live:
                 # The version can bring its own list of steps, and that list can name files that were not read.
                 exact, _ = page_life.page_paths(root, look.kind, look.slug) or (set(), set())
                 if any(path in pull.files and path not in files for path in exact):
-                    return {**row, "reason": "version_unreadable"}
+                    return {**row, "reason": "version_unreadable"}, None
                 snapshot = page_life.collect_page_life_snapshot(
                     self._ctx, repo_root=root, now=now, look=replace(look, proposal=proposal))
             finally:
                 page_life._PROPOSAL.reset(token)
         found = snapshot["pages"].get(page)
         if found is None:
-            return {**row, "reason": "page_not_found"}
+            return {**row, "reason": "page_not_found"}, None
         names = ("id", "title", "status", "reason", "explanation", "who", "when", "required_for_publish")
         return {**row, "steps": [{name: step[name] for name in names} for step in found["steps"]],
-                "done_count": found["done_count"], "total_steps": found["total_steps"], "versions": found["versions"]}
+                "done_count": found["done_count"], "total_steps": found["total_steps"], "versions": found["versions"]}, found
 
     # ---- One look ----
 
@@ -397,7 +441,8 @@ class Live:
         }
         if known == answer["revision"]:
             return {"schema_version": SCHEMA, "unchanged": True, "live": live}
-        return {**answer["detail"], "schema_version": SCHEMA, "work": answer["work"], "live": live}
+        return {**answer["detail"], "schema_version": SCHEMA, "live": live,
+                **{name: answer[name] for name in ("work", "running", "changes")}}
 
     def _own_sources(self, entry: _Page, now: float, *, silent: bool) -> list[dict[str, Any]]:
         """The task store and the message store. Each keeps the time of its last good read."""
@@ -436,14 +481,73 @@ def _github_source(github: _GitHub, now: float) -> dict[str, Any]:
     return {**source, "state": "late" if now - github.read_at > GITHUB_LATE_S else "ok"}
 
 
+def _tasks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each run once, from the public page and from its versions."""
+    return list({(task["task_id"], task.get("run_nonce")): task for page in reversed(pages) for task in page["tasks"]}.values())
+
+
+def _running(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What goes on now, and what each version waits for. An empty list says that nothing runs."""
+    step_of = {task["task_id"]: step["id"] for page in pages for step in reversed(page["steps"])
+               for task in step.get("tasks") or ()}
+    open_prs = {row["number"] for row in work}
+    rows = [{"what": "task", "step": step_of.get(task["task_id"]), "who": task.get("model"), "mode": task.get("mode"),
+             "since": task.get("started_at"), "pr": next((pr for pr in task.get("prs") or () if pr in open_prs), None),
+             "task_id": task["task_id"], "state": task["status"]}
+            for task in _tasks(pages) if task["status"] in page_life._ACTIVE_TASK_STATUSES]
+    if not rows and any((page.get("next_action") or {}).get("in_progress") for page in pages):
+        rows.append({"what": "private_task", "since": None})
+    for run in runs:
+        if run.get("state") in ("waiting", "running"):
+            last = (run.get("attempts") or [{}])[-1]
+            if str(last.get("task_id")) not in step_of:
+                rows.append({"what": "runner", "state": run["state"], "step": last.get("step"), "try": last.get("try"),
+                             "since": last.get("started_at"), "reason": run.get("reason"), "pr": run.get("pr")})
+    for row in work:
+        gate = row["gate"] or {}
+        if row["merged_at"]:
+            rows.append({"what": "publication", "since": row["merged_at"], "pr": row["number"]})
+        elif place := (gate.get("queue") or {}).get("place"):
+            rows.append({"what": "queue", "pr": row["number"], **place})
+        rows += [{"what": "check", "pr": row["number"], **check} for check in gate.get("checks") or ()]
+    return rows
+
+
+def _changes(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every recorded change of state, the newest first. A failed or repeated try keeps its row and its cause."""
+    page = pages[0]
+    verdicts = {(row.get("task_id"), row.get("review_round"), row.get("reviewed_sha")): row
+                for found in pages for row in (found.get("history") or {}).get("verdicts") or ()}.values()
+    reviewed = {row.get("task_id") for row in verdicts}
+    rows = [{"what": "review", "at": row.get("recorded_at"), "who": row.get("reviewer_model"), "state": row.get("verdict"),
+             "pr": row.get("pr"), "task_id": row.get("task_id")} for row in verdicts]
+    rows += [{"what": "task", "at": task.get("finished_at") or task.get("started_at"), "who": task.get("model"),
+              "mode": task.get("mode"), "state": task.get("status"), "reason": task.get("cause"), "task_id": task["task_id"]}
+             for task in _tasks(pages) if task["task_id"] not in reviewed or task.get("status") != "done"]
+    rows += [{"what": "attempt", "at": last.get("finished_at") or last.get("started_at"), "step": last.get("step"),
+              "try": last.get("try"), "state": last.get("state"), "reason": run.get("reason") if last is tries[-1] else None,
+              "pr": run.get("pr"), "task_id": last.get("task_id")}
+             for run in runs for tries in [run.get("attempts") or []] for last in tries]
+    public = {(step["id"], step["when"]) for step in page["steps"]}
+    for number, steps in ((None, page["steps"]), *((row["number"], row["steps"] or ()) for row in work)):
+        rows += [{"what": "step", "at": step["when"], "who": ", ".join(step["who"] or ()) or None, "step": step["id"],
+                  "state": step["status"], "reason": step["reason"], "pr": number}
+                 for step in steps if step["when"] and (number is None or (step["id"], step["when"]) not in public)]
+    for row in work:
+        rows += [{"what": what, "at": row[name], "pr": row["number"]}
+                 for what, name in (("files", "changed_at"), ("merged", "merged_at")) if row[name]]
+        gate = row["gate"] or {}
+        rows += [{"what": "check", "at": check["since"], "pr": row["number"], **check} for check in gate.get("checks") or ()]
+        rows += [{"pr": row["number"], **event} for event in (gate.get("queue") or {}).get("events") or ()]
+    timed = [(moment, row) for row in rows if (moment := page_life._parse_utc_ts(row["at"]))]
+    return [row for _, row in sorted(timed, key=lambda item: item[0], reverse=True)][:_MAX_CHANGES]
+
+
 def _last_change(answer: Mapping[str, Any], now: float) -> str | None:
     """The newest recorded event of the page. A time in the future is no event."""
-    page = answer["detail"]["page"]
-    times = [step.get("when") for row in (page, *answer["work"]) for step in row.get("steps") or ()]
-    times += [task.get(name) for task in page.get("tasks") or () for name in ("started_at", "finished_at")]
-    times += [message.get("created_at") for message in (page.get("history") or {}).get("messages") or ()]
-    times += [row[name] for row in answer["work"] for name in ("changed_at", "merged_at")]
-    known = [moment for value in times
+    messages = (answer["detail"]["page"].get("history") or {}).get("messages") or ()
+    times = [row["at"] for row in answer["changes"]] + [row["since"] for row in answer["running"]]
+    known = [moment for value in (*times, *(message.get("created_at") for message in messages))
              if (moment := page_life._parse_utc_ts(value)) and moment.timestamp() <= now]
     return page_life._isoformat_z(max(known)) if known else None
 
@@ -453,6 +557,27 @@ def _github_get(endpoint: str) -> Any:
     client = github_client.GitHubClient(caller_budget=_BUDGET)
     result = client.request("GET", f"repos/{site}/{endpoint}", timeout=_GITHUB_TIMEOUT_S, fresh=True)
     return result.require_fresh()
+
+
+def _github_queue(numbers: list[int]) -> dict[int, dict[str, Any]]:
+    owner, _, name = load_fleet_repos()["public"].github.partition("/")
+    events = ("timelineItems(last: 50, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes {"
+              " ... on AddedToMergeQueueEvent { createdAt } ... on RemovedFromMergeQueueEvent { createdAt reason } } }")
+    asked = " ".join(f"p{n}: pullRequest(number: {n}) {{ mergeQueueEntry {{ position enqueuedAt }} {events} }}" for n in numbers)
+    query = f'query {{ repository(owner: "{owner}", name: "{name}") {{ {asked} }} }}'
+    answer = github_client.run(["gh", "api", "graphql", "-f", f"query={query}"], capture_output=True, text=True,
+                               timeout=_GITHUB_TIMEOUT_S, check=True)
+    rows = json_depth.loads(answer.stdout, max_depth=16)["data"]["repository"]  # not-a-parameter: bound of one answer
+    return {n: _queue_of(row) for n in numbers if (row := rows[f"p{n}"])}
+
+
+def _queue_of(row: dict[str, Any]) -> dict[str, Any]:
+    """The place now, and each time the pull request went in or out. Only the way out has a ``reason``."""
+    entry = row["mergeQueueEntry"]
+    events = [{"what": "queue", "at": event["createdAt"], "state": "removed" if "reason" in event else "queued",
+               "reason": page_life._safe_text(str(event.get("reason") or "")) or None}
+              for event in row["timelineItems"]["nodes"]]
+    return {"place": {"position": entry["position"], "since": entry["enqueuedAt"]} if entry else None, "events": events}
 
 
 def live(ctx: MonitorContext) -> Live:

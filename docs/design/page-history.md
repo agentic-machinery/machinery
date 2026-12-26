@@ -35,6 +35,12 @@ files moved. It writes nothing: the collection of all pages keeps the permanent 
 - GitHub is read every 30 seconds in the background, and only while somebody looks. The answer never waits for it.
 - `sources` names our files, the task records, the messages and GitHub, each with the time of its last good read.
   The page names a late or silent source with its age and keeps the last answer from it.
+- `running` names each task, check, merge queue entry and publication that runs now for the public page or a new
+  version: who, since when and what it waits for. A step that waits for a person says so. An empty list means that
+  nothing runs, and the page says that.
+- `changes` lists the changes of state, the newest first, each with its time and author. A failed or repeated try,
+  also in the merge queue, stays in the list with its reason.
+- A new version shows its own number when its files carry one (`site/page-versions`).
 - A page without a step file (KubeDojo) has no live view. The page then shows the stored records.
 
 A checked step keeps the time of the approval that the page's reading record links for it. A later approval of
