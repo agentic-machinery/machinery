@@ -1,8 +1,7 @@
 """Review rotation must stay bounded even when some publications never join."""
 
 import json
-import os
-import subprocess
+import signal
 import sys
 from datetime import UTC, datetime
 
@@ -60,20 +59,59 @@ def test_unmatched_publications_do_not_force_decoding_unrelated_review_rows(tmp_
     assert reads == len(ids) + 1  # in-window publications and the single matching review
 
 
-def test_resolve_reviewer_stops_on_stalled_routing_before_the_ledger_scan(tmp_path):
-    """A FIFO with no writer blocks opening the routing snapshot until the CLI deadline."""
-    snapshot = tmp_path / "routing.json"
-    os.mkfifo(snapshot)
+def test_resolve_reviewer_stops_on_stalled_routing_before_the_ledger_scan(tmp_path, monkeypatch, capsys):
+    """The CLI must arm its deadline before routing, even if the snapshot never arrives."""
+    from lu_machinery.fleet import credit_lane
+    from lu_machinery.review import closeout_cli
+
     state = tmp_path / "state.json"
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "lu_machinery.review.closeout_cli", "--state-file", str(state),
-            "resolve-reviewer", "--author-model", "codex", "--owned-path", "example.py",
-            "--routing-snapshot-file", str(snapshot),
-        ],
-        capture_output=True, text=True, timeout=12, check=False,
-    )
-    assert result.returncode == 1
-    error = json.loads(result.stderr)["error"]
+    monkeypatch.delenv("LU_PLACED_WORKTREE", raising=False)
+    monkeypatch.setattr(sys, "argv", [
+        "closeout_cli", "--state-file", str(state), "resolve-reviewer", "--author-model", "codex",
+        "--owned-path", "example.py",
+    ])
+    original_handler = signal.getsignal(signal.SIGALRM)
+
+    def stalled_routing(*, timeout):
+        assert signal.getsignal(signal.SIGALRM) is not original_handler
+        assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 30
+        signal.raise_signal(signal.SIGALRM)
+
+    monkeypatch.setattr(credit_lane, "read_routing_budget", stalled_routing)
+    assert closeout_cli.main() == 1
+    error = json.loads(capsys.readouterr().err)["error"]
     assert "timed out" in error and "retry" in error.lower()
-    assert not result.stdout and not state.exists()
+    assert not state.exists()
+    assert signal.getsignal(signal.SIGALRM) is original_handler
+
+
+def test_standalone_placed_worker_keeps_relay_deadline_for_a_slow_authority_reply(tmp_path, monkeypatch):
+    """The local selection alarm must not discard a valid reply still within the transport budget."""
+    from lu_machinery.fleet_comms import peer_relay
+    from lu_machinery.review import closeout_cli
+
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({
+        "target": {
+            "mode": "pr", "base_sha": "a" * 40, "head_sha": "b" * 40, "changed_paths": ["example.py"],
+            "non_test_loc": 1, "clean_tree": True, "description": "example PR", "base_ref_name": "main",
+        },
+        "target_args": {"mode": "pr", "pr": 17},
+    }), encoding="utf-8")
+    monkeypatch.setenv("LU_PLACED_WORKTREE", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", [
+        "closeout_cli", "--state-file", str(state), "resolve-reviewer", "--author-model", "codex",
+        "--repository", "example/project",
+    ])
+    reply = {"selected": {"name": "authority-seat"}}
+    original_handler = signal.getsignal(signal.SIGALRM)
+
+    def slow_reply(verb, fields):
+        # Deliver the local expiry event during the relay call without a wall-clock delay.
+        if signal.getsignal(signal.SIGALRM) is not original_handler:
+            signal.raise_signal(signal.SIGALRM)
+        return 0, json.dumps(reply)
+
+    monkeypatch.setattr(peer_relay, "review_call", slow_reply)
+    assert closeout_cli.main() == 0
+    assert json.loads(state.read_text(encoding="utf-8"))["resolved_reviewer"] == reply

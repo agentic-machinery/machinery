@@ -2203,7 +2203,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  0  a reviewer was selected, or a dual-family quorum was planned\n"
             "  1  fail-closed (unknown author, ambiguous owned path, unknown subject\n"
             "     seat/family, an unreadable default-account file, or no eligible reviewer)\n"
-            "     or the standalone command timed out after five seconds. Check stderr.\n"
+            "     or local selection timed out after 30 seconds. Check stderr.\n"
             "\n"
             "Related:\n"
             f"  {_RESOLVER_FILE}\n"
@@ -2483,14 +2483,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    # Only the standalone CLI owns the process timer. Relay workers call main(argv)
-    # in an existing service and must not install a process-wide signal handler.
-    timed = argv is None and args.func is _cmd_resolve_reviewer
+    # Only local CLI selection owns the timer. A placed client has a transport
+    # deadline, and the authority calls main(argv) inside an existing service.
+    timed = argv is None and args.func is _cmd_resolve_reviewer and not os.environ.get("LU_PLACED_WORKTREE")
     if timed:
         previous = signal.signal(signal.SIGALRM, _reviewer_timeout)
     try:
         if timed:
-            signal.alarm(5)  # not-a-parameter: five-second reviewer selection contract
+            signal.alarm(30)  # not-a-parameter: local CLI stall guard, separate from the five-second target
         code: int = args.func(args)
         return code
     except _ReviewerTimeout:
