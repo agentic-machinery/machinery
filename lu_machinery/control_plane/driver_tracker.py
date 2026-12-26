@@ -1610,6 +1610,10 @@ def qualifying_order_evidence(row: Mapping[str, Any]) -> bool:
     if Path(exe).name == "curl" and args and not any(ch.isspace() for ch in args[-1]):
         try:
             page = urlsplit(args[-1])
+            if page.hostname in {"github.com", "www.github.com", "api.github.com"} and re.search(
+                r"/(?:pulls?|commits?)/", unquote(page.path), re.IGNORECASE
+            ):
+                return False
             return bool(page.scheme in {"http", "https"} and page.hostname and all(
                 re.fullmatch(r"-[fsSLi]+|--(?:fail|silent|show-error|location)", flag) for flag in args[:-1]
             ))
@@ -1618,10 +1622,15 @@ def qualifying_order_evidence(row: Mapping[str, Any]) -> bool:
     if Path(exe).name == "gh":
         if args and args[0] in {"-R", "--repo"}:
             args = args[2:]
-        return (
-            args[:2] == ["run", "view"] and len(args) >= 3 and bool(re.fullmatch(r"[1-9][0-9]*", args[2]))
-            and (not args[3:] or args[3:] == ["--log"] or (len(args) == 5 and args[3] == "--json" and not args[4].startswith("-")))
-        )
+        if args[:2] != ["run", "view"] or len(args) < 3 or not re.fullmatch(r"[1-9][0-9]*", args[2]):
+            return False
+        options = iter(args[3:])
+        for flag in options:
+            if flag == "--log":
+                continue
+            if flag not in {"-R", "--repo", "--json", "--jq", "-q"} or next(options, "-").startswith("-"):
+                return False
+        return True
     if Path(exe).name == "sha256sum" and len(args) == 1 and not args[0].startswith("-"):
         return bool(re.fullmatch(r"[a-f0-9]{64} [ *]" + re.escape(args[0]), excerpt.strip()))
     return False
@@ -1636,13 +1645,19 @@ def _owner_work(row: Mapping[str, Any], lead_lane: str) -> bool:
         return True
     statement = row.get("statement") or ""
     source = row.get("source_ref") or ""
+    # A handoff can inventory many still-unentered IDs. Only its source assigns work.
+    if kind == "handoff_note":
+        return bool(_OWNER_MSG_ID_RE.search(source) or re.search(r"(?i)\b(?:operator|owner|user)\b", source))
     if _OWNER_MSG_ID_RE.search(source) or _OWNER_MSG_ID_RE.search(statement):
         return True
     if row["lane"] != lead_lane:
         return False
     if re.search(r"(?i)\b(?:operator|owner|user)\b", source) or re.match(r"(?i)^(?:operator|owner|user)\b", statement):
         return True
-    return kind not in {"handoff_note", "inflight"} and not _ROUTING_CARD_RE.match(statement.strip())
+    # The CTO learning ledger uses ML- commitments for internal process corrections.
+    if kind == "commitment" and (row.get("alias") or "").startswith("ML-"):
+        return False
+    return kind != "inflight" and not _ROUTING_CARD_RE.match(statement.strip())
 
 
 def parse_standing_check_event(event: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1669,7 +1684,7 @@ def parse_standing_check_event(event: Mapping[str, Any]) -> dict[str, Any] | Non
 
 def _require_order_close_proof(conn: psycopg.Connection[DictRow], ident: str) -> None:
     row = conn.execute(
-        "SELECT kind, statement, done_when, lane, source_ref FROM driver_state.item WHERE id=%s",
+        "SELECT kind, statement, done_when, lane, source_ref, alias FROM driver_state.item WHERE id=%s",
         (ident,),
     ).fetchone()
     if row is None:
@@ -1891,7 +1906,7 @@ def _scan_unentered_owner_messages(
         ref
         for item in tracked_items
         if item["created_utc"] <= now and _owner_work(item, lead_lane)
-        for field in ("source_ref", "statement")
+        for field in (("source_ref",) if item["kind"] == "handoff_note" else ("source_ref", "statement"))
         for ref in _OWNER_MSG_ID_RE.findall(item.get(field) or "")
     }
 
@@ -2456,7 +2471,7 @@ def owner_orders_digest(
     if not publish:
         return result
 
-    # Write the idempotent journal entry FIRST so a Fleet Comms retry conflict never leaves the journal missing.
+    # One journal entry per slot. Fleet deduplicates each unchanged page independently.
     journal_args = argparse.Namespace(
         occurred_at=None,
         project="fleet",
@@ -2501,9 +2516,9 @@ def owner_orders_digest(
         if completed.returncode != 0:
             diag = (completed.stderr or b"") + (completed.stdout or b"")
             if completed.returncode == 3 and b"idempotency_key_reused_with_different_payload" in diag:
-                result["already_published"] = True
-            else:
-                raise ValueError(f"fleet_comms publish failed on page {page} with exit code {completed.returncode}")
+                # A changed list shifts page boundaries. Never splice it onto an earlier delivery.
+                raise ValueError(f"digest changed within this slot on page {page}. Delivery incomplete")
+            raise ValueError(f"fleet_comms publish failed on page {page} with exit code {completed.returncode}")
 
     result["published"] = True
     result["journal_id"] = journal_id
