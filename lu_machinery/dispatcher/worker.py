@@ -1634,15 +1634,23 @@ def _enforce_delivery(record: dict) -> None:
         except (OSError, ValueError, TypeError, IndexError, KeyError, TaskScratchError, subprocess.SubprocessError) as exc:
             cause = _verification_cause(exc)
     if cause is None:
-        if record.get("worktree_dirty_on_exit") is not False:
+        ahead = record.get("commits_ahead")
+        # A failed comparison can stop the snapshot before Git checks the tree.
+        # Still require the same independent clean-tree proof for either PR rescue below.
+        dirty = record.get("worktree_dirty_on_exit")
+        detail = record.get("commit_count_reason")
+        if ahead is None and dirty is not True and detail in ("git_timeout", "git_failed"):
+            cause = f"commit_count_unknown: {detail}"
+        elif dirty is not False:
             cause = "worktree_dirty_or_unknown"
-        elif not record.get("commits_ahead"):
-            cause = "no_commits_or_unknown"
+        elif not ahead:
+            cause = "no_commits_no_changes" if type(ahead) is int else "commit_count_unknown: count_missing"
         elif record.get("push_state") != "pushed":
             cause = "work_not_pushed_or_unknown"
     # Merged work leaves nothing on the task branch to inspect (it may be reset or deleted), so the
     # merged pull request is the evidence; it refuses an outside-owned path the same way.
-    rescuable = cause is None or cause.split(":", 1)[0] in MERGE_RESCUABLE
+    code = cause.partition(":")[0] if cause else None
+    rescuable = code is None or code in MERGE_RESCUABLE
     merged = None
     open_scoped = None
     if (provider_failed or cause) and rescuable and (
@@ -1655,7 +1663,7 @@ def _enforce_delivery(record: dict) -> None:
             cause = _outside_cause(paths, owned) if owned else None
             record.update(status="done", error=None)
             record.pop("no_deliverable_reason", None)
-        elif (not provider_failed and cause == "no_commits_or_unknown"
+        elif (not provider_failed and code in COMMIT_COUNT_CAUSES
               and record.get("worktree_dirty_on_exit") is False
               and (open_scoped := git.open_scoped_pr_delivery(record))):
             _record_open_scoped_delivery(record, open_scoped)
@@ -1739,8 +1747,9 @@ def _answer_merged_refusal(record: dict, merged: dict) -> None:
 
 # Refusals that a merged pull request answers: the local branch could not show the delivery, or the tree
 # held only untracked files (worktree_untracked_only_on_exit), which settlement's removal preserves.
-MERGE_RESCUABLE = frozenset({"owned_paths_verification_failed", "no_commits_or_unknown", "work_not_pushed_or_unknown",
-                             "worktree_dirty_or_unknown"})
+COMMIT_COUNT_CAUSES = frozenset({"no_commits_no_changes", "commit_count_unknown", "no_commits_or_unknown"})
+MERGE_RESCUABLE = COMMIT_COUNT_CAUSES | {"owned_paths_verification_failed", "work_not_pushed_or_unknown",
+                                         "worktree_dirty_or_unknown"}
 # How long after exit a merged pull request may still answer a refusal settlement left open. A tree whose merged
 # lookup GitHub refused is kept that long for the hourly sweep's reap (_merged_proof_deferred), never for ever.
 MERGED_DELIVERY_RECHECK_WINDOW = timedelta(hours=24)

@@ -649,6 +649,12 @@ _RECOVERY_PLAIN = {
     "later_ci_passed_same_head": "A later check passed on the same revision",
     "pr_merged": "The change merged later",
 }
+_COMPARISON_UNKNOWN = "Could not tell whether there was a change: "
+_COMPARISON_DETAILS = {
+    "git_timeout": "the Git comparison timed out",
+    "git_failed": "Git could not compare the starting and final commits",
+    "count_missing": "the commit count was missing",
+}
 # Single table from typed code to (symptom, cause_plain, next_check); None next_check omits boilerplate repeating the button.
 _CODE_COPY: dict[str, tuple[str, str, str | None]] = {
     "admission_capacity": ("Not started when requested", "No free worker slot on the host", "Check host slot room before retrying."),
@@ -670,6 +676,27 @@ _CODE_COPY: dict[str, tuple[str, str, str | None]] = {
     "worktree_lock_timeout": ("Timed out waiting for worktree lock", "Another process held the worktree lock", "Check for wedged worktree locks."),
     "provider_retry_deadline_timeout": ("Timed out retrying provider", "Provider retries exceeded the retry deadline", "Check provider health."),
     "outside_owned_paths": ("Finished without a valid deliverable", "Edited files outside owned paths", "Keep changes inside owned paths or request a path grant."),
+    "no_commits_no_changes": ("Finished without a deliverable", "The worker made no change", None),
+    "commit_count_unknown": ("Change could not be verified", _COMPARISON_UNKNOWN + "Git returned no commit count", None),
+    "no_commits_or_unknown": ("Finished without a deliverable", _COMPARISON_UNKNOWN + "the older record did not distinguish an empty comparison from a failed one", None),
+    "owned_paths_verification_failed": ("Change could not be verified", "Could not verify which files the worker changed", None),
+    "changes_report_missing_or_invalid": ("Change report failed validation", "The worker's change report was missing or invalid", None),
+    "worker_memory_cap_oom": ("Worker stopped", "The worker reached its memory limit", None),
+    "publication_unverifiable": ("Change could not be verified", "Could not verify that the change was published", None),
+    "placement_landing_refused": ("Change could not be accepted", "The receiving server refused the change", None),
+    "paths_unverifiable": ("Change could not be verified", "Could not verify the changed files", None),
+    "not_descendant": ("Change could not be accepted", "The change did not build on the starting commit", None),
+    "commit_missing": ("Change could not be verified", "The expected commit was missing", None),
+    "exec_failed": ("Worker stopped", "The command could not run", None),
+    "orphaned_child_tasks": ("Worker stopped", "The worker left child tasks running", None),
+    "placed_site_deps_invalid": ("Worker setup failed", "The worker's site dependencies were invalid", None),
+    "placement_start_unknown": ("Worker setup failed", "Could not verify that the remote worker started", None),
+    "placement_sources_binding_invalid": ("Source check failed", "The worker could not connect to the assigned source service", None),
+    "placement_sources_protocol_unproven": ("Source check failed", "Could not verify the source service protocol", None),
+    "placement_sources_read_transport": ("Source check failed", "The connection failed while reading sources", None),
+    "placement_sources_read_unproven": ("Source check failed", "Could not verify the source lookup", None),
+    "review_test_environment_stale": ("Review could not run", "The review test environment was out of date", None),
+    "review_test_environment_unavailable": ("Review could not run", "The review test environment was unavailable", None),
     "worktree_dirty_or_unknown": ("Finished without a valid deliverable", "Worktree left uncommitted changes", "Commit or clean worktree residue before settling."),
     "work_not_pushed_or_unknown": ("Finished without a valid deliverable", "Commits were not pushed to the remote branch", "Check push logs and push the branch."),
     "placement_commits_missing": ("Finished without a valid deliverable", "Placed write run produced no commit bundle", None),
@@ -781,9 +808,9 @@ def _stored_titles(ctx: MonitorContext, mp: api_config.MonitorProjects) -> tuple
     return issues, prs
 
 
-def _read_task_owner(batch_state: Path, task_id: str | None, expected_repo: str | None,
-                     caller: telemetry_query.Caller, stream_names: dict[str, str]) -> str | None:
-    """Read recorded ``parent_stream`` or ``initiator`` from the task record for trusted callers; no inference."""
+def _read_task_metadata(batch_state: Path, task_id: str | None, expected_repo: str | None,
+                        caller: telemetry_query.Caller) -> dict[str, Any] | None:
+    """Only trusted callers can enrich a telemetry event from a bounded task record."""
     if caller is not telemetry_query.TRUSTED_CALLER or not task_id or not telemetry_emit._TASK_ID.match(task_id):
         return None
     try:
@@ -803,6 +830,12 @@ def _read_task_owner(batch_state: Path, task_id: str | None, expected_repo: str 
         return None
     if not isinstance(rec, dict) or (expected_repo and isinstance(rec.get("repo"), str) and rec["repo"] and rec["repo"] != expected_repo):
         return None
+    return {key: rec.get(key) for key in (
+        "parent_stream", "initiator", "run_nonce", "no_deliverable_reason", "commits_ahead", "worktree_dirty_on_exit",
+    )}
+
+
+def _task_owner(rec: dict[str, Any], stream_names: dict[str, str]) -> str | None:
     for key in ("parent_stream", "initiator"):
         if (
             isinstance(val := rec.get(key), str) and (cleaned := val.strip()) and len(cleaned) <= 128
@@ -871,7 +904,7 @@ def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool
         symptom, cause, next_check = _CODE_COPY[code]
         if is_refused and item.get("started_later"):
             return "Not started when requested; started later", cause, True, "No action needed; the task started later."
-        return symptom, cause, not is_unknown, next_check
+        return symptom, cause, not is_unknown and code != "no_commits_or_unknown", next_check
     if is_refused:
         known = bool(code and code != "reason_unknown")
         return ("Not started when requested; started later" if item.get("started_later") else "Not started when requested",
@@ -887,7 +920,7 @@ def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool
         return "Merge queue checks failed", "Cause unknown", False, "Inspect merge-queue checks for this attempt."
     symptom = {"no_deliverable": "Finished without producing a change", "timeout": "Timed out before finishing",
                "crashed": "Stopped unexpectedly"}.get(str(item.get("status") or ""), "Run ended with an error")
-    recorded = bool(item.get("timeout_code") or (item.get("settle_cause") and item.get("settle_cause") != "no_commits_or_unknown"))
+    recorded = bool(item.get("timeout_code") or item.get("settle_cause"))
     return symptom, ("Recorded cause (see timeline)" if recorded else "Cause unknown"), recorded, None
 
 
@@ -970,23 +1003,37 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
         issue_titles, pr_titles = _stored_titles(ctx, mp)
     else:
         issue_titles, pr_titles = readings.issues, readings.prs
-    owner_cache: dict[tuple[str, str | None], str | None] = {}
+    metadata: dict[tuple[str, str | None], dict[str, Any]] = {}
 
-    def _owner_for(tid: str | None, repo: str | None) -> str | None:
+    def _metadata(tid: str | None, repo: str | None) -> dict[str, Any]:
         if not tid:
-            return None
-        return owner_cache.setdefault((tid, repo), _read_task_owner(ctx.roots.batch_state_dir, tid, repo, read.caller, stream_names))
+            return {}
+        if (tid, repo) not in metadata:
+            metadata[tid, repo] = _read_task_metadata(ctx.roots.batch_state_dir, tid, repo, read.caller) or {}
+        return metadata[tid, repo]
 
     def _shape(item: dict[str, Any], *, is_refused: bool = False, is_cancelled: bool = False,
                is_unknown: bool = False) -> dict[str, Any]:
         project = _project_attribution(item.get("repo"), item.get("visibility", "public"), item.get("ticket"), mp)
         drill = {} if project["status"] == "withheld" else (item.get("drill") or {})
+        rec = _metadata(drill.get("task_id"), item.get("repo"))
         owner = None if project["status"] == "withheld" else (
-            _owner_for(drill.get("task_id"), item.get("repo"))
-            or _owner_for(drill.get("requested_task_id") or item.get("logical_task_id"), item.get("repo")))
+            _task_owner(rec, stream_names)
+            or _task_owner(_metadata(drill.get("requested_task_id") or item.get("logical_task_id"), item.get("repo")), stream_names))
         work_summary, work_link = _work_label(item, project, drill, mp, issue_titles, pr_titles)
         symptom, cause_plain, cause_known, next_check = _describe_item(
             item, is_refused=is_refused, is_cancelled=is_cancelled, is_unknown=is_unknown)
+        # Events retain only the code before the colon. Never use free text or another attempt's detail.
+        if (item.get("status") == "no_deliverable" and not item.get("timeout_code")
+                and drill.get("run_nonce") and rec.get("run_nonce") == drill["run_nonce"]):
+            code, _, detail = str(rec.get("no_deliverable_reason")).partition(": ")
+            if (code == item.get("settle_cause") == "no_commits_or_unknown"
+                    and type(rec.get("commits_ahead")) is int and rec["commits_ahead"] == 0
+                    and rec.get("worktree_dirty_on_exit") is False):
+                symptom, cause_plain, next_check = _CODE_COPY["no_commits_no_changes"]
+                cause_known = True
+            elif code == item.get("settle_cause") == "commit_count_unknown" and detail in _COMPARISON_DETAILS:
+                cause_plain = _COMPARISON_UNKNOWN + _COMPARISON_DETAILS[detail]
         stage = item.get("stage", "admission" if is_refused else "run")
         row: dict[str, Any] = {
             "ts": item["ts"], "project": project, "work_summary": work_summary, "work_link": work_link,
@@ -1008,6 +1055,8 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
     stage_doc = telemetry_query.stage_aggregate(read, since=since, hours=hours)
     alerts = readings.alerts if readings else _reporting_alerts_reading(ctx)
     result["monitor"] = {
+        "failure_labels": {key: _CODE_COPY[code][1] for key in result["failures_by_code"]
+                           if (code := key.partition(":")[2]) in _CODE_COPY},
         "projects": mp.catalog(), "accounting": result["accounting"],
         "failed_work_total": wh["failed_work_total"], "failed_work": [_shape(i) for i in wh["failed_work"]],
         "recovered_work_total": wh["recovered_work_total"], "recovered_work": [_shape(i) for i in wh["recovered_work"]],

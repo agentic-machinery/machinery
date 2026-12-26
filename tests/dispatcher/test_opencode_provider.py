@@ -544,7 +544,7 @@ def test_savant_write_run_is_admitted_only_public_implementation_with_owned_path
     ({"paths": []}, "no_deliverable", "savant_draft_unowned_or_empty"),
     ({"dirty": True}, "no_deliverable", "savant_draft_worktree_changed_or_unknown"),
     ({"commits": 1}, "no_deliverable", "savant_draft_worktree_changed_or_unknown"),
-    ({"provider": "deepseek"}, "no_deliverable", "no_commits_or_unknown"),
+    ({"provider": "deepseek"}, "no_deliverable", "no_commits_no_changes"),
     # A malformed path list is refused whole, never read as its well-formed part (review of #919).
     ({"paths": ["docs/a.md", 7]}, "no_deliverable", "savant_draft_unowned_or_empty"),
     # A Savant write delivers only its draft: commits found elsewhere never make it done (review of #919).

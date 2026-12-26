@@ -323,6 +323,17 @@ def test_read_only_missing_final_message_and_orchestrator_blocked_are_excluded_f
     }) == (None, None)
 
 
+@pytest.mark.parametrize("reason", ["no_commits_no_changes", "commit_count_unknown: count_missing"])
+def test_comparison_detail_does_not_hide_pr_scope_or_split_daily_counts(reason):
+    code = reason.partition(":")[0]
+    record = {"status": "no_deliverable", "error": f"orphaned_child_tasks: child; {reason}"}
+    assert failure_causes.classify_failure_cause(record) == ("nothing_pushed", code)
+    assert not failure_causes.is_work_done_recorded_failed(record)
+    record["pr_scope"] = ["42"]
+    assert failure_causes.classify_failure_cause(record) == ("nothing_pushed", f"{code}_pr_scope")
+    assert failure_causes.is_work_done_recorded_failed(record)
+
+
 def test_pr_scope_false_failure_metric_excludes_real_no_deliverable_failures() -> None:
     """Defect class (#3501 F3): work_done_recorded_failed counts real pr_scope failures like outside_owned_paths."""
     assert failure_causes.is_work_done_recorded_failed({

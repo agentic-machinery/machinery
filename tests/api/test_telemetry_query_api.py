@@ -2155,6 +2155,53 @@ assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
+def test_health_distinguishes_empty_unreadable_and_legacy_comparisons_without_exposing_diagnostics(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    context = fixture_context(tmp_path)
+    batch = context.roots.batch_state_dir
+    (batch / "tasks").mkdir(parents=True, exist_ok=True)
+    causes = {
+        "empty": "no_commits_no_changes", "unknown": "commit_count_unknown: git_timeout",
+        "legacy": "no_commits_or_unknown", "stale": "commit_count_unknown: private-detail",
+        "report": "changes_report_missing_or_invalid", "historical-zero": "no_commits_or_unknown",
+        "unknown-detail": "commit_count_unknown: private-detail",
+    }
+    for i, (task, cause) in enumerate(causes.items()):
+        at = NOW - timedelta(minutes=i + 1)
+        record = dict(task_id=task, run_nonce=f"{i:032x}", repo="pub", status="no_deliverable",
+                      no_deliverable_reason=cause, finished_at=at.isoformat())
+        fixtures._settle(batch, at, **record)
+        if task == "stale":
+            record.update(run_nonce="a" * 32, no_deliverable_reason="commit_count_unknown: git_timeout")
+        if task == "historical-zero":
+            record.update(commits_ahead=0, worktree_dirty_on_exit=False)
+        (batch / "tasks" / f"{task}.json").write_text(json.dumps(record))
+    _confirm_fixture_repos(context, monkeypatch)
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    for peer in ("127.0.0.1", "203.0.113.9"):
+        with _client(app, peer=peer) as client:
+            response = client.get("/api/telemetry/v1/errors?view=monitor&hours=24")
+        assert response.status_code == 200 and "private-detail" not in response.text
+        result = response.json()["result"]
+        rows = {r["drill"]["task_id"]: r for r in result["monitor"]["failed_work"]}
+        assert len(rows) == result["failures_total"] == len(causes)
+        assert rows["empty"]["cause_plain"] == "The worker made no change"
+        assert rows["empty"]["cause_known"] is True
+        assert rows["legacy"]["cause_known"] is False
+        assert "older record" in rows["legacy"]["cause_plain"].lower()
+        assert (rows["historical-zero"]["cause_plain"] == rows["empty"]["cause_plain"]) == (peer == "127.0.0.1")
+        assert result["failures_by_code"]["run:no_commits_or_unknown"] == 2
+        assert "change report" in rows["report"]["cause_plain"].lower()
+        assert rows["unknown"]["cause_plain"].startswith("Could not tell whether there was a change: ")
+        assert ("timed out" in rows["unknown"]["cause_plain"]) == (peer == "127.0.0.1")
+        assert "timed out" not in rows["stale"]["cause_plain"]
+        assert result["failures_by_code"]["run:commit_count_unknown"] == 3
+
+
 def test_monitor_errors_view_separates_work_failures_token_staleness_project_mismatch_and_live_aging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

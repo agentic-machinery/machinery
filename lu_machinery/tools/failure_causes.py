@@ -34,6 +34,7 @@ CAUSE_ROWS: tuple[tuple[str, str], ...] = (
 )
 
 _CAUSE_LABELS: dict[str, str] = dict(CAUSE_ROWS)
+_COMMIT_COUNT_CAUSES = {"no_commits_no_changes", "commit_count_unknown", "no_commits_or_unknown"}
 
 _NON_PREVENTABLE_REVIEW_REASONS = frozenset({
     "github_transient",
@@ -259,8 +260,8 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
             or _has_error_prefix(error, "orchestrator_")
         ):
             return None, None
-        if error == "no_commits_or_unknown":
-            reason = "no_commits_or_unknown_pr_scope" if record.get("pr_scope") else "no_commits_or_unknown"
+        if (code := error.partition(":")[0]) in _COMMIT_COUNT_CAUSES:
+            reason = f"{code}_pr_scope" if record.get("pr_scope") else code
         elif error in ("work_not_pushed_or_unknown", "worktree_dirty_or_unknown"):
             reason = error
         else:
@@ -283,7 +284,7 @@ def failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
 def is_work_done_recorded_failed(record: Mapping[str, Any]) -> bool:
     """Whether a task ended failed/no_deliverable despite proven delivery or possible PR-scope work (#3167).
 
-    For ``--pr-scope`` write runs, matches only the ``no_commits_or_unknown`` shape (possible false failure
+    For ``--pr-scope`` write runs, matches only empty or unknown commit counts (possible false failure
     where work may have been pushed to a scoped PR); real failures like ``outside_owned_paths`` or
     ``worktree_dirty_or_unknown`` return ``False``.
     """
@@ -291,7 +292,7 @@ def is_work_done_recorded_failed(record: Mapping[str, Any]) -> bool:
     error = _strip_orphaned_prefix(str(record.get("error") or ""))
     if status == "failed" and (record.get("delivery_merge_sha") or error == "changes_report_missing_or_invalid"):
         return True
-    return status == "no_deliverable" and bool(record.get("pr_scope")) and error == "no_commits_or_unknown"
+    return status == "no_deliverable" and bool(record.get("pr_scope")) and error.partition(":")[0] in _COMMIT_COUNT_CAUSES
 
 
 def _resolve_day_range(
