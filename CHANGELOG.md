@@ -9,6 +9,27 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.157"></a>
+## [0.1.157] - 2026-12-26
+
+### Changed
+
+- Resolve each repository spelling once per budget scan ([#3720](https://github.com/agentic-machinery/machinery/pull/3720))
+- Skip unrelated tasks when preparing review notes ([#3719](https://github.com/agentic-machinery/machinery/pull/3719))
+- Record the 10x Win Hunt, area by area ([#3691](https://github.com/agentic-machinery/machinery/pull/3691))
+- Reduce CPU use while a coordinator waits for workers ([#3723](https://github.com/agentic-machinery/machinery/pull/3723))
+- Check finished workers early and retry a lost import reply sooner ([#3712](https://github.com/agentic-machinery/machinery/pull/3712))
+- Make a wait on a queued start read only its own ticket ([#3725](https://github.com/agentic-machinery/machinery/pull/3725))
+- Find recorded CI results without decoding a month of events ([#3726](https://github.com/agentic-machinery/machinery/pull/3726))
+- Measure CI and preserve fault detection while trimming tests ([#3703](https://github.com/agentic-machinery/machinery/pull/3703))
+- Add rounds 9 to 11 of the 10x Win Hunt ([#3730](https://github.com/agentic-machinery/machinery/pull/3730))
+
+### Fixed
+
+- Find the records of lives and history lessons ([#3728](https://github.com/agentic-machinery/machinery/pull/3728))
+- Store the page list again and say why a collection is thrown away ([#3732](https://github.com/agentic-machinery/machinery/pull/3732))
+- Do not let hidden lives and history lessons stop the lesson site ([#3734](https://github.com/agentic-machinery/machinery/pull/3734))
+
 <a id="v0.1.156"></a>
 ## [0.1.156] - 2026-12-26
 
@@ -3929,7 +3950,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.156...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.157...HEAD
+[0.1.157]: https://github.com/agentic-machinery/machinery/compare/v0.1.156...v0.1.157
 [0.1.156]: https://github.com/agentic-machinery/machinery/compare/v0.1.155...v0.1.156
 [0.1.155]: https://github.com/agentic-machinery/machinery/compare/v0.1.154...v0.1.155
 [0.1.154]: https://github.com/agentic-machinery/machinery/compare/v0.1.153...v0.1.154
