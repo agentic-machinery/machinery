@@ -650,17 +650,27 @@ def test_complete_replacement_without_a_required_setting_names_it(
     assert error.value.key_path == key
 
 
-def test_savant_restriction_follows_the_catalog_not_the_endpoint_setting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("config", "override"),
+    [
+        ("agent_defaults.yaml", "opencode:\n  models:\n    subq: subq/another-model\n"),
+        ("model_catalog.yaml", "models:\n  {savant}:\n    family: SubQuadratic\n"),
+    ],
+    ids=["endpoint", "catalog-family"],
+)
+def test_no_override_lifts_the_savant_restriction(
+    config: str, override: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: pointing the SubQ endpoint at another model lifts the data restriction from Savant."""
+    """Defect class: an accepted override lifts the data restriction, or breaks the dispatcher's import of the name."""
     from lu_machinery.ai_agent_bridge import routing_guard
 
     savant = routing_guard.savant_model()
     override_dir = _make_override_dir(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
-    _write_override(override_dir, "agent_defaults.yaml", "opencode:\n  models:\n    subq: subq/another-model\n")
+    _write_override(override_dir, config, override.format(savant=savant))
+    routing_guard.savant_model.cache_clear()
+    assert savant == routing_guard.SAVANT_MODEL
     with pytest.raises(routing_guard.RoutingGuardError, match="savant_transport_refused"):
-        routing_guard.assert_model_routing_allowed(savant, context="test", transport="opencode/openrouter")
+        routing_guard.assert_model_routing_allowed(f"subq/{savant}", context="test")
     with pytest.raises(routing_guard.RoutingGuardError, match="savant_data_class_refused"):
         routing_guard.assert_model_routing_allowed(savant, context="test", transport="opencode/subq")

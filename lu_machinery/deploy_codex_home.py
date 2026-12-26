@@ -140,7 +140,7 @@ def source_assets(root: Path) -> dict[str, bytes]:
                 if parsed != approved_config():
                     raise DeployError("source config must contain exactly the four approved settings")
             else:
-                if path.stem not in roles:
+                if path.stem not in roles or path.stem in SUPERSEDED_PROFILES:
                     raise DeployError("source profile must use an approved role name")
                 if parsed.get("name") != path.stem:
                     raise DeployError("source profile name must match its filename")

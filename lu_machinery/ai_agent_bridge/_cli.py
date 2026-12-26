@@ -839,11 +839,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     review_deep_parser = subparsers.add_parser(
         "review-deep",
-        help="Dispatch an adversarial Claude Opus read-only review run",
+        help="Dispatch an adversarial Claude read-only review run",
         description=(
-            "Dispatch an adversarial Claude review using the hardcoded model "
-            "assignment for deep PR review: read-only Opus 5.6, xhigh "
-            "effort by default."
+            "Dispatch an adversarial read-only Claude review of one PR with the "
+            f"configured Claude model ({agent_default_model('claude')})."
         ),
         epilog=(
             "Example:\n"

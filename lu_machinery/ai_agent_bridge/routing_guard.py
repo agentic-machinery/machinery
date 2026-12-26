@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import os
 import re
+from functools import cache
+
+import yaml
 
 from lu_machinery.config_layer.agent_defaults import agent_default_model
+from lu_machinery.config_layer.loader import packaged_config_path
 
 from ._config import DISPATCH_ENTRY
 
@@ -79,13 +83,14 @@ class RoutingGuardError(RuntimeError):
     """A model invocation violates routing policy."""
 
 
+@cache
 def savant_model() -> str:
-    """The catalog's one Savant model. The family, not an endpoint setting, decides what is restricted."""
-    from lu_machinery.review.model_catalog import load_model_catalog
-
-    models = [name for name, row in load_model_catalog()["models"].items() if row["family"] == SAVANT_FAMILY]
+    """The Savant model of the packaged catalog, so that no operator override can lift its restriction."""
+    text = packaged_config_path("model_catalog.yaml").read_text(encoding="utf-8")
+    catalog = yaml.load(text, Loader=yaml.CSafeLoader) if yaml.__with_libyaml__ else yaml.safe_load(text)
+    models = [name for name, row in catalog["models"].items() if row["family"] == SAVANT_FAMILY]
     if len(models) != 1:
-        raise RoutingGuardError(f"model_catalog.yaml: expected one {SAVANT_FAMILY} model, found {models}")
+        raise RoutingGuardError(f"packaged model_catalog.yaml: expected one {SAVANT_FAMILY} model, found {models}")
     return str(models[0])
 
 
@@ -128,7 +133,7 @@ def assert_model_routing_allowed(
         raise RoutingGuardError(f"{context}: {refusal}")
     text = str(model or "").strip()
     identity = canonical_model_id(text, catalog)
-    if identity is not None and catalog["models"][identity]["family"] == SAVANT_FAMILY:
+    if identity == savant_model():
         if transport != f"opencode/{SAVANT_PROVIDER}" or text != identity:
             raise RoutingGuardError(f"{context}: savant_transport_refused: use the pinned native OpenCode SubQ route")
         try:

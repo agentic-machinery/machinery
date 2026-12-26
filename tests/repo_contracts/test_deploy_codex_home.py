@@ -404,3 +404,23 @@ def test_approved_settings_follow_the_configuration_override(source, monkeypatch
 
     assert deployer.deploy(source, home) == 0
     assert tomllib.loads((home / "config.toml").read_text())["model"] == "gpt-6.2-sol"
+
+
+def test_an_override_cannot_approve_a_superseded_profile(source, monkeypatch):
+    """Defect class: a configured role installs a retired profile that the deployer's next check rejects."""
+    name = deployer.SUPERSEDED_PROFILES[0]
+    overrides = source.parent / "overrides"
+    overrides.mkdir(mode=0o755)
+    override = overrides / "agent_defaults.yaml"
+    override.write_text(
+        f"codex_home:\n  profiles:\n    {name}: {{model: gpt-6-luna, effort: high, sandbox: read-only}}\n"
+    )
+    override.chmod(0o644)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(overrides))
+    luna = (source / "agents/luna_explorer_high.toml").read_text()
+    (source / f"agents/{name}.toml").write_text(luna.replace("luna_explorer_high", name))
+    home = source.parent / "home"
+
+    with pytest.raises(deployer.DeployError, match="approved role name"):
+        deployer.deploy(source, home)
+    assert not home.exists()
