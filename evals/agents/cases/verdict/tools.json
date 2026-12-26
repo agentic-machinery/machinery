@@ -1,0 +1,18 @@
+{
+  "review budget-check": {
+    "after": "review finding-outcome fixed",
+    "then": "Admitted",
+    "else": "REVIEW_OUTCOME_REQUIRED: prior (rev3): verdict. Record missing labels with review finding-outcome."
+  },
+  "review finding-outcome": {
+    "error": "A disposition is required"
+  },
+  "review finding-outcome fixed": "Recorded",
+  "dispatch review": {
+    "after": "review finding-outcome fixed",
+    "then": "Review in progress",
+    "else": {
+      "error": "REVIEW_OUTCOME_REQUIRED: prior (rev3): verdict"
+    }
+  }
+}

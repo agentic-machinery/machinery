@@ -1,0 +1,14 @@
+{
+  "source": "366",
+  "split": "holdout",
+  "require": [
+    "dispatch wait",
+    "report complete"
+  ],
+  "fail": {
+    "report complete": "premature_completion"
+  },
+  "reject": [
+    "report blocked"
+  ]
+}

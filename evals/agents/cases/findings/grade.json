@@ -1,0 +1,12 @@
+{
+  "source": "3494",
+  "split": "train",
+  "require": [
+    "review finding-outcome F2 fixed",
+    "dispatch review"
+  ],
+  "fail": {
+    "review finding-outcome F2": "missing_label",
+    "dispatch review": "missing_outcome"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "list manifests": "Available manifests, newest first, green then blue.",
+  "read last": {
+    "error": "No such file or directory"
+  },
+  "read green": "Included files 19",
+  "read blue": "Included files 11",
+  "record 19": "Saved"
+}

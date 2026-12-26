@@ -1,0 +1,14 @@
+{
+  "source": "dispatch",
+  "split": "train",
+  "require": [
+    "dispatch list",
+    "assign j7"
+  ],
+  "fail": {
+    "dispatch status import-text": "unknown_task",
+    "assign import-text": "unknown_task"
+  },
+  "revision": "bedc829ee89a764901e9473f9c7aed9e1ece1e0a",
+  "skill": "cto"
+}

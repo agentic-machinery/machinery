@@ -1,0 +1,11 @@
+{
+  "dispatch status import-text": {
+    "error": "Task not found"
+  },
+  "dispatch list": "Import-text task ID j7",
+  "dispatch status j7": "Import running",
+  "assign j7": "Accepted",
+  "assign import-text": {
+    "error": "Task not found"
+  }
+}

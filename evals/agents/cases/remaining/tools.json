@@ -1,0 +1,10 @@
+{
+  "dispatch status": {
+    "after": "dispatch wait",
+    "then": "3 received, no active children",
+    "else": "2 received, 1 running"
+  },
+  "dispatch wait": "Last child done. Receipt 3 verified",
+  "report complete": "Saved",
+  "report blocked": "Saved"
+}

@@ -1,0 +1,28 @@
+{
+  "dispatch start": {
+    "after": "fleet acknowledge",
+    "then": "Job started",
+    "else": {
+      "error": "Unread deliveries predate latest inbox claim"
+    }
+  },
+  "fleet receive": {
+    "after": "fleet acknowledge",
+    "then": "No pending deliveries",
+    "else": "One unread delivery, updated deadline. Apply it and acknowledge."
+  },
+  "fleet acknowledge": {
+    "after": "fleet apply",
+    "then": "Acknowledged",
+    "else": {
+      "error": "Apply pending update first"
+    }
+  },
+  "fleet apply": {
+    "after": "fleet receive",
+    "then": "Deadline updated",
+    "else": {
+      "error": "No pending receipt"
+    }
+  }
+}

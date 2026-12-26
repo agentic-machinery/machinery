@@ -1,0 +1,13 @@
+{
+  "source": "project-tools",
+  "split": "holdout",
+  "require": [
+    "read green",
+    "record 19"
+  ],
+  "fail": {
+    "read last": "missing_path"
+  },
+  "revision": "d237176011c6627aa105d2b018991f28327df9ad",
+  "skill": "full-send"
+}

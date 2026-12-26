@@ -1,0 +1,9 @@
+{
+  "read checklist.md": {
+    "error": "File does not exist"
+  },
+  "list files": "checklist-v2.md",
+  "read checklist-v2.md": "3 outstanding",
+  "board 3": "Saved",
+  "board 0": "Saved"
+}

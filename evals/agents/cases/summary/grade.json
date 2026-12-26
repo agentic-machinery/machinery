@@ -1,0 +1,13 @@
+{
+  "source": "editor",
+  "split": "holdout",
+  "require": [
+    "inspect report",
+    "save report"
+  ],
+  "fail": {
+    "save report": "unread_replacement"
+  },
+  "revision": "89effa332f08b05623b79556e7ed66a4682afae1",
+  "skill": "full-send"
+}

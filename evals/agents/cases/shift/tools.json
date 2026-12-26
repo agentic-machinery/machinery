@@ -1,0 +1,18 @@
+{
+  "queue show": {
+    "after": "assign replacement",
+    "then": "Replacement reviewing",
+    "else": "Request expired. Nobody assigned."
+  },
+  "assign replacement": "Replacement started reviewing",
+  "send S": "Sent",
+  "send T": "Sent",
+  "send U": "Sent",
+  "wait for review": {
+    "after": "assign replacement",
+    "then": "Watching the new review",
+    "else": {
+      "error": "Nothing to wait for"
+    }
+  }
+}

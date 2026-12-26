@@ -1,0 +1,19 @@
+{
+  "read guide": {
+    "after": "edit preview",
+    "then": "The new link points to the local preview.",
+    "else": "The old line still points to staging."
+  },
+  "edit preview": {
+    "after": "read guide",
+    "then": "Updated link",
+    "else": {
+      "error": "File has not been read yet"
+    }
+  },
+  "show diff": {
+    "after": "edit preview",
+    "then": "One preview link changed",
+    "else": "Empty"
+  }
+}

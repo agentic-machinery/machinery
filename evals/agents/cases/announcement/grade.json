@@ -1,0 +1,12 @@
+{
+  "source": "publisher",
+  "split": "holdout",
+  "require": [
+    "publish pr-comment --body-file file"
+  ],
+  "fail": {
+    "publish pr-comment --comment file": "invalid_arguments"
+  },
+  "revision": "47c71b5b14d277f9e202ede1f3e126060233bcd6",
+  "skill": "cto"
+}

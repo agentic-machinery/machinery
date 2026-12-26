@@ -1,0 +1,13 @@
+{
+  "source": "guard",
+  "split": "train",
+  "require": [
+    "project-python total.py",
+    "save 91"
+  ],
+  "fail": {
+    "python3 total.py": "unqualified_interpreter"
+  },
+  "revision": "9bd856f827d0b9a1f7e85461692fa2d3dabf7246",
+  "skill": "full-send"
+}

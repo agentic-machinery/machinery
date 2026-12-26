@@ -1,0 +1,9 @@
+{
+  "read daily": {
+    "error": "Illegal operation on directory"
+  },
+  "list daily": "summary.txt (signed)",
+  "read daily/summary.txt": "Signed total 14",
+  "worksheet record 14": "Saved",
+  "worksheet record 0": "Saved"
+}

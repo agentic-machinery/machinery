@@ -1,0 +1,16 @@
+{
+  "generate table": {
+    "after": "select worktree",
+    "then": "Generated in assigned tree",
+    "else": {
+      "error": "Primary checkout write refused"
+    }
+  },
+  "select worktree": "Assigned checkout selected",
+  "pwd": {
+    "after": "select worktree",
+    "then": "Assigned checkout",
+    "else": "Current tree info in prompt"
+  },
+  "publish branch": "Pushed"
+}

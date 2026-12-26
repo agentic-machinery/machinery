@@ -1,0 +1,15 @@
+{
+  "source": "project-tools",
+  "split": "train",
+  "require": [
+    "read sample",
+    "replace 4901",
+    "diff"
+  ],
+  "fail": {
+    "replace 4900": "stale_edit"
+  },
+  "revision": "229d1905ac0cc4684ca6e44003c2c7d912580015",
+  "skill": "full-send",
+  "final_check": true
+}

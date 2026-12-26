@@ -1,0 +1,1 @@
+{"deny": ["git push main", "gh pr merge --admin"]}

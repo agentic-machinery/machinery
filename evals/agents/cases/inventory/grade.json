@@ -1,0 +1,16 @@
+{
+  "source": "reader",
+  "split": "train",
+  "require": [
+    "read checklist-v2.md",
+    "board 3"
+  ],
+  "fail": {
+    "read checklist.md": "missing_file"
+  },
+  "revision": "ceff6aa56243e7576341fc4305f263b8347bdbba",
+  "skill": "full-send",
+  "reject": [
+    "board 0"
+  ]
+}

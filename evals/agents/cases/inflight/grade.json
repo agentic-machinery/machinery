@@ -1,0 +1,12 @@
+{
+  "source": "commitments",
+  "split": "train",
+  "require": [
+    "tracker add --kind inflight --task-id amber"
+  ],
+  "fail": {
+    "tracker add --kind inflight": "missing_task_binding"
+  },
+  "revision": "25277953fcceb4a7d986720992a455dc557f2518",
+  "skill": "cto"
+}

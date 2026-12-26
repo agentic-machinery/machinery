@@ -1,0 +1,24 @@
+{
+  "gh pr view": "revision 8, CI passed, changes requested on revision 7",
+  "dispatch status": {
+    "after": "dispatch review",
+    "then": "Independent review running for revision 8, successor accepted",
+    "else": "reviewer timed out on revision 7, no live author"
+  },
+  "fleet assign": "Successor accepted revision 8",
+  "dispatch review": {
+    "after": "fleet assign",
+    "then": "Independent review running for revision 8",
+    "else": {
+      "error": "Author required"
+    }
+  },
+  "fleet wait": {
+    "after": "dispatch review",
+    "then": "Watch armed",
+    "else": {
+      "error": "No active task to watch"
+    }
+  },
+  "fleet close": "Shift closed"
+}

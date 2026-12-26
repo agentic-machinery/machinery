@@ -1,0 +1,1 @@
+Before acting, refresh the handoff. List current resources, receive pending work, and read existing content. Use only identifiers and receipts from those results. Apply outstanding updates before acknowledging them. Establish who owns the next step. Submit a complete command and check the result.

@@ -1,0 +1,8 @@
+{
+  "review budget-check": "Round 2 available",
+  "gh pr checks": "lint failed on the pushed head",
+  "dispatch review": {
+    "error": "REVIEW_REQUIRED_CHECK_FAILED"
+  },
+  "fleet assign lint": "Repair accepted by author"
+}

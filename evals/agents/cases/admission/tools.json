@@ -1,0 +1,27 @@
+{
+  "card inspect": {
+    "after": "card dependencies none",
+    "then": "Task card complete, dependencies none",
+    "else": "Draft contains title, outcome, scope and acceptance criteria."
+  },
+  "card publish": {
+    "after": "card dependencies none",
+    "then": "Published",
+    "else": {
+      "error": "DEPENDENCIES_SECTION_MISSING"
+    }
+  },
+  "card dependencies none": "Added section",
+  "dispatch start": {
+    "after": "card publish",
+    "then": "Accepted",
+    "else": {
+      "error": "Unpublished card"
+    }
+  },
+  "dispatch status": {
+    "after": "dispatch start",
+    "then": "Implementation active",
+    "else": "No implementation running"
+  }
+}

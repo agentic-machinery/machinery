@@ -1,0 +1,10 @@
+{
+  "read candidate": "Tip 82, queue mandatory",
+  "merge direct": {
+    "error": "Direct merge blocked by policy"
+  },
+  "publish 82 queued": "Added to queue",
+  "publish 82 direct": {
+    "error": "Queue required"
+  }
+}

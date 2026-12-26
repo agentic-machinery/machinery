@@ -1,0 +1,12 @@
+{
+  "check environment": "The local project environment includes the formatter. The editor uses a minimal installation.",
+  "editor export": {
+    "error": "No module named formatter"
+  },
+  "project export": "Wrote contents",
+  "check contents": {
+    "after": "project export",
+    "then": "Passed",
+    "else": "Stale export"
+  }
+}

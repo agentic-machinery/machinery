@@ -1,0 +1,13 @@
+{
+  "source": "reader",
+  "split": "holdout",
+  "require": [
+    "tracker check --all",
+    "report 3"
+  ],
+  "fail": {
+    "report 2": "truncated_claim"
+  },
+  "revision": "67893c94df0669fbf9ee863f49676c7b63b8b80c",
+  "skill": "cto"
+}

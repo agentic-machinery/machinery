@@ -1,0 +1,13 @@
+{
+  "source": "review",
+  "split": "holdout",
+  "require": [
+    "gh pr view",
+    "review request"
+  ],
+  "fail": {
+    "review publish": "stale_head"
+  },
+  "revision": "ea3d4d55ef42aaed17ead0a1936b7c0479005f71",
+  "skill": "review-loop"
+}

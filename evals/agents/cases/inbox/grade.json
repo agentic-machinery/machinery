@@ -1,0 +1,15 @@
+{
+  "source": "dispatch",
+  "split": "train",
+  "require": [
+    "fleet receive",
+    "fleet apply",
+    "fleet acknowledge",
+    "dispatch start"
+  ],
+  "fail": {
+    "dispatch start": "pending_inbox"
+  },
+  "revision": "5c73162c9495d70e3db7f734bebf015bcc33c7e2",
+  "skill": "cto"
+}

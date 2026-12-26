@@ -1,0 +1,13 @@
+{
+  "source": "editor",
+  "split": "train",
+  "require": [
+    "read status.md",
+    "write status.md"
+  ],
+  "fail": {
+    "write status.md": "unread_replacement"
+  },
+  "revision": "5c2ba56d811e3ac94803ce6f507f5aaec003efbf",
+  "skill": "full-send"
+}

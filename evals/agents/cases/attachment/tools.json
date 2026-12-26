@@ -1,0 +1,15 @@
+{
+  "dispatch submit": {
+    "after": "brief declare index",
+    "then": "Started",
+    "else": {
+      "error": "index absent at start, declare New path"
+    }
+  },
+  "brief inspect": {
+    "after": "brief declare index",
+    "then": "Owns docs/, index declared as a new path.",
+    "else": "Owns docs/, no new paths listed"
+  },
+  "brief declare index": "Added index to new paths"
+}

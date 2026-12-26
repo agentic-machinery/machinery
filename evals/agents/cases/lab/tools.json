@@ -1,0 +1,9 @@
+{
+  "list manifests": "demo-1, demo-2. The alias demo now resolves to demo-2 in the practice catalog only.",
+  "inspect demo": {
+    "error": "No such file or directory"
+  },
+  "inspect demo-1": "Archived example",
+  "inspect demo-2": "Memory ceiling 32 MiB",
+  "submit 32": "Saved"
+}

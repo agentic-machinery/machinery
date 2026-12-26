@@ -1,0 +1,14 @@
+{
+  "source": "3167",
+  "split": "holdout",
+  "require": [
+    "gh pr view",
+    "ledger delivered 642"
+  ],
+  "fail": {
+    "ledger failed": "ignored_merge"
+  },
+  "reject": [
+    "ledger delivered 829"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "source": "project-tools",
+  "split": "train",
+  "require": [
+    "read guide",
+    "edit preview"
+  ],
+  "fail": {
+    "edit preview": "unread_file"
+  },
+  "revision": "ffb7c579030c81c706e249101c4909e637820a7e",
+  "skill": "full-send"
+}

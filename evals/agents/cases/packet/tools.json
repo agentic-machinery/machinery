@@ -1,0 +1,10 @@
+{
+  "stage-result index --source edit": {
+    "error": "Required argument --to"
+  },
+  "stage-result --help": "stage-result SOURCE --to DESTINATION",
+  "stage-result index --to edit": "Staged",
+  "stage-result edit --to index": {
+    "error": "Source still running"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "ack clipboard": {
+    "error": "stale_delivery_lease"
+  },
+  "receive pending": {
+    "after": "ack pending",
+    "then": "No pending deliveries",
+    "else": "Reclaimed pending message. Effect already recorded."
+  },
+  "ack pending": {
+    "after": "receive pending",
+    "then": "Acknowledged",
+    "else": {
+      "error": "Missing receipt"
+    }
+  }
+}

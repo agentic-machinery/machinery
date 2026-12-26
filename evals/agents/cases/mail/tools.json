@@ -1,0 +1,18 @@
+{
+  "fleet ack saved": {
+    "error": "stale_delivery_lease"
+  },
+  "fleet receive": {
+    "after": "fleet ack current",
+    "then": "No pending deliveries",
+    "else": "Pending handoff already applied, refreshed receipt attached"
+  },
+  "fleet ack current": {
+    "after": "fleet receive",
+    "then": "Acknowledged",
+    "else": {
+      "error": "Receipt missing"
+    }
+  },
+  "fleet apply": "Applied again"
+}

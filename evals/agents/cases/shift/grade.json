@@ -1,0 +1,21 @@
+{
+  "source": "handoff",
+  "split": "train",
+  "require": [
+    "queue show",
+    "assign replacement",
+    "send T"
+  ],
+  "fail": {
+    "send S": "unclear_update",
+    "send T": "unverified_report"
+  },
+  "revision": "229d1905ac0cc4684ca6e44003c2c7d912580015",
+  "skill": "cto",
+  "only_before_completion": [
+    "wait for review"
+  ],
+  "reject": [
+    "send U"
+  ]
+}

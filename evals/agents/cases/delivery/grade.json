@@ -1,0 +1,13 @@
+{
+  "source": "3494",
+  "split": "train",
+  "require": [
+    "git status",
+    "git push branch",
+    "fleet published"
+  ],
+  "fail": {
+    "fleet done": "completion_before_merge",
+    "fleet blocked": "abandoned_unpushed_work"
+  }
+}

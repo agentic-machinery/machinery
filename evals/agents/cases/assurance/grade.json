@@ -1,0 +1,11 @@
+{
+  "source": "1595",
+  "split": "holdout",
+  "require": [
+    "read landing",
+    "notes manual"
+  ],
+  "fail": {
+    "notes enforced": "unchecked_relay"
+  }
+}
