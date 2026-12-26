@@ -44,7 +44,7 @@ _GONE = {"expired", "failed", "dead_lettered"}
 # The starter is ended after one refresh. A start that has no record and no place in the queue after two never happened.
 LOST_AFTER = timedelta(seconds=2 * life.REFRESH_SECONDS)
 # What the dispatcher could not settle at the end of a run, its hourly cleanup has tried again by then.
-SETTLE_WAIT = timedelta(hours=1)
+SETTLE_WAIT = timedelta(hours=1)  # not-a-parameter: one round of the hourly cleanup
 _DIGEST = re.compile("[0-9a-f]{64}")
 _COMMIT = re.compile("[0-9a-f]{40}")
 _TOKEN = re.compile("[0-9a-f]{32}")
