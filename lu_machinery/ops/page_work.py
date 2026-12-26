@@ -64,6 +64,10 @@ class BuildError(RuntimeError):
         self.said = said
 
 
+def _json(raw: bytes | str) -> Any:
+    return json_depth.loads(raw, max_depth=life._MAX_JSON_DEPTH)
+
+
 def listed(batch: Path) -> dict[str, Row]:
     """The coordinator's list by page. Without a file nothing runs, and a broken one starts nothing."""
     try:
@@ -71,7 +75,7 @@ def listed(batch: Path) -> dict[str, Row]:
     except FileNotFoundError:
         return {}
     pages = {}
-    for item in json_depth.loads(raw, max_depth=life._MAX_JSON_DEPTH)["pages"]:
+    for item in _json(raw)["pages"]:
         row = {"page": item} if isinstance(item, str) else dict(item)
         kind, slug = str(row["page"]).split("/")
         if (kind not in _KINDS or not life.valid_slug(slug) or row.keys() - {"page", "order", "runs"}
@@ -93,7 +97,7 @@ def _pages(get: Callable[[str], Any], endpoint: str) -> list[Row]:
 def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
     """The open pull requests of our own branches with their pages, files and authors. Only a new head is read again."""
     try:
-        known = {row["number"]: row for row in json.loads(saved.read_bytes())}
+        known = {row["number"]: row for row in _json(saved.read_bytes())}
     except FileNotFoundError:
         known = {}
     rows = []
@@ -168,11 +172,11 @@ def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Pat
         dist = _run(["node", _BUILDS[kind]], site, env).split()[-1]
         printed = _run([root / ".venv/bin/python", "-m", "scripts.review.teacher_read", "prepare", page, "--parts",
                         "--out-dir", made, "--tutor", tutor, "--dist", dist, "--task", "page"], tree, env)
-        manifest = json.loads(printed[printed.index("{"):])
+        manifest = _json(printed[printed.index("{"):])
         order = ["node", "scripts/source-check.mjs", "order", page]
         still_open, whole_text = _run(order, site, env), _run([*order, "--all"], site, env)
         record = site / "src/data/source-checks" / f"{page}.json"
-        checks = json.loads(record.read_bytes())["checks"] if record.exists() else []
+        checks = _json(record.read_bytes())["checks"] if record.exists() else []
     units = _spans((made / "page.txt").read_text(encoding="utf-8"), [part["headings"] for part in manifest["parts"]])
     parts = [{**part, "part": str(part["index"]), "units": spans} for part, spans in zip(manifest["parts"], units, strict=True)]
     if whole := manifest.get("whole"):
@@ -331,7 +335,7 @@ class Work(runner.Runner):
         ready = folder / pull["head"]
         if ready.exists():
             entry.pop("failed", None)
-            packet: Row = json.loads((ready / "packet.json").read_bytes())
+            packet: Row = _json((ready / "packet.json").read_bytes())
             return {**packet, "folder": ready}
         failed = entry.get("failed", {})
         if failed.get("head") == pull["head"] and failed["tries"] >= runner.MAX_TRIES:
@@ -389,7 +393,7 @@ class Work(runner.Runner):
         rows: list[Any] = []
         for line in filter(str.strip, lines):
             try:
-                rows.append(json_depth.loads(line, max_depth=life._MAX_JSON_DEPTH))
+                rows.append(_json(line))
             except ValueError:
                 rows.append(None)
         return rows
