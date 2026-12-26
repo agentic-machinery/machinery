@@ -24,10 +24,8 @@ import os
 import re
 from functools import cache
 
-import yaml
-
 from lu_machinery.config_layer.agent_defaults import agent_default_model
-from lu_machinery.config_layer.loader import packaged_config_path
+from lu_machinery.config_layer.schemas import packaged_catalog_models
 
 from ._config import DISPATCH_ENTRY
 
@@ -86,12 +84,10 @@ class RoutingGuardError(RuntimeError):
 @cache
 def savant_model() -> str:
     """The Savant model of the packaged catalog, so that no operator override can lift its restriction."""
-    text = packaged_config_path("model_catalog.yaml").read_text(encoding="utf-8")
-    catalog = yaml.load(text, Loader=yaml.CSafeLoader) if yaml.__with_libyaml__ else yaml.safe_load(text)
-    models = [name for name, row in catalog["models"].items() if row["family"] == SAVANT_FAMILY]
+    models = [name for name, row in (packaged_catalog_models() or {}).items() if row.get("family") == SAVANT_FAMILY]
     if len(models) != 1:
         raise RoutingGuardError(f"packaged model_catalog.yaml: expected one {SAVANT_FAMILY} model, found {models}")
-    return str(models[0])
+    return models[0]
 
 
 def __getattr__(name: str) -> str:

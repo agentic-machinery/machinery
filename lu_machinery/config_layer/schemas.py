@@ -1774,8 +1774,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         _require_str(target, file_path, f"agent_aliases.{alias}")
 
 
-def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
-    """Return active non-retired model rows from packaged ``model_catalog.yaml``."""
+def packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
+    """Return the model rows of the packaged ``model_catalog.yaml``, which no override changes."""
     import yaml
 
     from lu_machinery.config_layer.loader import packaged_config_path
@@ -1787,11 +1787,15 @@ def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
     raw = yaml.load(text, Loader=yaml.CSafeLoader) if getattr(yaml, "CSafeLoader", None) is not None else yaml.safe_load(text)
     if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
         return None
-    return {
-        str(model_id): entry
-        for model_id, entry in raw["models"].items()
-        if isinstance(entry, dict) and entry.get("lifecycle") == "active"
-    }
+    return {str(model_id): entry for model_id, entry in raw["models"].items() if isinstance(entry, dict)}
+
+
+def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
+    """Return the active rows of the packaged catalog."""
+    models = packaged_catalog_models()
+    if models is None:
+        return None
+    return {model_id: entry for model_id, entry in models.items() if entry.get("lifecycle") == "active"}
 
 
 def _validate_signals(data: Any, file_path: Path) -> None:
