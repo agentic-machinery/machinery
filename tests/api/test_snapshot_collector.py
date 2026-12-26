@@ -1627,7 +1627,8 @@ def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_pa
 
 
 def test_task_projection_keeps_what_the_coordinator_shift_report_reads():
-    """Catch a shift losing its tokens or handoff state in the inventory, or every worker regaining its usage."""
+    """Catch a shift losing its tokens, CPU time, peak memory or handoff state in the inventory, or every worker
+    regaining its usage."""
     from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY
 
     turn = {
@@ -1635,15 +1636,16 @@ def test_task_projection_keeps_what_the_coordinator_shift_report_reads():
         "requested_at": "2026-12-17T07:59:00+00:00", "no_deliverable_reason": "orchestrator_handoff:receipt",
         "orchestrator": {"stream": "epic:1", "prompt": "not for the index"},
         "usage": {"input_tokens": 7, "output_tokens": 3},
+        "worker_cpu_usage_usec": 5, "worker_memory_peak_bytes": 2**30,
         HANDOFF_RECEIPT_KEY: {"outcome": "handoff", "handoff_ref": "not for the index"},
     }
     compact = snapshot_collector._project_task(turn)
     assert "not for the index" not in json.dumps(compact)
-    for field in ("requested_at", "no_deliverable_reason", "usage"):
+    for field in ("requested_at", "no_deliverable_reason", "usage", "worker_cpu_usage_usec", "worker_memory_peak_bytes"):
         assert compact[field] == turn[field]
     assert compact[HANDOFF_RECEIPT_KEY] == {"outcome": "handoff"} and compact["orchestrator"] == {"stream": "epic:1"}
     worker = {key: value for key, value in turn.items() if key != "orchestrator"}
-    assert "usage" not in snapshot_collector._project_task(worker)
+    assert not {"usage", "worker_cpu_usage_usec", "worker_memory_peak_bytes"} & snapshot_collector._project_task(worker).keys()
 
 
 def _coordinator_fixture(tasks: Path, day: datetime) -> None:

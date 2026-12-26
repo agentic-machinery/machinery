@@ -1052,6 +1052,70 @@ def test_coordinator_shifts_compare_output_vs_cost_across_families_and_label_una
     capsys.readouterr()
 
 
+def test_coordinator_shifts_report_recorded_cpu_and_peak_memory_per_shift_and_family(batch_state: Path) -> None:
+    """Defect class: a shift's recorded CPU time or peak memory missing from the report, peaks of separate shifts
+    added up, or a child worker's usage counted for its coordinator."""
+    tasks = batch_state / "tasks"
+    for name, nonce, hour, cpu, peak in (("one", "a", 8, 90_000_000, 3 * 2**30), ("two", "b", 11, 0, 2**30)):
+        _write_task_json(tasks / f"turn-{name}.json", _shift_record(
+            f"turn-{name}", nonce * 32, stream="epic:11254", agent="codex", model="gpt-6.2-sol",
+            started_at=f"2026-12-17T{hour:02}:00:00+00:00", finished_at=f"2026-12-17T{hour + 1:02}:00:00+00:00",
+            extra={"worker_cpu_usage_usec": cpu, "worker_memory_peak_bytes": peak}))
+    _write_task_json(tasks / "child.json", {
+        "schema_version": 2, "task_id": "child", "run_nonce": "1" * 32, "agent": "codex", "model": "gpt-6.2-sol",
+        "status": "done", "parent_task_id": "turn-one", "parent_run_nonce": "a" * 32,
+        "started_at": "2026-12-17T08:10:00+00:00", "finished_at": "2026-12-17T08:20:00+00:00",
+        "worker_cpu_usage_usec": 10**12, "worker_memory_peak_bytes": 2**40})
+
+    doc = _report(batch_state, coordinator_day="2026-12-17", coordinator_expected_streams=[])
+    section = doc["result"]["coordinator_shifts"]
+    assert {row["task_id"]: row["resources"] for row in section["shifts"]} == {
+        "turn-one": {"cpu_time_usec": 90_000_000, "peak_memory_bytes": 3 * 2**30},
+        "turn-two": {"cpu_time_usec": 0, "peak_memory_bytes": 2**30},  # a recorded zero is known
+    }
+    for block in (section["totals"], section["by_coordinator_family"]["sol"]):
+        cpu_time, memory = block["resources"]["cpu_time_usec"], block["resources"]["peak_memory_bytes"]
+        assert (cpu_time["total"], cpu_time["complete"]) == (90_000_000, True)
+        assert (memory["max"], memory["complete"]) == (3 * 2**30, True)
+    text = process_report.render_text(doc)
+    assert "90.0s" in text and "3,072MiB" in text
+
+
+def test_coordinator_shifts_without_recorded_cpu_or_memory_are_unknown_never_zero(
+        batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: an older record without the counters, or a corrupt counter, reads as zero or as a complete
+    family figure, or a public caller's stub reads task records."""
+    from lu_machinery.telemetry import coordinator_shift_report as csr
+
+    tasks = batch_state / "tasks"
+    for name, nonce, extra in (
+        ("measured", "a", {"worker_cpu_usage_usec": 5_000_000, "worker_memory_peak_bytes": 2**30}),
+        ("older", "b", {}),
+        ("corrupt", "c", {"worker_cpu_usage_usec": -1, "worker_memory_peak_bytes": "1024"}),
+    ):
+        _write_task_json(tasks / f"{name}.json", _shift_record(
+            name, nonce * 32, stream="epic:7994", agent="claude", model="claude-opus-5-5", extra=extra))
+    expected = [csr.ExpectedStream("epic:7994", "A1 lessons"), csr.ExpectedStream("epic:2836", "Folk")]
+    doc = _report(batch_state, coordinator_day="2026-12-17", coordinator_expected_streams=expected)
+    section = doc["result"]["coordinator_shifts"]
+    unknown = {"cpu_time_usec": None, "peak_memory_bytes": None}
+    resources = {row["task_id"]: row["resources"] for row in section["shifts"]}
+    assert resources["older"] == resources["corrupt"] == resources[None] == unknown  # None: the unreported stream
+    opus = section["by_coordinator_family"]["opus"]["resources"]
+    cpu_time, memory = opus["cpu_time_usec"], opus["peak_memory_bytes"]
+    assert (cpu_time["total"], cpu_time["known_sum"], cpu_time["known"], cpu_time["unknown"]) == (None, 5_000_000, 1, 2)
+    assert (memory["max"], memory["known_max"], memory["known"], memory["unknown"]) == (None, 2**30, 1, 2)
+    neon = section["by_coordinator_family"]["neon"]["resources"]
+    assert (neon["cpu_time_usec"]["total"], neon["peak_memory_bytes"]["max"]) == (None, None)
+
+    def refuse(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("a public caller read task records")
+
+    monkeypatch.setattr(csr, "_load_task_store", refuse)
+    public = _report(batch_state, query.PUBLIC_CALLER, coordinator_day="2026-12-17")["result"]["coordinator_shifts"]
+    assert public == csr.withheld("trusted_scope_only", report_day=date(2026, 12, 17))
+
+
 def test_coordinator_shift_delivery_idempotency_key_avoids_opsec_host_port_match(
     batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
