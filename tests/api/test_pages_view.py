@@ -348,3 +348,70 @@ for (const show of [renderRow, p => renderPage({page:p})]) {
   assert.match(visible(show(page("old"))), /version unknown/i);
 }
 """)
+
+
+def test_overview_never_counts_a_refused_or_stale_live_page_as_ready_or_drops_a_filtered_tile(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const clean = {steps:[step('write','done')], next_action:null, attention_steps:[],
+  release:{ready:true,verdict:'proved',missing:[]}, versions:{selected:{version:'1.0', date:'2026-07-01', change:'First release'}}};
+const hidden = {places: site('not_public', false)};
+const pages = [
+  page('checked', clean), page('refused', {...clean,release:{ready:false,verdict:'missing',missing:['teacher_read']}}),
+  page('earlier', {...clean,places:site('stale',true,true)}), page('unverified'),
+  page('permission', {...hidden,next_action:act({needs_decision:true})}),
+  page('last', {...hidden, steps:[step('write','done'),step('final_read','missing'),step('publish','not yet')]}),
+  page('draft', {...hidden,title:"A <script>draft</script>"}),
+];
+const data = {collected_at:'2026-06-30T22:15:00Z',pages};
+const html = renderList(data, none);
+const overview = html.split('What the signs mean')[0];
+assert.match(visible(overview), /4 pages are live.*1 is fully ready/s);
+assert.match(visible(overview), /1 Jul 2026, 00:15 Budapest/);
+assert.match(visible(overview), /Live but not ready\s+3/);
+for (const item of pages) assert.equal(overview.split('href="' + pageAddress(item) + '"').length, 2);
+assert.doesNotMatch(overview, /<script>/);
+const labels = [...overview.matchAll(/<h[34][^>]*>(.*?)<\/h[34]>/g)].map(m=>visible(m[1]).trim());
+for (const title of ['Live and ready', 'Live but not ready', 'Waiting for a decision', 'Almost finished', 'In work'])
+  assert.ok(labels.some(label => label.startsWith(title)), title);
+const filtered = renderList(data, {...none,text:'draft'}).split('What the signs mean')[0];
+assert.ok(filtered.includes(pageAddress(pages.at(-1))) && !filtered.includes(pageAddress(pages[0])));
+const winter = renderList({...data, stale:true, collected_at:'2026-12-26T23:15:00Z'}, none);
+assert.match(visible(winter), /27 Dec 2026, 00:15 Budapest/);
+assert.match(visible(winter), /None is fully ready/);
+""")
+
+
+def test_settled_historical_work_is_not_announced_as_release_ready(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const history = page('history', {steps:[step('sources','before_recording'),step('draft','done')],
+  next_action:null, release:{ready:false,verdict:'unknown',missing:['sources']}});
+for (const html of [renderRow(history), renderPage({page:history})]) {
+  assert.match(visible(html), /historical work is settled.*release proof is incomplete/i);
+}
+""")
+
+
+def test_only_confirmed_public_tiles_open_the_lesson_site_and_unknown_time_is_not_today(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+useRepository('org/site.github.io');
+const html = renderList({pages:[page('live'),page('unsure', {places:site('not_confirmed',false,true)}),
+  page('bad', {url:'//elsewhere.invalid/'})]},none).split('What the signs mean')[0];
+assert.ok(html.includes('href="https://site.github.io/a1/live/"'));
+assert.doesNotMatch(html, /elsewhere|site\.github\.io\/a1\/unsure/);
+assert.match(visible(html), /time unknown/i);
+""")
+
+
+def test_expired_cached_overview_and_detail_do_not_repeat_a_current_release_claim(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const item = page("old", {next_action:null,steps:[step("publish","done")],
+  versions:{selected:{version:"1.0",date:"2026-12-26",change:"Released"}},release:{ready:true,verdict:"proved",missing:[]}});
+const data = {availability:"ok",stale:false,pages:[item],page:item};
+const reading = {data,ageHeader:"421",boundHeader:"420",state:"stale",receivedAt:Date.now()};
+for (const view of ["all","page"]) {
+  const html = render({view,filter:none},data,reading,new Set());
+  assert.doesNotMatch(visible(html), /1 is fully ready|Release checks passed/);
+  assert.match(visible(html), /publication check unverified/);
+}
+assert.equal(item.release.ready,true);
+""")

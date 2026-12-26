@@ -3173,3 +3173,15 @@ def test_untracked_release_index_cannot_upgrade_a_checked_tree_without_a_version
     })
     page = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]
     assert not page["release"]["ready"]
+
+
+def test_compact_list_keeps_public_address_separate_from_workflow_name_for_live_tiles(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["kind"] = "life"
+    _write_json(repo / "plans/workflow/life.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": True})
+    _git_commit_all(repo, "Story listed under the life workflow")
+    snapshot = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert page_life.project_dashboard_list(snapshot)["pages"][0]["url"] == "/bio/story/"
