@@ -959,6 +959,29 @@ def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytes
     assert requested == [[head, base], [missing]]
 
 
+def test_fetch_offers_only_distinct_local_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale HEAD alone makes Git resend history the peer already has on origin/main."""
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    main = subprocess.check_output([*git, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "main"],
+                                   text=True, timeout=60).strip()
+    tracking = "refs/remotes/origin/main"
+    real_popen = subprocess.Popen
+    offers = []
+
+    def offline(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            offers.append([arg for arg in args if arg.startswith("--negotiation-tip=")])
+            args = ["false"]
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", offline)
+    for ref, expected in ((main, [peer.head, main]), (peer.head, [peer.head]), ("HEAD^{tree}", [peer.head])):
+        subprocess.run([*git, "update-ref", tracking, ref], check=True, timeout=60)
+        assert hs._fetch_commits(peer.primary, ORIGIN, ["1" * 40], 30) == "commit_fetch_failed"
+        assert offers == [[f"--negotiation-tip={commit}" for commit in expected]]
+        offers.clear()
+
+
 @pytest.mark.parametrize(("private", "helper"), [(True, True), (True, False), (False, True)])
 def test_only_a_private_repository_is_fetched_with_the_peers_login(
     peer: PeerHost, monkeypatch: pytest.MonkeyPatch, private: bool, helper: bool,
