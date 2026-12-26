@@ -329,3 +329,22 @@ for (const html of [renderRow(item), renderPage({page: item})]) {
 }
 assert.match(visible(renderPage({page:item})), /made before this step was recorded/i);
 """)
+
+
+def test_selected_and_retained_versions_cannot_hide_missing_release_proof_or_inject_markup(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const selected = {version: "0.9", date: "2026-12-26", change: "First <img src=x>", sha256: "a".repeat(64)};
+const versions = {selected, kept: [{...selected, state: "former", change: "Previous edition"},
+  {...selected, state: "waiting", change: "Repaired edition"}]};
+const release = {ready: false, missing: ["sound"], verdict:"refused"};
+const item = page("lesson-01", {versions, release});
+for (const show of [renderRow, p => renderPage({page:p})]) {
+  const html = show(item), text = visible(html);
+  assert.match(text, /0\.9.*26 Dec 2026.*First/i);
+  assert.match(text, /former.*Previous edition/i);
+  assert.match(text, /waiting.*Repaired edition/i);
+  assert.match(text, /1\.0.*Sound/);
+  assert.doesNotMatch(html, /<img/);
+  assert.match(visible(show(page("old"))), /version unknown/i);
+}
+""")

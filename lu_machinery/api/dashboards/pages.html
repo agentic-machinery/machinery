@@ -136,6 +136,8 @@ const STATUSES = {
 };
 
 const REASONS = {
+  publication_missing: "The publication check refused this step.",
+  publication_unknown: "The publication check could not verify this step.",
   points_not_recorded: "The teacher finished reading. The points are not recorded on the page yet.",
   too_early: "It was done before an earlier step was finished, so it does not count.",
   outdated: "It was done, but the record does not fit today's page or the order of the steps.",
@@ -376,6 +378,22 @@ function reasonLine(page) {
   return isComplete(page) ? completeText(page) : `Next: ${nextText(page)}`;
 }
 
+function versionHistory(page) {
+  const versions = object(page.versions);
+  const release = object(page.release);
+  const describe = row => escapeHtml(`${row.version} · ${day(row.date)} · ${row.change}`);
+  const selected = versions?.selected;
+  const current = selected ? `Version ${describe(selected)}` : "Version unknown";
+  const kept = list(versions?.kept).map(row => `<li>${escapeHtml(row.state)} · ${describe(row)}</li>`).join("");
+  const missing = list(release?.missing).map(id => stepName({id}));
+  if (!selected) missing.push("version record");
+  if (!release || release.verdict === "unknown") missing.push("publication check unverified");
+  if (selected?.version === "0.9") missing.push("release version");
+  const note = release?.ready ? "Release checks passed" : `For 1.0: ${names(missing) || "proof unknown"}`;
+  return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}`
+    + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
+}
+
 function renderRow(page) {
   const steps = list(page.steps);
   const earlier = steps.filter(predates).length;
@@ -386,7 +404,7 @@ function renderRow(page) {
     ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : "";
   return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
     + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
-    + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
+    + versionHistory(page) + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
 }
 
 function matches(page, filter) {
@@ -730,7 +748,7 @@ function renderPage(data) {
     : "Not known: the records name no steps for this page.";
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
-    + `<p>${escapeHtml(summary)}</p>`
+    + versionHistory(page) + `<p>${escapeHtml(summary)}</p>`
     + `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`
     + `<h3>Where it is</h3>${renderPlaces(page)}<h3>The steps</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
