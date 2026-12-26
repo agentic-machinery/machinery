@@ -53,7 +53,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -138,6 +138,10 @@ SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # The sweep's own per-run holding directories. The leading dot already keeps
 # them out of candidacy; recovery, not the main scan, reports their entries.
 QUARANTINE_PREFIX = ".lu-tmp-sweep-quarantine-"
+# Entries that share one process scan, and the content they may hold together: both bound how long
+# an entry waits between the scan and its rename. A larger entry gets a batch of its own.
+BATCH_ENTRIES = 64  # not-a-parameter: 1,258 files due at once need 20 batches
+BATCH_BYTES = 64 << 20  # not-a-parameter: hashed in well under a second
 _RENAME_NOREPLACE = 1
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -1614,17 +1618,8 @@ def recover_quarantines(
     return rows, restored, errors
 
 
-def quarantined_problem(
-    quarantined: Path, origin: Path, row: dict[str, Any], before: dict[str, tuple[Any, ...]], task_root: Path
-) -> str | None:
-    """Re-prove the renamed entry; return a preserve reason, or ``None`` when retaining it is safe.
-
-    After the rename nothing can newly open the entry by its old path, so the
-    order is fixed: tasks, then every process (cwd, FDs, maps), then the tree.
-    A process holding the entry during the scan is found; one that no longer
-    holds it can no longer write to it, so any write it made happened before
-    the scan and shows in the fingerprint compared last.
-    """
+def quarantined_task_problem(quarantined: Path, origin: Path, row: dict[str, Any], task_root: Path) -> str | None:
+    """The task half of the re-proof of a renamed entry: a preserve reason, or ``None``. Reads the records afresh."""
     inventory = load_tasks(task_root)
     if not inventory.complete:
         return "quarantine_task_inventory_unknown"
@@ -1636,8 +1631,23 @@ def quarantined_problem(
         inventory.ref_index.covers(path) for path in (origin, quarantined)
     ):
         return "quarantine_task_reference"
-    references, complete, _probe = liveness_snapshot(quarantined)
-    if any(ref == quarantined or quarantined in ref.parents for _, ref in references):
+    return None
+
+
+def quarantined_problem(
+    quarantined: Path, before: dict[str, tuple[Any, ...]], references: list[tuple[int, Path]], complete: bool
+) -> str | None:
+    """Re-prove the renamed entry; return a preserve reason, or ``None`` when retaining it is safe.
+
+    After the rename nothing can newly open the entry by its old path, so the
+    order is fixed: tasks (``quarantined_task_problem``), then every process
+    (cwd, FDs, maps), then the tree. ``references`` and ``complete`` are a scan
+    that began after this rename; the entries of one batch share it.
+    A process holding the entry during the scan is found; one that no longer
+    holds it can no longer write to it, so any write it made happened before
+    the scan and shows in the fingerprint compared last.
+    """
+    if _pid_index_for(references).pids_under(quarantined):
         return "quarantine_live_process"
     if not complete:
         return "quarantine_liveness_unknown"
@@ -1646,20 +1656,17 @@ def quarantined_problem(
     return None
 
 
-def quarantine_entry(
+def move_entry(
     path: Path,
     row: dict[str, Any],
-    before: dict[str, tuple[Any, ...]],
     quarantine: Quarantine,
     *,
     root_fd: int,
-    task_root: Path,
     ledger: Ledger,
     run_id: str,
     digest_limit: int,
-    recheck: Callable[[Path], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Ledger, rename, re-verify, then retain or return one proven candidate; return its final row.
+    """Ledger, then rename one proven candidate; its row is ``moved`` until ``settle_entry``, or says why it stayed.
 
     The ``quarantine`` record, with the manifest, is durable before the
     rename. Every outcome after it is appended too, so a crash at any point
@@ -1721,24 +1728,68 @@ def quarantine_entry(
         return row | marks | {"decision": "preserve", "reason": "quarantine_failed", "error": _errno_name(error)}
     # Durable before anything is recorded about it; a failed sync stops the run with the entry pending.
     _sync_rename(root_fd, quarantine.fd)
-    reason = quarantined_problem(quarantined, path, row, before, task_root)
-    if reason is None and recheck is not None:
-        reason = recheck(quarantined)
+    return row | marks | {"decision": "moved"}
+
+
+def settle_entry(
+    row: dict[str, Any], reason: str | None, quarantine: Quarantine, *, root_fd: int, ledger: Ledger, run_id: str
+) -> dict[str, Any]:
+    """Retain a ``moved`` entry, or return it to its path when the re-proof found ``reason``; return its final row."""
+    name, entry_id = row["name"], row["ledger_id"]
     if reason is None:
         ledger.append(_event(entry_id, run_id, "quarantined"))
-        return row | marks | {"decision": "quarantined"}
+        return row | {"decision": "quarantined"}
     try:
         rename_noreplace(quarantine.fd, name, root_fd, name)
     except OSError as error:
         ledger.append(_event(entry_id, run_id, "return_blocked", found=reason, error=_errno_name(error)))
-        return (
-            row
-            | marks
-            | {"decision": "preserve", "reason": "restore_blocked", "found": reason, "error": _errno_name(error)}
-        )
+        return row | {
+            "decision": "preserve", "reason": "restore_blocked", "found": reason, "error": _errno_name(error)
+        }
     _sync_rename(quarantine.fd, root_fd)
     ledger.append(_event(entry_id, run_id, "returned", found=reason))
-    return row | marks | {"decision": "preserve", "reason": reason}
+    return row | {"decision": "preserve", "reason": reason}
+
+
+def quarantine_entry(
+    path: Path,
+    row: dict[str, Any],
+    before: dict[str, tuple[Any, ...]],
+    quarantine: Quarantine,
+    *,
+    root_fd: int,
+    task_root: Path,
+    ledger: Ledger,
+    run_id: str,
+    digest_limit: int,
+) -> dict[str, Any]:
+    """Move and settle one proven candidate by itself, with its own process scan; return its final row."""
+    row = move_entry(path, row, quarantine, root_fd=root_fd, ledger=ledger, run_id=run_id, digest_limit=digest_limit)
+    if row["decision"] != "moved":
+        return row
+    held = quarantine.path / path.name
+    problem = quarantined_task_problem(held, path, row, task_root)
+    if problem is None:
+        problem = quarantined_problem(held, before, *liveness_snapshot(held)[:2])
+    return settle_entry(row, problem, quarantine, root_fd=root_fd, ledger=ledger, run_id=run_id)
+
+
+def _batches(
+    candidates: list[tuple[int, Path, dict[str, Any]]],
+) -> Iterator[list[tuple[int, Path, dict[str, Any], dict[str, tuple[Any, ...]] | None]]]:
+    """Candidates with their fingerprint, in groups small enough to share one process scan."""
+    batch: list[tuple[int, Path, dict[str, Any], dict[str, tuple[Any, ...]] | None]] = []
+    held = 0
+    for index, path, row in candidates:
+        before = tree_fingerprint(path)
+        size = row["bytes"] + 4096 * len(before or ())  # empty files cost a visit too
+        if batch and (len(batch) == BATCH_ENTRIES or held + size > BATCH_BYTES):
+            yield batch
+            batch, held = [], 0
+        batch.append((index, path, row, before))
+        held += size
+    if batch:
+        yield batch
 
 
 def purge_problem(entry: Entry, task_root: Path) -> str | None:
@@ -2085,6 +2136,7 @@ def _sweep_locked(
         references, complete, probe = liveness_snapshot(root)
         worktrees = registered_worktrees(worktree_root)
         managed = protected_roots()
+        candidates: list[tuple[int, Path, dict[str, Any]]] = []
         for path in sorted(root.iterdir()):
             if path.name.startswith(QUARANTINE_PREFIX):
                 continue
@@ -2104,16 +2156,25 @@ def _sweep_locked(
                     batch_state=batch_state,
                 )
                 if apply and row["decision"] == "would_reap":
-                    # The pre-rename snapshot is taken before the fresh proof, so
-                    # any write after it differs at the post-rename comparison.
-                    before = tree_fingerprint(path)
-                    fresh_refs, fresh_complete, _probe = liveness_snapshot(root)
+                    candidates.append((len(rows), path, row))
+                rows.append(row)
+            except (OSError, ValueError, TaskScratchError):
+                errors += 1
+                rows.append(_bare_row(path.name, "scan_or_reap_error"))
+        for batch in _batches(candidates):
+            # Every pre-rename fingerprint of the batch is taken before its fresh proof, so
+            # any write after it differs at the post-rename comparison.
+            fresh_refs, fresh_complete, _probe = liveness_snapshot(root)
+            fresh_worktrees = registered_worktrees(worktree_root)
+            moved: list[tuple[int, Path, dict[str, tuple[Any, ...]], str | None]] = []
+            for index, path, row, before in batch:
+                try:
                     fresh = classify_path(
                         path,
                         tasks=load_tasks(tasks),
                         references=fresh_refs,
                         process_complete=fresh_complete,
-                        worktrees=registered_worktrees(worktree_root),
+                        worktrees=fresh_worktrees,
                         managed=protected_roots(),
                         now=time.time(),
                         min_age_s=min_age_s,
@@ -2121,26 +2182,32 @@ def _sweep_locked(
                         batch_state=batch_state,
                     )
                     if before is None or fresh["decision"] != "would_reap" or proof_digest(fresh) != proof_digest(row):
-                        row = fresh | {"decision": "preserve", "reason": "proof_changed"}
-                    else:
-                        quarantine = quarantine or open_quarantine(root, root_fd)
-                        row = quarantine_entry(
-                            path,
-                            row,
-                            before,
-                            quarantine,
-                            root_fd=root_fd,
-                            task_root=tasks,
-                            ledger=ledger,
-                            run_id=run_id,
-                            digest_limit=digest_limit,
-                        )
-                        if row["reason"] == "restore_blocked":
-                            errors += 1
-                rows.append(row)
-            except (OSError, ValueError, TaskScratchError):
-                errors += 1
-                rows.append(_bare_row(path.name, "scan_or_reap_error"))
+                        rows[index] = fresh | {"decision": "preserve", "reason": "proof_changed"}
+                        continue
+                    quarantine = quarantine or open_quarantine(root, root_fd)
+                    rows[index] = move_entry(
+                        path, row, quarantine, root_fd=root_fd, ledger=ledger, run_id=run_id, digest_limit=digest_limit
+                    )
+                    if rows[index]["decision"] == "moved":
+                        problem = quarantined_task_problem(quarantine.path / path.name, path, row, tasks)
+                        moved.append((index, quarantine.path / path.name, before, problem))
+                except (OSError, ValueError, TaskScratchError):
+                    errors += 1
+                    rows[index] = _bare_row(path.name, "scan_or_reap_error")
+            if quarantine is None or not moved:
+                continue
+            # Begins after the last rename of the batch, so it answers for every entry in it.
+            fresh_refs, fresh_complete, _probe = liveness_snapshot(quarantine.path)
+            for index, held, before, problem in moved:
+                try:
+                    reason = problem or quarantined_problem(held, before, fresh_refs, fresh_complete)
+                    rows[index] = settle_entry(
+                        rows[index], reason, quarantine, root_fd=root_fd, ledger=ledger, run_id=run_id
+                    )
+                    errors += rows[index]["reason"] == "restore_blocked"
+                except (OSError, ValueError, TaskScratchError):
+                    errors += 1
+                    rows[index] = _bare_row(held.name, "scan_or_reap_error")
     finally:
         if quarantine is not None:
             close_quarantine(quarantine, root_fd)

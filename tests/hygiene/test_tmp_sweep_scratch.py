@@ -518,6 +518,70 @@ def test_holder_opening_just_before_rename_is_found_after_it(scratch, monkeypatc
             child.wait()
 
 
+@pytest.mark.parametrize(("limit", "value", "batches"), [("BATCH_ENTRIES", 2, 3), ("BATCH_BYTES", 1, 5), (None, None, 1)])
+def test_a_batch_shares_its_process_scans_and_worktree_list(scratch, monkeypatch, limit, value, batches):
+    """Defect class: a scan of every process and a Git worktree list for each due file, minutes after a busy day."""
+    entries = [scratch.file(f"scratch-{number}") for number in range(5)]
+    if limit:
+        monkeypatch.setattr(sweep, limit, value)
+    calls = {"scan": 0, "worktrees": 0}
+
+    def scan(*_args, **_kwargs):
+        calls["scan"] += 1
+        return [], True
+
+    def worktrees(_root):
+        calls["worktrees"] += 1
+        return set()
+
+    monkeypatch.setattr(sweep, "process_snapshot", scan)
+    monkeypatch.setattr(sweep, "registered_worktrees", worktrees)
+    assert scratch.run(apply=True)["quarantined_entries"] == len(entries)
+    # One of each for the inventory. A batch scans before its first rename and again after its last.
+    assert calls == {"scan": 1 + 2 * batches, "worktrees": 1 + batches}
+
+
+@pytest.mark.parametrize("late", ["holder", "write", "claim", "unknown"])
+def test_a_change_during_the_batch_keeps_the_entry_it_touches(scratch, monkeypatch, late):
+    """Defect class: evidence shared by a batch hides what happened to one entry after it was collected.
+
+    Each change comes with the rename of the first entry, after the scan and
+    the fingerprints of the whole batch, and touches the last one. An
+    incomplete scan after the renames answers for no entry, so all go back.
+    """
+    first, middle, last = (scratch.file(f"scratch-{number}") for number in range(3))
+    held, renames, scans = [], [], [0]
+    real_rename = sweep.rename_noreplace
+
+    def scan(*_args, **_kwargs):
+        scans[0] += 1
+        return [*real_references_complete()[0]], not (late == "unknown" and scans[0] == 3)
+
+    def rename(src_fd, src, dst_fd, dst):
+        renames.append(src)
+        if len(renames) == 1 and late == "holder":
+            held.append(open(last, "rb"))  # noqa: SIM115 - held across the sweep
+        elif len(renames) == 1 and late == "write":
+            last.write_bytes(b"fresh write")
+            os.utime(last, (OLD, OLD))
+        elif len(renames) == 1 and late == "claim":
+            record = {"task_id": "running", "status": "running", "cwd": str(last)}
+            (scratch.tasks / "running.json").write_text(json.dumps(record))
+        real_rename(src_fd, src, dst_fd, dst)
+
+    monkeypatch.setattr(sweep, "process_snapshot", scan)
+    monkeypatch.setattr(sweep, "rename_noreplace", rename)
+    try:
+        report = scratch.run(apply=True)
+    finally:
+        for handle in held:
+            handle.close()
+    kept = [first, middle, last] if late == "unknown" else [last]
+    assert [path for path in (first, middle, last) if path.exists()] == kept and report["errors"] == 0
+    reason = {"holder": "quarantine_live_process", "unknown": "quarantine_liveness_unknown"}.get(late, "proof_changed")
+    assert {scratch.row(report, path.name)["reason"] for path in kept} == {reason}
+
+
 def test_uninspectable_process_after_rename_restores(scratch, monkeypatch):
     entry, _ = _target(scratch, "directory")
     probes = iter([([], True), ([], True), ([], False)])
