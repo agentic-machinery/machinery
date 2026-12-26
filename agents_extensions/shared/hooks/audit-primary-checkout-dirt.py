@@ -53,13 +53,19 @@ PHASES = {"PreToolUse": "pre", "PostToolUse": "post", "PostToolUseFailure": "pos
 
 
 def _audit_roots(cwd: str, project_dir: str):
-    """Select protected candidates and their configured identities from the same binding."""
-    from lu_machinery.guardrails.worktree_containment import NotAGitRepositoryError, resolve_main_root
+    """Validate the binding now, but discover candidates only if the audit needs them."""
     from lu_machinery.host_context import hook_environment, load_hook_context
 
     invocation = Path.cwd()
     context, checkout = load_hook_context(invocation)
     os.environ.update(hook_environment(context))
+    standalone = checkout is None and invocation.is_relative_to(context.cto.workspace)
+    return _candidate_roots(cwd, project_dir, context, standalone), context
+
+
+def _candidate_roots(cwd: str, project_dir: str, context, standalone: bool):
+    from lu_machinery.guardrails.worktree_containment import NotAGitRepositoryError, resolve_main_root
+
     primary = context.repos["machinery"]
     product = context.repos[context.products[context.default_product].repo]
     candidates: list[Path] = []
@@ -75,11 +81,10 @@ def _audit_roots(cwd: str, project_dir: str):
 
     # Only the standalone workspace fans out. Ordinary checkout and worktree
     # calls retain their cwd/project scope, including unrelated clones.
-    standalone = checkout is None and invocation.is_relative_to(context.cto.workspace)
     if standalone:
         candidates.extend(context.repos.values())
 
-    return list(dict.fromkeys(candidates)), context
+    yield from dict.fromkeys(candidates)
 
 
 def _load_audit():
@@ -204,6 +209,9 @@ def main() -> int:
     cwd = _payload_cwd(payload)
     try:
         candidates, context = _audit_roots(cwd, os.environ.get("CLAUDE_PROJECT_DIR", ""))
+        # finish_call consumes candidates only when it cannot load this call's snapshot.
+        if phase == "pre":
+            candidates = list(candidates)
     except Exception as exc:
         sys.stderr.write(f"BLOCKED: audit product root unavailable: {exc}\n")
         return 2

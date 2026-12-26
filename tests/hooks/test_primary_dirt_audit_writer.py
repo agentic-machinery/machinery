@@ -238,6 +238,34 @@ def test_changed_shell_cwd_does_not_drop_the_original_checkout(inventory, tmp_pa
         assert records[0]["configured_primary"] is True
 
 
+def test_post_call_probes_an_unrelated_checkout_despite_a_valid_snapshot(inventory, tmp_path):
+    """Only a lost or invalid snapshot needs Git discovery in the shell's new directory."""
+    project = Path(inventory.data["repos"]["public"])
+    original = Path(inventory.data["repos"]["kube-dojo"])
+    other = _checkout(tmp_path / "other")
+    state = audit.state_dir(inventory.env)
+    pre = _native(inventory, "claude", "PreToolUse", cwd=original, invocation=project)
+    assert pre.returncode == 0, pre.stderr
+    (original / "own").touch()
+    (other / "unrelated").touch()
+
+    trace = tmp_path / "git.jsonl"
+    inventory.env["GIT_TRACE2_EVENT"] = str(trace)
+    post = _native(inventory, "claude", "PostToolUseFailure", cwd=other, invocation=project)
+    assert post.returncode == 2, post.stderr
+    (_, record), = audit.iter_records(state)
+    assert record["primary_root"] == str(original)
+    assert [entry["path"] for entry in record["entries"]] == ["own"]
+    calls = [event["argv"] for event in map(json.loads, trace.read_text().splitlines()) if event["event"] == "start"]
+    assert {args[2] for args in calls if args[3:4] == ["status"]} == {str(project), str(original)}
+    assert not any(str(other) in args for args in calls)
+
+    audit.snapshot_path(state, "damaged", "call").write_text("{")
+    fallback = _native(inventory, "claude", "PostToolUse", cwd=other, invocation=project, session="damaged")
+    assert fallback.returncode == 2 and "unrelated" in fallback.stderr
+    assert cleanup.run(state, "damaged", [], apply=False)[0] == cleanup.EXIT_NO_RECORD
+
+
 @pytest.mark.parametrize("invalid", ["loop", "nul"])
 def test_unresolvable_tool_directory_cannot_suppress_registered_observations(inventory, tmp_path, invalid):
     cwd = tmp_path / "loop"
