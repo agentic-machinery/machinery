@@ -279,18 +279,20 @@ class Work(runner.Runner):
             self._each(page, entry, {page: runs}, self._page, page, wanted.get(page), mine, entry, runs, pool)
 
     def _refresh(self, page: str, entry: Row) -> None:
+        begun = len(entry["attempts"])
         for attempt in [a for a in entry["attempts"] if a["state"] == "running"]:
             task, own = self._identify(page, attempt)
             if task is None:
                 if self._lost(attempt):  # No run, so it does not count as one. The same ID is used again.
                     entry["attempts"].remove(attempt)
-                    entry["lost"] = entry.get("lost", 0) + 1
             elif not own:
                 attempt.update(state="stopped", why="Another run took the place of this task")
             elif runner._closed(task):  # Also when the dispatcher never settles its folder: the answer itself is there.
                 row = history.task_row(task, match_kind="page_label")
                 attempt.update({k: row[k] for k in ("started_at", "finished_at", "duration_s", "allowance") if k in row})
                 attempt.update(state="done" if task["status"] == "done" else "stopped", why=f"Task {task['status']}")
+        if len(entry["attempts"]) < begun:  # Starts that went out together and were lost together are one failure.
+            entry["lost"] = entry.get("lost", 0) + 1
 
     def _page(self, page: str, item: Row | None, mine: list[Row], entry: Row, runs: list[Row], pool: ThreadPoolExecutor) -> None:
         earlier = [r for r in runs if "pr" in r and r is not entry and r["state"] == "running"]
@@ -298,6 +300,7 @@ class Work(runner.Runner):
             self._refresh(page, old)
             _show(old, "Another pull request took over this page")
         self._refresh(page, entry)
+        _show(entry, entry["reason"])  # When every start was lost, an error below must not save it as running.
         try:
             why = self._next(page, item, mine, entry, runs, pool) if item else "No longer on the list"
         except NeedsDecision as exc:

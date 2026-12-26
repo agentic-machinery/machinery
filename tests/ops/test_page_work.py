@@ -407,6 +407,41 @@ def test_readings_of_an_earlier_pull_request_still_end_and_free_the_place(site):
     assert site.entry(number=7)["state"] == "waiting" and len(site.starts) == 10
 
 
+def test_lost_start_before_a_read_error_leaves_a_record_that_can_be_read(site, monkeypatch):
+    """Defect class: a page and its place lost for ever, because the saved state says "running" without any run."""
+    monkeypatch.setattr(site, "write", lambda *_, **__: None)
+    site.run()
+    history_file = site.batch / "page-history/life/example.json"
+    doc = json.loads(history_file.read_text())
+    for attempt in doc["runner"][0]["attempts"]:
+        attempt["handed_at"] = "2026-12-01T00:00:00+00:00"
+    history_file.write_text(json.dumps(doc))
+    site.pulls[7]["head"] = "2" * 40
+
+    def refused(endpoint, get=site.get):
+        if endpoint.startswith("compare/"):
+            raise OSError
+        return get(endpoint)
+
+    with monkeypatch.context() as m:
+        m.setattr(site, "get", refused)
+        assert site.run()
+    assert site.entry()["attempts"] == []
+    assert work.runner.page_runs(site.batch, PAGE)[0]["state"] == "waiting"
+    site.push(head="2")
+    site.run()
+    assert len(site.starts) == 10, "one loss of five starts is one failure, so they are tried again"
+
+
+def test_starts_that_leave_no_task_twice_need_a_decision(site, monkeypatch):
+    """Defect class: a starter that is broken and is asked again every minute for ever."""
+    monkeypatch.setattr(site, "write", lambda *_, **__: None)
+    monkeypatch.setattr(work.runner.Runner, "_lost", lambda *_: True)
+    for _ in range(4):
+        site.run()
+    assert len(site.starts) == 10 and "no task twice" in site.entry()["reason"]
+
+
 def test_second_run_beside_the_first_does_nothing(site):
     """Defect class: two runs that build into one folder and delete each other's orders."""
     with work.runner.turn(site.batch / "page-history/packets") as mine:
