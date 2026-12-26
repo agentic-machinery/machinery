@@ -129,8 +129,11 @@ def _check_live_owners(record: dict, paths: list[str]) -> None:
     from lu_machinery.dispatcher import ownership, store
     from lu_machinery.guardrails.delegate_ownership import path_is_owned
 
+    # Keep tuple membership on parsed records: legacy status values need not be hashable.
+    active = tuple(store.ACTIVE)
     try:
-        live = store.list_tasks(strict=True, match_record=lambda other: other.get("status") in tuple(store.ACTIVE))
+        live = store.list_tasks(strict=True, match_index=lambda row: row.status in active,
+                                match_record=lambda other: other.get("status") in active)
     except (OSError, ValueError):
         raise Refused("live_tasks_unreadable") from None
     for other in live:
@@ -182,13 +185,17 @@ def review_note(task_id: str | None, branch: str | None, repo: str | None) -> st
     """What the reviewer of a change reads about paths its author got without the coordinator; empty when none."""
     from lu_machinery.dispatcher import store
 
-    def author(record: dict) -> bool:
-        return bool(automatic(record)) and record.get("repo") == repo and (
-            record["task_id"] == task_id
-            or (branch is not None and branch in (record.get("publish_branch"), record.get("worktree_branch"))))
+    def matches(candidate: str, published: str | None, worktree: str | None) -> bool:
+        return candidate == task_id or (branch is not None and branch in (published, worktree))
 
+    def author(record: dict) -> bool:
+        return bool(automatic(record)) and record.get("repo") == repo and matches(
+            record["task_id"], record.get("publish_branch"), record.get("worktree_branch"))
+
+    authors = store.list_tasks(match_record=author, match_index=lambda row: (
+        row.repo == (repo or "") and matches(row.task_id, row.publish_branch, row.worktree_branch)))
     lines = [f"- `{path}` (rule {name}, task {record['task_id']}): {' '.join(grant['reason'].split())}"
-             for record in store.list_tasks(match_record=author) for grant in automatic(record)
+             for record in authors for grant in automatic(record)
              for path, name in grant["rules"].items()]
     if not lines:
         return ""
