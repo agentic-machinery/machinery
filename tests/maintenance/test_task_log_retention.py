@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
 import stat
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from lu_machinery.api import delegate_router, model_stats_rows
+from lu_machinery.common import task_log_io
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import cli, store, worker
 from lu_machinery.fleet_comms import peer_relay
@@ -38,6 +41,7 @@ def _setup_store(
     monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     # CLI reads in these fixtures belong to the isolated store, even on a placed worker.
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
     monkeypatch.setattr(peer_relay, "placed_review", lambda: False)
     monkeypatch.setattr(delegate_router.config, "BATCH_STATE_DIR", tasks.parent)
     hold_list = tmp_path / "holds.json"
@@ -378,6 +382,7 @@ def _fake_keep_sources(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: set(), raising=False)
     monkeypatch.setattr(issue_stream_audit, "fetch_open_issues", lambda **_kwargs: [])
     monkeypatch.delenv("LU_TASK_RETENTION_APPLY", raising=False)
+    monkeypatch.delenv("LU_TASK_LOG_COMPRESS", raising=False)
     monkeypatch.delenv(worker.write_boundary.BROKER_ENV, raising=False)
 
 
@@ -1049,3 +1054,562 @@ def test_keep_source_foreign_entry_skipped(
     assert all(path.exists() for path in kept)
     assert not any(path.exists() for path in (*unrelated, *reviewed))
     assert _held(summary)[expected] == len(kept)
+
+
+def _jsonl_payload(task_id: str, lines: int = 120) -> bytes:
+    return "".join(
+        json.dumps({"type": "assistant", "task": task_id, "step": i, "tool": "read_file", "output": "ok " * 20}) + "\n"
+        for i in range(lines)
+    ).encode("utf-8")
+
+
+def _write_bytes_log(logs: Path, name: str, data: bytes, *, mtime: datetime) -> Path:
+    path = logs / name
+    path.write_bytes(data)
+    os.utime(path, (mtime.timestamp(), mtime.timestamp()))
+    return path
+
+
+def test_task_log_io_cold_hot_bounded_and_tail_parity(tmp_path: Path) -> None:
+    """Defect class: compressed logs lose bytes, break bounded prefix reads, or treat over-limit originals as missing."""
+    payload = _jsonl_payload("parity", lines=1600)
+    assert len(payload) > 131_072  # spans multiple 64 KiB streaming chunks
+    raw = tmp_path / "hot.stdout.log"
+    raw.write_bytes(payload)
+    cold = tmp_path / "cold.stdout.log"
+    cold_gz = tmp_path / "cold.stdout.log.gz"
+    cold_gz.write_bytes(gzip.compress(payload, compresslevel=6, mtime=0))
+
+    # Full raw vs cold parity, including streaming line reads and inspect metadata.
+    assert task_log_io.read_task_log_bytes(raw) == (payload, False)
+    assert task_log_io.read_task_log_bytes(cold) == (payload, False)
+    with task_log_io.open_task_log(raw) as r_stream, task_log_io.open_task_log(cold) as c_stream:
+        assert r_stream.source == "raw" and c_stream.source == "gzip"
+        assert list(r_stream) == list(c_stream)
+        assert not r_stream.truncated and not c_stream.truncated
+
+    # Multi-member gzip and valid empty gzip member decode cleanly.
+    part_a, part_b = payload[:1000], payload[1000:]
+    multi = tmp_path / "multi.stdout.log"
+    (tmp_path / "multi.stdout.log.gz").write_bytes(gzip.compress(part_a, mtime=0) + gzip.compress(part_b, mtime=0))
+    assert task_log_io.read_task_log_bytes(multi) == (payload, False)
+    empty_gz = tmp_path / "empty.stdout.log"
+    (tmp_path / "empty.stdout.log.gz").write_bytes(gzip.compress(b"", mtime=0))
+    assert task_log_io.read_task_log_bytes(empty_gz) == (b"", False)
+
+    # Exact cap boundary is not truncated; bounded prefix preserves existing oversized-log truncation.
+    for target in (raw, cold):
+        assert task_log_io.read_task_log_bytes(target, max_bytes=len(payload), allow_truncate=False) == (payload, False)
+        assert task_log_io.read_task_log_bytes(target, max_bytes=len(payload), allow_truncate=True) == (payload, False)
+        assert task_log_io.read_task_log_bytes(target, max_bytes=1024, allow_truncate=True) == (payload[:1024], True)
+        with pytest.raises(task_log_io.TaskLogTooLargeError) as exc_info:
+            task_log_io.read_task_log_bytes(target, max_bytes=1024, allow_truncate=False)
+        assert not isinstance(exc_info.value, FileNotFoundError)
+
+    # Tail reads match raw seek byte-for-byte on line-aligned, mid-line, and larger-than-file limits.
+    last_nl = payload.rfind(b"\n", 0, len(payload) - 1)
+    aligned_limit = len(payload) - (last_nl + 1)
+    for limit in (0, aligned_limit, aligned_limit + 5, 70_000, len(payload) + 10):
+        assert task_log_io.read_task_log_tail(cold, limit=limit) == task_log_io.read_task_log_tail(raw, limit=limit)
+    for target in (raw, cold):
+        with pytest.raises(task_log_io.TaskLogTooLargeError) as exc_info:
+            task_log_io.read_task_log_tail(target, limit=1024, max_decompressed_bytes=4096)
+        assert not isinstance(exc_info.value, FileNotFoundError)
+
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        raw_info = task_log_io.inspect_task_log_below(dir_fd, "hot.stdout.log")
+        cold_info = task_log_io.inspect_task_log_below(dir_fd, "cold.stdout.log")
+    finally:
+        os.close(dir_fd)
+    assert (raw_info.source, raw_info.original_bytes, raw_info.has_raw, raw_info.has_compressed) == (
+        "raw", len(payload), True, False,
+    )
+    assert (cold_info.source, cold_info.stored_bytes, cold_info.original_bytes, cold_info.has_raw, cold_info.has_compressed) == (
+        "gzip", cold_gz.stat().st_size, len(payload), False, True,
+    )
+
+
+def test_task_log_io_missing_stale_unsafe_and_corrupt_fail_closed(tmp_path: Path) -> None:
+    """Defect class: missing, stale reused, symlink/FIFO, or corrupt/truncated .gz logs read unsafely or silently succeed."""
+    payload = _jsonl_payload("safety", lines=80)
+    valid_gz = gzip.compress(payload, mtime=0)
+
+    # Truly missing raises FileNotFoundError.
+    with pytest.raises(FileNotFoundError):
+        task_log_io.read_task_log_bytes(tmp_path / "absent.stdout.log")
+
+    # Symlink or FIFO at raw name fails closed immediately and never falls back to valid .gz.
+    outside = tmp_path / "outside.log"
+    outside.write_bytes(b"outside")
+    sym_raw = tmp_path / "symraw.stdout.log"
+    sym_raw.symlink_to(outside)
+    (tmp_path / "symraw.stdout.log.gz").write_bytes(valid_gz)
+    with pytest.raises(task_log_io.UnsafeEntryError):
+        task_log_io.read_task_log_bytes(sym_raw)
+
+    fifo_raw = tmp_path / "fiforaw.stdout.log"
+    os.mkfifo(fifo_raw)
+    (tmp_path / "fiforaw.stdout.log.gz").write_bytes(valid_gz)
+    with pytest.raises(task_log_io.UnsafeEntryError):
+        task_log_io.read_task_log_bytes(fifo_raw)
+
+    # Symlink at .gz fallback fails closed.
+    outside_gz = tmp_path / "outside.gz"
+    outside_gz.write_bytes(valid_gz)
+    (tmp_path / "symgz.stdout.log.gz").symlink_to(outside_gz)
+    with pytest.raises(task_log_io.UnsafeEntryError):
+        task_log_io.read_task_log_bytes(tmp_path / "symgz.stdout.log")
+
+    # Corrupt, empty, truncated, bad-CRC, and trailing-garbage .gz all raise CorruptTaskLogError.
+    bad_crc = bytearray(valid_gz)
+    bad_crc[-6] ^= 0xFF
+    damaged = {
+        "zero": b"",
+        "garbage": b"not a gzip stream at all\n",
+        "truncated": valid_gz[:-6],
+        "bad-crc": bytes(bad_crc),
+        "trailing": valid_gz + b"trailing-garbage",
+    }
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for label, bad_bytes in damaged.items():
+            target = tmp_path / f"{label}.stdout.log"
+            (tmp_path / f"{label}.stdout.log.gz").write_bytes(bad_bytes)
+            with pytest.raises(task_log_io.CorruptTaskLogError):
+                task_log_io.read_task_log_bytes(target)
+            with pytest.raises(task_log_io.CorruptTaskLogError):
+                task_log_io.read_task_log_tail(target, limit=512)
+            with pytest.raises(task_log_io.CorruptTaskLogError):
+                task_log_io.inspect_task_log_below(dir_fd, target.name, verify_gzip=True)
+            with pytest.raises(task_log_io.CorruptTaskLogError):
+                task_log_io.read_task_log_bytes(target, max_bytes=len(payload) + 100, allow_truncate=True)
+
+        # Stale .gz after failed relaunch (raw absent, .gz predates new run) raises StaleTaskLogError.
+        now = datetime.now(UTC)
+        prior_mtime = now - timedelta(days=2)
+        relaunch_start = now - timedelta(minutes=5)
+        stale_target = tmp_path / "reused.stdout.log"
+        stale_gz = tmp_path / "reused.stdout.log.gz"
+        stale_gz.write_bytes(valid_gz)
+        os.utime(stale_gz, (prior_mtime.timestamp(), prior_mtime.timestamp()))
+        with pytest.raises(task_log_io.StaleTaskLogError):
+            task_log_io.read_task_log_bytes(stale_target, not_before=relaunch_start)
+        with pytest.raises(task_log_io.StaleTaskLogError):
+            task_log_io.read_task_log_tail(stale_target, limit=512, not_before=relaunch_start)
+        with pytest.raises(task_log_io.StaleTaskLogError):
+            task_log_io.inspect_task_log_below(dir_fd, stale_target.name, not_before=relaunch_start)
+        # Reading Run 1 with Run 1's own start boundary still succeeds.
+        assert task_log_io.read_task_log_bytes(stale_target, not_before=prior_mtime - timedelta(minutes=1)) == (payload, False)
+
+        # When raw and preexisting .gz coexist (fresh raw stderr beside old compressed stderr), raw wins without double-count.
+        fresh_raw = b"run 2 fresh stderr\n"
+        stale_target.write_bytes(fresh_raw)
+        assert task_log_io.read_task_log_bytes(stale_target, not_before=relaunch_start) == (fresh_raw, False)
+        coexist_info = task_log_io.inspect_task_log_below(dir_fd, stale_target.name, not_before=relaunch_start)
+        assert (coexist_info.source, coexist_info.stored_bytes, coexist_info.has_raw, coexist_info.has_compressed) == (
+            "raw", len(fresh_raw), True, True,
+        )
+    finally:
+        os.close(dir_fd)
+
+
+def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: compression mutates held/recent/tiny/non-log files, bypasses scheduled gate, or alters 7d expiry."""
+    tasks, archive, logs, hold_list, real_now, _old = _setup_store(tmp_path, monkeypatch)
+    # Freeze the module clock at hh:59:59 UTC so --scheduled tests cannot flake across a wall-clock hour turn.
+    now = real_now.replace(minute=59, second=59, microsecond=0)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(task_log_retention, "datetime", _FrozenDatetime)
+    two_days = now - timedelta(days=2)
+    ten_days = now - timedelta(days=10)
+    six_hours = now - timedelta(hours=6)
+
+    # Eligible settled unheld 2-day-old stdout/stderr + non-compressible sidecars.
+    _write_record(tasks, "settled-ok", old=two_days, pid=101, launch_mode="scope")
+    stdout_bytes = _jsonl_payload("settled-ok", lines=200)
+    stderr_bytes = (b"warning: retrying tool call\n" * 300)
+    raw_out = _write_bytes_log(logs, "settled-ok.stdout.log", stdout_bytes, mtime=two_days)
+    raw_err = _write_bytes_log(logs, "settled-ok.stderr.log", stderr_bytes, mtime=two_days)
+    sources_log = _write_bytes_log(logs, f"settled-ok.{'a' * 32}.sources.jsonl", stdout_bytes, mtime=two_days)
+    prompt_file = _write_bytes_log(tasks, "settled-ok.prompt", stdout_bytes, mtime=two_days)
+
+    # Tiny (<= 4096 B), empty (0 B), incompressible (> 4096 B random), and recent-mtime logs stay raw.
+    _write_record(tasks, "skip-cases", old=two_days)
+    tiny_log = _write_bytes_log(logs, "skip-cases.stdout.log", b"x" * 2048, mtime=two_days)
+    empty_log = _write_bytes_log(logs, "skip-cases.stderr.log", b"", mtime=two_days)
+    _write_record(tasks, "random-incomp", old=two_days)
+    random_bytes = os.urandom(16_384)
+    incomp_log = _write_bytes_log(logs, "random-incomp.stdout.log", random_bytes, mtime=two_days)
+    _write_record(tasks, "recent-mtime", old=two_days)
+    recent_mtime_log = _write_bytes_log(logs, "recent-mtime.stdout.log", stdout_bytes, mtime=six_hours)
+    _write_record(tasks, "too-recent", old=six_hours)
+    too_recent_log = _write_bytes_log(logs, "too-recent.stdout.log", stdout_bytes, mtime=two_days)
+
+    # Every existing hold stays raw even past 1d or 7d.
+    _write_record(tasks, "held-pr", old=ten_days, pr=77, repository="org/repo", repository_id="org/repo")
+    held_pr_log = _write_bytes_log(logs, "held-pr.stdout.log", stdout_bytes, mtime=ten_days)
+    _write_record(tasks, "held-tracker", old=two_days)
+    held_tracker_log = _write_bytes_log(logs, "held-tracker.stdout.log", stdout_bytes, mtime=two_days)
+    _write_record(tasks, "held-ret", old=ten_days, worktree_retention_hold=True)
+    held_ret_log = _write_bytes_log(logs, "held-ret.stdout.log", stdout_bytes, mtime=ten_days)
+    _write_record(tasks, "held-batch", old=two_days)
+    held_batch_log = _write_bytes_log(logs, "held-batch.stdout.log", stdout_bytes, mtime=two_days)
+    _write_record(tasks, "held-pause", old=two_days)
+    held_pause_log = _write_bytes_log(logs, "held-pause.stdout.log", stdout_bytes, mtime=two_days)
+    _write_record(tasks, "held-running", old=two_days, status="running")
+    held_running_log = _write_bytes_log(logs, "held-running.stdout.log", stdout_bytes, mtime=two_days)
+
+    # Orphan raw log (2d old, unheld) qualifies for compression and preserves mtime.
+    orphan_log = _write_bytes_log(logs, "orphan-comp.stdout.log", stdout_bytes, mtime=two_days)
+
+    monkeypatch.setattr(task_log_retention, "fetch_open_prs", lambda _slug: [{"number": 77, "headRefName": "pr-77"}])
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"held-tracker"})
+    monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda _root: [{"targets": {"held-pause": {}}}])
+    hold_list.write_text(json.dumps({
+        "schema": "batch-state-retention.v1",
+        "holds": [{"path": "batch_state/tasks/held-batch.json", "reason": "keep raw"}],
+    }), encoding="utf-8")
+
+    _seed_stats(tasks)
+
+    # Report-only and default --apply (without --compress-logs) mutate no raw logs.
+    assert task_log_retention.main(["--compress-logs"]) == 0
+    preview = _summary(capsys)
+    assert preview["compressible_entries"] == "4"  # settled-ok out/err + random-incomp + orphan-comp
+    assert preview["compressed_entries"] == "0"
+    assert raw_out.is_file() and raw_err.is_file() and orphan_log.is_file()
+
+    assert task_log_retention.main(["--apply"]) == 0
+    default_apply = _summary(capsys)
+    assert default_apply["compressed_entries"] == "0"
+    assert raw_out.is_file() and raw_err.is_file()
+
+    # Scheduled mode skips outside its configured hour and keeps compression OFF by default when matched.
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
+    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    assert task_log_retention.main(["--scheduled"]) == 0
+    assert capsys.readouterr().out == ""
+    assert raw_out.is_file()
+
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))
+    assert task_log_retention.main(["--scheduled"]) == 0
+    sched = _summary(capsys)
+    assert sched["compressed_entries"] == "0"
+    assert raw_out.is_file()
+
+    # Invalid scheduled settings fail closed.
+    monkeypatch.setenv("LU_TASK_LOG_COMPRESS", "yes")
+    assert task_log_retention.main(["--scheduled"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+    monkeypatch.setenv("LU_TASK_LOG_COMPRESS", "0")
+    assert task_log_retention.main(["--scheduled", "--compress-logs"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+    monkeypatch.delenv("LU_TASK_RETENTION_HOUR_UTC", raising=False)
+    monkeypatch.delenv("LU_TASK_RETENTION_APPLY", raising=False)
+    monkeypatch.delenv("LU_TASK_LOG_COMPRESS", raising=False)
+
+    # Missing model_stats stays raw too (added after earlier apply runs so backfill has not seeded it yet).
+    _write_record(tasks, "held-no-stats", old=two_days)
+    held_no_stats_log = _write_bytes_log(logs, "held-no-stats.stdout.log", stdout_bytes, mtime=two_days)
+
+    # Explicit --apply --compress-logs compresses only the 3 eligible compressible logs.
+    orig_mtime_ns = raw_out.stat().st_mtime_ns
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    applied = _summary(capsys)
+    assert applied["errors"] == "0"
+    assert applied["compressed_entries"] == "3"
+    assert int(applied["compressed_before_bytes"]) == len(stdout_bytes) * 2 + len(stderr_bytes)
+    assert 0 < int(applied["compressed_after_bytes"]) < int(applied["compressed_before_bytes"]) // 4
+
+    for path, expected_bytes in ((raw_out, stdout_bytes), (raw_err, stderr_bytes), (orphan_log, stdout_bytes)):
+        gz = path.with_name(f"{path.name}.gz")
+        assert not path.exists() and gz.is_file()
+        assert stat.S_IMODE(gz.stat().st_mode) == 0o600
+        assert task_log_io.read_task_log_bytes(path) == (expected_bytes, False)
+    assert abs(raw_out.with_name(f"{raw_out.name}.gz").stat().st_mtime_ns - orig_mtime_ns) < 10_000
+
+    # Every held, recent, tiny, incompressible, and non-log file remains untouched and raw.
+    kept_raw = (
+        sources_log, prompt_file, tiny_log, empty_log, incomp_log, recent_mtime_log, too_recent_log,
+        held_pr_log, held_tracker_log, held_ret_log, held_batch_log, held_pause_log,
+        held_running_log, held_no_stats_log,
+    )
+    assert all(p.is_file() and not p.with_name(f"{p.name}.gz").exists() for p in kept_raw)
+    assert incomp_log.read_bytes() == random_bytes
+
+    # A corrupt archived record keeps its family raw (and withholds the sweep when backfill sees it).
+    _write_record(tasks, "held-bad-arch", old=two_days)
+    held_bad_arch_log = _write_bytes_log(logs, "held-bad-arch.stdout.log", stdout_bytes, mtime=two_days)
+    _seed_stats(tasks)
+    (archive / "held-bad-arch.20261010T093000Z.archived.json").write_text("{")
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 1
+    assert _summary(capsys)["withheld_source"] == "model_stats"
+    assert held_bad_arch_log.is_file() and not (logs / "held-bad-arch.stdout.log.gz").exists()
+    with monkeypatch.context() as mp:
+        mp.setattr(task_log_retention, "_stats_runs", lambda *_a, **_kw: {("held-bad-arch", "a" * 32)})
+        assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+        bad_arch_summary = _summary(capsys)
+        assert bad_arch_summary["compressed_entries"] == "0"
+        assert _held(bad_arch_summary)["task_record_unknown"] >= 1
+    assert held_bad_arch_log.is_file() and not (logs / "held-bad-arch.stdout.log.gz").exists()
+    (archive / "held-bad-arch.20261010T093000Z.archived.json").unlink()
+
+    # Once the corrupt archive is removed and held-no-stats has been backfilled, scheduled mode with
+    # LU_TASK_LOG_COMPRESS=1 compresses those 2 logs; the following repeated run is idempotent (0 compressed).
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))
+    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    monkeypatch.setenv("LU_TASK_LOG_COMPRESS", "1")
+    assert task_log_retention.main(["--scheduled"]) == 0
+    followup = _summary(capsys)
+    assert followup["compressed_entries"] == "2" and followup["errors"] == "0"
+    assert task_log_retention.main(["--scheduled"]) == 0
+    repeat = _summary(capsys)
+    assert repeat["compressed_entries"] == "0" and repeat["errors"] == "0"
+    monkeypatch.delenv("LU_TASK_RETENTION_HOUR_UTC", raising=False)
+    monkeypatch.delenv("LU_TASK_RETENTION_APPLY", raising=False)
+    monkeypatch.delenv("LU_TASK_LOG_COMPRESS", raising=False)
+
+    # Once aged past the unchanged 7d floor, compressed logs expire normally even without --compress-logs.
+    _write_record(tasks, "settled-ok", old=ten_days, pid=101, launch_mode="scope")
+    orphan_gz = orphan_log.with_name(f"{orphan_log.name}.gz")
+    os.utime(orphan_gz, (ten_days.timestamp(), ten_days.timestamp()))
+    assert task_log_retention.main(["--apply"]) == 0
+    expired = _summary(capsys)
+    assert int(expired["deleted_entries"]) >= 3
+    assert not raw_out.with_name(f"{raw_out.name}.gz").exists()
+    assert not raw_err.with_name(f"{raw_err.name}.gz").exists()
+    assert not orphan_gz.exists()
+
+
+def test_compress_logs_preserves_prior_gz_on_reuse_and_recovers_interrupted_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: ID reuse overwrites preexisting .gz evidence, or a crash after os.link leaks orphan temps or loses raw."""
+    tasks, _archive, logs, _hold_list, now, _old = _setup_store(tmp_path, monkeypatch)
+    two_days = now - timedelta(days=2)
+
+    # Case 1: ID reuse with preexisting compressed Run 1 stream beside different settled Run 2 raw stream.
+    _write_record(tasks, "reused-id", old=two_days)
+    run1_bytes = _jsonl_payload("run1-prior", lines=100)
+    run2_bytes = _jsonl_payload("run2-current", lines=110)
+    run1_gz = gzip.compress(run1_bytes, mtime=0)
+    reused_raw = _write_bytes_log(logs, "reused-id.stdout.log", run2_bytes, mtime=two_days)
+    reused_gz = _write_bytes_log(logs, "reused-id.stdout.log.gz", run1_gz, mtime=now - timedelta(days=4))
+
+    # Case 2: Interrupted compression after os.link(tmp, dst) and before unlink(tmp) / unlink(raw),
+    # plus a pre-link abandoned staging temp file.
+    _write_record(tasks, "crashed-mid", old=two_days)
+    crashed_bytes = _jsonl_payload("crashed-mid", lines=120)
+    crashed_raw = _write_bytes_log(logs, "crashed-mid.stdout.log", crashed_bytes, mtime=two_days)
+    crashed_gz = _write_bytes_log(logs, "crashed-mid.stdout.log.gz", gzip.compress(crashed_bytes, mtime=0), mtime=two_days)
+    linked_tmp = logs / ".compress.crashed-mid.99999.0123456789abcdef.tmp"
+    os.link(crashed_gz, linked_tmp)
+    prelink_tmp = logs / ".compress.crashed-mid.99998.fedcba9876543210.tmp"
+    prelink_tmp.write_bytes(b"partial-staging")
+    assert crashed_gz.stat().st_nlink == 2
+
+    # Case 3: Corrupt preexisting .gz at destination refuses compression and keeps raw intact.
+    _write_record(tasks, "corrupt-dst", old=two_days)
+    corrupt_raw = _write_bytes_log(logs, "corrupt-dst.stdout.log", crashed_bytes, mtime=two_days)
+    corrupt_gz = _write_bytes_log(logs, "corrupt-dst.stdout.log.gz", b"damaged-not-gzip", mtime=two_days)
+
+    _seed_stats(tasks)
+
+    # Dry run leaves orphan temps and logs untouched.
+    assert task_log_retention.main(["--compress-logs"]) == 0
+    _summary(capsys)
+    assert linked_tmp.exists() and prelink_tmp.exists() and crashed_raw.exists()
+
+    # Apply cleans orphan temps, recovers crashed-mid, preserves reused-id's prior .gz, and refuses corrupt-dst.
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 1
+    summary = _summary(capsys)
+    assert summary["compressed_entries"] == "1"
+    assert summary["errors"] == "1"  # corrupt-dst only
+
+    # Case 1 preserved both Run 2 raw AND Run 1 compressed bytes intact.
+    assert reused_raw.read_bytes() == run2_bytes
+    assert reused_gz.read_bytes() == run1_gz
+    assert task_log_io.read_task_log_bytes(reused_raw) == (run2_bytes, False)
+
+    # Case 2 cleaned both orphan tmp links, left crashed_gz with nlink==1, removed crashed_raw.
+    assert not linked_tmp.exists() and not prelink_tmp.exists()
+    assert not crashed_raw.exists() and crashed_gz.is_file()
+    assert crashed_gz.stat().st_nlink == 1
+    assert task_log_io.read_task_log_bytes(crashed_raw) == (crashed_bytes, False)
+
+    # Case 3 left raw and corrupt dst untouched (no data lost).
+    assert corrupt_raw.read_bytes() == crashed_bytes and corrupt_gz.read_bytes() == b"damaged-not-gzip"
+    assert list(logs.glob(".compress.*.tmp")) == []
+
+
+def test_compress_logs_toctou_race_and_concurrent_reader_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: TOCTOU raw mutation loses bytes, or a concurrent reader racing publication sees missing/corrupt data."""
+    tasks, _archive, logs, _hold_list, now, _old = _setup_store(tmp_path, monkeypatch)
+    two_days = now - timedelta(days=2)
+
+    # Case A: Raw log mutated between compression and os.link -> compression refused, mutated raw preserved.
+    _write_record(tasks, "raced-write", old=two_days)
+    original_bytes = _jsonl_payload("raced-write", lines=120)
+    mutated_bytes = original_bytes + b'{"late":"write"}\n'
+    raced_raw = _write_bytes_log(logs, "raced-write.stdout.log", original_bytes, mtime=two_days)
+
+    # Case B: Unlink failure after os.link -> durable .gz exists, raw preserved, rerun finishes cleanly.
+    _write_record(tasks, "unlink-fail", old=two_days)
+    unlink_bytes = _jsonl_payload("unlink-fail", lines=120)
+    unlink_raw = _write_bytes_log(logs, "unlink-fail.stdout.log", unlink_bytes, mtime=two_days)
+
+    # Case C: Concurrent reader thread racing publication (event-synchronized, zero clock sleep).
+    _write_record(tasks, "live-read", old=two_days)
+    live_bytes = _jsonl_payload("live-read", lines=160)
+    live_raw = _write_bytes_log(logs, "live-read.stdout.log", live_bytes, mtime=two_days)
+    live_gz = logs / "live-read.stdout.log.gz"
+
+    _seed_stats(tasks)
+
+    real_link = os.link
+    real_unlink = os.unlink
+    reader_ready = threading.Event()
+    link_done = threading.Event()
+    reader_errors: list[Exception] = []
+    reads_verified = 0
+
+    def _racing_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if dst == "raced-write.stdout.log.gz":
+            # Mutate the raw file right before link; pre-link check already passed, post-link/pre-unlink must catch it!
+            raced_raw.write_bytes(mutated_bytes)
+        if dst == "live-read.stdout.log.gz":
+            reader_ready.wait(timeout=10)
+            result = real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            link_done.set()
+            return result
+        return real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def _failing_unlink(path, *, dir_fd=None):
+        if path == "unlink-fail.stdout.log":
+            raise PermissionError("simulated unlink refusal after link")
+        if dir_fd is None:
+            return real_unlink(path)
+        return real_unlink(path, dir_fd=dir_fd)
+
+    def _concurrent_reader() -> None:
+        nonlocal reads_verified
+        try:
+            # Hold one open raw stream across the entire link + unlink boundary.
+            with task_log_io.open_task_log(live_raw) as held_raw:
+                reader_ready.set()
+                # Continuously read until .gz is published and raw is removed.
+                while True:
+                    data, trunc = task_log_io.read_task_log_bytes(live_raw)
+                    assert not trunc and data == live_bytes
+                    reads_verified += 1
+                    if link_done.is_set() and not live_raw.exists() and live_gz.exists():
+                        break
+                assert held_raw.read() == live_bytes
+        except (AssertionError, OSError, ValueError) as exc:
+            reader_errors.append(exc)
+
+    reader_thread = threading.Thread(target=_concurrent_reader, daemon=True)
+    reader_thread.start()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "link", _racing_link)
+            mp.setattr(os, "unlink", _failing_unlink)
+            rc = task_log_retention.main(["--apply", "--compress-logs"])
+    finally:
+        reader_ready.set()
+        link_done.set()
+        reader_thread.join(timeout=15)
+
+    assert not reader_thread.is_alive()
+    assert not reader_errors, reader_errors
+    assert reads_verified >= 1
+    assert rc == 1
+    summary = _summary(capsys)
+    assert summary["compressed_entries"] == "1"  # live-read succeeded
+    assert summary["errors"] == "2"  # raced-write + unlink-fail refused raw unlink
+
+    # Mutated raw was NOT unlinked (zero data loss!).
+    assert raced_raw.read_bytes() == mutated_bytes
+    # unlink-fail has durable .gz AND intact raw; next pass recovers cleanly.
+    assert unlink_raw.read_bytes() == unlink_bytes
+    assert (logs / "unlink-fail.stdout.log.gz").is_file()
+    assert not live_raw.exists() and live_gz.is_file()
+    assert task_log_io.read_task_log_bytes(live_raw) == (live_bytes, False)
+
+    # Clear raced-write so rerun only recovers unlink-fail cleanly.
+    raced_raw.unlink()
+    (logs / "raced-write.stdout.log.gz").unlink()
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    recovered = _summary(capsys)
+    assert recovered["compressed_entries"] == "1" and recovered["errors"] == "0"
+    assert not unlink_raw.exists() and (logs / "unlink-fail.stdout.log.gz").is_file()
+    assert task_log_io.read_task_log_bytes(unlink_raw) == (unlink_bytes, False)
+    assert list(logs.glob(".compress.*.tmp")) == []
+
+
+def test_compress_logs_honors_task_log_retention_config_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: task_log_retention ignores task_log_retention.yaml overrides or fails open on invalid config."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+
+    tasks, _archive, logs, _hold_list, real_now, _old = _setup_store(tmp_path, monkeypatch)
+    now = real_now.replace(minute=30, second=0, microsecond=0)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(task_log_retention, "datetime", _FrozenDatetime)
+
+    two_days = now - timedelta(days=2)
+    four_days = now - timedelta(days=4)
+    small_payload = _jsonl_payload("small-ok", lines=40)
+    large_payload = _jsonl_payload("large-ok", lines=200)
+    assert 4096 < len(small_payload) < 8192 < len(large_payload)
+
+    _write_record(tasks, "young-2d", old=two_days)
+    young_log = _write_bytes_log(logs, "young-2d.stdout.log", large_payload, mtime=two_days)
+    _write_record(tasks, "small-4d", old=four_days)
+    small_log = _write_bytes_log(logs, "small-4d.stdout.log", small_payload, mtime=four_days)
+    _write_record(tasks, "large-4d", old=four_days)
+    large_log = _write_bytes_log(logs, "large-4d.stdout.log", large_payload, mtime=four_days)
+    _seed_stats(tasks)
+
+    override_dir = tmp_path / "cfg-override"
+    override_dir.mkdir(mode=0o755)
+    override_file = override_dir / "task_log_retention.yaml"
+    override_file.write_text("compression:\n  min_age_days: 3\n  min_bytes: 8192\n", encoding="utf-8")
+    override_file.chmod(0o644)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+
+    # Override raises the age floor to 3d and size floor to 8192 B: only large-4d compresses.
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    applied = _summary(capsys)
+    assert applied["compressed_entries"] == "1" and applied["errors"] == "0"
+    assert young_log.is_file() and not young_log.with_name(f"{young_log.name}.gz").exists()
+    assert small_log.is_file() and not small_log.with_name(f"{small_log.name}.gz").exists()
+    assert not large_log.exists() and large_log.with_name(f"{large_log.name}.gz").is_file()
+    assert task_log_io.read_task_log_bytes(large_log) == (large_payload, False)
+
+    # A cold invalid override fails closed with withheld_source=settings.
+    bad_dir = tmp_path / "cfg-bad"
+    bad_dir.mkdir(mode=0o755)
+    bad_file = bad_dir / "task_log_retention.yaml"
+    bad_file.write_text("compression:\n  min_age_days: 0.25\n", encoding="utf-8")
+    bad_file.chmod(0o644)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(bad_dir))
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+

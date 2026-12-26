@@ -115,6 +115,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -153,6 +154,7 @@ from lu_machinery.secret_redactor import redact_text
 
 # Deepest JSON this module reads (json_depth): Codex rollout records.
 _JSON_MAX_DEPTH = 512
+_WORKER_STATE_MAX_DEPTH = 8
 
 # The machinery package's directory name, which is also its import name. Taken from this file's
 # unresolved location, so a short import spelling does not change it.
@@ -2410,6 +2412,48 @@ def unread_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callab
     return unread_count
 
 
+def _unsettled_seat_tasks(tasks_dir: Path, state_path: Path) -> list[dict[str, Any]] | None:
+    """Skip only files seat-wait verified as irrelevant or already reported. None requests a strict scan."""
+    from lu_machinery.fleet_comms.seat_wait import (
+        WorkerWatcherError,
+        _is_seat_worker,
+        _read_strict_task_file,
+        _WorkerWatcher,
+    )
+    from lu_machinery.orchestration.dispatch_admission import scan_record_candidates
+    from lu_machinery.orchestration.task_record_store import task_archive_lock
+
+    try:
+        stamp = state_path.stat()
+        data = json_depth.loads(state_path.read_text(encoding="utf-8"), max_depth=_WORKER_STATE_MAX_DEPTH)
+        if not isinstance(data, dict) or data.get("version") != 2:
+            return None
+        known = _WorkerWatcher._parse_fingerprints(data.get("settled_fingerprints"))
+        if not known:
+            return None
+        watched = {key[0] for key in _WorkerWatcher._parse_pairs(data.get("watched"), field="watched")}
+        _WorkerWatcher._parse_pairs(data.get("reported"), field="reported")
+        tasks = []
+        with task_archive_lock(tasks_dir):
+            for path in scan_record_candidates(tasks_dir):
+                info = path.lstat()
+                # The watcher stamp lacks ctime. A same-size edit can restore mtime.
+                if (stat.S_ISREG(info.st_mode) and info.st_ctime_ns <= stamp.st_mtime_ns
+                        and path.stem not in watched
+                        and known.get(path.name) == (info.st_ino, info.st_mtime_ns, info.st_size)):
+                    continue
+                task, existed = _read_strict_task_file(path)
+                if not existed:
+                    return None
+                if task is not None and _is_seat_worker(task):
+                    tasks.append(task)
+        # If seat-wait replaced its history, the earlier skips may no longer be valid.
+        current = state_path.stat()
+        return tasks if os.path.samestat(current, stamp) and current.st_ctime_ns == stamp.st_ctime_ns else None
+    except (OSError, ValueError, WorkerWatcherError):
+        return None
+
+
 def seat_work_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callable[[], SeatWork]:
     """Count direct CTO tasks in the hot store, read-only.
 
@@ -2425,16 +2469,19 @@ def seat_work_reader(plane_root: Path | None, log: Callable[[str], None]) -> Cal
             from lu_machinery.dispatcher import store
             from lu_machinery.fleet_comms.seat_wait import _is_seat_worker, _worker_state_path, _WorkerWatcher
 
-            tasks = store.strict_task_inventory(include_archive=False, match_record=_is_seat_worker)
+            tasks_dir = store.tasks_dir()
+            state_path = _worker_state_path(plane_root, CTO_INBOX_RECIPIENT, tasks_dir)
+            tasks = _unsettled_seat_tasks(tasks_dir, state_path)
+            if tasks is None:
+                tasks = store.strict_task_inventory(include_archive=False, match_record=_is_seat_worker)
             live = sum(task.get("status") in store.ACTIVE for task in tasks)
             # Read the record after the tasks: a report made in between is then never counted as waiting.
-            state_path = _worker_state_path(plane_root, CTO_INBOX_RECIPIENT, store.tasks_dir())
             try:
                 raw = state_path.read_text(encoding="utf-8")
             except FileNotFoundError:
                 log("seat work: no seat-wait record; settled count unknown")
                 return SeatWork(live=live)
-            reported = {(task_id, nonce) for task_id, nonce in json_depth.loads(raw, max_depth=8)["reported"]}
+            reported = {(task_id, nonce) for task_id, nonce in json_depth.loads(raw, max_depth=_WORKER_STATE_MAX_DEPTH)["reported"]}
             # seat-wait never reports a task without a run nonce, so counting one would wake the seat forever.
             settled = {_WorkerWatcher._task_key(task) for task in tasks if task.get("status") in store.TERMINAL}
             return SeatWork(settled=len(settled - reported - {None}), live=live)

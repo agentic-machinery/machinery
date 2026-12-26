@@ -22,7 +22,7 @@ from lu_machinery.signals.ledger import (
     is_circuit_tripped,
     reset_circuit,
 )
-from lu_machinery.signals.loop import run_tick
+from lu_machinery.signals.loop import TickSummary, run_tick
 from lu_machinery.signals.notify import DeliveryReceipt, RenderedExternalAlert
 from lu_machinery.signals.registry import load_registry
 from lu_machinery.signals.types import (
@@ -243,6 +243,70 @@ def test_hysteresis_propose_idempotency_unknown_stays_open_and_verified_resolve(
         assert "notified" in events
         assert "verified" in events
         assert "resolved" in events
+
+
+@pytest.mark.parametrize(
+    ("age", "reason"),
+    [
+        pytest.param(timedelta(minutes=18), "monitor_health_stale", id="stale-replay"),
+        pytest.param(None, "monitor_health_checked_at_invalid", id="null-timestamp"),
+    ],
+)
+def test_untrusted_monitor_success_cannot_resolve_outage_until_fresh_check(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    age: timedelta | None,
+    reason: str,
+) -> None:
+    reg = _slice1_registry("monitor-api-unhealthy")
+    connect = _conn_factory(signals_pg["service_dsn"])
+    now = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+    fleet = _FakeFleetNotifier()
+    owner = _FakeOwnerNotifier()
+
+    def tick(status: str, checked_at: str | None) -> TickSummary:
+        nonlocal now
+        payload = {"status": status, "checked_at": checked_at, "started_at": "2026-12-01T00:00:00+00:00"}
+        monkeypatch.setattr("lu_machinery.signals.detectors.alerts.default_json_fetcher", lambda *_: payload)
+        summary = run_tick(
+            reg,
+            conn_factory=connect,
+            state_dir=tmp_path,
+            fleet_notifier=fleet,
+            owner_notifier=owner,
+            heartbeat_fn=lambda: (True, "heartbeat_ok:200"),
+            now_fn=lambda: now,
+        )
+        assert summary.status == "ok"
+        now += timedelta(minutes=1)
+        return summary
+
+    # Explicit failures still count towards hysteresis even with an old timestamp.
+    old = (now - timedelta(hours=1)).isoformat()
+    assert tick("degraded", old).cases_opened == 0
+    assert tick("degraded", old).cases_opened == 1
+    replay = tick("ok", (now - age).isoformat() if age is not None else None)
+    assert replay.cases_resolved == 0
+    assert replay.unknown_sources == 1
+    with connect() as conn:
+        case = active_case_for_subject(conn, signal_id="monitor-api-unhealthy", subject="monitor-api")
+        assert case is not None and case.status == "open"
+        rows = fetch_action_rows(conn, signal_id="monitor-api-unhealthy")
+        assert rows[-1]["metadata"]["unknown_reason"] == reason
+
+    for invalid in ("bad", "2026-12-20T20:06:00"):
+        assert tick("ok", invalid).unknown_sources == 1
+    for age_s in (121, -301):
+        checked = now - timedelta(seconds=age_s)
+        assert tick("ok", checked.isoformat()).unknown_sources == 1
+
+    # The registered 120-second limit includes its endpoint.
+    fresh = tick("ok", (now - timedelta(seconds=120)).isoformat())
+    assert fresh.cases_resolved == 1
+    with connect() as conn:
+        events = [row["event"] for row in fetch_action_rows(conn, signal_id="monitor-api-unhealthy")]
+        assert events[-2:] == ["verified", "resolved"]
 
 
 def test_parent_inhibition_suppresses_child_notifications_until_parent_recovers(

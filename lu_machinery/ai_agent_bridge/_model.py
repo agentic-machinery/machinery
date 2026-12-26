@@ -14,9 +14,6 @@ from lu_machinery.common.repo_root import product_root
 from . import _config
 from ._config import _MODEL_CACHE, _MODEL_CACHE_TTL, AGY_CLI
 
-GROK_BUILD_DEFAULT_MODEL = "grok-4.7"  # operator order 2026-09-22 (#8464)
-GROK_BUILD_DEFAULT_EFFORT = "high"
-
 DEFAULT_CHECK_MODEL_TIMEOUT = int(os.environ.get("AB_CHECK_MODEL_TIMEOUT", "90"))
 
 _AGY_ADAPTER = AgyAdapter()

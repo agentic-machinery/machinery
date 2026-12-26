@@ -388,6 +388,88 @@ def test_navigation_and_route_agree_on_a_broken_tree(tmp_path, monkeypatch):
     assert listed == []
 
 
+@pytest.mark.parametrize("asset", ["machinery.css", "machinery.js"])
+def test_shared_asset_revalidation_drops_repeat_bytes_without_hiding_same_stat_releases(tmp_path, asset):
+    import mimetypes
+    import os
+
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import main
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import EMPTY
+
+    context = fixture_context(tmp_path)
+    path = context.roots.dashboards_dir / asset
+    path.parent.mkdir()
+    path.write_bytes(b"/*old*/")
+    stamp = path.stat().st_mtime_ns
+    client = TestClient(main.create_app(context, product=EMPTY))
+    url = "/" + asset
+    first = client.get(url)
+    assert (first.status_code, first.content) == (200, b"/*old*/")
+    assert first.headers["content-type"].split(";")[0] == mimetypes.guess_type(asset)[0]
+    tag = first.headers["etag"]
+    for value in (tag, "*", f'"other,opaque", W/{tag}'):
+        hit = client.get(url, headers={"If-None-Match": value})
+        assert (hit.status_code, hit.content) == (304, b"")
+        assert "content-length" not in hit.headers
+        assert hit.headers["etag"] == tag
+        assert hit.headers["cache-control"] == first.headers["cache-control"] == "no-cache"
+    path.write_bytes(b"/*new*/")
+    os.utime(path, ns=(stamp, stamp))
+    stale = {"If-None-Match": tag, "If-Modified-Since": first.headers["last-modified"]}
+    changed = client.get(url, headers=stale)
+    assert (changed.status_code, changed.content) == (200, b"/*new*/")
+    assert changed.headers["etag"] != tag
+    assert client.get(url, headers={"If-Modified-Since": stale["If-Modified-Since"]}).content == changed.content
+
+
+def test_asset_hit_cannot_override_failed_preconditions_or_corrupt_ranges(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import main
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import EMPTY
+
+    context = fixture_context(tmp_path)
+    dashboards = context.roots.dashboards_dir
+    dashboards.mkdir()
+    (dashboards / "machinery.js").write_bytes(b"abcdefgh")
+    client = TestClient(main.create_app(context, product=EMPTY))
+
+    def get(**headers):
+        return client.get("/machinery.js", headers=headers)
+
+    tag = get().headers["etag"]
+    old = "Sun, 06 Nov 1994 08:49:37 GMT"
+    for condition in ({"If-Match": f"W/{tag}"}, {"If-Match": '"old"'}, {"If-Unmodified-Since": old}):
+        failed = get(**condition, **{"If-None-Match": tag})
+        assert failed.status_code == 412
+        assert failed.headers["cache-control"] == "no-store"
+    assert get(**{"If-Match": tag, "If-Unmodified-Since": old, "If-None-Match": tag}).status_code == 304
+    assert get(**{"If-None-Match": '"old", *'}).status_code == 200
+    repeated = [("If-None-Match", '"old"'), ("If-None-Match", tag)]
+    assert client.get("/machinery.js", headers=repeated).status_code == 304
+    # Monitor's sanitizer suppresses ranges for non-API GETs. The bare router
+    # retains Starlette's single and multipart responses.
+    assert get(Range="bytes=2-4").content == b"abcdefgh"
+    router = FastAPI()
+    router.state.ctx = context
+    router.include_router(main.core_router)
+    client = TestClient(router)
+    partial = get(Range="bytes=2-4", **{"If-Range": tag})
+    assert (partial.status_code, partial.content, partial.headers["content-range"]) == (206, b"cde", "bytes 2-4/8")
+    assert partial.headers["etag"] == tag
+    assert get(Range="bytes=2-4", **{"If-Range": '"old"'}).content == b"abcdefgh"
+    assert get(Range="bytes=2-4", **{"If-None-Match": tag}).status_code == 304
+    assert get(Range="bytes=99-").status_code == 416
+    assert get(Range="bad").status_code == 400
+    multi = get(Range="bytes=0-1,5-6")
+    assert multi.status_code == 206 and b"\r\nab\r\n" in multi.content and b"\r\nfg\r\n" in multi.content
+
+
 def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     """Defect class: a split dashboard page misses its contract, shared nav/assets, or fetches another area's API."""
     import re

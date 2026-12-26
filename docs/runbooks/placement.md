@@ -196,7 +196,10 @@ run directory. The task record says where the files are, under `placement.artifa
 | `none` | The worker left no file. |
 | `kept` | The copy was incomplete, and `error` says why. The peer keeps the whole run directory as `trash/<run>` in its state root, and `claude-cto` gets one message. |
 
-The limits remain 128 regular single-link files, 256 directories, depth 32 and 512 MiB.
+Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
+the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
+During upgrades, newer main accepts older exports. An older main refuses a newer export
+above its limits and keeps the run on the peer. Upgrade main first.
 A file count, directory count or byte budget refusal keeps the whole tree and reports
 `file_count`, `directory_count` or `byte_budget` in the error. A changed file stops the copy.
 Older errors ending at `placement_artifacts_invalid` contain no rule.
@@ -205,7 +208,7 @@ A link, special file, unsafe name, excessive depth, foreign-owned file or unread
 can leave a partial copy. Main verifies and installs the safe files and records `kept` so
 the peer retains the original tree. Check `count`, `bytes` and, for a nonempty copy, `path`.
 The alert names the rules. In the record, `omitted` groups SHA-256 digests of the raw relative
-path bytes by rule. A skipped directory stands for its entire subtree. More than 384 omissions
+path bytes by rule. A skipped directory stands for its entire subtree. More than 3,072 omissions
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
 A peer that does not answer keeps the run and its charge, and the next dispatch or
@@ -521,14 +524,27 @@ pools, Cursor).
 
 `dispatch status` shows `line` while a start is queued: the account (`meter`), `used_pct`, `line_pct` and `starts_at`. The
 time holds if nothing more is spent meanwhile. The Fleet page shows the same. Such a start looks again every five
-minutes. To start a waiting job now, cancel it and dispatch it again with `--pace-override`.
+minutes or at the predicted opening, whichever comes first, subject to the normal retry interval. To start a waiting
+job now, cancel it and dispatch it again with `--pace-override`.
 
 ### Behind the queue
 
 One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
 under the task store holds neither the brief nor any environment value. The process pauses
 between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
-does not change that pause. A start pinned to one server is tried only while it is first in line there.
+does not change that pause. With the packaged settings a waiter checks for host capacity every 30 seconds.
+
+Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
+placement settings so a newly available peer can take the job. A peer with no earlier start needs a full placement
+check. On main, the waiter can skip a try while load, available memory, memory pressure or a fixed writer cap still
+blocks the start. A writer waiting only for a slot checks that it still fits the shared memory pool before skipping
+a try. If a writer now needs capacity it shares with readers, a full try records that change so later
+readers wait their turn. With the optional write scaler, the first writer still makes a full try so the locked check can
+lower the cap under pressure. A full disk goes to dispatch for a final refusal. A pinned account can wait for an earlier
+turn or a fresh reading that still holds it. Dispatch chooses an unpinned account again.
+
+These checks only postpone a try. They leave the ticket and its try count alone. An unknown reading falls back to
+dispatch. Each full try still runs placement and admission, including the final order check under the queue lock.
 
 A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
 

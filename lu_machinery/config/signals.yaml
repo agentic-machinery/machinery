@@ -54,6 +54,31 @@ signals:
       - {kind: ui_predicate, ref: "index.html:refreshBrief"}
       - {kind: ui_predicate, ref: "telemetry.html:renderServers"}
 
+  # The act-now ladder sends the first notice. Running the proposal handler too would send a duplicate.
+  - id: monitor-pages-stale
+    source: {kind: api, ref: "GET /api/state/pages/v1"}
+    detector: lu_machinery.signals.detectors.monitor_pages:detect_monitor_pages
+    level: act-now
+    opaque_category: availability
+    owner: monitor
+    parent: monitor-api-unhealthy
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 4, cooldown_s: 600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 420}
+    verify: {clears_within_s: 600}
+    escalate_after_s: 600
+    runbook: docs/runbooks/signals.md#monitor-page-list
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: route, ref: /api/state/pages/v1}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_unreadable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_unavailable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_stale"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_fresh"}
+
   - id: retro-decisions-overdue
     source: {kind: ledger, ref: "lu_machinery.retro_ledger validate --as-of <date>"}
     detector: lu_machinery.signals.detectors.retro:detect_overdue_decisions
@@ -544,7 +569,6 @@ signals:
       - {kind: route, ref: /api/state/owner-waits/v1}
       - {kind: route, ref: /api/state/owner-orders/v1}
       - {kind: ui_predicate, ref: "index.html:renderBriefOwnerOrders"}
-      - {kind: route, ref: /api/state/pages/v1}
       - {kind: route, ref: "/api/state/page/v1/{kind}/{slug}"}
       - {kind: route, ref: "/api/state/page-requests/v1/{kind}/{slug}"}
       - {kind: ui_predicate, ref: "pages.html:pageActions"}

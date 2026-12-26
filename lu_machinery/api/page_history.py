@@ -55,7 +55,7 @@ _LISTS: dict[str, tuple[tuple[str, ...], str]] = {
 # All that is kept of a private task or of a message a private task sent or received.
 _PRIVATE_FIELDS = frozenset({
     "task_id", "run_nonce", "status", "mode", "started_at", "finished_at", "match_kind", "private",
-    "message_id", "kind", "sender", "recipients", "created_at", "text_withheld",
+    "message_id", "kind", "sender", "recipients", "created_at", "text_withheld", "publication_proof",
 })
 # Markers of private tutor material, which is never stored or returned as text.
 _PRIVATE_TEXT_MARKERS = ("PRIVATE_TUTOR_PROMPT", "private-tutor", "tutor-prompt")
@@ -456,4 +456,4 @@ def public_view(row: Mapping[str, Any]) -> dict[str, Any]:
     if not row.get("private"):
         return dict(row)
     return {name: value for name, value in row.items()
-            if name not in {"task_id", "run_nonce", "sender", "recipients", "message_id"}}
+            if name not in {"task_id", "run_nonce", "sender", "recipients", "message_id", "publication_proof"}}

@@ -6,7 +6,8 @@ A start the admission checks refuse for host capacity becomes a ticket: one JSON
 ``admission-queue`` directory, named by its brief and request, so a repeated submission joins the first. The ticket
 fixes the task id and run nonce the task will have. One small detached process per ticket keeps the submitted
 command, brief and environment in memory only, and runs that same dispatch again until it is not refused for
-capacity. Placement and every admission check run again on each try. Of the brief, the ticket keeps the card
+capacity. A cheap reading can postpone a try, never admit a start. Placement and every admission check run again
+on each try. Of the brief, the ticket keeps the card
 when the work is public, so that a page can say what waits.
 
 Order is reviews first, then oldest first, among the tickets that wait for the same capacity on the same server. A
@@ -37,6 +38,7 @@ import functools
 import io
 import json
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -44,6 +46,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -608,6 +611,7 @@ class Submission:
         self.ticket: Ticket | None = None
         self.passes_line = False  # forced, or the queue is off
         self.overrides_pace = False
+        self.account_pinned = False
         self.asked = placement.MAIN  # the server the first placement of this try chose
         self.decides = False  # past the early checks, which read no subscription
         # Removed here, so no worker or nested dispatch inherits it.
@@ -652,6 +656,7 @@ class Submission:
         from lu_machinery.orchestration import dispatch_admission
 
         self.brief = brief
+        self.account_pinned = account is not None
         # ``no_queue`` is absent unless given.
         self.overrides_pace = getattr(args, "pace_override", None) is not None  # absent unless given
         self.at_once = args.force_admission is not None or getattr(args, "no_queue", False) or not enabled()
@@ -893,7 +898,8 @@ class Submission:
         argv = self.argv
         if "--task-id" not in {word.partition("=")[0] for word in argv}:
             argv = [*argv, f"--task-id={ticket['task_id']}"]
-        payload = json.dumps({"argv": argv, "cwd": os.getcwd(), "brief": base64.b64encode(self.brief).decode()}).encode()
+        payload = json.dumps({"argv": argv, "cwd": os.getcwd(), "brief": base64.b64encode(self.brief).decode(),
+                              "account_pinned": self.account_pinned}).encode()
         ticket["run_nonce"] = uuid.uuid4().hex
         # The id must be free now, as it must be for a start: a run whose id stays spent could neither start nor end.
         if (previous := store.read(ticket["task_id"], missing_ok=True)) is not None:
@@ -971,10 +977,119 @@ def _attempt(payload: Mapping[str, Any], brief: bytes, own: str) -> subprocess.C
     )
 
 
+def _main_full(ticket: Ticket) -> bool:
+    """Only renewable limits can save a try. A hard refusal must still reach dispatch and end the wait."""
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    limits = admission.load_thresholds()
+    # The first writer's locked check feeds the scaler even when pressure refuses the start.
+    if ticket["write"] and limits.write_scaler is not None:
+        return bool(_ahead(ticket, [placement.MAIN]))
+    probe = admission.probe_host()
+    load = probe.load_per_cpu
+    if load is None or not math.isfinite(load) or load < 0 or probe.mem_available_bytes is None:
+        return False
+    pressure, _ = admission.check_memory_pressure(admission.probe_memory_pressure(), limits)
+    if pressure == admission.MEMORY_PRESSURE_UNKNOWN:
+        return False
+    if ticket["write"]:
+        disk, _ = admission.check_disk(limits)
+        if disk.refused or disk.probe.used_percent is None:
+            return False
+    if pressure is not None or admission.host_failures(probe, limits):
+        # A first writer must record a newly shared limit before it can hold back later readers.
+        if not ticket["holds_back"] or (ticket["write"] and _SHARED_LIMITS.isdisjoint(ticket["waits_for"])):
+            return bool(_ahead(ticket, [placement.MAIN]))
+        return True
+    # Renew a shared limit before waiting on a writer-only one: readers may now pass this writer.
+    if ticket["waits_for"] == ["write_workers"]:
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        if _ahead(ticket, [placement.MAIN]):
+            return True
+        now = datetime.now(UTC)
+        workers = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now)
+        if len(workers.live_task_ids) < limits.max_live_write_workers:
+            return False
+        # If the shared pool no longer fits this writer, dispatch must record that readers also wait.
+        pool_limits, basis = admission.measured_class_reserves(limits, tasks_dir(), now=now)
+        outcome = admission._pool_check(
+            pool_limits, workers.live_workers, mode=ticket["mode"], agent=ticket["agent"], now=now,
+            tasks_dir=tasks_dir(), record_hwm=False, slots=admission.probe_test_slots, reserve_basis=basis,
+        )
+        return outcome.summary is not None and outcome.failure is None
+    return False
+
+
+def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
+    """Only for a pinned account. An automatic choice may change on the next try."""
+    from lu_machinery.dispatcher import host_admission, pool_selector
+    from lu_machinery.orchestration import dispatch_admission as admission
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+    limits = admission.load_thresholds()
+    if ticket["write"] and limits.write_scaler is not None:
+        return False  # subscription refusals also contribute a locked pressure sample
+    if _ahead_on_meter(ticket, meter):
+        return True
+    budget, error = host_admission._monitor_json(pool_selector.read_budget)
+    if budget is None:
+        return False
+    now = datetime.now(UTC)
+    keeps_line = ticket.get("keeps_line", True)
+    scan = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now, meter=meter,
+                                       min_interval_s=limits.min_meter_launch_interval_s)
+    if ticket["write"]:
+        check = admission._worker_meter_check(meter, budget, error, now, limits, scan, False,
+                                              agent=ticket["agent"], model=ticket["model"], keeps_line=keeps_line)
+    else:
+        check = admission._read_only_meter_check(meter, budget, error, now, limits, scan,
+                                                 agent=ticket["agent"], keeps_line=keeps_line)
+    if check is None:
+        return False
+    # Renew a changed opening time, a different kind of turn, or a permanent refusal in dispatch.
+    if _held_by_line(ticket):
+        return (check.defer == admission.MeterDefer.AHEAD_OF_LINE and check.line is not None
+                and check.line["starts_at"] == ticket["line"]["starts_at"])
+    return (check.telemetry == "fresh" and check.cap > 0
+            and check.defer in (admission.MeterDefer.CAP, admission.MeterDefer.CADENCE))
+
+
+def _still_waiting(ticket: Ticket, *, account_pinned: bool) -> bool:
+    """A hint to skip this tick only. Never grant capacity, edit a ticket or rely on yesterday's peer list."""
+    if ticket.get("writer_run") or ticket.get("prepared_file") or _own_record(ticket) is not None:
+        return False
+    if _needs_later_checks(ticket):
+        if account_pinned and ticket.get("holds_turn") and ticket.get("meter") and not ticket["unfit"]:
+            return _waiting_for_turn(ticket, ticket["meter"])
+        return False
+    server = ticket["server"]
+    if server is not None:
+        if _ahead(ticket, [server]):
+            return True
+        return server == placement.MAIN and _main_full(ticket)
+
+    # A peer may have returned or been added. An unblocked peer needs full placement, even on a busy main.
+    fleet = placement.PlacementConfiguration.load()
+    if fleet.settings.enabled:
+        job_class = f"{ticket['agent']}:{ticket['mode']}"
+        for name, entry in fleet.servers.items():
+            if entry.weight != "manual_only" and job_class in entry.classes and not _ahead(ticket, [name]):
+                return False
+    if (fleet.settings.enabled or fleet.settings_file is not None) and _ahead(ticket, [placement.MAIN]):
+        return True
+    # Without a placement file, keep automatic re-placement when the host has room.
+    return _main_full(ticket)
+
+
 def _pause(ticket: Ticket | None = None) -> None:
     # No start may follow another sooner, and no try can learn more than a new pressure sample tells.
     pause = max(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S, config.DISPATCH_MEMORY_PSI_MAX_AGE_S)
-    time.sleep(max(pause, _LINE_PAUSE_S) if ticket is not None and _held_by_line(ticket) else pause)
+    if ticket is not None and _held_by_line(ticket):
+        with contextlib.suppress(TypeError, ValueError):
+            remaining = (datetime.fromisoformat(ticket["line"]["starts_at"]) - datetime.now(UTC)).total_seconds()
+            pause = max(pause, min(_LINE_PAUSE_S, remaining))
+    time.sleep(pause)
 
 
 def main(argv: Sequence[str]) -> int:
@@ -1012,10 +1127,10 @@ def main(argv: Sequence[str]) -> int:
                 return 0
         if (queues := _setting()) is None:
             continue
-        # Only for a start pinned to one server: for another, placement may find one that its last try could not use.
-        if (ticket["server"] is not None and queues and not _needs_later_checks(ticket)
-                and _ahead(ticket, [ticket["server"]])):
-            continue
+        # Unknown readings leave the full try in charge.
+        with contextlib.suppress(OSError, ValueError):
+            if queues and _still_waiting(ticket, account_pinned=payload.get("account_pinned", False)):
+                continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]

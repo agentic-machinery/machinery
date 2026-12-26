@@ -62,7 +62,11 @@ from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
-from lu_machinery.orchestration.task_record_store import iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import (
+    TaskInventory,
+    iter_indexed_task_records,
+    iter_task_record_stats,
+)
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 from lu_machinery.telemetry import emit as telemetry_emit
@@ -947,6 +951,32 @@ def _store_work(
     return items, complete, queue_readable
 
 
+def _own_active_records(tasks_dir: Path) -> tuple[list[tuple[Path, dict[str, Any]]], bool]:
+    """Keep the reporter's contained reads on misses. The index filters hits only."""
+    failures: set[Path] = set()
+
+    def failed(path: Path, _error: OSError | ValueError) -> None:
+        failures.add(path)
+
+    def read(path: Path) -> dict[str, Any] | None:
+        return delegate_router._read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False)
+
+    statuses = frozenset(delegate_router.ACTIVE_TASK_STATUSES)
+    active = []
+    for path, record in iter_indexed_task_records(
+        tasks_dir, include_archive=False, strict=False, statuses=statuses, on_error=failed,
+        inventory=TaskInventory(failed, read_hot_record=read),
+    ):
+        status = record.get("status")
+        if not isinstance(status, str):
+            failures.add(path)
+        elif status in statuses:
+            active.append((path, record))
+    if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
+        raise OSError("unreadable task store")
+    return active, not failures
+
+
 def own_work() -> dict[str, Any] | None:
     """The running, starting and queued tasks of this server's own store for its report, or None when it is unreadable.
 
@@ -955,10 +985,15 @@ def own_work() -> dict[str, Any] | None:
     tasks_dir = delegate_router._tasks_dir()
     try:
         queued, _answered, tickets_readable = _queued_starts(tasks_dir)  # the queue first, as in running_work
-        records, records_readable = delegate_router.records_since(tasks_dir, 0.0)
-        if records is None:
-            return None
-        active = [(path, record) for path, record, _changed in records if record["status"] in delegate_router.ACTIVE_TASK_STATUSES]
+        if collector_task_batch(tasks_dir) is not None:  # Never index a pinned projection against today's stat.
+            records, records_readable = delegate_router.records_since(tasks_dir, 0.0)
+            if records is None:
+                return None
+            active = [(path, rec) for path, rec, _ in records if rec["status"] in delegate_router.ACTIVE_TASK_STATUSES]
+        else:
+            if tasks_dir.is_symlink():
+                return None
+            active, records_readable = _own_active_records(tasks_dir)
         items, complete, queue_readable = _store_work(active, queued)
     except (OSError, RuntimeError, ValueError):
         return None

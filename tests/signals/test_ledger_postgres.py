@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
+from lu_machinery.signals.detectors.telemetry import detect_telemetry_completeness
 from lu_machinery.signals.ledger import (
     SCHEMA_SQL_PATH,
     accept_known_bug,
@@ -24,12 +27,14 @@ from lu_machinery.signals.ledger import (
     append_action,
     claim_operation_intent,
     close_problem,
+    list_open_cases,
     new_case_id,
     new_case_ref,
     new_occurrence_id,
     open_problem,
     reconstruct_cases_from_rows,
 )
+from lu_machinery.signals.loop import run_tick
 from lu_machinery.signals.registry import load_registry
 from lu_machinery.signals.types import ClosureGateError, KnownBugRefusedError, OpsecRejectionError
 
@@ -170,6 +175,57 @@ def signals_pg(tmp_path: Path):
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role_name)))
         if sock_dir is not None and sock_dir.exists():
             shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    ("metrics", "gaps", "unrecorded", "other_subject"),
+    [
+        ([], {}, 1, "settlement-cause-unrecorded"),
+        ([{"id": "lead_time", "this_week": {}}], {"rework": "no_recorded_source"}, 0, "missing-source:rework"),
+    ],
+)
+def test_independent_breach_cannot_clear_unmeasured_share(
+    signals_pg: dict[str, str], tmp_path: Path, metrics: list, gaps: dict, unrecorded: int, other_subject: str,
+) -> None:
+    """A missing measurement must not resolve an open share case or suppress a concurrent breach."""
+    registry = load_registry(check_imports=False, check_runbooks=False)
+    spec = registry.by_id("telemetry-completeness")
+    assert spec is not None
+    registry = replace(
+        registry,
+        signals=(replace(spec, hysteresis=replace(spec.hysteresis, min_consecutive_ticks=1)),),
+        thresholds={"telemetry.unknown_share_max": 0.1, "telemetry.unrecorded_settlement_causes_max": 0},
+    )
+    dsn = signals_pg["service_dsn"]
+
+    def tick(minute: int, measures: list, missing: dict, count: int) -> dict[str, str]:
+        now = datetime(2026, 12, 20, 12, minute, tzinfo=UTC)
+
+        def fetch(url: str, _timeout: float) -> dict:
+            if url.endswith("/process-report"):
+                result = {"metrics": measures, "gaps": missing}
+            else:
+                result = {"unknown_by_reason": {"settlement_cause_not_recorded": count}}
+            return {"generated_at": now.isoformat(), "result": result}
+
+        summary = run_tick(
+            registry, state_dir=tmp_path, observe_only=True, now_fn=lambda: now,
+            conn_factory=lambda: psycopg.connect(dsn, row_factory=dict_row),
+            detector_overrides={spec.id: partial(detect_telemetry_completeness, fetcher=fetch)},
+            heartbeat_fn=lambda: (True, "ok"),
+        )
+        assert summary.status == "ok"
+        with psycopg.connect(dsn, row_factory=dict_row) as conn:
+            return {case.subject: case.case_id for case in list_open_cases(conn, signal_id=spec.id)}
+
+    subject = "unknown-share:lead_time"
+    original = tick(0, [{"id": "lead_time", "this_week": {"denominator": 4, "unknown_share": 0.5}}], {}, 0)
+    assert set(original) == {subject}
+    mixed = tick(5, metrics, gaps, unrecorded)
+    assert set(mixed) == {subject, other_subject}
+    assert mixed[subject] == original[subject]
+    quiet = [{"id": "lead_time", "this_week": {"denominator": 0, "unknown_share": None}}]
+    assert tick(10, quiet, gaps, unrecorded) == {other_subject: mixed[other_subject]}
 
 
 def test_signal_action_table_is_strictly_append_only_for_service_and_owner(signals_pg: dict[str, str]) -> None:

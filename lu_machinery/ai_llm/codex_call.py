@@ -21,7 +21,7 @@ def call_codex_with_fallback(
     *,
     task_name: str,
     preferred_model: str | None = None,
-    effort: str | None = "high",
+    effort: str | None = None,
     per_rung_timeout_s: int | None = None,
     overall_timeout_s: int | None = None,
     max_retries: int = 3,
@@ -30,7 +30,9 @@ def call_codex_with_fallback(
     logger: Callable[[str], None] | None = None,
     sleep_fn: Callable[[int, str], None] | None = None,
 ) -> CallResult:
-    """Call Codex through the agent_runtime adapter."""
+    """Call Codex through the agent_runtime adapter. Omitted effort uses the configured Codex default."""
+    from lu_machinery.config_layer.agent_defaults import agent_default_effort
+
     sol = _current_sol()
     preferred_model = sol if preferred_model is None else preferred_model
     if preferred_model != sol:
@@ -41,7 +43,7 @@ def call_codex_with_fallback(
         task_name=task_name,
         preferred_model=preferred_model,
         fallback_models=(sol,),
-        effort=effort,
+        effort=effort if effort is not None else agent_default_effort("codex"),
         per_rung_timeout_s=per_rung_timeout_s,
         overall_timeout_s=overall_timeout_s,
         max_retries=max_retries,

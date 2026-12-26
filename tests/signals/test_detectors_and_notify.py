@@ -20,11 +20,13 @@ from lu_machinery.signals.detectors.telemetry import (
 )
 from lu_machinery.signals.notify import (
     HEARTBEAT_USER_AGENT,
+    DeliveryReceipt,
     FleetCommsNotifier,
     StandaloneEmailNotifier,
     evaluate_escalation,
     ping_external_heartbeat,
     render_opaque_external_alert,
+    resolve_lane_recipient,
 )
 from lu_machinery.signals.registry import load_registry
 from lu_machinery.signals.types import CaseState, ReadingStatus
@@ -280,6 +282,38 @@ def test_telemetry_completeness_replay_freshness_missing_thresholds_and_healthy_
     assert "unknown-share:lead_time_p50_s" in by_subj_unavail
     assert by_subj_unavail["unknown-share:lead_time_p50_s"].status is ReadingStatus.UNKNOWN
     assert by_subj_unavail["unknown-share:lead_time_p50_s"].reason_code == "telemetry_measure_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("metrics", "expected"),
+    [
+        ([], ReadingStatus.UNKNOWN),
+        ([None, {}], ReadingStatus.UNKNOWN),
+        ([{"id": "lead_time", "this_week": {}}], ReadingStatus.UNKNOWN),
+        ([{"id": "lead_time", "this_week": {"denominator": 12, "unknown_share": None}}], ReadingStatus.UNKNOWN),
+        ([{"id": "lead_time", "this_week": {"denominator": True, "unknown_share": 0.0}}], ReadingStatus.UNKNOWN),
+        # A measured week with no events is distinct from a missing measurement.
+        ([{"id": "lead_time", "this_week": {"denominator": 0, "unknown_share": None}}], ReadingStatus.CLEAR),
+    ],
+)
+def test_unusable_process_metrics_cannot_clear_a_telemetry_incident(
+    metrics: list[Any], expected: ReadingStatus,
+) -> None:
+    """A fresh envelope and healthy settlement feed cannot establish that measurements recovered."""
+    spec = load_registry(check_imports=False, check_runbooks=False).by_id("telemetry-completeness")
+    assert spec is not None
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+
+    def fetch(url: str, _timeout: float) -> dict[str, Any]:
+        result: dict[str, Any] = {"metrics": metrics} if url.endswith("/process-report") else {"unknown_by_reason": {}}
+        return {"generated_at": now.isoformat(), "result": result}
+
+    output = detect_telemetry_completeness(
+        spec, now=now, fetcher=fetch,
+        thresholds={UNKNOWN_SHARE_THRESHOLD_KEY: 0.05, UNRECORDED_CAUSE_THRESHOLD_KEY: 0},
+    )
+    assert output.source_unknown == (expected is ReadingStatus.UNKNOWN)
+    assert [reading.status for reading in output.readings] == [expected]
 
 
 def test_operator_cli_signed_out_and_monitor_health_detectors() -> None:
@@ -829,3 +863,38 @@ def test_heartbeat_skips_network_request_if_setup_consumes_deadline(
     assert detail == "heartbeat_deadline_exceeded"
     assert opened == 0
 
+
+
+def test_missing_generic_channel_does_not_swallow_or_duplicate_a_monitor_notice(tmp_path: Path) -> None:
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    plane = tmp_path / "plane"
+    notifier = FleetCommsNotifier(plane_root=plane)
+    channel, recipient = resolve_lane_recipient("monitor")
+
+    def send(key: str) -> DeliveryReceipt:
+        return notifier.send(
+            recipient=recipient, channel=channel, body="Page list unavailable",
+            idempotency_key=key, correlation_id="signal:pages",
+        )
+
+    direct = send("first")
+    assert direct.ok and direct.receipt_id
+    assert send("first").receipt_id == direct.receipt_id
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("codex-monitor", "test-reader")
+        assert lease is not None and lease.delivery.message_id == direct.receipt_id
+        body = service.read_delivery_body(
+            lease.delivery.delivery_id, worker_id="test-reader", fence_token=lease.fence_token,
+        )
+        assert body == "Page list unavailable"
+        assert service.acknowledge_delivery(
+            lease.delivery.delivery_id, worker_id="test-reader", fence_token=lease.fence_token,
+        ).state == "acknowledged"
+        assert service.claim_next_delivery("codex-monitor", "test-reader") is None
+        configured = service.create_channel(channel)
+
+    routed = send("second")
+    assert routed.ok and routed.receipt_id
+    with AuthorityService(root=plane) as service:
+        assert service.get_message(routed.receipt_id).channel_id == configured.channel_id

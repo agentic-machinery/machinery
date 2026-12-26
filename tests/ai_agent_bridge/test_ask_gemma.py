@@ -4,14 +4,14 @@ from unittest.mock import patch
 
 import pytest
 
-from lu_machinery.ai_agent_bridge._opencode import GEMMA_MODEL, ask_gemma
+from lu_machinery.ai_agent_bridge._opencode import ask_gemma, gemma_model
 
 
 def test_gemma_uses_fleet_job_without_legacy_message_creation():
     with patch("lu_machinery.ai_agent_bridge._opencode._enqueue_opencode_ask", return_value="authority-job_probe") as send:
         assert ask_gemma("hramatka probe", task_id="t") == "authority-job_probe"
     assert send.call_args.args == ("hramatka probe", "t", "gemma")
-    assert send.call_args.kwargs["model"] == GEMMA_MODEL
+    assert send.call_args.kwargs["model"] == gemma_model()
     assert send.call_args.kwargs["background"] is False
 
 

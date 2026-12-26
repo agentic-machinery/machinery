@@ -794,10 +794,53 @@ The hourly service runs `lu_machinery.maintenance.task_log_retention --apply
 .venv/bin/python -m lu_machinery.maintenance.task_log_retention
 ```
 
-The command counts every entry in `logs`. It can unlink only regular files
-named `<task-id>.stdout.log` or `<task-id>.stderr.log`. The file's last write
-and every run's recorded finish must be at least seven days old. Use
-`--min-age-days` to change the threshold for a manual run.
+The command counts every entry in `logs`. It expires regular files named
+`<task-id>.stdout.log`, `<task-id>.stderr.log`, their `.gz` compressed forms,
+and `<task-id>.<run-nonce>.sources.jsonl` once the task family is past its
+seven-day payload floor (`--min-age-days`, minimum 7) and unheld.
+
+#### Lossless compression of settled logs (#3169)
+
+Settled, unheld raw `<task-id>.stdout.log` and `<task-id>.stderr.log` files
+larger than 4,096 bytes whose newest matching `finished_at` and file `mtime`
+are both strictly older than `--compress-age-days` (default 1 day, between 1
+and `--min-age-days`) can be losslessly compressed to `.gz` under the existing
+expiry rules and holds. Every hold (`open_pr`, `driver_state`,
+`open_issue_lifecycle`, `release_pause`, `review_receipt_missing`,
+`model_stats_missing`, `retention_hold`, `batch_state_hold`, unsettled or
+unproven-liveness runs, busy locks, damaged records) keeps its logs raw.
+`.sources.jsonl`, other sidecars, task records, archives, and `.artifacts/`
+are never compressed.
+
+Compression is **off by default** in both manual runs (opt in with
+`--apply --compress-logs`) and `--scheduled` runs (`LU_TASK_LOG_COMPRESS=0` by
+default; requires both `LU_TASK_RETENTION_APPLY=1` and
+`LU_TASK_LOG_COMPRESS=1`). Do not enable `LU_TASK_LOG_COMPRESS=1` in
+production until every raw-log reader across `machinery`, `machinery-infra`,
+and `learn-ukrainian` has been updated to read `.gz` via
+`lu_machinery.common.task_log_io` (or an equivalent raw-first `.gz` fallback)
+and deployed on both hosts.
+
+Under `task_state_lock` and `task_archive_lock`, compression streams in 64 KiB
+chunks into an exclusive `.compress.<task-id>.<pid>.<rand>.tmp` file (mode
+`0600`), computes the raw SHA-256, verifies the complete `.gz` stream back to
+EOF, preserves original timestamps, rechecks raw identity and records, and
+publishes via atomic `os.link` (never overwriting a preexisting `.gz`). If a
+different preexisting `.gz` exists (ID reuse), both raw and `.gz` stay intact
+(`compressed_exists`); if an identical `.gz` exists from a crash after
+`os.link` and before raw unlink, the next compression pass cleans any orphan
+`.compress.*.tmp` links under lock, verifies the full `.gz` digest against raw,
+and finishes unlinking raw.
+
+Shared reader contract (`lu_machinery.common.task_log_io`): every lookup opens
+raw `<name>` first via `safe_open_below` and falls back to `<name>.gz` only on
+`FileNotFoundError` (never on `UnsafeEntryError` or permission errors).
+Malformed, empty, truncated, or trailing-garbage `.gz` files raise
+`CorruptTaskLogError(OSError)`; over-limit reads with truncation disallowed
+raise `TaskLogTooLargeError(OSError)` (never `FileNotFoundError`); bounded
+prefix reads (`allow_truncate=True`) preserve existing oversized-log
+truncation semantics; optional `not_before` rejects stale prior-run `.gz`
+files on ID reuse with `StaleTaskLogError(OSError)`.
 
 Task IDs can share one pair of log names across runs. The sweep checks current
 and archived records, including stamped copies, under the dispatcher locks.

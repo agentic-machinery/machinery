@@ -705,6 +705,11 @@ def run_tick(
                 unknown_by_subject = {
                     r.subject: r for r in output.readings if r.status is ReadingStatus.UNKNOWN
                 }
+                # Without measurements the detector cannot name the open shares. Other breaches still count.
+                if spec.id == "telemetry-completeness" and (missing := unknown_by_subject.get("_source")) is not None:
+                    for subject in open_subjects:
+                        if subject.startswith("unknown-share:") and subject not in breached_by_subject:
+                            unknown_by_subject.setdefault(subject, missing)
                 if breached_by_subject:
                     breached_signal_ids.add(spec.id)
 

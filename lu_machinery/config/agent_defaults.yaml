@@ -151,7 +151,34 @@ ukrainian_seats:
 ai_llm:
   claude_model_ladder:
     - claude-opus-5-6
+  claude_effort: xhigh
   agy_gemini_model: gemini-4-hydrogen-medium
+
+# Effort defaults of the ai_agent_bridge commands that do not use their agent's default.
+bridge:
+  deep_review_effort: xhigh
+  glm_advisory_effort: max
+
+# What deploy_codex_home.py writes to config.toml, and the only profile roles it deploys.
+# The product's agents_extensions/codex-home must match, or the deployment is refused.
+codex_home:
+  config:
+    model: gpt-6.1-terra
+    model_reasoning_effort: high
+    agents:
+      default_subagent_model: gpt-6.1-terra
+      default_subagent_reasoning_effort: high
+  profiles:
+    terra_coder_high: {model: gpt-6.1-terra, effort: high, sandbox: workspace-write}
+    luna_explorer_medium: {model: gpt-6-luna, effort: medium, sandbox: read-only}
+    luna_explorer_high: {model: gpt-6-luna, effort: high, sandbox: read-only}
+    luna_coder_high: {model: gpt-6-luna, effort: high, sandbox: workspace-write}
+    sol_coder_high: {model: gpt-6.2-sol, effort: high, sandbox: workspace-write}
+    sol_red_team_high: {model: gpt-6.2-sol, effort: high, sandbox: read-only}
+    sol_ukrainian_content_high: {model: gpt-6.2-sol, effort: high, sandbox: workspace-write}
+    sol_advisor_high: {model: gpt-6.2-sol, effort: high, sandbox: read-only}
+    astra_advisor_high: {model: gpt-6.3-astra, effort: high, sandbox: read-only}
+    astra_coder_high: {model: gpt-6.3-astra, effort: high, sandbox: workspace-write}
 
 agent_aliases:
   sol: codex

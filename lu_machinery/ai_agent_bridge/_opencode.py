@@ -22,7 +22,7 @@ from pathlib import Path
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines as split_jsonl_lines
 from lu_machinery.common.repo_root import project_interpreter, state_root
-from lu_machinery.config_layer.agent_defaults import agent_default_model
+from lu_machinery.config_layer.agent_defaults import agent_default_model, bridge_effort, opencode_settings, wire_models
 from lu_machinery.contracts import new_id
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
@@ -44,24 +44,13 @@ from ._review_safety import (
     warn_missing_review_target,
 )
 
-# Compatibility defaults; callers may select an explicit supported model.
-OPENCODE_DEFAULT_MODEL = agent_default_model("opencode")
 OPENCODE_DEFAULT_TIMEOUT_S = 900
 
 # Historical named helpers remain subject to catalog admission.
-POOL_MODEL = "poolside/poolside/laguna-s-2.1"
 POOL_DEFAULT_VARIANT = "high"  # reasoning effort: minimal | high | max
 POOL_DEFAULT_TIMEOUT_S = 1800  # browsing + high-effort reasoning runs long
 POOL_VARIANTS = frozenset({"minimal", "high", "max"})
-_EFFORT_TO_VARIANT = {
-    "low": "minimal",
-    "medium": "high",
-    "high": "high",
-    "xhigh": "max",
-    "max": "max",
-}
 
-GLM_MODEL = "zai-coding-plan/glm-5.3"
 GLM_DEFAULT_VARIANT = "high"  # default effort when --effort omitted (operator 2026-08-14)
 GLM_DEFAULT_TIMEOUT_S = 1800
 # Env vars whose presence indicates an automated/CI context where the
@@ -91,9 +80,22 @@ AB_OPENCODE_MAX_OUTPUT_TOKENS_ENV = "AB_OPENCODE_MAX_OUTPUT_TOKENS"
 AB_GLM_MAX_OUTPUT_TOKENS_ENV = "AB_GLM_MAX_OUTPUT_TOKENS"
 AB_POOL_MAX_OUTPUT_TOKENS_ENV = "AB_POOL_MAX_OUTPUT_TOKENS"
 
-# Retained hramatka model, used toolless through OpenCode.
-GEMMA_MODEL = "google-ais/gemma-4-31b-it"
 GEMMA_DEFAULT_TIMEOUT_S = 900  # chat model (no browsing); MoE variants can be slow
+
+
+def pool_model() -> str:
+    """The configured Pool model under OpenCode's own ``poolside`` provider."""
+    return f"poolside/{agent_default_model('acpx-pool-shadow')}"
+
+
+def glm_model() -> str:
+    """The OpenCode route of the configured GLM model."""
+    return wire_models("glm")[agent_default_model("acpx-glm-shadow")]
+
+
+def gemma_model() -> str:
+    """The configured hramatka model, used toolless through OpenCode."""
+    return agent_default_model("acpx-gemma-shadow")
 
 
 def _resolve_opencode_effort(
@@ -105,7 +107,7 @@ def _resolve_opencode_effort(
         raise SystemExit(f"{lane}: invalid --variant {variant!r} (choose one of {sorted(POOL_VARIANTS)})")
     if not effort:
         return requested_variant, None
-    applied = _EFFORT_TO_VARIANT[effort]
+    applied = opencode_settings()["effort_variants"][effort]
     if requested_variant and requested_variant != applied:
         raise ValueError(
             f"{lane}: --effort {effort} maps to opencode --variant {applied}, "
@@ -578,7 +580,7 @@ def ask_pool(
     )
     effective_variant = effective_variant or POOL_DEFAULT_VARIANT
     effective_model = resolve_model_selection(
-        lane="ask-pool", to_model=to_model, model=model, default=POOL_MODEL
+        lane="ask-pool", to_model=to_model, model=model, default=pool_model()
     )
     return _enqueue_opencode_ask(
         content, task_id, 'pool', model=effective_model, variant=effective_variant,
@@ -635,12 +637,12 @@ def ask_glm(
     warn_missing_review_target(formal_review=formal_review, has_target=False)
     _assert_glm_egress_allowed()
     effective_model = resolve_model_selection(
-        lane="ask-glm", to_model=to_model, model=model, default=GLM_MODEL
+        lane="ask-glm", to_model=to_model, model=model, default=glm_model()
     )
-    # Advisory consultations default to max; everyday/query defaults to high.
-    # Explicit --effort always wins (operator 2026-08-14 / GLM-5.3).
+    # Advisory consultations have their own configured default; everyday/query uses
+    # GLM_DEFAULT_VARIANT. Explicit --effort always wins (operator 2026-08-14).
     if effort is None and str(msg_type or "").strip().lower() == "advisory":
-        effort = "max"
+        effort = bridge_effort("glm_advisory_effort")
     effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-glm", effort=effort)
     effective_variant = effective_variant or GLM_DEFAULT_VARIANT
     return _enqueue_opencode_ask(
@@ -669,7 +671,7 @@ def ask_gemma(
     fallback changes the requested model or its attribution."""
     require_core_or_exit("ask-gemma")
     effective_model = resolve_model_selection(
-        lane="ask-gemma", to_model=to_model, model=model, default=GEMMA_MODEL
+        lane="ask-gemma", to_model=to_model, model=model, default=gemma_model()
     )
     effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-gemma", effort=effort)
     return _enqueue_opencode_ask(
@@ -804,14 +806,14 @@ def _get_max_output_tokens(model: str) -> int | None:
     beyond opencode's ~32k internal default on some reasoning/custom paths.
     """
     # Model-specific envs take precedence
-    if model == GLM_MODEL or "glm" in model.lower() or model.startswith("zai"):
+    if "glm" in model.lower() or model.startswith("zai"):
         v = os.environ.get(AB_GLM_MAX_OUTPUT_TOKENS_ENV)
         if v and v.strip():
             try:
                 return int(v)
             except ValueError:
                 pass
-    if model == POOL_MODEL or "poolside" in model.lower() or "pool" in model.lower():
+    if "pool" in model.lower():
         v = os.environ.get(AB_POOL_MAX_OUTPUT_TOKENS_ENV)
         if v and v.strip():
             try:
@@ -828,9 +830,9 @@ def _get_max_output_tokens(model: str) -> int | None:
             pass
 
     # Sane defaults for the reasoning lanes that exhibited the length death.
-    if model == GLM_MODEL or "glm" in model.lower() or model.startswith("zai"):
+    if "glm" in model.lower() or model.startswith("zai"):
         return GLM_DEFAULT_MAX_OUTPUT_TOKENS
-    if model == POOL_MODEL or "poolside" in model.lower():
+    if "poolside" in model.lower():
         return POOL_DEFAULT_MAX_OUTPUT_TOKENS
 
     return None

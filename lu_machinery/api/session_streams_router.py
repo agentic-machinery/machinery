@@ -7,6 +7,7 @@ markdown-handoff mirror (dual-write status and projection drift) was retired in
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections import defaultdict
@@ -44,7 +45,7 @@ from lu_machinery.telemetry import reader as telemetry_reader
 from . import panel_values
 from .delegate_router import _authoritative_task_repository, active_snapshot, recent_snapshot
 from .epics_router import _response_token, _safe_entry
-from .fleet_router import _plane_root, _read_connection, _seat_streams
+from .fleet_router import _DELIVERY_STATES, _plane_root, _read_connection, _seat_streams
 from .git_hygiene_router import confirmed_public_by_key, registry_public, stored_pull_requests
 from .journal_router import stored_owner_waits
 from .monitor_context import MonitorContext, get_ctx
@@ -121,14 +122,19 @@ def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tu
         with _read_connection(ctx) as (conn, _availability):
             if conn is None:
                 return "unknown", None
+            # The publisher stamps both rows with the same UTC second. Seek in
+            # (state, recipient, created_at) with slack for fractional timestamps.
             candidates = conn.execute(
                 """SELECT m.body_artifact_id, m.created_at FROM comms_messages m
                    JOIN authority_deliveries d ON d.message_id = m.message_id
                    JOIN artifacts a ON a.artifact_id = m.body_artifact_id
                    WHERE m.sender = ? AND m.kind = 'status' AND d.recipient = 'claude-cto'
+                     AND d.state IN (SELECT value FROM json_each(?))
+                     AND d.created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-1 second')
                      AND a.bytes <= 4096 AND julianday(m.created_at) BETWEEN julianday(?) AND julianday(?)
                    ORDER BY m.created_at DESC, m.message_id DESC""",
-                (turn["task_id"], started.isoformat(), min(now, finished or now).isoformat()),
+                (turn["task_id"], json.dumps(sorted(_DELIVERY_STATES)), started.isoformat(timespec="seconds"),
+                 started.isoformat(), min(now, finished or now).isoformat()),
             ).fetchall()
         if not candidates:
             return None, None

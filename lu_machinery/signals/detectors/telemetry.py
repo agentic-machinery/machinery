@@ -100,6 +100,15 @@ def _check_freshness(
     return True, generated_at, None
 
 
+def _missing_metrics(
+    spec: SignalSpec, observed_at: datetime, readings: tuple[SignalReading, ...] = (),
+) -> DetectorOutput:
+    reading = SignalReading("_source", ReadingStatus.UNKNOWN, "telemetry_metrics_missing", observed_at=observed_at)
+    return DetectorOutput(
+        signal_id=spec.id, readings=(*readings, reading), source_unknown=not readings, unknown_reason=reading.reason_code,
+    )
+
+
 def detect_telemetry_completeness(
     spec: SignalSpec,
     *,
@@ -207,19 +216,7 @@ def detect_telemetry_completeness(
     # 1. Unknown share of any weekly process measure above its registered threshold.
     metrics = report_result.get("metrics")
     if not isinstance(metrics, list):
-        return DetectorOutput(
-            signal_id=spec.id,
-            readings=(
-                SignalReading(
-                    subject="_source",
-                    status=ReadingStatus.UNKNOWN,
-                    reason_code="telemetry_metrics_missing",
-                    observed_at=current,
-                ),
-            ),
-            source_unknown=True,
-            unknown_reason="telemetry_metrics_missing",
-        )
+        return _missing_metrics(spec, current)
 
     gaps = report_result.get("gaps")
     if gaps is not None and not isinstance(gaps, Mapping):
@@ -242,11 +239,12 @@ def detect_telemetry_completeness(
             if isinstance(gap_metric, str) and gap_metric.strip() and isinstance(gap_reason, str) and gap_reason.strip():
                 gap_keys.add(gap_metric.strip())
 
+    has_measurement = False
     for metric in metrics:
         if not isinstance(metric, Mapping):
             continue
-        metric_id = str(metric.get("id") or "").strip()
-        if not metric_id:
+        raw_id = metric.get("id")
+        if not isinstance(raw_id, str) or not (metric_id := raw_id.strip()):
             continue
         this_week = metric.get("this_week")
         if not isinstance(this_week, Mapping):
@@ -286,13 +284,18 @@ def detect_telemetry_completeness(
                 source_unknown=True,
                 unknown_reason="telemetry_payload_malformed",
             )
-        if (
-            isinstance(unknown_share, (int, float))
-            and not isinstance(unknown_share, bool)
-            and isinstance(denominator, int)
-            and denominator > 0
-            and float(unknown_share) > unknown_share_max
-        ):
+        if type(denominator) is not int or denominator < 0:
+            continue
+        if denominator == 0:
+            # process_report._block emits a null share for a week with no events.
+            if "unknown_share" in this_week and unknown_share is None:
+                has_measurement = True
+            continue
+        if not isinstance(unknown_share, (int, float)) or isinstance(unknown_share, bool):
+            continue
+        if 0 <= unknown_share <= 1:
+            has_measurement = True
+        if unknown_share > unknown_share_max:
             readings.append(
                 SignalReading(
                     subject=f"unknown-share:{metric_id}",
@@ -374,6 +377,9 @@ def detect_telemetry_completeness(
             )
         )
 
+    # Keep explicit gaps and settlement breaches actionable even without measurements.
+    if not has_measurement and (not readings or any(r.status is ReadingStatus.BREACHED for r in readings)):
+        return _missing_metrics(spec, report_ts or current, tuple(readings))
     if not readings:
         return DetectorOutput(
             signal_id=spec.id,

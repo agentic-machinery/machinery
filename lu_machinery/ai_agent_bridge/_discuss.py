@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import agent_default_model
 
 from . import _config
 from ._config import DISPATCH_ENTRY
@@ -65,7 +66,7 @@ def register_discuss_command(subparsers: Any) -> None:
         default=None,
         help=(
             "Optional per-participant model overrides as agent:model pairs "
-            "(comma-separated), e.g. agy:gemini-3.1-pro-high"
+            f"(comma-separated), e.g. agy:{agent_default_model('agy')}"
         ),
     )
     discuss_parser.add_argument(
@@ -125,7 +126,7 @@ def _parse_agent_models(s: str) -> dict[str, str]:
     for item in _parse_csv(s):
         if ":" not in item:
             raise ValueError(
-                f"invalid --models entry {item!r}: expected agent:model (e.g. agy:gemini-3.1-pro-high)"
+                f"invalid --models entry {item!r}: expected agent:model (e.g. agy:{agent_default_model('agy')})"
             )
         agent, model = item.split(":", 1)
         agent = agent.strip()

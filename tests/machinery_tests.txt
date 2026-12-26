@@ -299,6 +299,7 @@ tests/api/test_orient_runtime_cards.py
 tests/api/test_ops_incidents_route.py
 tests/api/test_tool_readiness_route.py
 tests/ops/test_page_browser.py
+tests/ops/test_page_proof.py
 tests/ops/test_health_round.py
 tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
@@ -452,6 +453,7 @@ tests/fleet/test_terminal_abandon_bundle.py
 tests/fleet/test_usage_cli.py
 tests/fleet_comms/test_artifact_retention.py
 tests/fleet_comms/test_artifacts_byteplane_integrity.py
+tests/fleet_comms/test_claim_query_plan.py
 tests/fleet_comms/test_cold_start_board.py
 tests/fleet_comms/test_cto_recipient.py
 tests/fleet_comms/test_delivery_cli.py
@@ -855,6 +857,7 @@ tests/orchestration/test_curriculum_lifecycle_pilot.py
 tests/signals/test_detectors_and_notify.py
 tests/signals/test_ledger_postgres.py
 tests/signals/test_loop_integration.py
+tests/signals/test_monitor_pages.py
 tests/signals/test_registry_and_coverage.py
 tests/signals/test_stalls.py
 # Unified account verdict and 36-hour fallback rule (machinery#3584).

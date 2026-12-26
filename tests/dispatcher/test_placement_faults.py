@@ -981,6 +981,55 @@ def _manifest(*paths: str) -> bytes:
                        for path in paths]).encode()
 
 
+@pytest.mark.parametrize("quiet", [False, True])
+def test_large_read_only_artifact_tree_survives_seal_and_quiet_collection(tmp_path, clock, quiet):
+    """Input staging counts, result counts and the 1 MiB control limit lost valid review evidence."""
+    world = World(tmp_path, clock, pl.PlacementSettings(enabled=True))
+    source = tmp_path / "peer" / "report.artifacts"
+    # A shared prefix that expands when JSON-escaped, plus more than 256 distinct directories.
+    prefix = ('"' * 230 + "/") * 8
+    expected = {f"{prefix}{i}/proof": str(i).encode() for i in range(300)}
+    for path, data in expected.items():
+        (source / path).parent.mkdir(parents=True)
+        (source / path).write_bytes(data)
+    if quiet:
+        assert finish(world) == 0  # No artifacts in the seal. The peer exports on the first quiet get.
+    pl.export_artifacts(source, tmp_path, collect=quiet)
+    world.provider.files.update({p.name: p.read_bytes() for p in tmp_path.glob("artifact-*")})
+    root = world.state / f"{TASK}.artifacts"
+    if quiet:
+        summary = world.run.collect_artifacts()
+        assert summary["state"] == "promoted", summary
+        root = world.state / summary["path"]
+    else:
+        assert finish(world) == 0
+        assert world.run.commit(world.final) == "done"
+        assert world.final.read_bytes() == world.provider.files["final"]
+    assert {path: (root / path).read_bytes() for path in expected} == expected
+
+
+def test_artifact_capacity_does_not_expand_input_staging(launch, tmp_path):
+    spec, record = launch
+    root = spec.prompt_file.with_suffix(".inputs")
+    root.mkdir()
+    for i in range(129):
+        (root / str(i)).touch()
+    with pytest.raises(pl.PlacementError, match="file count"):
+        pl.launch_blobs(spec, record)
+    pl.export_artifacts(root, tmp_path)
+    assert len(json.loads((tmp_path / pl.ARTIFACT_MANIFEST).read_bytes())) == 129
+
+
+def test_quiet_collection_bounds_omissions_independently_of_inputs(tmp_path):
+    root = tmp_path / "report.artifacts"
+    root.mkdir()
+    for i in range(385):
+        (root / f"bad:{i}").touch()
+    pl.export_artifacts(root, tmp_path, collect=True)
+    rows, omitted = pl._collection_manifest((tmp_path / pl.ARTIFACT_MANIFEST).read_bytes())
+    assert not rows and len(omitted["unsafe_name"]) == 385
+
+
 @pytest.mark.parametrize("case", ["digest", "size", "budget", "count", "before-import", "before-promotion"])
 def test_artifact_integrity_and_disk_limits_fail_closed(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """An oversized, altered or unsafe-to-promote response must never be reported as delivered."""
@@ -994,7 +1043,10 @@ def test_artifact_integrity_and_disk_limits_fail_closed(world: World, case: str,
     elif case == "budget":
         world.run.settings = pl.PlacementSettings(enabled=True, import_budget_bytes=10)
     elif case == "count":
-        monkeypatch.setattr(pl, "MAX_STAGED_FILES", 0)
+        # A peer can forge a manifest just beyond the export cap but inside the seal's result allowance.
+        world.run.settings = pl.PlacementSettings(enabled=True)
+        manifest = _manifest(*(str(i) for i in range(2049)))
+        world.provider.files.update({f"artifact-{i}": b"proof" for i in range(2049)})
     world.provider.files.update({pl.ARTIFACT_MANIFEST: manifest, "artifact-0": b"proof"})
 
     def disk(_path):
@@ -1104,9 +1156,10 @@ def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, mo
 
 
 @pytest.mark.parametrize("omitted", [{}, {"private-name": ["a" * 64]}, {"symlink": ["private-name"]},
-                                     {"symlink": []}, {"symlink": ["a" * 64] * 385}])
+                                     {"symlink": []}, {"symlink": ["a" * 64] * 3073}])
 def test_untrusted_omissions_cannot_supply_alert_text_or_hide_an_empty_manifest(world: World, omitted) -> None:
     """#3362: only fixed rule names and bounded path digests may enter the record or alert."""
+    world.run.settings = replace(world.settings, chunk_bytes=256 * 1024)
     world.provider.files[pl.ARTIFACT_MANIFEST] = json.dumps({"files": [], "omitted": omitted}).encode()
     assert world.run.start(1, "inputs") is not None
     assert world.run.cancel("client-1") == "cancel_marked"

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from lu_machinery import release_cut
+from lu_machinery.lint import json_readers, lint_test_dates, lint_test_waits
 from lu_machinery.pre_commit import declared_hook_stages
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -134,7 +137,10 @@ def test_pre_commit_config_declares_only_pre_commit_stage_and_matching_hooks() -
     for hook_id in EXPECTED_PRE_COMMIT_HOOKS:
         hook = hooks[hook_id]
         assert hook.get("language") == "system", hook_id
-        assert hook.get("pass_filenames") is False, hook_id
+        if hook_id in {"json-readers", "lint-test-dates", "lint-test-waits"}:
+            assert hook.get("pass_filenames", True) and hook.get("require_serial"), hook_id
+        else:
+            assert hook.get("pass_filenames") is False, hook_id
     ruff_entry = str(hooks["ruff-ratchet"]["entry"])
     assert "lu_machinery.lint.ruff_ratchet" in ruff_entry
     assert "--only-group lint" in ruff_entry
@@ -204,6 +210,108 @@ def _plant_repo_tree(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return tree
+
+
+@pytest.mark.parametrize(("hook_id", "job", "module", "source", "bad"), [
+    ("json-readers", "ruff", "json_readers", "lu_machinery/a b.py", "import json\njson.loads(text)"),
+    ("lint-test-dates", "test-waits", "lint_test_dates", "tests/a b.py", "call(since='2026-12-14')"),
+    ("lint-test-waits", "test-waits", "lint_test_waits", "tests/a b.py", "import time\ntime.sleep(3)"),
+])
+def test_hook_scopes_reads_but_ci_and_rule_changes_keep_full_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_id: str, job: str, module: str, source: str, bad: str,
+) -> None:
+    """Dropped arguments, skipped symlinks or narrowed CI hide defects. Unfiltered reads scan untouched files."""
+    hook = _hook_map(_load_yaml(PRE_COMMIT))[hook_id]
+    steps = _load_yaml(CI_GATE)["jobs"][job]["steps"]
+    command = f"python -m lu_machinery.lint.{module}"
+    (step,) = [s for s in steps if command in str(s.get("run", "")).splitlines()]
+    assert "if" not in step and "continue-on-error" not in step
+
+    tree = _plant_repo_tree(tmp_path)
+    (tree / "tests/test_date_bomb.py").write_text("pass")
+    (tree / "lu_machinery/common").mkdir()
+    (tree / "lu_machinery/common/json_depth.py").write_text("pass")
+    (tree / "lu_machinery/lint/test_waits_baseline.json").write_text(
+        json.dumps({"schema": "test-waits-baseline.v1", "entries": []}),
+    )
+    (tree / source).write_text(bad)
+    env = {**os.environ, "LU_PYTHON": sys.executable, "PYTHONPATH": str(ROOT)}
+
+    def run(*argv: str) -> tuple[int, str]:
+        result = subprocess.run(argv, cwd=tree, env=env, text=True, capture_output=True, timeout=30, check=False)
+        return result.returncode, result.stderr
+
+    def local(*paths: str) -> tuple[int, str]:
+        assert all(re.search(hook["files"], p) for p in paths)
+        return run(*shlex.split(hook["entry"]), *(paths if hook.get("pass_filenames", True) else ()))
+
+    full = run(sys.executable, *shlex.split(command)[1:])
+    assert full[0] == 1 and source in full[1]
+    assert local(source) == full
+    other = Path(source).with_name("unchanged.py")
+    (tree / other).write_text("since = (")
+    assert local(source) == full
+    assert str(other) in local(f"lu_machinery/lint/{module}.py")[1]
+    assert str(other) in local(".pre-commit-config.yaml")[1]
+    if job == "test-waits":
+        assert str(other) in local(f"lu_machinery/lint/{module.removeprefix('lint_')}_baseline.json")[1]
+    if module == "lint_test_waits":
+        assert str(other) in local("pytest.ini")[1]
+
+    # A tracked regular file can become a symlink. Pre-commit excludes these by default.
+    link = Path(source).with_name("linked.py")
+    (tree / link).symlink_to(other.name)
+    assert run("git", "init", "-q")[0] == 0
+    assert run("git", "add", ".")[0] == 0
+    linked = subprocess.run(
+        [sys.executable, "-m", "pre_commit", "run", hook_id, "--config", str(PRE_COMMIT),
+         "--files", source, str(link)],
+        cwd=tree, env={**env, "PRE_COMMIT_HOME": str(tmp_path / "cache")},
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert linked.returncode == 1 and str(link) in linked.stdout, (linked.stdout, linked.stderr)
+
+    # Count reads as well: reading every file and filtering the findings is still a full scan.
+    lint = {"json-readers": json_readers, "lint-test-dates": lint_test_dates, "lint-test-waits": lint_test_waits}[hook_id]
+    reads = []
+    read = Path.read_text
+
+    def counted(path, *args, **kwargs):
+        if path.suffix == ".py":
+            reads.append(path.relative_to(tree) if path.is_absolute() else path)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.chdir(tree)
+    monkeypatch.setattr(Path, "read_text", counted)
+    assert lint.main(["--files", source, source]) == 1
+    assert reads == [Path(source)]
+
+
+@pytest.mark.parametrize("kind", ["dates", "waits"])
+def test_deletion_only_commit_still_checks_missing_baseline_paths(tmp_path: Path, kind: str) -> None:
+    """Pre-commit omits deleted paths, including a removed test recreated as an untracked file."""
+    tree = _plant_repo_tree(tmp_path)
+    old = "tests/test_date_bomb.py"
+    (tree / old).write_text("import time\ntime.sleep(2)\ncall(since='2026-12-14')\n")
+    env = {**os.environ, "LU_PYTHON": sys.executable, "PYTHONPATH": str(ROOT)}
+    module = f"lu_machinery.lint.lint_test_{kind}"
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(args, cwd=tree, env=env, text=True, capture_output=True, timeout=30, check=False)
+
+    initial = ["--allow-initial-write"] if kind == "dates" else []
+    assert run(sys.executable, "-m", module, "--write-baseline", *initial).returncode == 0
+    assert run("git", "init", "-q").returncode == 0
+    assert run("git", "add", ".").returncode == 0
+    assert run("git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+               "commit", "-qm", "freeze").returncode == 0
+    assert run("git", "rm", "--cached", old).returncode == 0
+    full = run(sys.executable, "-m", module)
+    assert full.returncode == 1 and f"{old}: stale" in full.stderr
+    hook = _hook_map(_load_yaml(PRE_COMMIT))[f"lint-test-{kind}"]
+    assert hook.get("always_run")
+    result = run(*shlex.split(hook["entry"]))
+    assert (result.returncode, result.stderr) == (1, full.stderr)
 
 
 def test_configured_cli_commands_fail_on_planted_violations(tmp_path: Path) -> None:
@@ -299,7 +407,7 @@ def test_configured_cli_commands_fail_on_planted_violations(tmp_path: Path) -> N
     assert "BLE001" in pc_ruff_res.stderr
 
     pc_dates_res = subprocess.run(
-        shlex.split(str(hooks["lint-test-dates"]["entry"])),
+        [*shlex.split(str(hooks["lint-test-dates"]["entry"])), "tests/test_date_bomb.py"],
         cwd=tree,
         env=pc_env,
         capture_output=True,

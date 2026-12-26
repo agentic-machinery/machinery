@@ -310,14 +310,11 @@
    "interval_timeout": 1
   },
   "lu_machinery/ai_agent_bridge/_ask_contract.py": {
-   "effort": 5,
    "limit": 1
   },
   "lu_machinery/ai_agent_bridge/_cli.py": {
-   "effort": 6,
    "interval_timeout": 12,
-   "limit": 1,
-   "model_id": 11
+   "limit": 1
   },
   "lu_machinery/ai_agent_bridge/_config.py": {
    "interval_timeout": 1
@@ -325,13 +322,11 @@
   "lu_machinery/ai_agent_bridge/_discuss.py": {
    "interval_timeout": 2,
    "limit": 3,
-   "model_id": 2,
    "recipient_channel": 2
   },
   "lu_machinery/ai_agent_bridge/_dispatch_wrappers.py": {
    "interval_timeout": 5,
-   "limit": 2,
-   "model_id": 1
+   "limit": 2
   },
   "lu_machinery/ai_agent_bridge/_gemini_review.py": {
    "interval_timeout": 1,
@@ -346,18 +341,14 @@
    "interval_timeout": 1
   },
   "lu_machinery/ai_agent_bridge/_model.py": {
-   "effort": 1,
-   "interval_timeout": 1,
-   "model_id": 1
+   "interval_timeout": 1
   },
   "lu_machinery/ai_agent_bridge/_monitor_cache.py": {
    "limit": 2
   },
   "lu_machinery/ai_agent_bridge/_opencode.py": {
-   "effort": 11,
    "interval_timeout": 5,
-   "limit": 11,
-   "model_id": 3
+   "limit": 11
   },
   "lu_machinery/ai_agent_bridge/_review_safety.py": {
    "interval_timeout": 1,
@@ -376,29 +367,21 @@
    "interval_timeout": 1,
    "limit": 5
   },
-  "lu_machinery/ai_agent_bridge/routing_guard.py": {
-   "model_id": 3
-  },
   "lu_machinery/ai_llm/agent_runtime_call.py": {
    "interval_timeout": 1
   },
   "lu_machinery/ai_llm/claude_call.py": {
-   "effort": 1,
-   "limit": 1,
-   "model_id": 1
+   "limit": 1
   },
   "lu_machinery/ai_llm/codex_call.py": {
-   "effort": 1,
    "limit": 1
   },
   "lu_machinery/ai_llm/cooldown.py": {
    "interval_timeout": 1,
-   "limit": 1,
-   "model_id": 1
+   "limit": 1
   },
   "lu_machinery/ai_llm/fallback.py": {
-   "limit": 3,
-   "model_id": 3
+   "limit": 3
   },
   "lu_machinery/api/account_logins.py": {
    "interval_timeout": 2,
@@ -971,10 +954,6 @@
    "host_port": 1,
    "interval_timeout": 1,
    "limit": 1
-  },
-  "lu_machinery/deploy_codex_home.py": {
-   "effort": 2,
-   "model_id": 12
   },
   "lu_machinery/dispatcher/admission.py": {
    "limit": 3,
