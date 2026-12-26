@@ -751,6 +751,18 @@ def test_stop_never_cancels_the_run_that_replaced_ours(timer):
     assert timer.runs()[0]["state"] == "stopped"
 
 
+@pytest.mark.parametrize("other", [{"page": "bio/another"}, {"repo": "machinery"}])
+def test_task_of_another_page_under_our_name_is_not_ours(timer, other):
+    """Defect class: a task for something else taken for our step because it has the announced ID."""
+    timer.order()
+    timer.tick()
+    file = timer.task_file(timer.starts[0][0])
+    file.write_text(json.dumps({**json.loads(file.read_text()), **other}))
+    timer.order(stop=timer.runs()[0]["request_id"])
+    timer.tick()
+    assert not timer.cancelled and "another run" in timer.runs()[0]["reason"]
+
+
 def test_stale_order_does_not_swallow_the_press_for_the_new_version(timer):
     """Defect class: an order for an old page version that makes a fresh one count as a double press."""
     for slug in ("first", "second"):

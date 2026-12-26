@@ -1525,7 +1525,7 @@ def collect_task_and_verdict_index(
                     "mode": rec.get("mode"),
                     "repo": rec.get("repo"),
                     "status": rec.get("status"),
-                    "cause": None,  # the settlement event names it
+                    "cause": page_history.task_cause(rec),
                     "started_at": rec.get("running_at") or rec.get("started_at") or rec.get("admitted_at"),
                     "finished_at": rec.get("finished_at"),
                     "duration_s": rec.get("duration_s"),

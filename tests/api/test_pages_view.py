@@ -561,6 +561,9 @@ const [runs, held] = plain(renderRunning(data)).split('The new version cannot go
 assert.match(runs, /Final reading: Gemini 4 Neon reads and checks it, since 26 Dec 2026, 21:14 UTC · pull request 7/);
 assert.match(runs, /Sound: the page runner waits, try 2\. Reason: no capacity/);
 assert.match(runs, /merge queue, place 2, since/);
+const asks = {what: 'runner', state: 'decision', reason: 'May it run again?', since: at, pr: 7};
+assert.match(plain(renderRunning({...data, running: [asks]})), /Nothing runs now\. The new version cannot go on: The page runner needs a decision: May it run again\?, since/);
+assert.match(runningText({what: 'runner', step: 'source_check', part: 'gemini', state: 'running', try: 1}), /, part gemini: the page runner runs/);
 assert.match(runs, /“Links &lt;b&gt;” runs/);
 assert.match(held, /“Frontend” failed, since 26 Dec/);
 assert.doesNotMatch(runs + held, /Nothing runs/);

@@ -301,6 +301,7 @@ tests/api/test_tool_readiness_route.py
 tests/ops/test_page_browser.py
 tests/ops/test_page_proof.py
 tests/ops/test_page_runner.py
+tests/ops/test_page_work.py
 tests/ops/test_page_truth.py
 tests/ops/test_health_round.py
 tests/ops/test_tool_readiness.py

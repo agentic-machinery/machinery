@@ -40,6 +40,7 @@ class GitHub:
         self.runs: list[dict[str, Any]] = []
         self.places: dict[int, dict[str, Any]] = {}
         self.fault: Exception | None = None
+        self.ended = page_live._utc(datetime.now(UTC).timestamp() - 60)  # when a pull request was merged or closed
         self.main = self.git("rev-parse", "HEAD")
 
     def git(self, *args: str) -> str:
@@ -72,8 +73,8 @@ class GitHub:
             return [{"filename": paths[-1], "status": names[kind[0]], **({"previous_filename": paths[0]} if kind[0] == "R" else {})}
                     for kind, *paths in rows]
         if parts[0] == "pulls":
-            return {"merged_at": "2026-12-26T12:00:00Z" if int(parts[1]) in self.merged else None,
-                    "closed_at": "2026-12-26T12:00:00Z", "merge_commit_sha": self.merged.get(int(parts[1]))}
+            return {"merged_at": self.ended if int(parts[1]) in self.merged else None,
+                    "closed_at": self.ended, "merge_commit_sha": self.merged.get(int(parts[1]))}
         if parts[-1] == "check-runs":
             return {"check_runs": self.runs}
         if parts[0] == "contents":
@@ -283,7 +284,7 @@ def test_a_merged_version_stays_in_view_until_its_files_are_here(watch: Watch) -
     del github.open[7], github.open[8]
     github.main = github.merged[7] = head
     answer = watch.after_github()
-    assert [(row["number"], row["merged_at"]) for row in answer["work"]] == [(7, "2026-12-26T12:00:00Z")]
+    assert [(row["number"], row["merged_at"]) for row in answer["work"]] == [(7, github.ended)]
     source = _source(answer, "files")
     assert (source["state"], source["reason"]) == ("late", "files_behind_github") and source["since"]
     github.git("merge", "-q", "--ff-only", head)
@@ -477,7 +478,7 @@ def test_the_page_names_what_runs_and_what_each_version_waits_for(ctx: MonitorCo
     github.main = github.merged[7] = head
     merged = watch.after_github()
     assert {("queue", "failed_checks"), ("merged", None)} <= {(row["what"], row.get("reason")) for row in merged["changes"]}
-    assert merged["running"] == [{"what": "publication", "since": "2026-12-26T12:00:00Z", "pr": 7}]
+    assert merged["running"] == [{"what": "publication", "since": github.ended, "pr": 7}]
 
 
 def test_a_silent_merge_queue_does_not_hold_back_the_new_version(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -515,6 +516,10 @@ def test_a_failed_try_stays_in_the_list_of_changes_with_its_cause(ctx: MonitorCo
     assert [(row["what"], row["state"], row.get("reason")) for row in changes] == [
         ("review", "CHANGES_REQUESTED", None), ("task", "done", None), ("task", "timeout", "process_deadline_timeout")]
     assert {row["who"] for row in changes} == {"gemini-4-neon-high"}
+    # A run whose event is missing: its own record still says why it ended.
+    _task(ctx, "write-late", owned_paths=[DRAFT], status="timeout", timeout_code="silence_timeout",
+          finished_at=page_live._utc(watch.now))
+    assert [row["reason"] for row in watch.look()["changes"] if row.get("task_id") == "write-late"] == ["silence_timeout"]
 
     # The page runner writes its tries into the page's record.
     page_history.add(ctx.roots.batch_state_dir, PAGE, {})
@@ -558,6 +563,36 @@ def test_the_page_runner_is_named_while_it_waits(ctx: MonitorContext, watch: Wat
     assert runner(state="waiting", steps=["review"], attempts=[done], reason="Waiting for account pace or capacity") == [
         ("runner", "review", "Waiting for account pace or capacity")]
     assert runner(state="done", steps=[], attempts=[done], reason="Every requested step has proof") == []
+
+    # Several readings of one pull request run at once. Their tasks are private: no answer names them.
+    readings = [{"step": "review", "part": part, "try": 1, "task_id": f"page-7-{part}", "state": state, "handed_at": since,
+                 "why": why} for part, state, why in (("a", "running", None), ("b", "running", None), ("c", "stopped", "Task failed"))]
+    both = [("runner", "review", "Readings are running")] * 2
+    assert runner(state="running", pr=7, steps=["review"], attempts=readings, reason="Readings are running") == both
+    answer = watch.look()
+    assert [(row["part"], row["pr"]) for row in answer["running"]] == [("a", 7), ("b", 7)]
+    assert ("c", "Task failed") in [(row.get("part"), row["reason"]) for row in answer["changes"] if row["what"] == "attempt"]
+    ended = [{**row, "state": "done", "why": "Task done"} for row in readings]
+    asks = {"state": "stopped", "pr": 7, "decision": True, "attempts": ended, "reason": "The answer of page-7-a is not in the form of a reading"}
+    assert runner(**asks) == [("runner", None, "The answer of a reading is not in the form of a reading")]
+    assert {row["reason"] for row in watch.look()["changes"] if row["what"] == "attempt"} == {None}
+    assert "page-7-" not in json.dumps(watch.look())
+    del watch.github.open[7]
+    assert runner(state="waiting", pr=7, attempts=ended, reason="Its pull request is closed") == []
+
+
+def test_a_merge_is_told_also_on_a_page_that_was_just_opened(watch: Watch) -> None:
+    """Defect class: a pull request known from another page ends before the first reading for this page, and nobody says so."""
+    head = watch.github.propose(7, lambda: (watch.github.repo / DRAFT).write_text("# New text\n"))
+    watch.live._refresh()  # nobody looked at this page, so nothing is kept for its pull request
+    watch.look()
+    del watch.github.open[7]
+    watch.github.merged[7] = head
+    changes = watch.after_github()["changes"]
+    assert [row["at"] for row in changes if row["what"] == "merged"] == [watch.github.ended]
+    # The list of a page that stays open does not grow for ever.
+    watch.now += page_live._RECENT.total_seconds()
+    assert not [row for row in watch.after_github()["changes"] if row["what"] == "merged"]
 
 
 def test_the_new_version_shows_its_own_number_and_not_the_public_one(watch: Watch) -> None:

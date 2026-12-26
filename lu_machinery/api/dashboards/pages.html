@@ -887,6 +887,8 @@ const said = (table, value) => (Object.hasOwn(table, value ?? "") ? table[value]
 const nameOf = id => (id ? stepName({id}) : null);
 const versionLink = number => (number ? ` · ${pullRequest(number)}` : "");
 
+const partOf = row => (row.part ? `, part ${row.part}` : "");
+
 function runningText(row) {
   const who = modelName(row.who) || "Somebody";
   if (row.what === "task") {
@@ -895,7 +897,8 @@ function runningText(row) {
   }
   if (row.what === "private_task") return "A private reading runs. Its details are not shown";
   if (row.what === "runner") {
-    return `${nameOf(row.step) || "The next step"}: the page runner ${said(RUN_STATES, row.state)}${row.try > 1 ? `, try ${row.try}` : ""}${row.reason ? `. Reason: ${words(row.reason)}` : ""}`;
+    if (row.state === "decision") return `The page runner needs a decision${row.reason ? `: ${words(row.reason)}` : ""}`;
+    return `${nameOf(row.step) || "The next step"}${partOf(row)}: the page runner ${said(RUN_STATES, row.state)}${row.try > 1 ? `, try ${row.try}` : ""}${row.reason ? `. Reason: ${words(row.reason)}` : ""}`;
   }
   if (row.what === "queue") return `It waits in the merge queue${Number.isSafeInteger(row.position) ? `, place ${row.position}` : ""}`;
   if (row.what === "publication") return "It is merged and waits to reach our files and the public site";
@@ -905,7 +908,7 @@ function runningText(row) {
 function renderRunning(data) {
   if (!Array.isArray(data.running)) return "";
   const rows = data.running.filter(object);
-  const active = rows.filter(row => row.what !== "check" || row.state === "running");
+  const active = rows.filter(row => (row.what !== "check" || row.state === "running") && row.state !== "decision");
   const held = rows.filter(row => !active.includes(row));
   const item = row => `<li>${escapeHtml(runningText(row))}${row.since ? `, since ${escapeHtml(day(row.since) || "a time that is not known")}` : ""}${versionLink(row.pr)}</li>`;
   const person = needsDecision(data.page) ? DECISIONS[data.page.next_action.decision_reason] || DECISIONS.workflow_decision_required : "";
@@ -919,7 +922,7 @@ function changeText(row) {
   const why = row.reason ? ` ${reasonText(row.reason) || `Reason: ${words(row.reason)}.`}` : "";
   if (row.what === "review") return `${who || "A reviewer"} ${said(VERDICTS, row.state)}.`;
   if (row.what === "task") return `${who || "A run"} (${row.mode === "read-only" ? "reading" : "writing"}) ${said(RUN_STATES, row.state)}.${why}`;
-  if (row.what === "attempt") return `${nameOf(row.step) || "A step"}, try ${row.try ?? "not known"}: ${said(RUN_STATES, row.state)}.${why}`;
+  if (row.what === "attempt") return `${nameOf(row.step) || "A step"}${partOf(row)}, try ${row.try ?? "not known"}: ${said(RUN_STATES, row.state)}.${why}`;
   if (row.what === "step") return `${nameOf(row.step)}: ${STATUSES[statusOf({status: row.state})][1].toLowerCase()}${who ? `, by ${names(String(row.who).split(", ").map(modelName))}` : ""}.${why}`;
   if (row.what === "files") return "The files of the new version changed.";
   if (row.what === "merged") return "The new version was merged.";

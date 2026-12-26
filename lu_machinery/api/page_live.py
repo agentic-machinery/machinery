@@ -161,17 +161,19 @@ class Live:
                 if (row["head"].get("repo") or {}).get("id") == row["base"]["repo"]["id"])))
         # A merged version stays in view until its files are here. Until then neither row would show it.
         still_open = {pull.number for pull in found}
+        recent = _utc(self._clock() - _RECENT.total_seconds())
         events = {number: (pull, dict(rows)) for number, (pull, rows) in self._github.events.items()
-                  if any(self._touches(pull, page) for page in list(self._pages))}
+                  if any(self._touches(pull, page) for page in list(self._pages))
+                  and (number in still_open or any(row["at"] > recent for row in rows.values()))}
         for gone in self._github.pulls:
             if gone.number in still_open:
                 continue
             pull = gone
             if gone.merged_at is None:
                 row = self._get(f"pulls/{gone.number}")
-                if gone.number in events:
+                if any(self._touches(gone, page) for page in list(self._pages)):
                     what = "merged" if row.get("merged_at") else "closed"
-                    events[gone.number][1][what,] = {"what": what, "at": row.get("merged_at") or row["closed_at"]}
+                    events.setdefault(gone.number, (gone, {}))[1][what,] = {"what": what, "at": row.get("merged_at") or row["closed_at"]}
                 if not row.get("merged_at"):
                     continue
                 pull = replace(gone, merged_at=str(row["merged_at"]), merge_sha=str(row["merge_commit_sha"]))
@@ -523,14 +525,18 @@ def _running(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list
             for task in _tasks(pages) if task["status"] in page_life._ACTIVE_TASK_STATUSES]
     named = [row["task_id"] for row in rows]
     for run in runs:
-        last = (run.get("attempts") or [{}])[-1]
-        if run.get("state") == "running" and last.get("task_id") not in named:
-            # Its task is private or has ended, and the runner still waits for the proof, the merge or the settlement.
-            rows.append({"what": "runner", "state": "running", "step": last.get("step"), "try": last.get("try"),
-                         "since": last.get("started_at") or last.get("handed_at"), "reason": _plain(run.get("reason"))})
-        elif run.get("state") == "waiting":
-            rows.append({"what": "runner", "state": "waiting", "step": next(iter(run.get("steps") or ()), None), "try": None,
-                         "since": last.get("finished_at") or last.get("handed_at"), "reason": _plain(run.get("reason"))})
+        tries, steps, pull = run.get("attempts") or [], run.get("steps") or [], run.get("pr")
+        reason, last = _plain(run.get("reason"), tries), tries[-1] if tries else {}
+        # Its task is private or has ended, and the runner still waits for the proof, the merge or the settlement.
+        rows += [{"what": "runner", "state": "running", "step": a.get("step"), "part": a.get("part"), "try": a.get("try"),
+                  "since": a.get("started_at") or a.get("handed_at"), "reason": reason, "pr": pull}
+                 for a in tries if run.get("state") == a.get("state") == "running" and a.get("task_id") not in named]
+        # A run for a pull request keeps its last state after the pull request was closed.
+        decision = run.get("decision") is True
+        if (run.get("state") == "waiting" or decision) and (pull is None or pull in open_prs):
+            step = steps[0] if steps and (pull is None or len(steps) == 1) else None  # for a pull request they go together
+            rows.append({"what": "runner", "state": "decision" if decision else "waiting", "step": step, "part": None, "try": None,
+                         "since": last.get("finished_at") or last.get("handed_at"), "reason": reason, "pr": pull})
     if not rows and any((page.get("next_action") or {}).get("in_progress") for page in pages):
         rows.append({"what": "private_task", "since": None})
     for row in work:
@@ -543,9 +549,13 @@ def _running(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list
     return rows
 
 
-def _plain(reason: object) -> str | None:
-    """A sentence of the page runner without secrets and server details."""
-    return page_history.clean_text(reason)[0] if isinstance(reason, str) else None
+def _plain(reason: object, tries: list[dict[str, Any]]) -> str | None:
+    """A sentence of the page runner without secrets, server details and the names of its tasks, which can be private."""
+    if not isinstance(reason, str):
+        return None
+    for name in sorted((str(a["task_id"]) for a in tries if a.get("task_id")), key=len, reverse=True):
+        reason = reason.replace(name, "a reading")
+    return page_history.clean_text(reason)[0]
 
 
 def _changes(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list[dict[str, Any]],
@@ -562,9 +572,10 @@ def _changes(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list
              for task in _tasks(pages) if task["task_id"] not in reviewed or task.get("status") != "done"]
     # No task id: the task of a try can be private. A run that stopped has its last word in its own reason.
     rows += [{"what": "attempt", "at": last.get("finished_at") or last.get("started_at") or last.get("handed_at"),
-              "step": last.get("step"), "try": last.get("try"), "state": last.get("state"),
-              "reason": _plain(last.get("reason") or (run.get("reason") if last is tries[-1] and run.get("state") == "stopped"
-                                                      and last.get("state") != "done" else None))}
+              "step": last.get("step"), "part": last.get("part"), "try": last.get("try"), "state": last.get("state"), "pr": run.get("pr"),
+              "reason": None if last.get("state") == "done" else _plain(
+                  last.get("reason") or last.get("why") or (
+                      run.get("reason") if last is tries[-1] and run.get("state") == "stopped" else None), tries)}
              for run in runs for tries in [run.get("attempts") or []] for last in tries]
     public = {(step["id"], step["when"]) for step in page["steps"]}
     for number, steps in ((None, page["steps"]), *((row["number"], row["steps"] or ()) for row in work)):
