@@ -40,22 +40,22 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LU_QUOTA_HISTORY_FILE", str(tmp_path / "meter.jsonl"))
     monkeypatch.setattr(prompts_router, "_ONE_WEEK", {})
     monkeypatch.setattr(prompts_router.subscriptions, "read_drain_plans", dict)
-    quiet = FleetRepo("quiet-house", "unit/quiet-house", "quiet-house", "product", visibility="private")
-    monkeypatch.setattr(prompts_router, "load_fleet_repos", lambda: {"quiet-house": quiet})
+    monkeypatch.setattr(prompts_router, "load_fleet_repos", lambda: {
+        "quiet": FleetRepo("quiet-house", "unit/quiet-house", "quiet-house", "product", visibility="private")})
     monkeypatch.setattr(prompts_router.placement.PlacementConfiguration, "load",
                         lambda: SimpleNamespace(servers={"worker-7": SimpleNamespace(host_key_alias="w7")}))
-    (tmp_path / "tasks").mkdir()
-    (tmp_path / rp.DIR_NAME).mkdir()
+    for name in ("tasks", rp.DIR_NAME):
+        (tmp_path / name).mkdir()
     day = {"run": "2026-12-26", "day": "2026-12-26"}
     _save(tmp_path, {"schema_version": rp.SCHEMA_VERSION, "models": {"gpt": "gpt-6.3-astra", "claude": "claude-opus-5-6"},
         "model_names": {"gpt-6.3-astra": "GPT-6.3 Astra"}, "prompts": [
             {"id": "walk", "name": "Walk", "what": "Walks.", "rhythm": "every week", "when": "date", "next": "2027-01-02", "issue": 11,
              "every": {"days": 7}, "families": ["gpt", "claude"], "order": "o.md", "start": ["--repo", "machinery"],
              "runs": [{**day, "tasks": ["cto-walk1", "first-walk"], "worth": "high", "short": "11 <b>gaps</b> in cto-walk1, one in Hush-Hush",
-                       "text": f"From first-walk, cto-help2-b and child-{'ab' * 8} on W7 and Worker-7 with claude:b, Codex a, AGY b Gemini, "
-                               f"agy_claude:b, account b, for Quiet House: {LINK}",
+                       "text": f"From first-walk, cto-help2-b and child-{'ab' * 8} on W7, Worker-7 and host-peer with claude:b, Codex a, "
+                               f"AGY b Gemini, agy_claude:b, account b, Claude kk, agy_b, codex:api, b-api, openai-a for Quiet House: {LINK}",
                        "written_at": "2026-12-26T03:00:00Z"}]},
-            {"id": "diet", "name": "Diet", "rhythm": "first run", "when": "hand"},
+            {"id": "diet", "name": "Diet", "rhythm": "first run", "when": "hand", "what": ""},
             {"id": "surprise-me", "name": "Surprise me", "rhythm": "by hand", "when": "hand", "no_pull_request": True, "runs": [
                 {"run": "a1", "day": "2026-12-26", "tasks": ["cto-s1"], "title": "A map", "project": "atlas", "link": LINK,
                  "written_at": "2026-12-26T03:00:00Z", "verdict": "Good <i>work</i>"},
@@ -83,10 +83,6 @@ def _view(root: Path, **options: Any) -> dict[str, Any]:
     return prompts_router.view(root, options.pop("now", NOW), **{"waits": lambda: reading, **options})
 
 
-def _walk(root: Path, **options: Any) -> dict[str, Any]:
-    return _view(root, **options)["prompts"][0]
-
-
 def test_no_name_that_the_owner_should_not_see_leaves_the_server(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a task, server, account, private project or private address reaches the owner's page, also from a sentence
     that was written by hand."""
@@ -95,14 +91,14 @@ def test_no_name_that_the_owner_should_not_see_leaves_the_server(root: Path, mon
     assert not [name for name in ("cto-", "hush", "Secret title", "example.org") if name.lower() in text.lower()]
     assert answer["prompts"][0]["runs"][0]["short"] == "11 <b>gaps</b> in a run, one in a private project"
     assert answer["prompts"][0]["runs"][0]["text"] == (
-        "From a run, a run and a run on a server and a server with an account, an account, an account, an account, an account, "
-        "for a private project: a link")
+        f"From a run, a run and a run on a server, a server and a server with {', '.join(['an account'] * 10)} for a private project: a link")
     assert [(one["title"], one["private"]) for one in answer["surprises"]["shown"]] in (
         [("A map", False), (None, True)], [(None, True), ("A map", False)])
     linked = json.dumps(_view(root, links=True))  # only the file for the owner's private page has the address
     assert linked.count(LINK) == 1 and LINK + "2" not in linked and "hush" not in linked
     for owner, name, error in ((prompts_router.placement.PlacementConfiguration, "load", prompts_router.placement.PlacementError("x", "test")),
-                               (prompts_router, "load_fleet_repos", prompts_router.FleetRepoError("test"))):
+                               (prompts_router, "load_fleet_repos", prompts_router.FleetRepoError("test")),
+                               (prompts_router, "load_agent_defaults", prompts_router.ConfigLayerError("x", "test"))):
         with monkeypatch.context() as broken:
             broken.setattr(owner, name, Mock(side_effect=error))
             with pytest.raises(rp.CalendarError, match="names_unreadable"):
@@ -148,20 +144,20 @@ def test_a_cost_that_was_not_measured_is_not_known(
 
 def test_the_state_of_a_prompt_follows_its_newest_run(root: Path) -> None:
     """Defect class: an old note hides a later try, a late run looks fine, or "could not be read" looks like "never"."""
-    assert _walk(root)["state"] == "ok"
+    assert _view(root)["prompts"][0]["state"] == "ok"
     assert _view(root)["prompts"][1]["state"] == "waiting"
     assert _view(root, now=NOW + timedelta(days=4))["prompts"][1]["state"] == "late"
     _keep(root, "walk", _ran("prompt-walk-20261226", status="timeout", started_at="2026-12-26T04:00:00Z", finished_at="2026-12-26T05:00:00Z"))
-    late_try = _walk(root)
+    late_try = _view(root)["prompts"][0]
     run = late_try["runs"][0]
     assert (late_try["state"], run["written"], run["short"], run["worth"], len(run["cost"])) == ("did_not_finish", False, None, None, 2)
     # A run of the next day has ended, while a third try of the first one still goes.
     later = {"started_at": "2026-12-27T02:00:00Z", "finished_at": "2026-12-27T03:00:00Z"}
     _keep(root, "walk", _ran("prompt-walk-20261227", **later))
-    assert [one["run"] for one in _walk(root)["runs"]] == ["2026-12-27", "2026-12-26"]
+    assert [one["run"] for one in _view(root)["prompts"][0]["runs"]] == ["2026-12-27", "2026-12-26"]
     (root / "tasks" / "prompt-walk-20261226-s3.json").write_text(json.dumps(
         {**_ran("prompt-walk-20261226-s3", status="running", started_at="2026-12-27T01:00:00Z"), "finished_at": None}), encoding="utf-8")
-    assert _walk(root)["state"] == "running"
+    assert _view(root)["prompts"][0]["state"] == "running"
     assert _view(root)["headline"] == {"day": "2026-12-27", "started": 1, "of": 2, "high_worth": 0}  # the day it really started
     _keep(root, "surprise-me", _ran("cto-s1b", started_at="2026-12-26T04:00:00Z", finished_at="2026-12-26T05:00:00Z"))
     document = rp.read(root)
@@ -172,6 +168,7 @@ def test_the_state_of_a_prompt_follows_its_newest_run(root: Path) -> None:
     for path in (root / "page-history").rglob("*walk*"):
         path.write_text("{", encoding="utf-8")
     broken, template = _view(root), TEMPLATE.read_text(encoding="utf-8")
+    assert broken["prompts"][1]["what"] == ""
     assert broken["prompts"][0]["state"] == "unreadable" and broken["sources"]["history"] == "partly"
     assert "At least 1 of your 2" in _shown(root, prompts_router.export_page(template, broken))  # one has a written result
     document["prompts"][0]["runs"] = []

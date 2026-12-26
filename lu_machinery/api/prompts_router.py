@@ -1,8 +1,7 @@
 """What the regular prompts did, for the owner: ``GET /api/state/prompts/v1`` and the page as one file (#3729).
 
 Both show ``view``: the calendar (``lu_machinery/regular_prompts.py``) joined with the kept runs and the owner's open
-decisions. It never holds a task name, a server, an account or the name of a private project. A value that is not
-known is null, and what could not be read is said in ``sources`` or in the state of the prompt.
+decisions, without the name of a task, server, account or private project. Unknown is null; ``sources`` says what was unreadable.
 """
 
 from __future__ import annotations
@@ -24,8 +23,11 @@ from lu_machinery import regular_prompts as calendar
 from lu_machinery.api import page_history, subscriptions
 from lu_machinery.api.journal_router import _is_private_repo, owner_waits_reading
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
+from lu_machinery.api.occupancy import parse_host_id_map
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import cache_get_or_compute, ctx_scoped_ttl_key
+from lu_machinery.config_layer.agent_defaults import load_agent_defaults
+from lu_machinery.config_layer.loader import ConfigLayerError
 from lu_machinery.dispatcher import placement
 from lu_machinery.fleet import quota_history
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
@@ -36,10 +38,9 @@ SCHEMA_VERSION = "regular-prompts.v1"
 SURPRISE = "surprise-me"
 MAX_RUNS = 20  # not-a-parameter: the newest runs of a prompt in one answer; ``older_runs`` counts the rest
 CACHE_S = 30.0  # not-a-parameter: agreed age of one answer (#3729, point 8)
-MAX_BYTES = 256 * 1024  # not-a-parameter: structural bound of the answer, which is refused and never cut off silently
-# Tasks the calendar does not know, like helpers, and accounts named in words.
+# Tasks the calendar does not know, like helpers, and the public names of our servers.
 _TASK = re.compile(r"(?<![\w-])(?:(?:cto|prompt)-[a-z0-9-]*\d[a-z0-9-]*|child-[0-9a-f]+)", re.I)
-_ACCOUNT = re.compile(r"\baccounts? (?:[a-z]|kk|szb|(?:b-)?sub)\b|\bb-sub\b", re.I)
+_HOST = re.compile(r"(?<![\w-])host-[a-z0-9-]+", re.I)
 # The meter's name for a pool of the dispatcher, where the two differ.
 _SLOTS = {"gemini": "antigravity", "gemini:b": "agy:gemini:b",  # not-a-parameter: fixed names of two of our own records
           "agy_claude": "agy:claude_gpt", "agy_claude:b": "agy:claude_gpt:b"}  # not-a-parameter: as above
@@ -88,9 +89,7 @@ def _compare_weeks(found: Mapping[str, Mapping[str, Mapping[str, Any]]], now: da
 
 
 def _cost(document: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """What the account of each lead lost while it ran: an upper limit, since others use the account too.
-
-    Not known without both readings, or unless both are proven to be of the same weekly allowance."""
+    """What each lead's account lost while it ran: an upper limit, others use it too. Null without proof of one weekly allowance."""
     costs = []
     for row in rows:
         start, finish = (((row.get("allowance") or {}).get(side) or {}).get("remaining_pct") for side in ("start", "finish"))
@@ -220,8 +219,7 @@ def view(batch_state: Path, now: datetime, *, waits: Callable[[], Mapping[str, A
                      "of": len(prompts), "high_worth": worth.count("high")},
         "waits": decisions, "prompts": prompts, "surprises": surprises,
     }
-    cleaned: dict[str, Any] = _clean(answer, _names_to_hide(document, found))
-    return cleaned
+    return dict(_clean(answer, _names_to_hide(document, found)))
 
 
 def _names_to_hide(document: Mapping[str, Any], found: Mapping[str, Mapping[str, Any]]) -> list[tuple[re.Pattern[str], str]]:
@@ -229,22 +227,28 @@ def _names_to_hide(document: Mapping[str, Any], found: Mapping[str, Mapping[str,
     try:
         servers = placement.PlacementConfiguration.load().servers
         repos = [repo for repo in load_fleet_repos().values() if _is_private_repo(repo)]
-    except (placement.PlacementError, FleetRepoError) as exc:  # without the names nobody can tell whether a text has one
+        accounts = load_agent_defaults()["accounts"]
+    except (placement.PlacementError, FleetRepoError, ConfigLayerError) as exc:  # without the names nobody can tell whether a text has one
         raise calendar.CalendarError("names_unreadable") from exc
     notes = [note for prompt in document["prompts"] for note in prompt.get("runs", ())]
     private = {str(note[key]) for note in notes if note.get("private") is True for key in ("project", "title") if note.get(key)}
-    for repo in repos:
-        private |= {repo.key, repo.local_name, *(part for slug in (repo.github, repo.alternate_github or "") for part in (slug, slug.partition("/")[2]))}
+    private |= {name for repo in repos for slug in (repo.github, repo.alternate_github or "")
+                for name in (repo.key, repo.local_name, slug, slug.partition("/")[2])}
     tasks = {*(task for note in notes for task in note.get("tasks", ())), *(task for rows in found.values() for task in rows),
              *(entry["task"] for entry in document["list"])}
-    names = {**dict.fromkeys((name for name in (*subscriptions.POOL_IDS, *subscriptions.POOL_IDS.values(), *_SLOTS, *_SLOTS.values())
-                              if re.search(r"[ :_]", name)), "an account"),
-             **dict.fromkeys([socket.gethostname(), *servers, *(entry.host_key_alias for entry in servers.values())], "a server"),
+    # "claude:b", "Codex b-api", "gemini-a", "account b": each label the settings know, after any provider or alone with its hyphen.
+    labels = {label for entry in accounts.values() for part in entry.values() for label in ([part] if isinstance(part, str) else part)}
+    pools = {*subscriptions.POOL_IDS.values(), *_SLOTS, *_SLOTS.values()}
+    owners = {*accounts, *(pool.partition(":")[0] for pool in pools), "openai", "account", "accounts"}
+    either = ["|".join(sorted(map(re.escape, words), key=len, reverse=True)) for words in (owners, labels, {one for one in labels if "-" in one})]
+    account = re.compile(rf"(?<![^\W_])(?:(?:{either[0]})[-_ :]+(?:{either[1]})|{either[2]})(?![^\W_])", re.I)
+    names = {**dict.fromkeys((name for name in (*subscriptions.POOL_IDS, *pools) if re.search(r"[ :_]", name)), "an account"),
+             **dict.fromkeys([socket.gethostname(), *parse_host_id_map(), *servers, *(entry.host_key_alias for entry in servers.values())], "a server"),
              **dict.fromkeys(tasks, "a run"), **dict.fromkeys(private, "a private project"),
              **{str(note["link"]).rpartition("://")[2]: "a link" for note in notes if note.get("link")}}
     return [(re.compile(r"https?://\S+", re.I), "a link"),
             *((_spelled(name), instead) for name, instead in sorted(names.items(), key=lambda item: -len(item[0])) if name),
-            (_TASK, "a run"), (_ACCOUNT, "an account")]
+            (_TASK, "a run"), (_HOST, "a server"), (account, "an account")]
 
 
 def _spelled(name: str) -> re.Pattern[str]:
@@ -262,7 +266,8 @@ def _clean(value: Any, hidden: list[tuple[re.Pattern[str], str]]) -> Any:
         return value
     for pattern, instead in hidden:
         value = pattern.sub(instead, value)
-    return page_history.clean_text(value)[0] or "[removed]"
+    text = page_history.clean_text(value)[0]
+    return "[removed]" if text is None else text
 
 
 @router.get("/prompts/v1")
@@ -277,8 +282,6 @@ def get_prompts(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSO
     except calendar.CalendarError as exc:
         return JSONResponse({"detail": "The calendar of the prompts cannot be read.", "reason": exc.code}, 503,
                             {**headers, "Retry-After": str(int(CACHE_S))})
-    if len(json.dumps(answer, ensure_ascii=False).encode()) > MAX_BYTES:
-        return JSONResponse({"detail": "The answer is too large.", "reason": "too_large"}, 500, headers)
     return JSONResponse(answer, headers=headers)
 
 
