@@ -79,6 +79,29 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_stale"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_fresh"}
 
+  - id: regular-prompts-late
+    source: {kind: ledger, ref: "lu_machinery.regular_prompts check"}
+    detector: lu_machinery.signals.detectors.regular_prompts:detect_regular_prompts
+    level: this-week
+    opaque_category: ops
+    owner: cto
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: propose
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 2}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 86400
+    runbook: docs/runbooks/regular-prompts.md#late
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:calendar_unusable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:history_unreadable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:prompt_late"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:prompts_on_time"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:result_missing"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:starter_silent"}
+
   - id: retro-decisions-overdue
     source: {kind: ledger, ref: "lu_machinery.retro_ledger validate --as-of <date>"}
     detector: lu_machinery.signals.detectors.retro:detect_overdue_decisions

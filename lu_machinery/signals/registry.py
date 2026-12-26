@@ -221,6 +221,7 @@ def _registered_callables() -> dict[str, Any]:
     """Static allowlist of slice-1 detector and handler callables (zero dynamic imports)."""
     from lu_machinery.signals.detectors import alerts as alerts_detectors
     from lu_machinery.signals.detectors import monitor_pages
+    from lu_machinery.signals.detectors import regular_prompts as prompt_detectors
     from lu_machinery.signals.detectors import retro as retro_detectors
     from lu_machinery.signals.detectors import stalls as stall_detectors
     from lu_machinery.signals.detectors import telemetry as telemetry_detectors
@@ -233,6 +234,7 @@ def _registered_callables() -> dict[str, Any]:
         "lu_machinery.signals.detectors.alerts:detect_operator_cli_signed_out": (
             alerts_detectors.detect_operator_cli_signed_out
         ),
+        "lu_machinery.signals.detectors.regular_prompts:detect_regular_prompts": prompt_detectors.detect_regular_prompts,
         "lu_machinery.signals.detectors.retro:detect_overdue_decisions": retro_detectors.detect_overdue_decisions,
         "lu_machinery.signals.detectors.stalls:detect_unanswered_questions": stall_detectors.detect_unanswered_questions,
         "lu_machinery.signals.detectors.stalls:detect_approved_not_queued": stall_detectors.detect_approved_not_queued,

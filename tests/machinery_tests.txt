@@ -861,6 +861,8 @@ tests/signals/test_monitor_pages.py
 tests/signals/test_monitor_reports.py
 tests/signals/test_registry_and_coverage.py
 tests/signals/test_stalls.py
+# The calendar of the regular prompts and its alarm (machinery#3729).
+tests/test_regular_prompts.py
 # Unified account verdict and 36-hour fallback rule (machinery#3584).
 tests/dispatcher/test_pool_pace.py
 # [support]
