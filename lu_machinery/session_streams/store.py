@@ -2419,6 +2419,33 @@ class SessionStreamStore:
                 ),
             }
 
+    def dump_live_session(self, stream_id: str) -> dict[str, Any]:
+        """Return the live rows of ``dump_stream`` from one snapshot, without the history of the stream."""
+        stream_id = validate_stream_id(stream_id)
+        with self._read_snapshot() as connection:
+            if connection.execute("SELECT 1 FROM streams WHERE stream_id = ?", (stream_id,)).fetchone() is None:
+                raise NotFoundError(f"stream not found: {stream_id}")
+            return {
+                "sessions": self._rows_as_dicts(
+                    connection.execute(
+                        "SELECT * FROM sessions WHERE stream_id = ? AND state IN ('open', 'rolling') "
+                        "ORDER BY opened_at, session_id",
+                        (stream_id,),
+                    ).fetchall()
+                ),
+                "session_events": self._rows_as_dicts(
+                    connection.execute(
+                        "SELECT * FROM session_events WHERE stream_id = ? AND session_id IN ("
+                        "SELECT session_id FROM sessions WHERE stream_id = ? AND state IN ('open', 'rolling')"
+                        ") ORDER BY event_id",
+                        (stream_id, stream_id),
+                    ).fetchall()
+                ),
+                "lease": self._row_as_dict(
+                    connection.execute("SELECT * FROM stream_leases WHERE stream_id = ?", (stream_id,)).fetchone()
+                ),
+            }
+
     def session_state(self, stream_id: str, session_id: str) -> SessionState:
         """Read the exact current state without inferring a session by recency."""
         stream_id = validate_stream_id(stream_id)
