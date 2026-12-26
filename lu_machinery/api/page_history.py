@@ -119,7 +119,10 @@ def clean_text(text: str) -> tuple[str | None, str | None]:
     if looks_private(text):
         return None, "private_tutor_text"
     cleaned = redact_text(text) or ""
-    for finding in sorted(opsec_scan.scan_text(cleaned), key=lambda item: item.start, reverse=True):
+    findings = opsec_scan.scan_text(cleaned)
+    if not findings:
+        return cleaned, None
+    for finding in sorted(findings, key=lambda item: item.start, reverse=True):
         cleaned = f"{cleaned[:finding.start]}[removed]{cleaned[finding.end:]}"
     if opsec_scan.scan_text(cleaned):
         return None, "server_details"
@@ -391,6 +394,9 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
     )
 
     found: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    # Most messages mention no page. Only run the full token scan when a
+    # known kind occurs. Task links and explicit labels are independent.
+    prefixes = tuple({page.partition("/")[0] + "/" for page in pages})
     start = since.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     try:
         with ArtifactStore.open_readonly(root=plane_root) as store:
@@ -400,7 +406,8 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
             for row in store.connection.execute(_MESSAGES, (start,)).fetchall():
                 message_id, kind, sender, recipient, created_at, inline, artifact_id, provenance = tuple(row)
                 parties = [sender, *([recipient] if recipient else recipients.get(message_id, []))]
-                links = _links(provenance, inline or "", parties, pages, pages_of_task)
+                text_hint = inline if inline and any(prefix in inline for prefix in prefixes) else ""
+                links = _links(provenance, text_hint, parties, pages, pages_of_task)
                 links = {page: link for page, link in links.items() if message_id not in known.get(page, ())}
                 if not links:
                     continue
@@ -429,8 +436,11 @@ def _links(provenance: str | None, text: str, parties: Sequence[str], pages: Col
            pages_of_task: Mapping[str, set[str]]) -> dict[str, str]:
     links = {match[0]: "named_in_text" for match in _PAGE_IN_TEXT.finditer(text) if match[0] in pages}
     links |= {page: "task" for party in parties for page in pages_of_task.get(party, ())}
+    # A JSON key can spell Page with escapes.
+    if not provenance or ("Page" not in provenance and "\\" not in provenance):
+        return links
     try:
-        label = json_depth.loads(provenance or "{}", max_depth=_MAX_JSON_DEPTH).get("Page")
+        label = json_depth.loads(provenance, max_depth=_MAX_JSON_DEPTH).get("Page")
     except (ValueError, AttributeError, RecursionError):
         label = None
     if isinstance(label, str) and _PAGE.fullmatch(label):

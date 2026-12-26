@@ -310,3 +310,28 @@ def test_the_backup_keeps_the_place_of_the_records() -> None:
     """Defect class: the records are moved, and the nightly backup leaves the only copy of a page's past out."""
     kept = {row["path"] for row in load_config_data("backup-allowlist.json")["keep"]}
     assert f"batch_state/{page_history.DIR_NAME}" in kept
+
+
+def test_shared_message_scanned_once_per_refresh_and_rechecked_after_change(
+    ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message on many pages multiplies scan time, or a stale scan lets changed text through."""
+    text = "One message for both pages"
+    for page in [PAGE, "bio/early-person"]:
+        page_history.add(ctx.roots.batch_state_dir, page, {"fleet_messages": [{"message_id": "both", "text": text}]})
+    scan = page_life.opsec_scan.scan_text
+    seen = []
+
+    def observe(value: str, **kwargs: Any) -> Any:
+        if value == text:
+            seen.append(value)
+        return scan(value, **kwargs)
+
+    monkeypatch.setattr(page_life.opsec_scan, "scan_text", observe)
+    assert _page(ctx, tmp_path)["history"]["messages"][0]["text"] == text
+    assert seen == [text]
+    page_history.add(ctx.roots.batch_state_dir, PAGE, {"fleet_messages": [
+        {"message_id": "both", "text": "/".join(["", "home", "someone", "work"])},
+    ]})
+    assert _page(ctx, tmp_path)["history"]["messages"][0]["text_withheld"] == "server_details"
+    assert seen == [text, text]
