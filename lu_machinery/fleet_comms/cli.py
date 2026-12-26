@@ -1669,6 +1669,17 @@ def cmd_requests_requeue_stale(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_external_wake(args: argparse.Namespace) -> int:
+    from lu_machinery.fleet_comms.external_wake import run
+
+    try:
+        run()
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        # Configuration, filesystem and gateway diagnostics can contain private data.
+        raise FleetCommsCliError("external-wake unavailable: check settings, lock and authority store") from None
+    return EXIT_OK
+
+
 def cmd_retention(args: argparse.Namespace) -> int:
     """Blob retention (#12530, #12574): dry run unless ``--apply``."""
     from lu_machinery.fleet_comms.artifacts import (
@@ -1923,6 +1934,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     requeue.set_defaults(func=cmd_requests_requeue_stale)
 
+    wake = sub.add_parser(
+        "external-wake",
+        help="Wake configured external bots about queued Fleet deliveries (off by default)",
+        description=(
+            "Run one foreground sender for the bots in LU_FLEET_EXTERNAL_WAKE.\n"
+            "Use only with the wake gateway configured. An empty map exits without opening Fleet."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            f"Example: .venv/bin/python -m {_PACKAGE} external-wake\n"
+            "Outputs: JSON status lines. Records terminal wake replies without settling mail.\n"
+            "Exit codes: 0 when switched off, 3 on settings, lock or store failure.\n"
+            "Related: docs/runbooks/fleet-external-wake.md."
+        ),
+    )
+    wake.set_defaults(func=cmd_external_wake)
+
     retention = sub.add_parser(
         "retention",
         help="Remove blobs of finished messages and of old uncited unreferenced artifacts (dry run unless --apply)",
@@ -1941,6 +1969,8 @@ def build_parser() -> argparse.ArgumentParser:
             "as does compressed content cut short; --accept-truncated-sha256 waives that only for a "
             "named message-linked blob cut at its end, reported in the receipt and kept by both rules. "
             "Message rows and artifact rows (sha256, bytes) are never deleted.\n"
+            "With --apply it works in short batches and starts no new batch after 15 minutes; "
+            "the report then says stopped_at_limit, and the next run continues.\n"
             "GitHub dump (.jsonl): line 1 {\"kind\": \"header\", \"fetched_at\": \"<UTC ISO-Z>\"}, "
             "then one object per line with kind issue, pull_request, issue_comment or "
             "pr_review_comment (each kind at least once), then a last line "
@@ -2028,7 +2058,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "With --apply: copy each blob here (sha256-verified, with manifest.jsonl) "
-            "under the writer lock before removing it; must be outside the plane root; "
+            "before the lock that marks it for removal; a blob without a copy is kept; must be outside the plane root; "
             "required for the unreferenced rule"
         ),
     )
