@@ -1741,10 +1741,13 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
     objects = _git(primary, "rev-parse", "--path-format=absolute", "--git-path", "objects", timeout=timeout)
     if objects.returncode:
         return "commit_fetch_failed"
-    # Offer the peer's current tip so an ordinary catch-up does not download the repository again.
-    head = _git(primary, "rev-parse", "--verify", "HEAD", timeout=timeout)
-    tip = head.stdout.decode("ascii", "replace").strip()
-    negotiation = [f"--negotiation-tip={tip}"] if head.returncode == 0 and _COMMIT.fullmatch(tip) else []
+    # The peer's checkout can stay weeks behind the last main it fetched.
+    negotiation: list[str] = []
+    for ref in ("HEAD", "refs/remotes/origin/main"):
+        known = _git(primary, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", timeout=timeout)
+        tip = known.stdout.decode("ascii", "replace").strip()
+        if known.returncode == 0 and _COMMIT.fullmatch(tip) and f"--negotiation-tip={tip}" not in negotiation:
+            negotiation.append(f"--negotiation-tip={tip}")
 
     # Only the object directory is shared. The temporary Git directory and home have no local config,
     # credentials, URL rewrites, hooks or other remotes that could affect the transfer.
