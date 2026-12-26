@@ -76,6 +76,11 @@ name: Tests
 
 on:
   workflow_call:
+    inputs:
+      baseline_run:
+        description: Optional full-suite repetition number for the test purge
+        type: number
+        default: 0
 
 permissions: {}
 
@@ -290,9 +295,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.baseline_run == 13 && '8a87223f6040aff5c39268b038993a925c69e3ce' || '' }}
           # The affected-test plan diffs the pull_request merge commit against
           # its first parent. '0' is truthy, so a falsy numeric 0 cannot be used.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Confirm the restored comparison revision
+        if: inputs.baseline_run == 13
+        run: test "$(git rev-parse HEAD)" = 8a87223f6040aff5c39268b038993a925c69e3ce
 
       - &restore_bubblewrap
         name: Restore pinned bubblewrap package
@@ -1014,6 +1024,17 @@ jobs:
               json.dumps(inventory) + "\n", encoding="utf-8"
           )
           PY
+
+      - name: Save per-test results and phase durations for the baseline
+        if: ${{ !cancelled() && inputs.baseline_run > 0 }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baseline-${{ inputs.baseline_run }}-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/pytest/record.json
+            ${{ runner.temp }}/pytest/progress.jsonl
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload shard test inventory
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'

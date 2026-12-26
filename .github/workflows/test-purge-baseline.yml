@@ -1,0 +1,22 @@
+name: Test purge baseline
+
+on:
+  push:
+    branches: [codex/cto-testpurge2]
+    paths: [.github/workflows/test-purge-baseline.yml]
+
+permissions: {}
+
+jobs:
+  baseline:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        # One full comparison after restoring both candidates.
+        repetition: [13]
+    uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+    with:
+      baseline_run: ${{ matrix.repetition }}
