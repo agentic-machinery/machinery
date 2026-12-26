@@ -444,8 +444,8 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     assert not summary.exists()
 
 
-def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path) -> None:
-    """Defect class: long tests that sit together run one after another on one worker while the others stand idle."""
+def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adjacent long tests must use different workers without truncating the outer shard's progress."""
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
     run = next(step["run"] for step in steps if step.get("name") == "pytest")
     recorder = run.split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
@@ -456,13 +456,21 @@ def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path
         "@pytest.mark.parametrize('n', range(9))\ndef test_quick(n):\n    note('quick')\n\n\n"
         "@pytest.mark.timeout(300)\n@pytest.mark.parametrize('n', range(2))\ndef test_long(n):\n    note(f'long-{n}')\n",
         encoding="utf-8")
+    # The nested recorder opens its progress file in write mode. Inheriting
+    # the outer shard's path destroys all timing evidence collected so far.
+    outer_progress = tmp_path / "outer.jsonl"
+    outer_progress.write_bytes(b'["outer", "start", 1]\n')
+    monkeypatch.setenv("MACHINERY_CI_PROGRESS", str(outer_progress))
+    child_env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    child_env.pop("MACHINERY_CI_PROGRESS")
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "machinery_ci_recorder", "-p", "no:cacheprovider", "-q",
          "-n", "2", "--dist=worksteal", "-o", "timeout=120", f"--rootdir={tmp_path}", "test_order.py"],
-        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)}, capture_output=True, text=True, timeout=90,
+        cwd=tmp_path, env=child_env, capture_output=True, text=True, timeout=90,
         check=False,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+    assert outer_progress.read_bytes() == b'["outer", "start", 1]\n'
     logs = {worker: (tmp_path / worker).read_text(encoding="utf-8").split() for worker in ("gw0", "gw1")}
     assert {logs["gw0"][0], logs["gw1"][0]} == {"long-0", "long-1"}  # either worker may be ready first
     assert sorted(logs["gw0"] + logs["gw1"]) == ["long-0", "long-1"] + ["quick"] * 9
