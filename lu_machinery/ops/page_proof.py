@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cached_property
@@ -30,6 +31,9 @@ from lu_machinery.telemetry import emit
 SITE = load_fleet_repos()["public"].github
 UNKNOWN = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, LookupError, TypeError, AttributeError)
 RECORD = "plans/teacher-reads/{kind}/{slug}.json"
+# Lives and lessons with a "published" switch. The lesson site builds nothing from one that says false.
+SWITCH = {"bio": "site/src/data/bio/entries/{}/entry.json", "hist": "site/src/data/history/lessons/{}/lesson.json"}
+HIDDEN = "hidden, not checked"
 TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SHA = re.compile(r"[a-f0-9]{40}")
 
@@ -43,6 +47,8 @@ class Step:
     run: dict[str, Any] | None = None
 
     def __str__(self):
+        if self.step == HIDDEN:
+            return f"{self.page}  {HIDDEN}"
         return f"{self.page}  {self.step}  {('proved', 'missing', 'unknown')[self.code]}  {self.reason}"
 
 
@@ -354,6 +360,17 @@ def github(reader, cwd, env):
     return get
 
 
+def hidden(page, read):
+    """Only a readable false hides a page. Anything else counts as public."""
+    kind, slug = page.split("/")
+    try:
+        # A course page at the same address stays readable, whatever the switch says.
+        return kind in SWITCH and read(SWITCH[kind].format(slug))["published"] is False and all(
+            read(f"site/src/content/docs/{page}{suffix}") is None for suffix in (".md", ".mdx"))
+    except UNKNOWN:
+        return False
+
+
 def target(get, head, pages, pr=None):
     if not SHA.fullmatch(head):
         raise ValueError
@@ -365,7 +382,10 @@ def target(get, head, pages, pr=None):
         return json_depth.loads(base64.b64decode(data["content"]), max_depth=page_life._MAX_JSON_DEPTH)
 
     for page in pages:
-        yield from prove(page, read, get, pr, head)
+        if hidden(page, read):
+            yield Step(page, HIDDEN, 0, "")
+        else:
+            yield from prove(page, read, get, pr, head)
 
 
 def comparison(get, base, head):
@@ -396,13 +416,17 @@ def deployment(get):
 def publication(reader, cwd, env):
     """Only the publisher records proved steps. No diagnostic command writes history."""
     get = github(reader, cwd, env)
+    refusals = []
     try:
         head = get("commits/main")["sha"]
         for page in comparison(get, deployment(get), head):
             rows = list(target(get, head, [page]))
-            for row in rows:
-                if row.code:
-                    return str(row)
+            if failed := next((row for row in rows if row.code), None):
+                refusals.append(str(failed))
+                continue
+            if rows[0].step == HIDDEN:
+                print(rows[0], file=sys.stderr)
+                continue
             tasks = []
             for row in rows:
                 if row.run:
@@ -411,10 +435,10 @@ def publication(reader, cwd, env):
                     tasks.append(task)
             page_history.add(batch_state_dir(), page, {"tasks": tasks})
         if head != get("commits/main")["sha"]:
-            return "Page proof unknown because main moved"
+            refusals.append("Page proof unknown because main moved")
     except UNKNOWN:
-        return "Page proof unknown because the publication difference or history is unreadable"
-    return None
+        refusals.append("Page proof unknown because the publication difference or history is unreadable")
+    return "\n".join(refusals) or None
 
 
 def main(argv=None):
@@ -424,8 +448,9 @@ def main(argv=None):
         epilog="""Examples:
   .venv/bin/python -I -m lu_machinery.ops.page_proof --page a1/lesson-05
   .venv/bin/python -I -m lu_machinery.ops.page_proof --pr 14695
-Outputs: step table only. No writes.
-Exit codes: 0 proved, 1 missing, 2 unknown or invalid arguments.
+Outputs: step table only. No writes. --pr lists a life or history lesson with "published": false as
+"hidden, not checked". --page always checks the record.
+Exit codes: 0 proved or hidden, 1 missing, 2 unknown or invalid arguments.
 Related: docs/runbooks/publish-lesson-site.md, #3701""")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--page", help="Page in the product checkout, e.g. a1/lesson-05")

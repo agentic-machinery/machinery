@@ -264,6 +264,83 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
             assert "publication_proof" not in page_history.public_view(private)
 
 
+LIFE = "site/src/data/bio/entries/person/entry.json"
+LESSON = "site/src/data/history/lessons/event/lesson.json"
+
+
+@pytest.fixture
+def publish(site):
+    """Set the switches at main, then ask for a publication of the changed files."""
+    api = site[2]
+    api["deployments?environment=github-pages&per_page=100"] = [{"id": 1, "sha": BASE}]
+    api["deployments/1/statuses?per_page=100"] = [{"state": "success"}]
+
+    def run(texts, changed, base=BASE, head=HEAD):
+        api["deployments?environment=github-pages&per_page=100"][0]["sha"] = base
+        api["commits/main"] = {"sha": head}
+        api[f"compare/{base}...{head}?per_page=1"] = {
+            "status": "ahead", "files": [{"filename": path, "status": "modified"} for path in changed]}
+        for path, text in texts.items():
+            api[f"contents/{path}?ref={head}"] = {"content": base64.b64encode(text.encode()).decode()}
+        return proof.publication(None, None, None)
+
+    return run
+
+
+def test_hidden_pages_do_not_stop_a_publication_and_are_listed(site, publish, capsys):
+    """Defect class: an unfinished page that no reader can open blocks all finished work."""
+    off = '{"published": false}'
+    picture = LIFE.replace("entry.json", "portret.webp")
+    assert publish({LIFE: off, LESSON: off}, [picture, LESSON]) is None
+    assert capsys.readouterr().err.splitlines() == ["bio/person  hidden, not checked", "hist/event  hidden, not checked"]
+    assert not (site[0] / "page-history/bio/person.json").exists()
+
+
+@pytest.mark.parametrize("path", [LIFE, LESSON])
+def test_turning_a_published_hidden_page_public_checks_its_whole_record(publish, path):
+    """Defect class: the text went out unchecked while hidden, then the switch alone opens it to readers."""
+    page, later = proof.changed_paths([path])[0], "9" * 40
+    assert publish({path: '{"published": false}'}, [path]) is None
+    refusal = publish({path: '{"published": true}'}, [path], base=HEAD, head=later)
+    assert refusal == f"{page}  teacher_read  missing  page record or fingerprint"
+
+
+@pytest.mark.parametrize("text", [
+    None, "{}", "[]", "not JSON", '{"published": null}', '{"published": 0}', '{"published": "false"}', '{"published": ""}',
+])
+@pytest.mark.parametrize("path", [LIFE, LESSON])
+def test_switch_that_is_not_a_readable_false_counts_as_public(publish, path, text):
+    """Defect class: a broken switch lets a page skip the check."""
+    page = proof.changed_paths([path])[0]
+    assert f"{page}  teacher_read  missing" in publish({} if text is None else {path: text}, [path])
+
+
+@pytest.mark.parametrize("suffix", [".md", ".mdx"])
+def test_course_page_at_the_address_of_a_hidden_life_is_checked(publish, suffix):
+    """Defect class: the switch of the life hides a different page that readers can open."""
+    course = f"site/src/content/docs/bio/person{suffix}"
+    assert "bio/person  teacher_read  missing" in publish({LIFE: '{"published": false}', course: "# Text"}, [course])
+
+
+@pytest.mark.parametrize("late", [None, "history"])
+def test_one_refusal_names_every_failing_page(publish, monkeypatch, capsys, late):
+    """Defect class: only the first page is named, or a later unreadable source drops the earlier names."""
+    if late:
+        prove = proof.prove
+
+        def last_page_breaks(page, *args):
+            if page == "hist/event":
+                raise OSError("private")
+            return prove(page, *args)
+
+        monkeypatch.setattr(proof, "prove", last_page_breaks)
+    hidden = LIFE.replace("person", "draft")
+    refusal = publish({hidden: '{"published": false}'}, [PATH, hidden, LIFE, LESSON])
+    assert [line.split("  ")[0] for line in refusal.splitlines()] == [
+        PAGE, "bio/person", "Page proof unknown because the publication difference or history is unreadable" if late else "hist/event"]
+    assert capsys.readouterr().err == "bio/draft  hidden, not checked\n"
+
+
 @pytest.mark.parametrize(("case", "page", "step"), [
     ("N-01", PAGE, "teacher_read"),
     ("N-02", PAGE, "teacher_read"),
