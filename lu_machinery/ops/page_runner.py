@@ -14,7 +14,8 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -253,6 +254,35 @@ def page_runs(batch: Path, page: str) -> list[Row]:
     return runs
 
 
+def working(batch: Path) -> set[str]:
+    """The pages with a task of ours in progress, whether an order or a pull request asked for it."""
+    pages = set()
+    for path in (batch / history.DIR_NAME).glob("*/*.json"):
+        page = f"{path.parent.name}/{path.stem}"
+        try:
+            if any(run["state"] == "running" for run in page_runs(batch, page)):
+                pages.add(page)
+        except history.HistoryError:
+            continue  # Whoever works on that page reports it.
+    return pages
+
+
+@contextmanager
+def turn(root: Path, *, wait: bool = False) -> Iterator[bool]:
+    """Only one program at a time works under this folder. False when another one does."""
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
 def _save(batch: Path, page: str, runs: list[Row]) -> None:
     root = batch / history.DIR_NAME
     with history.locked(root, history.LOCK_WAIT_S):
@@ -361,17 +391,9 @@ class Runner:
         self.head = ""  # The content commit that the collected evidence contains at least.
 
     def tick(self) -> None:
-        root = self.batch / history.DIR_NAME
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            self._tick()
-        finally:
-            os.close(fd)
+        with turn(self.batch / history.DIR_NAME) as mine:
+            if mine:
+                self._tick()
 
     def _fault(self, page: str, exc: Exception) -> None:
         if (line := f"{page}: {type(exc).__name__}") not in self.faults:
@@ -404,7 +426,9 @@ class Runner:
                 self._each(order["Page"], run, logs, self._withdraw, order["Page"], run)
         # A withdrawn run that is still ending keeps its page, also against a newer order.
         visited = {o["Page"] for o, r in pending if o["stop"] and r["state"] == "running"}
-        active = damaged | {page for page, runs in logs.items() if any(r["state"] == "running" for r in runs)}
+        # So does a page whose pull request is being read.
+        visited |= {page for page, runs in logs.items() if any("pr" in r and r["state"] == "running" for r in runs)}
+        active = damaged | working(self.batch)
         pending = [(o, r) for o, r in pending if not o["stop"] and o["Page"] not in unreadable]
         if not pending:
             return
@@ -452,7 +476,7 @@ class Runner:
                     "ordered": order["revision"], "action": order["action"], "step": order["step"],
                     "reason": "Waiting for a page slot"}
         for other in runs:
-            if other["state"] in _FINISHED or other["request_id"] in withdrawn:
+            if other["state"] in _FINISHED or other["request_id"] in withdrawn or "pr" in other:
                 continue
             if other.get("ordered") == order["revision"]:
                 if (other.get("action"), other.get("step")) == (order["action"], order["step"]):
