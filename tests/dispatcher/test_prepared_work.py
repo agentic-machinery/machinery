@@ -18,6 +18,8 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -199,6 +201,26 @@ def _hand_in(
         now=now,
         config=config,
     )
+
+
+def test_fresh_status_reads_prepared_job_without_loading_account_selection(tmp_path, monkeypatch):
+    """A read-only status lookup must not pay for the account watch and subscription imports."""
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    item = _hand_in(task_id="prep-status")["ticket"]
+    binding = tmp_path / "context.json"
+    binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state)}))
+    result = subprocess.run(
+        [sys.executable, "-X", "importtime", "-m", "lu_machinery.dispatch", "status", "prep-status", "--run-nonce", item["run_nonce"]],
+        env={"LU_HOST_CONTEXT": str(binding), "HOME": str(tmp_path)},
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    assert json.loads(result.stdout) == prepared_work.view(item)
+    assert "lu_machinery.api.subscriptions" not in result.stderr
+    assert "lu_machinery.fleet.account_watch" not in result.stderr
 
 
 def test_prepared_job_uses_one_0600_prepared_file_invisible_to_json_tickets_and_sweep(prepared_env):

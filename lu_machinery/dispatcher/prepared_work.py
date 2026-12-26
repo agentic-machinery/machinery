@@ -24,11 +24,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, cast
 
-from lu_machinery.api import subscriptions
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, pool_pace, pool_selector, queue, scope, store
 from lu_machinery.dispatcher.types import StartRefusal
-from lu_machinery.fleet import account_watch
 from lu_machinery.orchestration.dispatch_admission import (
     NEVER_STARTED_LAUNCH_FIELDS,
     classify_never_started_refusal,
@@ -183,6 +181,8 @@ def read_verified_brief(item: Mapping[str, Any]) -> bytes:
 
 
 def _default_notify(recipient: str, body: str, idempotency_key: str) -> bool:
+    from lu_machinery.fleet import account_watch
+
     return account_watch._default_notify(recipient, body, idempotency_key)
 
 
@@ -307,6 +307,8 @@ def record_is_permanent_refusal(record: Mapping[str, Any]) -> bool:
 
 
 def _account_watch_enabled(config: Mapping[str, Any] | None) -> bool:
+    from lu_machinery.api import subscriptions
+
     cfg = subscriptions.pace_config_or_none() if config is None else config
     if not isinstance(cfg, Mapping):
         return False
@@ -329,6 +331,7 @@ def validate_hand_in(
 ) -> tuple[str, datetime, int]:
     """Validate prepared-work parameters at hand-in before creating any file."""
     from lu_machinery.dispatcher.checks import check_worklist_job
+    from lu_machinery.fleet import account_watch
 
     if not _account_watch_enabled(config):
         raise ValueError("prepared_work_disabled: account_watch.enabled is false or unreadable in pool_pace.yaml")
@@ -530,6 +533,9 @@ def pool_expiring_budget(
          ``reserved_for_reviews`` pool only while no other account of its kind is usable.
       3. 20-minute stop window, 5-hour session < 85%, in-flight + just-released coverage subtraction, and reset fit.
     """
+    from lu_machinery.api import subscriptions
+    from lu_machinery.fleet import account_watch
+
     if pool_id not in account_watch.POOL_ACCOUNT_FLAGS:
         return None
     if row.get("stale") is True or row.get("status") != "cool" or row.get("conserve") is True:
@@ -627,6 +633,8 @@ def pool_expiring_budget(
 
 def _job_fits_pool(item: Mapping[str, Any], pool_budget: Mapping[str, Any]) -> float | None:
     """Return estimated weekly-percent use if ``item`` fits ``pool_budget`` before reset, else None."""
+    from lu_machinery.fleet import account_watch
+
     duration = int(item["max_duration_s"])
     if duration >= float(pool_budget["max_job_s"]):
         return None
@@ -640,6 +648,8 @@ def _job_fits_pool(item: Mapping[str, Any], pool_budget: Mapping[str, Any]) -> f
 
 def _launch_argv(item: Mapping[str, Any], pool_id: str) -> list[str]:
     """Build the clean dispatch argv for one released prepared job (no saved caller environment)."""
+    from lu_machinery.fleet import account_watch
+
     flag, account_label = account_watch.POOL_ACCOUNT_FLAGS[pool_id]
     if account_label in account_watch._API_KEY_LABELS:
         raise ValueError(f"api_key_label_refused: {account_label}")
@@ -964,6 +974,8 @@ def _collect_live_releases_locked(
     - ``observed_prepared_count`` counts running prepared tasks already reflected in snapshot
       ``in_flight`` so ``unmeasured_in_flight`` does not double-charge them when ``burn_now == 0``.
     """
+    from lu_machinery.fleet import account_watch
+
     released_count: dict[str, int] = {}
     released_pct: dict[str, float] = {}
     observed_prepared: dict[str, int] = {}
@@ -1051,7 +1063,9 @@ def sweep(
     just-released jobs across consecutive and concurrent sweeps instead of using 1-per-pool or
     2-per-tick caps.
     """
+    from lu_machinery.api import subscriptions
     from lu_machinery.dispatcher import checks
+    from lu_machinery.fleet import account_watch
 
     clock = now_fn or (lambda: datetime.now(UTC))
     notify = notify_fn or _default_notify
@@ -1205,6 +1219,8 @@ def waiter_should_continue(
     prepared_file = ticket.get("prepared_file")
     if not isinstance(prepared_file, str):
         return True
+    from lu_machinery.api import subscriptions
+
     clock = (now or datetime.now(UTC)).astimezone(UTC)
     notify = notify_fn or _default_notify
     cfg = subscriptions.pace_config_or_none() if config is None else config
