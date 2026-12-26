@@ -1177,15 +1177,19 @@ def test_artifact_refusals_do_not_lose_the_rule_or_expose_paths(tmp_path, monkey
     else:
         root.mkdir()
     leaf = root / "private-name"
-    if rule == "file_count":
-        for i in range(129):
-            (root / str(i)).touch()
-    elif rule == "directory_count":
-        for i in range(257):
-            (root / str(i)).mkdir()
-    elif rule == "omission_count":
-        for i in range(385):
-            (root / f"bad:{i}").touch()
+    limits = {"file_count": 2048, "directory_count": 1024, "omission_count": 3072}
+    if rule in limits:
+        def add_entry(i):
+            if rule == "directory_count":
+                (root / str(i)).mkdir()
+            else:
+                (root / (f"bad:{i}" if rule == "omission_count" else str(i))).touch()
+
+        for i in range(limits[rule]):
+            add_entry(i)
+        # The old input limits refused even a tree at the supported artifact boundary.
+        pl._staged_files(root, 0, artifacts=True, omitted={})
+        add_entry(limits[rule])
     elif rule == "byte_budget":
         with leaf.open("wb") as stream:
             stream.truncate(512 * 1024 * 1024 + 1)

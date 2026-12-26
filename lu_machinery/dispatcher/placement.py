@@ -80,6 +80,9 @@ AUDIT_BLOB = "change-audit"
 SOURCES_BLOB = "sources-capture"
 DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
+MAX_ARTIFACT_FILES = 2048  # not-a-parameter: shared wire limit for numbered artifact blobs
+_MAX_ARTIFACT_DIRS = 1024  # not-a-parameter: shared tree limit for peer export and main validation
+_MAX_ARTIFACT_OMISSIONS = MAX_ARTIFACT_FILES + _MAX_ARTIFACT_DIRS
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
 # On-demand recovery metadata and bundle for a non-done placed write run (#3492).
@@ -153,18 +156,20 @@ class PlacementSettings:
     import_budget_bytes: int = 512 * 1024 * 1024
     import_free_floor_bytes: int = 1024 * 1024 * 1024
     parser_input_bytes: int = 64 * 1024 * 1024
-    max_result_files: int = 256
+    max_result_files: int = MAX_ARTIFACT_FILES + 32  # manifest, parser inputs, receipt and other launch outputs
     import_seconds: float = 600.0
     unreachable_grace_s: float = 120.0
     # Between two checks of a running launch: each check starts a process on the server that answers it (#3233).
     retry_interval_s: float = 15.0  # not-a-parameter: a documented default; the placement settings file sets it
     stop_check_interval_s: float = 1.0  # between two checks once a stop or a cancel is under way
-    seal_max_bytes: int = 256 * 1024
-    control_doc_bytes: int = 1024 * 1024  # each receipt, artifact manifest or deferred delivery before decode
+    seal_max_bytes: int = 1024 * 1024
+    control_doc_bytes: int = 1024 * 1024  # each receipt, audit, recovery manifest or deferred delivery before decode
     # ssh asks a silent server for a sign of life after each interval and ends the call once this many stay unanswered:
     # with these defaults about a minute after the server disappeared. A live server answers however long a call takes.
     ssh_alive_interval_s: int = 15
     ssh_alive_count_max: int = 3
+    # Each 3072-byte path can double in JSON (quotes), plus row metadata and up to 3072 omission digests.
+    artifact_manifest_bytes: int = 13 * 1024 * 1024
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | None) -> PlacementSettings:
@@ -628,6 +633,8 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
     """Anchor every read to open directories. Only quiet artifact collection may omit individual entries."""
     files: dict[str, bytes] = {}
     directories = 0
+    max_files = MAX_ARTIFACT_FILES if artifacts else MAX_STAGED_FILES
+    max_dirs = _MAX_ARTIFACT_DIRS if artifacts else _MAX_STAGED_DIRS
 
     def refusal(rule: str, detail: str = "cannot verify the .inputs directory on main") -> PlacementError:
         if artifacts:
@@ -638,7 +645,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
         if omitted is None:
             detail = "invalid .inputs path" if rule in {"unsafe_name", "depth"} else "unsafe or unreadable .inputs file"
             raise refusal(rule, detail)
-        if sum(map(len, omitted.values())) >= MAX_STAGED_FILES + _MAX_STAGED_DIRS:
+        if sum(map(len, omitted.values())) >= _MAX_ARTIFACT_OMISSIONS:
             raise refusal("omission_count")
         omitted.setdefault(rule, []).append(_sha256(os.fsencode(path)))
 
@@ -655,7 +662,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
                     directories += 1
-                    if directories > _MAX_STAGED_DIRS:
+                    if directories > max_dirs:
                         raise refusal("directory_count", ".inputs directory count exceeded")
                     if not info.st_mode & stat.S_IRUSR or (artifacts and not info.st_mode & stat.S_IXUSR):
                         omit(path, "unreadable_directory")
@@ -682,7 +689,7 @@ def _staged_files(root: Path, budget: int, *, artifacts: bool = False,
                 if not info.st_mode & stat.S_IRUSR:
                     omit(path, "unreadable_file")
                     continue
-                if len(files) >= MAX_STAGED_FILES:
+                if len(files) >= max_files:
                     raise refusal("file_count", ".inputs file count exceeded")
                 try:
                     leaf = safe_open_below(fd, entry.name, os.O_RDONLY)
@@ -768,7 +775,7 @@ def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) ->
 
 
 def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> list[str]:
-    if len(manifest) > MAX_STAGED_FILES:
+    if len(manifest) > MAX_ARTIFACT_FILES:
         raise PlacementImportRefused("artifacts_invalid")
     paths = []
     for index, row in enumerate(manifest):
@@ -780,7 +787,7 @@ def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> li
             raise PlacementImportRefused("artifacts_invalid")
         paths.append(path)
     dirs = {str(parent) for path in paths for parent in Path(path).parents if parent != Path(".")}
-    if len(set(paths)) != len(paths) or set(paths) & dirs or len(dirs) > _MAX_STAGED_DIRS:
+    if len(set(paths)) != len(paths) or set(paths) & dirs or len(dirs) > _MAX_ARTIFACT_DIRS:
         raise PlacementImportRefused("artifacts_invalid")
     return paths
 
@@ -788,16 +795,17 @@ def _validate_artifact_rows(files: Mapping[str, Any], manifest: list[Any]) -> li
 def _collection_manifest(raw: bytes) -> tuple[list[Any], dict[str, list[str]]]:
     """Only unsealed collection accepts omissions. Older collectors reject the object and retain the run."""
     doc = _load_json(raw, "artifacts_invalid")
-    if isinstance(doc, list) and doc:
+    if isinstance(doc, list) and 0 < len(doc) <= MAX_ARTIFACT_FILES:
         return doc, {}
-    if not isinstance(doc, dict) or set(doc) != {"files", "omitted"} or not isinstance(doc["files"], list):
+    if (not isinstance(doc, dict) or set(doc) != {"files", "omitted"}
+            or not isinstance(doc["files"], list) or len(doc["files"]) > MAX_ARTIFACT_FILES):
         raise PlacementImportRefused("artifacts_invalid")
     omitted = doc["omitted"]
     if (not isinstance(omitted, dict) or not omitted or not omitted.keys() <= _OMISSION_RULES
             or any(not isinstance(ids, list) or not ids or
                    any(not isinstance(key, str) or not _SHA256.fullmatch(key) for key in ids)
                    for ids in omitted.values())
-            or sum(map(len, omitted.values())) > MAX_STAGED_FILES + _MAX_STAGED_DIRS):
+            or sum(map(len, omitted.values())) > _MAX_ARTIFACT_OMISSIONS):
         raise PlacementImportRefused("artifact_omissions_invalid")
     return doc["files"], omitted
 
@@ -2088,7 +2096,7 @@ class PlacementRun:
         shutil.rmtree(staged, ignore_errors=True)  # a killed collector's leftover
         _mkdir_durable(staged, self.path.parent)
         try:
-            raw = self._get_all(h, n, ARTIFACT_MANIFEST, None, self.settings.control_doc_bytes, deadline,
+            raw = self._get_all(h, n, ARTIFACT_MANIFEST, None, self.settings.artifact_manifest_bytes, deadline,
                                 staged=staged, settled=True)
         except PlacementImportRefused as exc:
             reason = exc.code.rpartition(":")[2]
@@ -2339,7 +2347,9 @@ class PlacementRun:
                 raise PlacementImportRefused("seal_invalid", repr(name))
             if name in (*PARSER_INPUTS, SOURCES_BLOB) and entry["size"] > self.settings.parser_input_bytes:
                 raise PlacementImportRefused("parser_input_too_large", name)
-            if name in (RECEIPT_BLOB, DELIVERY_BLOB, ARTIFACT_MANIFEST, AUDIT_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+            if name == ARTIFACT_MANIFEST and entry["size"] > self.settings.artifact_manifest_bytes:
+                raise PlacementImportRefused("control_doc_too_large", name)
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB, AUDIT_BLOB) and entry["size"] > self.settings.control_doc_bytes:
                 raise PlacementImportRefused("control_doc_too_large", name)
             total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
