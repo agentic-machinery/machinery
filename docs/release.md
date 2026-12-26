@@ -510,6 +510,11 @@ does these steps in order:
    confirmed to have started zero shards (`--product-tests local` forces local;
    `--product-tests github` disables fallback). Each fallback writes one plain
    sentence to `cut.log` and the release Acceptance notes and alerts `claude-cto`.
+   The typed publisher accepts `release-proof.yml` only on the active machinery
+   repository's `main` branch. It requires the machinery and product commits,
+   baseline tag, wheel digest, shard count and proof nonce as six strings.
+   A missing repository selector or a rejected dispatch leaves no usable proof.
+   The automatic mode runs the local tests and the GitHub-only mode stops.
    Nothing is tagged or published before the proof passes: the workflow runs
    only from `refs/heads/main`, checks out protected `main` without passing
    inputs into `actions/checkout`, verifies both `commit_sha` and

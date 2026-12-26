@@ -207,6 +207,7 @@ SCHEMAS = {
 # There is no second copy of that schema. A string input is admitted only when its
 # name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
+_RELEASE_PROOF = "release-proof.yml"
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
 # Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
 _DESIGN_PREVIEW = "design-preview-artifact.yml"
@@ -219,6 +220,7 @@ _NO_INPUT_WORKFLOWS = frozenset({
 })
 WORKFLOWS = frozenset({
     _WORKSPACE_SMOKE,
+    _RELEASE_PROOF,
     "ci.yml",
     "deploy-pages.yml",
     "pytest-slow-nightly.yml",
@@ -349,6 +351,17 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
     if workflow in _NO_INPUT_WORKFLOWS:
         # These fleet workflows live in destination repositories and take no manual inputs.
         return {}
+    if workflow == _RELEASE_PROOF:
+        # Destination-owned string inputs. The caller must pin even the optional shard count.
+        sha = re.compile(r"[0-9a-f]{40}")
+        return {
+            "commit_sha": (sha, True),
+            "baseline_tag": (re.compile(r"v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}"), True),
+            "product_commit": (sha, True),
+            "wheel_sha256": (re.compile(r"[0-9a-f]{64}"), True),
+            "shards": (re.compile(r"[1-9]|1[0-2]"), True),
+            "proof_nonce": (re.compile(r"[0-9a-f]{16,64}"), True),
+        }
     if workflow == _WORKSPACE_SMOKE:
         # Destination-owned contract. Do not admit expected_head in product YAML.
         return {"expected_head": ("sha", True)}
@@ -389,6 +402,8 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
 
 
 def _workflow_input_accepted(kind: object, raw: object) -> bool:
+    if isinstance(kind, re.Pattern):
+        return type(raw) is str and kind.fullmatch(raw) is not None
     if kind == "bool":
         return type(raw) is bool
     if isinstance(kind, tuple) and len(kind) == 2 and kind[0] == "choice" and isinstance(kind[1], tuple):
@@ -6779,7 +6794,10 @@ def publish(
     if verb == "pr-merge" and (refusal := cto_safe_mode.refusal("pr-merge", {**os.environ, **(env or {})})):
         # The CTO seat in safe mode lands nothing; dispatched workers keep landing their own PRs.
         raise gate.PublishBlocked(refusal)
-    if verb == "workflow-run" and fields.get("workflow") == _WORKSPACE_SMOKE and isinstance(fields.get("inputs"), dict):
+    if (
+        verb == "workflow-run" and fields.get("workflow") in (_WORKSPACE_SMOKE, _RELEASE_PROOF)
+        and isinstance(fields.get("inputs"), dict)
+    ):
         fields["inputs"] = dict(fields["inputs"])
     _validate(verb, fields)
     fields = {
@@ -7289,6 +7307,10 @@ def publish(
                 _require_workspace_head(
                     dest, fields["ref"], fields["inputs"]["expected_head"], readiness_runner, cwd, environment,
                 )
+            if fields["workflow"] == _RELEASE_PROOF:
+                row = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(gate._packaged_catalog()))
+                if row is None or row.repo.key != "machinery" or fields["ref"] != "main":
+                    raise gate.PublishBlocked("OPSEC: release proof runs only on main of the machinery repository.")
             if fields["workflow"] == _DESIGN_PREVIEW:
                 # The packaged registry: a profile cannot relabel another repository as KubeDojo.
                 row = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(gate._packaged_catalog()))
@@ -7768,6 +7790,9 @@ def _parse_args(argv):
                 "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
                 "personal-workspace-smoke.yml uses the registered private target's protected default branch.\n"
                 "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository.\n"
+                "release-proof.yml runs only on machinery main. Supply commit_sha and product_commit (40 hex),\n"
+                "wheel_sha256 (64 hex), proof_nonce (16 to 64 hex), baseline_tag (vX.Y.Z), and shards (1 to 12).\n"
+                "All six values must be strings. Use lowercase hex.\n"
                 "design-preview-artifact.yml runs only on main of the KubeDojo repository and takes no inputs."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
@@ -8309,7 +8334,7 @@ def _parse_args(argv):
     if args["verb"] == "workflow-run" and "inputs" in args:
         values = args["inputs"]
         try:
-            if args.get("workflow") == _WORKSPACE_SMOKE:
+            if args.get("workflow") in (_WORKSPACE_SMOKE, _RELEASE_PROOF):
                 if len(values) != 1:
                     parser.error("repeated workflow inputs")
                 args["inputs"] = github_client.loads_strict_json(values[0], max_depth=512)

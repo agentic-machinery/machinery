@@ -1480,8 +1480,8 @@ def run_github_product_tests(
     _require_pattern(baseline_tag, _TAG, "baseline_tag")
     _require_pattern(product_commit, _HEX40, "product_commit")
     _require_pattern(wheel_sha256, _HEX64, "wheel_sha256")
-    if workflow_ref not in ("main", commit_sha):
-        raise ValueError(f"workflow_ref must be 'main' or the released commit {commit_sha}, got {workflow_ref!r}")
+    if workflow_ref != "main":
+        raise ValueError(f"workflow_ref must be 'main', got {workflow_ref!r}")
     effective_shards = max(1, min(int(shards), MAX_SHARDS, max(1, len(expected_files))))
     log = say or (lambda _msg: None)
 
@@ -1533,29 +1533,34 @@ def run_github_product_tests(
     if attached_run is None:
         proof_nonce = _require_pattern(nonce_factory(), _NONCE, "proof_nonce")
         dispatched_at = utc_now()
-        dispatch_argv = [
-            "gh", "workflow", "run", PROOF_WORKFLOW_FILE,
-            "-R", repository,
-            "--ref", workflow_ref,
-            "-f", f"commit_sha={commit_sha}",
-            "-f", f"baseline_tag={baseline_tag}",
-            "-f", f"product_commit={product_commit}",
-            "-f", f"wheel_sha256={wheel_sha256}",
-            "-f", f"shards={effective_shards}",
-            "-f", f"proof_nonce={proof_nonce}",
-        ]
+        from lu_machinery.opsec.prepublish import PublishBlocked
+        from lu_machinery.publish.github import publish
+
         try:
-            dispatched = run_gh(dispatch_argv, _GH_COMMAND_TIMEOUT_S)
+            dispatched = publish(
+                "workflow-run", repo=repository, workflow=PROOF_WORKFLOW_FILE, ref=workflow_ref,
+                inputs={
+                    "commit_sha": commit_sha, "baseline_tag": baseline_tag, "product_commit": product_commit,
+                    "wheel_sha256": wheel_sha256, "shards": str(effective_shards), "proof_nonce": proof_nonce,
+                },
+                runner=None if run_gh is _default_run_gh else lambda argv, **_: run_gh(argv, _GH_COMMAND_TIMEOUT_S),
+                capture_output=True, text=True, timeout=_GH_COMMAND_TIMEOUT_S,
+            )
+        except PublishBlocked:
+            raise GitHubProofFallback(
+                f"publisher refused workflow_dispatch for {PROOF_WORKFLOW_FILE}",
+                reason="dispatch_refused",
+                waited_s=round(max(0.0, monotonic() - started_wall), 1),
+            ) from None
         except (subprocess.SubprocessError, OSError) as exc:
             raise GitHubProofFallback(
-                f"could not dispatch {PROOF_WORKFLOW_FILE} on GitHub ({type(exc).__name__}: {exc})",
+                f"could not dispatch {PROOF_WORKFLOW_FILE} on GitHub ({type(exc).__name__})",
                 reason="dispatch_error",
                 waited_s=round(max(0.0, monotonic() - started_wall), 1),
-            ) from exc
+            ) from None
         if dispatched.returncode != 0:
-            detail = (dispatched.stderr or dispatched.stdout).strip().splitlines()[-1:] or ["unknown error"]
             raise GitHubProofFallback(
-                f"GitHub refused workflow_dispatch for {PROOF_WORKFLOW_FILE} (exit {dispatched.returncode}): {detail[0]}",
+                f"GitHub refused workflow_dispatch for {PROOF_WORKFLOW_FILE} (exit {dispatched.returncode})",
                 reason="dispatch_refused",
                 waited_s=round(max(0.0, monotonic() - started_wall), 1),
             )
