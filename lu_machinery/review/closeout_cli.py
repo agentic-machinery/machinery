@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -191,6 +192,14 @@ BEHAVIOR_PROOF_SCHEMA_VERSION = "behavior-proof.v1"
 
 class CloseoutStateError(RuntimeError):
     """The canonical closeout state is malformed or cannot be read."""
+
+
+class _ReviewerTimeout(BaseException):
+    """Keep the CLI deadline out of the resolver's recoverable read errors."""
+
+
+def _reviewer_timeout(signum: int, frame: object) -> None:
+    raise _ReviewerTimeout
 
 
 def _load_state(state_file: Path) -> dict:
@@ -2194,6 +2203,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  0  a reviewer was selected, or a dual-family quorum was planned\n"
             "  1  fail-closed (unknown author, ambiguous owned path, unknown subject\n"
             "     seat/family, an unreadable default-account file, or no eligible reviewer)\n"
+            "     or local selection timed out after 30 seconds. Check stderr.\n"
             "\n"
             "Related:\n"
             f"  {_RESOLVER_FILE}\n"
@@ -2473,12 +2483,27 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    # Only local CLI selection owns the timer. A placed client has a transport
+    # deadline, and the authority calls main(argv) inside an existing service.
+    timed = argv is None and args.func is _cmd_resolve_reviewer and not os.environ.get("LU_PLACED_WORKTREE")
+    if timed:
+        previous = signal.signal(signal.SIGALRM, _reviewer_timeout)
     try:
+        if timed:
+            signal.alarm(30)  # not-a-parameter: local CLI stall guard, separate from the five-second target
         code: int = args.func(args)
         return code
+    except _ReviewerTimeout:
+        print(json.dumps({"error": "Reviewer selection timed out. Check routing and the model-stats ledgers, then retry."}),
+              file=sys.stderr)
+        return 1
     except CloseoutStateError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
+    finally:
+        if timed:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 if __name__ == "__main__":

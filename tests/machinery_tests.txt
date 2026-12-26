@@ -819,6 +819,7 @@ tests/orchestration/test_imported_rollover_detection.py
 tests/orchestration/test_reaper_regenerable_round3.py
 tests/orchestration/test_thread_handoff_reconcile.py
 tests/review/test_review_capacity_rule.py
+tests/review/test_reviewer_resolver.py
 tests/review/test_peer_reviewer_resolution.py
 tests/test_agent_runtime_env_sanitize.py
 tests/test_ci_recovery.py

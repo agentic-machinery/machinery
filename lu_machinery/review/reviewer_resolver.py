@@ -131,6 +131,8 @@ _REVERSE_LEDGER_CHUNK_BYTES = 64 * 1024  # not-a-parameter: fixed reverse-scan I
 _STATS_ROWS_DIR = "model-stats"
 _STATS_PUBLICATIONS_FILE = "publications.jsonl"
 _STATS_ROWS_FILE = "rows.jsonl"
+_ROW_TASK_ID = re.compile(rb'"task_id"\s*:\s*"([^"\\]*)"')
+_UTC_PUBLICATION_DAY = re.compile(rb'"published_at"\s*:\s*"(\d{4}-\d\d-\d\d)T\d\d:\d\d:\d\dZ"')
 
 
 def _bounded_ledger_lines(stream: BinaryIO) -> Iterator[bytes]:
@@ -303,9 +305,15 @@ def _published_review_rows(
 
         # Each task's in-window publications.
         published: dict[str, list[dict[str, Any]]] = {}
+        first_day = cutoff.astimezone(UTC).date().isoformat().encode("ascii")
         try:
             with os.fdopen(pubs_fd, "rb") as stream:
                 for line in _bounded_ledger_lines(stream):
+                    # Only the top level can carry published_at in a valid publication.
+                    # Leave offsets, escapes and the cutoff day to the exact timestamp check.
+                    day = _UTC_PUBLICATION_DAY.search(line)
+                    if day and day[1] < first_day:
+                        continue
                     try:
                         entry = _load_ledger_line(line)
                     except (ValueError, RecursionError):
@@ -329,16 +337,14 @@ def _published_review_rows(
             return []
 
         latest_rows: dict[str, dict[str, object]] = {}
-        remaining = set(published)
-        tid_pattern = re.compile(b"|".join(re.escape(tid.encode("ascii")) for tid in remaining))
+        remaining = {tid.encode("ascii") for tid in published}
         try:
             with os.fdopen(rows_fd, "rb") as stream:
                 for line in _bounded_reverse_ledger_lines(stream):
-                    # Fast byte filter: a valid ASCII JSON review row for a remaining task id
-                    # must carry both `"review"` and one of the remaining ASCII task ids.
-                    # Lines containing `\u` escapes bypass the filter so Unicode-escaped JSON
-                    # still goes through the strict parser.
-                    if b"\\u" not in line and (b'"review"' not in line or tid_pattern.search(line) is None):
+                    # Check exact IDs against the set, never search each row for every published ID.
+                    # A nested key can precede the real one. Only Unicode escapes can hide a valid
+                    # task ID or key, so send those lines straight to the strict parser too.
+                    if b"\\u" not in line and remaining.isdisjoint(_ROW_TASK_ID.findall(line)):
                         continue
                     try:
                         row = _load_ledger_line(line)
@@ -349,17 +355,19 @@ def _published_review_rows(
                     tid = row.get("task_id")
                     if (
                         not isinstance(tid, str)
-                        or tid not in remaining
+                        or tid not in published
+                        or tid in latest_rows
                         or not model_stats_rows.valid_task_id(tid)
-                        or not model_stats_rows._well_formed(row, check_sample_visibility=False)
+                        # Exclude non-code/infra rows before validating potentially costly reply samples.
                         or not _persisted_row_shape(row)
+                        or not model_stats_rows._well_formed(row, check_sample_visibility=False)
                     ):
                         continue
                     # Walking EOF -> BOF means the first row for ``tid`` that passes every check
                     # above is the last valid row in the file; stop as soon as all published task
                     # ids are resolved.
                     latest_rows[tid] = row
-                    remaining.remove(tid)
+                    remaining.remove(tid.encode("ascii"))
                     if not remaining:
                         break
         except OSError:
