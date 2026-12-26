@@ -2456,14 +2456,20 @@ def test_live_and_dry_run_share_pretag_steps_and_post_tag_recovery_stays_intact(
         assert release_cut.execute(cut) == 0
         recorded["dry" if dry_run else "live"] = steps
 
-    expected_pretag = [
+    expected_prefix = [
         "preflight", "report_release_milestones", "build", "wheelhouse", "install",
-        "affected_product_tests", "node_provision", "node_refusals", "node_isolation", "resources",
-        "prepare_local_adoption", "consumer_collection",
+        "affected_product_tests", "node_provision",
     ]
-    assert recorded["dry"] == expected_pretag
-    assert recorded["live"][:len(expected_pretag)] == expected_pretag
-    assert recorded["live"][len(expected_pretag):] == [
+    expected_parallel = {"node_refusals", "node_isolation", "resources"}
+    expected_suffix = ["prepare_local_adoption", "consumer_collection"]
+    pretag_len = len(expected_prefix) + len(expected_parallel) + len(expected_suffix)
+    for label in ("dry", "live"):
+        seq = recorded[label]
+        assert seq[:len(expected_prefix)] == expected_prefix
+        assert set(seq[len(expected_prefix):len(expected_prefix) + len(expected_parallel)]) == expected_parallel
+        assert seq[len(expected_prefix) + len(expected_parallel):pretag_len] == expected_suffix
+    assert len(recorded["dry"]) == pretag_len
+    assert recorded["live"][pretag_len:] == [
         "_reset_product_checkout", "publish", "open_adopt_pr", "promote",
         "remove_rebuildable_scratch",
     ]
@@ -3581,10 +3587,28 @@ def test_build_syncs_locked_build_group_from_uv_lock(tmp_path, monkeypatch):
         '  chmod 755 "$4/bin/python"\n'
         "  exit 0\n"
         "fi\n"
+        'if [ "$1 $2 $3 $4" = "-I -m pip download" ]; then\n'
+        f'  if [ -e {shlex.quote(str(fail_pip_marker))} ]; then\n'
+        '    printf "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES\\n" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        '  [ "$#" -eq 14 ]\n'
+        '  [ "$5 $6 $7 $8 $9 ${10} ${11} ${13}" = "--no-cache-dir --disable-pip-version-check --no-input --require-hashes --only-binary=:all: --no-deps --dest --requirement" ]\n'
+        '  grep -Fq "build==1.6.1 --hash=sha256:" "${14}"\n'
+        '  printf "cached-wheel" > "${12}/build-1.6.1-py3-none-any.whl"\n'
+        "  exit 0\n"
+        "fi\n"
         'if [ "$1 $2 $3 $4" = "-I -m pip install" ]; then\n'
         f'  if [ -e {shlex.quote(str(fail_pip_marker))} ]; then\n'
         '    printf "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES\\n" >&2\n'
         "    exit 1\n"
+        "  fi\n"
+        '  if [ "$#" -eq 15 ]; then\n'
+        '    [ "$5 $6 $7 $8 $9 ${11} ${12} ${13} ${14}" = "--no-cache-dir --disable-pip-version-check --no-input --no-index --find-links --require-hashes --only-binary=:all: --no-deps --requirement" ]\n'
+        '    [ -f "${10}/build-1.6.1-py3-none-any.whl" ] || exit 1\n'
+        '    grep -Fq "build==1.6.1 --hash=sha256:" "${15}"\n'
+        f'    printf "pip %s\\n" "${{15}}" >> {shlex.quote(str(build_log))}\n'
+        "    exit 0\n"
         "  fi\n"
         '  [ "$#" -eq 12 ]\n'
         '  [ "$5 $6 $7 $8 $9 ${10} ${11}" = "--no-cache-dir --disable-pip-version-check --no-input --require-hashes --only-binary=:all: --no-deps --requirement" ]\n'
@@ -3617,7 +3641,7 @@ def test_build_syncs_locked_build_group_from_uv_lock(tmp_path, monkeypatch):
             work=work, dry_run=True, machinery_remote=str(bare), product_remote="",
             machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
             host_python=host_python, primary=tmp_path, alert=False, x_agent="claude/claude-opus-5-5",
-            head=head,
+            head=head, pre_cut_state_root=tmp_path / "state",
         )
 
     bin_dir = tmp_path / "bin"
