@@ -47,7 +47,6 @@ import time
 import unicodedata
 from collections import deque
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -4817,32 +4816,11 @@ def rest_read(operation, repo, fields, *, runner=None, env=None, cwd=None, **kwa
         return _rest_read(operation, repo, fields, runner=runner, env=env, cwd=cwd, **kwargs)
 
 
-# GitHub's secondary limits punish bursts: one batch never has more reads than this in flight.
-BATCH_READERS = 10
-
-
-def read_batch(read, items):
-    """``[read(item), ...]`` in order, at most :data:`BATCH_READERS` at once; the first failure drops unsent reads.
-
-    Each read runs in a copy of the caller's context, so its caller budget and time limit still bind.
-    ``read`` opens its own :class:`GitHubClient`: the in-memory cache of one is not shared by threads.
-    """
-    with ThreadPoolExecutor(BATCH_READERS) as pool:
-        futures = [pool.submit(contextvars.copy_context().run, read, item) for item in items]
-        try:
-            for done in as_completed(futures):
-                done.result()
-        except BaseException:
-            pool.shutdown(cancel_futures=True)
-            raise
-        return [future.result() for future in futures]
-
-
 def _rest_read(operation, repo, fields, *, runner=None, env=None, cwd=None, **kwargs):
     client = GitHubClient(env=env, cwd=cwd)
     observed = []
 
-    def get(endpoint, *, paginate=False, optional=False, client=client):
+    def get(endpoint, *, paginate=False, optional=False):
         args = ["gh", "api", "--method", "GET", endpoint]
         if paginate:
             args += ["--paginate"]
@@ -4964,14 +4942,12 @@ def _rest_read(operation, repo, fields, *, runner=None, env=None, cwd=None, **kw
                     raise ValueError("malformed GitHub sub_issues_summary.total")
                 return total
 
-            def connection(number, cursor=None, **options):
+            def connection(number, cursor=None):
                 if cursor is not None:
                     # This client returns complete REST collections. An opaque
                     # GraphQL cursor cannot safely be reinterpreted as a page.
                     raise ValueError("obsolete GitHub pagination cursor")
-                rows = get(root + f"/issues/{number}/sub_issues?per_page=100", paginate=True, **options)
-                if rows is None and options.get("optional"):
-                    return None
+                rows = get(root + f"/issues/{number}/sub_issues?per_page=100", paginate=True)
                 if not isinstance(rows, list):
                     raise ValueError("malformed GitHub sub_issues list")
                 nodes = []
@@ -4988,31 +4964,21 @@ def _rest_read(operation, repo, fields, *, runner=None, env=None, cwd=None, **kw
                 return {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}
 
             if operation == "subissue-batch":
-
-                def read_parent(item):
-                    number, cursor = item
-                    client = GitHubClient(env=env, cwd=cwd)
-                    issue = {}
+                issues = {}
+                for number, cursor in fields["cursors"].items():
+                    parent = get(root + f"/issues/{number}", optional=True)
+                    if parent is None:
+                        issues[f"i{number}"] = None
+                        continue
+                    if not isinstance(parent, dict):
+                        raise ValueError("malformed GitHub issue row")
+                    issue = {"subIssues": connection(number, cursor)}
                     if number in fields["body_roots"] and cursor is None:
-                        parent = get(root + f"/issues/{number}", optional=True, client=client)
-                        if parent is None:
-                            return None
-                        if not isinstance(parent, dict):
-                            raise ValueError("malformed GitHub issue row")
                         body = parent.get("body")
                         if body is not None and not isinstance(body, str):
                             raise ValueError("malformed GitHub issue body")
                         issue["body"] = body
-                    issue["subIssues"] = connection(number, cursor, optional=True, client=client)
-                    if issue["subIssues"] is None:
-                        # Only a missing issue is absent. An existing one whose children did not answer is unread.
-                        if get(root + f"/issues/{number}", optional=True, client=client) is not None:
-                            raise RuntimeError("GitHub REST read failed")
-                        return None
-                    return issue
-
-                cursors = fields["cursors"]
-                issues = dict(zip((f"i{n}" for n in cursors), read_batch(read_parent, cursors.items()), strict=True))
+                    issues[f"i{number}"] = issue
                 value = {"data": {"repository": issues}}
             else:
                 number = fields["number"]

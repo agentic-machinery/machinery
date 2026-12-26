@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import fcntl
 import json
 import math
@@ -40,8 +41,10 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Collection
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -49,7 +52,7 @@ import yaml
 
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth, profile
-from lu_machinery.common.github_client import read_batch
+from lu_machinery.common.github_client import CallerBudget, active_caller_budget, caller_budget_scope
 from lu_machinery.common.repo_root import github_slug, machinery_path, product_root, state_root
 from lu_machinery.opsec.prepublish import publication_cli
 from lu_machinery.orchestration import fleet_repos
@@ -1088,6 +1091,21 @@ def fetch_open_issues(repo_root: Path | None = None, *, repo_slug: str | None = 
     return _validate_open_issue_rows(_gh_json(args, cwd=repo_root))
 
 
+# GitHub's secondary limits punish bursts: the audit never has more reads than this in flight.
+_READERS = 10  # not-a-parameter: a fixed safety limit of this program, the same on every host
+
+
+def _read_together(read: Callable, items: Collection) -> list:
+    """``[read(item), ...]`` in order, at most ``_READERS`` at once.
+
+    Each read runs in a copy of the caller's context, so the caller's time limit and budget still bind.
+    Without a budget the reads share one: it counts calls in flight, so together they keep the landing reserve.
+    """
+    with caller_budget_scope(active_caller_budget() or CallerBudget()), ThreadPoolExecutor(_READERS) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, read, item) for item in items]
+        return [future.result() for future in futures]
+
+
 def fetch_issue_states(
     numbers: set[int],
     repo_root: Path | None = None,
@@ -1120,7 +1138,7 @@ def fetch_issue_states(
         return None
 
     unknown = sorted(numbers - known_open)
-    read = dict(zip(unknown, read_batch(read_state, unknown), strict=True))
+    read = dict(zip(unknown, _read_together(read_state, unknown), strict=True))
     states.update((number, state) for number, state in read.items() if state is not None)
     return states, {number for number, state in read.items() if state is None}
 
@@ -1204,6 +1222,15 @@ class _RetryBudget:
 
     def __init__(self, limit: int = _MAX_SINGLE_RETRIES_PER_AUDIT) -> None:
         self.remaining = limit
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        """Spend one retry; false once none is left. Several readers share one budget."""
+        with self._lock:
+            if self.remaining <= 0:
+                return False
+            self.remaining -= 1
+            return True
 
 
 def _is_nonneg_int(value: object) -> bool:
@@ -1435,10 +1462,9 @@ def _fetch_subissue_batch(
             return {number: INCOMPLETE_NODE for number in cursors}
         pages: dict[int, dict | _IncompleteNode | None] = {}
         for number, cursor in cursors.items():
-            if retry_budget.remaining <= 0:
+            if not retry_budget.take():
                 pages[number] = INCOMPLETE_NODE
                 continue
-            retry_budget.remaining -= 1
             pages.update(
                 _fetch_subissue_batch(
                     {number: cursor},
@@ -1477,10 +1503,9 @@ def _fetch_subissue_batch(
             return {number: INCOMPLETE_NODE for number in cursors}
         pages = {}
         for number, cursor in cursors.items():
-            if retry_budget.remaining <= 0:
+            if not retry_budget.take():
                 pages[number] = INCOMPLETE_NODE
                 continue
-            retry_budget.remaining -= 1
             pages.update(
                 _fetch_subissue_batch(
                     {number: cursor},
@@ -1659,15 +1684,20 @@ def fetch_tree_membership(
 ) -> dict[int, tuple[set[int], set[int]]]:
     target = repo_slug if repo_slug is not None else "/".join(_repo_owner_name(repo_root))
     retry_budget = _RetryBudget()
+
+    def fetch_group(cursors: dict[int, str | None]) -> dict[int, dict | _IncompleteNode | None]:
+        return _fetch_subissue_batch(cursors, repo_root, roots, retry_budget, repo_slug=repo_slug)
+
+    def fetch_batch(cursors: dict[int, str | None]) -> dict[int, dict | _IncompleteNode | None]:
+        # Groups of two or three: a failed group is retried parent by parent, a failed single parent is not.
+        items = list(cursors.items())
+        count = max(1, len(items) // 2)
+        groups = _read_together(fetch_group, [dict(items[start::count]) for start in range(count)])
+        return {number: page for pages in groups for number, page in pages.items()}
+
     return _tree_membership(
         roots,
-        lambda batch: _fetch_subissue_batch(
-            batch,
-            repo_root,
-            roots,
-            retry_budget,
-            repo_slug=repo_slug,
-        ),
+        fetch_batch,
         warnings,
         repo_slug=target,
     )
