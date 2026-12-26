@@ -671,6 +671,17 @@ def _published_by(published: str | None, limit: object) -> bool:
     return moment <= end
 
 
+def predates_requirement(published: str | None, required_since: object) -> bool:
+    moment, since = _parse_utc_ts(published), _parse_utc_ts(required_since)
+    return moment is not None and since is not None and moment.date() < since.date()
+
+
+def required_source_checkers(published: str | None, spec: Mapping[str, Any]) -> int:
+    if _published_by(published, spec.get("one_checker_until")):
+        return 1
+    return int(spec.get("min_checkers", _DEFAULT_MIN_CHECKERS))
+
+
 def _page_changed_after_proof(
     page_commit: Mapping[str, Any] | None,
     proof_commit: Mapping[str, Any] | None,
@@ -1678,8 +1689,7 @@ def _evaluate_source_check(
     points.sort(key=lambda item: (0 if item["disposition"] == "open" else 1))
     bounded_points = points[:_MAX_POINTS_PER_STEP]
 
-    min_checkers = int(proof_cfg.get("min_checkers", _DEFAULT_MIN_CHECKERS))
-    required_checkers = 1 if _published_by(published_at, proof_cfg.get("one_checker_until")) else min_checkers
+    required_checkers = required_source_checkers(published_at, proof_cfg)
     commit = file_commits.get(rel)
 
     sec_err = _check_required_section(data, proof_cfg)
@@ -3691,6 +3701,71 @@ def _evaluate_places(
     }
 
 
+def _page_versions(root: Path, page: str) -> dict[str, Any] | None:
+    """Only project the public fields of a complete index for this page."""
+    path = _resolve_under(root, f"site/page-versions/{page}/index.json")
+    data = _read_json_file(path) if path and path.is_file() else None
+    if (not isinstance(data, dict) or data.get("schema") != "page-versions.v1"
+            or data.get("page") != page or not isinstance(data.get("kept"), list)):
+        return None
+    entries = []
+    for index, row in enumerate([data.get("selected"), *data["kept"]]):
+        if not isinstance(row, dict):
+            return None
+        version, date, change, digest = (row.get(k) for k in ("version", "date", "change", "sha256"))
+        if (not isinstance(version, str) or not re.fullmatch(r"0\.9|[1-9][0-9]*\.(?:0|[1-9][0-9]*)", version)
+                or not isinstance(date, str) or not _ISO_DATE_RE.fullmatch(date) or not _parse_utc_ts(date)
+                or not isinstance(change, str) or not change.strip() or _has_control_or_bidi(change)
+                or not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest)):
+            return None
+        entry = {"version": version, "date": date, "change": change, "sha256": digest}
+        if index:
+            if row.get("state") not in ("waiting", "former"):
+                return None
+            entry["state"] = row["state"]
+        entries.append(entry)
+    return {"selected": entries[0], "kept": entries[1:]}
+
+
+def _clean_head(root: Path) -> str | None:
+    """A publisher verdict describes the checked tree only."""
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
+            cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = result.stdout.splitlines()
+    if result.returncode or not lines or any(not line.startswith(b"# ") for line in lines):
+        return None
+    match = re.fullmatch(rb"# branch\.oid ([0-9a-f]{40})", lines[0])
+    return match[1].decode() if match else None
+
+
+def _publication(record: Mapping[str, Any], head: str | None) -> dict[str, Any]:
+    saved = record.get("publication")
+    if head and isinstance(saved, dict) and saved.get("head") == head and isinstance(saved.get("steps"), dict):
+        try:
+            result = page_history.publication_result(head, saved["steps"].items())
+            if result == saved:
+                return result
+        except ValueError:
+            pass
+    return {"steps": {}, "verdict": "unknown"}
+
+
+def _release(versions: dict[str, Any] | None, checked: Mapping[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """An edition number is not evidence that the publisher accepted this revision."""
+    missing = [step["id"] for step in steps if step["status"] != "done"]
+    missing.extend(sid for sid, state in checked["steps"].items() if state != "proved" and sid not in missing)
+    return {
+        "verdict": checked["verdict"], "missing": missing,
+        "ready": bool(steps and not missing and checked["verdict"] == "proved"
+                      and versions and versions["selected"]["version"] != "0.9"),
+    }
+
+
 def collect_page_life_snapshot(
     ctx: MonitorContext,
     *,
@@ -3718,6 +3793,7 @@ def collect_page_life_snapshot(
         }
 
     prefixes = _workflow_git_prefixes(workflows)
+    head = _clean_head(root)
     earliest_commits: dict[str, dict[str, Any]] = {}
     git_ok, file_commits, file_prs = collect_git_file_index(root, prefixes, out_earliest_commit=earliest_commits)
     try:
@@ -3936,7 +4012,7 @@ def collect_page_life_snapshot(
             announcement = _parse_utc_ts(published_at) if published else None
             before_rule = {
                 s["id"] for s in wf["steps"]
-                if announcement and (since := _parse_utc_ts(s["required_since"])) and announcement < since
+                if announcement and predates_requirement(published_at, s["required_since"])
             }
             if published_at is None and page_commit is not None:
                 published_at = page_commit.get("date")
@@ -4042,6 +4118,14 @@ def collect_page_life_snapshot(
                         task, match_kind=task["match_kind"], matched_by=task["matched_by"], prompt_private=prompt_private))
             histories[page_key] = _load_history(ctx.roots.batch_state_dir, page_key)
             record = histories[page_key][0]
+            public_key = _public_page(wf, slug)
+            versions = _page_versions(root, public_key)
+            # The publisher keys a life by bio/slug and a history lesson by hist/slug.
+            gate_record = record if public_key == page_key else _load_history(ctx.roots.batch_state_dir, public_key)[0]
+            checked = _publication(gate_record, head)
+            # The A1 plan calls the publisher's final Ukrainian head review "review_of_record".
+            if "review_of_record" in missing_by_step and "ukrainian_review" in checked["steps"]:
+                checked["steps"]["review_of_record"] = checked["steps"].pop("ukrainian_review")
             public_tasks = _with_recorded(public_tasks, _recorded_tasks(record), ("task_id", "run_nonce"))
             reading = next((t for t in public_tasks if t["match_kind"] == "teacher_reading"
                             and t["task_id"] == reading_id and t.get("status") == "done"), None)
@@ -4194,6 +4278,11 @@ def collect_page_life_snapshot(
 
             for idx, (step, ev) in enumerate(zip(steps, raw_evals, strict=True)):
                 sid = step["id"]
+                gate = checked["steps"].get(sid)
+                if gate is not None:
+                    ev.update(proved=gate == "proved", has_record=True, unknown=gate == "unknown",
+                              reason=None if gate == "proved" else f"publication_{gate}",
+                              explanation=f"Publication check: {gate}.")
                 proved = bool(ev.get("proved"))
                 has_record = bool(ev.get("has_record", False))
                 # Compare historical evidence against the steps in force at publication.
@@ -4281,9 +4370,19 @@ def collect_page_life_snapshot(
                     )
 
                 explanation: str | None = ev.get("explanation") if isinstance(ev.get("explanation"), str) else None
-                if ev.get("unknown"):
+                reason: str | None
+                if gate == "proved":
+                    status = "done"
+                    reason = None
+                    done_count += 1
+                elif gate == "missing":
+                    status = "does not count"
+                    reason = "publication_missing"
+                    invalid_steps.append(sid)
+                    missing_by_step[sid] += 1
+                elif ev.get("unknown"):
                     status = "unknown"
-                    reason: str | None = ev["reason"]
+                    reason = ev["reason"]
                     explanation = f"The reader cannot verify this step ({reason})."
                     invalid_steps.append(sid)
                     missing_by_step[sid] += 1
@@ -4656,7 +4755,9 @@ def collect_page_life_snapshot(
                 "title": title,
                 "url": url,
                 "published": published,
-                "published_at": published_at if announcement and places["public_site"]["state"] == "public" else None,
+                "published_at": published_at if announcement and places["public_site"]["public"] else None,
+                "versions": versions,
+                "release": _release(versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],
                 "workflow_sha256": wf_sha256,
                 "workflow_version": wf_version or wf_sha256[:12],
@@ -4820,6 +4921,8 @@ def project_list_response(
             "url": page.get("url"),
             "published": page.get("published"),
             "published_at": page.get("published_at"),
+            "versions": page.get("versions"),
+            "release": page.get("release"),
             "plan_status": page.get("plan_status"),
             "places": page.get("places"),
             "summary": summary_obj,
@@ -4922,7 +5025,7 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
             )} if action else None,
             "steps": [
                 {"id": step["id"], "title": step["title"], "status": step["status"],
-                 **({key: step[key] for key in ("reason", "explanation", "difference")}
+                 **({key: step[key] for key in ("reason", "explanation", "difference", "when")}
                     if step["id"] == action.get("step_id") else {})}
                 for step in page["steps"]
             ],
@@ -4931,7 +5034,7 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
         if index == len(states):
             states.append(state)
         pages.append({"kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index,
-                      "published_at": page["published_at"]})
+                      "published_at": page["published_at"], "versions": page["versions"], "release": page["release"]})
     result.update(pages=pages, row_states=states)
     result["kinds"] = [
         {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step")},
