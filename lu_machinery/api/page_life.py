@@ -2722,7 +2722,9 @@ def _update_histories(
         if (label := task.get("page")) and label not in pages and str(task.get("status")) in settled:
             rows.setdefault(label, {}).setdefault("tasks", []).append(
                 page_history.task_row(task, match_kind="page_label", matched_by=label))
-    pages_of_task: dict[str, set[str]] = {}
+    # A message to a prompt run keeps no text, so a run that is still going has to be known here as well.
+    pages_of_task: dict[str, set[str]] = {
+        task["task_id"]: {task["page"]} for task in all_tasks if str(task.get("page")).startswith(page_history.PROMPT_KIND)}
     for task in private_tasks:
         name = task["page"].strip()
         pages_of_task.setdefault(task["task_id"], set()).add(name)

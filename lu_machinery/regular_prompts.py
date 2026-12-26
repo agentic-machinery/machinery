@@ -36,6 +36,10 @@ PROMPT_FIELDS = frozenset(("id", "name", "what", "issue", "rhythm", "when", "eve
                            "not_with", "after", "again", "agreed", "runs", "no_pull_request"))
 RUN_FIELDS = frozenset(("run", "day", "tasks", "models", "status", "short", "text", "text_share", "agents", "findings", "worth",
                         "worth_words", "title", "project", "private", "lang", "verdict", "link", "written_at"))
+# Words are a whole report: they replace all that was written about the result of the run before.
+_WORDS = ("short", "text", "title")
+_RESULT = frozenset((*_WORDS, "status", "text_share", "agents", "findings", "worth", "worth_words", "lang", "verdict", "link"))
+_FINDINGS = frozenset(("reported", "confirmed", "false_alarms", "opened", "merged"))
 _DAY = re.compile(r"\d{4}-\d\d-\d\d")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _TASK = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
@@ -52,9 +56,9 @@ class CalendarError(RuntimeError):
         self.code = code
 
 
-def _moment(value: str) -> datetime:
-    moment = datetime.fromisoformat(value)
-    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+def moment(value: str) -> datetime:
+    when = datetime.fromisoformat(value)
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 def _date(value: str) -> date:
@@ -89,7 +93,7 @@ def validate(document: Any) -> dict[str, Any]:
         _unique([*ids, "other"], _ID)  # "other" is the place of a listed task without a prompt
         for prompt in document["prompts"]:
             where = prompt["id"]
-            _need(prompt.keys() <= PROMPT_FIELDS, "a field nobody knows")
+            _need(prompt.keys() <= PROMPT_FIELDS and isinstance(prompt.get("issue") or 0, int), "a field nobody knows, or issue")
             _typed(prompt, ("name", "rhythm", "what", "next", "next_words", "order"), ("not_with", "after", "families", "start"))
             _need(bool(prompt["name"] and prompt["rhythm"]) and prompt["when"] in {"date", "reason", "hand", "stopped"}, "name, rhythm or when")
             _need({*prompt.get("not_with", ()), *prompt.get("after", ())} <= set(ids), "a rule names an unknown prompt")
@@ -103,10 +107,14 @@ def validate(document: Any) -> dict[str, Any]:
                 _need(set(prompt["families"]) <= set(document["models"]), "families")
             _unique([run["run"] for run in prompt.get("runs", ())], _TASK)
             for run in prompt.get("runs", ()):
-                _need(run.keys() <= RUN_FIELDS, "a field nobody knows")
-                _typed(run, ("status", "short", "text", "title", "project", "verdict", "link"), ("tasks", "models"))
+                _need(run.keys() <= RUN_FIELDS and type(run.get("private", False)) is bool, "a field nobody knows, or private")
+                _need(isinstance(run.get("agents") or 0, int) and all(
+                    name in _FINDINGS and isinstance(count or 0, int) for name, count in (run.get("findings") or {}).items()), "agents or findings")
+                _typed(run, ("status", "short", "text", "text_share", "worth_words", "title", "project", "lang", "verdict", "link"),
+                       ("tasks", "models"))
                 _date(run["day"])
-                _moment(run.get("written_at") or run["day"])
+                moment(run.get("written_at") or run["day"])
+                _need(run.get("status") in (None, "finished", "did_not_finish"), "status")
                 _need(run.get("worth") in {None, "high", "medium", "low", "none"}, "worth")
                 _unique(run.get("tasks", []), _TASK)
         where = "after"  # prompts that wait for each other in a circle would never start; CycleError is a ValueError
@@ -115,7 +123,7 @@ def validate(document: Any) -> dict[str, Any]:
         _unique([entry["task"] for entry in document["list"]], _TASK)
         for entry in document["list"]:
             _typed(entry, (), ("args",))
-            _moment(entry["not_before"])
+            moment(entry["not_before"])
             _need(entry["prompt"] in {None, *ids} and bool(entry["run"] and entry["args"]), "prompt, run or args")
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
         raise CalendarError("calendar_damaged", f"{where}: {type(exc).__name__} {exc}") from exc
@@ -171,11 +179,13 @@ def change(batch_state: Path, prompt_id: str, values: Mapping[str, Any], *, why:
             row = next((item for item in runs if item["run"] == run), None)
             if row is None:
                 runs.append(row := {"run": run, "day": run if _DAY.fullmatch(run) else now.date().isoformat()})
-            row.update(values)
-            if not (words := {name for name in ("short", "text") if str(row.get(name) or "").strip()}):  # only words are a result
-                row.pop("written_at", None)
-            elif words & values.keys():
+            if any(str(values.get(name) or "").strip() for name in _WORDS):
+                for name in _RESULT:
+                    row.pop(name, None)
                 row["written_at"] = now.isoformat(timespec="seconds")
+            row.update(values)
+            if not any(str(row.get(name) or "").strip() for name in _WORDS):  # only words are a result
+                row.pop("written_at", None)
         data = json.dumps(document, ensure_ascii=False, indent=1) + "\n"
         _checked(data.encode())  # what no reader could use is never written
         _write(batch_state / DIR_NAME / "calendar.json", data)
@@ -277,15 +287,15 @@ def due(document: Mapping[str, Any], found: Mapping[str, Mapping[str, Mapping[st
     """What should have started by now and has not, the list first; ``blocked`` says what holds an entry back."""
     prompts = {prompt["id"]: prompt for prompt in document["prompts"]}
     live = {name for name, rows in found.items() if any(is_live(row) for row in rows.values())}
-    open_: list[dict[str, Any]] = [{**entry, "since": _moment(entry["not_before"])} for entry in document["list"]
-                                   if _moment(entry["not_before"]) <= now]
+    open_: list[dict[str, Any]] = [{**entry, "since": moment(entry["not_before"])} for entry in document["list"]
+                                   if moment(entry["not_before"]) <= now]
     for prompt in document["prompts"]:
         if prompt["when"] == "date":
             ran = max((row["run"] for row in found.get(prompt["id"], {}).values() if _DAY.fullmatch(row["run"])), default="")
             day, _, since = dates(prompt, now.date(), ran)
             if day and since:  # only the newest date runs, but it is late since the first one that was missed
                 open_.append({"task": task_name(prompt, day), "prompt": prompt["id"], "run": day.isoformat(),
-                              "since": _moment(since.isoformat()), "args": None})
+                              "since": moment(since.isoformat()), "args": None})
     waiting = [entry for entry in open_ if entry["task"] not in found.get(entry["prompt"] or "other", {})]
     for entry in waiting:
         prompt = prompts.get(entry["prompt"], {"id": "other"})
@@ -352,7 +362,7 @@ def starter(batch_state: Path) -> tuple[datetime | None, dict[str, str]]:
     """When the starter last looked, and why it holds each run; empty when that cannot be read."""
     try:
         state = _parse((batch_state / DIR_NAME / "starter.json").read_bytes())
-        return _moment(state["at"]), dict(state["waiting"])
+        return moment(state["at"]), dict(state["waiting"])
     except (OSError, ValueError, RecursionError, LookupError, TypeError, AttributeError):
         return None, {}
 
@@ -375,13 +385,13 @@ def problems(batch_state: Path, now: datetime) -> dict[str, str]:
     if waiting and (seen is None or now - seen > STARTER_SILENT) and now - min(e["since"] for e in waiting) > STARTER_SILENT:
         late["starter"] = "starter_silent"
     for name, prompt in prompts.items():
-        written = {run["run"]: _moment(run["written_at"]) for run in prompt.get("runs", ()) if run.get("written_at")}
+        written = {run["run"]: moment(run["written_at"]) for run in prompt.get("runs", ()) if run.get("written_at")}
         rows = [(row["run"], "" if is_live(row) else str(row.get("finished_at") or row.get("started_at") or "2000-01-01"))
                 for row in found.get(name, {}).values()]
         for run in dict(rows):
             ends = [end for one, end in rows if one == run]
             # A later try of the same run makes an earlier note old.
-            if all(ends) and now - (end := _moment(max(ends))) > RESULT_MISSING and (run not in written or written[run] < end):
+            if all(ends) and now - (end := moment(max(ends))) > RESULT_MISSING and (run not in written or written[run] < end):
                 late.setdefault(name, "result_missing")
     return late
 

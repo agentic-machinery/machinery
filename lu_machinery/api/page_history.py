@@ -28,7 +28,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -39,6 +39,10 @@ from lu_machinery.telemetry import emit
 
 SCHEMA_VERSION = "page-history.v1"
 DIR_NAME = "page-history"
+# The runs of a regular prompt (lu_machinery/regular_prompts.py). Their messages can name an open security hole, so
+# a message that belongs to one or names one is kept without its text, for good.
+PROMPT_KIND = "prompt/"
+_BODY_RETRY = timedelta(days=1)  # not-a-parameter: how long a message waits for a body that cannot be read
 LOCK_NAME = ".lock"
 # A settlement never waits longer for the lock; the collector's next refresh adds a row it skipped.
 LOCK_WAIT_S = 5.0  # not-a-parameter: structural bound of one lock wait
@@ -179,6 +183,8 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "pr": pulls[0] if pulls else None,
         "prs": pulls,
         "head_sha": _text(task.get("head_sha"), _SHA),
+        "start_sha": _text(task.get("worktree_start_sha"), _SHA),
+        "allowance": _allowance(task.get("allowance")),
         "owned_paths": task_paths(task),
         "match_kind": match_kind,
         "matched_by": matched_by if isinstance(matched_by, str) else None,
@@ -188,6 +194,15 @@ def task_row(task: Mapping[str, Any], *, match_kind: str, matched_by: object = N
         "result_sha256": _text(task.get("result_sha256"), _SHA),
         "private": private,
     })
+
+
+def _allowance(value: object) -> dict[str, Any] | None:
+    """The weekly allowance of a task's account at its start and end; a side the meter did not tell stays out."""
+    if not isinstance(value, Mapping):
+        return None
+    sides = {side: {"remaining_pct": left, "at": _when(reading.get("at"))} for side in ("start", "finish")
+             if isinstance(reading := value.get(side), Mapping) and (left := _number(reading.get("remaining_pct"))) is not None}
+    return {"pool": _text(value.get("pool"), _LABEL), **sides} if sides else None
 
 
 def verdict_row(verdict: Mapping[str, Any]) -> dict[str, Any]:
@@ -409,6 +424,7 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 parties = [sender, *([recipient] if recipient else recipients.get(message_id, []))]
                 text_hint = inline if inline and any(prefix in inline for prefix in prefixes) else ""
                 links = _links(provenance, text_hint, parties, pages, pages_of_task)
+                about_prompt = any(page.startswith(PROMPT_KIND) for page in links)
                 links = {page: link for page, link in links.items() if message_id not in known.get(page, ())}
                 if not links:
                     continue
@@ -418,14 +434,20 @@ def message_rows(plane_root: Path, *, since: datetime, pages: Collection[str], p
                 }
                 if any(is_private(name) for name in parties):
                     message.update(private=True, text_withheld="private_task")
+                elif about_prompt:
+                    message.update(text_withheld="prompt_run")
                 else:
                     try:
-                        body, whole = store.read_bytes(artifact_id).decode("utf-8", "replace"), True
-                    except (ArtifactStoreError, OSError):  # the body is past its retention: its start is still here
-                        body, whole = inline or "", False
-                    text, withheld = clean_text(body)
+                        body = store.read_bytes(artifact_id).decode("utf-8", "replace")
+                    except (ArtifactStoreError, OSError):  # its start alone cannot tell whether the rest names a prompt
+                        if (sent := message["created_at"]) and datetime.fromisoformat(sent) > datetime.now(UTC) - _BODY_RETRY:
+                            continue  # the next refresh asks again
+                        body = None
+                    names_prompt = body and PROMPT_KIND in body and any(
+                        name[1] + "/" == PROMPT_KIND for name in _PAGE_IN_TEXT.finditer(body))
+                    text, withheld = (None, "not_checked") if body is None else (None, "prompt_run") if names_prompt else clean_text(body)
                     message.update(text=None if text is None else text[:MAX_TEXT_CHARS], text_withheld=withheld,
-                                   text_truncated=not whole or (text is not None and len(text) > MAX_TEXT_CHARS))
+                                   text_truncated=text is not None and len(text) > MAX_TEXT_CHARS)
                 for page, link in links.items():
                     found[page].append(_visible({**message, "match_kind": link}))
     except (ArtifactStoreError, sqlite3.Error, OSError) as exc:

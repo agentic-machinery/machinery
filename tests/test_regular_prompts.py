@@ -179,8 +179,9 @@ def test_a_wrong_or_secret_entry_changes_nothing(root: Path) -> None:
         with pytest.raises(rp.CalendarError) as refused:
             rp.change(root, "walk", values, why="test", now=NIGHT)
         assert refused.value.code == code
-    with pytest.raises(rp.CalendarError, match="nobody knows"):
-        rp.change(root, "walk", {"shrt": "11 mistakes"}, why="test", now=NIGHT, run="2027-01-02")
+    for values in ({"shrt": "11 mistakes"}, {"private": "yes"}, {"status": "failed"}, {"agents": "3"}, {"findings": [1]}, {"findings": {"cto-walk1": 1}}):
+        with pytest.raises(rp.CalendarError):
+            rp.change(root, "walk", values, why="test", now=NIGHT, run="2027-01-02")
     assert (root / rp.DIR_NAME / "calendar.json").read_bytes() == before
 
 
@@ -217,6 +218,9 @@ def test_the_alarm_names_what_is_late_and_is_silent_otherwise(root: Path) -> Non
     _task(root, "prompt-walk-20270102-s2", "done", finished_at=(late + timedelta(hours=1)).isoformat())
     rp.change(root, "walk", {"worth": "low"}, why="no words about the second try", now=late + timedelta(hours=2), run="2027-01-02")
     assert _readings(root, late + timedelta(days=2)) == {"walk": "result_missing"}
+    new = rp.change(root, "walk", {"short": "2 more"}, why="report read", now=late + timedelta(hours=3), run="2027-01-02")
+    run = next(one["runs"][-1] for one in new["prompts"] if one["id"] == "walk")
+    assert (run["short"], "worth" in run) == ("2 more", False)  # nothing of the first report stands beside the second
 
 
 def test_a_run_that_is_still_going_holds_back_the_next_date(root: Path) -> None:

@@ -17,7 +17,8 @@ The coordinator's starter, the alarm and the Monitor read it through `lu_machine
 - The model changes: of `families`, the one that waited longest goes first and the family of the last run is left out.
 - `order` names a file below the same folder. `tick` fills `{{task}}`, `{{run}}` and `{{last_task}}`, adds the line
   `Page: prompt/<id>` (to the orders of the list too) and writes `made/<task>.md`. New words are a new dated file.
-- A run counts as reported when `set` gives it words (`short` or `text`). Names of fields nobody knows are refused.
+- A run counts as reported when `set` gives it words (`short`, `text`, or the `title` of a surprise). Words are a whole report:
+  they replace the result, worth, findings, verdict and link written before. Names of fields nobody knows are refused.
 
 ## Late
 
