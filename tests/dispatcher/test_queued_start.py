@@ -606,3 +606,74 @@ def test_placed_owner_parent_passes_priority_to_local_helper_via_scope_reply(tmp
     )
     with pytest.raises(ValueError, match="relay_scope_invalid"):
         peer_relay.task_scope("main-relay", "placed-owner", include_status=True)
+
+
+def _wait_with_ticks(monkeypatch, on_tick, *args, **kwargs):
+    """``worker.wait`` on a clock that moves only when it sleeps; ``on_tick`` runs with the number of each sleep."""
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=0.0, ticks=0)
+
+    def sleep(seconds):
+        clock.now += seconds
+        clock.ticks += 1
+        on_tick(clock.ticks)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+        return (*worker.wait(*args, **kwargs), clock.ticks)
+
+
+def test_a_wait_reads_only_its_own_ticket_each_tick_and_the_line_at_its_deadline(tmp_path, monkeypatch):
+    """Defect class: each second of a wait on a queued start reads every ticket in the line, or the answer at the
+    deadline shows the place that the start had when the wait began."""
+    from lu_machinery.dispatcher import placement
+
+    _isolated_queue(tmp_path, monkeypatch)
+    for idx in range(4):
+        _queue_submit(f"job-{idx}", brief=f"work-{idx}".encode(), refusal=_capacity_refusal("load"))
+    own = next(ticket for ticket in queue.tickets() if ticket["task_id"] == "job-2")
+    reads, per_tick, read_json = [], [], placement._read_json
+    monkeypatch.setattr(placement, "_read_json", lambda path, *args: reads.append(path.name) or read_json(path, *args))
+
+    def on_tick(number):
+        per_tick.append(list(reads))
+        if number == 2:
+            queue.cancel("job-0")
+        reads.clear()
+
+    shown, code, ticks = _wait_with_ticks(monkeypatch, on_tick, "job-2", own["run_nonce"], timeout=4)
+    assert (code, ticks, shown["status"], shown["position"]) == (124, 4, "queued", 2)
+    assert per_tick[1:] == [[own["file"]]] * 3
+
+
+@pytest.mark.parametrize(("change", "status", "code"), [
+    ("cancelled", "cancelled", 1), ("process gone", "failed", 1), ("started", "done", 0), ("relaunched", "queued", 124),
+])
+def test_a_wait_sees_at_its_next_tick_that_its_start_no_longer_waits(tmp_path, monkeypatch, change, status, code):
+    """Defect class: a wait that looks at one ticket only misses that its start was cancelled, lost its process, got a
+    record or was submitted again under the same id, and goes on showing the old run."""
+    from lu_machinery.dispatcher import store
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    _queue_submit("job", refusal=_capacity_refusal("load"))
+    [ticket] = queue.tickets()
+
+    def on_tick(number):
+        if number != 2:
+            return
+        if change == "cancelled":
+            queue.cancel("job")
+        if change in ("process gone", "relaunched"):
+            queue._save({**ticket, "process_start": "another process"})
+        if change == "relaunched":  # another look settled the lost run, which frees its id
+            assert queue.find("job") is None
+            _queue_submit("job", refusal=_capacity_refusal("load"))
+        if change == "started":  # the ticket is still there: its waiting process removes it a moment later
+            store._write(host.tasks / "job.json", {
+                "schema_version": 2, "task_id": "job", "run_nonce": ticket["run_nonce"], "status": "done", "pid": 1,
+                "agent": "codex", "mode": "workspace-write"}, exclusive=True)
+
+    shown, returned, ticks = _wait_with_ticks(monkeypatch, on_tick, "job", timeout=5)
+    assert (shown["status"], returned, ticks) == (status, code, 5 if change == "relaunched" else 2)
+    assert (shown["run_nonce"] != ticket["run_nonce"]) == (change == "relaunched")
