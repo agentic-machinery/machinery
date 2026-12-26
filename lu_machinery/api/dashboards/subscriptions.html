@@ -169,6 +169,10 @@ function renderLimitRow(item, receivedAt) {
     const amt = item.forecast || "unspent allowance projected";
     const back = comesBackHtml(item);
     forecastHtml = `<span class="${red ? "bad" : "warn"}"><span class="headroom-pill">${red ? "RED" : "AMBER"}</span>${escapeHtml(amt)}</span>${back ? ` · ${back}` : ""}`;
+  } else if (item.category === "fine") {
+    rowCls = "is-fine";
+    forecastCls = "ok";
+    forecastHtml = "Fine";
   } else {
     const parts = [escapeHtml(item.forecast || `Unknown: ${plainReason(item.reason) || "cannot be judged"}`)];
     if (item.window === "credit" && typeof item.balance === "number") parts.push(escapeHtml(`${formatAmount(item.balance, item.unit)} left`));
@@ -221,23 +225,18 @@ function renderLimitsBlock(aiAccounts, receivedAt = Date.now(), covered = null) 
     if (item.window === "credit") return !covered.creditIds.has(item.id);
     return true;
   };
-  const runsOut = (Array.isArray(limits.runs_out) ? limits.runs_out : []).filter(keep);
-  const unspent = (Array.isArray(limits.unspent) ? limits.unspent : []).filter(keep);
-  const fine = (Array.isArray(limits.fine) ? limits.fine : []).filter(keep);
-  const unknownList = (Array.isArray(limits.unknown) ? limits.unknown : []).filter(keep);
-  if (covered && !runsOut.length && !unspent.length && !fine.length && !unknownList.length) return "";
-  const section = (title, items) => items.length
-    ? `<div class="limits-group"><h3>${title}</h3><ul class="limits-list">${items.map(i => renderLimitRow(i, receivedAt)).join("")}</ul></div>` : "";
-  const fineHtml = fine.length
-    ? `<p class="limits-fine"><strong>Fine (${fine.length}):</strong> ${escapeHtml(fine.map(i => { const n = limitName(i); return `${n.account} (${n.kind})`; }).join(", "))}.</p>` : "";
+  // Keep the original ranking for the headline, even when the first row is a different account.
+  const items = [limits.runs_out, limits.unspent, limits.fine, limits.unknown]
+    .flatMap(group => Array.isArray(group) ? group : []).filter(keep)
+    .sort((a, b) => String(limitName(a).account).localeCompare(String(limitName(b).account)));
+  if (covered && !items.length) return "";
   const headline = covered
     ? '<p class="limits-scope">Other limits not listed in the account table above. Forecast and routing come from separate sources.</p>'
     : `<p class="limits-headline">${escapeHtml(limitsHeadline(limits))}</p>`
       + '<p class="limits-scope">Shared fleet allowances (global across all projects). Forecast and routing come from separate sources.</p>';
   return `<div class="limits-lead" id="limits-summary">`
     + headline
-    + section("First to run out", runsOut) + section("Will be left unspent (nearest reset first)", unspent)
-    + fineHtml + section("Cannot be judged", unknownList) + "</div>";
+    + `<ul class="limits-list">${items.map(item => renderLimitRow(item, receivedAt)).join("")}</ul></div>`;
 }
 
 // A provider's unset reset time arrives as the Unix epoch: at or before it, no reset was reported.
@@ -283,7 +282,9 @@ function probeReason(state) {
 function apiRows(budget) {
   const accounts = {...budget.api_accounts};
   if (budget.codex_api_credit) accounts["codex:api"] = budget.codex_api_credit;
-  return Object.entries(accounts).map(([name, row]) => {
+  const nameOf = ([name, row]) => row.source === "dispatch_token_estimate" ? "Codex API" : name;
+  return Object.entries(accounts).sort((a, b) => nameOf(a).localeCompare(nameOf(b))).map(entry => {
+    const name = nameOf(entry), row = entry[1];
     const state = readingState(row.freshness, row.age_s, budget.diagnostics?.stale_threshold_s);
     if (row.source === "dispatch_token_estimate") {
       const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 6});
@@ -298,7 +299,7 @@ function apiRows(budget) {
         row.price_table_date ? `Estimate at ${row.price_table_date} prices` : "Estimate",
         probeReason(row.balance_probe_state),
       ].filter(Boolean).join(" · ");
-      return [text("Codex API"), text(values, state === "fresh" ? "" : "muted"),
+      return [text(name), text(values, state === "fresh" ? "" : "muted"),
         freshnessCell(state, row.age_s),
         text(state === "fresh" && row.status === "near_cap" ? "credit warning" : null, "warn")];
     }
@@ -384,7 +385,8 @@ function consumersHtml(consumers) {
 
 function renderPoolBurn(budget) {
   const pools = budget?.pools || {}, staleAfter = budget?.diagnostics?.stale_threshold_s || 900;
-  const measured = Object.entries(POOL_LABELS).filter(([id]) => pools[id]?.measured_burn);
+  const measured = Object.entries(POOL_LABELS).filter(([id]) => pools[id]?.measured_burn)
+    .sort(([, a], [, b]) => a.localeCompare(b));
   const head = '<div class="limits-group" id="pool-burn"><h3>Burn now, and what causes it</h3>';
   if (!measured.length) {
     return `${head}<p class="muted">Pool burn is unknown: the Monitor has not measured it yet.</p></div>`;
@@ -443,6 +445,7 @@ function renderOwnComputerUsage(model, report) {
     notes.push(`${name} · ${status[computer.availability] ?? "reports unavailable"}.`);
   }
   const rows = Object.entries(accounts ?? {}).filter(([key]) => OWN_ACCOUNT.test(key) && !shown.has(key))
+    .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, totals]) => {
       const [tool, letter] = key.split(":");
       return [text(`${tool === "claude" ? "Claude" : "Codex"} ${letter}`), text(reportedTokenText(totals))];
@@ -475,7 +478,8 @@ function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.
   const facts = subs?.sources?.plan_facts, cache = subs?.sources?.usage_cache;
   if (facts?.reason_code) notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
   if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
-  const rows = (subs?.providers || []).flatMap(p => p.accounts || []);
+  const rows = (subs?.providers || []).flatMap(p => p.accounts || [])
+    .sort((a, b) => String(labelAccount(a.account)).localeCompare(String(labelAccount(b.account))));
   for (const row of rows) {
     if (row.reading?.status === "unknown" && row.reading.reason_code) {
       notes.push(`${labelAccount(row.account)}: ${plainReason(row.reading.reason_code)}.`);

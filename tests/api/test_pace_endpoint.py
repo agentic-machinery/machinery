@@ -1104,7 +1104,7 @@ def test_pace_route_contract_and_snapshot_store_aging(tmp_path, monkeypatch):
 
 
 def test_daily_brief_pace_bars_render_all_statuses_accessibility_and_staleness():
-    """Defect class: daily brief pace bars drop active accounts, fail to cap runs_dry visually at 100%,
+    """Defect class: daily brief pace bars misorder or drop active accounts, fail to cap runs_dry visually at 100%,
     omit non-colour status labels or sign-in flags, fabricate zero for unknown burn, or display stale figures."""
     js_path = machinery_path("api/dashboards/machinery.js")
     index_path = machinery_path("api/dashboards/index.html")
@@ -1253,14 +1253,14 @@ assert.match(out, /⚠ 0% left[\s\S]*free in 40 m/);
 // Sign-in problem flags (with non-colour ⚠ marker)
 assert.match(out, /⚠ SIGNED OUT/);
 assert.match(out, /⚠ signed in/);
-// AC-04: worst account first (signed-out Codex b & 5h-blocked Claude b before too_fast Codex a before too_slow Gemini before unknown)
-assert.ok(out.indexOf("Codex b") < out.indexOf("Codex a"));
-assert.ok(out.indexOf("Claude b") < out.indexOf("Codex a"));
-assert.ok(out.indexOf("Codex a") < out.indexOf("Gemini account a (Gemini)"));
-assert.ok(out.indexOf("Gemini account a (Gemini)") < out.indexOf("Claude a"));
+// AC-04: all account types sort by their displayed name, including renamed AGY pools.
+const names = [...out.matchAll(/class="acct-name"><strong>([^<]+)<\/strong>/g)].map(match => match[1]);
+assert.deepEqual(names, ["Claude a", "Claude b", "Codex a", "Codex b",
+  "Gemini account a (Claude/GPT)", "Gemini account a (Gemini)", "Google AI plan a", "Google AI plan b"]);
 // AC-05: missing reading renders NO READING and never looks like 0% or Ok
-assert.match(out, /⚠ NO READING/);
-assert.doesNotMatch(out, /Claude a[\s\S]*?<\/tr>.*0% left/);
+const missing = out.split("</tr>").find(row => row.includes('data-pool="claude:a"'));
+assert.match(missing, /⚠ NO READING/);
+assert.doesNotMatch(missing, /0% left|On plan/);
 
 // Stale aging hides all live usage/burn/in-flight numbers, weekly resets, and 5-hour figures
 const staleOut = api.renderBriefPace(section, {receivedAt: nowMs, ageHeader: "0"}, nowMs + 1000 * 1000);
