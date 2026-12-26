@@ -286,23 +286,27 @@ function nextText(page) {
   return [what, startText(action)].filter(Boolean).join(" ");
 }
 
+const outsidePlan = page => page.plan_status === "unplanned_public";
+const needsDecision = page => object(page.next_action)?.needs_decision === true;
+const publicOpen = page => isPublic(page) && !isComplete(page);
 const GROUPS = [
-  ["decision", "Waiting for a decision", page => object(page.next_action)?.needs_decision === true],
-  ["public", "Public, but not every step is done", page => isPublic(page) && !isComplete(page)],
+  ["unplanned", "Outside the plan. A decision is still open", outsidePlan],
+  ["decision", "Waiting for a decision", needsDecision],
+  ["public", "Public, but not every step is done", publicOpen],
   ["hidden", "Ready in our files, but not confirmed as public", page => mergedNotPublic(page)],
   ["complete", "Complete", isComplete],
   ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
   ["making", "Being made", () => true],
 ];
-const GROUP_ORDER = ["decision", "public", "hidden", "making", "planned", "complete"];
+const GROUP_ORDER = ["decision", "public", "hidden", "making", "unplanned", "planned", "complete"];
 const groupOf = page => GROUPS.find(([, , test]) => test(page))[0];
 
 const STATES = [
   ["", "All pages", () => true],
-  ["decision", "Waiting for a decision", GROUPS[0][2]],
-  ["open", "Public, but not every step is done", GROUPS[1][2]],
+  ["decision", "Waiting for a decision", needsDecision],
+  ["open", "Public, but not every step is done", publicOpen],
   ["hidden", "Merged, but not confirmed as public", mergedNotPublic],
-  ["unplanned", "Public or meant to be, but not in the plan", page => page.plan_status === "unplanned_public"],
+  ["unplanned", "Public or meant to be, but not in the plan", outsidePlan],
   ["making", "Being made", page => groupOf(page) === "making"],
   ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
   ["older", "Done under an older plan", page => list(page.older_plan_steps).length > 0],
@@ -667,6 +671,12 @@ function render(address, data, reading, opened, failure = null) {
   return notice + body;
 }
 
+// An older Monitor sends the same row fields inline. Expand a compact answer once, before filtering.
+function expandList(data) {
+  if (!Array.isArray(data.row_states)) return data;
+  return {...data, pages: list(data.pages).map(page => ({...data.row_states[page.row_state], ...page}))};
+}
+
 function boot() {
   const address = parseAddress(location.search);
   const isPage = address.view === "page";
@@ -712,6 +722,7 @@ function boot() {
       if (held && panelFreshness(held).state === "fresh" && panelAgeSeconds(held) < panelBoundSeconds(held) / 2) return held;
       held = null;
       const reading = await Machinery.fetchJson(url);
+      if (!isPage) reading.data = expandList(reading.data);
       if (reading.data.availability === "ok") held = reading;
       return reading;
     },

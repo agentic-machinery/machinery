@@ -3250,3 +3250,38 @@ def test_snapshot_collector_preserves_complete_milestone_history_on_upstream_429
     finally:
         collector.close()
         state_helpers.cache_invalidate()
+
+
+def test_scheduled_jobs_are_not_cut_short_by_browser_deadline_or_extended_by_http_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from lu_machinery.api import resilience
+
+    app = FastAPI()
+    app.middleware("http")(resilience.resilience_middleware)
+
+    @app.get("/{path:path}")
+    async def probe() -> dict[str, bool]:
+        return {"ok": True}
+
+    # Observe the deadline the real middleware arms without waiting out a timeout.
+    timeout = asyncio.timeout
+    deadlines = []
+
+    def observe(delay: float | None) -> asyncio.Timeout:
+        deadlines.append(delay)
+        return timeout(delay)
+
+    monkeypatch.setattr(asyncio, "timeout", observe)
+    collector = SnapshotCollector(fixture_context(tmp_path), app=app, include_metrics=False)
+    try:
+        for key in ("state:pages:v1", "telemetry:process-report:trusted", "telemetry:process-report:public"):
+            spec = SNAPSHOT_SPECS_BY_KEY[key]
+            status, _, _ = asyncio.run(collector._execute_spec(spec))
+            assert status == 200 and deadlines[-1] == spec.timeout_s
+            response = TestClient(app).get(spec.request_target, headers={"x-lu-probe": "verify", "x-timeout": "90"})
+            assert response.status_code == 200 and deadlines[-1] == resilience.request_timeout_s()
+    finally:
+        collector.close()

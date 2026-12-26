@@ -2108,7 +2108,7 @@ def build_snapshot_response(
 
         data = _load_json_dict(record.body) or {}
         expired = not record.unavailable and age_s > record.stale_after_s
-        projected = page_life.project_list_response(
+        projected = page_life.project_dashboard_list(
             data,
             kind=pl_list.get("kind"),
             missing=pl_list.get("missing"),
@@ -2116,7 +2116,7 @@ def build_snapshot_response(
             stale=expired,
             stale_after_s=record.stale_after_s,
         )
-        body = json.dumps(projected, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag, force_stale = compute_etag(body), expired
     elif isinstance(pl_detail := (options or {}).get("page_life_detail"), Mapping):
         from lu_machinery.api import page_life  # noqa: PLC0415  # lazy-ok: avoid import cycle

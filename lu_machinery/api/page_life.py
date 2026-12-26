@@ -26,6 +26,7 @@ import subprocess
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_product_root
+from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.orchestration import dispatch_admission
@@ -171,6 +173,8 @@ def _isoformat_z(dt: datetime | None = None) -> str:
 
 
 def _has_control_or_bidi(text: str) -> bool:
+    if text.isascii():
+        return not text.isprintable()
     return any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for ch in text)
 
 
@@ -213,7 +217,8 @@ def _resolve_under(root: Path, rel_path: str) -> Path | None:
     try:
         resolved_root = root.resolve()
         candidate = (resolved_root / clean).resolve()
-        candidate.relative_to(resolved_root)
+        if not candidate.is_relative_to(resolved_root):
+            return None
     except (OSError, ValueError):
         return None
     return candidate
@@ -1346,17 +1351,18 @@ def collect_task_and_verdict_index(
 
     # 2. Enrich from local task store records (owned_paths, prompt_sha256, page label, live tasks).
     tasks_dir = ctx.roots.resolved_tasks_dir
-    if tasks_dir.is_dir():
+    batch = collector_task_batch(tasks_dir)
+    if batch is not None or tasks_dir.is_dir():
+        # The scheduled wave has already read and validated the hot files.
+        # Keep the same newest-first bound as a standalone refresh.
+        files = batch.directories()[tasks_dir].files if batch is not None else None
         try:
+            candidates = files.keys() if files is not None else tasks_dir.iterdir()
             task_files = sorted(
-                (
-                    p
-                    for p in tasks_dir.iterdir()
-                    if p.name.endswith(".json")
-                    and not p.name.startswith(".")
-                    and not p.name.endswith(".archived.json")
-                ),
-                key=lambda p: p.stat().st_mtime if not p.is_symlink() else 0.0,
+                (p for p in candidates if p.name.endswith(".json") and not p.name.startswith(".")
+                 and not p.name.endswith(".archived.json")),
+                key=lambda p: files[p].info.st_mtime if files is not None else (
+                    p.stat().st_mtime if not p.is_symlink() else 0.0),
                 reverse=True,
             )[:_MAX_TASK_FILES]
         except OSError:
@@ -1364,9 +1370,13 @@ def collect_task_and_verdict_index(
 
         seen_live_tids: set[str] = set()
         for path in task_files:
-            if path.is_symlink():
-                continue
-            rec = _read_json_file(path, max_bytes=_MAX_WORKFLOW_BYTES)
+            if files is not None:
+                version = files[path]
+                rec = version.data if version.info.st_size <= _MAX_WORKFLOW_BYTES else None
+            else:
+                if path.is_symlink():
+                    continue
+                rec = _read_json_file(path, max_bytes=_MAX_WORKFLOW_BYTES)
             if not isinstance(rec, dict):
                 continue
             tid = rec.get("task_id")
@@ -2636,7 +2646,14 @@ def _private_party(tasks_dir: Path, public_ids: set[str], repos: Mapping[str, An
             except ValueError:
                 return False  # a seat's name that no task can have
             try:
-                record = store.read(name, missing_ok=True, tasks_root=tasks_dir)
+                if collector_task_batch(tasks_dir) is None:
+                    record = store.read(name, missing_ok=True, tasks_root=tasks_dir)
+                elif (path := store._locate_record(tasks_dir, name)) is not None:
+                    record = read_monitor_task(path, tasks_dir=tasks_dir)
+                    if record is None or record.get("task_id") != name:
+                        return True
+                else:
+                    record = None
                 answers[name] = record is not None and _is_private_task(record, repos)
             except (OSError, ValueError):
                 answers[name] = True
@@ -2699,6 +2716,12 @@ def _update_histories(
         found, messages_reason = {}, exc.code
     except (OSError, RuntimeError, ValueError):  # no message store is configured here
         found, messages_reason = {}, "messages_unreadable"
+    # The same message can be shown on many pages. Recheck each distinct text
+    # (including the portion beyond the preview) against today's rules once per refresh.
+    @cache
+    def withhold(text: str) -> bool:
+        return bool(opsec_scan.scan_text(text))
+
     for key, (record, read_fault) in histories.items():
         fault = read_fault
         new = {**rows.get(key, {}), "fleet_messages": found.get(key, [])}
@@ -2711,10 +2734,12 @@ def _update_histories(
         if fault is not None:
             logging.getLogger(__name__).warning("page history of %s not read or written: %s", key, fault)
         if key in pages:
-            pages[key]["history"] = _shown_history(complete, fault, messages_reason)
+            pages[key]["history"] = _shown_history(complete, fault, messages_reason, withhold)
 
 
-def _shown_history(record: Mapping[str, Any], fault: str | None, messages_reason: str | None) -> dict[str, Any]:
+def _shown_history(
+    record: Mapping[str, Any], fault: str | None, messages_reason: str | None, withhold: Callable[[str], bool],
+) -> dict[str, Any]:
     """The record as the calls show it; its public tasks stand in the page's ``tasks``."""
     messages = record["fleet_messages"]
     shown = []
@@ -2722,7 +2747,7 @@ def _shown_history(record: Mapping[str, Any], fault: str | None, messages_reason
         message = page_history.public_view(row)
         text = message.get("text")
         if isinstance(text, str):
-            if opsec_scan.scan_text(text):  # the scanner may know more now than when the text was stored
+            if withhold(text):
                 message.update(text=None, text_withheld="server_details")
             elif len(text) > _MAX_SHOWN_MESSAGE_CHARS:
                 message.update(text=text[:_MAX_SHOWN_MESSAGE_CHARS], text_truncated=True)
@@ -3669,15 +3694,15 @@ def collect_page_life_snapshot(
 
     prompt_store: dict[str, str] = {}
     prompt_budget = [_MAX_TOTAL_PROMPT_CHARS]
-    input_sha_cache: dict[str, str | None] = {}
     step_prompt_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
 
-    def _get_input_sha256(rel_path: str) -> str | None:
-        if rel_path not in input_sha_cache:
-            target = _resolve_under(root, rel_path)
-            raw = _read_regular_bytes(target, max_bytes=_MAX_JSON_BYTES) if target and target.is_file() else None
-            input_sha_cache[rel_path] = _sha256_bytes(raw) if raw is not None else None
-        return input_sha_cache[rel_path]
+    @cache
+    def _input_state(rel_path: str, directory: bool) -> tuple[bool, str | None]:
+        target = _resolve_under(root, rel_path)
+        if target is None or not (target.is_dir() if directory else target.is_file()):
+            return False, None
+        raw = None if directory else _read_regular_bytes(target, max_bytes=_MAX_JSON_BYTES)
+        return True, _sha256_bytes(raw) if raw is not None else None
 
     def _get_step_prompt_cached(
         prompt_cfg: Mapping[str, Any] | None,
@@ -3706,14 +3731,18 @@ def collect_page_life_snapshot(
         return dict(cached) if cached is not None else None
 
     tasks_by_page_idx: dict[str, list[dict[str, Any]]] = {}
-    tasks_with_paths: list[dict[str, Any]] = []
+    # Match exact files and their directory ancestors once, without trying
+    # every task path against every page. Keep task order for equal timestamps.
+    tasks_by_path: dict[str, list[int]] = {}
     tasks_by_pr_idx: dict[int, list[dict[str, Any]]] = {}
-    for task_item in all_tasks:
+    for index, task_item in enumerate(all_tasks):
         tp = task_item.get("page")
         if isinstance(tp, str) and tp:
             tasks_by_page_idx.setdefault(tp, []).append(task_item)
-        if task_item.get("owned_paths"):
-            tasks_with_paths.append(task_item)
+        for path in task_item.get("owned_paths") or ():
+            tasks_by_path.setdefault(path, []).append(index)
+            for slash in re.finditer("/", path):
+                tasks_by_path.setdefault(path[:slash.end()], []).append(index)
         if task_item.get("repo") in content_repos:
             for pr_val in task_item.get("prs") or []:
                 if isinstance(pr_val, int):
@@ -3855,8 +3884,9 @@ def collect_page_life_snapshot(
                             "subject": commit_info["subject"],
                         })
             # Also include commits of files inside page-specific directories.
+            prefixes_for_page = tuple(page_dir_prefixes)
             for rel_p, commit_info in file_commits.items():
-                if any(rel_p.startswith(pref) for pref in page_dir_prefixes):
+                if rel_p.startswith(prefixes_for_page):
                     dir_pr = commit_info.get("pr_number")
                     if isinstance(dir_pr, int):
                         page_pr_set.add(dir_pr)
@@ -3875,7 +3905,9 @@ def collect_page_life_snapshot(
             for task_bucket in (
                 tasks_by_page_idx.get(page_key, []),
                 *(tasks_by_pr_idx.get(p_num, []) for p_num in page_pr_set),
-                tasks_with_paths,
+                [all_tasks[i] for i in sorted({
+                    i for path in page_exact_paths | page_dir_prefixes for i in tasks_by_path.get(path, ())
+                })],
             ):
                 for cand in task_bucket:
                     run_key = (cand["task_id"], cand.get("run_nonce"))
@@ -4100,11 +4132,7 @@ def collect_page_life_snapshot(
                         }
                     else:
                         lookup_rel = rel_inp[:-1] if is_dir_inp else rel_inp
-                        inp_path = _resolve_under(root, lookup_rel)
-                        exists = bool(
-                            inp_path is not None and (inp_path.is_dir() if is_dir_inp else inp_path.is_file())
-                        )
-                        inp_sha = _get_input_sha256(lookup_rel) if (exists and not is_dir_inp) else None
+                        exists, inp_sha = _input_state(lookup_rel, is_dir_inp)
                         if inp_sha is not None:
                             current_input_hashes[lookup_rel] = inp_sha
                         inp_commit = None if is_dir_inp else file_commits.get(lookup_rel)
@@ -4716,6 +4744,56 @@ def project_list_response(
         "pages": filtered,
         "workflow_errors": list(snapshot.get("workflow_errors") or []),
     }
+
+
+def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[str, Any]:
+    """Share equal row states across pages, leaving each searchable identity inline.
+
+    Both HTTP paths read the same full snapshot (including older v1 files).
+    The seat view still calls project_list_response for its task and gap fields.
+    """
+    result = project_list_response(snapshot, **filters)
+    states: list[dict[str, Any]] = []
+    indexes: dict[str, int] = {}
+    pages = []
+    for page in result["pages"]:
+        places = page["places"] or {}
+        site = places.get("public_site") or {}
+        action = page["next_action"] or {}
+        state = {
+            "kind_title": page["kind_title"],
+            "plan_status": page["plan_status"],
+            "places": {
+                "public_site": {"public": site.get("public"), "state": site.get("state")},
+                "merged_not_public": places.get("merged_not_public"),
+            },
+            "attention_steps": page["attention_steps"],
+            "older_plan_steps": page["older_plan_steps"],
+            "accepted_exception_steps": page["accepted_exception_steps"],
+            "next_action": {key: action.get(key) for key in (
+                "step_id", "needs_decision", "decision_reason", "starts_by_itself", "in_progress",
+            )} if action else None,
+            "steps": [
+                {"id": step["id"], "title": step["title"], "status": step["status"],
+                 **({key: step[key] for key in ("reason", "explanation", "difference")}
+                    if step["id"] == action.get("step_id") else {})}
+                for step in page["steps"]
+            ],
+        }
+        index = indexes.setdefault(json.dumps(state, ensure_ascii=False), len(states))
+        if index == len(states):
+            states.append(state)
+        pages.append({"kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index})
+    result.update(pages=pages, row_states=states)
+    result["kinds"] = [
+        {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step")},
+         "plan_comparison": {key: (kind.get("plan_comparison") or {}).get(key) for key in (
+             "plan_list_available", "planned_total", "planned_without_files", "unplanned_public_count",
+             "merged_not_public_count",
+         )}}
+        for kind in result["kinds"]
+    ]
+    return result
 
 
 def project_detail_response(

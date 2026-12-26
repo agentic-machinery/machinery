@@ -108,7 +108,7 @@ async def get_pages_v1(
     snapshot, age_s = stored
     unavailable = snapshot.get("availability") != "ok"
     stale = not unavailable and age_s > STALE_AFTER_SECONDS
-    payload = page_life.project_list_response(
+    payload = page_life.project_dashboard_list(
         snapshot,
         kind=kind,
         missing=missing,
