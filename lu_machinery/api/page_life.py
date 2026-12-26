@@ -4935,8 +4935,8 @@ _REQUESTABLE_STEPS = frozenset({
 })
 _REQUESTS = "page-requests.v1"
 _REQUEST_LIMIT = 20  # not-a-parameter: accepted page requests per rolling hour, including Stop
-_SENDER = "monitor-pages"
-_RECIPIENT = "claude-cto"
+_SENDER = "monitor-pages"  # not-a-parameter: immutable author of page-requests.v1 receipts
+_RECIPIENT = authority.DURABLE_CTO_RECIPIENT
 
 
 class PageRequest(BaseModel):
@@ -4945,13 +4945,14 @@ class PageRequest(BaseModel):
     request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     step: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
-    words: str = Field(default="", max_length=1000)
+    words: str = Field(default="", max_length=1000)  # not-a-parameter: page-requests.v1 quotation width
 
 
 class RequestRefused(Exception):
     def __init__(self, status: int, reason: str) -> None:
         super().__init__(reason)
         self.status = status
+        self.reason_code = reason
 
 
 def _request_root(ctx: MonitorContext) -> Path:
@@ -5078,7 +5079,7 @@ def send_page_request(
                     raise RequestRefused(409, "request_changed")
                 return _orders(store, page)
             now = datetime.now(UTC)
-            since = _isoformat_z(now - timedelta(hours=1))
+            since = _isoformat_z(now - timedelta(hours=1))  # not-a-parameter: one hour defines the rate unit
             used = store.connection.execute(
                 "SELECT count(*) FROM comms_messages WHERE conversation_id = ? AND created_at >= ?",
                 (_REQUESTS, since),

@@ -26,7 +26,6 @@ from lu_machinery.api.state_helpers import (
     ctx_scoped_ttl_key,
     schedule_cache_refresh,
 )
-from lu_machinery.common import json_depth
 
 router = APIRouter(tags=["state"])
 
@@ -193,7 +192,9 @@ def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
         if record is None or record.status_code != 200 or record.unavailable:
             raise page_life.RequestRefused(503, "records_unavailable")
         age = snapshot_store._true_age_s(record, time.time())
-        snapshot = json_depth.loads(record.body.decode("utf-8"), max_depth=64)
+        snapshot = snapshot_store._load_json_dict(record.body)
+        if snapshot is None:
+            raise page_life.RequestRefused(503, "records_unavailable")
     else:
         stored = stored_snapshot(ctx, schedule_refresh=False)
         if stored is None:
@@ -226,7 +227,7 @@ async def _requests(
                 page_life.send_page_request, ctx, page, command, lambda: _request_page(ctx, page),
             )
     except page_life.RequestRefused as exc:
-        return JSONResponse({"detail": str(exc)}, exc.status, headers=_NO_STORE)
+        return JSONResponse({"detail": exc.reason_code}, exc.status, headers=_NO_STORE)
     except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
         return JSONResponse({"detail": "requests_unavailable"}, 503, headers=_NO_STORE)
     return JSONResponse({"schema_version": "page-requests.v1", "orders": orders}, headers=_NO_STORE)

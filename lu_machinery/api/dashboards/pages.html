@@ -567,7 +567,7 @@ function stepActions(page, step) {
   const order = list(page.orders).find(o => o.step === step.id);
   const repair = list(page.orders).find(o => o.action === "repair" && list(o.steps).includes(step.id) && orderState(page, o)[1]);
   const show = page.canRequest && step.requestable && !(order && orderState(page, order)[1]);
-  const pending = repair ? `<p>Repair requested ${escapeHtml(day(repair.created_at))}. See the page request above.</p>` : "";
+  const pending = repair ? `<p>Ordered ${escapeHtml(day(repair.created_at))} as part of the page repair. See its progress above.</p>` : "";
   return pending + (order ? orderHtmlFor(page, order) : "") + (show && !repair ? actionButton("redo", step.id) : "");
 }
 
@@ -624,7 +624,9 @@ function confirmRequest(page, button, onReceipt) {
     error.textContent = "Sending…";
     try {
       // Only a random retry key survives reload, never the note. A link contains neither.
-      const id = action === "stop" ? key : sessionStorage.getItem(slot) || crypto.randomUUID().replaceAll("-", "");
+      const saved = sessionStorage.getItem(slot);
+      const settled = saved && list(page.orders).some(o => o.request_id === saved && !orderState(page, o)[1]);
+      const id = action === "stop" ? key : saved && !settled ? saved : crypto.randomUUID().replaceAll("-", "");
       sessionStorage.setItem(slot, id);
       const body = {action, request_id: id, words: note.value};
       if (action !== "stop") body.revision = page.request_revision;
