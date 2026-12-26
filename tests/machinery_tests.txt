@@ -856,6 +856,7 @@ tests/orchestration/test_curriculum_lifecycle_pilot.py
 tests/signals/test_detectors_and_notify.py
 tests/signals/test_ledger_postgres.py
 tests/signals/test_loop_integration.py
+tests/signals/test_monitor_pages.py
 tests/signals/test_registry_and_coverage.py
 tests/signals/test_stalls.py
 # Unified account verdict and 36-hour fallback rule (machinery#3584).
