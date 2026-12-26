@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -262,12 +263,12 @@ def readings(page, rec, runs, required):
     times, runs_read = rec.get("step_timestamps", {}), list(zip(proved, answers, strict=True))
     for step, claim, version, read in (
         ("teacher_read", times.get("teacher_read") or rec.get("recorded_at"), before, runs_read),
-        ("teacher_reread", times.get("teacher_reread"), fp, runs_read[1:]),
+        ("teacher_reread", times.get("teacher_reread"), fp, runs_read),
     ):
         # A2 has no workflow yet, so nothing defines what its times stand for.
         if required and not any(row.code for row in proved):
             yield from wrong_time(page, step, claim, [
-                runs.finished(row.run)[0] for row, answer in read if answer["fingerprint"] == version])
+                runs.finished(row.run)[0] for row, answer in read if row.step == step and answer["fingerprint"] == version])
     if len(lines) < 2 and ("teacher_reread" in required or before != fp):
         yield Step(page, "teacher_reread", 1, "no second answer")
     settled = rec.get("must", [])
@@ -303,30 +304,47 @@ def source_check(page, rec, claim, runs, needed, public):
     checks = [(check, date.fromisoformat(check["date"])) for check in rec["checks"]]
     found = list(runs.comparisons({day - timedelta(days=n) for _, day in checks for n in range(3)}))
     known = set(" ".join((public or {}).get("sentences", {}).values()).split())
-    compared, families, rows, spans, unproved, used = set(), set(), [], [], [], []
+    texts = [*(c.asked for c in found), " ".join(rec["sentences"].values()).split()]
+    compared, families, rows, spans, unproved, used, partial = set(), set(), [], [], [], [], []
     for number, (check, day) in enumerate(checks, 1):
         # The site dates a check when the answer is recorded, at times just after midnight.
-        mine = sorted((c for c in found if c not in used and c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1),
-                      key=lambda c: c.start)
-        # A check holds the answers of one run, or of several one after the other. Each run belongs to one check.
-        parts = [mine[first:first + n] for n in range(1, len(mine) + 1) for first in range(len(mine) - n + 1)]
-        whole = set()
-        if check in whole_readings(rec):
-            texts = [*(c.asked for c in found), *([i for c in part for i in c.asked] for part in parts)]
-            whole = next((set(ids) for ids in texts if digest(" ".join(ids).encode())[:8] == check.get("text")), {""})
-        fits = [(part, answers) for part in parts if (answers := set().union(*(c.answered for c in part)))
-                and (len(whole) == check["read"] and whole <= answers if whole else len(answers) == check.get("read"))]
-        if not fits:
-            unproved.append(str(number))
+        mine = sorted((c for c in found if c.model == check["checker"] and 0 <= (day - c.end.date()).days <= 1), key=lambda c: c.start)
+        # A long text may be asked in parts, one after the other.
+        parts = [[i for c in mine[first:last] for i in c.asked] for first in range(len(mine)) for last in range(first + 2, len(mine) + 1)]
+        text = next((set(ids) for ids in texts + parts if digest(" ".join(ids).encode())[:8] == check.get("text")), None)
+        # The site records no answer to a sentence that the text does not have.
+        mine = [c for c in mine if c.answered and (text is None or c.answered <= text)]
+        if check not in whole_readings(rec):
+            partial.append((number, [c for c in mine if len(c.answered) == check.get("read")]))
             continue
-        part, answers = max(fits, key=lambda fit: (-len(fit[0]), len(fit[1] & present - compared - known)))
-        used.extend(part)
-        compared |= whole or answers
+        left, part = set(text or ()), []
+        while run := max((c for c in mine if c.answered & left), key=lambda c: len(c.answered & left), default=None):
+            part.append(run)
+            left -= run.answered
+            used.append(run)
+        if not text or left or len(text) != check["read"]:
+            unproved.append(number)
+            continue
+        compared |= text
         spans.extend((c.start, c.end) for c in part)
-        if whole:
-            families.add(concrete_family(check["checker"], what="checker"))
-            rows.append(Step(page, step, 0, run_name(part[-1].run), part[-1].run))
-    hint = f", see check {', '.join(unproved)} of the record" if unproved else ""
+        families.add(concrete_family(check["checker"], what="checker"))
+        last = max(part, key=lambda c: c.end)
+        rows.append(Step(page, step, 0, run_name(last.run), last.run))
+    while partial:
+        # A partial check names a number of answers, so it is one run with that number. When more runs fit than checks
+        # name them, only a sentence that is in every possible choice counts. The surest choice goes first.
+        fits = [[c for c in runs_of if c not in used] for _, runs_of in partial]
+        group = min(fits, key=lambda fit: len(fit) - fits.count(fit))
+        spare = max(len(group) - fits.count(group), 0)
+        answers = Counter(i for c in group for i in c.answered)
+        sure = {i for i, times in answers.items() if times > spare}
+        compared |= sure
+        spans.extend((c.start, c.end) for c in group if c.answered <= sure)
+        if not spare:
+            used.extend(group)
+        unproved.extend(number for (number, _), fit in zip(partial, fits, strict=True) if fit == group and not sure)
+        partial = [entry for entry, fit in zip(partial, fits, strict=True) if fit != group]
+    hint = f", see check {', '.join(map(str, sorted(unproved)))} of the record" if unproved else ""
     if (len(families) < needed or present - compared) and public:
         families.update(concrete_family(check["checker"], what="checker") for check in whole_readings(public))
         compared |= known

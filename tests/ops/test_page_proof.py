@@ -611,19 +611,59 @@ def test_correction_belongs_to_the_model_that_compared_it(life, capsys):
     compare("source-more", SOL, ["00000004"], minute=5)
     check("gpt-6-2-sol", ["00000001"], 1, day="2026-12-23")
     check("gemini-4-neon", ["00000001", "00000003", "00000004"], 1)
-    assert "source_check  missing  1 of 3 sentences" in prove(capsys)[1]
+    assert "source_check  missing  2 of 3 sentences" in prove(capsys)[1]  # Which of the two did Sol's check mean?
     sources["checks"][4]["checker"] = "gpt-6-2-sol"
     assert prove(capsys)[0] == 0
     compare("source-more", SOL, ["00000003", "00000004"], minute=5)
     assert "source_check  missing  1 of 3 sentences" in prove(capsys)[1]
-    compare("source-more", SOL, ["00000004"], minute=5)
     del sources["checks"][3:]
-    assert "source_check  missing  1 of 3 sentences" in prove(capsys)[1]
-    sources["checks"][2].update(read=2, of=3)
-    assert prove(capsys)[0] == 0
     sources["checks"][2].update(checker="gemini-4-neon", read=1)
     compare("source-sol", SOL, ["00000001", "00000002", "00000003", "00000004"])
-    assert "source_check  missing  2 of 3 sentences" in prove(capsys)[1]
+    assert "source_check  missing  1 of 2 whole readings" in prove(capsys)[1]
+
+
+def test_whole_reading_comes_before_a_correction_with_the_same_number(life, capsys):
+    """Defect class: an older correction takes the run of a later whole reading, so a repeated reading opens nothing."""
+    _, record, _, sources, compare, check, prove = life
+    present = ["00000001", "00000003"]
+    sources["checks"].clear()
+    check("gemini-4-neon", ["00000001", "00000004", "00000005"], 2)
+    sources["checks"][0]["of"] = 3
+    for name, model, checker in (("neon", MODEL, "gemini-4-neon"), ("sol", SOL, "gpt-6-2-sol")):
+        compare(f"source-{name}", model, ["00000004", "00000005"])
+        compare(f"source-{name}-whole", model, present, minute=20)
+        check(checker, present, 2)
+    code, out = prove(capsys)
+    assert code == 0, out
+    compare("source-repair", SOL, ["00000001"], minute=40)  # A dropped draft.
+    record["step_timestamps"]["source_check"] = "2026-12-25T10:40:30Z"
+    assert "source_check  missing  2026-12-25T10:40:30Z is not the time" in prove(capsys)[1]
+
+
+def test_corrections_on_two_days_each_have_their_run(life, capsys):
+    """Defect class: a run of the day before makes an honest correction doubtful, or a doubtful run gives a time."""
+    _, record, _, sources, compare, check, prove = life
+    sources["sentences"]["story"] += " 00000004"
+    compare("source-next", SOL, ["00000004"], day="2026-12-26")
+    check("gpt-6-2-sol", ["00000001", "00000003", "00000004"], 1, day="2026-12-26")
+    sources["checks"].insert(0, sources["checks"].pop())
+    code, out = prove(capsys)
+    assert code == 0, out
+    compare("source-draft", SOL, ["00000001"], day="2026-12-26", minute=40)
+    compare("source-both", MODEL, ["00000004"], day="2026-12-26")
+    check("gemini-4-neon", ["00000001", "00000003", "00000004"], 1, day="2026-12-26")
+    assert prove(capsys)[0] == 0
+    record["step_timestamps"]["source_check"] = "2026-12-26T10:40:30Z"
+    assert "source_check  missing  2026-12-26T10:40:30Z is not the time" in prove(capsys)[1]
+
+
+def test_answer_outside_the_checked_text_proves_nothing(life, capsys):
+    """Defect class: a check of a known text takes the run of another draft that has the same number of answers."""
+    *_, compare, _, prove = life
+    compare("source-repair", SOL, ["00000009"])
+    assert "source_check  missing  1 of 2 sentences have no finished comparison: 00000003, see check 3" in prove(capsys)[1]
+    compare("source-other", SOL, ["00000003"], minute=5)
+    assert prove(capsys)[0] == 0
 
 
 @pytest.mark.parametrize("dropped", [["00000009"], ["00000001", "00000009"], ["00000001", "00000002", "00000009"]])
@@ -651,12 +691,17 @@ def test_correction_of_a_public_page_does_not_answer_for_its_old_text(life, caps
         (root / f"tasks/{name}.json").unlink()
     for path, data in ((LIFE, {"published": True}), (SOURCES, sources)):
         api[f"contents/{path}?ref={BASE}"] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
-    compare("source-unrecorded", SOL, ["00000001"], day="2026-12-26")
+    compare("source-unrecorded", SOL, ["00000001", "00000002"], day="2026-12-26")
     compare("source-new", SOL, ["00000004"], day="2026-12-26", minute=5)
     sources["sentences"]["story"] += " 00000004"
     check("gpt-6-2-sol", ["00000001", "00000003", "00000004"], 1, day="2026-12-26")
     code, out = prove(capsys)
     assert code == 0, out
+    compare("source-unrecorded", SOL, ["00000001"], day="2026-12-26")
+    assert "source_check  missing  1 of 3 sentences have no finished comparison: 00000004" in prove(capsys)[1]
+    compare("source-again", SOL, ["00000004"], day="2026-12-26", minute=9)
+    check("gpt-6-2-sol", ["00000001", "00000003", "00000004"], 1, day="2026-12-26")
+    assert prove(capsys)[0] == 0
     del api["deployments/1/statuses?per_page=100"]
     assert prove(capsys)[0] == 2
 
@@ -664,7 +709,7 @@ def test_correction_of_a_public_page_does_not_answer_for_its_old_text(life, caps
 @pytest.mark.parametrize("corrected", [False, True])
 def test_whole_reading_may_come_from_several_orders(life, capsys, corrected):
     """Defect class: a long page that one model read in parts counts as unread, before or after a correction."""
-    root, *_, sources, compare, _, prove = life
+    root, record, _, sources, compare, _, prove = life
     for name, model in (("neon", MODEL), ("sol", SOL)):
         (root / f"tasks/source-{name}.json").unlink()
         compare(f"source-{name}-z", model, ["00000001"])
@@ -675,6 +720,11 @@ def test_whole_reading_may_come_from_several_orders(life, capsys, corrected):
         sources["sentences"]["story"] = "00000001 00000002"
     code, out = prove(capsys)
     assert code == 0, out
+    compare("source-neon", MODEL, ["00000001", "00000002"])
+    compare("source-dropped", SOL, ["00000009"], minute=20)
+    compare("source-sol-a", SOL, ["00000002"], minute=40)
+    record["step_timestamps"]["source_check"] = "2026-12-25T10:20:30Z"
+    assert "source_check  missing  2026-12-25T10:20:30Z is not the time" in prove(capsys)[1]
     (root / "tasks/source-sol-z.json").unlink()
     assert "1 of 2 whole readings have a finished run" in prove(capsys)[1]
 
@@ -688,6 +738,27 @@ def test_changed_record_alone_is_checked_in_its_pull_request_but_stops_no_public
     assert proof.main(["--pr", "42"]) == 1
     assert f"{PERSON}  teacher_read  missing" in capsys.readouterr().out
     assert publish({}, [path]) is None
+
+
+def test_first_reading_cannot_take_the_time_of_the_second(life, capsys):
+    """Defect class: two readings of an unchanged text share its fingerprint, so one run gives both times."""
+    root, record, *_, prove = life
+    first, last = (json.loads(line) for line in record["response"].splitlines())
+    first.update(fingerprint=last["fingerprint"], must=[])
+    task = root / "tasks/first"
+    run = json.loads(task.with_suffix(".json").read_text())
+    prompt = task.with_suffix(".prompt").read_text().replace(record["before_fingerprint"], last["fingerprint"])
+    task.with_suffix(".prompt").write_text(prompt)
+    task.with_suffix(".result").write_text(json.dumps(first))
+    write(task.with_suffix(".json"), dict(run, prompt_sha256=sha(prompt), result_sha256=sha(json.dumps(first))))
+    del record["before_fingerprint"]
+    record.update(response=f"{json.dumps(first)}\n{json.dumps(last)}", must=[], must_count=0)
+    record["response_sha256"] = sha(record["response"])
+    record["step_timestamps"].update(teacher_read="2026-12-25T10:13:00Z", teacher_reread="2026-12-25T10:17:00Z")
+    code, out = prove(capsys)
+    assert code == 0, out
+    record["step_timestamps"]["teacher_read"] = "2026-12-25T10:16:00Z"
+    assert f"{PERSON}  teacher_read  missing  2026-12-25T10:16:00Z is not the time" in prove(capsys)[1]
 
 
 def test_second_reading_cannot_be_claimed_when_only_one_took_place(life, capsys):

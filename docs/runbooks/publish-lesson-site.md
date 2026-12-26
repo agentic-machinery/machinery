@@ -23,8 +23,9 @@ in the sound answer and final verdict. Record independent Ukrainian approval on 
   page line and sentence numbers in it bind the run to the page and its text. Record the answer on the day the run ends
   or the next. Every sentence of the page needs an answer from a finished run by the named model. Each whole reading needs one too.
   The answer of a failed or cancelled run does not count. Record all lines of an answer, with
-  `--at <commit>` when the page has changed since. The number of sentences in a check must be that of its own run, or of
-  several runs of its model one after the other. Each run counts for one check.
+  `--at <commit>` when the page has changed since. A whole reading may come from several runs. Record every later
+  answer as its own check: it must be one run of the named model with that number of sentences. Each run counts for one check.
+  When more runs fit than checks name them, a sentence that is not in all of them needs one repeated reading.
 - **Text of the last publication.** Its recorded sentences and whole readings stay accepted. Only new or changed sentences need a run.
 
 ## Pages from before these records
