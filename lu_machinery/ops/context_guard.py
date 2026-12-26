@@ -154,6 +154,7 @@ from lu_machinery.secret_redactor import redact_text
 
 # Deepest JSON this module reads (json_depth): Codex rollout records.
 _JSON_MAX_DEPTH = 512
+_WORKER_STATE_MAX_DEPTH = 8
 
 # The machinery package's directory name, which is also its import name. Taken from this file's
 # unresolved location, so a short import spelling does not change it.
@@ -2424,7 +2425,7 @@ def _unsettled_seat_tasks(tasks_dir: Path, state_path: Path) -> list[dict[str, A
 
     try:
         stamp = state_path.stat()
-        data = json_depth.loads(state_path.read_text(encoding="utf-8"), max_depth=8)
+        data = json_depth.loads(state_path.read_text(encoding="utf-8"), max_depth=_WORKER_STATE_MAX_DEPTH)
         if not isinstance(data, dict) or data.get("version") != 2:
             return None
         known = _WorkerWatcher._parse_fingerprints(data.get("settled_fingerprints"))
@@ -2480,7 +2481,7 @@ def seat_work_reader(plane_root: Path | None, log: Callable[[str], None]) -> Cal
             except FileNotFoundError:
                 log("seat work: no seat-wait record; settled count unknown")
                 return SeatWork(live=live)
-            reported = {(task_id, nonce) for task_id, nonce in json_depth.loads(raw, max_depth=8)["reported"]}
+            reported = {(task_id, nonce) for task_id, nonce in json_depth.loads(raw, max_depth=_WORKER_STATE_MAX_DEPTH)["reported"]}
             # seat-wait never reports a task without a run nonce, so counting one would wake the seat forever.
             settled = {_WorkerWatcher._task_key(task) for task in tasks if task.get("status") in store.TERMINAL}
             return SeatWork(settled=len(settled - reported - {None}), live=live)
