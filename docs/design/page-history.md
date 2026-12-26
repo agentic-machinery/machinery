@@ -25,6 +25,26 @@ A checked step keeps the time of the approval that the page's reading record lin
 the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
 recordings it names (`sound_sha256`).
 
+## Courses without a workflow
+
+A1 v1, A2, B1 and B2 show the checks with evidence. The original public list keeps a course page
+visible as **Public, not fully checked** even after a teacher reads it and its name leaves the list.
+The reading alone cannot establish publication. A review needs the Ukrainian profile, the page’s
+last pull request and matching text at the reviewed revision. An inaccessible revision cannot pass.
+These records have no release verdict or work orders. A workflow for the course takes precedence.
+
+## KubeDojo
+
+The same refresh reads KubeDojo’s content coverage report and checks the local review ledger,
+page bytes and citation seed. English and Ukrainian have separate entries. Search by title or route.
+The live link needs a recorded deployment check. A lab exemption appears as **No lab required**.
+
+Readiness needs all applicable checks and the service’s final acceptance, including any split-page
+decision. The current report cannot bind a translation to both revisions, so fidelity remains
+unknown. Missing, ambiguous or stale evidence cannot grant readiness. If the report is unavailable,
+the page files remain visible and the checks show as unknown. The Monitor never runs content scripts
+or includes private review references in these rows.
+
 ## Rules of the page
 
 - An unknown value shows its reason. A reason code without plain words shows the text of the record.
