@@ -13,7 +13,7 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 | # | Win | Repository | Before | After | Ratio | Confirmed | Size of win | Risk | Pull request |
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | Three checks before a commit read the changed files only | machinery | 59.1 s | 1.8 s (2 files), 5.0 s (200 files) | 33x (12x) | yes | high | low | [#3702](https://github.com/agentic-machinery/machinery/pull/3702), merged |
-| 2 | Dictionary search: first words on a slow phone | learn-ukrainian | 3.1-3.3 s | 0.46-1.3 s | 2.4-7.2x, by the word | yes | high | low | [#14716](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14716), merged |
+| 2 | Dictionary search: first words on a slow phone | learn-ukrainian | 3.1-3.3 s | 0.27-1.3 s | 2.4-11.5x, by the word | yes | high | low | [#14716](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14716), merged |
 | 3 | A search in the sources uses an index for its context | learn-ukrainian | 1.4-1.9 s | 0.16-0.76 s | 2.5-9.9x, by the words | yes | high | low | [#14719](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14719), merged |
 | 4 | Merge-queue keeper finds recorded CI results without decoding a month of telemetry each minute | machinery | 3.23 s | 0.27 s | 11.9x (4.6x with 2 new results) | yes | high | low | [#3726](https://github.com/agentic-machinery/machinery/pull/3726), merged |
 | 5 | Reporter and context guard read the task records they need | machinery | 4.4 s and 3.0 s (5,000 records) | 0.10 s and 0.075 s | 43x and 40x (38x and 6x with 50,000) | yes | high | low | [#3711](https://github.com/agentic-machinery/machinery/pull/3711), merged |
@@ -48,7 +48,7 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 | 34 | A new checkout on a second server is written by several workers | machinery | 6.1 s (whole step 7.5 s) | 1.9 s (3.9 s) | 3.2x (whole step 1.9x) | no | medium | low | none yet, brief ready |
 | 35 | The check of the stored site packages before each lesson-site start reads ahead | machinery | 9.6 s (whole step 11.5 s) | 1.6 s (3.0 s) | 6x (whole step 3.8x) when the files are not in memory, 1.3x when they are | no | medium | low | none, not started |
 | 36 | Reconcile sweep and stalled-work check read the records they need | machinery | 0.63 s and 2.9 s | 0.03 s and 0.15 s | 20x and 19x (7-8x with ten times the records) | yes | medium | medium | [#3694](https://github.com/agentic-machinery/machinery/pull/3694), merged |
-| 37 | The wait of a coordinator seat looks at what changed, not at every record each second | machinery | 445-464 ms of processor time per tick; quiet store 344 ms | 45-54 ms; 0.6 ms | 9-10x (quiet store 590x; no gain when its state file is lost) | yes | medium | medium | [#3723](https://github.com/agentic-machinery/machinery/pull/3723), merged |
+| 37 | The wait of a coordinator seat looks at what changed, not at every record each second | machinery | 403-433 ms of processor time per tick; quiet store 320 ms | 41-45 ms; 0.6 ms | 9.3-10.5x (quiet store 525x; no gain when its state file is lost) | yes | medium | medium | [#3723](https://github.com/agentic-machinery/machinery/pull/3723), merged |
 | 38 | Data steps before a site build | learn-ukrainian | 96 s of processor time | 34 s | 3x | no | medium | medium | none yet, brief ready |
 | 39 | Audit of the issue streams reads GitHub ten at a time | machinery | 29.6 s | 2.9 s | 10x | no | medium | medium | none yet, brief ready |
 | 40 | Telemetry page shows each table when its source answers (one source hangs) | machinery | 8,464 ms | 237 ms | 36x (healthy: 1.9x) | no | medium | medium | none yet, brief ready |
@@ -110,7 +110,7 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 | Start of a placed worker | Median 26 s from the first call to the provider (32 real starts): checkout 10 s, preparation 4 s, provider setup 4 s, more for the lesson site. The question whether a server can take a run: 5,221 times a day, median 2.1 s, 99th percentile 15.8 s | Fetch of a new head 20x, package check 6x, agent files 5.5x, checkout 3.2x, repeated question 12x (not built, see below) |
 | End of a placed worker | Seal 0.5 to 0.7 s, export 0.07 s, landing of a commit 0.5 s | Nothing after #3712 |
 | Long sessions | Reading the context size of a session file: 86 ms at 30 MB, 516 ms at 150 MB, 4,560 times a day per local coordinator. Context hook 28 to 52 ms at any size | Over 800x per read when only new lines are read, but minutes a day: not built |
-| Release | From merge to tag a median of 263 min (a decision), merge queue 8 min, published to installed 23 to 73 min. Each cut waits 5 to 6 min for a proof that can run before it | About 60x for that wait, with the command that exists |
+| Release | From merge to tag a median of 263 min (a decision), merge queue 8 min, published to installed a median of 73 min (23 min the last time). Each cut waits 5 to 6 min for a proof that can run before it | About 60x for that wait, with the command that exists |
 | Temp sweep | 28 s of processor time an hour (median), 0.54 s per deleted file | 50x per file, 2.5x for the walk |
 
 ### machinery-infra
