@@ -14,11 +14,15 @@ dispatch stays on main and an explicit peer request fails with `placement_disabl
 and the path checked. An invalid settings file or an override pointing to a missing
 file fails with `placement_settings_invalid`.
 
-`settings.retry_interval_s` (default 15) is the time in seconds between two checks of a
-running placed worker, so a finished worker is noticed within that time. Each check starts a
-process on the server that runs the worker: a shorter interval costs that server CPU. After a
-stop or a cancel the checks come every `settings.stop_check_interval_s` (default 1), so these
-end as fast as before.
+`settings.retry_interval_s` (default 15 seconds) sets the delay between scheduled checks
+of a running placed worker. Each check starts a process on the peer. Reducing the delay
+costs CPU on every running launch. A stop or cancel makes a check due immediately and
+limits subsequent delays to `settings.stop_check_interval_s` (default 1 second).
+
+When diagnosing a slow finish, separate the wait for the next check from the time spent
+importing files. Main must confirm that the unit is quiet and its cgroup is gone, then
+verify the gate, seal and output digests before it can commit a successful result.
+Import has its own `settings.import_seconds` budget.
 
 Two optional settings bound how long a call waits for a server that disappeared.
 `settings.ssh_alive_interval_s` (default 15) is the silence in seconds after which ssh asks
