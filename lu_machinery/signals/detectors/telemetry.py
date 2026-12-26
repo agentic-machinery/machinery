@@ -100,10 +100,12 @@ def _check_freshness(
     return True, generated_at, None
 
 
-def _missing_metrics(spec: SignalSpec, observed_at: datetime) -> DetectorOutput:
+def _missing_metrics(
+    spec: SignalSpec, observed_at: datetime, readings: tuple[SignalReading, ...] = (),
+) -> DetectorOutput:
     reading = SignalReading("_source", ReadingStatus.UNKNOWN, "telemetry_metrics_missing", observed_at=observed_at)
     return DetectorOutput(
-        signal_id=spec.id, readings=(reading,), source_unknown=True, unknown_reason=reading.reason_code,
+        signal_id=spec.id, readings=(*readings, reading), source_unknown=not readings, unknown_reason=reading.reason_code,
     )
 
 
@@ -376,8 +378,8 @@ def detect_telemetry_completeness(
         )
 
     # Keep explicit gaps and settlement breaches actionable even without measurements.
-    if not readings and not has_measurement:
-        return _missing_metrics(spec, report_ts or current)
+    if not has_measurement and (not readings or any(r.status is ReadingStatus.BREACHED for r in readings)):
+        return _missing_metrics(spec, report_ts or current, tuple(readings))
     if not readings:
         return DetectorOutput(
             signal_id=spec.id,
