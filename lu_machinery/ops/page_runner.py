@@ -304,7 +304,7 @@ def _settled(task: Row) -> bool:
 
 def _maybe_alive(task: Row) -> bool:
     """The record can be final while the provider that it started still works on the page."""
-    return task.get("worktree_disposition_reason") in worker.LIVENESS_REASONS
+    return worker._text(task.get("worktree_disposition_reason")) in worker.LIVENESS_REASONS
 
 
 def _given_up(task: Row) -> bool:
