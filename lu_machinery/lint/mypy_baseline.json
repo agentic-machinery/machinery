@@ -1599,18 +1599,8 @@
     },
     {
       "path": "lu_machinery/deploy_codex_home.py",
-      "code": "attr-defined",
-      "message": "\"Collection[str]\" has no attribute \"items\""
-    },
-    {
-      "path": "lu_machinery/deploy_codex_home.py",
       "code": "index",
       "message": "Unsupported target for indexed assignment (\"Collection[str]\")"
-    },
-    {
-      "path": "lu_machinery/deploy_codex_home.py",
-      "code": "index",
-      "message": "Value of type \"Collection[str]\" is not indexable"
     },
     {
       "path": "lu_machinery/dispatcher/admission.py",

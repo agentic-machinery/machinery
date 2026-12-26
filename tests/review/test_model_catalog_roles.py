@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import subprocess
@@ -422,17 +421,11 @@ def test_launch_explicitly_pins_current_review_models():
 
 
 def test_implicit_bridge_wire_ids_match_existing_provider_defaults():
-    source = machinery_path("ai_agent_bridge/_opencode.py")
-    defaults = {
-        node.targets[0].id: ast.literal_eval(node.value)
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.Assign)
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id in {"POOL_MODEL", "GLM_MODEL"}
-    }
+    from lu_machinery.ai_agent_bridge._opencode import glm_model, pool_model
+
     result = resolve_role("legacy_reviewers", purpose="launch")
     assert not {"volume_reviewer", "local_reviewer"} & {row.seat for row in result.candidates}
-    assert all(retired_model_refusal(model) for model in defaults.values())
+    assert all(retired_model_refusal(model) for model in (pool_model(), glm_model()))
 
 
 def test_role_aliases_preserve_holder_and_constraints():

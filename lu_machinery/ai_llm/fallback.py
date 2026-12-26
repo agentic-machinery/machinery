@@ -9,11 +9,8 @@ from pathlib import Path
 from typing import Literal
 
 from lu_machinery.common.http_status import has_http_status
+from lu_machinery.config_layer.agent_defaults import agy_gemini_model
 
-AGY_GEMINI_MODEL = "gemini-4-hydrogen-medium"
-PRIMARY_GEMINI_MODEL = AGY_GEMINI_MODEL
-FLASH_GEMINI_MODEL = "gemini-3.8-flash-high"
-FINAL_GEMINI_MODEL = "gemini-3.8-flash-low"
 GEMINI_AUTH_ENV_VARS = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -50,6 +47,14 @@ _RATE_LIMIT_MARKERS = (
                                     # called on failure-path stderr (never
                                     # on article content stdout).
 )
+
+
+def __getattr__(name: str) -> str:
+    # The product's wiki compiler imports AGY_GEMINI_MODEL. Read it live, not at import.
+    if name in {"AGY_GEMINI_MODEL", "PRIMARY_GEMINI_MODEL"}:
+        return agy_gemini_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 AuthMode = Literal["api", "oauth"]
 CliMode = Literal["gemini-cli", "agy-cli"]
@@ -108,7 +113,7 @@ class CallResult:
 
 
 def build_gemini_ladder(
-    preferred_model: str = PRIMARY_GEMINI_MODEL,
+    preferred_model: str | None = None,
     *,
     allowed_auth_modes: tuple[AuthMode, ...] = ("api", "oauth"),
 ) -> list[GeminiRung]:
@@ -123,16 +128,16 @@ def build_gemini_ladder(
     """
     from lu_machinery.review.model_catalog import retired_model_refusal
 
+    agy_model = agy_gemini_model()
+    preferred_model = agy_model if preferred_model is None else preferred_model
     if refusal := retired_model_refusal(preferred_model):
         raise ValueError(refusal)
     if not allowed_auth_modes:
         raise ValueError("allowed_auth_modes must not be empty")
-    if preferred_model in {PRIMARY_GEMINI_MODEL, FLASH_GEMINI_MODEL}:
+    if preferred_model == agy_model:
         if allowed_auth_modes == ("api",):
             return []
         return [GeminiRung(index=1, total=1, model=preferred_model, auth_mode=None, cli="agy-cli")]
-    if preferred_model == FINAL_GEMINI_MODEL:
-        return []
 
     auth_modes: tuple[AuthMode, ...] = ("api", "oauth")
     admitted_modes = [mode for mode in auth_modes if mode in allowed_auth_modes]
@@ -247,7 +252,7 @@ def visible_sleep(seconds: int, reason: str, *, logger: Callable[[str], None] | 
 def run_gemini_fallback_ladder(
     *,
     task_name: str,
-    preferred_model: str = PRIMARY_GEMINI_MODEL,
+    preferred_model: str | None = None,
     per_rung_timeout_s: int | None = None,
     overall_timeout_s: int | None = None,
     min_attempt_budget_s: int = 1,
@@ -452,7 +457,7 @@ def call_gemini_with_fallback(
     prompt: str,
     *,
     task_name: str,
-    preferred_model: str = PRIMARY_GEMINI_MODEL,
+    preferred_model: str | None = None,
     per_rung_timeout_s: int | None = None,
     overall_timeout_s: int | None = None,
     max_retries: int = 3,
@@ -471,6 +476,7 @@ def call_gemini_with_fallback(
     """
     from lu_machinery.review.model_catalog import ModelCatalogError, require_execution_model
 
+    preferred_model = agy_gemini_model() if preferred_model is None else preferred_model
     try:
         require_execution_model(preferred_model, transport="native_gemini")
     except ModelCatalogError as exc:

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import product_root, state_root
+from lu_machinery.config_layer.agent_defaults import agent_default_model
 from lu_machinery.orchestration.fleet_repos import registered_repo
 from lu_machinery.review.verdict_parser import ACCEPTED_VERDICT_TOKENS, recognized_verdicts, unsupported_verdict_tokens
 from lu_machinery.secret_redactor import redact_text
@@ -204,7 +205,7 @@ def build_review_deep_command(target: str, prompt_file: Path, effort: str, *, pr
         "--mode",
         "read-only",
         "--model",
-        "claude-opus-5-6",
+        agent_default_model("claude"),
         "--effort",
         effort,
         "--task-id",

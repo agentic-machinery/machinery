@@ -9,12 +9,13 @@ import pytest
 
 from lu_machinery.ai_llm.fallback import (
     AGY_GEMINI_MODEL,
-    FINAL_GEMINI_MODEL,
-    FLASH_GEMINI_MODEL,
     PRIMARY_GEMINI_MODEL,
     build_gemini_ladder,
     call_gemini_with_fallback,
 )
+
+
+RETIRED_FLASH_MODELS = ("gemini-3.8-flash-high", "gemini-3.8-flash-low")
 
 
 @pytest.fixture(autouse=True)
@@ -37,10 +38,10 @@ def test_build_gemini_ladder_keeps_hydrogen_on_agy_only(auth_modes):
     assert all(r.total == 1 for r in ladder)
 
 
-@pytest.mark.parametrize("model", [PRIMARY_GEMINI_MODEL, FLASH_GEMINI_MODEL, FINAL_GEMINI_MODEL, "custom-model"])
+@pytest.mark.parametrize("model", [PRIMARY_GEMINI_MODEL, *RETIRED_FLASH_MODELS, "custom-model"])
 @pytest.mark.parametrize("auth_modes", [("api", "oauth"), ("api",), ("oauth",)])
 def test_gemini_ladder_separates_agy_and_gemini_cli_and_refuses_retired_models(model, auth_modes):
-    if model in {FLASH_GEMINI_MODEL, FINAL_GEMINI_MODEL}:
+    if model in RETIRED_FLASH_MODELS:
         with pytest.raises(ValueError, match="is retired in the model catalog"):
             build_gemini_ladder(model, allowed_auth_modes=auth_modes)
         return
@@ -54,8 +55,8 @@ def test_gemini_ladder_separates_agy_and_gemini_cli_and_refuses_retired_models(m
 
 
 @pytest.mark.parametrize("model", [
-    PRIMARY_GEMINI_MODEL, AGY_GEMINI_MODEL, FLASH_GEMINI_MODEL,
-    FINAL_GEMINI_MODEL, "gemini-3.7-flash-high", "uncatalogued-model",
+    PRIMARY_GEMINI_MODEL, AGY_GEMINI_MODEL, *RETIRED_FLASH_MODELS,
+    "gemini-3.7-flash-high", "uncatalogued-model",
 ])
 def test_frozen_gemini_cli_is_terminal_before_any_provider_call(model, tmp_path):
     def forbidden(*args, **kwargs):
