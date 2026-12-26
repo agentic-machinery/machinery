@@ -7,7 +7,7 @@ import logging
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -305,6 +305,23 @@ def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorCont
     history = _page(ctx, tmp_path)["history"]
     assert (history["state"], history["tasks_total"]) == ("ok", 1)
     assert history["messages_reason"] == "messages_unreadable"
+
+
+def test_the_recipients_of_new_messages_are_found_from_the_messages(tmp_path: Path, seats: None) -> None:
+    """Defect class: the refresh starts with every delivery ever stored and looks up the message of each one, so it
+    reads the whole store for a few new messages; or a message to several recipients loses their order."""
+    now = datetime.now(UTC)
+    with AuthorityService(root=tmp_path / "plane") as service:
+        for age in (timedelta(days=60), timedelta(days=1), timedelta(days=1)):
+            service.publish_message(sender="claude-cto", body=f"{PAGE} waits",
+                                    recipients=("write-dovbush", "codex", "hidden"),
+                                    created_at=f"{now - age:%Y-%m-%dT%H:%M:%SZ}")
+        plan = [row[3] for row in service._conn.execute(
+            "EXPLAIN QUERY PLAN " + page_history._RECIPIENTS, ("",))]
+    found = page_history.message_rows(tmp_path / "plane", since=now - timedelta(days=30), pages={PAGE},
+                                      pages_of_task={}, known={}, is_private=lambda _: False)
+    assert [row["recipients"] for row in found[PAGE]] == [["codex", "hidden", "write-dovbush"]] * 2
+    assert plan[0].startswith("SCAN m") and plan[1].startswith("SEARCH d ") and "(message_id=?)" in plan[1], plan
 
 
 def test_the_backup_keeps_the_place_of_the_records() -> None:
