@@ -30,6 +30,16 @@ BASELINE = "v0.1.151"
 REPO = "agentic-machinery/machinery"
 
 
+@pytest.fixture
+def proof_publisher(synthetic_opsec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lu_machinery.common import git_credentials
+
+    monkeypatch.setenv("GH_HOST", "github.com")
+    monkeypatch.setattr(
+        git_credentials, "load_selector", lambda **_: git_credentials.SelectorState({"machinery": REPO}, "e" * 64),
+    )
+
+
 def _write_junit(path: Path, cases: list[tuple[str, str, str]]) -> None:
     """Write minimal JUnit XML. Each item is ``(file_path, test_name, outcome)``."""
     parts = ['<testsuites><testsuite name="pytest">']
@@ -248,6 +258,7 @@ def test_host_receipt_validation_rejects_every_tampered_binding_field(
     assert exc_info.value.reason == expected_reason
 
 
+@pytest.mark.usefixtures("proof_publisher")
 def test_slow_github_queue_falls_back_within_60s_and_cancels_run(tmp_path: Path) -> None:
     """Defect class (AC-05): a queued/slow GitHub Actions runner stalls the cut past 60s without fallback."""
     clock = [0.0]
@@ -321,6 +332,7 @@ def test_slow_github_queue_falls_back_within_60s_and_cancels_run(tmp_path: Path)
     assert cancelled == [777]
 
 
+@pytest.mark.usefixtures("proof_publisher")
 def test_github_proof_success_measures_runner_minutes_and_returns_result(tmp_path: Path) -> None:
     """Defect class (AC-06): runner-minutes or verified receipt facts are dropped on a passing GitHub proof."""
     files = ["tests/test_a.py", "tests/test_b.py"]
@@ -404,6 +416,7 @@ def test_github_proof_success_measures_runner_minutes_and_returns_result(tmp_pat
     assert "6 free runner-min" in res.summary()
 
 
+@pytest.mark.usefixtures("proof_publisher")
 def test_rerun_attempt_and_started_shard_refuse_acceptance_and_fallback(tmp_path: Path) -> None:
     """Defect class (Opus points 1 & 4): rerun attempt >= 2 clears a failure, or started shard falls back on timeout."""
     files = ["tests/test_a.py", "tests/test_b.py"]
@@ -812,6 +825,7 @@ def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pip
         assert r_jq.returncode == 0 and r_jq.stdout == expected, f"jq_guard failed for {expected}: {r_jq.stderr}"
 
 
+@pytest.mark.usefixtures("proof_publisher")
 def test_unconfirmed_cancel_and_listing_errors_fail_closed_instead_of_falling_back(tmp_path: Path) -> None:
     """Defect class (F3 & F7): failed cancel on queued run or late listing outage falls back while run stays live."""
     # Case 1: cancel fails and run remains queued -> must raise GitHubProofFailure(cancel_unconfirmed).
@@ -958,9 +972,37 @@ def test_unconfirmed_cancel_and_listing_errors_fail_closed_instead_of_falling_ba
     assert exc_fb.value.run_id == 9203
 
 
-def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path) -> None:
-    """Defect class: release-proof.yml is dispatched from a feature branch instead of main or the released commit."""
-    with pytest.raises(ValueError, match="workflow_ref must be 'main' or the released commit"):
+@pytest.mark.usefixtures("proof_publisher")
+def test_proof_start_cannot_bypass_publisher_or_log_transport_details(tmp_path: Path) -> None:
+    """An untrusted destination must never reach transport, even through the pre-cut caller."""
+    calls = []
+
+    def refuse(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 1, "", "sensitive-detail")
+
+    for repo in ("unit/public", REPO):
+        with pytest.raises(release_proofs.GitHubProofFallback) as exc:
+            release_proofs.run_github_product_tests(
+                repository=repo, commit_sha=COMMIT_SHA, baseline_tag=BASELINE, product_commit=PRODUCT_SHA,
+                wheel_sha256=WHEEL_SHA, expected_files=["a.py"], work_dir=tmp_path, run_gh=refuse,
+                nonce_factory=lambda: NONCE,
+            )
+        assert exc.value.reason == "dispatch_refused"
+        assert len(calls) == int(repo == REPO)
+        assert "sensitive-detail" not in str(exc.value)
+    assert calls[0] == [
+        "gh", "workflow", "run", "release-proof.yml", "--repo", REPO, "--ref=main",
+        f"--raw-field=commit_sha={COMMIT_SHA}", f"--raw-field=baseline_tag={BASELINE}",
+        f"--raw-field=product_commit={PRODUCT_SHA}", f"--raw-field=wheel_sha256={WHEEL_SHA}",
+        "--raw-field=shards=1", f"--raw-field=proof_nonce={NONCE}",
+    ]
+
+
+@pytest.mark.parametrize("ref", [COMMIT_SHA, "feature/untrusted"])
+def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path, ref: str) -> None:
+    """Defect class: release-proof.yml is dispatched from a feature branch or a commit instead of main."""
+    with pytest.raises(ValueError, match="workflow_ref must be 'main'"):
         release_proofs.run_github_product_tests(
             repository=REPO,
             commit_sha=COMMIT_SHA,
@@ -969,7 +1011,8 @@ def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path) -> N
             wheel_sha256=WHEEL_SHA,
             expected_files=["tests/test_a.py"],
             work_dir=tmp_path,
-            workflow_ref="feature/untrusted",
+            workflow_ref=ref,
+            run_gh=lambda *_: pytest.fail("untrusted ref reached transport"),
         )
 
 

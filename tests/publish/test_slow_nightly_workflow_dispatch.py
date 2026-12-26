@@ -2151,3 +2151,53 @@ def test_pr_thread_verbs_cli_help_meets_standard(capsys):
         help_text = capsys.readouterr().out
         for required in ("--thread-id", "--repo", "Examples:", "Outputs:", "Exit codes:", "Related:", mutation):
             assert required in help_text
+
+
+def test_release_proof_missing_dispatch_or_foreign_or_malformed_request(dispatch_calls, monkeypatch):
+    """Only the main machinery workflow may receive six complete, strictly typed proof inputs."""
+    calls, sender = dispatch_calls
+    from lu_machinery.common import git_credentials
+
+    repo = "agentic-machinery/machinery"
+    monkeypatch.delenv("LU_FLEET_REPO_SELECTOR_FILE", raising=False)
+    fields = {
+        "commit_sha": "a" * 40, "baseline_tag": "v0.1.152", "product_commit": "b" * 40,
+        "wheel_sha256": "c" * 64, "shards": "12", "proof_nonce": "d" * 16,
+    }
+
+    def start(*args, target=repo, ref="main"):
+        return pub.main([
+            "workflow-run", "--repo", target, "--workflow", "release-proof.yml", "--ref", ref, *args,
+        ], runner=sender)
+
+    request = ("--inputs", json.dumps(fields))
+    assert start(*request) == 2
+    assert calls == []
+    monkeypatch.setattr(
+        git_credentials, "load_selector", lambda **_: git_credentials.SelectorState({"machinery": repo}, "e" * 64),
+    )
+    assert start(*request) == 0
+    assert calls == [[
+        "gh", "workflow", "run", "release-proof.yml", "--repo", repo, "--ref=main",
+        *(f"--raw-field={name}={value}" for name, value in fields.items()),
+    ]]
+    calls.clear()
+    assert start(*request, target="unit/public") == 2
+    assert start(*request, target="learn-ukrainian/machinery") == 2
+    assert start(*request, target=f"example.org/{repo}") == 2
+    assert start(*request, ref="refs/heads/main") == 2
+    assert start(*request, ref="feature") == 2
+    assert start() == 2
+    for missing in fields:
+        assert start("--inputs", json.dumps({k: v for k, v in fields.items() if k != missing})) == 2
+    for key, bad in [
+        ("extra", "true"), ("commit_sha", "a" * 39), ("product_commit", "A" * 40),
+        ("baseline_tag", "v1.2.3-rc"), ("wheel_sha256", "z" * 64), ("proof_nonce", "e" * 15),
+        ("proof_nonce", "e" * 65), ("shards", 1), ("shards", "13"), ("shards", "0"), ("shards", "1\n"),
+    ]:
+        assert start("--inputs", json.dumps({**fields, key: bad})) == 2
+    for args in [(*request, *request), ("--inputs", '{"shards":"1",' + request[1][1:])]:
+        with pytest.raises(SystemExit) as exc:
+            start(*args)
+        assert exc.value.code == 2
+    assert calls == []
