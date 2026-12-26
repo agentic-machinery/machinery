@@ -66,6 +66,12 @@ EARLY_END_S = 86400.0
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Dispatcher codes that name the job itself: its brief, options, card or model. The same request cannot pass later.
+# Exit 2 alone proves nothing, because a Git or GitHub failure exits 2 as well.
+_PERMANENT_REFUSAL_RE = re.compile(
+    r"(?:^|[:|] )(?:brief_(?!base_unreadable|clause_invalid: cannot load)[a-z0-9_]+"
+    r"|invalid_(?:agent_model|job_kind_for_mode|owned_paths|worklist_route)\b|worklist requires )"
+    r"|MECHANICAL_TASK_REFUSED|has no ## Dependencies section|\(unparseable\)|in the model catalog|model catalog (?:allows|lists|models\.)")
 _ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
 _ALLOWED_AGENTS = frozenset({"agy", "claude", "codex"})
 _TRACKS = ("machinery", "A1", "history", "biography", "KubeDojo")
@@ -495,7 +501,13 @@ def _default_dispatch(cmd: list[str]) -> tuple[int, str]:
         proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             cmd, capture_output=True, text=True, timeout=DISPATCH_TIMEOUT_S, check=False, errors="replace",
         )
-        return proc.returncode, proc.stdout.strip()[:4096]
+        output = proc.stdout.strip()[:4096]
+        if proc.returncode and "worklist_refused " in output:
+            # A refused brief or option leaves no task record. Its cause is only the last line of stderr.
+            cause = (proc.stderr.strip().splitlines() or [""])[-1]
+            if cause.startswith("dispatcher: "):
+                output += "\n" + cause
+        return proc.returncode, output
     except subprocess.TimeoutExpired as exc:
         # The dispatcher announces its admission hold before preparing the checkout.
         return 124, (exc.stdout or b"").decode(errors="replace").strip()[:4096]
@@ -664,6 +676,22 @@ def _unspawned(record: dict) -> bool:
                 and no_child))
 
 
+def _permanent_refusal(record: Mapping[str, Any] | None, lines: list[str]) -> str | None:
+    """The reason when this refusal names the job itself, else None. An unknown cause is retried."""
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    if record is not None:
+        bucket = record.get("never_started_reason")
+        reason = str(record.get("error") or bucket)
+    else:
+        bucket = StartRefusal.ELIGIBILITY
+        cause = next((line for line in reversed(lines) if line.startswith("dispatcher: ")), "")
+        reason = store._format_refusal_error(bucket, cause.removeprefix("dispatcher: "))
+    if bucket == StartRefusal.BOUNDARY or (bucket == StartRefusal.ELIGIBILITY and _PERMANENT_REFUSAL_RE.search(reason)):
+        return reason
+    return None
+
+
 def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dict]) -> str:
     """Only the dispatcher can prove launch or refusal. A CLI exit or a missing file cannot."""
     task = attempt["task_id"]
@@ -674,17 +702,24 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
     try:
         record = store.read(task, attempt.get("run_nonce"), missing_ok=True)
         if record is None:
-            if code and f"worklist_refused {task}" in lines:
-                return "refused"
+            proven = bool(code) and f"worklist_refused {task}" in lines
+            found: list[dict] = []
             # A pre-hold refusal is filed under its own ID. Recover a lost reply only from
             # positive evidence for this unique request, never from time elapsed or absence.
-            if (reply is None or code) and "run_nonce" not in attempt and store.list_tasks(
-                statuses=frozenset({"failed"}), include_archive=True,
-                match_metadata=lambda *fields: fields[-1] >= attempt["dispatched_at"][:10],
-                match_record=lambda r: r.get("requested_task_id") == task and _unspawned(r),
-            ):
-                return "refused"
-            return "pending"
+            if proven or ((reply is None or code) and "run_nonce" not in attempt):
+                try:
+                    found = store.list_tasks(
+                        statuses=frozenset({"failed"}), include_archive=True,
+                        match_metadata=lambda *fields: fields[-1] >= attempt["dispatched_at"][:10],
+                        match_record=lambda r: r.get("requested_task_id") == task and _unspawned(r),
+                    )
+                except (OSError, ValueError):
+                    if not proven:
+                        raise
+            if not (proven or found):
+                return "pending"
+            attempt["refusal"] = _permanent_refusal(found[0] if found else None, lines)
+            return "refused"
     except (OSError, ValueError):
         return "pending"
     nonce = record.get("run_nonce")
@@ -693,6 +728,7 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
         return "pending"
     attempt["run_nonce"] = nonce
     if _unspawned(record):
+        attempt["refusal"] = _permanent_refusal(record, lines)
         return "refused"
     started = _moment(record.get("provider_started_at"))
     if started is None:
@@ -725,6 +761,12 @@ def _settle(state_dir: Path, state: dict, slot: str, queue: list[dict], reply: t
         result = _launch_result(attempt, reply, queue)
         if result == "refused":
             del state["dispatches"][slot]
+            reason, entry = attempt.pop("refusal", None), attempt.get("entry_key")
+            if reason and entry:
+                pool = attempt.get("pool", slot)
+                state.setdefault("permanent_refusals", {})[f"{pool}:{entry}"] = {
+                    "pool": pool, "entry_key": entry, "reason": reason, "refused_at": attempt["dispatched_at"],
+                    **{key: attempt[key] for key in ("item_id", "issue_ref", "task_id", "window_resets_at")}}
         elif result == "dispatched":
             attempt.update(status="dispatched", queue_pending=True)
             pool = attempt.get("pool", slot)
@@ -1015,6 +1057,13 @@ def tick(
                 reserved=pool_pace.is_review_reserved(pool, pools_map[pool]),
             )
 
+        # A refusal ends with its allowance window, or when the entry leaves the list.
+        queued = {_entry_key(raw) for raw in queue}
+        refusals = state["permanent_refusals"] = {
+            key: refusal for key, refusal in state.get("permanent_refusals", {}).items()
+            if refusal["entry_key"] in queued and refusal["window_resets_at"] == state.get("windows", {}).get(refusal["pool"])
+            and (_moment(refusal["window_resets_at"]) or now) > now}
+
         starts = 0
         for raw in queue.copy():
             if starts >= 2 or not eligible or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S:
@@ -1027,7 +1076,7 @@ def tick(
             if item["item_id"] in refused or _conflicts(item, paths, holds):
                 continue
             for pool in sorted(eligible, key=rank):
-                if not pool_matches_item(pool, item):
+                if not pool_matches_item(pool, item) or f"{pool}:{_entry_key(raw)}" in refusals:
                     continue
                 fc = report["pools"][pool]
                 elapsed = time.monotonic() - began
@@ -1063,8 +1112,9 @@ def tick(
                         timeout = reply[0] == 124 and result == "pending"
                         action = "dispatch_timeout" if timeout else "dispatch_failed"
                         detail = "timed out" if timeout else f"failed (exit {reply[0]})" if reply[0] else "was refused"
-                        note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
-                             f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} {detail} ({result}).")
+                        if f"{pool}:{attempt['entry_key']}" not in refusals:  # that notice names the reason, below
+                            note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
+                                 f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} {detail} ({result}).")
                         fc.update(action=action, reason=result)
                     else:
                         fc.update(action="already_dispatched", reason="awaiting_provider")
@@ -1074,6 +1124,14 @@ def tick(
                 holds.append(attempt)
                 del eligible[pool]
                 break
+
+        # Sent from the record, so a notice that could not be delivered is tried again on the next tick.
+        for key, refusal in refusals.items():
+            pool, until = refusal["pool"], refusal["window_resets_at"]
+            note(state, f"refused:{key}:{until}", "dispatch_failed", pool, cto,
+                 f"Account watch: item {refusal['item_id']} ({refusal['issue_ref']}) was refused on {pool} and is passed "
+                 f"over there until {until}: {refusal['reason']}. To try it sooner, repair the cause, then remove "
+                 "and enqueue the item again.")
 
         for pool in eligible:
             fc = report["pools"][pool]
@@ -1185,6 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "enabled": bool(((cfg or {}).get("account_watch") or {}).get("enabled", False)),
             "queue_items": len(load_queue(state_dir)), "dispatches": state.get("dispatches") or {},
+            "permanent_refusals": list((state.get("permanent_refusals") or {}).values()),
             "totals": state.get("totals") or {}, "last_forecasts": state.get("last_forecasts") or {},
         }, indent=2, sort_keys=True))
         return 0
