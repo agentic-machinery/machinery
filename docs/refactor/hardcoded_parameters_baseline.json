@@ -119,11 +119,9 @@
    "provider_account": 2
   },
   "lu_machinery/agent_runtime/adapters/claude.py": {
-   "effort": 1,
    "host_port": 1,
    "interval_timeout": 3,
    "limit": 1,
-   "model_id": 1,
    "provider_account": 1
   },
   "lu_machinery/agent_runtime/adapters/codex.py": {
