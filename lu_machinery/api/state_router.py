@@ -4632,6 +4632,9 @@ def compute_account_pace(
             status_reason = str(weekly.get("reason") or "no_weekly_window")
 
     announced_dt = subscriptions._moment(verdict.get("announced_reset_at")) if effective_status == "fresh" else None
+    if announced_dt is not None and announced_dt <= now:  # nothing counts to the meter's later reset any more
+        deadline_at = runs_out_before_reset_s = None
+        acct_verdict = {**acct_verdict, "required_burn_pct_per_hour": None}
     # The sentence the pages show. ``verdict`` stays what routing reads.
     word_kind, word = subscriptions.account_word(
         acct_verdict["verdict"],
@@ -4675,15 +4678,12 @@ def compute_account_pace(
         else:
             banked = panel_values.mapping(row.get("banked_resets"))
             if banked.get("status") == "ok" and isinstance(banked.get("count"), int):
-                expiries, left = [], banked["count"]
-                for item in panel_values.rows(banked.get("items"), 64):
-                    if not isinstance(item.get("expires_on"), str) or not item["expires_on"]:
-                        continue
-                    if subscriptions.free_reset_passed(item["expires_on"], now):
-                        count = item.get("count")
-                        left -= count if isinstance(count, int) else 1
-                    else:
-                        expiries.append(item["expires_on"])
+                # The entries keep passed resets, which ``count`` may already leave out: count the usable ones here.
+                entries = panel_values.rows(banked.get("items"), 64)
+                live = [(item.get("expires_on"), item["count"] if isinstance(item.get("count"), int) else 1)
+                        for item in entries if not subscriptions.free_reset_passed(item.get("expires_on"), now)]
+                left = sum(count for _day, count in live) if entries else banked["count"]
+                expiries = [day for day, count in live if isinstance(day, str) and day for _ in range(count)]
                 if left > 0:
                     reset_credits_out = {"status": "ok", "available_count": left, "expires_at": expiries[:16]}
 

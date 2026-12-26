@@ -1809,7 +1809,7 @@ def _age_stored_pace(data: dict[str, Any], now: float) -> bool:
                   or (None if "forecast" in row else "recent_use_unknown"))
         if reason is not None:
             changed = True
-            row.update(verdict="unknown", verdict_label="unknown", projected_expire_pct=None,
+            row.update(verdict="unknown", verdict_label="unknown", word="unknown", word_kind="unknown", projected_expire_pct=None,
                        required_burn_pp_per_h=None, held_by_line=False, full_speed=False,
                        status="unknown", status_reason="stale_reading" if reason == "stale" else reason, exhausted=False,
                        burn_pp_per_h=None, affordable_pp_per_h=None, headroom_pp_per_h=None, headroom_workers=None,
@@ -1954,6 +1954,9 @@ def _apply_dynamic_aging(
                 row.update(
                     verdict="unknown",
                     verdict_label="unknown",
+                    word="unknown",
+                    word_kind="unknown",
+                    announced_reset_at=None,
                     projected_expire_pct=None,
                     required_burn_pp_per_h=None,
                     held_by_line=False,

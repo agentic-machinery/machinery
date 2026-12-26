@@ -495,7 +495,7 @@ def _weekly_limit(
         item["required_burn_pct_per_hour"] = pstate.get("required_burn_weekly_pct_per_hour")
         item["held_by_line"] = pstate.get("held_by_line")
         item["full_speed"] = pstate.get("full_speed")
-    resets_at = subscriptions._moment(weekly.get("resets_at"))
+    resets_at = subscriptions._moment(pstate.get("announced_reset_at") or weekly.get("resets_at"))
     fresh_ok = reading.get("status") == "fresh" and weekly.get("status") == "ok"
     used = subscriptions._window_used_pct(weekly) if fresh_ok else None
     if used is not None:

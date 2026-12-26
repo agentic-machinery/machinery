@@ -1947,7 +1947,7 @@
     if (row.reading.status === "stale") return "reading is stale";
     if (row.reading.status === "missing") return accountPlainReason(row.reading.reason) || "no reading yet";
     if (row.verdict === "ok") return row.fullSpeed ? "full speed" : "";
-    if (row.verdict !== "unknown" || row.word) return "";
+    if (row.verdict !== "unknown") return "";
     return accountPlainReason(row.unknownReason) || "cannot be judged";
   }
 
@@ -2011,7 +2011,8 @@
       const central = deriveCentralVerdict(acct.verdict, acct.status, acct.exhausted === true, fresh && !expired);
       // The server decides the words and their sign (subscriptions.account_word). A row that the page or the store
       // withdrew keeps no words.
-      const worded = central !== "unknown" && typeof acct.word === "string" && accountVerdictMeta(acct.word_kind);
+      const worded = fresh && !expired && (central !== "unknown" || acct.word_kind === "unknown")
+        && typeof acct.word === "string" && accountVerdictMeta(acct.word_kind);
       const verdict = worded ? acct.word_kind : central;
       const burnPpPerH = fresh && !expired && typeof acct.burn_pp_per_h === "number" && Number.isFinite(acct.burn_pp_per_h)
         ? acct.burn_pp_per_h : null;

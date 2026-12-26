@@ -972,12 +972,12 @@ def account_word(
     Only the pages read them. Routing reads ``verdict``, which calls an account ``ok`` that loses up to
     ``TOO_SLOW_EXPIRE_PCT`` at its reset, or that has almost nothing left and its reset near.
     """
-    if verdict == "unknown":
-        return "unknown", "unknown"
     empty = verdict == "used_up" or (used_pct is not None and used_pct > pool_pace.EXHAUSTED_USED_PCT)
-    if back_at is not None and back_at <= now:  # only an announced reset can be late: a passed meter reset is unknown
+    if back_at is not None and back_at <= now:  # the meter does not show the new week yet
         due = f"reset due since {back_at:%H:%M} UTC"
         return ("used_up", f"used up, {due}") if empty else ("unknown", due)
+    if verdict == "unknown":
+        return "unknown", "unknown"
     if empty:
         if back_at is None:
             return "used_up", "used up"
@@ -1648,10 +1648,10 @@ def _plan_day(value: object) -> datetime | None:
         return None
 
 
-def free_reset_passed(expires: str, now: datetime) -> bool:
-    """Whether a free reset can no longer be used. A bare day counts to its end; an unreadable date has not passed."""
+def free_reset_passed(expires: object, now: datetime) -> bool:
+    """Whether a free reset can no longer be used. A bare day counts to its end; without a readable date it has not passed."""
     day = _plan_day(expires)
-    end = day + timedelta(days=1) if day is not None else _moment(expires)
+    end = day + timedelta(days=1) if day is not None else _moment(expires)  # not-a-parameter: the end of that day
     return end is not None and end <= now
 
 
@@ -2210,7 +2210,7 @@ def announced_codex_reset(batch_state: Path, now: datetime) -> datetime | None:
     It counts from ``seen_at`` until five hours after ``scheduled_for``. A missing or damaged file is no announcement.
     """
     try:
-        raw = _dict(json_depth.loads((batch_state / "cto" / "codex-reset.json").read_text(encoding="utf-8"), max_depth=8))
+        raw = _dict(json_depth.loads((batch_state / "cto" / "codex-reset.json").read_text(encoding="utf-8"), max_depth=8))  # not-a-parameter: one flat object
     except (OSError, ValueError, RecursionError):
         return None
     scheduled, seen = _moment(raw.get("scheduled_for")), _moment(raw.get("seen_at"))
@@ -2240,12 +2240,15 @@ def with_announced_reset(
         if began is not None and began > end - timedelta(hours=1):  # not-a-parameter: the announced reset has happened
             continue
         state["announced_reset_at"] = _iso(end)
-        if end <= now:
-            continue
         row = _dict(rows.get(accounts.get(pool)))
-        forecast = _forecast(_dict(row.get("reading")), _dict(row.get("weekly")),
-                             _number(_dict(state.get("unspent_headroom")).get("burn_pct_per_hour")), end,
+        burn = _number(_dict(state.get("unspent_headroom")).get("burn_pct_per_hour")) if end > now else None
+        forecast = _forecast(_dict(row.get("reading")), _dict(row.get("weekly")), burn, end,
                              _headroom_thresholds((config or {}).get("unspent_headroom")), now)
+        if end <= now:  # the week is over and the new one is not on the meter: no pace until then
+            if forecast["reason"] == "recent_use_unknown":
+                forecast = _headroom("unknown", "reset_passed", resets=(end - now).total_seconds())
+            state.update(target_used_pct=None, required_burn_pct_per_hour=None, unspent_headroom=forecast)
+            continue
         # After an early reset the level at which this window began is not in the status: no even line then.
         start = None if state.get("window_start_source") == "early_reset" else began
         state.update(
