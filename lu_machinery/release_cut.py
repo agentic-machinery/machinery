@@ -2434,7 +2434,7 @@ def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
     window whose reset has passed counts as unknown. A missing, stale or unknown reading refuses
     nothing; the canary itself still decides.
     """
-    from lu_machinery.agent_runtime import model_pause
+    from lu_machinery.agent_runtime import agy_accounts, model_pause
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
     from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, resolve_codex_account_label
     from lu_machinery.fleet import claude_account_lane
@@ -2458,6 +2458,7 @@ def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
 
     exhausted = []
     for route, (model, options) in sorted(plan.items()):
+        route_name = route
         windows: dict[str, object] = {}
         if route == "claude":
             # The account's own meter (#10630); a row that is not a fresh reading is unknown.
@@ -2472,10 +2473,20 @@ def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
                 except CodexAccountRefused:
                     continue
                 record = mapping(view.get("codex_accounts"), {"sub": "codex:a", "b-sub": "codex:b"}.get(label, ""))
-            elif route == "agy" and model.startswith("claude-"):
-                continue  # an AGY Claude model draws other windows
+            elif route == "agy":
+                if model.startswith("claude-"):
+                    continue  # an AGY Claude model draws other windows
+                try:
+                    label = agy_accounts.resolve_agy_account_label(options.get("--agy-account"))
+                except agy_accounts.AgyAccountRefused:
+                    continue
+                if label == agy_accounts.DEFAULT_AGY_ACCOUNT:
+                    record = mapping(view.get("agents"), "gemini")
+                else:
+                    record = mapping(view.get("agy_accounts"), agy_accounts.AGY_ACCOUNT_POOLS[label])
+                    route_name = f"agy account {label}"
             else:
-                record = mapping(view.get("agents"), "gemini" if route == "agy" else route)
+                record = mapping(view.get("agents"), route)
             probe = mapping(record, "codexbar")
             # The probe's own freshness decides; a route status the pace overlay set to unknown does not.
             if probe.get("stale") is False and probe.get("freshness") == "fresh":
@@ -2491,7 +2502,7 @@ def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
             reset = model_pause._reset_instant(window.get("resets_at") if isinstance(window, Mapping) else None)
             if used is None or used < 100 or (reset is not None and reset <= now):
                 continue
-            exhausted.append(f"{route} ({model}) {name} window, resets "
+            exhausted.append(f"{route_name} ({model}) {name} window, resets "
                              + (reset.isoformat(timespec="minutes") if reset else "at an unknown time"))
     if not exhausted:
         return None

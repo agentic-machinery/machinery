@@ -1296,6 +1296,52 @@ def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkey
     assert (cut.work / "product" / "pyproject.toml").is_file()
 
 
+@pytest.mark.parametrize("a_left,b_left", [(90, 0), (0, 90)])
+def test_agy_canary_checks_only_the_planned_accounts_gemini_windows(monkeypatch, a_left, b_left):
+    """Swapping the exhausted account must reverse the decision for both plans."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import state_router
+
+    def probe(left):
+        return {"stale": False, "freshness": "fresh", "windows": {"primary": {"remaining_pct": left}}}
+
+    now = datetime.now(UTC)
+    monkeypatch.setattr(state_router, "agy_accounts_configured", lambda: True)
+    rows = state_router._agy_account_rows(current_time=now, usage_dir=None, is_stale=False,
+                                          in_flight=None, fresh_probe=probe(b_left))
+    budget = state_router._public_routing_budget({
+        "diagnostics": {"stale": False}, "agents": {"gemini": {"codexbar": probe(a_left)}}, "agy_accounts": rows,
+    })
+
+    def refusal(options, model="gemini-4-neon-high"):
+        return release_cut.canary_allowance_refusal(budget, {"agy": (model, options)}, now=now)
+
+    reason = refusal({"--agy-account": "b"})
+    if b_left == 0:
+        assert reason and "account b" in reason
+    else:
+        assert reason is None
+    assert (refusal({"--agy-account": "a"}) is not None) == (a_left == 0)
+    assert refusal({}) == refusal({"--agy-account": "a"})
+    assert refusal({"--agy-account": "b"}, "claude-opus-5-6") is None
+
+
+@pytest.mark.parametrize("row", [None, "unreadable", {"codexbar": {
+    "stale": True, "freshness": "stale", "windows": {"primary": {"remaining_pct": 0}},
+}}], ids=["missing", "malformed", "stale"])
+def test_unknown_agy_b_meter_never_falls_back_to_exhausted_a(row):
+    from datetime import UTC, datetime
+
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS
+
+    probe = {"stale": False, "freshness": "fresh", "windows": {"primary": {"remaining_pct": 0}}}
+    budget = {"diagnostics": {"stale": False}, "agents": {"gemini": {"codexbar": probe}},
+              "agy_accounts": {} if row is None else {AGY_ACCOUNT_POOLS["b"]: row}}
+    plan = {"agy": ("gemini-4-neon-high", {"--agy-account": "b"})}
+    assert release_cut.canary_allowance_refusal(budget, plan, now=datetime.now(UTC)) is None
+
+
 def test_preflight_checks_the_configured_codex_account_window(tmp_path, monkeypatch, capsys):
     """Defect class: preflight judges the exhausted account a even when the candidate selects account b."""
     from lu_machinery import host_context
