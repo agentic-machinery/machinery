@@ -40,6 +40,17 @@
   .pl-steps summary, #pages-content summary { min-height: 28px; color: var(--link); }
   .pl-points li { margin: 6px 0; overflow-wrap: anywhere; }
   .pl-order { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 24rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  .pl-actions, .pl-receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+  .pl-receipt { background: var(--soft); border-radius: 6px; justify-content: space-between; padding: 8px 12px; overflow-wrap: anywhere; }
+  .pl-action { min-height: 44px; padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; color: var(--link); background: var(--card); border: 1px solid; border-radius: 6px; }
+  .pl-action:hover, .pl-action.primary { background: var(--link); color: var(--card); border-color: var(--link); }
+  .pl-action:disabled { opacity: .7; cursor: wait; }
+  #page-confirm { color: var(--fg); background: var(--card); width: min(34rem, 94vw); border: 1px solid var(--line); border-radius: 10px; padding: 20px; overflow-wrap: anywhere; }
+  #page-confirm::backdrop { background: rgb(0 0 0 / .55); }
+  #page-confirm h2 { margin: 0 0 8px; }
+  #page-confirm textarea { display: block; width: 100%; margin: 6px 0; padding: 8px; border: 1px solid var(--muted); border-radius: 6px; color: inherit; background: var(--bg); font: inherit; font-size: 16px; }
+  #page-confirm [role=alert] { color: var(--warn); }
+  #page-confirm .pl-actions { justify-content: flex-end; }
   #pages-content td { overflow-wrap: anywhere; }
   @media (max-width: 640px) {
     .pl-facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
@@ -82,6 +93,7 @@
     <p id="pages-count" class="muted" role="status" hidden></p>
     <div id="pages-content" class="stacked">Loading…</div>
   </section>
+  <dialog id="page-confirm" aria-labelledby="request-title"></dialog>
 </main>
 <script>
 "use strict";
@@ -92,6 +104,7 @@ const {
 
 const LIST_URL = "/api/state/pages/v1";
 const DETAIL_URL = "/api/state/page/v1";
+const REQUESTS_URL = "/api/state/page-requests/v1";
 // Where the content lives: its files and pull requests, and the public site. The server fills in the repository's name.
 const content = {files: null, site: null};
 const ROWS_PER_GROUP = 8;
@@ -505,6 +518,143 @@ function stepDetails(step) {
     `<dt>${name}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl>${orderHtml(step.prompt)}</details>`;
 }
 
+const ACTIONS = {redo: "Do it again", repair: "Repair this page", fault: "Report a fault", stop: "Stop"};
+const requestsUrl = page => `${REQUESTS_URL}/${encodeURIComponent(page.kind)}/${encodeURIComponent(page.slug)}`;
+const repairSteps = page => list(page.steps).filter(step => step.requestable && step.status !== "done");
+const actionButton = (action, key = "") =>
+  `<button type="button" class="pl-action" data-action="${action}" data-key="${escapeHtml(key)}" data-detail-key="${action}:${escapeHtml(key)}">${ACTIONS[action]}</button>`;
+
+function orderState(page, order) {
+  // A Fleet delivery may be running before the coordinator has even read the message.
+  const task = list(page.tasks).find(t => t.match_kind === "page_label" && t.task_id === order.task_id
+    && Date.parse(t.started_at || t.finished_at) >= Date.parse(order.created_at));
+  if (order.stop === "withdrawn") return ["Withdrawn", false];
+  if (task?.status === "done") return [`Finished · ${day(task.finished_at) || "time unknown"}`, false];
+  if (["failed", "timeout", "rate_limited", "cancelled", "crashed", "no_deliverable", "blocked"].includes(task?.status)) {
+    return [`Work ended · ${words(task.status)}`, false];
+  }
+  if (!task && ["expired", "failed", "dead_lettered"].includes(order.delivery)) return ["Delivery failed", false];
+  const running = task?.status === "running" && day(task.started_at);
+  const state = running ? `Running since ${day(task.started_at)}` : "Ordered";
+  const stop = order.stop === "requested" ? " · Stop requested" : order.stop ? " · Stop message failed" : "";
+  return [state + stop, true];
+}
+
+function orderHtmlFor(page, order) {
+  const [state, active] = orderState(page, order);
+  const step = list(page.steps).find(item => item.id === order.step);
+  const label = order.action === "redo" ? stepName(step || {id: order.step}) : ACTIONS[order.action];
+  return `<div class="pl-receipt"><div>${escapeHtml(label)} · <b>${escapeHtml(state)}</b>`
+    + `<br><span class="muted">Requested ${escapeHtml(day(order.created_at) || "at an unknown time")}</span></div>`
+    + (active && !order.stop ? actionButton("stop", order.request_id) : "") + "</div>";
+}
+
+function pageActions(page) {
+  if (!page.workflow_sha256 && !page.orders) return "";
+  const orders = list(page.orders);
+  const active = orders.filter(order => orderState(page, order)[1]);
+  const recent = orders.filter((order, i) => i === 0 || active.includes(order));
+  const history = orders.filter(order => !recent.includes(order));
+  const buttons = page.canRequest ? `<div class="pl-actions">`
+    + (repairSteps(page).length && !active.some(o => o.action === "repair") ? actionButton("repair") : "")
+    + actionButton("fault") + "</div>" : "";
+  return (page.ordersUnavailable ? '<p class="warn">Requests could not be refreshed. New requests are paused.</p>' : "")
+    + recent.map(order => orderHtmlFor(page, order)).join("") + buttons
+    + (history.length ? fold("requests", "Earlier requests", history.map(order => orderHtmlFor(page, order)).join("")) : "");
+}
+
+function stepActions(page, step) {
+  const order = list(page.orders).find(o => o.step === step.id);
+  const repair = list(page.orders).find(o => o.action === "repair" && list(o.steps).includes(step.id) && orderState(page, o)[1]);
+  const show = page.canRequest && step.requestable && !(order && orderState(page, order)[1]);
+  const pending = repair ? `<p>Repair requested ${escapeHtml(day(repair.created_at))}. See the page request above.</p>` : "";
+  return pending + (order ? orderHtmlFor(page, order) : "") + (show && !repair ? actionButton("redo", step.id) : "");
+}
+
+function preview(page, action, key) {
+  const steps = list(page.steps);
+  const step = steps.find(item => item.id === key);
+  const order = list(page.orders).find(item => item.request_id === key);
+  const who = item => roleName(item.planned?.who) || "a worker chosen by the coordinator";
+  let what, after;
+  if (action === "stop") {
+    const target = steps.find(item => item.id === order.step);
+    what = `Withdraw “${target ? stepName(target) : ACTIONS[order.action]}” requested ${day(order.created_at)} if it is still waiting. Otherwise ask the coordinator to stop it.`;
+    after = "Nothing is undone. Existing proof stays. Work may continue until the coordinator responds.";
+  } else if (action === "fault") {
+    what = "The coordinator will ask a worker to investigate the fault you describe.";
+    after = "Reporting changes no proof. If the page changes, its checks and reviews must be repeated.";
+  } else if (action === "repair") {
+    what = "Ask the coordinator to arrange the open steps in order, waiting for proof and stopping at any decision. "
+      + repairSteps(page).map(item => `${stepName(item)} (${who(item)})`).join(" → ") + ".";
+    after = "If the page changes, checks and reviews of the previous text no longer count and must be repeated.";
+  } else {
+    what = `Ask the coordinator to repeat “${stepName(step)}” with ${who(step)}. ${step.planned?.title || step.title || ""}`;
+    const affected = new Set([step.id]);
+    for (const item of steps) if (list(item.needs).some(id => affected.has(id))) affected.add(item.id);
+    const later = steps.filter(item => item.id !== step.id && affected.has(item.id) && item.requestable);
+    after = later.length ? `If their inputs change, these steps need fresh proof: ${names(later.map(stepName))}.`
+      : "If the result changes, checks and reviews that depend on it must be repeated.";
+  }
+  return `<p>${escapeHtml(what)}</p><p>${escapeHtml(after)}</p>`
+    + '<p class="muted">This sends a request only. It starts no work and grants no approval.</p>';
+}
+
+function confirmRequest(page, button, onReceipt) {
+  const {action, key} = button.dataset;
+  const dialog = document.getElementById("page-confirm");
+  if (dialog.open) return;
+  const fault = action === "fault";
+  dialog.innerHTML = `<h2 id="request-title">${ACTIONS[action]}</h2><strong>${escapeHtml(pageTitle(page))}</strong>`
+    + preview(page, action, key)
+    + `<label>${fault ? "What is wrong?" : "Note for the coordinator (optional)"}<textarea maxlength="1000" ${fault ? "required" : ""}></textarea></label>`
+    + '<small>Up to 1,000 characters. Leave out private information.</small><p role="alert"></p>'
+    + '<div class="pl-actions"><button type="button" class="pl-action" autofocus>Cancel</button>'
+    + `<button type="button" class="pl-action primary">${action === "stop" ? "Confirm stop" : "Send request"}</button></div>`;
+  const [cancel, send] = dialog.querySelectorAll("button");
+  const note = dialog.querySelector("textarea"), error = dialog.querySelector("[role=alert]");
+  const slot = `${requestsUrl(page)}:${action}:${key}`;
+  note.oninput = () => { error.textContent = ""; };
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (send.disabled) event.preventDefault(); };
+  send.onclick = async event => {
+    if (send.disabled || event.detail > 1) return;
+    if (fault && !note.value.trim()) { error.textContent = "Describe the fault before sending."; note.focus(); return; }
+    send.disabled = cancel.disabled = note.disabled = true;
+    error.textContent = "Sending…";
+    try {
+      // Only a random retry key survives reload, never the note. A link contains neither.
+      const id = action === "stop" ? key : sessionStorage.getItem(slot) || crypto.randomUUID().replaceAll("-", "");
+      sessionStorage.setItem(slot, id);
+      const body = {action, request_id: id, words: note.value};
+      if (action !== "stop") body.revision = page.request_revision;
+      if (action === "redo") body.step = key;
+      const response = await fetch(requestsUrl(page), {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body), signal: AbortSignal.timeout(15000), redirect: "error"});
+      const result = await response.json();
+      if (!response.ok) {
+        if (response.status < 500) sessionStorage.removeItem(slot);
+        error.textContent = response.status === 429 ? "The limit is 20 requests an hour. Please try later."
+          : response.status === 409 ? "This request or the plan has changed. Close this window and refresh before sending."
+          : response.status === 400 || response.status === 422 ? "Check the step and remove private details or control characters."
+          : "The request could not be confirmed. Refresh the page to check it.";
+        return;
+      }
+      if (!Array.isArray(result.orders)) throw new Error();
+      sessionStorage.removeItem(slot);
+      dialog.close();
+      onReceipt(result.orders);
+    } catch {
+      error.textContent = "No confirmation arrived. Retry with the same note or reload to check the request.";
+    } finally {
+      send.disabled = cancel.disabled = note.disabled = false;
+    }
+  };
+  dialog.showModal();
+  if (fault) note.focus();
+}
+
+
 function renderStep(step, page) {
   const [, label] = STATUSES[statusOf(step)];
   const older = step.plan_version?.status === "older_plan_valid" ? ' <span class="pl-tag">Done under an older plan</span>' : "";
@@ -514,7 +664,7 @@ function renderStep(step, page) {
   return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}: ${escapeHtml(label.toLowerCase())}${older}</h4>`
     + `<dl class="pl-facts"><dt>Planned</dt><dd>${escapeHtml(object(step.planned)?.title || step.title || "Not known")}</dd>`
     + `<dt>Actual</dt><dd>${actualHtml(step)}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(step, list(page.steps)))}</dd>${next}</dl>`
-    + `${renderPoints(step)}${stepDetails(step)}</div></li>`;
+    + `${renderPoints(step)}${stepDetails(step)}${stepActions(page, step)}</div></li>`;
 }
 
 function fold(key, label, html) {
@@ -561,7 +711,7 @@ function renderPage(data) {
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
     + `<p>${escapeHtml(summary)}</p>`
-    + `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p></div>`
+    + `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`
     + `<h3>Where it is</h3>${renderPlaces(page)}<h3>The steps</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
 }
@@ -685,6 +835,7 @@ function boot() {
   useRepository(element("pages").dataset.repository);
   let last = null;   // the last good answer; it stays on the page when a later call fails
   let failure = null;   // why the newest call gave nothing; it stays until a call succeeds
+  let orders = [], revision = 0;
   let held = null;   // the list is large and collected every few minutes: a young answer is used again without a call
 
   element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
@@ -719,10 +870,23 @@ function boot() {
   const runner = createPanelRunner({
     singleAsOf: true,
     fetchJson: async url => {
-      if (held && panelFreshness(held).state === "fresh" && panelAgeSeconds(held) < panelBoundSeconds(held) / 2) return held;
+      if (!isPage && held && panelFreshness(held).state === "fresh" && panelAgeSeconds(held) < panelBoundSeconds(held) / 2) return held;
       held = null;
       const reading = await Machinery.fetchJson(url);
       if (!isPage) reading.data = expandList(reading.data);
+      const page = reading.data.page;
+      if (isPage && page?.workflow_sha256) {
+        const before = revision;
+        try {
+          const receipt = await Machinery.fetchJson(requestsUrl(page));
+          if (!Array.isArray(receipt.data.orders)) throw new Error();
+          if (before === revision) orders = receipt.data.orders;
+          page.canRequest = !!page.request_revision && reading.data.stale === false && reading.data.availability === "ok";
+        } catch {
+          page.ordersUnavailable = true;
+        }
+        page.orders = orders;
+      }
       if (reading.data.availability === "ok") held = reading;
       return reading;
     },
@@ -757,6 +921,17 @@ function boot() {
   element("pages-filters").addEventListener("input", onFilter);
   element("pages-filters").addEventListener("submit", event => event.preventDefault());
   element("pages-content").addEventListener("click", event => {
+    const button = event.target.closest("button[data-action]");
+    if (button?.dataset.action && last?.data.page) {
+      confirmRequest(last.data.page, button, receipts => {
+        revision++;
+        orders = last.data.page.orders = receipts;
+        last.data.page.ordersUnavailable = false;
+        repaint();
+        element("pages-status").textContent = "Request recorded. The page history has been updated.";
+      });
+      return;
+    }
     const group = event.target.closest("button[data-group]")?.dataset.group;
     if (!group) return;
     if (!opened.delete(group)) opened.add(group);

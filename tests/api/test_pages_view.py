@@ -264,3 +264,20 @@ for (const input of [{pages}, compact]) {
   assert.match(renderList(data, {...none, state:'decision', text:'extra'}), /add the page to the plan/);
 }
 """)
+
+
+def test_page_orders_never_claim_mail_or_unrelated_work_as_a_started_step(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const order = {action: 'redo', request_id: 'a'.repeat(32), step: 'write', task_id: 'page-123',
+  created_at: '2026-12-25T02:15:51Z', delivery: 'running'};
+const show = (tasks, changes = {}) => visible(renderPage({page: page('lesson-01', {
+  orders: [{...order, ...changes}], tasks})}));
+const task = {task_id: order.task_id, match_kind: 'page_label', started_at: '2026-12-25T03:00:00Z'};
+assert.match(show([{...task, task_id: 'other', status: 'running'}]), /Ordered[\s\S]*25 Dec 2026, 02:15 UTC/);
+assert.match(show([{...task, status: 'queued'}]), /Ordered/);
+assert.match(show([{...task, status: 'running'}]), /Running[\s\S]*03:00 UTC/);
+assert.match(show([{...task, status: 'done', finished_at: '2026-12-25T03:05:00Z'}]), /Finished[\s\S]*03:05 UTC/);
+assert.doesNotMatch(show([{...task, status: 'failed'}]), /Finished/);
+assert.match(show([], {stop: 'withdrawn'}), /Withdrawn/);
+assert.match(show([{...task, status: 'running'}], {stop: 'requested'}), /Stop requested/);
+""")

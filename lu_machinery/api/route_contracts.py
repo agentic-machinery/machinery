@@ -720,6 +720,21 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="page-life-detail.v1",
     ),
     RouteContract(
+        "/api/state/page-requests/v1/{kind}/{slug}",
+        "exact",
+        "http",
+        "GET lists requests for a page. POST asks the coordinator for work or withdraws a request.",
+        "Fleet Comms messages and deliveries, checked against the stored page workflow.",
+        "Local only, no-store. Live receipts without message text. No new work from a stale workflow.",
+        ("pages.html", "operators"),
+        "Supplements the stored page detail with requests between collections.",
+        "high; unverified sender, bounded requests only, no approvals or execution",
+        "keep separate from the cached workflow",
+        locality="mixed",
+        mutates=True,
+        response_schema_version="page-requests.v1",
+    ),
+    RouteContract(
         "/api/state/seat/v1",
         "exact",
         "http",
@@ -1250,12 +1265,13 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "How each page was made: every lesson, life and history lesson with its planned steps beside what really happened, "
         "the difference, the proof and what comes next. Pages that wait for something come first; ?page={kind}/{slug} is "
         "the address of one page, ?view=steps lists the steps and ?view=plan compares the plan, the files and the public site.",
-        "GET /api/state/pages/v1 and GET /api/state/page/v1/{kind}/{slug}.",
+        "GET /api/state/pages/v1 and GET /api/state/page/v1/{kind}/{slug}. "
+        "GET and POST /api/state/page-requests/v1/{kind}/{slug}.",
         "Asks again when the answer is older than the 180-second collection (420-second stale bound); a failed call keeps "
         "the last answer and says so, and an unknown value shows its reason.",
         ("humans", "operators"),
-        "Reads the same records as the page-life calls; it starts and changes nothing.",
-        "low; read-only display with escaped text",
+        "Shows requests alongside the proof of work. Only the coordinator can start work.",
+        "high; confirmed clicks send bounded, unverified requests",
         "keep",
         label="Page history",
         nav_group="projects",
