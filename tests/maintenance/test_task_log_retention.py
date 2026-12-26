@@ -41,6 +41,7 @@ def _setup_store(
     monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     # CLI reads in these fixtures belong to the isolated store, even on a placed worker.
+    monkeypatch.delenv("LU_AGY_REVIEW_BROKER", raising=False)
     monkeypatch.setattr(peer_relay, "placed_review", lambda: False)
     monkeypatch.setattr(delegate_router.config, "BATCH_STATE_DIR", tasks.parent)
     hold_list = tmp_path / "holds.json"
@@ -1195,7 +1196,7 @@ def test_task_log_io_missing_stale_unsafe_and_corrupt_fail_closed(tmp_path: Path
         with pytest.raises(task_log_io.StaleTaskLogError):
             task_log_io.read_task_log_bytes(stale_target, not_before=relaunch_start)
         with pytest.raises(task_log_io.StaleTaskLogError):
-            task_log_io.read_task_log_tail(stale_target, not_before=relaunch_start)
+            task_log_io.read_task_log_tail(stale_target, limit=512, not_before=relaunch_start)
         with pytest.raises(task_log_io.StaleTaskLogError):
             task_log_io.inspect_task_log_below(dir_fd, stale_target.name, not_before=relaunch_start)
         # Reading Run 1 with Run 1's own start boundary still succeeds.
@@ -1217,7 +1218,16 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: compression mutates held/recent/tiny/non-log files, bypasses scheduled gate, or alters 7d expiry."""
-    tasks, archive, logs, hold_list, now, _old = _setup_store(tmp_path, monkeypatch)
+    tasks, archive, logs, hold_list, real_now, _old = _setup_store(tmp_path, monkeypatch)
+    # Freeze the module clock at hh:59:59 UTC so --scheduled tests cannot flake across a wall-clock hour turn.
+    now = real_now.replace(minute=59, second=59, microsecond=0)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(task_log_retention, "datetime", _FrozenDatetime)
     two_days = now - timedelta(days=2)
     ten_days = now - timedelta(days=10)
     six_hours = now - timedelta(hours=6)
@@ -1282,9 +1292,14 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     assert default_apply["compressed_entries"] == "0"
     assert raw_out.is_file() and raw_err.is_file()
 
-    # Scheduled mode keeps compression OFF by default even when LU_TASK_RETENTION_APPLY=1.
-    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))
+    # Scheduled mode skips outside its configured hour and keeps compression OFF by default when matched.
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str((now.hour + 1) % 24))
     monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    assert task_log_retention.main(["--scheduled"]) == 0
+    assert capsys.readouterr().out == ""
+    assert raw_out.is_file()
+
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))
     assert task_log_retention.main(["--scheduled"]) == 0
     sched = _summary(capsys)
     assert sched["compressed_entries"] == "0"
@@ -1347,14 +1362,20 @@ def test_compress_logs_preserves_bytes_holds_gates_and_expiry_floors(
     assert held_bad_arch_log.is_file() and not (logs / "held-bad-arch.stdout.log.gz").exists()
     (archive / "held-bad-arch.20261010T093000Z.archived.json").unlink()
 
-    # Once the corrupt archive is removed and held-no-stats has been backfilled, those 2 compress;
-    # the following repeated run is idempotent (0 compressed).
-    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    # Once the corrupt archive is removed and held-no-stats has been backfilled, scheduled mode with
+    # LU_TASK_LOG_COMPRESS=1 compresses those 2 logs; the following repeated run is idempotent (0 compressed).
+    monkeypatch.setenv("LU_TASK_RETENTION_HOUR_UTC", str(now.hour))
+    monkeypatch.setenv("LU_TASK_RETENTION_APPLY", "1")
+    monkeypatch.setenv("LU_TASK_LOG_COMPRESS", "1")
+    assert task_log_retention.main(["--scheduled"]) == 0
     followup = _summary(capsys)
     assert followup["compressed_entries"] == "2" and followup["errors"] == "0"
-    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    assert task_log_retention.main(["--scheduled"]) == 0
     repeat = _summary(capsys)
     assert repeat["compressed_entries"] == "0" and repeat["errors"] == "0"
+    monkeypatch.delenv("LU_TASK_RETENTION_HOUR_UTC", raising=False)
+    monkeypatch.delenv("LU_TASK_RETENTION_APPLY", raising=False)
+    monkeypatch.delenv("LU_TASK_LOG_COMPRESS", raising=False)
 
     # Once aged past the unchanged 7d floor, compressed logs expire normally even without --compress-logs.
     _write_record(tasks, "settled-ok", old=ten_days, pid=101, launch_mode="scope")
@@ -1534,3 +1555,61 @@ def test_compress_logs_toctou_race_and_concurrent_reader_safety(
     assert not unlink_raw.exists() and (logs / "unlink-fail.stdout.log.gz").is_file()
     assert task_log_io.read_task_log_bytes(unlink_raw) == (unlink_bytes, False)
     assert list(logs.glob(".compress.*.tmp")) == []
+
+
+def test_compress_logs_honors_task_log_retention_config_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: task_log_retention ignores task_log_retention.yaml overrides or fails open on invalid config."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+
+    tasks, _archive, logs, _hold_list, real_now, _old = _setup_store(tmp_path, monkeypatch)
+    now = real_now.replace(minute=30, second=0, microsecond=0)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(task_log_retention, "datetime", _FrozenDatetime)
+
+    two_days = now - timedelta(days=2)
+    four_days = now - timedelta(days=4)
+    small_payload = _jsonl_payload("small-ok", lines=40)
+    large_payload = _jsonl_payload("large-ok", lines=200)
+    assert 4096 < len(small_payload) < 8192 < len(large_payload)
+
+    _write_record(tasks, "young-2d", old=two_days)
+    young_log = _write_bytes_log(logs, "young-2d.stdout.log", large_payload, mtime=two_days)
+    _write_record(tasks, "small-4d", old=four_days)
+    small_log = _write_bytes_log(logs, "small-4d.stdout.log", small_payload, mtime=four_days)
+    _write_record(tasks, "large-4d", old=four_days)
+    large_log = _write_bytes_log(logs, "large-4d.stdout.log", large_payload, mtime=four_days)
+    _seed_stats(tasks)
+
+    override_dir = tmp_path / "cfg-override"
+    override_dir.mkdir(mode=0o755)
+    override_file = override_dir / "task_log_retention.yaml"
+    override_file.write_text("compression:\n  min_age_days: 3\n  min_bytes: 8192\n", encoding="utf-8")
+    override_file.chmod(0o644)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+
+    # Override raises the age floor to 3d and size floor to 8192 B: only large-4d compresses.
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    applied = _summary(capsys)
+    assert applied["compressed_entries"] == "1" and applied["errors"] == "0"
+    assert young_log.is_file() and not young_log.with_name(f"{young_log.name}.gz").exists()
+    assert small_log.is_file() and not small_log.with_name(f"{small_log.name}.gz").exists()
+    assert not large_log.exists() and large_log.with_name(f"{large_log.name}.gz").is_file()
+    assert task_log_io.read_task_log_bytes(large_log) == (large_payload, False)
+
+    # A cold invalid override fails closed with withheld_source=settings.
+    bad_dir = tmp_path / "cfg-bad"
+    bad_dir.mkdir(mode=0o755)
+    bad_file = bad_dir / "task_log_retention.yaml"
+    bad_file.write_text("compression:\n  min_age_days: 0.25\n", encoding="utf-8")
+    bad_file.chmod(0o644)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(bad_dir))
+    assert task_log_retention.main(["--apply", "--compress-logs"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+

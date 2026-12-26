@@ -2140,6 +2140,19 @@ def _validate_path_grants(data: Any, file_path: Path) -> None:
                 _fail(file_path, f"{prefix}.suffix", "expected .py or .test.ts")
 
 
+def _validate_task_log_retention(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "compression"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "task-log-retention.v1":
+        _fail(file_path, "schema_version", "expected task-log-retention.v1")
+    compression = _require_dict(root["compression"], file_path, "compression")
+    comp_keys = frozenset({"min_age_days", "min_bytes"})
+    _check_keys(compression, file_path, "compression", required=comp_keys, allowed=comp_keys)
+    _require_number(compression["min_age_days"], file_path, "compression.min_age_days", min_val=1)
+    _require_int(compression["min_bytes"], file_path, "compression.min_bytes", min_val=0)
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "advisory_watch.yaml": _validate_advisory_watch,
@@ -2179,6 +2192,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "routing_defaults.yaml": _validate_routing_defaults,
     "signals.yaml": _validate_signals,
     "stack_pins.yaml": _validate_stack_pins,
+    "task_log_retention.yaml": _validate_task_log_retention,
     "terminal_abandon_succession.yaml": _validate_terminal_abandon_succession,
     "tool_readiness.yaml": _validate_tool_readiness,
 }
@@ -2289,6 +2303,14 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
         for index, row in enumerate(merged["pins"]):
             if row.get("cli_health") != original_pins[row["name"]].get("cli_health"):
                 _fail(path, f"pins[{index}].cli_health", "CLI commands are pinned to the installed package")
+    elif name == "task_log_retention.yaml":
+        base_age = base["compression"]["min_age_days"]
+        if merged["compression"]["min_age_days"] < base_age:
+            _fail(
+                path,
+                "compression.min_age_days",
+                f"runtime override cannot lower compression age floor below packaged {base_age}",
+            )
     elif name == "signals.yaml":
         base_signals = {
             row["id"]: row

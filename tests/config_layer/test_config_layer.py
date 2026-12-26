@@ -603,6 +603,7 @@ def _operating_readers():
     from lu_machinery.fleet import credit_lane, ignored_task_output, prepaid_status, routing_policy
     from lu_machinery.fleet_comms import message_plane
     from lu_machinery.lib import context_profiles
+    from lu_machinery.maintenance import task_log_retention
     from lu_machinery.ops import driver_lanes
     from lu_machinery.orchestration import (
         dispatch_admission,
@@ -662,6 +663,7 @@ def _operating_readers():
         "launcher_stream_aliases.tsv": lambda: launcher_aliases.load_launcher_aliases().get("fixture"),
         "signals.yaml": lambda: signals_registry.load_registry(check_imports=False, check_runbooks=False).global_mode,
         "stack_pins.yaml": lambda: load_pin_rows(packaged_config_path("stack_pins.yaml"))[0]["pinned"],
+        "task_log_retention.yaml": lambda: task_log_retention.compression_settings()["min_bytes"],
         "terminal_abandon_succession.yaml": lambda: ignored_task_output.succession_streams()[0].get("codex-fixture"),
     }
 
@@ -706,6 +708,8 @@ def _operating_readers():
         ("launcher_stream_aliases.tsv", "fixture\tinfra-harness\tinfra\n", "infra-harness", "invalid", "line:1"),
         ("signals.yaml", "global_mode: observe", "observe", "global_mode: invalid", "global_mode"),
         ("stack_pins.yaml", "1.2.3", "1.2.3", "pins: {}", "pins"),
+        ("task_log_retention.yaml", "compression: {min_bytes: 8192}", 8192,
+         "compression: {min_bytes: -1}", "compression.min_bytes"),
         ("terminal_abandon_succession.yaml", 'streams: {"epic:987654321": {initiators: [codex-fixture]}}',
          "epic:987654321", "streams: []", "streams"),
     ],
@@ -1323,4 +1327,26 @@ def test_packaged_model_prices_covers_every_active_paid_catalog_model() -> None:
             assert prices.lookup(wire_id) is not None, f"wire id {wire_id!r} of {model_id!r} unresolved"
         for rt_id in entry.get("runtime_model_ids") or ():
             assert prices.lookup(rt_id) is not None, f"runtime id {rt_id!r} of {model_id!r} unresolved"
+
+
+@pytest.mark.parametrize(
+    ("override", "field"),
+    [
+        ("schema_version: wrong.v2", "schema_version"),
+        ("compression: {min_age_days: 0.5}", "compression.min_age_days"),
+        ("compression: {min_bytes: -1}", "compression.min_bytes"),
+        ("compression: {min_bytes: true}", "compression.min_bytes"),
+        ("compression: {unknown_key: 1}", "compression.unknown_key"),
+    ],
+)
+def test_task_log_retention_config_refuses_invalid_values_and_floor_weakening(
+    tmp_path: Path, override: str, field: str,
+) -> None:
+    """Defect class: task_log_retention.yaml accepts an age below the 1-day floor, invalid min_bytes, or unknown keys."""
+    directory = _make_override_dir(tmp_path)
+    _write_override(directory, "task_log_retention.yaml", override)
+    with pytest.raises(ConfigOverrideError) as exc:
+        load_config("task_log_retention.yaml", override_dir=directory)
+    assert exc.value.key_path == field
+
 

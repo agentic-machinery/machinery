@@ -18,7 +18,7 @@ import subprocess
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -31,6 +31,7 @@ from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.task_log_io import CorruptTaskLogError, verify_gzip_fd
 from lu_machinery.common.task_scratch import ContainmentError, _rmdir_held, _rmtree_fd, fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.config_layer import ConfigLayerError, load_config_data
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import store, worker
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
@@ -52,8 +53,6 @@ from lu_machinery.orchestration.task_record_store import (
 DEFAULT_MIN_AGE_DAYS = 7
 DEFAULT_RECORD_AGE_DAYS = 30
 DEFAULT_INPUTS_AGE_DAYS = 1
-DEFAULT_COMPRESS_AGE_DAYS = 1
-DEFAULT_COMPRESS_MIN_BYTES = 4096
 DEFAULT_NIGHTLY_HOUR_UTC = 3
 _POLICY = "1"
 _SIDE_DIRS = frozenset({".inputs", ".artifacts", ".evidence", ".snapshots"})
@@ -61,7 +60,7 @@ _RECORD = "record"
 _RESULT = ".result"
 _LOCK = ".json.lock"
 _COMPRESS_TMP = "compress_tmp"
-_COMPRESS_CHUNK_BYTES = 65536
+_COMPRESS_CHUNK_BYTES = 65536  # not-a-parameter: internal streaming gzip buffer size
 _COMPRESS_LEVEL = 6
 _SUFFIXES = tuple(sorted(_DISPATCHER_SIDECAR_SUFFIXES, key=len, reverse=True))
 _ORPHAN_SIDECARS = (frozenset(_SUFFIXES) - {_LOCK, _RESULT}) | {"stream_log"}
@@ -78,6 +77,12 @@ _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 # Bound descriptors and time spent holding the archive lock during large sweeps.
 _LOCK_BATCH_SIZE = 64
 _MAX_RECORD_BYTES = 32 * 1024 * 1024
+
+
+def compression_settings() -> Mapping[str, Any]:
+    """Live lossless-compression defaults from ``task_log_retention.yaml``."""
+    data: Mapping[str, Any] = load_config_data("task_log_retention.yaml")["compression"]
+    return data
 
 
 def _open_child(parent_fd: int, name: str, stack: ExitStack) -> int | None:
@@ -937,7 +942,7 @@ class SweepResult:
 def sweep(
     task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None,
     inputs_cutoff: float | None = None, compress_cutoff: float | None = None,
-    compress: bool = False, compress_min_bytes: int = DEFAULT_COMPRESS_MIN_BYTES,
+    compress: bool = False, compress_min_bytes: int | None = None,
 ) -> SweepResult:
     """Use one plan for preview and apply, checking the complete collision history."""
     if not task_root.is_absolute():
@@ -946,8 +951,13 @@ def sweep(
         record_cutoff = cutoff - (DEFAULT_RECORD_AGE_DAYS - DEFAULT_MIN_AGE_DAYS) * 86400
     input_floor = (cutoff + (DEFAULT_MIN_AGE_DAYS - DEFAULT_INPUTS_AGE_DAYS) * 86400
                    if inputs_cutoff is None else inputs_cutoff)
-    compress_floor = (cutoff + (DEFAULT_MIN_AGE_DAYS - DEFAULT_COMPRESS_AGE_DAYS) * 86400
-                      if compress_cutoff is None else compress_cutoff)
+    if compress_cutoff is None or compress_min_bytes is None:
+        comp_cfg = compression_settings()
+        if compress_cutoff is None:
+            compress_cutoff = cutoff + (DEFAULT_MIN_AGE_DAYS - comp_cfg["min_age_days"]) * 86400
+        if compress_min_bytes is None:
+            compress_min_bytes = comp_cfg["min_bytes"]
+    compress_floor = compress_cutoff
     if (not all(map(math.isfinite, (cutoff, record_cutoff, input_floor, compress_floor)))
             or record_cutoff > cutoff or compress_floor < cutoff):
         raise ValueError(
@@ -1229,8 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Record and result floor from settlement, at least 30 days (default 30).")
     parser.add_argument("--inputs-age-days", type=float, default=DEFAULT_INPUTS_AGE_DAYS,
                         help="Staged inputs floor from settlement or orphan mtime, at least 1 day (default 1).")
-    parser.add_argument("--compress-age-days", type=float, default=DEFAULT_COMPRESS_AGE_DAYS,
-                        help="Lossless gzip floor for settled raw stdout/stderr logs, 1 day to payload floor (default 1).")
+    parser.add_argument("--compress-age-days", type=float, default=None,
+                        help="Lossless gzip floor for settled raw stdout/stderr logs, from configured minimum up to payload floor.")
     parser.add_argument("--compress-logs", action="store_true",
                         help="Compress eligible settled raw stdout/stderr logs when --apply is set (off by default).")
     parser.add_argument("--apply", action="store_true", help="Unlink eligible entries. Default is report-only.")
@@ -1246,14 +1256,31 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("floors must be finite and at least 7 and 30 days, with the record floor at least the payload floor")
     if not math.isfinite(args.inputs_age_days) or args.inputs_age_days < DEFAULT_INPUTS_AGE_DAYS:
         parser.error("--inputs-age-days must be finite and at least 1 day")
-    if (not math.isfinite(args.compress_age_days)
-            or args.compress_age_days < DEFAULT_COMPRESS_AGE_DAYS
-            or args.compress_age_days > args.min_age_days):
-        parser.error("--compress-age-days must be finite, at least 1 day, and at most --min-age-days")
     if args.receipt and (args.apply or args.scheduled or not re.fullmatch(r"[a-f0-9]{40}", args.code_sha or "")):
         parser.error("--receipt requires an unscheduled report and a full --code-sha")
     as_of = datetime.now(UTC)
     started = time.monotonic()
+    try:
+        comp_cfg = compression_settings()
+    except ConfigLayerError:
+        _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
+        return 1
+    compress_age_floor = float(comp_cfg["min_age_days"])
+    compress_min_bytes = int(comp_cfg["min_bytes"])
+    if args.compress_age_days is None:
+        if compress_age_floor > args.min_age_days:
+            _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
+            return 1
+        compress_age_days = compress_age_floor
+    else:
+        compress_age_days = args.compress_age_days
+        if (not math.isfinite(compress_age_days)
+                or compress_age_days < compress_age_floor
+                or compress_age_days > args.min_age_days):
+            parser.error(
+                f"--compress-age-days must be finite, at least {compress_age_floor:g} day(s), "
+                "and at most --min-age-days"
+            )
     apply = args.apply
     compress = args.compress_logs
     if args.scheduled:
@@ -1277,9 +1304,10 @@ def main(argv: list[str] | None = None) -> int:
             cutoff=as_of.timestamp() - args.min_age_days * 86400,
             record_cutoff=as_of.timestamp() - args.record_age_days * 86400,
             inputs_cutoff=as_of.timestamp() - args.inputs_age_days * 86400,
-            compress_cutoff=as_of.timestamp() - args.compress_age_days * 86400,
+            compress_cutoff=as_of.timestamp() - compress_age_days * 86400,
             apply=apply,
             compress=compress,
+            compress_min_bytes=compress_min_bytes,
         )
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         result = SweepResult(withheld="task_inventory", errors=1, withheld_error=_error_code(error))
@@ -1289,8 +1317,8 @@ def main(argv: list[str] | None = None) -> int:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 settings = {
                     "policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
-                    "inputs_days": args.inputs_age_days, "compress_days": args.compress_age_days,
-                    "compress_logs": compress, "apply": apply,
+                    "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,
+                    "compress_min_bytes": compress_min_bytes, "compress_logs": compress, "apply": apply,
                 }
                 json.dump(_receipt(result, as_of, args.code_sha, settings), stream, sort_keys=True)
                 stream.write("\n")

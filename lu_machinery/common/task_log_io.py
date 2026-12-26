@@ -36,7 +36,7 @@ __all__ = [
     "verify_gzip_fd",
 ]
 
-_CHUNK_BYTES = 65536
+_CHUNK_BYTES = 65536  # not-a-parameter: internal streaming I/O buffer size
 _GZIP_MAGIC = b"\x1f\x8b"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 
@@ -406,7 +406,7 @@ def read_task_log_bytes(
 
 def read_task_log_tail(
     path: Path,
-    limit: int = 1024 * 1024,
+    limit: int,
     *,
     max_decompressed_bytes: int | None = None,
     not_before: float | datetime | None = None,
