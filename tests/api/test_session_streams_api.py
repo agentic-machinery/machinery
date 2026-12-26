@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from contextlib import asynccontextmanager
+import re
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
 from lu_machinery.api import session_streams_router as coordinators
+from lu_machinery.api.fleet_router import _DELIVERY_STATES
 from lu_machinery.api.monitor_context import (
     MonitorContext,
     fixture_context,
@@ -303,6 +305,35 @@ def test_coordinator_report_uses_latest_valid_status_for_same_turn(monkeypatch, 
         ctx, {**turn, "started_at": (now - timedelta(seconds=12)).isoformat()}, now,
     ) == (None, None)
     assert coordinators._last_report(ctx, {**turn, "started_at": now.isoformat()}, now) == (None, None)
+
+
+def test_coordinator_report_uses_delivery_time_range_in_every_schema_state(monkeypatch, tmp_path):
+    """A recipient-wide scan is slow, but skipping a delivery state can hide a report at turn start."""
+    ctx = fixture_context(tmp_path)
+    plane = tmp_path / "comms"
+    monkeypatch.setattr(coordinators, "_plane_root", lambda ctx: plane)
+    turn = {"task_id": "turn-fixture", "started_at": "2026-01-02T03:00:00.000000+03:00"}
+    now = datetime(2026, 1, 2, 1, tzinfo=UTC)
+    fields = {"landed": "", "moving": "Checking the queue.", "stuck": "", "need": ""}
+    with AuthorityService(root=plane) as service:
+        service.publish_message(sender=turn["task_id"], recipients=["claude-cto"], kind="status",
+                                body=json.dumps({"schema": "coordinator-report.v1", **fields}),
+                                created_at="2026-01-02T00:00:00Z")
+        conn = service._conn
+        ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='authority_deliveries'").fetchone()[0]
+        check = re.search(r"state\s+IN\s*\(([^)]+)\)", ddl, re.IGNORECASE)
+        assert check and set(re.findall(r"'([^']+)'", check[1])) == _DELIVERY_STATES
+        monkeypatch.setattr(coordinators, "_read_connection", lambda ctx: nullcontext((conn, "available")))
+        queries = []
+        for state in _DELIVERY_STATES:
+            conn.execute("UPDATE authority_deliveries SET state = ?", (state,))
+            conn.set_trace_callback(queries.append)
+            assert coordinators._last_report(ctx, turn, now) == ("2026-01-02T00:00:00Z", fields)
+            conn.set_trace_callback(None)
+        plan = conn.execute("EXPLAIN QUERY PLAN " + queries[0]).fetchall()
+        assert any("idx_authority_delivery_order" in row[3] and "created_at>?" in row[3] for row in plan), [
+            row[3] for row in plan
+        ]
 
 
 def test_coordinator_context_requires_a_fresh_exact_session_record(tmp_path):
