@@ -1618,6 +1618,92 @@ def test_a1_evidence_is_bound_to_page_time_and_every_recording(
         assert steps()["sound"]["status"] == "outdated", key
 
 
+def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_current_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1 lesson 1 lost six proven steps: a repeat for a new head re-dated them, and the owner's sound digest was refused.
+
+    The times are those of learn-ukrainian 8570fb8b89.
+    """
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    final = next(s for s in wf["steps"] if s["proof"]["kind"] == "github_verdict")
+    final["id"] = "final_read"
+    owner_step = next(s for s in wf["steps"] if s["id"] == "owner_read")
+    owner_step["needs"] = ["final_read"]
+    repairs = next(i for i, s in enumerate(wf["steps"]) if s["id"] == "teacher_repairs")
+    wf["steps"].insert(repairs, {**final, "id": "ukrainian_check", "needs": ["teacher_read"]})
+    wf["steps"][repairs + 1]["needs"] = ["ukrainian_check"]
+    _write_json(repo / "plans/workflow/a1.json", wf)
+
+    def at(clock: str) -> str:
+        return f"2026-12-26T{clock}Z"
+
+    ctx = fixture_context(tmp_path)
+    events = []
+    for number, clock in enumerate(("18:55:12", "18:58:02", "20:03:09"), 1):
+        task = {"task_id": f"read-{number}", "run_nonce": f"{number:032x}", "agent": "codex", "status": "done",
+                "model": "gpt-6.2-sol", "mode": "read-only", "repo": "public", "pr": 14741, "review_profile": "ukrainian"}
+        _write_json(ctx.roots.resolved_tasks_dir / f"read-{number}.json", task)
+        events.append(json.dumps(telemetry_emit.review_round_event(
+            task, pr=14741, reviewed_sha=("a" if number < 3 else "b") * 40, review_round=number, verdict="APPROVED",
+            now=datetime.fromisoformat(at(clock)))))
+    log = ctx.roots.batch_state_dir / "telemetry/events/public/2026-12-26.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join(events) + "\n")
+
+    link = "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14741#issuecomment-"
+    teacher = {"page": "a1/lesson-01", "fingerprint": "sha256-v2-b64:" + "A" * 43, "model": "gemini-4-neon",
+               "date": "2026-12-26", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": at("18:08:10"),
+               "verdicts": {"ukrainian_check": link + "8100749713", "final_read": link + "8100886103"},
+               "step_timestamps": {"ukrainian_check": at("18:55:34"), "teacher_repairs": at("18:55:35"),
+                                   "teacher_reread": at("19:00:12"), "final_read": at("19:02:33"), "publish": at("19:35:24")}}
+    # The digest of this section by sound_section_sha256 in learn-ukrainian's teacher_read.py.
+    fact = {"word": "я", "said": "я", "instead": "", "by": 0, "away": 0.1, "vowels": [], "stress": []}
+    receipt = {"ukrainian": {"sha256": "a" * 64}, "recorded_at": at("17:36:17"), "sound_recorded_at": at("17:47:15"),
+               "sound": {"one.mp3": fact}}
+    owner = {"page": teacher["page"], "fingerprint": teacher["fingerprint"], "approved_by": "owner",
+             "recorded_at": at("19:23:59"), "source": link + "8101305384",
+             "sound_sha256": "sha256-b64:HKs286IixzhHi4ymfYD4I1raHzhLYUBr61FFEgmbQm0"}
+    folder = repo / "plans/a1-course/lessons/lesson-01"
+    teacher_path = repo / "plans/teacher-reads/a1/lesson-01.json"
+    owner_path = repo / "plans/teacher-reads/owner-reads/a1/lesson-01.json"
+    lesson = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("export const lesson = { title: 'Hello!' };")
+    _write_json(folder / "receipt.json", receipt)
+    (folder / "plan.md").write_text("# Plan")
+    _write_json(teacher_path, teacher)
+    _write_json(owner_path, owner)
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at("20:11:34"))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at("20:11:34"))
+    _git_commit_all(repo, "Lesson 1 (#14741)")
+
+    def steps() -> dict[str, Any]:
+        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=datetime(2026, 12, 26, 21, tzinfo=UTC))
+        assert not snap["workflow_errors"]
+        return {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
+
+    found = steps()
+    assert {sid: s["reason"] for sid, s in found.items() if s["status"] != "done"} == {"live_check": "proof_file_missing"}
+    assert found["ukrainian_check"]["when"] == at("18:55:34")
+    assert found["final_read"]["when"] == at("19:02:33")
+
+    for fault in ({"sound_sha256": "f" * 64}, {"sound_sha256": "yes"}, {"sound_sha256": None}, {"approved_sound": "yes"}):
+        _write_json(owner_path, {**owner, **fault})
+        assert steps()["owner_read"]["status"] == "outdated", fault
+    _write_json(owner_path, owner)
+    _write_json(folder / "receipt.json", {**receipt, "sound": {"one.mp3": {**fact, "away": 0.2}}})
+    assert steps()["owner_read"]["status"] == "outdated"
+    _write_json(folder / "receipt.json", receipt)
+    # A link to another pull request, or one link for two steps, names no approval of this step.
+    for links in ({**teacher["verdicts"], "final_read": link.replace("14741", "14527") + "1"},
+                  dict.fromkeys(teacher["verdicts"], link + "8100749713")):
+        _write_json(teacher_path, {**teacher, "verdicts": links})
+        assert steps()["owner_read"]["status"] == "outdated", links
+
+
 def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> None:
     repo = tmp_path / "content"
     _init_git_repo(repo)

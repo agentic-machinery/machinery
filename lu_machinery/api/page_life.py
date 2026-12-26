@@ -1958,6 +1958,7 @@ def _evaluate_teacher_read(
         "when": date_val,
         "recorded_at": data.get("recorded_at"),
         "step_timestamps": data.get("step_timestamps", {}),
+        "verdict_links": data.get("verdicts"),
         "page_fingerprint": _fingerprint(fp) if data.get("page") == public_page else None,
         "owner_question": data.get("owner_question") is True or (
             isinstance(data.get("about_plan"), list) and any(isinstance(v, str) and v.strip() for v in data["about_plan"])
@@ -1997,6 +1998,13 @@ def _valid_sound(fact: object, required: Sequence[str]) -> bool:
         and all(isinstance(fact.get(k), list) for k in ("vowels", "stress"))
         and "transcript" not in listener.lower() and not _AGENT_LISTENER.search(listener)
     )
+
+
+def _sound_digest(sound: object) -> str | None:
+    """The digest of a sound section, as teacher_read.py writes it into the readings (sound_section_sha256)."""
+    if not isinstance(sound, dict) or not sound:
+        return None
+    return _sha256_bytes(json.dumps(sound, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
 
 
 def _evaluate_a1_receipt(
@@ -2083,6 +2091,7 @@ def _evaluate_a1_receipt(
         "who": [],
         "when": commit["date"] if commit else None,
         "recorded_at": when,
+        "sound_digest": _sound_digest(sound) if is_sound else None,
         "plan_fingerprints": plan_fps,
         "proof": {
             "kind": proof_cfg["kind"],
@@ -2132,7 +2141,8 @@ def _evaluate_page_receipt(
         source = data.get("source")
         allowed = {s.strip().lower() for s in cfg.get("allowed_identities", _OWNER_IDENTITIES)}
         if (
-            data.keys() - common - {"approved_by", "recorded_at", "source"}
+            data.keys() - common - {"approved_by", "recorded_at", "source", "sound_sha256"}
+            or ("sound_sha256" in data and _normalize_digest(data["sound_sha256"]) is None)
             or not isinstance(actor, str) or actor.strip().lower() not in allowed & _OWNER_IDENTITIES
             or not isinstance(source, str) or not re.search(r"https://\S+|#\d+", source)
         ):
@@ -2152,6 +2162,7 @@ def _evaluate_page_receipt(
         "proved": True, "has_record": True, "require_exact_fingerprint": True,
         "when": when, "who": [_safe_text(actor)] if actor else [], "page_fingerprint": fingerprint,
         "live_url": live_url,
+        "approved_sound": _normalize_digest(data.get("sound_sha256")),
         "plan_fingerprints": _extract_plan_fingerprints(data),
         "proof": {
             "kind": cfg["kind"], "path": rel, "sha256": _sha256_bytes(raw),
@@ -2927,6 +2938,24 @@ def _repeated_after_repair(
     )
 
 
+def _first_approval(ev: Mapping[str, Any], sid: str, teachers: Sequence[Mapping[str, Any]]) -> str | None:
+    """The time of the approval that the current reading record names for this step.
+
+    Review rounds do not say which text they approved, so the newest one can be a repeat for a new head.
+    The record belongs to one text and links one comment for each step, as page_proof.review demands.
+    """
+    for teacher in teachers:
+        links, times = teacher.get("verdict_links"), teacher.get("step_timestamps")
+        if not isinstance(links, dict) or not isinstance(times, dict) or teacher.get("page_fingerprint") is None:
+            continue
+        link, when = links.get(sid), times.get(sid)
+        match = re.fullmatch(r"https://github\.com/[^/\s]+/[^/\s]+/pull/(\d+)#\S+", link) if isinstance(link, str) else None
+        if (match and int(match[1]) == ev["proof"].get("pr") and list(links.values()).count(link) == 1
+                and _receipt_time(when) is not None):
+            return str(when)
+    return None
+
+
 def _bind_receipts(
     steps: list[dict[str, Any]], evaluations: list[dict[str, Any]], *, slug: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2951,6 +2980,7 @@ def _bind_receipts(
     results = []
     times: dict[str, datetime | None] = {}
     publication = {n for s in steps if s["proof"]["kind"] == "live_check" for n in s["needs"]}
+    sound_digests = {ev["sound_digest"] for ev in evaluations if ev.get("sound_digest")}
     sounds = {
         s["id"] for s in steps if s["proof"]["kind"] == "a1_sound"
         or (s["proof"]["kind"] == "a1_receipt" and s["proof"].get("section") == "sound")
@@ -2973,10 +3003,15 @@ def _bind_receipts(
         if pkind in {"owner_read", "live_check"} and fingerprints != {ev["page_fingerprint"]}:
             ev.update(proved=False, reason="outdated", explanation="The fingerprint does not match a current teacher reading.")
             continue
+        if ev.get("approved_sound") and ev["approved_sound"] not in sound_digests:
+            ev.update(proved=False, reason="outdated", explanation="The approval is for other recordings than the current ones.")
+            continue
         if pkind == "teacher_read" and ev.get("page_fingerprint") is None:
             ev.update(proved=False, outdated=True, reason="invalid_fingerprint",
                       explanation="The teacher reading has no valid fingerprint for this page.")
             continue
+        if pkind == "github_verdict":
+            ev["when"] = _first_approval(ev, sid, teachers) or ev.get("when")
         # Only the current sound receipt can date a replacement recording.
         if pkind in {"owner_read", "live_check", "github_verdict"}:
             moment = _parse_utc_ts(ev.get("when"))
