@@ -1,9 +1,11 @@
 """Automatic path grants (#3322): the dispatcher widens a scope only by the reviewed rule."""
 
 import concurrent.futures
+import copy
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -80,7 +82,7 @@ def test_listed_files_are_granted_once_and_recorded(task):
     ("tests/machinery_tests.txt", "not_on_the_allowlist"), ("tests/flake_quarantine.yaml", "not_on_the_allowlist"),
     ("lu_machinery/api/news_router.py", "not_on_the_allowlist"), ("docs/release.md", "not_on_the_allowlist"),
     ("lu_machinery/config/path_grants.yaml", "not_on_the_allowlist"), (".github/workflows/x.yml", "literal"),
-    ("tests/api/test_host_guard.py", "protected_test_name"), ("tests/api/test_reviewHook.py", "protected_test_name"),
+    ("tests/api/test_host_guard.py", "protected_name"), ("tests/api/test_reviewHook.py", "protected_name"),
     ("tests/api/test_listed.py", "guard_test"), ("tests/api/test_covers.py", "covers_a_protected_path"),
     ("tests/api/test_names.py", "covers_a_protected_path"), ("tests/api/test_wide.py", "covers_a_protected_path"),
     ("tests/api/test_broken.py", "covers_a_protected_path"), ("tests/api/test_link.py", "not_a_regular_file"),
@@ -103,7 +105,7 @@ def test_every_other_path_refuses_the_whole_request(task, path, reason):
 ])
 def test_every_form_of_a_protected_word_refuses(task, name):
     """Defect class: a plural, derived, joined or mixed-case guard word gets a guard test past the name check."""
-    with pytest.raises(path_grants.Refused, match="protected_test_name"):
+    with pytest.raises(path_grants.Refused, match="protected_name"):
         ask(f"tests/api/{name}")
 
 
@@ -215,6 +217,109 @@ def test_review_skips_unrelated_settled_tasks_without_losing_either_branch_or_id
     assert [call.args[0].stem for call in parsed.call_args_list] == ["by-id", "by-publish", "by-worktree", "worker"]
 
 
+@pytest.fixture
+def trees(task, monkeypatch):
+    """The rule with approved trees and a test list, and files below them that only look harmless."""
+    root = Path(task["worktree_path"])
+    files = {
+        "tests/common/deep/test_plain.py": "", "tests/githooks/test_plain.py": "", "tests/common/pre-commit": "#!/bin/sh\n",
+        "tests/common/deep/test_covers.py": "from lu_machinery.dispatcher import store\n",
+        "tests/listed.txt": "tests/dispatcher/test_x.py\n", "tests/shards.json": "{}",
+        "docs/runbooks/pages.md": "See `lu_machinery/dispatcher/store.py`.\n", "docs/runbooks/release-steps.md": "",
+        "docs/runbooks/run.sh": "", "docs/rules/pages.md": "", "docs/other/pages.md": "",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    (root / "docs/runbooks/linked").symlink_to("../rules")
+    run_git(root, "add", "-A")
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "trees")
+    run_git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    layer = load_config("path_grants.yaml")
+    rule = copy.deepcopy(layer.data)
+    rules = rule["repositories"]["machinery"]["rules"]
+    rules["any-test"] = {"trees": ["tests"], "prefix": "test_", "suffix": ".py", "approved": True}
+    rules["list"] = {"files": ["tests/listed.txt"], "approved": True}
+    rules["pages"] = {"trees": ["docs/runbooks", "docs/rules"], "prefix": "", "suffix": ".md", "approved": True}
+    monkeypatch.setattr("lu_machinery.config_layer.load_config", lambda name: SimpleNamespace(data=rule))
+    return rules
+
+
+def test_an_approved_tree_grants_below_it_and_an_unapproved_one_nothing(trees):
+    """Defect class: a rule works before the council approved it, or a listed test directory stops working below a tree."""
+    asked = {"tests/common/deep/test_plain.py": "any-test", "tests/common/test_new.py": "any-test",
+             PLAIN: "python-tests", "tests/listed.txt": "list", "docs/runbooks/pages.md": "pages"}
+    for name in ("any-test", "list", "pages"):
+        trees[name]["approved"] = False
+    for path in asked.keys() - {PLAIN}:
+        with pytest.raises(path_grants.Refused, match="not_on_the_allowlist"):
+            ask(path)
+    for name in ("any-test", "list", "pages"):
+        trees[name]["approved"] = True
+    assert ask(*asked)["grant"]["rules"] == asked
+
+
+@pytest.mark.parametrize(("path", "reason"), [
+    ("tests/githooks/test_plain.py", "protected_name"), ("tests/common/pre-commit", "not_on_the_allowlist"),
+    ("tests/common", "not_on_the_allowlist"), ("tests/common/conftest.py", "not_on_the_allowlist"),
+    ("tests/common/deep/test_covers.py", "covers_a_protected_path"), ("tests/shards.json", "not_on_the_allowlist"),
+    ("docs/runbooks/release-steps.md", "protected_name"), ("docs/runbooks/run.sh", "not_on_the_allowlist"),
+    ("docs/rules/pages.md", "protected_name"), ("docs/other/pages.md", "not_on_the_allowlist"),
+    ("docs/runbooks/linked/pages.md", "not_a_regular_file"), ("docs/runbooks/../rules/pages.md", "not_a_literal_file"),
+    ("docs/runbooks-old/pages.md", "not_on_the_allowlist"), ("tests/newtree/test_x.py", "not_a_regular_file"),
+    (".github/hooks/test_x.py", "not_a_literal_file"),
+])
+def test_a_path_that_only_looks_harmless_is_refused_below_a_tree(trees, path, reason):
+    """Defect class: a tree also grants the hook, guard test, shared file, link target or neighbour below its name."""
+    before = store.record_path("worker").read_bytes()
+    with pytest.raises(ValueError, match="traversal" if ".." in path else reason):
+        ask("tests/common/test_new.py", path)
+    assert store.record_path("worker").read_bytes() == before
+
+
+def test_a_list_that_another_live_task_owns_is_refused(trees, task):
+    """Defect class: a shared registry line is granted while the owner of the registry is still at work."""
+    store.replace({**task, "task_id": "other", "owned_paths": ["tests/listed.txt"]})
+    with pytest.raises(path_grants.Refused, match="owned_by_another_live_task"):
+        ask("tests/listed.txt")
+
+
+def test_a_path_that_brings_a_generated_file_is_refused(trees, monkeypatch):
+    """Defect class: the grant silently adds the generated registry that a gate ties to the asked path."""
+    monkeypatch.setattr("lu_machinery.dispatcher.scope.GENERATED_OUTPUTS", {"machinery": {"docs/runbooks": "gen.json"}})
+    with pytest.raises(path_grants.Refused, match="not_a_literal_file"):
+        ask("docs/runbooks/pages.md")
+    assert "owned_path_grants" not in store.read("worker")
+
+
+def test_the_real_checkout_refuses_a_link_that_main_cannot_see(tmp_path):
+    """Defect class: a placed task's path is judged only by main's worktree, where the worker's link is absent (#2950)."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "secret.py").write_text("")
+    (tmp_path / "tests/test_link.py").symlink_to("../secret.py")
+    (tmp_path / "docs").symlink_to("tests")
+    path_grants.check_checkout(tmp_path, ["tests/test_new.py"])
+    for path, reason in (("tests/test_link.py", "not_a_regular_file"), ("docs/test_new.py", "not_a_regular_file"),
+                         ("tests", "not_a_regular_file"), ("tests/../secret.py", "not_a_literal_file")):
+        with pytest.raises(path_grants.Refused, match=reason):
+            path_grants.check_checkout(tmp_path, ["tests/test_new.py", path])
+
+
+def test_a_refusal_tells_the_worker_what_to_do_next(task):
+    """Defect class: a worker that already owns the path, or meets another owner, is sent to wait for the coordinator."""
+    store.replace({**task, "owned_paths": [PLAIN]})
+    with pytest.raises(path_grants.Refused) as owned:
+        ask(PLAIN)
+    store.replace({**task, "task_id": "other", "owned_paths": [NEW]})
+    with pytest.raises(path_grants.Refused) as taken:
+        ask(NEW)
+    with pytest.raises(path_grants.Refused) as code:
+        ask("lu_machinery/api/news_router.py")
+    steps = [caught.value.next_step for caught in (owned, taken, code)]
+    assert len(set(steps)) == 3 and "coordinator" not in steps[0] and "coordinator" in steps[2]
+    assert all(caught.value.next_step in str(caught.value) for caught in (owned, taken, code))
+
+
 def test_an_unreadable_task_record_refuses(task):
     """Defect class: a live owner whose record cannot be read counts as no owner."""
     store.record_path("damaged").write_text('{"task_id": "damaged", "status": "running"')
@@ -294,11 +399,15 @@ def test_reviewer_and_audit_see_every_automatic_path(task, monkeypatch, capsys):
     assert [cli.main(["path-grants", "--days", days]) for days in ("0", "9999999", "99999999999")] == [2, 2, 2]
 
 
-def test_no_tracked_guard_or_protected_file_is_on_this_repository_list():
-    """Defect class: a rule change that lists a guard test or a High path of machinery itself."""
+@pytest.mark.parametrize("approved", [False, True])
+def test_no_tracked_guard_or_protected_file_is_on_this_repository_list(approved):
+    """Defect class: a rule, in force or waiting for approval, lists a guard test or a High path of machinery itself."""
     root = Path(__file__).parents[2]
-    rule = load_config("path_grants.yaml").data
+    rule = copy.deepcopy(load_config("path_grants.yaml").data)
     machinery = rule["repositories"]["machinery"]
+    if approved:
+        for entry in machinery["rules"].values():
+            entry["approved"] = True
     # From Git: CI tests the installed wheel and removes the source package from the checkout.
     guards = {line.split("::")[0] for line in run_git(root, "show", f"HEAD:{machinery['guard_list']}").split()}
     tracked = run_git(root, "ls-files").split("\n")
@@ -310,6 +419,9 @@ def test_no_tracked_guard_or_protected_file_is_on_this_repository_list():
             continue
         granted.add(path)
     assert "tests/api/test_news_router.py" in granted
-    assert not granted & guards
-    assert all(path == "CHANGELOG.md" or path.startswith("tests/") for path in granted)
-    assert {path_grants._tier(path, "agentic-machinery/machinery") for path in granted} == {"trivial", "low"}
+    assert ("docs/runbooks/placement.md" in granted) is approved
+    assert not {path for path in granted if path.startswith((".github/", ".githooks/", "lu_machinery/", "agents_ext"))}
+    # A waiting tree also names guard tests and High files; `check` refuses those by the guard list and the tier.
+    if not approved:
+        assert not granted & guards
+        assert {path_grants._tier(path, "agentic-machinery/machinery") for path in granted} == {"trivial", "low"}

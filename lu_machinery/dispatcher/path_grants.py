@@ -1,6 +1,6 @@
 """Owned paths a running write task gets without the coordinator (#3322).
 
-``config/path_grants.yaml`` holds the rule: exact files and test directories per repository. This module reads
+``config/path_grants.yaml`` holds the rule: exact files, directories and trees per repository. This module reads
 it from the installed package, checks one request against the fetched default branch and every live task, and
 refuses on any doubt; ``store.auto_grant_paths`` records the grant. A refused path stays the coordinator's
 decision. The rule guards an honest but mistaken worker; review, CI and the merge queue stay the backstop.
@@ -20,12 +20,24 @@ _COMPUTED = re.compile(r"""repo_wide|importlib|__import__|runpy|__file__|__dirna
                        r"""|sys\.path|syspath|\b(?:import|require)\((?!\s*['"])|\b(?:from|import)\s*\(?\s*['"][./]*['"]""")
 
 
+_ASK = ("Send the coordinator one `question:` message with the task ID, run nonce, exact paths and reason, "
+        "and go on with other work.")
+_RETRY = "Ask once more in a minute. If it refuses again: " + _ASK
+_NEXT = {
+    "not_a_literal_file": "Name each file by its exact path. For anything else: " + _ASK,
+    "already_owned_by_this_task": "Edit it: the task owns it. Ask again for the other paths alone.",
+    "owned_by_another_live_task": "Leave the path to its owner. If your change cannot land without it: " + _ASK,
+    "default_branch_unreadable": _RETRY, "live_tasks_unreadable": _RETRY, "live_owner_unknown": _RETRY,
+}
+
+
 class Refused(ValueError):
-    """The path needs the coordinator. The message names the reason and the path, never another task."""
+    """The path needs the coordinator. The message names reason, path and next step, never another task."""
 
     def __init__(self, reason: str, path: str | None = None):
-        super().__init__(f"path_grant_needs_coordinator: {reason}" + (f": {path}" if path else ""))
-        self.reason = reason
+        self.reason, self.next_step = reason, _NEXT.get(reason, _ASK)
+        super().__init__(f"path_grant_needs_coordinator: {reason}" + (f": {path}" if path else "")
+                         + f". Next: {self.next_step}")
 
 
 def automatic(record: dict) -> list[dict]:
@@ -36,19 +48,29 @@ def automatic(record: dict) -> list[dict]:
 
 
 def _rule(path: str, repository: dict, words: list[str]) -> str:
-    """The one allowlist rule that names ``path``, a literal file."""
+    """The first approved allowlist rule that names ``path``, a literal file."""
     if not _LITERAL.fullmatch(path):
         raise Refused("not_a_literal_file")
     folder, _, name = path.rpartition("/")
-    matched: list[str] = [key for key, rule in repository["rules"].items() if path in rule.get("files", ()) or (
-        folder in rule.get("directories", ()) and name.startswith(rule["prefix"]) and name.endswith(rule["suffix"])
-        and len(name) > len(rule["prefix"]) + len(rule["suffix"]))]
-    if len(matched) != 1:
+
+    def names(rule: dict) -> bool:
+        if not rule.get("approved", True):  # the switch: written down, but the council has not approved it yet
+            return False
+        if "files" in rule:
+            return path in rule["files"]
+        inside = folder in rule.get("directories", ()) or any(
+            f"{folder}/".startswith(f"{tree}/") for tree in rule.get("trees", ()))
+        return (inside and name.startswith(rule["prefix"]) and name.endswith(rule["suffix"])
+                and len(name) > len(rule["prefix"]) + len(rule["suffix"]))
+
+    matched: str | None = next((key for key, rule in repository["rules"].items() if names(rule)), None)
+    if matched is None:
         raise Refused("not_on_the_allowlist", path)
-    tokens = re.split(r"[^a-z0-9]+", re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])", " ", name).lower())
-    if folder and any(word in tokens or (len(word) > 3 and word in token) for word in words for token in tokens):
-        raise Refused("protected_test_name", path)
-    return matched[0]
+    # The folders count too: below a tree, `tests/githooks/test_x.py` tests a hook whatever its file is called.
+    tokens = re.split(r"[^a-z0-9]+", re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])", " ", path).lower())
+    if any(word in tokens or (len(word) > 3 and word in token) for word in words for token in tokens):
+        raise Refused("protected_name", path)
+    return matched
 
 
 def _tier(path: str, slug: str) -> str:
@@ -92,6 +114,18 @@ def _may_cover(path: str, source: str, files: list[str], slug: str) -> bool:
     return any(named(file) and _tier(file, slug) == "high" for file in files if file != path)
 
 
+def check_checkout(root: Path, paths: list[str]) -> None:
+    """Refuse a path that is a link, a directory or below a link in the checkout the worker edits.
+
+    A placed worker calls this on its own server: main sees only the worktree where the commits land (#2950).
+    """
+    for path in paths:
+        if not _LITERAL.fullmatch(path):
+            raise Refused("not_a_literal_file")
+        if (root / path).resolve() != root.resolve() / path or (root / path).is_dir():
+            raise Refused("not_a_regular_file", path)
+
+
 def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: str) -> None:
     """Judge the paths by the fetched default branch, which the task's own commits cannot change."""
     from lu_machinery.dispatcher import git
@@ -110,12 +144,11 @@ def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: s
     files = [name for name, mode in modes.items() if mode != "040000"]
     for path in paths:
         if (modes.get(path) not in {None, "100644"}
-                or any(modes.get(str(parent)) != "040000" for parent in PurePosixPath(path).parents if parent.parts)
-                or (root / path).resolve() != root / path or (root / path).is_dir()):
+                or any(modes.get(str(parent)) != "040000" for parent in PurePosixPath(path).parents if parent.parts)):
             raise Refused("not_a_regular_file", path)
         if path in guards:
             raise Refused("guard_test", path)
-        if "/" in path and path in sources:
+        if path in sources and path.endswith((".py", ".ts", ".tsx")):  # a page or a list only names files
             try:
                 covered = _may_cover(path, sources[path], files, slug)
             except (SyntaxError, ValueError, RecursionError):
@@ -173,6 +206,7 @@ def check(record: dict, root: Path, paths: list[str]) -> dict[str, str]:
             raise Refused("already_owned_by_this_task", path)
         if _tier(path, slug) not in {"trivial", "low"}:
             raise Refused("protected_path", path)
+    check_checkout(root, paths)
     _check_default_branch(root, paths, repository["guard_list"], slug)
     _check_live_owners(record, paths)
     return rules
