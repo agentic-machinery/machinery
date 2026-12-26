@@ -5402,6 +5402,8 @@ def _reread_run(task_id: str, nonce: str | None, seen: dict) -> dict:
 
 def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interval: float = 1, *,
          reply: bool = False, keepalive_interval: float = 0) -> tuple[dict, int]:
+    from lu_machinery.dispatcher import prepared_work
+
     started = time.monotonic()
     deadline = started + timeout if timeout else None
     next_keepalive = started + keepalive_interval if keepalive_interval > 0 else None
@@ -5411,9 +5413,13 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     # settles nothing whose liveness its PID view cannot prove (#2502), and --reply stays available.
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
+    ticket: dict | None = None
     while True:
         # A start waiting for host capacity has no record that speaks for it yet (#2996).
-        queued = queue.find(task_id, nonce) if seen is None else None
+        queued = None
+        if seen is None:
+            ticket = queue.waiting(task_id, nonce, ticket)
+            queued = {"status": "queued"} if ticket is not None else prepared_work.find_view(task_id, nonce)
         if queued is not None:
             record = queued
         else:
@@ -5441,7 +5447,8 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
         now_mono = time.monotonic()
         remaining = deadline - now_mono if deadline is not None else None
         if remaining is not None and remaining <= 0:
-            return record, 124
+            # Only this answer shows the place in line, which takes a read of the whole line.
+            return queue.view(ticket) if ticket is not None else record, 124
         if next_keepalive is not None and now_mono >= next_keepalive:
             elapsed = int(now_mono - started)
             print(f"wait keepalive: {task_id} status={record['status']} elapsed={elapsed}s",

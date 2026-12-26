@@ -455,14 +455,25 @@ def find(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
     """The queued or prepared task's view, or None when its record (or no record at all) speaks for this id."""
     from lu_machinery.dispatcher import prepared_work
 
+    ticket = waiting(task_id, run_nonce)
+    return view(ticket) if ticket is not None else prepared_work.find_view(task_id, run_nonce)
+
+
+def waiting(task_id: str, run_nonce: str | None = None, seen: Ticket | None = None) -> Ticket | None:
+    """The start's ticket while no record speaks for it, after settling one whose process is gone.
+
+    ``seen`` is what the last look returned: while that run still waits, only its own ticket, record and process are
+    read, never the whole line.
+    """
+    ticket = _held(seen) if seen is not None else None
+    if ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket):
+        return ticket
     ticket = _find(task_id, run_nonce)
     if ticket is not None and not _answered(_own_record(ticket)) and not _alive(ticket):
         with contextlib.suppress(OSError), _locked():  # a worker's sandbox may only read the store
             _sweep()
         ticket = _find(task_id, run_nonce)
-    if ticket is not None and not _answered(_own_record(ticket)):
-        return view(ticket)
-    return prepared_work.find_view(task_id, run_nonce)
+    return ticket if ticket is not None and not _answered(_own_record(ticket)) else None
 
 
 def cancel(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
