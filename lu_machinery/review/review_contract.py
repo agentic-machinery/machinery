@@ -2765,7 +2765,7 @@ def validate_item_claims(
                 # the output of another word than the one its clause names.
                 if any(
                     isinstance(event.get("tool"), str)
-                    and isinstance(event.get("arguments"), Mapping)
+                    and isinstance(_result_arguments(event.get("arguments")), Mapping)
                     and event.get("status", "ok") == "ok"
                     and any(claim_matches(clause, text) for text in result_texts(event))
                     for event in candidates

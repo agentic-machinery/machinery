@@ -6726,7 +6726,8 @@ def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_th
         agy_words = agy(json.dumps(mcp_result, ensure_ascii=False), args=raw_args)
         assert claims(agy_words, "verify_words found вода.") == 0
         assert claims(agy_words, "verify_words found книга.") == 1
-    # Literal `sources` excerpt eligibility stays unchanged from main for AGY JSON-text arguments (#3003 review F20).
+    # Valid AGY JSON-text object arguments support literal `sources` excerpts (#3003 F7); malformed or non-object
+    # arguments remain ineligible.
     agy_json_args_words = agy(json.dumps(mcp_result, ensure_ascii=False), args=json.dumps(arguments, ensure_ascii=False))
     literal_sources_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
         {"summary": "Looks good.", "sources": "Found: 1/2"}, ensure_ascii=False,
@@ -6734,7 +6735,13 @@ def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_th
     _, literal_result = validate_ukrainian_reply_claims(
         literal_sources_reply, tool_events=captured_sources_events(agy_json_args_words),
     )
-    assert literal_result.claims_unsupported == 1
+    assert literal_result.claims_unsupported == 0, literal_result.dropped_claims
+    for bad_lit_args in (None, "{not-json", "[1, 2]"):
+        bad_agy_words = agy(json.dumps(mcp_result, ensure_ascii=False), args=bad_lit_args)
+        _, bad_lit_res = validate_ukrainian_reply_claims(
+            literal_sources_reply, tool_events=captured_sources_events(bad_agy_words),
+        )
+        assert bad_lit_res.claims_unsupported == 1, bad_lit_args
     # AGY JSON-text arguments also work for check_russian_shadow and check_text (#3003 review F17).
     shadow_ok = json.dumps({"content": [{"type": "text", "text": json.dumps({"matches_russian": False, "confidence": 0.0})}], "isError": False})
     agy_shadow = agy(shadow_ok, tool="check_russian_shadow", args=json.dumps({"word": "вода"}, ensure_ascii=False))
@@ -7497,40 +7504,43 @@ def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_b
             assert spoof_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", spoof_excerpt
 
     # F7: AGY prose-plus-structuredContent envelopes preserve structured JSON excerpts with exact captured
-    # member spacing alongside prose content blocks, while still refusing altered spacing or truncated calls.
+    # member spacing alongside prose content blocks for both mapping and JSON-text Arguments, while still
+    # refusing altered spacing, malformed/non-object arguments, or truncated calls.
     prose_vw, structured_vw = _verify_words_result(("вода", "книга"), ("вода",))
     agy_prose_structured = json.dumps({
         "content": [{"type": "text", "text": prose_vw}],
         "structuredContent": structured_vw,
         "isError": False,
     }, ensure_ascii=True)
-    agy_ps_stream = json.dumps({
-        "event": "step_update",
-        "step_update": {
-            "state": "DONE", "step_index": 4, "tool_name": "call_mcp_tool",
-            "tool_info": {
-                "name": "call_mcp_tool",
-                "output": agy_prose_structured,
-                "parameters": {
-                    "ServerName": "sources", "ToolName": "verify_words", "Arguments": {"words": ["вода", "книга"]},
+    vw_args = {"words": ["вода", "книга"]}
+    for encoded_args in (vw_args, json.dumps(vw_args, ensure_ascii=False)):
+        agy_ps_stream = json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "state": "DONE", "step_index": 4, "tool_name": "call_mcp_tool",
+                "tool_info": {
+                    "name": "call_mcp_tool",
+                    "output": agy_prose_structured,
+                    "parameters": {
+                        "ServerName": "sources", "ToolName": "verify_words", "Arguments": encoded_args,
+                    },
                 },
             },
-        },
-    }, ensure_ascii=False) + "\n"
-    agy_ps_events = captured_sources_events(agy_ps_stream)
-    for ok_excerpt in ('"lemma": "вода", "pos": "noun"', "Found: 1/2"):
-        ok_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
-            {"summary": "Looks good.", "sources": ok_excerpt}, ensure_ascii=False,
+        }, ensure_ascii=False) + "\n"
+        agy_ps_events = captured_sources_events(agy_ps_stream)
+        for ok_excerpt in ('"lemma": "вода", "pos": "noun"', "Found: 1/2"):
+            ok_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+                {"summary": "Looks good.", "sources": ok_excerpt}, ensure_ascii=False,
+            ) + "\n```\n"
+            _, ok_ps = validate_ukrainian_reply_claims(ok_reply, tool_events=agy_ps_events)
+            assert ok_ps.claims_unsupported == 0, (encoded_args, ok_excerpt, ok_ps.dropped_claims)
+        # Rewritten compact spacing does not match default-spaced structuredContent.
+        bad_space_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+            {"summary": "Looks good.", "sources": '"lemma":"вода","pos":"noun"'}, ensure_ascii=False,
         ) + "\n```\n"
-        _, ok_ps = validate_ukrainian_reply_claims(ok_reply, tool_events=agy_ps_events)
-        assert ok_ps.claims_unsupported == 0, (ok_excerpt, ok_ps.dropped_claims)
-    # Rewritten compact spacing does not match default-spaced structuredContent.
-    bad_space_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
-        {"summary": "Looks good.", "sources": '"lemma":"вода","pos":"noun"'}, ensure_ascii=False,
-    ) + "\n```\n"
-    _, bad_space = validate_ukrainian_reply_claims(bad_space_reply, tool_events=agy_ps_events)
-    assert bad_space.claims_unsupported == 1
-    assert bad_space.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
+        _, bad_space = validate_ukrainian_reply_claims(bad_space_reply, tool_events=agy_ps_events)
+        assert bad_space.claims_unsupported == 1, encoded_args
+        assert bad_space.dropped_claims[0]["reason"] == "claim_not_in_captured_output", encoded_args
 
     # F6: AGY JSON-serialized MCP envelopes keep separate text blocks apart (never join with a foldable newline),
     # and an unrecoverable offload notice in any block fails the whole call closed.
