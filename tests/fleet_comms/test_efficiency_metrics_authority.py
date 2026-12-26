@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -114,7 +116,36 @@ def _run_cli(argv: list[str], capsys) -> dict:
     code = cli_main(argv)
     assert code == EXIT_OK
     captured = capsys.readouterr()
-    return json.loads(captured.out)
+    payload = json.loads(captured.out)
+    assert isinstance(payload, dict)
+    return payload
+
+
+def test_sqlite_metrics_do_not_require_psycopg(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LEARN_UKRAINIAN_CP_AUTHORITY_FLEET_COMMS", "sqlite")
+    monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    db = _seed_authority_plane(tmp_path / "plane")
+
+    metrics = _run_cli(["metrics", "--root", str(db.parent)], capsys)
+    assert metrics["store"]["reachable"] is True
+    assert metrics["deliveries"]["queued"] == 2
+    assert metrics["dead_letters"] == 1
+
+
+def test_sqlite_schema_probe_and_error_handling_do_not_require_psycopg(tmp_path, monkeypatch, capsys):
+    from lu_machinery.fleet_comms.migrations import apply_migrations
+
+    monkeypatch.setenv("LEARN_UKRAINIAN_CP_AUTHORITY_FLEET_COMMS", "sqlite")
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    argv = ["plane-status", "--root", str(tmp_path)]
+    with closing(sqlite3.connect(tmp_path / "comms.sqlite3")) as conn:
+        assert _run_cli(argv, capsys)["schema"]["db_error"] == "schema_read_failed"
+        version = apply_migrations(conn)
+
+    status = _run_cli(argv, capsys)
+    assert status["store"]["reachable"] is True
+    assert status["schema"]["applied_version"] == version
 
 
 def test_backlog_defaults_authority_when_plane_authority(

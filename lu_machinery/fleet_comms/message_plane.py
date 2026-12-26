@@ -634,12 +634,16 @@ def _read_applied_schema_version(db_path: Path) -> dict[str, Any]:
     target; unknown existence stays null until a connection succeeds. No
     migration initializer or writer is used by this diagnostic.
     """
-    import psycopg
-
     from lu_machinery.control_plane.health import read_failure_code
     from lu_machinery.fleet_comms import migrations, pg_schema
 
     authority = resolve_authority(StoreId.FLEET_COMMS)
+    schema_read_errors: tuple[type[Exception], ...] = (sqlite3.DatabaseError,)
+    if authority is Authority.PG:
+        import psycopg
+
+        schema_read_errors += (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn)
+
     ledger = pg_schema if authority is Authority.PG else migrations
     known = {migration.version: migration for migration in ledger.MIGRATIONS}
     version = max(known, default=0)
@@ -691,7 +695,7 @@ def _read_applied_schema_version(db_path: Path) -> dict[str, Any]:
             payload["store"]["schema_versions"]["applied"] = version
     except (migrations.CommsMigrationError, pg_schema.PgSchemaError, ValueError, TypeError):
         payload["db_error"] = "schema_incompatible"
-    except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn, sqlite3.DatabaseError):
+    except schema_read_errors:
         payload["db_error"] = "schema_read_failed"
     except Exception as exc:
         payload["db_error"] = read_failure_code(exc, authority)
