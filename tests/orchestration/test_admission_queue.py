@@ -1035,18 +1035,32 @@ def test_a_full_host_avoids_dispatch_until_room_or_a_reading_needs_the_full_chec
     assert store.read("first")["status"] == ("running" if release == "room" else "failed")
 
 
-@pytest.mark.parametrize("limit", ["host_memory", "write_workers", "memory_pressure"])
+@pytest.mark.parametrize("limit", ["host_memory", "write_workers", "memory_pressure", "full_pool", "unknown_pool"])
 def test_a_waiter_skips_full_tries_only_until_its_limit_clears(waiting, monkeypatch, limit):
-    """A memory or writer limit runs a full try per pause or leaves a free slot idle."""
+    """A waiter retries each tick, misses a free slot or lets readers pass a newly pool-limited writer."""
     monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=1, free_bytes=99))
-    ticket = _submit("job", "--server", "main", refusal=_refusal(limit)).ticket
+    capped = limit in ("write_workers", "full_pool", "unknown_pool")
+    ticket = _submit("job", "--server", "main", refusal=_refusal("write_workers" if capped else limit)).ticket
     ticks = []
+
+    def pool(reserve):
+        gib = 1024**3
+        if len(ticks) == 2 and limit == "unknown_pool":
+            return adm.pool_headroom.PoolCheck(int(reserve * gib), skipped="unreadable")
+        used = 64 if len(ticks) == 2 and limit == "full_pool" else 1
+        memory = adm.pool_headroom.SliceMemory(current=used * gib, file_cache=0, high=64 * gib, max=None)
+        return adm.pool_headroom.PoolCheck(int(reserve * gib), memory)
 
     def tick(seconds):
         ticks.append(seconds)
+        if limit == "full_pool" and len(ticks) == 3:
+            assert isinstance(_submit("reader", brief=b"2", mode="read-only"), queue.Queued)
+            queue.cancel("job")
+            return
         assert len(ticks) <= 2
-        if limit == "write_workers":
-            monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", str(len(ticks) - 1))
+        if capped:
+            monkeypatch.setattr(adm, "probe_pool", pool)
+            monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "1" if limit == "write_workers" and len(ticks) == 2 else "0")
         elif limit == "host_memory":
             memory = 1 if len(ticks) == 1 else 64
             monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(memory * 1024**3, 0, 1, True))
@@ -1058,6 +1072,11 @@ def test_a_waiter_skips_full_tries_only_until_its_limit_clears(waiting, monkeypa
 
     def attempt(*_args):
         assert len(ticks) == 2
+        if limit == "full_pool":
+            decision = adm.evaluate("workspace-write", waiting.tasks, agent="codex")
+            assert set(decision.limits_hit) == {"worker_memory_pool", "write_workers"}
+            _retry(monkeypatch, ticket, _refusal(*decision.limits_hit))
+            return subprocess.CompletedProcess([], os.EX_TEMPFAIL, b"", b"")
         return subprocess.CompletedProcess([], 2, b"", b"refused")
 
     monkeypatch.setattr(queue.time, "sleep", tick)

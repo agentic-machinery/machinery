@@ -1005,8 +1005,19 @@ def _main_full(ticket: Ticket) -> bool:
     if ticket["waits_for"] == ["write_workers"]:
         from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
-        workers = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness)
-        return len(workers.live_task_ids) >= limits.max_live_write_workers
+        if _ahead(ticket, [placement.MAIN]):
+            return True
+        now = datetime.now(UTC)
+        workers = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now)
+        if len(workers.live_task_ids) < limits.max_live_write_workers:
+            return False
+        # If the shared pool no longer fits this writer, dispatch must record that readers also wait.
+        pool_limits, basis = admission.measured_class_reserves(limits, tasks_dir(), now=now)
+        outcome = admission._pool_check(
+            pool_limits, workers.live_workers, mode=ticket["mode"], agent=ticket["agent"], now=now,
+            tasks_dir=tasks_dir(), record_hwm=False, slots=admission.probe_test_slots, reserve_basis=basis,
+        )
+        return outcome.summary is not None and outcome.failure is None
     return False
 
 
