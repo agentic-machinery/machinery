@@ -374,6 +374,8 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     monkeypatch.delenv("LEARN_UK_GROK_BUILD_EFFORT", raising=False)
 
     assert AgyAdapter.default_model == "gemini-4-hydrogen-medium"
+    packaged_claude_effort = ClaudeAdapter.default_effort
+    assert packaged_claude_effort != "medium"
     assert DeepSeekAdapter.default_model == "deepseek-v4.1-flash"
     assert GrokBuildAdapter.default_model == "grok-4.7"
     assert opencode_provider.endpoint(None) == "deepseek"
@@ -408,11 +410,13 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     assert GrokBuildAdapter.default_effort == "medium"
     assert registry.get_agent_entry("claude")["default_model"] == "claude-opus-5-5"
     assert ClaudeAdapter.default_model == "claude-opus-5-5"
+    assert ClaudeAdapter.default_effort == ClaudeAdapter().default_effort == "medium"
     assert opencode_provider.endpoint(None) == "openrouter"
     assert dispatch_cli._agent_aliases()["neon"] == "agy"
 
     override_path.unlink()
     assert AgyAdapter.default_model == "gemini-4-hydrogen-medium"
+    assert ClaudeAdapter.default_effort == packaged_claude_effort
     assert opencode_provider.endpoint(None) == "deepseek"
     assert "neon" not in dispatch_cli._agent_aliases()
 
@@ -475,6 +479,20 @@ def test_missing_registered_agent_cannot_fall_back_to_registry_literals(monkeypa
     monkeypatch.setattr(agent_defaults, "load_agent_defaults", lambda: {**config, "agents": agents})
     with pytest.raises(KeyError, match="muse"):
         registry.get_agent_entry("muse")
+
+
+@pytest.mark.parametrize("field", ["default_model", "default_effort"])
+def test_claude_adapter_names_a_missing_setting_instead_of_using_a_literal(field: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a literal in the Claude adapter hides a setting missing from agent_defaults.yaml."""
+    from lu_machinery.config_layer import agent_defaults
+
+    config = agent_defaults.load_agent_defaults()
+    row = {key: value for key, value in config["agents"]["claude"].items() if key != field}
+    monkeypatch.setattr(
+        agent_defaults, "load_agent_defaults", lambda: {**config, "agents": {**config["agents"], "claude": row}}
+    )
+    with pytest.raises(KeyError, match=rf"agents\.claude\.{field}"):
+        getattr(ClaudeAdapter, field)
 
 
 def test_warm_adapters_and_acp_routes_do_not_keep_packaged_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -106,8 +106,7 @@ def _required_setting(agent: str, field: str) -> str:
     return value
 
 
-def agent_default_model(agent: str, *, field: str = "default_model", fallback: str | None = None) -> str:
-    """Accept the legacy Claude adapter keyword until S02b. Only configuration supplies the value."""
+def agent_default_model(agent: str, *, field: str = "default_model") -> str:
     return _required_setting(agent, field)
 
 

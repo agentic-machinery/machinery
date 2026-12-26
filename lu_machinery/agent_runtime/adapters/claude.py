@@ -268,6 +268,9 @@ from lu_machinery.config_layer.agent_defaults import (
     LiveDefault as _LiveDefault,
 )
 from lu_machinery.config_layer.agent_defaults import (
+    agent_default_effort as _agent_default_effort,
+)
+from lu_machinery.config_layer.agent_defaults import (
     agent_default_model as _agent_default_model,
 )
 
@@ -951,7 +954,11 @@ def _default_claude_bin() -> str | None:
 
 
 def _claude_default_model() -> str:
-    return str(_agent_default_model("claude", fallback="claude-opus-5-6"))
+    return _agent_default_model("claude")
+
+
+def _claude_default_effort() -> str:
+    return _agent_default_effort("claude")
 
 
 class ClaudeAdapter:
@@ -959,9 +966,9 @@ class ClaudeAdapter:
 
     name: str = "claude"
     default_model: str = _LiveDefault(_claude_default_model)  # type: ignore[assignment]
-    # Operator 2026-08-13: headless/print defaults to high when the caller
-    # omits effort; interactive start-claude.sh leaves effort to the session.
-    default_effort: str = "high"
+    # Operator 2026-08-13: headless/print uses the configured default when the
+    # caller omits effort; interactive start-claude.sh leaves effort to the session.
+    default_effort: str = _LiveDefault(_claude_default_effort)  # type: ignore[assignment]
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     def build_invocation(
@@ -998,7 +1005,7 @@ class ClaudeAdapter:
               probe or spawn.
 
         ``effort``: optional reasoning-level string. When None, the headless
-        lane default ``high`` is applied (operator 2026-08-13). When the
+        lane default from ``agent_defaults.yaml`` is applied. When the
         probed Claude binary supports ``--effort`` (CC 2.1.98+), the flag
         is appended as ``--effort <level>``. Otherwise we log a warning
         and proceed without the flag. Claude CLI versions below 2.1.116
@@ -1126,14 +1133,14 @@ class ClaudeAdapter:
             cmd.extend(["--max-budget-usd", f"{float(max_budget_usd):.2f}"])
 
         # Effort (reasoning level) — version-gated. See #1396. Omitted effort
-        # defaults to the headless lane default (high, operator 2026-08-13).
+        # defaults to the configured headless lane default.
         effective_effort = effort if effort is not None else self.default_effort
         if tc.get("review_attempt_boundary") and tc.get("review_access") == "full":
             cmd.extend(["--effort", effective_effort])
         elif not review_isolation:
             # ``supports_effort`` is the single patchable decision point for
             # --effort: tests patch it to simulate an unsupported CLI, and the
-            # default-high lane default must ALSO omit the flag when the CLI
+            # configured lane default must ALSO omit the flag when the CLI
             # lacks it. To avoid a second ``claude --version`` subprocess —
             # which broke writer-isolation CI when tests patch runner Popen
             # and capture the probe as argv[0] instead of the real agent

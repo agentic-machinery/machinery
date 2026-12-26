@@ -47,7 +47,7 @@ In `driver_lanes.json`, `cto_note_max_chars` sets the CTO handoff note limit in 
 `list` distinguishes packaged values, effective overrides, settings with no live reader and refused files. Inspect a refusal with `check` or `show`. These commands always diagnose the current file on disk. They never report an invalid edit as active.
 
 - `code_owners.yaml` and `reliability_checklist.yaml` are review inputs from the merge base or trusted package.
-- `agents.yaml`, `backup-allowlist.json`, `npm-audit-ignore.yaml`, `pip-audit-ignore.yaml` and `red-ci-known-failures.yaml` have no default packaged runtime reader. Their repository, index or explicit-file consumers retain their own inputs.
+- `backup-allowlist.json`, `npm-audit-ignore.yaml`, `pip-audit-ignore.yaml` and `red-ci-known-failures.yaml` have no default packaged runtime reader. Their repository, index or explicit-file consumers retain their own inputs.
 
 ## Inspection CLI
 
