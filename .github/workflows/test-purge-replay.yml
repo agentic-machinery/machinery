@@ -1,0 +1,163 @@
+name: Test purge historical replay
+
+on:
+  push:
+    branches: [codex/cto-testpurge2]
+    paths:
+      - .github/workflows/test-purge-replay.yml
+      - tests/**
+
+permissions: {}
+
+jobs:
+  replay:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+      ORIGINAL: e550773dd5ed5d97d34be0f944c51e6608a0fc9c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+        with:
+          uv-version: "0.13.9"
+          uv-sha256: a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5
+      - name: Install locked test dependencies
+        run: |
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/venv" uv sync --locked --no-build --no-install-project --all-extras --group test --group typecheck
+      - name: Check repaired and reverted code against both test trees
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I -B - <<'PY'
+          import json, os, subprocess, sys, tempfile
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          base = os.environ["ORIGINAL"]
+          head = os.environ["GITHUB_SHA"]
+          cases = [
+              ('882ab851f7d60adaf3c56c04c5a0146c9b69cf87', 'lu_machinery/ops/error_digest.py', ['tests/ops/test_error_digest.py::test_pytest_xino_warnings_do_not_inflate_kernel_counts_before_or_after_pivot_root', 'tests/ops/test_error_digest.py::test_pytest_xino_filter_preserves_other_warnings_and_kernel_errors']),
+              ('f84a065f9a19a6558631bd9b5dc991bfe7a8461d', 'lu_machinery/fleet/account_watch.py', ['tests/fleet/test_account_watch.py::test_permanent_refusal_is_passed_over_for_the_week_while_later_jobs_start', 'tests/fleet/test_account_watch.py::test_transient_refusal_is_tried_again_on_the_next_tick', 'tests/fleet/test_account_watch.py::test_permanent_refusal_ends_with_the_window_or_the_queue_entry', 'tests/fleet/test_account_watch.py::test_late_permanent_refusal_is_kept_and_an_unsent_notice_is_tried_again', 'tests/fleet/test_account_watch.py::test_state_written_before_permanent_refusals_still_loads', 'tests/fleet/test_account_watch.py::test_refused_dispatch_keeps_only_the_dispatchers_last_line']),
+              ('5382b31be302461e5f727b31bcb582a03af587b1', 'lu_machinery/api/seat_view.py', ['tests/api/test_seat_view.py::test_gone_and_unrecognized_workers_never_count_as_running', 'tests/api/test_seat_view.py::test_clean_pr_cannot_enqueue_without_both_successes']),
+              ('04d1ae6f9ad87dff705c84ac2a4ea7bca9cdf556', 'lu_machinery/review/record_cf_verdict.py', ['tests/dispatcher/test_placed_review_ledger.py::test_placed_author_can_label_a_posted_rejection_after_publication_write_timeout']),
+              ('b3864f162f9872d5c34d7f732086c9039b8a01fa', 'lu_machinery/dispatcher/git.py', ['tests/dispatcher/test_core_branch_start.py::test_scheduled_settlement_compares_ignored_output_with_the_primary_copy']),
+              ('185eac56fce83ba720d09509069c63c9d015618b', 'lu_machinery/api/account_logins.py', ['tests/api/test_account_logins.py::test_only_the_installed_service_sends_a_message', 'tests/api/test_account_logins.py::test_a_message_is_sent_with_the_configured_interpreter', 'tests/api/test_account_logins.py::test_the_service_is_started_by_the_name_that_may_send']),
+              ('5a3e482d04975ff70b0de7a4ce9f45dbf17cbfee', 'lu_machinery/api/runtime_router.py', ['tests/api/test_runtime_routing_window.py::test_pre_limits_hit_writer_keeps_unreadable_load_verdict']),
+              ('a28462fb91b52d60570bbf9b643389b03b208aef', 'lu_machinery/telemetry/query.py', ['tests/telemetry/test_telemetry_query.py::test_cli_window_reaches_oldest_retained_date_and_rejects_an_extra_hour', 'tests/telemetry/test_telemetry_query.py::test_deploy_check_keeps_two_equal_windows_at_retention_limit']),
+              ('869d0e96b1852974292baaadf0a2c65d68fa88a0', 'lu_machinery/api/runtime_router.py', ['tests/api/test_runtime_api.py::test_agents_name_the_model_of_their_newest_task_and_leave_out_a_closed_agent']),
+              ('10df48c0df31f3183220748dc80133b0d16d09bd', 'lu_machinery/api/orient_steering.py', ['tests/api/test_orient_steering.py::test_a_reading_of_the_brief_is_not_stale_before_the_next_brief_replaces_it']),
+              ('1170a14313661176bdb8ef2f55a820772d40e41c', 'lu_machinery/dispatcher/cli.py', ['tests/dispatcher/test_review_metadata.py::test_plain_read_only_branch_reading_skips_independence_and_cannot_record_verdict']),
+              ('21c7a98ddfc3eb3c00703b0ba6e3bedb22d6d925', 'lu_machinery/api/session_streams_router.py', ['tests/api/test_session_streams_api.py::test_a_turn_whose_record_cannot_be_read_is_not_taken_for_one_without_a_record']),
+              ('03ee1f39dac272c807c9c7e14d65299255ca3878', 'lu_machinery/orchestration/coordinator_handoff.py', ['tests/orchestration/test_orchestrator_control.py::test_agy_stale_stdout_falls_back_to_native_transcript_across_waits_and_preserves_stdout_stale_fail_closed']),
+              ('1e9dced325e0a39703c2e934ce7e8cc1c2ab2dc0', 'lu_machinery/ops/context_guard.py', ['tests/ops/test_context_guard.py::test_a_quoted_exit_dialog_above_the_prompt_gets_no_answer', 'tests/ops/test_context_guard.py::test_a_quoted_dialog_does_not_turn_an_early_handoff_into_a_forced_relaunch', 'tests/ops/test_context_guard.py::test_an_exit_dialog_closed_since_the_capture_gets_no_answer', 'tests/ops/test_context_guard.py::test_an_early_handoff_behind_a_question_is_relaunched']),
+              ('b24adc20c0003739ab90399ff6db77579a81b482', 'lu_machinery/telemetry/emit.py', ['tests/telemetry/test_telemetry_events_v2.py::test_failed_run_records_the_dispatchers_own_code', 'tests/telemetry/test_telemetry_events_v2.py::test_a_run_on_main_takes_no_code_from_its_providers_output', 'tests/telemetry/test_telemetry_events_v2.py::test_only_a_started_undelivered_run_takes_its_error_code']),
+              ('77ec8674bb354199592f56da317ecdd139ba2f45', 'lu_machinery/api/subscriptions.py', ['tests/api/test_account_logins.py::test_renamed_group_window_is_still_read', 'tests/api/test_account_logins.py::test_only_an_unused_week_may_lack_its_reset', 'tests/api/test_account_logins.py::test_an_invalid_plan_withholds_spend_from_an_unused_week_too']),
+              ('bf7474202bd3c221d3c2897c66b10c8d25e01c0d', 'lu_machinery/credits/sync.py', ['tests/credits/test_credits_sync.py::test_sync_credits_a_carried_approval_as_the_one_review_it_repeats']),
+              ('790e1e54c9da85f6ac971191f72d6d8d8cb70a58', 'lu_machinery/api/git_hygiene_router.py', ['tests/api/test_git_cleanup_router.py::test_merge_states_are_not_read_after_the_shared_deadline', 'tests/api/test_snapshot_collector.py::test_githubs_limit_on_merge_states_withholds_no_public_view']),
+              ('20779fccb1d54dfe563ac04e2f0d066fdeaf3041', 'lu_machinery/dispatcher/store.py', ['tests/dispatcher/test_placed_relay.py::test_grant_of_a_path_only_main_leaves_out_reaches_the_peer_hook', 'tests/dispatcher/test_placed_relay.py::test_placed_task_keeps_every_literal_path_refusal']),
+              ('1bc75e2a4642759f7dfe88b39d3d16a24bd040f0', 'lu_machinery/dispatcher/placement.py', ['tests/dispatcher/test_placement_faults.py::test_default_interval_checks_rarely_and_still_sees_a_finished_run', 'tests/dispatcher/test_placement_faults.py::test_a_stop_or_cancel_is_not_paced_by_the_check_interval']),
+              ('45ae85b2a37a8b1a2a20d8281a1b3815370eacd5', 'lu_machinery/common/test_slots.py', ['tests/common/test_test_slots.py::test_only_a_placed_worker_with_its_own_cap_grows_an_unactivated_pool']),
+              ('fe5905bf68d4dd231b4ac55396099334a8502c79', 'lu_machinery/ci/pr_affected_tests.py', ['tests/ci/test_pr_affected_tests.py::test_shard_refusal_names_the_changes_whose_move_makes_the_rest_fit']),
+              ('073a915ff3c7eef9d4e3ab41d41d2972109b40df', 'lu_machinery/signals/loop.py', ['tests/signals/test_loop_integration.py::test_run_tick_closes_read_tx_before_fsync_and_detector_import']),
+              ('05ddd9bb6a7f63452410a785409859e818466ef3', 'lu_machinery/ci/queue_review_gate.py', ['tests/ci/test_queue_review_gate.py::test_rebuilt_queue_after_predecessor_ejection_does_not_fail_obsolete_run', 'tests/ci/test_queue_review_gate.py::test_ambiguous_queue_is_not_proof_of_supersession', 'tests/ci/test_queue_review_gate.py::test_already_landed_candidate_does_not_require_a_queue_entry']),
+              ('104f7fcac07a18734805ab1b25837313a5547107', 'lu_machinery/telemetry/coordinator_shift_report.py', ['tests/telemetry/test_process_report.py::test_coordinator_shift_delivery_idempotency_key_avoids_opsec_host_port_match']),
+              ('88a9fd2867baa5ec77e522057620d4e418fb4b79', 'lu_machinery/lint/lint_test_assertions.py', ['tests/lint/test_lint_test_assertions.py::test_peer_git_checkout_outside_product_root_resolves_git_toplevel', 'tests/lint/test_lint_test_assertions.py::test_product_checkout_and_explicit_root_preserve_behavior', 'tests/lint/test_lint_test_assertions.py::test_outside_git_repository_falls_back_cleanly']),
+              ('81d927c00bd1b07a3231f7bee8c57afbc526d390', 'lu_machinery/ops/cto_service.py', ['tests/ops/test_cto_service.py::test_empty_server_gets_own_scope_and_no_trailing_shell', 'tests/ops/test_cto_service.py::test_two_restarts_keep_attached_client_window_pane_and_colour', 'tests/ops/test_cto_service.py::test_parked_pane_cannot_hide_a_surviving_predecessor', 'tests/ops/test_cto_service.py::test_uncertain_or_failed_replacement_never_takes_another_pane']),
+              ('8da213c5611ab2245e709ba80f2b19966da37c86', 'lu_machinery/api/model_stats_rows.py', ['tests/api/test_model_stats.py::test_collection_and_refresh_keep_stat_validated_catalog_cache_and_reload_on_edit', 'tests/api/test_routing_budget_warm_path.py::test_restored_routing_budget_first_read_does_not_reparse_catalog_after_stats_collection']),
+              ('bc15a3cad3177c0eb4e1019178a00dcb1ed10232', 'lu_machinery/orchestration/curriculum_lifecycle_pilot.py', ['tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_accepts_non_folk_modules_and_generic_wave', 'tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_accepts_fixture_only_matrix_without_manifest_or_wave', 'tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_rejects_missing_required_fixture_scenario', 'tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_rejects_non_fixture_row_reusing_fixture_scenario', 'tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_rejects_non_repository_wave_member', 'tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_rejects_invalid_wave_ordering_and_composition', 'tests/orchestration/test_curriculum_lifecycle_pilot.py::test_load_matrix_rejects_inactive_manifest_module']),
+              ('f834310e1f49e58f556cda0f89ea1082247b82d8', 'lu_machinery/dispatcher/checks.py', ['tests/dispatcher/test_review_metadata.py::test_medium_pr_refuses_unqualified_agy_account_before_launch']),
+              ('3e26917bfc80becbe3540d285cd9fa9081a40d89', 'lu_machinery/ops/verify_pages.py', ['tests/ops/test_verify_run.py::test_pages_rejected_child_target_setup_fails_the_page_and_never_resumes_the_child', 'tests/ops/test_verify_run.py::test_pages_redirect_cap_fails_the_request_with_an_error_reason_chrome_accepts']),
+              ('2966e74e21ee70710703059ce951f32ab5e692ff', 'lu_machinery/api/monitor_context.py', ['tests/api/test_context_cost.py::test_monitor_roots_rejects_tasks_dir_symlink_loop']),
+              ('0d4f60ae2dab4dbfa1f75fff46cc878953b1f95f', 'lu_machinery/orchestration/task_lifecycle.py', ['tests/orchestration/test_task_closeout.py::test_reconcile_uses_current_primary_after_author_capture', 'tests/orchestration/test_task_closeout.py::test_clean_primary_cannot_rescue_unrelated_or_failed_proof', 'tests/orchestration/test_task_closeout.py::test_relative_capture_binds_to_git_primary_and_preserves_failed_status']),
+              ('66cdb0125f1c7513c5f92c5247accaa02f355bba', 'lu_machinery/session_canary/recall_core.py', ['tests/session_canary/test_recall_core.py::test_cto_tracker_fields_cannot_displace_work_or_hide_a_shortfall', 'tests/session_canary/test_recall_core.py::test_cto_metadata_cannot_supply_an_action_or_disable_empty_stream_checks', 'tests/session_canary/test_recall_core.py::test_cto_filters_tracker_values_without_losing_dated_work_or_renumbering_pins']),
+              ('852b6faf01f81a782bbc5567c7eda907cc30a578', 'lu_machinery/session_canary/codex_lane.py', ['tests/session_canary/test_codex_lane_canary.py::test_tracker_keeps_every_age_finding_on_success', 'tests/session_canary/test_codex_lane_canary.py::test_tracker_refuses_inconsistent_exit_unknown_or_malformed_rows', 'tests/session_canary/test_codex_lane_canary.py::test_tracker_unavailable_is_not_an_empty_worklist', 'tests/session_canary/test_codex_lane_canary.py::test_cto_workers_cannot_disappear_or_change_identity_during_reconciliation']),
+              ('0e0c218c2290d3e42f43fc6996294aa10a109716', 'lu_machinery/orchestration/cto_start_probe.py', ['tests/orchestration/test_cto_start_probe.py::test_claude_readiness_requires_a_physical_executable_launcher']),
+              ('0eaa0b98031d28879740c36382084dfd6f0da329', 'lu_machinery/api/ai_accounts.py', ['tests/api/test_ai_accounts.py::test_reporting_path_symlink_loop_stays_unknown']),
+              ('280e0b0e6656cc64e18122fe92eab8188c1f02cb', 'lu_machinery/session_canary/shared_hydration.py', ['tests/session_canary/test_shared_hydration.py::test_codex_hydrate_requires_its_own_active_dispatch_turn']),
+              ('dc18e59d2edef29f1ecdd42416bcbb0287cb56f9', 'lu_machinery/api/git_hygiene_router.py', ['tests/api/test_git_cleanup_router.py::test_default_cleanup_from_linked_worktree_protects_primary', 'tests/api/test_git_cleanup_router.py::test_interactive_path_substrings_do_not_protect_cleanup_rows', 'tests/api/test_git_cleanup_router.py::test_foreign_running_task_does_not_protect_repo_leftovers']),
+              ('30c40dc45eee28d2d09db91b9418d6c6631782b8', 'lu_machinery/dispatcher/providers/cursor.py', ['tests/dispatcher/test_providers_c.py::test_cursor_entry_point_digest_ignores_only_top_level_pid_markers', 'tests/dispatcher/test_providers_c.py::test_cursor_entry_point_digest_refuses_invalid_run_markers']),
+              ('b3aa67dc5e0a5785b658832c4c8289205e4fe308', 'lu_machinery/review/reviewer_resolver.py', ['tests/review/test_review_capacity_rule.py::test_need_login_lane_is_excluded_without_failing_snapshot_resolution']),
+              ('8784897029cd24e48686e2e7ead9255d2d707929', 'lu_machinery/review/findings_db.py', ['tests/review/test_findings_db.py::test_accepted_attempt_after_retry_grant_clears_review_failure_stop']),
+              ('d6f2ad1c62a167ef0821f320004c738140f52736', 'lu_machinery/host_context.py', ['tests/host_context/test_host_context.py::test_product_root_accepts_only_registered_dispatch_worktree']),
+              ('9569d51449191fd5259ac64b3b4a8cf2c36178f9', 'lu_machinery/pre_commit/product_entry.py', ['tests/pre_commit/test_product_entry.py::test_product_entry_hook_runs_against_committing_worktree_not_host_checkout']),
+              ('0201b3d93e02e01e47c58a1701d4b22c4d3e6662', 'lu_machinery/ci/data_tier.py', ['tests/ci/test_data_tier_in_place.py::test_product_processes_use_binding_product_python_over_lu_python', 'tests/ci/test_data_tier_in_place.py::test_no_binding_keeps_project_interpreter_choice']),
+              ('38472d99fe9ce6ee6d309397b1dfd80e16c32854', 'lu_machinery/hygiene/batch_state_retention.py', ['tests/hygiene/test_batch_state_staleness.py::test_expired_scratch_is_purged_on_configured_non_git_root']),
+          ]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def run(root, nodes):
+              with tempfile.TemporaryDirectory(dir=temp) as home:
+                  report = Path(home) / "report.xml"
+                  env = {"HOME": home, "TMPDIR": home, "PYTHONDONTWRITEBYTECODE": "1"}
+                  env["PATH"] = f"{Path(sys.executable).parent}:/usr/bin:/bin"
+                  env["LEARN_UKRAINIAN_PYTHON"] = sys.executable
+                  try:
+                      proc = subprocess.run(
+                          [sys.executable, "-B", "-m", "pytest", "-q", "--tb=no", "-p", "no:cacheprovider",
+                           "--junitxml", str(report), *nodes],
+                          cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, timeout=100)
+                  except subprocess.TimeoutExpired:
+                      return {"status": "timeout"}
+                  if proc.returncode not in (0, 1) or not report.is_file():
+                      return {"status": "invalid", "exit": proc.returncode}
+                  tests = list(ElementTree.parse(report).iter("testcase"))
+                  if not tests or any(t.find("error") is not None or t.find("skipped") is not None for t in tests):
+                      return {"status": "incomplete"}
+                  failures = [t.get("name") for t in tests if t.find("failure") is not None]
+                  if bool(failures) != bool(proc.returncode):
+                      return {"status": "invalid"}
+                  return {"status": "caught" if failures else "passed", "failures": failures, "count": len(tests)}
+
+          def measure(ref):
+              root = temp / ref
+              root.mkdir()
+              archive = temp / "tree.tar"
+              git("archive", "--output", str(archive), ref)
+              subprocess.run(["tar", "-xf", archive, "-C", root], check=True)
+              results = {}
+              for fix, module, nodes in cases:
+                  source = root / module
+                  original = source.read_bytes()
+                  control = run(root, nodes)
+                  result = results[fix] = {"control": control, "module": module, "nodes": nodes}
+                  if control["status"] != "passed":
+                      continue
+                  patch = git("diff", "--no-ext-diff", fix + "^", fix, "--", module)
+                  try:
+                      subprocess.run(["git", "apply", "--reverse", "--whitespace=nowarn", "-"],
+                                     cwd=root, input=patch, check=True)
+                      if source.read_bytes() == original:
+                          raise RuntimeError("empty reversal")
+                      result["fault"] = run(root, nodes)
+                  finally:
+                      source.write_bytes(original)
+              return results
+
+          before = measure(base)
+          identical = not git("diff", "--name-only", base, head, "--", "tests/")
+          after = before if identical else measure(head)
+          def caught(results):
+              return {k for k, r in results.items() if r.get("fault", {}).get("status") == "caught"}
+          lost = sorted(caught(before) - caught(after))
+          evidence = dict(base=base, head=head, identical_tests=identical, before=before, after=after, lost=lost)
+          (temp / "historical.json").write_text(json.dumps(evidence, indent=2))
+          print("Recent fixes", len(cases), "caught before", len(caught(before)),
+                "caught after", len(caught(after)), "lost", len(lost), "identical tests", identical)
+          if lost or len(caught(before)) < 40:
+              sys.exit(1)
+          PY
+      - name: Keep comparison evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: historical-replay
+          path: ${{ runner.temp }}/historical.json
+          retention-days: 7
+          if-no-files-found: error
