@@ -8,6 +8,7 @@ Architecture:
 
 import asyncio
 import functools
+import hashlib
 import html
 import importlib.metadata
 import logging
@@ -26,7 +27,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
+from secrets import token_hex
 from typing import Any, Literal, NamedTuple
 from urllib.parse import parse_qs
 
@@ -37,7 +40,9 @@ from prometheus_client import CollectorRegistry, Counter, Histogram, ProcessColl
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from prometheus_client.exposition import CONTENT_TYPE_PLAIN_0_0_4
 from prometheus_client.registry import Collector
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import MalformedRangeHeader, PlainTextResponse, RangeNotSatisfiable
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import lu_machinery.github_rest_cache as github_rest
@@ -2127,6 +2132,7 @@ class _DashboardFile(NamedTuple):
     path: Path  # the resolved file, inside the dashboards
     name: str  # the name it was found under (the path, its index.html or its .html alias): sets the media type
     page: str | None  # the page-contract file it is, by its resolved place in the dashboards: rendered, marked current
+    shared_asset: bool
 
 
 def _dashboard_file(dashboards_dir: Path, path: str, product: ProductContribution | None) -> _DashboardFile | None:
@@ -2177,7 +2183,8 @@ def _dashboard_file(dashboards_dir: Path, path: str, product: ProductContributio
                 return None
             raise HTTPException(status_code=403, detail="Path traversal not allowed")
         page = found[1].relative_to(root).as_posix()
-        return found[0], _DashboardFile(found[1], "/".join(parts), page if page in _PAGE_FILES else None)
+        shared_asset = path == page and page in {"machinery.js", "machinery.css"}
+        return found[0], _DashboardFile(found[1], "/".join(parts), page if page in _PAGE_FILES else None, shared_asset)
 
     found = lookup(path)
     if found is not None:
@@ -2256,6 +2263,101 @@ def _machinery_page_response(page: Path, current_file: str) -> HTMLResponse:
     return HTMLResponse(text)
 
 
+# RFC 9110 §§5.6.1, 8.8.3. Commas can occur inside an opaque tag. Empty list
+# elements are allowed, but a wildcard must occupy the entire field.
+_TAG_MEMBER = re.compile(r'[ \t]*(?:(W/)?("[!\x23-\x7e\x80-\xff]*")[ \t]*)?,')
+
+
+def _asset_tag_matches(values: list[str], tag: str, *, weak: bool) -> bool:
+    field = ",".join(values).strip(" \t")
+    if field == "*":
+        return True
+    field += ","
+    matched = False
+    pos = 0
+    while pos < len(field):
+        member = _TAG_MEMBER.match(field, pos)
+        if member is None:
+            return False
+        if member[2] == tag and (weak or not member[1]):
+            matched = True
+        pos = member.end()
+    return matched
+
+
+def _asset_modified_since(values: list[str], mtime: float) -> bool:
+    if len(values) != 1:
+        return False
+    # The mail parser also accepts arbitrary zones and trailing fields.
+    value = values[0].strip(" \t")
+    if not re.fullmatch(
+        r"(?:[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT"
+        r"|[A-Z][a-z]+, [0-9]{2}-[A-Z][a-z]{2}-[0-9]{2} [0-9:]{8} GMT"
+        r"|[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} [0-9]{4})", value
+    ):
+        return False
+    try:
+        date = parsedate_to_datetime(value)
+        return int(mtime) > date.replace(tzinfo=UTC).timestamp()
+    except (ValueError, OverflowError):
+        return False
+
+
+class _AssetResponse(Response):
+    """Keep the resolved path for static route callers and send exactly the bytes hashed."""
+
+    def __init__(self, path: Path, content: bytes, headers: dict[str, str], status: int = 200):
+        self.path = path
+        super().__init__(content, status_code=status, headers=headers)
+
+
+def _shared_asset(path: Path, media_type: str, request: Request) -> Response:
+    # Read once in the sync route's worker. Reopening by name after hashing can
+    # send the next release under the previous release's strong validator.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise HTTPException(status_code=404)
+        data = source.read()
+    tag = f'"{hashlib.sha256(data).hexdigest()}"'
+    headers = {"etag": tag, "cache-control": "no-cache", "last-modified": formatdate(info.st_mtime, usegmt=True)}
+    fields = Headers(raw=request.scope.get("headers", []))
+    # RFC 9110 §13.2.2. A release can preserve the modification time, so
+    # If-Modified-Since alone is never sufficient evidence for a 304.
+    if "if-match" in fields:
+        failed = not _asset_tag_matches(fields.getlist("if-match"), tag, weak=False)
+    else:
+        failed = _asset_modified_since(fields.getlist("if-unmodified-since"), info.st_mtime)
+    if failed:
+        return Response(status_code=412, headers={"cache-control": "no-store"})
+    if "if-none-match" in fields and _asset_tag_matches(fields.getlist("if-none-match"), tag, weak=True):
+        return Response(status_code=304, headers=headers)
+
+    # Keep Starlette's MIME, If-Range, range coalescing and multipart framing.
+    file = FileResponse(path, media_type=media_type, headers=headers)
+    headers.update(file.headers)
+    if "range" not in fields or ("if-range" in fields and not file._should_use_range(fields["if-range"])):
+        return _AssetResponse(path, data, headers)
+    size = len(data)
+    try:
+        ranges = file._parse_range_header(fields["range"], size)
+    except MalformedRangeHeader as exc:
+        return PlainTextResponse(exc.content, status_code=400)
+    except RangeNotSatisfiable:
+        return PlainTextResponse(status_code=416, headers={"content-range": f"bytes */{size}"})
+    if not ranges:
+        return _AssetResponse(path, data, headers)
+    if len(ranges) == 1:
+        start, end = ranges[0]
+        headers["content-range"] = f"bytes {start}-{end - 1}/{size}"
+        return _AssetResponse(path, data[start:end], headers, 206)
+    boundary = token_hex(13)
+    _, part = file.generate_multipart(ranges, boundary, size, headers["content-type"])
+    headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+    body = b"".join(part(start, end) + data[start:end] + b"\r\n" for start, end in ranges)
+    return _AssetResponse(path, body + f"--{boundary}--".encode(), headers, 206)
+
+
 @core_router.get("/{path:path}")
 def serve_static(path: str, request: Request, ctx: MonitorContext = Depends(get_ctx)):
     """Serve a machinery dashboard file, else a file the product declares (C-4687).
@@ -2283,6 +2385,8 @@ def serve_static(path: str, request: Request, ctx: MonitorContext = Depends(get_
             return _machinery_page_response(dashboard.path, dashboard.page)
         # Starlette's own rule, applied to the name the file was found under rather than to the link target.
         media_type = mimetypes.guess_type(dashboard.name)[0] or "application/octet-stream"
+        if dashboard.shared_asset:
+            return _shared_asset(dashboard.path, media_type, request)
         return FileResponse(dashboard.path, media_type=media_type)
     declared = product_file(product, "index.html" if path in {"", "/"} else path)
     if declared is not None:

@@ -196,7 +196,10 @@ run directory. The task record says where the files are, under `placement.artifa
 | `none` | The worker left no file. |
 | `kept` | The copy was incomplete, and `error` says why. The peer keeps the whole run directory as `trash/<run>` in its state root, and `claude-cto` gets one message. |
 
-The limits remain 128 regular single-link files, 256 directories, depth 32 and 512 MiB.
+Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
+the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
+During upgrades, newer main accepts older exports. An older main refuses a newer export
+above its limits and keeps the run on the peer. Upgrade main first.
 A file count, directory count or byte budget refusal keeps the whole tree and reports
 `file_count`, `directory_count` or `byte_budget` in the error. A changed file stops the copy.
 Older errors ending at `placement_artifacts_invalid` contain no rule.
@@ -205,7 +208,7 @@ A link, special file, unsafe name, excessive depth, foreign-owned file or unread
 can leave a partial copy. Main verifies and installs the safe files and records `kept` so
 the peer retains the original tree. Check `count`, `bytes` and, for a nonempty copy, `path`.
 The alert names the rules. In the record, `omitted` groups SHA-256 digests of the raw relative
-path bytes by rule. A skipped directory stands for its entire subtree. More than 384 omissions
+path bytes by rule. A skipped directory stands for its entire subtree. More than 3,072 omissions
 stops the export with `omission_count`. No skipped name or link target enters the alert.
 
 A peer that does not answer keeps the run and its charge, and the next dispatch or
