@@ -3893,7 +3893,8 @@ def _wheel_release(version):
     }]}
 
 
-def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("pending", [True, False])
+def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, monkeypatch, capsys, pending):
     """Defect class: a release PR (adopt, post-release, or rehearsal-pin) is created or readied without an automatic
     resolver-picked review dispatch and owner custody, or duplicates/misses reviews across unchanged and moved heads."""
     from lu_machinery.orchestration import pr_ownership
@@ -4136,23 +4137,27 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert adopt_handoff["decision_owner"] == "claude-cto"
     assert adopt_handoff["head"] == cut.adopt_head
 
-    # 2. A pending gate must leave the ready PR in custody without spending a review.
+    # 2. Dispatch on readiness, binding the actual CI evidence to the exact head.
     adopt_pr = pr_table[(public_repo, 13702)]
-    adopt_pr["statusCheckRollup"] = [{"name": "CI Gate", "status": "IN_PROGRESS"}]
-    cut.promote("release notes\n")
-    assert dispatched_commands == []
-    assert cut.review_outcomes["adopt"].review_status == "waiting_ci"
     adopt_pr["statusCheckRollup"] = [
+        {"name": "CI Gate", "status": "IN_PROGRESS"} if pending else
         {**_GREEN_GATE, "detailsUrl": f"https://github.com/{public_repo}/actions/runs/1208/job/42"},
         {"context": "fleet/cross-family-review", "state": "PENDING"},
     ]
-    cut._dispatch_cut_pr_review(repo_spec=public_repo, pr_number=13702, kind="adopt")
+    cut.promote("release notes\n")
     assert len(dispatched_commands) == 1
     adopt_cmd = dispatched_commands[0]
     brief = Path(adopt_cmd[adopt_cmd.index("--prompt-file") + 1]).read_text()
-    assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" in brief
+    if pending:
+        assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" not in brief
+        assert "CI Gate: pending" in brief
+        # The recorder treats omitted review_complete as a terminal BLOCKED verdict.
+        assert '`overall.correctness: "uncertain"`' in brief
+        assert "`overall.review_complete: false`" in brief and "`findings: []`" in brief
+    else:
+        assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" in brief
+        assert "1208" in brief and "may still be running" not in brief
     assert "sha256:" + "d" * 64 in brief and "lu_machinery-0.1.98-py3-none-any.whl" in brief
-    assert "1208" in brief and "may still be running" not in brief
     assert "--agent" in adopt_cmd and adopt_cmd[adopt_cmd.index("--agent") + 1] == "codex"
     assert "--codex-account" in adopt_cmd and adopt_cmd[adopt_cmd.index("--codex-account") + 1] == "b-sub"
     assert "resolver" in adopt_cmd[adopt_cmd.index("--account-reason") + 1]
@@ -4242,6 +4247,16 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert len(dispatched_commands) == 4
     owned = pr_ownership.load(ownership_path)
     assert owned["handoffs"][pr_ownership.pr_key(infra_repo, 42)]["head"] == infra_head_2
+
+    # A changed CI result between advance and the CLI must not spend a retry on incomplete evidence.
+    record_path = tasks / f"{moved_receipt['task_id']}.json"
+    record = json.loads(record_path.read_text())
+    record["status"] = "failed"
+    record_path.write_text(json.dumps(record))
+    pr_table[(infra_repo, 42)]["statusCheckRollup"] = [{"name": "CI Gate", "status": "IN_PROGRESS"}]
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
+    assert json.loads(capsys.readouterr().out)["review_status"] == "waiting_ci"
+    assert len(dispatched_commands) == 4
 
 
 def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypatch):

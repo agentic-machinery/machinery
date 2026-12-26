@@ -11,7 +11,7 @@ adoption branch and consumes no version, so a paired dry run before every cut is
 (``--dry-run`` stays opt-in). Only then does it tag main's HEAD, publish a GitHub
 pre-release with downloaded-asset SHA-256 verification, open the product's draft adopt PR
 with lock verification against the downloaded wheel, promote the release to Latest, mark
-the adopt PR ready and dispatch its review if CI is green, then release ``release-cut.lock`` so
+the adopt PR ready and dispatch its review alongside CI, then release ``release-cut.lock`` so
 ``release_cut advance`` (``lu_machinery/release_advance.py``) finishes adoption and opens
 the post-release PR only after the adopt PR is merged. Any failure stops the run and
 alerts ``claude-cto`` through Fleet Comms. Published files are never replaced and a tag
@@ -1088,6 +1088,7 @@ def _render_release_review_brief(
     final_round: bool,
     release_evidence: str = "",
     ci_run: str = "",
+    ci_pending: bool = True,
     security_signoff_required: bool = False,
     inherited_security_reviews: Sequence[str] = (),
 ) -> str:
@@ -1134,6 +1135,14 @@ def _render_release_review_brief(
             security_line = f"\n{_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE}"
     else:
         security_line = ""
+    ci_evidence = (
+        f"- CI Gate: pending or incomplete at `{head_sha}`. Review and CI run in parallel. "
+        "Withhold approval if a material check is still needed. If pending CI is the only evidence gap, "
+        'return `overall.correctness: "uncertain"`, `overall.review_complete: false` (JSON false) and '
+        "`findings: []`. Enqueue requires green CI.\n"
+        if ci_pending else
+        f"- CI Gate: SUCCESS at `{head_sha}`. {ci_run}No CI checks failed or remain pending.\n"
+    )
     return (
         f"# Formal Review of Record — Release PR ({kind})\n\n"
         f"- Repository: `{repository}`\n"
@@ -1160,7 +1169,7 @@ def _render_release_review_brief(
         f"{base_sha}..{head_sha}` and the repository's judge policy "
         f"`git show {base_sha}:agents_extensions/shared/skills/review-loop/references/policy.md` "
         "(falling back to the installed release when absent from this repository).\n"
-        f"- CI Gate: SUCCESS at `{head_sha}`. {ci_run}No CI checks failed or remain pending.\n"
+        f"{ci_evidence}"
         f"{release_evidence}"
         "- Inspect the local diff against this evidence. No GitHub API calls, job logs or wheel download "
         "are needed to repeat these checks. Report any material evidence gap.\n"
@@ -4804,7 +4813,7 @@ class Cut:
             )
         except release_advance.AdvanceError as exc:
             raise CutError(f"RELEASE_REVIEW_CI_REFUSED: {exc}") from None
-        if waiting:
+        if waiting and prior_attempts:
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
@@ -4960,6 +4969,7 @@ class Cut:
                 round_number=round_number,
                 budget=budget,
                 final_round=final_round,
+                ci_pending=waiting is not None,
                 ci_run=f"Successful Actions runs: {', '.join(sorted(gate_runs))}. " if gate_runs else "",
                 release_evidence=self._release_review_evidence(resolved_kind, branch, title, changed_paths),
                 security_signoff_required=(resolved_risk == "critical" or bool(inherited_security)),

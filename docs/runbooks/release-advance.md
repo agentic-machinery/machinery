@@ -59,7 +59,7 @@ may authorize and run a manual cut directly (`release_cut cut --x-agent <trailer
 ## What one run does
 
 `release_cut cut` releases `release-cut.lock` as soon as the release is promoted, the adoption PR
-is marked ready, and its adoption review is dispatched or waiting for CI. It exits without waiting for
+is marked ready, and its adoption review is dispatched alongside CI. It exits without waiting for
 `complete_adoption_review()`, without opening a premature post-release PR before adoption merges,
 and without sending a duplicate happy-path `claude-cto` notice.
 
@@ -73,9 +73,13 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
 `release_cut` holds its own lock, and performs at most one due step on the newest promoted release:
 
 1. **Product adoption PR (`release/lu-machinery-<version>`):**
-   - Before dispatch, waits for the required CI Gate to succeed on the current head and for
-     all other CI checks to settle without failures. The reviewer receives the CI result and
-     published wheel URL and digest inline.
+   - Review starts while CI runs on the same head. A failed check, a changed head or an
+     unverifiable rollup stops dispatch. The brief identifies pending CI and supplies the
+     published wheel URL and digest. An incomplete first review can retry only once
+     CI is green. Enqueue still requires a successful CI Gate.
+   - After a CI failure, a green replacement commit on the same PR gets its own
+     review. The previous approval cannot authorize enqueue. The saved `red_ci_head`
+     identifies the superseded run across retries. A recorded rejection still stops the release.
    - Waits while an exact-head review task is spawning or running. A finding-free reply
      with `overall.review_complete: false` publishes no verdict. One retry can run on the
      same green head. A second incomplete attempt stops advancement.
