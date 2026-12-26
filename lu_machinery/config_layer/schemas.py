@@ -1447,6 +1447,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             "opencode",
             "ukrainian_seats",
             "ai_llm",
+            "bridge",
+            "codex_home",
             "agent_aliases",
         }),
         allowed=frozenset({
@@ -1456,6 +1458,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             "opencode",
             "ukrainian_seats",
             "ai_llm",
+            "bridge",
+            "codex_home",
             "agent_aliases",
             "efforts",
             "acpx",
@@ -1708,8 +1712,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         ai_llm,
         file_path,
         "ai_llm",
-        required=frozenset({"claude_model_ladder", "agy_gemini_model"}),
-        allowed=frozenset({"claude_model_ladder", "agy_gemini_model"}),
+        required=frozenset({"claude_model_ladder", "claude_effort", "agy_gemini_model"}),
+        allowed=frozenset({"claude_model_ladder", "claude_effort", "agy_gemini_model"}),
     )
     ladder = _require_list(ai_llm["claude_model_ladder"], file_path, "ai_llm.claude_model_ladder")
     if not ladder:
@@ -1717,6 +1721,46 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
     for idx, m in enumerate(ladder):
         _require_str(m, file_path, f"ai_llm.claude_model_ladder[{idx}]")
     _require_str(ai_llm["agy_gemini_model"], file_path, "ai_llm.agy_gemini_model")
+
+    def require_effort(value: Any, key: str) -> None:
+        if _require_str(value, file_path, key) not in valid_efforts:
+            _fail(file_path, key, f"must be one of {sorted(valid_efforts)}")
+
+    require_effort(ai_llm["claude_effort"], "ai_llm.claude_effort")
+
+    bridge = _require_dict(root["bridge"], file_path, "bridge")
+    bridge_keys = frozenset({"deep_review_effort", "glm_advisory_effort"})
+    _check_keys(bridge, file_path, "bridge", required=bridge_keys, allowed=bridge_keys)
+    for key in sorted(bridge_keys):
+        require_effort(bridge[key], f"bridge.{key}")
+
+    codex_home = _require_dict(root["codex_home"], file_path, "codex_home")
+    home_keys = frozenset({"config", "profiles"})
+    _check_keys(codex_home, file_path, "codex_home", required=home_keys, allowed=home_keys)
+    home_config = _require_dict(codex_home["config"], file_path, "codex_home.config")
+    config_keys = frozenset({"model", "model_reasoning_effort", "agents"})
+    _check_keys(home_config, file_path, "codex_home.config", required=config_keys, allowed=config_keys)
+    subagents = _require_dict(home_config["agents"], file_path, "codex_home.config.agents")
+    subagent_keys = frozenset({"default_subagent_model", "default_subagent_reasoning_effort"})
+    _check_keys(subagents, file_path, "codex_home.config.agents", required=subagent_keys, allowed=subagent_keys)
+    _require_str(home_config["model"], file_path, "codex_home.config.model")
+    require_effort(home_config["model_reasoning_effort"], "codex_home.config.model_reasoning_effort")
+    _require_str(subagents["default_subagent_model"], file_path, "codex_home.config.agents.default_subagent_model")
+    require_effort(
+        subagents["default_subagent_reasoning_effort"], "codex_home.config.agents.default_subagent_reasoning_effort"
+    )
+    profiles = _require_dict(codex_home["profiles"], file_path, "codex_home.profiles")
+    if not profiles:
+        _fail(file_path, "codex_home.profiles", "must define at least one profile role")
+    profile_keys = frozenset({"model", "effort", "sandbox"})
+    for name, raw_profile in profiles.items():
+        prefix = f"codex_home.profiles.{name}"
+        profile = _require_dict(raw_profile, file_path, prefix)
+        _check_keys(profile, file_path, prefix, required=profile_keys, allowed=profile_keys)
+        _require_str(profile["model"], file_path, f"{prefix}.model")
+        require_effort(profile["effort"], f"{prefix}.effort")
+        if profile["sandbox"] not in ("read-only", "workspace-write"):
+            _fail(file_path, f"{prefix}.sandbox", "must be 'read-only' or 'workspace-write'")
 
     aliases = _require_dict(root["agent_aliases"], file_path, "agent_aliases")
     canonical_providers = {"codex", "claude", "cursor", "grok", "agy", "muse", "opencode"}
@@ -1730,8 +1774,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         _require_str(target, file_path, f"agent_aliases.{alias}")
 
 
-def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
-    """Return active non-retired model rows from packaged ``model_catalog.yaml``."""
+def packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
+    """Return the model rows of the packaged ``model_catalog.yaml``, which no override changes."""
     import yaml
 
     from lu_machinery.config_layer.loader import packaged_config_path
@@ -1743,11 +1787,15 @@ def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
     raw = yaml.load(text, Loader=yaml.CSafeLoader) if getattr(yaml, "CSafeLoader", None) is not None else yaml.safe_load(text)
     if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
         return None
-    return {
-        str(model_id): entry
-        for model_id, entry in raw["models"].items()
-        if isinstance(entry, dict) and entry.get("lifecycle") == "active"
-    }
+    return {str(model_id): entry for model_id, entry in raw["models"].items() if isinstance(entry, dict)}
+
+
+def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
+    """Return the active rows of the packaged catalog."""
+    models = packaged_catalog_models()
+    if models is None:
+        return None
+    return {model_id: entry for model_id, entry in models.items() if entry.get("lifecycle") == "active"}
 
 
 def _validate_signals(data: Any, file_path: Path) -> None:

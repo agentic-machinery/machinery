@@ -10,13 +10,13 @@ import pytest
 
 from lu_machinery.ai_agent_bridge._opencode import (
     _CI_ENV_VARS,
-    GLM_MODEL,
-    POOL_MODEL,
     _assert_glm_egress_allowed,
     _invoke_opencode,
     _parse_opencode_ndjson,
     ask_glm,
     ask_pool,
+    glm_model,
+    pool_model,
 )
 from lu_machinery.lib import rules_core
 
@@ -206,14 +206,12 @@ def test_get_max_output_tokens_defaults_for_glm_pool():
     """Sane defaults kick in for the lanes that exhibited reasoning=length."""
     from lu_machinery.ai_agent_bridge._opencode import (
         GLM_DEFAULT_MAX_OUTPUT_TOKENS,
-        GLM_MODEL,
         POOL_DEFAULT_MAX_OUTPUT_TOKENS,
-        POOL_MODEL,
         _get_max_output_tokens,
     )
 
-    assert _get_max_output_tokens(GLM_MODEL) == GLM_DEFAULT_MAX_OUTPUT_TOKENS
-    assert _get_max_output_tokens(POOL_MODEL) == POOL_DEFAULT_MAX_OUTPUT_TOKENS
+    assert _get_max_output_tokens(glm_model()) == GLM_DEFAULT_MAX_OUTPUT_TOKENS
+    assert _get_max_output_tokens(pool_model()) == POOL_DEFAULT_MAX_OUTPUT_TOKENS
     # also matches on prefix variants
     assert _get_max_output_tokens("openrouter/z-ai/glm-5.3") == GLM_DEFAULT_MAX_OUTPUT_TOKENS
     assert _get_max_output_tokens("poolside/poolside/laguna-s-2.1") == POOL_DEFAULT_MAX_OUTPUT_TOKENS
@@ -223,7 +221,7 @@ def test_retired_glm_pool_cannot_spawn_with_default_token_budget(monkeypatch):
     from lu_machinery.ai_agent_bridge.routing_guard import RoutingGuardError
 
     with patch("lu_machinery.ai_agent_bridge._opencode.subprocess.run") as run:
-        for model in (GLM_MODEL, POOL_MODEL):
+        for model in (glm_model(), pool_model()):
             with pytest.raises(RoutingGuardError, match="is retired in the model catalog"):
                 _invoke_opencode("review code", model, output_format="json")
         run.assert_not_called()
@@ -235,7 +233,7 @@ def test_retired_glm_pool_cannot_spawn_with_token_budget_overrides(monkeypatch):
     for key in ("AB_OPENCODE_MAX_OUTPUT_TOKENS", "AB_GLM_MAX_OUTPUT_TOKENS", "AB_POOL_MAX_OUTPUT_TOKENS"):
         monkeypatch.setenv(key, "262144")
     with patch("lu_machinery.ai_agent_bridge._opencode.subprocess.run") as run:
-        for model in (GLM_MODEL, POOL_MODEL):
+        for model in (glm_model(), pool_model()):
             with pytest.raises(RoutingGuardError, match="is retired in the model catalog"):
                 _invoke_opencode("review code", model, output_format="json")
         run.assert_not_called()

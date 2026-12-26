@@ -14,39 +14,35 @@ import tempfile
 import tomllib
 import uuid
 from pathlib import Path
+from typing import Any
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lu_machinery.common.repo_root import ProductRootError, product_root
+from lu_machinery.config_layer.agent_defaults import codex_home_settings
+from lu_machinery.config_layer.loader import ConfigLayerError
 
 
 class DeployError(Exception):
     """Sanitized deployment error."""
 
 
-EXPECTED = {
-    "model": "gpt-6.1-terra",
-    "model_reasoning_effort": "high",
-    "agents": {
-        "default_subagent_model": "gpt-6.1-terra",
-        "default_subagent_reasoning_effort": "high",
-    },
-}
-PROFILE_ROLES = {
-    "terra_coder_high": ("gpt-6.1-terra", "high", "workspace-write"),
-    "luna_explorer_medium": ("gpt-6-luna", "medium", "read-only"),
-    "luna_explorer_high": ("gpt-6-luna", "high", "read-only"),
-    "luna_coder_high": ("gpt-6-luna", "high", "workspace-write"),
-    "sol_coder_high": ("gpt-6.2-sol", "high", "workspace-write"),
-    "sol_red_team_high": ("gpt-6.2-sol", "high", "read-only"),
-    "sol_ukrainian_content_high": ("gpt-6.2-sol", "high", "workspace-write"),
-    "sol_advisor_high": ("gpt-6.2-sol", "high", "read-only"),
-    "astra_advisor_high": ("gpt-6.3-astra", "high", "read-only"),
-    "astra_coder_high": ("gpt-6.3-astra", "high", "workspace-write"),
-}
 SUPERSEDED_PROFILES = ("astra_worker_low", "astra_red_team_high")
-ROOT_SETTINGS = {key: value for key, value in EXPECTED.items() if key != "agents"}
+
+
+def approved_config() -> dict[str, Any]:
+    """The exact settings a source config.toml may hold."""
+    config: dict[str, Any] = codex_home_settings()["config"]
+    return config
+
+
+def profile_roles() -> dict[str, tuple[str, str, str]]:
+    """Each deployable profile with its approved model, effort and sandbox."""
+    return {
+        name: (role["model"], role["effort"], role["sandbox"])
+        for name, role in codex_home_settings()["profiles"].items()
+    }
 
 
 def safe_path(path: Path) -> Path:
@@ -68,11 +64,14 @@ def parse(data: bytes) -> dict:
 
 def merge_config(data: bytes) -> bytes:
     original = parse(data)
+    approved = approved_config()
+    subagent_settings = approved["agents"]
+    root_settings = {key: value for key, value in approved.items() if key != "agents"}
     if not isinstance(original.get("agents", {}), dict):
         raise DeployError("unsupported agents shape; use a standard [agents] table")
     expected = copy.deepcopy(original)
-    expected.update(ROOT_SETTINGS)
-    expected.setdefault("agents", {}).update(EXPECTED["agents"])
+    expected.update(root_settings)
+    expected.setdefault("agents", {}).update(subagent_settings)
     if original == expected:
         return data
     # Frame bytes before decoding: NEL/LS/PS inside a TOML string are value text (#9556).
@@ -90,15 +89,15 @@ def merge_config(data: bytes) -> bytes:
         if not match:
             continue
         key = match[2]
-        if (section == "" and key in ROOT_SETTINGS) or (section == "agents" and key in EXPECTED["agents"]):
-            value = ROOT_SETTINGS[key] if section == "" else EXPECTED["agents"][key]
+        if (section == "" and key in root_settings) or (section == "agents" and key in subagent_settings):
+            value = root_settings[key] if section == "" else subagent_settings[key]
             lines[index] = match[1] + key + match[3] + json.dumps(value) + match[5] + (match[6] or "")
             found.add((section, key))
-    for key in ROOT_SETTINGS:
+    for key in root_settings:
         if key in original and ("", key) not in found:
             raise DeployError(f"unsupported {key} assignment; use a single-line root string")
     missing = []
-    for key, value in EXPECTED["agents"].items():
+    for key, value in subagent_settings.items():
         if ("agents", key) not in found:
             if key in original.get("agents", {}):
                 raise DeployError("unsupported agents assignment; use standard [agents] single-line strings")
@@ -110,7 +109,7 @@ def merge_config(data: bytes) -> bytes:
             lines[insert_at:insert_at] = missing
         else:
             lines += ["\n[agents]\n", *missing]
-    lines[:0] = [f"{key} = {json.dumps(value)}\n" for key, value in ROOT_SETTINGS.items() if ("", key) not in found]
+    lines[:0] = [f"{key} = {json.dumps(value)}\n" for key, value in root_settings.items() if ("", key) not in found]
     merged = "".join(lines).encode()
     try:
         valid = parse(merged) == expected
@@ -128,6 +127,7 @@ def source_assets(root: Path) -> dict[str, bytes]:
     profiles = sorted(agents.glob("*.toml"))
     if not profiles:
         raise DeployError("source profiles missing")
+    roles = profile_roles()
     assets = {}
     for path in [root / "AGENTS.md", root / "config.toml", *profiles]:
         safe_path(path)
@@ -137,10 +137,10 @@ def source_assets(root: Path) -> dict[str, bytes]:
         if path.suffix == ".toml":
             parsed = parse(data)
             if path == root / "config.toml":
-                if parsed != EXPECTED:
+                if parsed != approved_config():
                     raise DeployError("source config must contain exactly the four approved settings")
             else:
-                if path.stem not in PROFILE_ROLES:
+                if path.stem not in roles or path.stem in SUPERSEDED_PROFILES:
                     raise DeployError("source profile must use an approved role name")
                 if parsed.get("name") != path.stem:
                     raise DeployError("source profile name must match its filename")
@@ -148,7 +148,7 @@ def source_assets(root: Path) -> dict[str, bytes]:
                     if not isinstance(parsed.get(field), str) or not parsed[field].strip():
                         raise DeployError(f"source profile requires nonempty {field}")
                 role = tuple(parsed.get(field) for field in ("model", "model_reasoning_effort", "sandbox_mode"))
-                if role != PROFILE_ROLES[path.stem]:
+                if role != roles[path.stem]:
                     raise DeployError("source profile must match its approved model, effort, and sandbox role")
         elif not data.strip():
             raise DeployError("source AGENTS.md is empty")
@@ -280,7 +280,7 @@ def main() -> int:
     try:
         source_root = args.source_root or product_root() / "agents_extensions/codex-home"
         return deploy(source_root, args.codex_home, dry_run=args.dry_run, check=args.check)
-    except (DeployError, ProductRootError) as error:
+    except (DeployError, ProductRootError, ConfigLayerError) as error:
         print(f"status: error: {error}")
         return 2
     except OSError:

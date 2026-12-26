@@ -68,7 +68,7 @@ Exit codes: `0` valid, `1` invalid override, trust error or unknown key, `2` CLI
 The fleet model, routing, and default-account configs are read live through `config_layer` (with content and file identity checks where needed so edits and deletions take effect immediately with no rebuild, release, or restart):
 
 - `model_catalog.yaml`: model metadata, `routing_wire_ids`, `seats`, `roles`, `review_candidates`, `review_ladders`, `review_scheduler.endpoints`, and `orchestrator_seats` (`lu_machinery/review/model_catalog.py`, `lu_machinery/review/reviewer_resolver.py`, `lu_machinery/dispatcher/checks.py`, `lu_machinery/dispatcher/providers/agy.py`).
-- `agent_defaults.yaml`: default subscription accounts (`accounts.{claude,codex,agy}.default` — API-key accounts are never permitted as fleet defaults), per-agent `default_model` / `default_effort` / `allowed_models` / `wire_models`, `opencode`, `ukrainian_seats.anthropic_model`, `ai_llm`, and `agent_aliases`.
+- `agent_defaults.yaml`: default subscription accounts (`accounts.{claude,codex,agy}.default` — API-key accounts are never permitted as fleet defaults), per-agent `default_model` / `default_effort` / `allowed_models` / `wire_models`, `opencode`, `ukrainian_seats.anthropic_model`, `ai_llm`, `bridge` (effort defaults of bridge commands), `codex_home` (the settings and profile roles that `deploy_codex_home.py` accepts; the product's `agents_extensions/codex-home` must match them), and `agent_aliases`.
 - `routing_defaults.yaml`, `agent_fallback_substitutions.yaml`, and `agent_runtime_failover.yaml`: role/pair/handoff defaults, dispatch fallback map, and runner failover chains.
 
 ## Live Review Tiers, Budgets, and Parameters
