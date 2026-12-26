@@ -492,6 +492,7 @@ tests/hooks/test_guard_runner.py
 tests/hooks/test_hook_timing_and_profile.py
 tests/hooks/test_interpreter_rule.py
 tests/hooks/test_primary_dirt_audit_writer.py
+tests/hooks/test_reference_transaction_wrapper.py
 tests/hooks/test_release_root_authority.py
 tests/hooks/test_session_setup_isolation.py
 tests/hygiene/test_batch_state_staleness.py
