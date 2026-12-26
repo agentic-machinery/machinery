@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,9 @@ from lu_machinery.api.snapshot_collector import SnapshotCollector
 from lu_machinery.api.snapshot_store import SNAPSHOT_SPECS_BY_KEY, snapshot_db_path
 from lu_machinery.dispatcher import cli as dispatch_cli
 from lu_machinery.telemetry import emit as telemetry_emit
+
+# The first commit of a sample repository carries the real time: a fixed date for a later edit is in the past one day.
+_LATER = (datetime.now(UTC) + timedelta(days=1)).isoformat(timespec="seconds")
 
 
 def _init_git_repo(root: Path) -> None:
@@ -931,8 +934,8 @@ def test_finding7_page_edit_after_check_or_verdict_marks_step_outdated(tmp_path:
     _write_json(entry_path, {"title": "Олекса Довбуш (edited)", "published": True, "whats_new": {"date": "2026-12-25"}})
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, timeout=30)
     env = {
-        "GIT_AUTHOR_DATE": "2026-12-26T12:00:00Z",
-        "GIT_COMMITTER_DATE": "2026-12-26T12:00:00Z",
+        "GIT_AUTHOR_DATE": _LATER,
+        "GIT_COMMITTER_DATE": _LATER,
         "GIT_AUTHOR_NAME": "Test",
         "GIT_AUTHOR_EMAIL": "test@example.com",
         "GIT_COMMITTER_NAME": "Test",
@@ -1079,8 +1082,8 @@ def test_r1_f1_workflow_proof_conditions_enforced_and_unknown_keys_rejected(tmp_
     lesson_path.write_text("export const lesson = { title: 'Hello again!' };\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, timeout=30)
     later_env = {
-        "GIT_AUTHOR_DATE": "2026-12-26T12:00:00Z",
-        "GIT_COMMITTER_DATE": "2026-12-26T12:00:00Z",
+        "GIT_AUTHOR_DATE": _LATER,
+        "GIT_COMMITTER_DATE": _LATER,
         "GIT_AUTHOR_NAME": "Test",
         "GIT_AUTHOR_EMAIL": "test@example.com",
         "GIT_COMMITTER_NAME": "Test",
