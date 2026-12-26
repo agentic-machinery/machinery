@@ -13,7 +13,7 @@ Works in both Monitor serving modes:
 Sections returned:
   * ``accounts``        Unified per-account verdict from :func:`pool_pace.account_verdict`.
   * ``inbox``           Unread Fleet Comms deliveries and who waits for an answer (body-free).
-  * ``tasks``           Running, queued, and recently ended tasks of that seat.
+  * ``tasks``           Running, queued, gone, unknown, and recently ended tasks of that seat.
   * ``pull_requests``   Open pull requests of that seat with what each one waits for.
   * ``pages``           Content pages with a missing or invalid workflow step.
   * ``owner_questions`` Open questions waiting on the owner.
@@ -694,15 +694,25 @@ def _stored_work_sources(
     return stored(fleet_workers_router.RUNNING_WORK), stored(fleet_workers_router.ENDED_WORK), default_bound
 
 
+def _task_group(state: object) -> str:
+    """Keep seat and server counts consistent with the fleet collector's live states."""
+    if state in ("starting", "working", "in_review"):
+        return "running"
+    if state in ("waiting", "waiting_gone"):
+        return "queued"
+    if state == "gone":
+        return "gone"
+    return "unknown"
+
+
 def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[str, Any], set[str]]:
-    """Running, queued, and recently ended tasks of ``seat`` from stored worker snapshots."""
+    """Group current and recently ended tasks of ``seat`` from stored worker snapshots."""
     seat_ids = set(_seat_recipients(seat))
     owners = _task_owners_map(ctx, now)
 
     running_stored, ended_stored, bound = _stored_work_sources(ctx, now)
 
-    running_items: list[dict[str, Any]] = []
-    queued_items: list[dict[str, Any]] = []
+    groups: dict[str, list[dict[str, Any]]] = {"running": [], "queued": [], "gone": [], "unknown": []}
     ended_items: list[dict[str, Any]] = []
     seat_task_ids: set[str] = set()
     reasons: list[str] = []
@@ -733,9 +743,10 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
                 task_id = raw.get("task_id")
                 if isinstance(task_id, str):
                     seat_task_ids.add(task_id)
-                row = {
+                group = _task_group(raw.get("state"))
+                groups[group].append({
                     "task_id": task_id,
-                    "state": raw.get("state"),
+                    "state": "unknown" if group == "unknown" else raw.get("state"),
                     "agent": raw.get("agent"),
                     "model": raw.get("model"),
                     "repository": raw.get("repository"),
@@ -743,11 +754,7 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
                     "server": raw.get("server"),
                     "started_at": raw.get("started_at"),
                     "limits": list(raw.get("limits") or []),
-                }
-                if raw.get("state") in ("waiting", "waiting_gone"):
-                    queued_items.append(row)
-                else:
-                    running_items.append(row)
+                })
 
     ended_window_hours: int | None = None
     if ended_stored is None:
@@ -787,6 +794,8 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
 
     if unattributed_count > 0:
         reasons.append("some_task_owners_unknown")
+    if groups["unknown"]:
+        reasons.append("some_task_states_unknown")
 
     max_age = round(max(ages), 1) if ages else None
     observed_at = _iso(now - timedelta(seconds=max_age)) if max_age is not None else None
@@ -812,8 +821,10 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
             "ended_window_hours": ended_window_hours,
             "unattributed_count": unattributed_count,
             "counts": {
-                "running": None if running_stored is None or not running_stored[0].get("readable") else len(running_items),
-                "queued": None if running_stored is None or not running_stored[0].get("readable") else len(queued_items),
+                **{
+                    name: None if running_stored is None or running_unreadable else len(rows)
+                    for name, rows in groups.items()
+                },
                 "just_ended": None if ended_stored is None or not ended_stored[0].get("readable") else len(ended_items),
                 "just_ended_failed": (
                     None
@@ -821,8 +832,7 @@ def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[
                     else sum(1 for item in ended_items if item.get("result") == "failed")
                 ),
             },
-            "running": running_items[:_MAX_TASK_ITEMS],
-            "queued": queued_items[:_MAX_TASK_ITEMS],
+            **{name: rows[:_MAX_TASK_ITEMS] for name, rows in groups.items()},
             "just_ended": ended_items[:_MAX_ENDED_ITEMS],
         },
         seat_task_ids,
@@ -838,6 +848,8 @@ def _pr_waits_for(pr: Mapping[str, Any]) -> str:
     ci = pr.get("ci")
     merge_state = pr.get("merge_state")
     review = pr.get("review")
+    if ci is None or review is None:
+        return "unknown"
     if ci in ("failure", "error"):
         return "ci_fix"
     if merge_state == "dirty":
@@ -848,9 +860,9 @@ def _pr_waits_for(pr: Mapping[str, Any]) -> str:
         return "behind_base"
     if ci == "pending":
         return "ci"
-    if review == "pending" or (review is None and merge_state == "blocked"):
+    if review == "pending":
         return "review"
-    if merge_state == "clean" and review in ("success", None):
+    if merge_state == "clean" and ci == review == "success":
         return "enqueue"
     if merge_state == "blocked":
         return "review"
@@ -1162,7 +1174,7 @@ def _cached_server_health(ctx: MonitorContext, now: datetime) -> tuple[dict[str,
 
 
 def _live_workers_by_server(ctx: MonitorContext, now: datetime) -> dict[str, int] | None:
-    """Working and starting tasks by server, or None unless every server's list is complete and recent."""
+    """Live tasks by server, or None unless every server's list is complete and recent."""
     running, _ended, bound = _stored_work_sources(ctx, now)
     if running is None:
         return None
@@ -1171,7 +1183,10 @@ def _live_workers_by_server(ctx: MonitorContext, now: datetime) -> dict[str, int
         return None
     counts: dict[str, int] = {}
     for item in work["items"]:
-        if not isinstance(item, Mapping) or item.get("state") in ("waiting", "waiting_gone", "gone"):
+        group = _task_group(item.get("state")) if isinstance(item, Mapping) else "unknown"
+        if group == "unknown":
+            return None
+        if group != "running":
             continue
         server = item.get("server")
         key = server if isinstance(server, str) else ""

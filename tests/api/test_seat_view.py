@@ -7,6 +7,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -385,7 +386,9 @@ def test_seat_view_returns_all_seven_sections_under_one_second(
 
     # 3. Tasks: CTO sees fleet scope (2 running, 1 queued, 2 ended with 1 failed).
     assert data["tasks"]["scope"] == "fleet"
-    assert data["tasks"]["counts"] == {"running": 2, "queued": 1, "just_ended": 2, "just_ended_failed": 1}
+    assert data["tasks"]["counts"] == {
+        "running": 2, "queued": 1, "gone": 0, "unknown": 0, "just_ended": 2, "just_ended_failed": 1,
+    }
 
     # 4. Pull requests: classified by waits_for, failing CI sorted before merge_queue.
     prs = data["pull_requests"]["items"]
@@ -409,6 +412,53 @@ def test_seat_view_returns_all_seven_sections_under_one_second(
     assert srvs["main"]["disk_root"]["used_pct"] == 50.0 and srvs["main"]["live_workers"] == 1
     assert srvs["second"]["load_1m"] == 1.6 and srvs["second"]["disk_root"]["used_pct"] == 30.0
     assert srvs["second"]["live_workers"] == 1
+
+
+def test_gone_and_unrecognized_workers_never_count_as_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing process or a new worker state must not inflate the seat or server workload."""
+    ctx = fixture_context(tmp_path)
+    _seed_all_sources(ctx, tmp_path, monkeypatch)
+    # PeerWork states plus the parent's in_review state added by the fleet collector.
+    groups = {
+        "running": ("starting", "working", "in_review"),
+        "queued": ("waiting", "waiting_gone"),
+        "gone": ("gone",),
+        "unknown": ("future", None),
+    }
+    work = fleet_workers_router.stored_work(ctx, fleet_workers_router.RUNNING_WORK)
+    assert work is not None
+    work[0]["items"] = [
+        {"task_id": f"job-{state}", "state": state, "server": "main"}
+        for states in groups.values() for state in states
+    ]
+    view = seat_view.build_seat_view(ctx, seat="claude-cto", now=_NOW)
+    tasks = view["tasks"]
+    for group, states in groups.items():
+        assert [row["task_id"] for row in tasks[group]] == [f"job-{state}" for state in states]
+        assert tasks["counts"][group] == len(states)
+    assert all(row["state"] == "unknown" for row in tasks["unknown"])
+    assert tasks["state"] == "partial"
+    assert all(row["live_workers"] is None for row in view["servers"]["items"])
+
+    work[0]["items"] = [row for row in work[0]["items"] if row["state"] not in groups["unknown"]]
+    assert seat_view._live_workers_by_server(ctx, _NOW) == {"main": 3}
+
+
+def test_clean_pr_cannot_enqueue_without_both_successes() -> None:
+    """A clean merge alone cannot stand in for CI or a review, even on older stored rows."""
+    checks = (None, "expected", "pending", "error", "failure", "success", "future")
+    merges = (None, "clean", "behind", "blocked", "dirty", "draft", "has_hooks", "unknown", "unstable")
+    for ci, review, merge in product(checks, checks, merges):
+        pr = {"ci": ci, "review": review, "merge_state": merge}
+        action = seat_view._pr_waits_for(pr)
+        assert (action == "enqueue") == (ci == review == "success" and merge == "clean"), pr
+        if ci is None:
+            assert action in ("ci", "unknown"), pr
+        if review is None:
+            assert action in ("review", "unknown"), pr
+    assert seat_view._pr_waits_for({"merge_state": "clean"}) == "unknown"
 
 
 def test_seat_view_scopes_inbox_tasks_and_prs_to_non_cto_seat(
