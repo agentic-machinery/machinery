@@ -1,0 +1,502 @@
+{
+  "schema": "page-truth-broken.v1",
+  "description": "56 broken page cases across all 14 AC-02 fault categories with named faults and expected refusals across versions, page history and check before publication.",
+  "cases": [
+    {
+      "id": "broken-01-missing-teacher-read",
+      "category": "missing_step",
+      "fault": "A1 page is missing its plans/teacher-reads/a1/{slug}.json record",
+      "base": "a1_release",
+      "mutation": {"op": "delete_file", "path": "plans/teacher-reads/a1/lesson-05.json"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-02-missing-teacher-repairs",
+      "category": "missing_step",
+      "fault": "Teacher reading raised a must point that was never settled in must[]",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/a1/lesson-05.json", "set": {"must": [], "must_count": 0}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_repairs"}
+    },
+    {
+      "id": "broken-03-missing-teacher-reread",
+      "category": "missing_step",
+      "fault": "Page fingerprint changed after repair but no second teacher reading (reread) exists",
+      "base": "a1_release",
+      "mutation": {"op": "drop_reread"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_reread"}
+    },
+    {
+      "id": "broken-04-missing-ukrainian-check",
+      "category": "missing_step",
+      "fault": "A1 teacher-read record omits the ukrainian_check verdict link",
+      "base": "a1_release",
+      "mutation": {"op": "delete_nested_key", "path": "plans/teacher-reads/a1/lesson-05.json", "keys": ["verdicts", "ukrainian_check"]},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "ukrainian_check"}
+    },
+    {
+      "id": "broken-05-missing-final-read",
+      "category": "missing_step",
+      "fault": "A1 teacher-read record omits the final_read verdict link",
+      "base": "a1_release",
+      "mutation": {"op": "delete_nested_key", "path": "plans/teacher-reads/a1/lesson-05.json", "keys": ["verdicts", "final_read"]},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-06-missing-sound-check",
+      "category": "missing_step",
+      "fault": "A1 receipt.json is missing the sound section",
+      "base": "a1_release",
+      "mutation": {"op": "delete_nested_key", "path": "plans/a1-course/lessons/lesson-05/receipt.json", "keys": ["sound"]},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "sound"}
+    },
+    {
+      "id": "broken-07-missing-second-source-checker",
+      "category": "missing_step",
+      "fault": "Post-cutoff life has only 1 whole source checker when 2 independent companies are required",
+      "base": "bio_release",
+      "mutation": {"op": "keep_one_source_checker"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-08-missing-ukrainian-review-head",
+      "category": "missing_step",
+      "fault": "Publication PR has no Ukrainian head review verdict comment",
+      "base": "a1_release",
+      "mutation": {"op": "drop_head_review"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "ukrainian_review"}
+    },
+    {
+      "id": "broken-09-other-page-teacher-read",
+      "category": "proof_of_another_page",
+      "fault": "Teacher-read record names a different page (a1/lesson-04) than the checked page (a1/lesson-05)",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/a1/lesson-05.json", "set": {"page": "a1/lesson-04"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-10-other-page-source-check",
+      "category": "proof_of_another_page",
+      "fault": "Source-check record names another page (bio/other-person)",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json", "path": "site/src/data/source-checks/bio/story-valid.json", "set": {"page": "bio/other-person"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-11-other-page-version-index",
+      "category": "proof_of_another_page",
+      "fault": "Page version index names another page (bio/other-person)",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json", "path": "site/page-versions/bio/story-valid/index.json", "set": {"page": "bio/other-person"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-12-other-page-verdict-comment",
+      "category": "proof_of_another_page",
+      "fault": "GitHub final_read approval comment names a1/lesson-04 instead of a1/lesson-05",
+      "base": "a1_release",
+      "mutation": {"op": "rewrite_verdict_page", "step": "final_read", "other_page": "a1/lesson-04"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-13-other-page-owner-read",
+      "category": "proof_of_another_page",
+      "fault": "Owner-read receipt names a1/lesson-01 instead of a1/lesson-05",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/owner-reads/a1/lesson-05.json", "set": {"page": "a1/lesson-01"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "owner_read"}
+    },
+    {
+      "id": "broken-14-other-page-task-run",
+      "category": "proof_of_another_page",
+      "fault": "Finished teacher-read task record belongs to a different page (a1/lesson-04)",
+      "base": "a1_release",
+      "mutation": {"op": "patch_task", "task": "first", "set": {"page": "a1/lesson-04"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-15-text-changed-after-teacher-read",
+      "category": "text_changed_after_reading",
+      "fault": "Page fingerprint changed after the last teacher reading so last answer fingerprint mismatches",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/a1/lesson-05.json", "set": {"fingerprint": "9999999999999999999999999999999999999999999999999999999999999999"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-16-text-changed-after-source-check",
+      "category": "text_changed_after_reading",
+      "fault": "Page entry.json was edited in a newer commit after its source-check record",
+      "base": "bio_release",
+      "mutation": {"op": "edit_page_after_source_check"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-17-text-changed-after-ukrainian-review",
+      "category": "text_changed_after_reading",
+      "fault": "Lesson file changed in a commit after the reviewed PR merge commit",
+      "base": "a1_release",
+      "mutation": {"op": "mark_local_changes_after_review"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "ukrainian_review"}
+    },
+    {
+      "id": "broken-18-text-changed-after-sound-check",
+      "category": "text_changed_after_reading",
+      "fault": "Sound receipt payload was altered after sound_sha256 was recorded",
+      "base": "a1_release",
+      "mutation": {"op": "mutate_sound_payload"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "sound"}
+    },
+    {
+      "id": "broken-19-invented-reviewer-no-run",
+      "category": "invented_reviewer",
+      "fault": "Final-read comment claims approval but no matching finished reviewer run exists",
+      "base": "a1_release",
+      "mutation": {"op": "delete_task", "task": "final_read"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-20-invented-reviewer-same-family",
+      "category": "invented_reviewer",
+      "fault": "Reviewer belongs to the same model family as the page editor",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/a1/lesson-05.json", "set": {"editor": "gemini-4-hydrogen-medium"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-21-invented-reviewer-comment-mismatch",
+      "category": "invented_reviewer",
+      "fault": "GitHub verdict comment names Authored by: gpt-6.2-sol while record names gemini-4-neon-high",
+      "base": "a1_release",
+      "mutation": {"op": "append_verdict_author", "step": "final_read", "author": "gpt-6.2-sol"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-22-invented-reviewer-two-same-family-source-checkers",
+      "category": "invented_reviewer",
+      "fault": "Two source checkers are two models from the same company (gpt-6.2-sol and gpt-6.3-astra), not two independent companies",
+      "base": "bio_release",
+      "mutation": {"op": "same_family_source_checkers"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-23-invented-reviewer-agent-as-owner",
+      "category": "invented_reviewer",
+      "fault": "Owner-read receipt names an AI agent (claude-opus-5-6) as approved_by",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/owner-reads/a1/lesson-05.json", "set": {"approved_by": "claude-opus-5-6"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "owner_read"}
+    },
+    {
+      "id": "broken-24-invented-reviewer-unknown-model",
+      "category": "invented_reviewer",
+      "fault": "Teacher-read record names an invented model id (phantom-model-99)",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/a1/lesson-05.json", "set": {"model": "phantom-model-99"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-25-impossible-time-start-after-end",
+      "category": "impossible_time",
+      "fault": "Finished teacher-read run has started_at later than finished_at",
+      "base": "a1_release",
+      "mutation": {"op": "patch_task", "task": "first", "set": {"started_at": "2026-12-25T10:59:00Z", "finished_at": "2026-12-25T10:02:00Z"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-26-impossible-time-reread-before-read",
+      "category": "impossible_time",
+      "fault": "Teacher reread finished before the first teacher reading finished",
+      "base": "a1_release",
+      "mutation": {"op": "patch_task", "task": "last", "set": {"started_at": "2026-12-25T10:00:00Z", "finished_at": "2026-12-25T10:01:00Z"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_reread"}
+    },
+    {
+      "id": "broken-27-impossible-time-comment-before-run",
+      "category": "impossible_time",
+      "fault": "GitHub final_read approval comment timestamp precedes reviewer task start time",
+      "base": "a1_release",
+      "mutation": {"op": "comment_predates_run", "step": "final_read"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-28-impossible-time-feb-31-version-date",
+      "category": "impossible_time",
+      "fault": "Version index carries an impossible calendar date (2026-02-31)",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "date"], "value": "2026-02-31"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-29-impossible-time-claimed-outside-run-window",
+      "category": "impossible_time",
+      "fault": "Recorded step_timestamps.teacher_read is 2 hours after the task finished",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json_nested", "path": "plans/teacher-reads/a1/lesson-05.json", "keys": ["step_timestamps", "teacher_read"], "value": "2026-12-25T12:30:00Z"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-30-zero-sentences-source-check",
+      "category": "zero_sentences",
+      "fault": "Source-check record has 0 sentences and read=0 of=0",
+      "base": "bio_release",
+      "mutation": {"op": "zero_sentence_source_check"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-31-zero-sentences-read-of-nonzero",
+      "category": "zero_sentences",
+      "fault": "Source-check lists real page sentences but records read=0 out of nonzero sentences",
+      "base": "bio_release",
+      "mutation": {"op": "zero_read_count_source_check"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-32-zero-sentences-empty-teacher-response",
+      "category": "zero_sentences",
+      "fault": "Teacher-read record has empty response string",
+      "base": "a1_release",
+      "mutation": {"op": "empty_teacher_response"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-33-wrong-version-integer",
+      "category": "wrong_version",
+      "fault": "Version index encodes version as integer 1 instead of string '1.0'",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "version"], "value": 1},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-34-wrong-version-invalid-number",
+      "category": "wrong_version",
+      "fault": "Version index uses disallowed version string '0.1'",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "version"], "value": "0.1"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-35-wrong-version-semver-three-part",
+      "category": "wrong_version",
+      "fault": "Version index uses three-part version '1.0.0' outside major.minor scheme",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "version"], "value": "1.0.0"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-36-wrong-version-short-sha256",
+      "category": "wrong_version",
+      "fault": "Version index selected.sha256 is not a 64-char hex SHA-256 digest",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "sha256"], "value": "abcd1234"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-37-v1-0-without-proof-missing-steps",
+      "category": "v1_0_without_proof",
+      "fault": "Version index claims 1.0 even though teacher_read and source_check are missing",
+      "base": "bio_0_9",
+      "mutation": {"op": "claim_v1_0_without_proof"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-38-v1-0-with-refused-publication",
+      "category": "v1_0_without_proof",
+      "fault": "Version index claims 1.0 and local files exist, but publisher exact-head verdict in page-history is missing",
+      "base": "bio_release",
+      "mutation": {"op": "record_refused_publication"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-39-v1-0-with-stale-publication-head",
+      "category": "v1_0_without_proof",
+      "fault": "Version index claims 1.0 but recorded publication verdict belongs to an older commit SHA",
+      "base": "bio_release",
+      "mutation": {"op": "stale_publication_head"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "publication"}
+    },
+    {
+      "id": "broken-40-v1-0-untracked-dirty-index",
+      "category": "v1_0_without_proof",
+      "fault": "Version index claiming 1.0 is uncommitted in a dirty working tree",
+      "base": "bio_release",
+      "mutation": {"op": "untracked_version_index"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "publication"}
+    },
+    {
+      "id": "broken-41-hidden-brought-back-old-source-check",
+      "category": "hidden_republish_old_approval",
+      "fault": "Hidden page switched to published=true tries to inherit unproved source checks as if it were already public",
+      "base": "bio_release",
+      "mutation": {"op": "hidden_brought_back_unproved_sources"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-42-hidden-brought-back-old-verdict-sha",
+      "category": "hidden_republish_old_approval",
+      "fault": "Hidden page brought back to published=true reuses a Ukrainian head review from an older PR head SHA",
+      "base": "bio_release",
+      "mutation": {"op": "hidden_brought_back_old_head_review"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "ukrainian_review"}
+    },
+    {
+      "id": "broken-43-hidden-brought-back-old-fingerprint",
+      "category": "hidden_republish_old_approval",
+      "fault": "Hidden page brought back to published=true reuses a final_read comment for an older fingerprint",
+      "base": "bio_release",
+      "mutation": {"op": "hidden_brought_back_old_verdict_fp"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "final_read"}
+    },
+    {
+      "id": "broken-44-damaged-version-index-truncated",
+      "category": "damaged_or_cut_record",
+      "fault": "Page version index JSON is truncated mid-object",
+      "base": "bio_release",
+      "mutation": {"op": "write_raw", "path": "site/page-versions/bio/story-valid/index.json", "content": "{\"schema\": \"page-versions.v1\", \"page\": "},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-45-damaged-teacher-read-truncated",
+      "category": "damaged_or_cut_record",
+      "fault": "Teacher-read JSON file is cut mid-file",
+      "base": "a1_release",
+      "mutation": {"op": "write_raw", "path": "plans/teacher-reads/a1/lesson-05.json", "content": "{\"page\": \"a1/lesson-05\", \"model\": "},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-46-damaged-source-check-malformed-faults",
+      "category": "damaged_or_cut_record",
+      "fault": "Source-check record has malformed non-list faults field",
+      "base": "bio_release",
+      "mutation": {"op": "malform_source_check_faults"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-47-damaged-page-history-corrupt",
+      "category": "damaged_or_cut_record",
+      "fault": "Stored page-history JSON file is truncated and unreadable",
+      "base": "bio_release",
+      "mutation": {"op": "corrupt_page_history"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "page_history"}
+    },
+    {
+      "id": "broken-48-unknown-field-version-index",
+      "category": "unknown_field",
+      "fault": "Version index contains an unknown top-level field (schema must refuse unknown fields)",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json", "path": "site/page-versions/bio/story-valid/index.json", "set": {"extra_override": true}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-49-unknown-field-version-entry",
+      "category": "unknown_field",
+      "fault": "Selected edition inside version index contains an unknown field",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "shortcut_approved"], "value": true},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-50-unknown-field-owner-read",
+      "category": "unknown_field",
+      "fault": "Owner-read receipt contains an unknown field",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/owner-reads/a1/lesson-05.json", "set": {"bypass": true}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "owner_read"}
+    },
+    {
+      "id": "broken-51-future-record-version-date",
+      "category": "record_from_future",
+      "fault": "Version index selected.date is in the future (2099-05-01)",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json_nested", "path": "site/page-versions/bio/story-valid/index.json", "keys": ["selected", "date"], "value": "2099-05-01"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-52-future-record-teacher-read",
+      "category": "record_from_future",
+      "fault": "Teacher-read run and recorded_at timestamp are in the future (2099-01-01T00:00:00Z)",
+      "base": "a1_release",
+      "mutation": {"op": "future_teacher_read"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-53-future-record-source-check",
+      "category": "record_from_future",
+      "fault": "Source-check date is in the future (2099-01-01)",
+      "base": "bio_release",
+      "mutation": {"op": "future_source_check"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-54-two-faults-missing-step-and-v1-without-proof",
+      "category": "two_faults_at_once",
+      "fault": "Two faults at once: version index claims 1.0 without proof AND teacher_read is missing AND source_check has open faults",
+      "base": "bio_0_9",
+      "mutation": {"op": "two_faults_v1_and_open_source"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-55-two-faults-wrong-page-and-same-family-reviewer",
+      "category": "two_faults_at_once",
+      "fault": "Two faults at once: teacher-read record names another page AND reviewer is in the same family as editor",
+      "base": "a1_release",
+      "mutation": {"op": "patch_json", "path": "plans/teacher-reads/a1/lesson-05.json", "set": {"page": "a1/lesson-04", "editor": "gemini-4-hydrogen-medium"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "teacher_read"}
+    },
+    {
+      "id": "broken-56-two-faults-future-date-and-unknown-field",
+      "category": "two_faults_at_once",
+      "fault": "Two faults at once: version index has a future date (2099-05-01) AND an unknown top-level field",
+      "base": "bio_release",
+      "mutation": {"op": "two_faults_future_and_unknown_field"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-57-switch-back-never-public-waiting-unread",
+      "category": "switch_back_never_public",
+      "fault": "Switch back to a waiting edition that was never public and has no teacher reading",
+      "base": "bio_0_9",
+      "mutation": {"op": "switch_back_never_public_waiting"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-58-switch-back-invalid-kept-state",
+      "category": "switch_back_never_public",
+      "fault": "Version index kept entry has invalid state 'current' instead of 'former' or 'waiting'",
+      "base": "bio_release",
+      "mutation": {"op": "invalid_kept_state"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-59-switch-back-never-public-future-schema",
+      "category": "switch_back_never_public",
+      "fault": "Version index claims unsupported schema page-versions.v2 during switch-back",
+      "base": "bio_release",
+      "mutation": {"op": "patch_json", "path": "site/page-versions/bio/story-valid/index.json", "set": {"schema": "page-versions.v2"}},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-60-open-source-check-fault",
+      "category": "missing_step",
+      "fault": "Source-check record has an unsettled open fault (no settled disposition)",
+      "base": "bio_release",
+      "mutation": {"op": "add_open_source_fault"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "source_check"}
+    },
+    {
+      "id": "broken-61-stale-version-digest-after-page-edit",
+      "category": "text_changed_after_reading",
+      "fault": "Page file changed after site/page-versions index.json sha256 was computed",
+      "base": "bio_release",
+      "mutation": {"op": "stale_version_sha"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    },
+    {
+      "id": "broken-62-duplicate-field-version-index",
+      "category": "damaged_or_cut_record",
+      "fault": "Version index JSON contains duplicate 'version' key in selected",
+      "base": "bio_release",
+      "mutation": {"op": "duplicate_version_field"},
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": false, "refusal_step": "versions"}
+    }
+  ]
+}

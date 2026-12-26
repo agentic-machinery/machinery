@@ -1,0 +1,290 @@
+{
+  "schema": "page-truth-good-synthetic.v1",
+  "description": "Self-contained fully-proven and valid 0.9/1.0/1.1/2.0/rollback cases exercising versions, page history and check before publication.",
+  "cases": [
+    {
+      "id": "good-a1-release-1-0",
+      "kind": "a1",
+      "page": "a1/lesson-05",
+      "base": "a1_release",
+      "overrides": {},
+      "expected": {
+        "version": "1.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "plan",
+          "write",
+          "edit",
+          "auto_checks",
+          "sound",
+          "teacher_read",
+          "ukrainian_check",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "owner_read",
+          "publish"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-bio-release-1-0-with-live-check",
+      "kind": "life",
+      "page": "bio/story-valid",
+      "base": "bio_release",
+      "overrides": {
+        "include_live_check": true
+      },
+      "expected": {
+        "version": "1.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish",
+          "live_check"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-bio-release-1-0",
+      "kind": "life",
+      "page": "bio/story-valid",
+      "base": "bio_release",
+      "overrides": {},
+      "expected": {
+        "version": "1.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-hist-release-1-0",
+      "kind": "history",
+      "page": "hist/event-valid",
+      "base": "hist_release",
+      "overrides": {},
+      "expected": {
+        "version": "1.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-bio-correction-1-1",
+      "kind": "life",
+      "page": "bio/story-valid",
+      "base": "bio_release",
+      "overrides": {
+        "selected_version": "1.1",
+        "selected_change": "Corrected one date and rechecked sentence.",
+        "kept": [
+          {
+            "state": "former",
+            "version": "1.0",
+            "date": "2026-12-25",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "change": "First complete release."
+          }
+        ]
+      },
+      "expected": {
+        "version": "1.1",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-hist-new-text-2-0",
+      "kind": "history",
+      "page": "hist/event-valid",
+      "base": "hist_release",
+      "overrides": {
+        "selected_version": "2.0",
+        "selected_change": "New full edition from expanded sources.",
+        "kept": [
+          {
+            "state": "former",
+            "version": "1.0",
+            "date": "2026-12-25",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "change": "First complete release."
+          }
+        ]
+      },
+      "expected": {
+        "version": "2.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-bio-rollback-to-formerly-public-1-0",
+      "kind": "life",
+      "page": "bio/story-valid",
+      "base": "bio_release",
+      "overrides": {
+        "selected_version": "1.0",
+        "selected_change": "Restored formerly public 1.0 edition.",
+        "kept": [
+          {
+            "state": "former",
+            "version": "1.1",
+            "date": "2026-12-26",
+            "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "change": "Superseded correction."
+          }
+        ]
+      },
+      "expected": {
+        "version": "1.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
+      "id": "good-bio-0-9-pre-cutoff-one-checker",
+      "kind": "life",
+      "page": "bio/story-early",
+      "base": "bio_0_9",
+      "overrides": {
+        "published_at": "2026-12-24T12:00:00Z",
+        "source_checkers": ["gemini-4-neon"]
+      },
+      "expected": {
+        "version": "0.9",
+        "accept_version_index": true,
+        "release_ready": false,
+        "may_be_published": false,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "publish"
+        ],
+        "missing_steps": [
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read"
+        ]
+      }
+    }
+  ]
+}
