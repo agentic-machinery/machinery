@@ -37,25 +37,27 @@ class Site:
         self.tutor.write_text("private words")
         self.pulls = {}
         self.texts = {}
-        self.built, self.starts, self.outcomes = [], [], {}
-        self.asked = []
+        self.built, self.starts, self.outcomes, self.args = [], [], {}, {}
+        self.asked, self.comments = [], []
         self.diff = {"status": "ahead", "files": [{"filename": "site/src/data/bio/entries/example/entry.json"}]}
         monkeypatch.setattr(work, "prepare", self.prepare)
         monkeypatch.setattr(work, "_PAUSE_S", 0.01)
         monkeypatch.setattr(work.Work, "launch", lambda _, *args: self.launch(*args))
+        monkeypatch.setattr(work.Work, "publish", lambda _, args: self.comments.append(Path(args[args.index("--body-file") + 1]).read_text()))
         self.list("bio/example")
         self.push()
 
     def list(self, *pages):
         (self.batch / work.LIST).write_text(json.dumps({"pages": pages}))
 
-    def push(self, number=7, head="1", *, slug="example", files=("entry.json",), agents=("agy/first-writer",), fork=False, base="main", **text):
+    def push(self, number=7, head="1", *, slug="example", files=("entry.json",), agents=("agy/first-writer",), fork=False, base="main",
+             ref="codex/branch-7", **text):
         """A new head. ``text`` says what its orders look like."""
         self.pulls[number] = {"head": head * 40, "files": [
-            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base}
+            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base, "ref": ref}
         for harness, name in (agent.split("/") for agent in agents):
             if harness in HARNESS and not (self.tasks / f"{name}.json").exists():
-                self.write(name, status="done", run_nonce="n", model=MODELS[HARNESS[harness]])
+                self.write(name, status="done", run_nonce="n", model={"agy": "gemini-4-hydrogen-medium"}.get(harness, MODELS[HARNESS[harness]]))
         self.texts[head * 40] = {"parts": {"1": ["one"], "2": ["two"]}, "ids": IDS, "open": IDS, "whole": [], "writers": [], **text}
 
     def get(self, endpoint):
@@ -63,10 +65,13 @@ class Site:
         name = endpoint.split("?")[0]
         if name == "pulls":
             return [{"number": n, "base": {"ref": p["base"]},
-                     "head": {"sha": p["head"], "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
+                     "head": {"sha": p["head"], "ref": p["ref"], "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
                     for n, p in self.pulls.items()]
         if name.startswith("compare/"):
             return self.diff
+        if name.startswith("issues/"):
+            return [{"body": body.replace("\n", "\r\n"), "html_url": f"https://github.com/{proof.SITE}/pull/7#issuecomment-{n}",
+                     "created_at": life._isoformat_z(), "author_association": "OWNER"} for n, body in enumerate(self.comments, 1)]
         pull = self.pulls[int(name.split("/")[1])]
         if name.endswith("/files"):
             return [{"filename": f, "status": "modified"} for f in pull["files"]]
@@ -88,6 +93,7 @@ class Site:
                 f"Task-ID: page-p{part}\nX-Agent: agy/page-p{part}\n" + json.dumps(self.answer(head)) + "\n")
             parts.append({"part": part, "units": units, "task_id": f"page-p{part}", "brief": f"brief-{part}.md", "inputs": ["tutor.md"]})
         (out / "tutor.md").write_bytes(tutor.read_bytes())
+        (out / "page.txt").write_text("# Example\nThe words of the page.\n")
         (out / "packet.json").write_text(json.dumps({
             "head": head, "agents": next(p for p in self.pulls.values() if p["head"] == head)["agents"],
             "fingerprint": self.answer(head)["fingerprint"], "plan_sha256": PLAN, "tutor_sha256": TUTOR, "parts": parts,
@@ -102,6 +108,7 @@ class Site:
         if outcome != "started":
             return outcome
         self.starts.append(task_id)
+        self.args[task_id] = args
         prompt = Path(args[args.index("--brief") + 1]).read_bytes()
         (self.tasks / f"{task_id}.prompt").write_bytes(prompt)
         self.write(task_id, status="running", page=args[args.index("--page") + 1], repo="public", pid=os.getpid(),
@@ -127,10 +134,18 @@ class Site:
                 continue
             prompt = (self.tasks / f"{task_id}.prompt").read_text()
             ids = proof.ORDER_SENTENCE.findall(prompt)
+            if reply is None and self.part(task_id).startswith("final"):
+                reply = self.verdict(prompt)
             text = reply if reply is not None else "\n".join(json.dumps({"id": i, "verdict": "ok"}) for i in ids) or prompt.splitlines()[-1]
             (self.tasks / f"{task_id}.result").write_text(text)
             self.write(task_id, status=status, finished_at=life._isoformat_z(), duration_s=5, worktree_disposition="removed",
                        result_sha256=hashlib.sha256(text.encode()).hexdigest())
+
+    @staticmethod
+    def verdict(prompt, word="APPROVED"):
+        lines = prompt.splitlines()
+        first = lines.index("Step: final_read")
+        return "\n".join([*lines[first:first + 3], f"VERDICT: {word}", "", "F1 The date in line two is wrong."]) + "\n"
 
     def run(self):
         client = work.Work(self.ctx, self.get, tutor=self.tutor, root=self.batch)
@@ -140,8 +155,16 @@ class Site:
     def entry(self, page=PAGE, number=7):
         return next(r for r in history.read(self.batch, page)["runner"] if r["request_id"] == f"pr-{number}")
 
-    def parts(self):
-        return sorted(self.part(t) for t in self.starts)
+    def parts(self, *, final=False):
+        """What was started, the last reading only on request."""
+        return sorted(p for p in map(self.part, self.starts) if p.startswith("final") == final)
+
+    def complete(self):
+        """Every start ends well until nothing more begins."""
+        for _ in range(4):
+            self.run()
+            self.finish()
+        self.run()
 
 
 @pytest.fixture
@@ -158,11 +181,10 @@ def test_every_ready_reading_of_a_text_starts_in_one_run_and_only_once(site):
     assert site.parts() == ALL and site.entry()["state"] == "running"
     site.run()
     site.finish()
-    site.run()
-    site.run()
+    site.complete()
     assert site.parts() == ALL and site.built == ["1"]
     assert (site.entry()["state"], site.entry()["reason"]) == ("done", work.FINISHED)
-    assert sum(a["duration_s"] for a in site.entry()["attempts"]) == 25
+    assert sum(a["duration_s"] for a in site.entry()["attempts"]) == 30
 
 
 def test_publication_check_finds_the_runs_that_were_started_here(site):
@@ -201,8 +223,7 @@ def test_after_a_repair_only_the_changed_parts_are_read_again_and_never_a_third_
 
 def test_record_of_the_answers_does_not_ask_for_a_new_reading(site):
     """Defect class: the commit that records the readings makes them all old."""
-    site.run()
-    site.finish()
+    site.complete()
     site.push(head="2", parts={"1": ["never built"]})
     site.diff["files"] = [{"filename": "plans/teacher-reads/bio/example.json"}, {"filename": "site/src/data/source-checks/bio/example.json"}]
     site.run()
@@ -227,7 +248,11 @@ def test_checker_who_stopped_early_gets_the_rest_of_its_own_order(site):
     assert proof.ORDER_SENTENCE.findall((site.tasks / f"{rest}.prompt").read_text()) == IDS[4:]
 
 
-@pytest.mark.parametrize("part, reply", [("1-1", "Fine page."), ("1-1", '{"fingerprint": "other", "must": []}'), ("gpt-1", "All good.")])
+@pytest.mark.parametrize("part, reply", [("1-1", "Fine page."), ("1-1", '{"fingerprint": "other", "must": []}'),
+                                         ("1-1", json.dumps({"fingerprint": hashlib.sha256(b"1" * 40).hexdigest(), "plan_sha256": PLAN,
+                                                             "tutor_sha256": TUTOR, "must": [{"issue": "No quote"}]})),
+                                         ("1-1", "\n" + json.dumps({"fingerprint": hashlib.sha256(b"1" * 40).hexdigest(), "plan_sha256": PLAN,
+                                                                    "tutor_sha256": TUTOR, "must": []})), ("gpt-1", "All good.")])
 def test_answer_in_a_wrong_form_stops_the_page_and_is_not_paid_for_again(site, part, reply):
     """Defect class: a fault of form repaired by a new reading."""
     site.run()
@@ -235,6 +260,246 @@ def test_answer_in_a_wrong_form_stops_the_page_and_is_not_paid_for_again(site, p
     site.finish()
     site.run()
     assert site.parts() == ALL and site.entry()["state"] == "stopped" and "tool needs a repair" in site.entry()["reason"]
+
+
+def found(site, *, settle="repaired", why="Note 4", points_left=0):
+    """Every reading ends. The teacher and one comparison found something, and the repair gives this answer."""
+    site.run()
+    site.finish("1-1", reply=json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}]}))
+    site.finish("gpt-1", reply="\n".join(json.dumps({"id": i, "verdict": "wrong" if i == IDS[1] else "ok", "why": "Other year"}) for i in IDS))
+    site.finish()
+    site.run()
+    start, = [t for t in site.starts if site.part(t) == "repair-1"]
+    brief = (site.tasks / f"{start}.prompt").read_text()
+    points = [json.loads(line) for line in brief.split("## Points")[1].splitlines() if line]
+    site.finish("repair-1", reply="\n".join(json.dumps({"point": p["point"], "status": settle, "proof": why})
+                                             for p in points[points_left:]))
+    return brief, points
+
+
+def test_what_the_readers_found_goes_to_one_repair_and_only_the_changed_parts_are_read_again(site):
+    """Defect class: points that wait for a person, or a repair that makes the whole page be read again."""
+    _, points = found(site)
+    assert [p["issue"] for p in points] == ["Too hard", "Other year"] and "Sentence " + IDS[1] in points[1]["sentences"][0]
+    args = site.args[site.starts[-1]]
+    assert "site/src/data/bio/entries/example" in args and args[args.index("--branch") + 1] == "codex/branch-7"
+    changed = [*IDS[:1], "f" * 8, *IDS[2:]]
+    site.push(head="2", parts={"1": ["one again"], "2": ["two"]}, ids=changed, open=["f" * 8])
+    site.run()
+    assert site.parts() == sorted([*ALL, "repair-1", "1-2", "changed-1"])
+    site.complete()
+    assert site.entry()["reason"] == work.FINISHED and site.parts().count("repair-2") == 0
+
+
+def test_last_reading_waits_for_all_others_and_its_approval_satisfies_the_publication_check(site):
+    """Defect class: a last reading that nobody can prove, because its comment differs from its answer or stands there twice."""
+    site.run()
+    site.finish("1-1")
+    site.run()
+    assert not site.parts(final=True)
+    site.complete()
+    site.complete()
+    assert site.parts(final=True) == ["final-1"] and len(site.comments) == 1
+    args = site.args[site.starts[-1]]
+    assert "--review" in args and args[args.index("--pinned-head") + 1] == "1" * 40
+    site.asked.clear()
+    site.run()
+    assert len(site.asked) == 1, "a finished page costs one call"
+    last = site.entry()["attempts"][-1]
+    comment = {**site.get("issues/7/comments")[0], "html_url": last["comment"], "created_at": life._isoformat_z()}
+    record = {"fingerprint": last["fingerprint"], "verdicts": {"final_read": last["comment"]}, "reviewer": MODELS["gpt"],
+              "writer": MODELS["gemini"], "editor": MODELS["gemini"], "step_timestamps": {"final_read": comment["created_at"]}}
+    step = proof.review(PUBLIC, "final_read", record, proof.Runs(site.batch, PUBLIC), lambda _: comment)
+    assert step.code == 0, step
+
+
+def test_approval_that_was_posted_before_a_restart_is_not_posted_again(site):
+    """Defect class: the same verdict twice, because the program ended between the comment and its own record."""
+    site.run()
+    site.finish()
+    site.run()
+    site.finish()
+    final, = [t for t in site.starts if site.part(t) == "final-1"]
+    site.comments.append((site.tasks / f"{final}.result").read_text())
+    site.run()
+    assert len(site.comments) == 1 and site.entry()["attempts"][-1]["comment"].endswith("-1")
+
+
+def test_comment_that_does_not_appear_is_sent_once_in_a_run_and_looked_for_again(site, monkeypatch):
+    """Defect class: a row of equal comments while GitHub is slow to show the first."""
+    sent = []
+    monkeypatch.setattr(work.Work, "publish", lambda _, args: sent.append(args))
+    site.run()
+    site.finish()
+    site.run()
+    site.finish()
+    assert site.run() and len(sent) == 1 and site.entry()["state"] != "done"
+
+
+@pytest.mark.parametrize("writers, reader", [(["codex/one"], "claude"), (["codex/one", "claude/two"], "gemini")])
+def test_last_reader_comes_from_a_company_that_wrote_nothing(site, writers, reader):
+    """Defect class: a page approved by the company that wrote it."""
+    site.push(agents=writers, whole=["gpt", "claude"], open=[])
+    site.run()
+    site.finish()
+    site.run()
+    assert json.loads((site.tasks / f"{site.starts[-1]}.json").read_text())["model"] == MODELS[reader]
+
+
+def test_page_that_every_company_wrote_waits_for_a_decision_about_its_last_reader(site):
+    """Defect class: a writer of the page as its last reader, because nobody else is left."""
+    site.push(agents=["codex/one", "claude/two", "agy/three"], whole=["gpt", "claude"], open=[])
+    site.run()
+    site.finish()
+    site.run()
+    assert not site.parts(final=True) and "nobody may read it last" in site.entry()["reason"]
+
+
+def test_objection_of_the_last_reader_goes_to_a_repair_and_the_new_text_is_read_last_again(site):
+    """Defect class: a page that waits for a person, or becomes public, although the last reader found a fault."""
+    site.run()
+    site.finish()
+    site.run()
+    final, = [t for t in site.starts if site.part(t) == "final-1"]
+    site.finish(reply=site.verdict((site.tasks / f"{final}.prompt").read_text(), "CHANGES_REQUESTED"))
+    site.run()
+    repair = site.starts[-1]
+    assert site.part(repair) == "repair-1" and "date in line two" in (site.tasks / f"{repair}.prompt").read_text()
+    site.finish(reply=json.dumps({"point": f"{final}#1", "status": "repaired", "proof": "Note 4"}))
+    site.push(head="2", parts={"1": ["one again"], "2": ["two"]}, open=[])
+    site.complete()
+    assert site.parts(final=True) == ["final-1", "final-2"] and site.entry()["reason"] == work.FINISHED and len(site.comments) == 1
+
+
+def test_objection_that_the_repair_declines_needs_a_decision(site):
+    """Defect class: the last reader's word overruled by the company that wrote the page."""
+    site.run()
+    site.finish()
+    site.run()
+    final, = [t for t in site.starts if site.part(t) == "final-1"]
+    site.finish(reply=site.verdict((site.tasks / f"{final}.prompt").read_text(), "CHANGES_REQUESTED"))
+    site.run()
+    site.finish(reply=json.dumps({"point": f"{final}#1", "status": "declined", "proof": "Note 4"}))
+    site.run()
+    assert "objects" in site.entry()["reason"] and site.entry()["state"] == "stopped" and not site.comments
+
+
+@pytest.mark.parametrize("change", [("VERDICT: APPROVED", "VERDICT: APPROVED\nVERDICT: APPROVED"), ("APPROVED", "FINE"), ("Step: final_read", ""),
+                                    ("VERDICT: ", "**VERDICT:** "), ("wrong.\n", "wrong.\n\n"), ("Step:", "\nStep:"), ("\n\n", "\r\n\r\n"),
+                                    ("F1 ", "Authored by: gpt-6.3-astra\n")])
+def test_last_answer_in_a_wrong_form_is_neither_posted_nor_read_again(site, change):
+    """Defect class: a comment that the publication check refuses, or a reading paid for twice for its form."""
+    site.run()
+    site.finish()
+    site.run()
+    final, = [t for t in site.starts if site.part(t) == "final-1"]
+    site.finish(reply=site.verdict((site.tasks / f"{final}.prompt").read_text()).replace(*change))
+    site.run()
+    assert not site.comments and site.parts(final=True) == ["final-1"] and "tool needs a repair" in site.entry()["reason"]
+
+
+@pytest.mark.parametrize("writers, family", [(["codex/one"], "gpt"), (["claude/one"], "claude"), (["codex/one", "claude/two"], "claude"),
+                                             (["agy/one"], "claude")])
+def test_repair_goes_to_a_company_that_wrote_the_page_but_never_to_the_teacher(site, writers, family):
+    """Defect class: a repair that turns a needed reader, or Gemini as the teacher, into an author of the text."""
+    site.push(agents=writers, open=[], whole=["gpt", "claude"])
+    site.run()
+    site.finish("1-1", reply=json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}]}))
+    site.finish()
+    site.run()
+    assert json.loads((site.tasks / f"{site.starts[-1]}.json").read_text())["model"] == MODELS[family] and "repair-1" in site.parts()
+
+
+def test_page_that_the_teacher_wrote_costs_no_reading_before_a_decision(site):
+    """Defect class: every reading paid for, and then the site refuses the record, because the teacher is an author."""
+    site.write("neon-writer", status="done", run_nonce="n", model="gemini-4-neon-high")
+    site.push(agents=["agy/neon-writer"])
+    site.run()
+    assert not site.starts and "no teacher's reading by an author" in site.entry()["reason"]
+    site.list({"page": "bio/example", "writers": ["gemini"]})
+    site.run()
+    assert site.starts
+
+
+def test_readings_of_a_new_version_wait_until_those_of_the_old_one_have_ended(site):
+    """Defect class: answers of two versions that overlap in time, which the publication check never accepts."""
+    site.run()
+    site.finish("1-1")
+    site.push(head="2", parts={"1": ["one again"], "2": ["two"]})
+    site.run()
+    assert site.parts() == ALL and site.entry()["state"] == "running"
+    site.finish()
+    site.run()
+    assert site.parts() == sorted([*ALL, "1-2"])
+
+
+def test_declined_points_need_no_new_commit(site):
+    """Defect class: a page that waits for a change although every point was answered with a source."""
+    found(site, settle="declined")
+    site.complete()
+    assert site.entry()["reason"] == work.FINISHED
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ({}, "no new commit"), ({"settle": "done"}, "does not settle every point"), ({"why": " "}, "does not settle every point"),
+    ({"settle": "declined", "points_left": 1}, "does not settle every point"),
+])
+def test_repair_without_a_commit_or_a_clear_answer_stops_the_page(site, answer, reason):
+    """Defect class: a point taken for settled although nothing changed or nobody answered it."""
+    found(site, **answer)
+    site.run()
+    assert reason in site.entry()["reason"] and site.entry()["state"] == "stopped"
+
+
+def test_branch_name_that_could_be_read_as_an_option_never_reaches_the_starter(site):
+    """Defect class: a branch whose name changes the order of a repair or of the last reading."""
+    site.push(ref="--force")
+    site.run()
+    assert not site.starts and "unusual name" in site.entry()["reason"]
+
+
+def test_new_name_of_a_branch_is_used_without_a_new_commit(site):
+    """Defect class: an order for a branch that does not exist, because its name was saved with the files."""
+    site.run()
+    saved = json.loads((site.batch / "page-history/pulls.json").read_text())
+    (site.batch / "page-history/pulls.json").write_text(json.dumps([{k: v for k, v in row.items() if k != "ref"} for row in saved]))
+    site.pulls[7]["ref"] = "codex/renamed"
+    site.finish()
+    site.run()
+    args = site.args[site.starts[-1]]
+    assert args[args.index("--branch") + 1] == "codex/renamed"
+
+
+def test_last_reading_stands_on_the_commit_that_was_fetched(site):
+    """Defect class: a last reading that cannot start, because a commit with records only was never fetched here."""
+    site.run()
+    site.finish()
+    site.push(head="2")
+    site.diff["files"] = [{"filename": "site/src/data/source-checks/bio/example.json"}]
+    site.run()
+    args = site.args[site.starts[-1]]
+    assert site.parts(final=True) and args[args.index("--pinned-head") + 1] == "1" * 40 and site.built == ["1"]
+
+
+def test_sentence_with_an_unknown_verdict_is_asked_again(site):
+    """Defect class: a sentence taken for compared, because its number stands in an answer that says nothing."""
+    site.run()
+    site.finish("gpt-1", reply="\n".join(json.dumps({"id": i, "verdict": "ok" if i in IDS[:4] else "maybe"}) for i in IDS))
+    site.run()
+    rest = next(t for t in site.starts if site.part(t) == "gpt-2")
+    assert proof.ORDER_SENTENCE.findall((site.tasks / f"{rest}.prompt").read_text()) == IDS[4:]
+
+
+def test_two_pages_of_one_branch_are_repaired_one_after_the_other(site):
+    """Defect class: two repairs that push to the same branch at the same time."""
+    files = ("entry.json", "site/src/data/bio/entries/second/entry.json")
+    site.list("bio/example", "bio/second")
+    site.push(files=files)
+    site.run()
+    site.finish(reply=json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}],
+                                  "id": " ".join(IDS), "verdict": "ok"}))
+    site.run()
+    assert site.parts().count("repair-1") == 1 and "same branch" in site.entry("life/second")["reason"]
 
 
 def test_failed_run_uses_the_second_try_and_then_asks(site):
@@ -248,15 +513,15 @@ def test_failed_run_uses_the_second_try_and_then_asks(site):
     assert site.entry()["state"] == "stopped" and "Task timeout" in site.entry()["reason"]
 
 
-@pytest.mark.parametrize("ended, state", [(life._isoformat_z(), "running"), ("2026-12-01T00:00:00Z", "done")])
-def test_answer_counts_when_the_dispatcher_never_settles_the_folder(site, ended, state):
+@pytest.mark.parametrize("ended, started", [("now", []), ("2026-12-01T00:00:00Z", ["final-1"])])
+def test_answer_counts_when_the_dispatcher_never_settles_the_folder(site, ended, started):
     """Defect class: a page that waits for ever for the clean-up of a reading whose answer is there."""
     site.run()
     site.finish()
     for task_id in site.starts:
-        site.write(task_id, pid=1, finished_at=ended, worktree_disposition=None)
+        site.write(task_id, pid=1, finished_at=life._isoformat_z() if ended == "now" else ended, worktree_disposition=None)
     site.run()
-    assert site.entry()["state"] == state and site.parts() == ALL
+    assert site.parts(final=True) == started and site.parts() == ALL
 
 
 def test_full_accounts_spend_no_try_and_start_nothing_twice(site):
@@ -513,8 +778,7 @@ def test_failed_build_of_an_older_text_is_no_try_of_the_new_one(site, monkeypatc
 
 def test_branch_that_goes_back_to_an_earlier_commit_uses_its_orders_again(site):
     """Defect class: a page that can never go on, because the folder of its text is there already."""
-    site.run()
-    site.finish()
+    site.complete()
     site.push(head="2")
     site.diff["files"] = [{"filename": "plans/teacher-reads/bio/example.json"}]
     site.run()
