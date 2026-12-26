@@ -131,6 +131,7 @@ from lu_machinery.review.model_catalog import (
     resolve_catalog_model_id,
 )
 from lu_machinery.review.review_contract import (
+    _MAX_SAVED_TOOL_RESULTS_BYTES,
     ContractError,
     ItemChunk,
     _effective_verdict,
@@ -5607,9 +5608,6 @@ def _retained_relay_sources(
     if len(events) != sources.get("completed"):
         raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: incomplete retained Sources capture")
     return events
-
-
-_MAX_SAVED_TOOL_RESULTS_BYTES = 16 * 1024 * 1024
 
 
 def _safe_subdir(base: Path, rel: str) -> Path | None:

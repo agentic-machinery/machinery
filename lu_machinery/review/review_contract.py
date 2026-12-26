@@ -1663,7 +1663,7 @@ def _decode_json_unicode_escapes(text: str) -> str | None:
         if "\\u" not in raw:
             return raw
         try:
-            decoded = json_depth.loads(raw, max_depth=4)
+            decoded = json_depth.loads(raw, max_depth=_JSON_MAX_DEPTH)
         except (ValueError, RecursionError):
             return raw
         if not isinstance(decoded, str):
@@ -1945,8 +1945,9 @@ def _result_arguments(value: Any) -> Any:
     return value
 
 
-# Bounded size limit for safely reading an offloaded Sources output file within the task's capture roots.
-_MAX_OFFLOADED_SOURCES_BYTES = 2 * 1024 * 1024
+# Bounded size limits for safely reading offloaded/exported Sources outputs within the task's capture roots.
+_MAX_OFFLOADED_SOURCES_BYTES = 2 * 1024 * 1024  # not-a-parameter: safety cap on per-task offloaded Sources file read
+_MAX_SAVED_TOOL_RESULTS_BYTES = 16 * 1024 * 1024  # not-a-parameter: safety cap on per-task tool-results export read
 _SAVED_STEP_HEADER_RE = re.compile(r"\ACreated At: [^\n]*\nCompleted At: [^\n]*(?:\n|\Z)")
 _AGY_SAVED_POINTER_RE = re.compile(
     r"(?:The output was large and was saved to:|"
@@ -2011,7 +2012,7 @@ def _parse_offloaded_target_path(target: str) -> PurePosixPath | None:
         return None
     if "://" in target:
         parsed = urllib.parse.urlparse(target)
-        if parsed.scheme.casefold() != "file" or parsed.netloc not in ("", "localhost") or not parsed.path:
+        if parsed.scheme.casefold() != "file" or parsed.netloc != "" or not parsed.path:
             return None
         raw_path = urllib.parse.unquote(parsed.path)
     elif target.startswith("/"):
