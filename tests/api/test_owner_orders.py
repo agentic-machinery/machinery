@@ -304,7 +304,7 @@ def test_owner_orders_in_monitor_brief_and_home_page_render(
         "total_unproven": 3,
         "groups_total": 2,
         "overflow": 0,
-        "counts": {"dispositions": {"red_standing_steps": 1}},
+        "counts": {"dispositions": {"red_standing_steps": 1}, "owner_line": "3 open, oldest C-0111, waiting C-0222 <script>"},
         "reduction_method": "Standing rules apart.",
         "items": [
             {
@@ -359,6 +359,9 @@ const out = ctx.renderBriefOwnerOrders(JSON.parse(process.argv[2]));
 if (!out.includes('C-12563') || !out.includes('>3<') || !out.includes('Overdue check') || out.includes('<script>')) {
   throw new Error('unexpected render output: ' + out);
 }
+if (!out.includes('C-0111') || !out.includes('C-0222')) throw new Error('missing daily line');
+const waiting = ctx.renderBriefOwnerOrders({state: 'fresh', total_unproven: 0, counts: {owner_line: 'Waiting C-0222'}});
+if (!waiting.includes('C-0222')) throw new Error('questions hidden at zero orders');
 const unk = ctx.renderBriefOwnerOrders({state: 'unknown', reason: 'owner_orders_pending'});
 if (!unk.includes('Could not check your orders') || unk.includes('Every tracked order')) throw new Error('unknown misrendered: ' + unk);
 const zero = ctx.renderBriefOwnerOrders({state: 'fresh', age_s: 5, bound_s: 90, total_unproven: 0, groups_total: 0, overflow: 0, items: []});
@@ -400,3 +403,24 @@ def test_partial_multi_repo_snapshot_cannot_prove_all_linked_issues_closed(cover
     item = result[3][0]
     assert item["issue_state"] == "unverified"
     assert "closed_without_evidence" not in item["red_flags"]
+
+
+def test_new_kinds_and_pending_waits_survive_cli_validation_without_forwarding_free_text():
+    """A closed, unproved next action or duplicate minute must not blank the whole dashboard."""
+    raw = json.loads(_sample_cli_payload([
+        {**_item("C-0003", kind="next_action"), "status": "done"},
+        _item("MSG-20261215-1100-2", kind="owner_message", category="not_entered"),
+    ]))
+    counts = raw["counts"]
+    counts["by_kind"]["next_action"] = 1
+    counts["by_kind_and_age"]["next_action"] = counts["by_kind_and_age"]["decision"]
+    counts["oldest"] = {"id": "MSG-20261215-1100-2", "since": "2026-12-15T11:00:00Z"}
+    counts["waiting"] = [{"id": "C-0004", "since": "2026-12-05T12:00:00Z"}]
+    counts["owner_line"] = "untrusted raw text"
+    parsed = owner_orders_router._parse_cli_payload(json.dumps(raw), _repos(), None)
+    assert parsed is not None
+    line = parsed[1]["owner_line"]
+    assert parsed[1]["by_kind"]["next_action"] == 1
+    assert "untrusted" not in line and "MSG-20261215-1100-2" in line and "C-0004" in line and "2026-12-05" in line
+    counts["waiting"][0]["id"] = "private text"
+    assert owner_orders_router._parse_cli_payload(json.dumps(raw), _repos(), None) is None
