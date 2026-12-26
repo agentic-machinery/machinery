@@ -399,7 +399,7 @@ def _repo_reader(root: Path) -> page_proof.Reader:
 
 
 def _dict_reader(files: dict[str, bytes]) -> page_proof.Reader:
-    return page_proof.Reader(lambda rel: files.get(rel))
+    return page_proof.Reader(files.get)
 
 
 def _add_task(
