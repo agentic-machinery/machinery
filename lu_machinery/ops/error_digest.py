@@ -25,6 +25,7 @@ from typing import Any
 from lu_machinery import state_paths
 from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_scratch import PYTEST_NAMESPACE_DIRNAME
 from lu_machinery.common.task_store_paths import require_not_direct_task_store_path
 from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.pool_selector import provider_error_events
@@ -72,6 +73,9 @@ _SLOW_REQUEST_LOG = " [WARNING] lu_machinery.api.resilience: slow_api_request "
 _SLOW_REQUEST_FIELDS = ("method=", "path=", "status=", "duration_ms=", "planned_wait_ms=", "source=")
 _ROUTE_TEMPLATE = re.compile(r"/(?!/)(?:[A-Za-z0-9._~/-]|\{[A-Za-z_]\w*(?::[A-Za-z_]\w*)?\})*", re.ASCII)
 _HTTP_STATUS = re.compile(r"[1-5][0-9]{2}")
+_OVERLAY_XINO_WARNING = re.compile(
+    r"overlayfs: fs on '(/[^'\r\n]+)' does not support file handles, falling back to xino=off\."
+)
 # During normalization a replacement can be inside a URL or path that a
 # later step removes. Keep markers out of those token delimiters until done.
 _MARKERS = {name: chr(0xE000 + index) for index, name in enumerate(
@@ -372,8 +376,17 @@ class Digest:
                 severity = "warning" if priority == 4 else "error"
             else:
                 continue
-            counts[severity] += 1
             message = "unit-failed" if unit_failed else (_text(row, "MESSAGE") or "<unparsed-message>")
+            # Check the mount before redaction makes test and production paths indistinguishable.
+            if (
+                severity == "warning"
+                and row.get("_TRANSPORT") == "kernel"
+                and family == "ident:kernel"
+                and (match := _OVERLAY_XINO_WARNING.fullmatch(message))
+                and PYTEST_NAMESPACE_DIRNAME in Path(os.path.normpath(match[1])).parent.parts
+            ):
+                continue
+            counts[severity] += 1
             template = None
             if not host and severity == "warning" and row.get("_TRANSPORT") == "stdout":
                 template = _slow_request_template(message)
