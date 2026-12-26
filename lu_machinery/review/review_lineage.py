@@ -161,8 +161,10 @@ def _repository_key(value: object) -> int | str | None:
     return hosted if hosted != "unknown" else None
 
 
-def _require_record_shape(task_id: str, record: Mapping[str, Any], *, reply: str | None = None) -> None:
-    """Check the ledger's wire types before interpreting any review evidence."""
+def _require_record_shape(
+    task_id: str, record: Mapping[str, Any], *, reply: str | None = None, resolved_repository: int | str | None = None,
+) -> None:
+    """Check the ledger's wire types, reusing only this record's successful repository lookup."""
     if type(task_id) is not str or not REVIEW_TASK_ID.fullmatch(task_id) or ".." in task_id:
         name = _record_task_id(record, "<unknown>")
         raise LineageRefused(f"review task {name} has invalid task_id (expected a canonical task id)")
@@ -179,7 +181,7 @@ def _require_record_shape(task_id: str, record: Mapping[str, Any], *, reply: str
     status = record.get("status")
     if "status" in record and (type(status) is not str or not status.strip()):
         raise invalid("status", "a non-empty string")
-    if "repository" in record and _repository_key(record["repository"]) is None:
+    if "repository" in record and resolved_repository is None and _repository_key(record["repository"]) is None:
         raise invalid("repository", "a hosted repository name or an absolute file origin")
 
     for field in (
@@ -426,10 +428,12 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
                 continue
             if "repository" not in record:
                 continue
-            if _repository_key(record["repository"]) not in (target_repository, None):
+            # Resolve afresh for each record and each independent validation. The active profile can change.
+            resolved_repository = _repository_key(record["repository"])
+            if resolved_repository not in (target_repository, None):
                 continue
             # An invalid repository or role cannot establish that this is another repository's work or a non-review.
-            _require_record_shape(_record_task_id(record, path.stem), record)
+            _require_record_shape(_record_task_id(record, path.stem), record, resolved_repository=resolved_repository)
             if _is_review_task(record):
                 records.append((path, record))
     finally:

@@ -903,6 +903,44 @@ def _valid_disk_review(task_id: str, repository: str = "org/repo") -> str:
     })
 
 
+def test_lineage_resolves_one_record_twice_or_reuses_its_identity_on_the_next(tmp_path, monkeypatch):
+    """Resolve each record once, without masking a registry failure between archive and hot reads."""
+    from lu_machinery.review import review_lineage
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    hot = tmp_path / "new.json"
+    (archive / "old.json").write_text(_valid_disk_review("old"))
+    hot.write_text(_valid_disk_review("new"))
+    lookups = []
+    resolve = review_lineage.repository_identity
+
+    def counted(slug):
+        lookups.append(slug)
+        return resolve(slug)
+
+    monkeypatch.setattr(review_lineage, "repository_identity", counted)
+    records = review_records(tmp_path, repository="org/repo")
+    assert [row["task_id"] for _, row in records] == ["old", "new"]
+    assert lookups == ["org/repo"] * 3  # Target, archived record, hot record.
+
+    read = review_lineage.read_task_record_bytes
+
+    def unavailable(slug):
+        raise review_lineage.FleetRepoError(slug)
+
+    def lose_registry(path, *, tasks_dir):
+        if path == hot:
+            monkeypatch.setattr(review_lineage, "repository_identity", unavailable)
+        return read(path, tasks_dir=tasks_dir)
+
+    monkeypatch.setattr(review_lineage, "read_task_record_bytes", lose_registry)
+    with pytest.raises(LineageRefused, match="fleet repository identity is unavailable"):
+        review_records(tmp_path, repository="org/repo")
+    with pytest.raises(LineageRefused, match="fleet repository identity is unavailable"):
+        lineage_runs(tmp_path, repository="org/repo", number=42, branch="topic", records=records)
+
+
 def test_dispatcher_sidecar_json_is_never_read_as_a_task_record(tmp_path, monkeypatch):
     """Defect class: a sidecar json next to task records is read as a task record.
 
