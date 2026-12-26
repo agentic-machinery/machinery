@@ -35,7 +35,6 @@ from typing import Any
 from lu_machinery.common import json_depth
 
 from .adapters.base import InvocationPlan
-from .registry import AGENTS
 
 _logger = logging.getLogger(__name__)
 _SEMVER_RE = re.compile(r"(?<![\d.])v?(\d+(?:\.\d+){1,3})(?![\d.])")
@@ -186,26 +185,16 @@ def _gemini_settings() -> dict[str, Any]:
     return {}
 
 
+def _configured_default(agent_name: str, field: str) -> str | None:
+    # Historical records can name an agent that is no longer registered.
+    from lu_machinery.config_layer.agent_defaults import configured_agents
+
+    value = configured_agents().get(agent_name, {}).get(field)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def _default_model_for(agent_name: str) -> str | None:
-    from lu_machinery.config_layer.agent_defaults import agent_default_model
-
-    configured = agent_default_model(agent_name)
-    if isinstance(configured, str) and configured.strip():
-        return configured.strip()
-    entry = AGENTS.get(agent_name, {})
-    raw = entry.get("default_model")
-    return str(raw).strip() if isinstance(raw, str) and str(raw).strip() else None
-
-
-def _default_effort_for(agent_name: str) -> str | None:
-    from lu_machinery.config_layer.agent_defaults import agent_default_effort
-
-    configured = agent_default_effort(agent_name)
-    if isinstance(configured, str) and configured.strip():
-        return configured.strip()
-    entry = AGENTS.get(agent_name, {})
-    raw = entry.get("default_effort")
-    return str(raw).strip() if isinstance(raw, str) and str(raw).strip() else None
+    return _configured_default(agent_name, "default_model")
 
 
 def _deepseek_catalog_identity(model: str | None) -> str | None:
@@ -318,7 +307,7 @@ def _resolve_effort_from_defaults(
             _gemini_settings(),
             ("effort", "effortLevel", "reasoningEffort", "reasoning_effort"),
         )
-    default_effort = _default_effort_for(agent_name)
+    default_effort = _configured_default(agent_name, "default_effort")
     if default_effort:
         return default_effort
     return None

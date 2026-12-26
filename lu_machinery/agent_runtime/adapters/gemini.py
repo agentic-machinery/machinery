@@ -104,7 +104,7 @@ def _extract_session_id(stdout: str, events: list[Mapping[str, object]]) -> str 
 
 
 def _gemini_default_model() -> str:
-    return str(_agent_default_model("gemini", fallback="gemini-4-hydrogen-medium"))
+    return _agent_default_model("gemini")
 
 
 class GeminiAdapter:

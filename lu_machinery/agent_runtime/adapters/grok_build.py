@@ -84,6 +84,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import agent_defaults
 from lu_machinery.config_layer.agent_defaults import (
     LiveDefault as _LiveDefault,
 )
@@ -212,10 +213,8 @@ _MCP_REVIEW_DENY_RULES: tuple[str, ...] = (
 )
 # Current CLI default only. grok-4.7-build-fast is about 2x the price and is
 # not admitted. grok-4.6 is the previous id and is not admitted.
-GROK_ALLOWED_MODELS: frozenset[str] = frozenset({"grok-4.7"})
-GROK_SUPPORTED_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
-GROK_BUILD_DEFAULT_MODEL = "grok-4.7"
-GROK_BUILD_DEFAULT_EFFORT = os.environ.get("LEARN_UK_GROK_BUILD_EFFORT", "high")
+GROK_BUILD_DEFAULT_MODEL = _grok_default_model()
+GROK_BUILD_DEFAULT_EFFORT = _grok_default_effort()
 
 # plan.metadata keys for liveness bind (#6935). Snapshot is the set of
 # cwd-scoped session *directory names* that already existed at
@@ -361,8 +360,9 @@ def validate_grok_effort(effort: str | None) -> str | None:
     """
     if effort is None:
         return None
-    if effort not in GROK_SUPPORTED_EFFORTS:
-        raise ValueError(f"native Grok CLI supports --effort values {sorted(GROK_SUPPORTED_EFFORTS)}; got {effort!r}")
+    supported = agent_defaults.agent_settings("grok")["supported_efforts"]
+    if effort not in supported:
+        raise ValueError(f"native Grok CLI supports --effort values {sorted(supported)}; got {effort!r}")
     return effort
 
 

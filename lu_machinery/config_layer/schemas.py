@@ -670,11 +670,13 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
         root,
         file_path,
         "",
-        required=frozenset({"schema_version", "models", "review_ladders", "review_scheduler"}),
+        required=frozenset({"schema_version", "models", "review_ladders", "review_scheduler", "agy", "muse_models"}),
         allowed=frozenset({
             "schema_version",
             "reviewed_on",
             "refresh_after_days",
+            "agy",
+            "muse_models",
             "quality_tiers",
             "policy",
             "review_scheduler",
@@ -693,7 +695,21 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
         }),
     )
     _require_str(root["schema_version"], file_path, "schema_version")
-    _require_dict(root["models"], file_path, "models")
+    models = _require_dict(root["models"], file_path, "models")
+    for model in _require_str_list(root["muse_models"], file_path, "muse_models"):
+        if model not in models:
+            _fail(file_path, "muse_models", f"unknown model {model!r}")
+    agy = _require_dict(root["agy"], file_path, "agy")
+    keys = frozenset({"legacy_aliases"})
+    _check_keys(agy, file_path, "agy", required=keys, allowed=keys)
+    for model, spec in models.items():
+        row = _require_dict(spec, file_path, f"models.{model}")
+        if "agy_selector" in row:
+            _require_bool(row["agy_selector"], file_path, f"models.{model}.agy_selector")
+    aliases = _require_dict(agy["legacy_aliases"], file_path, "agy.legacy_aliases")
+    for label, slug in aliases.items():
+        _require_str(label, file_path, "agy.legacy_aliases")
+        _require_str(slug, file_path, f"agy.legacy_aliases.{label}")
     _require_dict(root["review_ladders"], file_path, "review_ladders")
     _require_dict(root["review_scheduler"], file_path, "review_scheduler")
     # Run the canonical catalog semantic validator so malformed overrides fail loudly.
@@ -1142,24 +1158,6 @@ def _validate_terminal_abandon_succession(data: Any, file_path: Path) -> None:
         _fail(file_path, "streams", str(exc))
 
 
-def _validate_agents_yaml(data: Any, file_path: Path) -> None:
-    root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"agents"}), allowed=frozenset({"agents"}))
-    agents = _require_dict(root["agents"], file_path, "agents")
-    for agent_name, entry in agents.items():
-        prefix = f"agents.{agent_name}"
-        row = _require_dict(entry, file_path, prefix)
-        _check_keys(
-            row,
-            file_path,
-            prefix,
-            required=frozenset({"bridge_command", "process_pattern"}),
-            allowed=frozenset({"bridge_command", "process_pattern"}),
-        )
-        _require_str(row["bridge_command"], file_path, f"{prefix}.bridge_command")
-        _require_str(row["process_pattern"], file_path, f"{prefix}.process_pattern")
-
-
 def _validate_backup_allowlist(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -1459,6 +1457,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             "ukrainian_seats",
             "ai_llm",
             "agent_aliases",
+            "efforts",
+            "acpx",
         }),
     )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1, max_val=1)
@@ -1570,28 +1570,52 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
     if missing_agents:
         _fail(file_path, "agents", f"missing required agent entries: {missing_agents}")
     active_catalog_models = _active_packaged_catalog_models()
-    valid_efforts = {"low", "medium", "high", "xhigh", "max"}
+    valid_efforts = set(_require_str_list(root.get("efforts"), file_path, "efforts"))
+    shadows = _require_dict(root.get("acpx"), file_path, "acpx")
+    for seat, raw_entry in shadows.items():
+        prefix = f"acpx.{seat}"
+        if seat in agents or not seat.startswith("acpx-") or not seat.endswith("-shadow"):
+            _fail(file_path, prefix, "expected a direct-only ACP seat")
+        row = _require_dict(raw_entry, file_path, prefix)
+        _check_keys(
+            row, file_path, prefix,
+            required=frozenset({"default_model"}),
+            allowed=frozenset({"default_model", "adapter_default_model", "argv_model", "fixed_effort"}),
+        )
+        if "adapter_default_model" in row:
+            _require_str(row["adapter_default_model"], file_path, f"{prefix}.adapter_default_model")
+            if row["default_model"] is not None:
+                _fail(file_path, f"{prefix}.default_model", "an adapter-only pin requires a null registry model")
+        else:
+            _require_str(row["default_model"], file_path, f"{prefix}.default_model")
+        if "argv_model" in row:
+            _require_str(row["argv_model"], file_path, f"{prefix}.argv_model")
+        if "fixed_effort" in row and _require_str(row["fixed_effort"], file_path, f"{prefix}.fixed_effort") not in valid_efforts:
+            _fail(file_path, f"{prefix}.fixed_effort", f"must be one of {sorted(valid_efforts)}")
     for agent_name, raw_entry in agents.items():
         prefix = f"agents.{agent_name}"
         row = _require_dict(raw_entry, file_path, prefix)
         req_fields = {"default_model"}
+        if agent_name == "codex":
+            req_fields.add("probe_effort")
         if agent_name == "grok":
-            req_fields.add("allowed_models")
-        if agent_name == "deepseek":
+            req_fields.update(("allowed_models", "supported_efforts"))
+        if agent_name in {"deepseek", "glm"}:
             req_fields.add("wire_models")
         _check_keys(
-            row,
-            file_path,
-            prefix,
+            row, file_path, prefix,
             required=frozenset(req_fields),
-            allowed=frozenset({"default_model", "default_effort", "allowed_models", "wire_models", "adapter_default_model"}),
+            allowed=frozenset(req_fields | {"default_effort", "allowed_models", "wire_models", "adapter_default_model"}),
         )
-        if row["default_model"] is not None:
-            _require_str(row["default_model"], file_path, f"{prefix}.default_model")
-        if "default_effort" in row and row["default_effort"] is not None:
-            eff = _require_str(row["default_effort"], file_path, f"{prefix}.default_effort")
-            if eff not in valid_efforts:
-                _fail(file_path, f"{prefix}.default_effort", f"must be one of {sorted(valid_efforts)}, got {eff!r}")
+        _require_str(row["default_model"], file_path, f"{prefix}.default_model")
+        supported = valid_efforts
+        if "supported_efforts" in row:
+            supported = set(_require_str_list(row["supported_efforts"], file_path, f"{prefix}.supported_efforts"))
+            if not supported <= valid_efforts:
+                _fail(file_path, f"{prefix}.supported_efforts", "contains an unknown effort")
+        for field in ("default_effort", "probe_effort"):
+            if field in row and _require_str(row[field], file_path, f"{prefix}.{field}") not in supported:
+                _fail(file_path, f"{prefix}.{field}", f"must be one of {sorted(supported)}")
         if "allowed_models" in row:
             allowed = _require_list(row["allowed_models"], file_path, f"{prefix}.allowed_models")
             if not allowed:
@@ -1615,14 +1639,24 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         if "adapter_default_model" in row:
             _require_str(row["adapter_default_model"], file_path, f"{prefix}.adapter_default_model")
 
+    for provider in ("glm", "deepseek"):
+        seat = f"acpx-{provider}-shadow"
+        if seat in shadows and provider in agents and shadows[seat]["default_model"] not in agents[provider]["wire_models"]:
+            _fail(file_path, f"acpx.{seat}.default_model", f"missing route in agents.{provider}.wire_models")
+
     opencode = _require_dict(root["opencode"], file_path, "opencode")
     _check_keys(
         opencode,
         file_path,
         "opencode",
-        required=frozenset({"default_endpoint", "models", "openrouter_providers", "openrouter_variant", "savant_default_effort"}),
-        allowed=frozenset({"default_endpoint", "models", "openrouter_providers", "openrouter_variant", "savant_default_effort"}),
+        required=frozenset({"default_endpoint", "models", "openrouter_providers", "openrouter_variant", "savant_default_effort", "effort_variants"}),
+        allowed=frozenset({"default_endpoint", "models", "openrouter_providers", "openrouter_variant", "savant_default_effort", "effort_variants"}),
     )
+    variants = _require_dict(opencode["effort_variants"], file_path, "opencode.effort_variants")
+    if set(variants) != valid_efforts:
+        _fail(file_path, "opencode.effort_variants", "must map each configured effort")
+    for effort, variant in variants.items():
+        _require_str(variant, file_path, f"opencode.effort_variants.{effort}")
     oc_models = _require_dict(opencode["models"], file_path, "opencode.models")
     if not oc_models:
         _fail(file_path, "opencode.models", "must define at least one endpoint model")
@@ -2065,7 +2099,6 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "agent_defaults.yaml": _validate_agent_defaults,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
     "agent_runtime_failover.yaml": _validate_agent_runtime_failover,
-    "agents.yaml": _validate_agents_yaml,
     "area_assignments.yaml": _validate_area_assignments,
     "backup-allowlist.json": _validate_backup_allowlist,
     "brief_clauses.yaml": _validate_brief_clauses,
@@ -2142,7 +2175,14 @@ def _validate_lane_override(base: list[dict[str, Any]], merged: list[dict[str, A
 
 def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -> None:
     """A settings edit cannot redefine credentials, command execution or eligibility."""
-    if name == "fleet_repos.yaml":
+    if name == "agent_defaults.yaml":
+        # A replace override must supply every setting a packaged adapter consumes.
+        for section in ("agents", "acpx"):
+            for agent, original in base[section].items():
+                if agent not in merged[section]:
+                    _fail(path, f"{section}.{agent}", "missing required agent")
+                _check_keys(merged[section][agent], path, f"{section}.{agent}", required=frozenset(original))
+    elif name == "fleet_repos.yaml":
         from lu_machinery.orchestration.fleet_repos import MonitorProjectError, parse_monitor_project
 
         if merged["repos"].keys() != base["repos"].keys():

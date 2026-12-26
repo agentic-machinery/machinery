@@ -11,9 +11,11 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from functools import partial
 from pathlib import Path
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import agent_defaults
 from lu_machinery.review.model_catalog import retired_model_refusal
 
 from ..errors import AgentRuntimeError
@@ -22,12 +24,6 @@ from ..result import ParseResult
 from .base import InvocationPlan, refuse_retired_isolation
 
 _logger = logging.getLogger(__name__)
-
-# Bare catalog model id → subscription-pinned opencode provider route.
-_OPENCODE_MODEL_ROUTES: dict[str, str] = {
-    "glm-5.3-flash": "zai/glm-5.3-flash",
-    "glm-5.3": "zai-coding-plan/glm-5.3",
-}
 
 # Env vars whose presence indicates an automated/CI context where the
 # China-egress constraint forbids invoking GLM (matches ask-glm backstop).
@@ -47,17 +43,6 @@ def assert_glm_egress_allowed(verb: str = "glm adapter") -> None:
                 "China-hosted (Zhipu/z.ai) → prompt data egresses to China; it "
                 "is LOCAL-ONLY and must never run in CI / automated pipelines."
             )
-
-
-# GLM-5.3 native efforts are low|high|max. opencode --variant uses
-# minimal|high|max; Z.AI Coding Plan maps minimal→low, high→high, max→max.
-_EFFORT_TO_VARIANT: dict[str, str] = {
-    "low": "minimal",
-    "medium": "high",
-    "high": "high",
-    "xhigh": "max",
-    "max": "max",
-}
 
 
 def _extract_text_from_stdout(stdout: str) -> str:
@@ -83,11 +68,11 @@ class GlmAdapter:
     name: str = "glm"
     # Fleet MODEL identity (must resolve in model_catalog.yaml). Provider pins
     # (Flash API vs Coding Plan) are opencode INVOCATION details — applied in
-    # build_invocation via _OPENCODE_MODEL_ROUTES, not stored as identity.
-    default_model: str = "glm-5.3-flash"
+    # build_invocation via wire_models(), not stored as identity.
+    default_model = agent_defaults.LiveDefault(partial(agent_defaults.agent_default_model, "glm"))
     # Operator 2026-08-13: omitted effort defaults to high (--variant high);
     # an explicit --effort always wins.
-    default_effort: str = "high"
+    default_effort = agent_defaults.LiveDefault(partial(agent_defaults.agent_default_effort, "glm"))
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     def build_invocation(
@@ -118,7 +103,7 @@ class GlmAdapter:
         # land off the Z.AI Coding Plan sub. Explicit provider-prefixed ids
         # pass through untouched. Keep in sync with
         # scripts/ai_agent_bridge/_opencode.py GLM_MODEL.
-        invocation_model = _OPENCODE_MODEL_ROUTES.get(target_model, target_model)
+        invocation_model = agent_defaults.wire_models("glm").get(target_model, target_model)
 
         from lu_machinery.ai_agent_bridge.routing_guard import assert_model_routing_allowed
 
@@ -130,7 +115,7 @@ class GlmAdapter:
             cmd.append("--auto")
 
         effective_effort = effort or self.default_effort
-        variant = _EFFORT_TO_VARIANT.get(effective_effort, effective_effort)
+        variant = agent_defaults.opencode_variant(effective_effort)
         cmd.extend(["--variant", variant])
 
         cmd.append("--")

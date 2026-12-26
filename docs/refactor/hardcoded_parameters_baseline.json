@@ -105,11 +105,9 @@
    "limit": 2
   },
   "lu_machinery/agent_runtime/adapters/acpx.py": {
-   "effort": 9,
    "host_port": 1,
    "interval_timeout": 11,
-   "limit": 19,
-   "model_id": 11,
+   "limit": 16,
    "path": 4,
    "provider_account": 16
   },
@@ -117,7 +115,6 @@
    "host_port": 1,
    "interval_timeout": 2,
    "limit": 7,
-   "model_id": 46,
    "path": 6,
    "provider_account": 2
   },
@@ -140,36 +137,24 @@
    "host_port": 4,
    "interval_timeout": 5,
    "limit": 6,
-   "model_id": 1,
    "provider_account": 3,
    "threshold": 3
   },
   "lu_machinery/agent_runtime/adapters/deepseek.py": {
-   "effort": 10,
    "limit": 3,
-   "model_id": 2,
    "provider_account": 1
   },
-  "lu_machinery/agent_runtime/adapters/gemini.py": {
-   "model_id": 1
-  },
   "lu_machinery/agent_runtime/adapters/glm.py": {
-   "effort": 11,
-   "limit": 2,
-   "model_id": 5
+   "limit": 2
   },
   "lu_machinery/agent_runtime/adapters/grok_build.py": {
-   "effort": 4,
    "interval_timeout": 1,
    "limit": 6,
-   "model_id": 2,
    "provider_account": 2
   },
   "lu_machinery/agent_runtime/adapters/muse.py": {
-   "effort": 6,
    "interval_timeout": 1,
    "limit": 3,
-   "model_id": 3,
    "provider_account": 2
   },
   "lu_machinery/agent_runtime/agent_github_identity.py": {
@@ -220,11 +205,9 @@
    "limit": 1
   },
   "lu_machinery/agent_runtime/codex_hook_probe.py": {
-   "effort": 1,
    "host_port": 1,
    "interval_timeout": 6,
    "limit": 7,
-   "model_id": 1,
    "provider_account": 1
   },
   "lu_machinery/agent_runtime/env_sanitize.py": {
@@ -263,8 +246,6 @@
    "limit": 1
   },
   "lu_machinery/agent_runtime/registry.py": {
-   "effort": 6,
-   "model_id": 19,
    "recipient_channel": 1
   },
   "lu_machinery/agent_runtime/retired_seat_admission.py": {
@@ -378,7 +359,7 @@
    "effort": 11,
    "interval_timeout": 5,
    "limit": 11,
-   "model_id": 4
+   "model_id": 3
   },
   "lu_machinery/ai_agent_bridge/_review_safety.py": {
    "interval_timeout": 1,
@@ -499,7 +480,7 @@
    "provider_account": 2
   },
   "lu_machinery/api/dashboards/subscriptions.html": {
-   "provider_account": 11
+   "provider_account": 7
   },
   "lu_machinery/api/dashboards/telemetry.html": {
    "interval_timeout": 10,
@@ -700,7 +681,7 @@
    "limit": 1
   },
   "lu_machinery/api/state_router.py": {
-   "interval_timeout": 22,
+   "interval_timeout": 21,
    "limit": 5,
    "provider_account": 90,
    "threshold": 13
@@ -938,14 +919,10 @@
   "lu_machinery/config.py": {
    "path": 1
   },
-  "lu_machinery/config_layer/agent_defaults.py": {
-   "model_id": 2
-  },
   "lu_machinery/config_layer/loader.py": {
    "limit": 2
   },
   "lu_machinery/config_layer/schemas.py": {
-   "effort": 5,
    "interval_timeout": 2,
    "limit": 33,
    "provider_account": 7,

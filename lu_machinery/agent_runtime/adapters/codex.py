@@ -280,7 +280,7 @@ def _discussion_readonly_requested(tool_config: dict | None) -> bool:
 
 
 def _codex_default_effort() -> str:
-    return str(_agent_default_effort("codex", fallback="high"))
+    return _agent_default_effort("codex")
 
 
 class CodexAdapter:

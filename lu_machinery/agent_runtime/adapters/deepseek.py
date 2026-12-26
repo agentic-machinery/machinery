@@ -16,9 +16,11 @@ from __future__ import annotations
 import logging
 import re
 import shutil
+from functools import partial
 from pathlib import Path
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import agent_defaults
 from lu_machinery.config_layer.agent_defaults import (
     LiveDefault as _LiveDefault,
 )
@@ -27,9 +29,6 @@ from lu_machinery.config_layer.agent_defaults import (
 )
 from lu_machinery.config_layer.agent_defaults import (
     agent_default_model as _agent_default_model,
-)
-from lu_machinery.config_layer.agent_defaults import (
-    deepseek_wire_models as _deepseek_wire_models,
 )
 from lu_machinery.review.model_catalog import retired_model_refusal
 
@@ -47,9 +46,7 @@ _logger = logging.getLogger(__name__)
 # dispatch default; retired Pro pins are refused.
 # Provider id ``deepseek`` is opencode's first-party api.deepseek.com provider
 # (#8514: ``deepseek-direct`` does not exist on opencode 1.18.x).
-DEEPSEEK_OPENCODE_MODEL_ROUTES: dict[str, str] = {
-    "deepseek-v4.1-flash": "deepseek/deepseek-flash",
-}
+DEEPSEEK_OPENCODE_MODEL_ROUTES = agent_defaults.LiveMapping(partial(agent_defaults.wire_models, "deepseek"))
 
 _FLASH_MODEL_LINE = "DeepSeek V4.1 Flash"
 
@@ -72,16 +69,6 @@ def _cached_flash_name() -> str | None:
     return name if isinstance(name, str) else None
 
 
-# Same uniform-effort → opencode variant mapping as GlmAdapter.
-_EFFORT_TO_VARIANT: dict[str, str] = {
-    "low": "minimal",
-    "medium": "high",
-    "high": "high",
-    "xhigh": "max",
-    "max": "max",
-}
-
-
 def _extract_text_from_stdout(stdout: str) -> str:
     text = (stdout or "").strip()
     if not text:
@@ -100,11 +87,11 @@ def _extract_text_from_stdout(stdout: str) -> str:
 
 
 def _deepseek_default_model() -> str:
-    return str(_agent_default_model("deepseek", fallback="deepseek-v4.1-flash"))
+    return _agent_default_model("deepseek")
 
 
 def _deepseek_default_effort() -> str:
-    return str(_agent_default_effort("deepseek", fallback="high"))
+    return _agent_default_effort("deepseek")
 
 
 class DeepSeekAdapter:
@@ -113,7 +100,7 @@ class DeepSeekAdapter:
     name: str = "deepseek"
     # Fleet MODEL identity (bare catalog id). The ``deepseek`` provider pin
     # is an opencode INVOCATION detail — applied in build_invocation via
-    # deepseek_wire_models(), not stored as identity.
+    # wire_models(), not stored as identity.
     default_model: str = _LiveDefault(_deepseek_default_model)  # type: ignore[assignment]
     # Operator 2026-08-13: omitted effort defaults to high (--variant high);
     # an explicit --effort always wins.
@@ -149,7 +136,7 @@ class DeepSeekAdapter:
         # "deepseek-v4.1-flash" would leave provider resolution to opencode and
         # can land off the api.deepseek.com account. Explicit provider-prefixed
         # ids pass through untouched.
-        invocation_model = _deepseek_wire_models().get(target_model, target_model)
+        invocation_model = DEEPSEEK_OPENCODE_MODEL_ROUTES.get(target_model, target_model)
         if invocation_model == "deepseek/deepseek-flash":
             cached_name = _cached_flash_name()
             if cached_name is not None and not _is_flash_model_line(cached_name):
@@ -173,7 +160,7 @@ class DeepSeekAdapter:
             cmd.append("--auto")
 
         effective_effort = effort or self.default_effort
-        variant = _EFFORT_TO_VARIANT.get(effective_effort, effective_effort)
+        variant = agent_defaults.opencode_variant(effective_effort)
         cmd.extend(["--variant", variant])
 
         # OpenCode reads non-TTY stdin when the positional message is empty.

@@ -36,26 +36,34 @@ from lu_machinery.agent_runtime.codex_accounts import (
 )
 from lu_machinery.agent_runtime.jsonl import jsonl_lines
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import LiveMapping, agent_settings
 from lu_machinery.review.model_catalog import (
     ModelCatalogError,
     codex_dispatch_models,
+    load_model_catalog,
     routing_model,
 )
 
 DEFAULT_TIMEOUT_SECONDS = 180
 TEMP_PARENT = Path("/private/tmp") if Path("/private/tmp").is_dir() else Path(tempfile.gettempdir())
 
-# Codex ModelInfo::usable_context_window truncates after reserving 5%.
-# This is the native CTO launch policy, separate from nominal model identity.
-CTO_CODEX_SETTINGS = {
-    "model": "gpt-6.3-astra",
-    "model_reasoning_effort": "high",
-    "model_context_window": 526_316,  # 526316 * 95 // 100 == 500000
-    "model_auto_compact_token_limit": 450_000,
-    "model_auto_compact_token_limit_scope": "total",
-    "model_provider": "openai",
-    "service_tier": "default",
-}
+
+def _cto_settings() -> dict[str, str | int]:
+    # Codex ModelInfo::usable_context_window truncates after reserving 5%.
+    # This is the native CTO launch policy, separate from nominal model identity.
+    seat = load_model_catalog()["orchestrator_seats"]["codex"]["cto"]
+    return {
+        "model": seat["model_id"],
+        "model_reasoning_effort": seat["effort"],
+        "model_context_window": 526_316,  # 526316 * 95 // 100 == 500000
+        "model_auto_compact_token_limit": 450_000,
+        "model_auto_compact_token_limit_scope": "total",
+        "model_provider": "openai",
+        "service_tier": "default",
+    }
+
+
+CTO_CODEX_SETTINGS = LiveMapping(_cto_settings)
 
 
 def cto_codex_args() -> list[str]:
@@ -546,7 +554,8 @@ def _run_case(repo: Path, case: ProbeCase, model: str | None, timeout: int) -> d
         "--output-last-message",
         str(output_file),
     ]
-    command.extend(["--model", model, "-c", 'model_reasoning_effort="low"'])
+    effort = agent_settings("codex")["probe_effort"]
+    command.extend(["--model", model, "-c", f"model_reasoning_effort={json.dumps(effort)}"])
     command.append(case.prompt)
 
     result = _run(command, cwd=repo, env=env, timeout=timeout)

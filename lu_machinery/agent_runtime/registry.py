@@ -23,6 +23,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
+from lu_machinery.config_layer import agent_defaults
+
 # The machinery package's canonical import name is the (unresolved) name of the package
 # directory this file is in. Adapter targets are always named under it, even when this
 # registry is reached through the historical top-level ``agent_runtime`` alias, so every
@@ -31,12 +33,10 @@ MACHINERY_PACKAGE = Path(__file__).absolute().parents[1].name
 _ADAPTERS = f"{MACHINERY_PACKAGE}.agent_runtime.adapters"
 
 
-class AgentEntry(TypedDict):
+class _AgentMetadata(TypedDict):
     """Registry row shape."""
 
     adapter: str  # fully-qualified "module:ClassName" import path
-    default_model: str | None
-    default_effort: NotRequired[str | None]
     cost_tier: str  # "low" | "medium" | "high" | "unknown"
     capabilities: frozenset[str]
     cli_available: bool
@@ -45,13 +45,14 @@ class AgentEntry(TypedDict):
     resume_policy: str  # "bridge_only" | "never"
 
 
-AGENTS: dict[str, AgentEntry] = {
+class AgentEntry(_AgentMetadata):
+    default_model: str | None
+    default_effort: NotRequired[str | None]
+
+
+_METADATA: dict[str, _AgentMetadata] = {
     "codex": {
         "adapter": f"{_ADAPTERS}.codex:CodexAdapter",
-        # Operator 2026-09-29 (#9230): GPT-6.2 Sol @ high orchestrates and
-        # advises. Luna is an explicit pin for scouting.
-        "default_model": "gpt-6.2-sol",
-        "default_effort": "high",
         "cost_tier": "medium",
         "capabilities": frozenset(
             {
@@ -66,7 +67,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "codex-desktop": {
         "adapter": f"{_ADAPTERS}.codex:CodexAdapter",
-        "default_model": "gpt-6.2-sol",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -81,7 +81,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -96,7 +95,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude-desktop": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -111,7 +109,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude-infra": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -125,7 +122,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude-monitor": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -139,7 +135,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "gemini": {
         "adapter": f"{_ADAPTERS}.gemini:GeminiAdapter",
-        "default_model": "gemini-4-hydrogen-medium",
         "cost_tier": "low",
         "capabilities": frozenset(
             {
@@ -161,8 +156,6 @@ AGENTS: dict[str, AgentEntry] = {
         # alias: "grok-build" (see agent_identity.SEAT_ALIASES); dual-READ
         # only, prefer-WRITE "grok".
         "adapter": f"{_ADAPTERS}.grok_build:GrokBuildAdapter",
-        "default_model": "grok-4.7",
-        "default_effort": "high",
         "cost_tier": "medium",
         "capabilities": frozenset(
             {
@@ -181,8 +174,6 @@ AGENTS: dict[str, AgentEntry] = {
         # registry lookups of the historical key still succeed without every
         # caller remembering to normalize first.
         "adapter": f"{_ADAPTERS}.grok_build:GrokBuildAdapter",
-        "default_model": "grok-4.7",
-        "default_effort": "high",
         "cost_tier": "medium",
         "capabilities": frozenset(
             {
@@ -202,8 +193,6 @@ AGENTS: dict[str, AgentEntry] = {
         # seat on the same first-party opencode route. First-party DeepSeek is China-hosted →
         # CI runs are refused by the adapter.
         "adapter": f"{_ADAPTERS}.deepseek:DeepSeekAdapter",
-        "default_model": "deepseek-v4.1-flash",
-        "default_effort": "high",
         "cost_tier": "low",
         "capabilities": frozenset(
             {
@@ -220,9 +209,7 @@ AGENTS: dict[str, AgentEntry] = {
     "glm": {
         "adapter": f"{_ADAPTERS}.glm:GlmAdapter",
         # Catalog model id; provider pin (Flash API vs Coding Plan) is applied
-        # at invocation time by the adapter (_OPENCODE_MODEL_ROUTES).
-        "default_model": "glm-5.3-flash",
-        "default_effort": "high",
+        # at invocation time by the adapter (wire_models).
         "cost_tier": "low",
         "capabilities": frozenset(
             {
@@ -236,7 +223,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "cursor": {
         "adapter": f"{_ADAPTERS}.cursor:CursorAdapter",
-        "default_model": "grok-4.7",
         "cost_tier": "low",
         "capabilities": frozenset(
             {
@@ -256,7 +242,6 @@ AGENTS: dict[str, AgentEntry] = {
         "adapter": f"{_ADAPTERS}.acpx:AcpxAdapter",
         # ACPX resolves its own agent default when no --model is supplied;
         # this direct-only seat must not advertise an invented catalog model.
-        "default_model": None,
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -272,7 +257,6 @@ AGENTS: dict[str, AgentEntry] = {
         # do not advertise a catalog model here. Native Grok remains the
         # provider authority; this registry name is not a coordination plane.
         "adapter": f"{_ADAPTERS}.acpx:AcpxGrokShadowAdapter",
-        "default_model": None,
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -281,7 +265,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "acpx-claude-shadow": {
         "adapter": f"{_ADAPTERS}.acpx:AcpxClaudeShadowAdapter",
-        "default_model": None,
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -290,7 +273,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "acpx-cursor-shadow": {
         "adapter": f"{_ADAPTERS}.acpx:AcpxCursorShadowAdapter",
-        "default_model": None,
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -299,7 +281,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "acpx-pool-shadow": {
         "adapter": f"{_ADAPTERS}.acpx:AcpxPoolShadowAdapter",
-        "default_model": "poolside/laguna-s-2.1",
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -308,7 +289,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "acpx-agy-shadow": {
         "adapter": f"{_ADAPTERS}.acpx:AcpxAgyShadowAdapter",
-        "default_model": "gemini-4-neon-high",
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -317,7 +297,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "acpx-glm-shadow": {
         "adapter": f"{_ADAPTERS}.acpx:AcpxGlmShadowAdapter",
-        "default_model": "glm-5.3",
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -328,7 +307,6 @@ AGENTS: dict[str, AgentEntry] = {
         # Native opencode ACP transport (``opencode acp --pure``, deny-all)
         # pinned to first-party deepseek-direct — the standing route.
         "adapter": f"{_ADAPTERS}.acpx:AcpxDeepSeekShadowAdapter",
-        "default_model": "deepseek-v4.1-flash",
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -338,7 +316,6 @@ AGENTS: dict[str, AgentEntry] = {
     "acpx-gemma-shadow": {
         # $0 toolless AIS-direct Gemma ACP participant (#6805).
         "adapter": f"{_ADAPTERS}.acpx:AcpxGemmaShadowAdapter",
-        "default_model": "google-ais/gemma-4-31b-it",
         "cost_tier": "unknown",
         "capabilities": frozenset(),
         "cli_available": False,
@@ -353,7 +330,6 @@ AGENTS: dict[str, AgentEntry] = {
         # writer mode will trip MCP_TOOLS_NEVER_INVOKED, which is the
         # expected signal in the bakeoff.
         "adapter": f"{_ADAPTERS}.agy:AgyAdapter",
-        "default_model": "gemini-4-hydrogen-medium",
         "cost_tier": "low",
         "capabilities": frozenset(
             {
@@ -366,8 +342,6 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "muse": {
         "adapter": f"{_ADAPTERS}.muse:MuseAdapter",
-        "default_model": "muse-wonder-full-1.0",
-        "default_effort": "high",
         "cost_tier": "unknown",
         "capabilities": frozenset({"code_writing"}),
         "cli_available": True,
@@ -375,6 +349,24 @@ AGENTS: dict[str, AgentEntry] = {
         "resume_policy": "never",
     },
 }
+
+
+def _configured_entry(metadata: _AgentMetadata, settings: dict) -> AgentEntry:
+    entry: AgentEntry = {**metadata, "default_model": settings["default_model"]}
+    if "default_effort" in settings:
+        entry["default_effort"] = settings["default_effort"]
+    else:
+        entry.pop("default_effort", None)
+    return entry
+
+
+def _snapshot() -> dict[str, AgentEntry]:
+    # The runtime roster loads this module in isolation and consumes a plain dict.
+    agents = agent_defaults.configured_agents()
+    return {name: _configured_entry(row, agents[name]) for name, row in _METADATA.items()}
+
+
+AGENTS = _snapshot()
 
 
 def get_agent_entry(name: str) -> AgentEntry:
@@ -389,21 +381,16 @@ def get_agent_entry(name: str) -> AgentEntry:
         KeyError: If ``name`` is not in AGENTS. Runner catches this and
             converts to AgentUnavailableError with a friendlier message.
     """
-    from lu_machinery.config_layer.agent_defaults import load_agent_defaults
-
     from .agent_identity import normalize_seat
 
     key = name if name in AGENTS else normalize_seat(name)
     if key is None or key not in AGENTS:
         raise KeyError(name)
-    entry: AgentEntry = dict(AGENTS[key])  # type: ignore[assignment]
-    cfg = load_agent_defaults()["agents"].get(key)
-    if isinstance(cfg, dict):
-        if "default_model" in cfg:
-            entry["default_model"] = cfg["default_model"]
-        if "default_effort" in cfg:
-            entry["default_effort"] = cfg["default_effort"]
-    return entry
+    # Callers can register a complete runtime entry outside the packaged roster.
+    # A declared agent always requires configuration, even if its snapshot is present.
+    if key not in _METADATA:
+        return AGENTS[key].copy()
+    return _configured_entry(AGENTS[key], agent_defaults.agent_settings(key))
 
 
 def available_agents() -> list[str]:

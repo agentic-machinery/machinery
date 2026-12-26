@@ -608,16 +608,6 @@
       "message": "No overload variant of \"Popen\" matches argument types \"list[str]\", \"int\", \"int\", \"bool\", \"str\", \"dict[str, dict[str, str]]\""
     },
     {
-      "path": "lu_machinery/agent_runtime/telemetry.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"entry\""
-    },
-    {
-      "path": "lu_machinery/agent_runtime/telemetry.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"entry\""
-    },
-    {
       "path": "lu_machinery/agent_runtime/tool_calls.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"str\""

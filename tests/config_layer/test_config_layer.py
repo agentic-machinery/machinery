@@ -361,7 +361,6 @@ def test_agy_sandbox_host_projections_mounts_override_dir_read_only(
     ("filename", "body", "expected_key"),
     [
         ("routing_defaults.yaml", "rolez_typo: {}\n", "rolez_typo"),
-        ("agents.yaml", "agents:\n  claude:\n    timeout_s: 'not-a-number'\n", "agents.claude.timeout_s"),
         ("issue_streams.yaml", "unknown_top: 1\n", "unknown_top"),
         ("area_assignments.yaml", "extra_field: true\n", "extra_field"),
         ("driver_lanes.json", '{"extra_field": 1}', "extra_field"),

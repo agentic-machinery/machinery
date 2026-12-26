@@ -8,7 +8,7 @@ zero restart while hot paths avoid repeated YAML parses.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, ItemsView, Iterator, Mapping
 from typing import Any
 
 from lu_machinery.config_layer.loader import (
@@ -34,6 +34,26 @@ class LiveDefault[T]:
 
     def __get__(self, obj: object, objtype: type | None = None) -> T:
         return self._getter()
+
+
+class LiveMapping[T](Mapping[str, T]):
+    """A read-only view for callers that import a mapping once and reuse it."""
+
+    def __init__(self, getter: Callable[[], Mapping[str, T]]) -> None:
+        self._getter = getter
+
+    def __getitem__(self, key: str) -> T:
+        return self._getter()[key]
+
+    def items(self) -> ItemsView[str, T]:
+        # Take one snapshot for the whole operation, including command construction.
+        return self._getter().items()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._getter())
+
+    def __len__(self) -> int:
+        return len(self._getter())
 
 
 def load_agent_defaults_resolution(*, env: Mapping[str, str] | None = None) -> ConfigResolution:
@@ -65,22 +85,34 @@ def default_account_setting(
     return label, source != PACKAGED_SOURCE
 
 
-def agent_default_model(agent: str, *, field: str = "default_model", fallback: str | None = None) -> str | None:
-    """Return the configured default model for ``agent``."""
-    entry = load_agent_defaults()["agents"].get(agent)
-    if not isinstance(entry, dict):
-        return fallback
-    value = entry.get(field)
-    return value if isinstance(value, str) else fallback
+def configured_agents() -> dict[str, dict[str, Any]]:
+    """Include the direct-only ACP seats without advertising them as providers."""
+    config = load_agent_defaults()
+    return {**config["agents"], **config["acpx"]}
 
 
-def agent_default_effort(agent: str, *, fallback: str | None = None) -> str | None:
-    """Return the configured default effort for ``agent``."""
-    entry = load_agent_defaults()["agents"].get(agent)
-    if not isinstance(entry, dict):
-        return fallback
-    value = entry.get("default_effort")
-    return value if isinstance(value, str) else fallback
+def agent_settings(agent: str) -> dict[str, Any]:
+    """Require a configured row even for direct-only or historical seats."""
+    try:
+        return configured_agents()[agent]
+    except KeyError as exc:
+        raise KeyError(f"{AGENT_DEFAULTS_CONFIG}: missing agent {agent}") from exc
+
+
+def _required_setting(agent: str, field: str) -> str:
+    value = agent_settings(agent).get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise KeyError(f"{AGENT_DEFAULTS_CONFIG}: agents.{agent}.{field}")
+    return value
+
+
+def agent_default_model(agent: str, *, field: str = "default_model", fallback: str | None = None) -> str:
+    """Accept the legacy Claude adapter keyword until S02b. Only configuration supplies the value."""
+    return _required_setting(agent, field)
+
+
+def agent_default_effort(agent: str) -> str:
+    return _required_setting(agent, "default_effort")
 
 
 def agy_default_model() -> str:
@@ -88,7 +120,7 @@ def agy_default_model() -> str:
     env_val = os.environ.get("LEARN_UK_AGY_MODEL")
     if env_val:
         return env_val
-    return str(agent_default_model("agy", fallback="gemini-4-hydrogen-medium"))
+    return agent_default_model("agy")
 
 
 def grok_allowed_models() -> frozenset[str]:
@@ -99,7 +131,7 @@ def grok_allowed_models() -> frozenset[str]:
 
 def grok_default_model() -> str:
     """Return the native Grok default model from ``agent_defaults.yaml``."""
-    return str(agent_default_model("grok", fallback="grok-4.7"))
+    return agent_default_model("grok")
 
 
 def grok_default_effort() -> str:
@@ -107,13 +139,17 @@ def grok_default_effort() -> str:
     env_val = os.environ.get("LEARN_UK_GROK_BUILD_EFFORT")
     if env_val:
         return env_val
-    return str(agent_default_effort("grok", fallback="high"))
+    return agent_default_effort("grok")
 
 
-def deepseek_wire_models() -> dict[str, str]:
-    """Return bare DeepSeek model ID -> OpenCode provider wire route mapping."""
-    entry = load_agent_defaults()["agents"]["deepseek"]
-    return {str(k): str(v) for k, v in entry["wire_models"].items()}
+def wire_models(agent: str) -> dict[str, str]:
+    """Map catalog IDs to the provider routes used by OpenCode."""
+    return dict(agent_settings(agent)["wire_models"])
+
+
+def opencode_variant(effort: str) -> str:
+    variants: dict[str, str] = opencode_settings()["effort_variants"]
+    return variants.get(effort, effort)
 
 
 def opencode_settings() -> dict[str, Any]:

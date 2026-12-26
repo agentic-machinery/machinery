@@ -113,6 +113,9 @@ from lu_machinery.config_layer.agent_defaults import (
     LiveDefault as _LiveDefault,
 )
 from lu_machinery.config_layer.agent_defaults import (
+    LiveMapping,
+)
+from lu_machinery.config_layer.agent_defaults import (
     agy_default_model as _agy_default_model,
 )
 from lu_machinery.review.model_catalog import load_model_catalog, retired_model_refusal
@@ -756,100 +759,22 @@ _MAX_INLINE_TOOL_RESULT_BYTES = 1_000_000
 # ABI if a future shared contract revision carries runner guard values.
 _AGY_PRINT_TIMEOUT = "120m"
 
-# Accepted ``agy --model`` values. Gemini pins were captured from ``agy models``;
-# Claude pins require separate driver qualification (#10420).
-# Callers may pass a slug (``gemini-3.8-flash-high``) or a legacy
-# display string (``Gemini 3.8 Flash (High)``); ``_normalize_model`` collapses
-# both to the same key. The adapter emits the slug form; admission does not
-# establish provider availability or qualification of the Claude pins.
-#
-# Historical note: earlier AGY builds wanted display labels (#2731 slug bug).
-# Older Flash, Claude thinking and GPT-OSS selections are refused by the catalog.
-_AGY_ARGON_SLUGS: tuple[str, ...] = (
-    "gemini-4-argon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-low",
-)
-# The catalog's Gemini 4 work routes (#586): wire id plus runtime ids, one per AGY selector.
-_AGY_CARBON_SLUGS: tuple[str, ...] = (
-    "gemini-4-carbon-high",
-    "gemini-4-carbon-medium",
-    "gemini-4-carbon-low",
-)
-_AGY_NEON_SLUGS: tuple[str, ...] = (
-    "gemini-4-neon-xhigh",
-    "gemini-4-neon-high",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-low",
-)
-_AGY_HYDROGEN_SLUGS: tuple[str, ...] = (
-    "gemini-4-hydrogen-xhigh",
-    "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-low",
-)
-_AGY_HELIUM_SLUGS: tuple[str, ...] = (
-    "gemini-helium-xhigh",
-    "gemini-helium-high",
-    "gemini-helium-medium",
-    "gemini-helium-low",
-)
-_AGY_GEMINI4_SLUGS: tuple[str, ...] = (
-    *_AGY_NEON_SLUGS,
-    # The catalog rejects new Carbon invocations. Keep its runtime identities.
-    *_AGY_CARBON_SLUGS,
-    *_AGY_HYDROGEN_SLUGS,
-    *_AGY_ARGON_SLUGS,
-)
-_AGY_GENERAL_MODEL_SLUGS: tuple[str, ...] = (
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
-    "gemini-3.1-pro-high",
-    "gemini-3.1-pro-low",
-    *_AGY_GEMINI4_SLUGS,
-    *_AGY_HELIUM_SLUGS,
-)
-# The catalog refuses new Sonnet invocations (#2643); keep runtime identity for stream
-# parsing, substitution detection and historical records, like _AGY_CARBON_SLUGS.
-_AGY_RETIRED_CLAUDE_SLUGS = frozenset({"claude-sonnet-5-5-high"})
-_AGY_MODEL_SLUGS: tuple[str, ...] = (
-    *_AGY_GENERAL_MODEL_SLUGS,
-    "claude-sonnet-5-5-high",
-    "claude-opus-5-5-high",
-)
-_AGY_CLAUDE_SLUGS = frozenset({"claude-sonnet-5-5-high", "claude-opus-5-5-high"})
 
-# Recognize legacy display labels for active selection or retired-model refusal.
-_AGY_MODEL_LEGACY_LABELS: tuple[str, ...] = (
-    "Gemini 3.8 Flash (High)",
-    "Gemini 3.8 Flash (Medium)",
-    "Gemini 3.8 Flash (Low)",
-    "Gemini 4 Argon (High)",
-    "Gemini 4 Argon (Medium)",
-    "Gemini 4 Argon (Low)",
-    "Gemini 3.7 Flash (High)",
-    "Gemini 3.7 Flash (Medium)",
-    "Gemini 3.7 Flash (Low)",
-    "Gemini 3.6 Flash (High)",
-    "Gemini 3.6 Flash (Medium)",
-    "Gemini 3.6 Flash (Low)",
-    "Gemini 3.5 Flash (High)",
-    "Gemini 3.5 Flash (Medium)",
-    "Gemini 3.5 Flash (Low)",
-    "Gemini 3.1 Pro (High)",
-    "Gemini 3.1 Pro (Low)",
-    # Legacy API model names map to their supported AGY model tier.
-    "gemini-3.1-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-3.0-flash-preview",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-2.0-flash",
-    "Claude Sonnet 4.6 (Thinking)",
-    "Claude Opus 4.6 (Thinking)",
-    "GPT-OSS 120B (Medium)",
-)
+def _selector_slugs(catalog: dict, family: str | None = None, *, retired_only: bool = False) -> Iterator[str]:
+    """Recognize AGY wire and runtime IDs, including historical records without a transport."""
+    for spec in catalog["models"].values():
+        if not spec.get("agy_selector") or (family is not None and spec["family"] != family):
+            continue
+        if retired_only and spec["lifecycle"] != "retired":
+            continue
+        wire = spec.get("routing_wire_ids", {}).get("agy")
+        if wire:
+            yield wire
+        yield from spec.get("runtime_model_ids", ())
+
+
+def _claude_model_slugs() -> frozenset[str]:
+    return frozenset(_selector_slugs(load_model_catalog(), "anthropic"))
 
 
 def _normalize_model(value: str) -> str:
@@ -859,43 +784,29 @@ def _normalize_model(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
 
-def _build_agy_model_map() -> dict[str, str]:
-    """normalized key → slug passed to ``agy --model``."""
-    out: dict[str, str] = {}
-    for slug in _AGY_MODEL_SLUGS:
+def _build_agy_model_map(catalog: dict | None = None) -> dict[str, str]:
+    """An explicit selector takes precedence over a legacy display alias."""
+    catalog = catalog or load_model_catalog()
+    agy = catalog["agy"]
+    out = {_normalize_model(label): slug for label, slug in agy["legacy_aliases"].items()}
+    for slug in _selector_slugs(catalog):
         out[_normalize_model(slug)] = slug
-    # Legacy labels that share a normalize key with a slug resolve automatically.
-    # Claude/GPT-OSS thinking labels normalize differently — map them explicitly.
-    legacy_to_slug = {
-        "Claude Sonnet 4.6 (Thinking)": "claude-sonnet-4-6",
-        "Claude Opus 4.6 (Thinking)": "claude-opus-4-6-thinking",
-        "GPT-OSS 120B (Medium)": "gpt-oss-120b-medium",
-        "gemini-3.1-pro-preview": "gemini-3.1-pro-high",
-        "gemini-3-flash-preview": "gemini-3.8-flash-high",
-        "gemini-3.0-flash-preview": "gemini-3.8-flash-high",
-        "gemini-3.6-flash": "gemini-3.6-flash-high",
-        "gemini-3.7-flash": "gemini-3.7-flash-high",
-        "gemini-2.0-flash": "gemini-3.8-flash-high",
-    }
-    for label in _AGY_MODEL_LEGACY_LABELS:
-        key = _normalize_model(label)
-        if key not in out:
-            out[key] = legacy_to_slug.get(label, label)
     return out
 
 
-# normalized identifier -> canonical ``agy --model`` slug
-_AGY_MODEL_BY_NORMALIZED: dict[str, str] = _build_agy_model_map()
+# The bridge imports this mapping once and keeps it across config reloads.
+_AGY_MODEL_BY_NORMALIZED = LiveMapping(_build_agy_model_map)
 
 
 def unknown_model_suggestion(model: str) -> str:
     """Return safe guidance for an unknown AGY model identifier."""
     if "pro" in model.casefold():
-        return "Gemini Pro is retired; use `--model gemini-4-hydrogen-medium`."
-    accepted_ids = ", ".join(f"`{slug}`" for slug in _AGY_GENERAL_MODEL_SLUGS if not retired_model_refusal(slug))
+        return f"Gemini Pro is retired; use `--model {_agy_default_model()}`."
+    catalog = load_model_catalog()
+    accepted_ids = ", ".join(
+        f"`{slug}`" for slug in _selector_slugs(catalog, "google") if not retired_model_refusal(slug, catalog)
+    )
     return f"Accepted AGY model ids: {accepted_ids}."
-
-
 
 
 class AgyRuntimeIdentity(dict):
@@ -1004,7 +915,7 @@ class AgyAdapter:
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
     # Read-only is refused off the review route; the lane probe only runs the version prefix.
     probe_mode: str = "workspace-write"
-    claude_model_slugs = _AGY_CLAUDE_SLUGS
+    claude_model_slugs = _LiveDefault(_claude_model_slugs)
 
     @staticmethod
     def resolve_runtime_identity_slug(model: str) -> str | None:
@@ -1013,8 +924,9 @@ class AgyAdapter:
         Recognizes retired AGY Claude slugs kept for historical records and
         substitution detection while keeping catalog-retired legacy models unknown.
         """
-        slug = _AGY_MODEL_BY_NORMALIZED.get(_normalize_model(model))
-        if slug in _AGY_RETIRED_CLAUDE_SLUGS:
+        catalog = load_model_catalog()
+        slug = _build_agy_model_map(catalog).get(_normalize_model(model))
+        if slug is not None and slug in _selector_slugs(catalog, "anthropic", retired_only=True):
             return slug
         try:
             return AgyAdapter.resolve_model_slug(model)
@@ -1032,13 +944,12 @@ class AgyAdapter:
             for model_id, spec in catalog["models"].items()
             for alias in (model_id, *spec.get("aliases", []))
         }
-        canonical = identities.get(normalized)
-        if canonical is None:
-            canonical = _AGY_MODEL_BY_NORMALIZED.get(normalized)
-        refusal = retired_model_refusal(canonical or model, catalog)
-        if refusal:
-            raise ValueError(refusal.replace(repr(canonical or model), repr(model), 1))
-        return _AGY_MODEL_BY_NORMALIZED.get(normalized)
+        slug = _build_agy_model_map(catalog).get(normalized)
+        canonical = identities.get(normalized, slug)
+        for candidate in dict.fromkeys((canonical or model, slug)):
+            if candidate and (refusal := retired_model_refusal(candidate, catalog)):
+                raise ValueError(refusal.replace(repr(candidate), repr(model), 1))
+        return slug
 
     @staticmethod
     def model_ids_match(left: str, right: str) -> bool:
@@ -1049,7 +960,7 @@ class AgyAdapter:
     def is_legacy_model_alias(model: str) -> bool:
         """Return whether an ID is listed as a supported legacy alias."""
         normalized = _normalize_model(model)
-        return any(_normalize_model(label) == normalized for label in _AGY_MODEL_LEGACY_LABELS)
+        return any(_normalize_model(label) == normalized for label in load_model_catalog()["agy"]["legacy_aliases"])
 
     def build_invocation(
         self,
@@ -1267,8 +1178,8 @@ class AgyAdapter:
                 ),
                 "entire_fleet": {
                     "requested_model": model or self.default_model,
-                    "actual_model": None if resolved_model in _AGY_CLAUDE_SLUGS else resolved_model or model or self.default_model,
-                    **({"actual_model_known": "false"} if resolved_model in _AGY_CLAUDE_SLUGS else {}),
+                    "actual_model": None if resolved_model in self.claude_model_slugs else resolved_model or model or self.default_model,
+                    **({"actual_model_known": "false"} if resolved_model in self.claude_model_slugs else {}),
                 },
             },
             host_harness="agy",
@@ -2401,9 +2312,10 @@ def _stream_result(
     expected_model = plan.cmd[plan.cmd.index("--model") + 1] if plan and "--model" in plan.cmd else None
     # Recorded identities remain recognizable after catalog retirement. New
     # invocations still pass resolve_model_slug's admission check.
-    expected = _AGY_MODEL_BY_NORMALIZED.get(_normalize_model(expected_model)) if expected_model is not None else None
-    claude_identity = expected in _AGY_CLAUDE_SLUGS
-    gemini_identity = expected in _AGY_GEMINI4_SLUGS or expected in _AGY_HELIUM_SLUGS
+    catalog = load_model_catalog()
+    expected = _build_agy_model_map(catalog).get(_normalize_model(expected_model)) if expected_model is not None else None
+    claude_identity = expected is not None and expected in _selector_slugs(catalog, "anthropic")
+    gemini_identity = expected is not None and expected in _selector_slugs(catalog, "google")
     check_identity = claude_identity or gemini_identity
     identity_seen = False
     init_seen = False
