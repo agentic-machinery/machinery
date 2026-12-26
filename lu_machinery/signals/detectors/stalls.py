@@ -179,6 +179,24 @@ _READ_ERRORS = (
     OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError, sqlite3.Error,
 )
 
+# Placed workers can also ask with a "question:" message. An expired or failed delivery was never read.
+_QUESTION_CANDIDATES = """
+    FROM authority_deliveries AS d JOIN comms_messages AS m ON m.message_id = d.message_id
+    WHERE d.created_at >= ? AND m.kind IN ('question', 'message', 'request')
+      AND (d.state <> 'acknowledged' OR m.kind = 'question' OR ltrim(m.body_inline) LIKE 'question:%')
+"""
+# One bound list keeps interleaved deliveries together even with more senders than SQLite variables.
+# A coordinator's session answers as "<seat>-<session id>".
+_NO_REPLY = """
+    AND m.sender IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (
+        SELECT 1 FROM authority_deliveries AS a JOIN comms_messages AS r ON r.message_id = a.message_id
+        WHERE a.recipient = m.sender AND a.created_at >= d.created_at
+          AND (r.in_reply_to = m.message_id OR r.sender = d.recipient
+               OR substr(r.sender, 1, length(d.recipient) + 1) = d.recipient || '-')
+    )
+"""
+
 
 def detect_unanswered_questions(
     spec: SignalSpec, *, now: datetime, thresholds: Mapping[str, Any] | None = None,
@@ -192,34 +210,31 @@ def detect_unanswered_questions(
     _ = thresholds
     try:
         tasks = tasks_dir or default_tasks_dir()
-        # Workers ask with these three kinds. Reports and status lines need no answer. A read-only or placed worker's
-        # question is stored as a message that starts with "question:". A delivery that expired or failed was not read.
-        # A coordinator's session answers as "<seat>-<session id>".
         since = (now - timedelta(days=MAX_AGE_DAYS)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         with contextlib.closing(open_readonly(database or default_plane_root() / "comms.sqlite3")) as conn:
+            conn.execute("BEGIN")  # Both reads must see the same deliveries and replies.
+            records: dict[str, Mapping[str, Any] | Exception] = {}
+            for (sender,) in conn.execute("SELECT DISTINCT m.sender " + _QUESTION_CANDIDATES, (since,)):
+                try:
+                    record = _record(tasks, sender)
+                    if record is None or record.get("status") not in ACTIVE_TASK_STATUSES:
+                        continue  # Nobody is waiting for this answer any more.
+                    records[sender] = record
+                except _READ_ERRORS as exc:
+                    records[sender] = exc  # An answered question must not make the source unknown.
+
             rows = conn.execute(
-                """
-                SELECT m.message_id, m.sender, d.recipient
-                FROM authority_deliveries AS d JOIN comms_messages AS m ON m.message_id = d.message_id
-                WHERE d.created_at >= ? AND m.kind IN ('question', 'message', 'request')
-                  AND (d.state <> 'acknowledged' OR m.kind = 'question' OR ltrim(m.body_inline) LIKE 'question:%')
-                  AND NOT EXISTS (
-                    SELECT 1 FROM authority_deliveries AS a JOIN comms_messages AS r ON r.message_id = a.message_id
-                    WHERE a.recipient = m.sender AND a.created_at >= d.created_at
-                      AND (r.in_reply_to = m.message_id OR r.sender = d.recipient
-                           OR substr(r.sender, 1, length(d.recipient) + 1) = d.recipient || '-')
-                  )
-                """,
-                (since,),
+                "SELECT m.message_id, m.sender, d.recipient " + _QUESTION_CANDIDATES + _NO_REPLY,
+                (since, json.dumps(list(records))),
             ).fetchall()
         lanes = _lanes()
         readings = []
         for message_id, sender, recipient in rows:
-            record = _record(tasks, sender)
-            if record is None or record.get("status") not in ACTIVE_TASK_STATUSES:
-                continue  # Nobody is waiting for this answer any more.
+            asker = records[sender]
+            if isinstance(asker, Exception):
+                return _unreadable(spec, now, asker)
             # The seat that was asked answers first, then the asker's own coordinator.
-            people = _people(tasks, record, lanes)
+            people = _people(tasks, asker, lanes)
             asked = _seat(tasks, recipient, lanes)
             if asked and asked != people.get("owner"):
                 people = {"owner": asked, **({"deputy": people["owner"]} if "owner" in people else {})}

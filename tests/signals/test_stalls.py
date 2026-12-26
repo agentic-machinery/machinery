@@ -334,6 +334,52 @@ def test_questions_count_until_the_asked_seat_answers(tasks: Path, tmp_path: Pat
     assert missing.source_unknown
 
 
+def test_reply_search_skips_inactive_inboxes_without_hiding_record_errors(
+    tasks: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: searching every ended worker's inbox exhausts the alarm's time budget."""
+    _write_record(tasks, "ended", status="done")
+    _write_record(tasks, "live", status="running")
+    (tasks / "damaged.json").write_text("{", encoding="utf-8")
+    database = tmp_path / "comms.sqlite3"
+    with closing(sqlite3.connect(database)) as conn, conn:
+        # Observe actual reads of reply links, a column used only by the inbox search.
+        conn.executescript("""
+            CREATE TABLE messages (message_id PRIMARY KEY, sender, kind, reply);
+            CREATE VIEW comms_messages AS
+                SELECT message_id, sender, kind, '' AS body_inline, probe(reply) AS in_reply_to FROM messages;
+            CREATE TABLE authority_deliveries (message_id, recipient, state, created_at);
+            CREATE INDEX inbox ON authority_deliveries(recipient);
+        """)
+        for sender in ("live", "ended", "missing", "damaged"):
+            conn.execute("INSERT INTO messages VALUES (?, ?, 'question', NULL)", (sender, sender))
+            conn.execute("INSERT INTO messages VALUES (?, 'other', 'status', ?)", (f"reply-{sender}", sender))
+            conn.executemany(
+                "INSERT INTO authority_deliveries VALUES (?, ?, 'queued', '2026-12-22T11:00:00Z')",
+                [(sender, "claude-cto"), (f"reply-{sender}", sender)],
+            )
+
+    probes: list[str] = []
+    open_database = stalls.open_readonly
+
+    def observe(path: Path) -> sqlite3.Connection:
+        conn = open_database(path)
+        conn.create_function("probe", 1, lambda reply: probes.append(reply) or reply)
+        return conn
+
+    monkeypatch.setattr(stalls, "open_readonly", observe)
+    spec = _spec("worker-question-unanswered")
+    answered = stalls.detect_unanswered_questions(spec, now=T0, tasks_dir=tasks, database=database)
+    assert answered.readings[0].status is ReadingStatus.CLEAR
+    assert sorted(probes) == ["damaged", "live"]
+
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("DELETE FROM authority_deliveries WHERE recipient = 'damaged'")
+    unanswered = stalls.detect_unanswered_questions(spec, now=T0, tasks_dir=tasks, database=database)
+    assert unanswered.source_unknown
+    assert unanswered.readings[0].evidence_ref == "error:JSONDecodeError"
+
+
 def _pr(number: int, **fields: Any) -> dict[str, Any]:
     ci, review = fields.pop("ci", "SUCCESS"), fields.pop("review", "SUCCESS")
     node = {
