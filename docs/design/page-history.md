@@ -25,6 +25,11 @@ A checked step keeps the time of the approval that the page's reading record lin
 the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
 recordings it names (`sound_sha256`).
 
+Checks of the current text need no order among themselves, so a repeated check makes no other proof void. They
+come after the steps that lead to this text and before the publication. The reader's own answers show which text
+a proof belongs to; without them the strict order of the workflow applies. This is the publisher's rule
+(`_proofs_of_current_text` in `scripts/review/teacher_read.py` of the content repository).
+
 ## Rules of the page
 
 - An unknown value shows its reason. A reason code without plain words shows the text of the record.

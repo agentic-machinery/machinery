@@ -1850,6 +1850,24 @@ def _receipt_time(value: object) -> datetime | None:
     return None
 
 
+def _read_texts(record: Mapping[str, Any]) -> frozenset[str]:
+    """The fingerprint of every page text the reader answered for. Empty when the last one is not the record's text."""
+    current = _fingerprint(record.get("fingerprint"))
+    before = record.get("before_fingerprint")
+    texts = []
+    try:
+        for line in str(record.get("response") or "").split("\n"):
+            if line.strip():
+                texts.append(_fingerprint(json_depth.loads(line, max_depth=_MAX_JSON_DEPTH)["fingerprint"]))
+    except (ValueError, TypeError, KeyError):
+        return frozenset()
+    if before is not None:
+        texts.insert(0, _fingerprint(before))
+    if current is None or not texts or None in texts or texts[-1] != current:
+        return frozenset()
+    return frozenset(text for text in texts if text is not None)
+
+
 def _evaluate_teacher_read(
     repo_root: Path,
     proof_cfg: Mapping[str, Any],
@@ -1959,6 +1977,8 @@ def _evaluate_teacher_read(
         "recorded_at": data.get("recorded_at"),
         "step_timestamps": data.get("step_timestamps", {}),
         "verdict_links": data.get("verdicts"),
+        "read_texts": _read_texts(data),
+        "sound_digest": _normalize_digest(data.get("sound_sha256")),
         "page_fingerprint": _fingerprint(fp) if data.get("page") == public_page else None,
         "owner_question": data.get("owner_question") is True or (
             isinstance(data.get("about_plan"), list) and any(isinstance(v, str) and v.strip() for v in data["about_plan"])
@@ -2956,6 +2976,30 @@ def _first_approval(ev: Mapping[str, Any], sid: str, teachers: Sequence[Mapping[
     return None
 
 
+def _proofs_of_current_text(
+    steps: Sequence[Mapping[str, Any]], evaluations: Sequence[Mapping[str, Any]], teachers: Sequence[Mapping[str, Any]],
+) -> frozenset[str]:
+    """The steps whose proof belongs to the current text and recordings. Among themselves they need no order.
+
+    The rule of the publisher (_proofs_of_current_text in learn-ukrainian's teacher_read.py), with its step names:
+    a check repeated for the same text cannot make another proof of that text void. Without readable answers of the
+    reader the strict order stays.
+    """
+    current = {ev.get("page_fingerprint") for ev in teachers}
+    if len(current) != 1 or None in current or not all(ev["read_texts"] for ev in teachers):
+        return frozenset()
+    proofs = {"teacher_reread", "final_read"}
+    if all(ev["read_texts"] == current for ev in teachers):
+        proofs |= {"teacher_read", "ukrainian_check", "teacher_repairs"}
+    recordings = {ev["sound_digest"] for ev in teachers}
+    for step, ev in zip(steps, evaluations, strict=True):
+        pkind, digest = step["proof"]["kind"], ev.get("sound_digest")
+        if (ev.get("page_fingerprint") in current if pkind == "owner_read"
+                else pkind != "teacher_read" and digest is not None and {digest} == recordings):
+            proofs.add(step["id"])
+    return frozenset(proofs & {step["id"] for step in steps})
+
+
 def _bind_receipts(
     steps: list[dict[str, Any]], evaluations: list[dict[str, Any]], *, slug: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2980,11 +3024,13 @@ def _bind_receipts(
     results = []
     times: dict[str, datetime | None] = {}
     publication = {n for s in steps if s["proof"]["kind"] == "live_check" for n in s["needs"]}
-    sound_digests = {ev["sound_digest"] for ev in evaluations if ev.get("sound_digest")}
     sounds = {
         s["id"] for s in steps if s["proof"]["kind"] == "a1_sound"
         or (s["proof"]["kind"] == "a1_receipt" and s["proof"].get("section") == "sound")
     }
+    sound_digests = {ev.get("sound_digest") for step, ev in zip(steps, evaluations, strict=True) if step["id"] in sounds}
+    current_text = _proofs_of_current_text(steps, evaluations, teachers)
+    before_proofs = {n for s in steps if s["id"] in current_text for n in s["needs"]} - current_text
     for step, ev in zip(steps, evaluations, strict=True):
         sid = step["id"]
         pkind = step["proof"]["kind"]
@@ -3038,8 +3084,9 @@ def _bind_receipts(
                       explanation="The recorded times cannot establish the order of the required steps.")
         elif moment is not None and any(
             (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
+            and not {sid, n} <= current_text
             and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
-            for n in needs
+            for n in {*needs, *(current_text if sid in publication else before_proofs if sid in current_text - sounds else ())}
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
                       explanation="The check did not follow its required earlier step.")
