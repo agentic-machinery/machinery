@@ -1027,13 +1027,13 @@ def tree_facts(
         mounts = mount_points()
         if mounts is None:
             return 0, 0, 0, "mount_probe_unknown"
-        root_stat = path.lstat()
-        device = root_stat.st_dev
+        owner = os.geteuid()
+        device = path.lstat().st_dev
         seen = set()
-        pending = [path]
+        pending = [str(path)]  # names, not Path objects: a scratch tree can hold 100,000 files
         while pending:
             node = pending.pop()
-            info = node.lstat()
+            info = os.lstat(node)
             newest = max(newest, info.st_mtime)
             changed = max(changed, info.st_ctime) if run_contents else max(changed, info.st_mtime, info.st_ctime)
             identity = info.st_dev, info.st_ino
@@ -1053,21 +1053,21 @@ def tree_facts(
                 dead = task_scratch and stat.S_ISFIFO(info.st_mode)
                 if stat.S_ISSOCK(info.st_mode):
                     listeners = listening_socket_paths() if listeners is None else listeners
-                    if listeners and socket_node_listening(node, listeners):
+                    if listeners and socket_node_listening(Path(node), listeners):
                         reason = reason or "live_socket"
                     elif task_scratch:
-                        dead = socket_unbound(node)
+                        dead = socket_unbound(Path(node))
                 if not dead:
                     reason = reason or "special_file"
-            if info.st_uid != os.geteuid():
+            if info.st_uid != owner:
                 reason = reason or "foreign_tree_owner"
-            if not allow_scratch_artifacts and node.name == ".git":
+            if not allow_scratch_artifacts and node.rpartition("/")[2] == ".git":
                 reason = reason or "git_metadata"
-            if info.st_dev != device or str(node) in mounts:
+            if info.st_dev != device or node in mounts:
                 reason = reason or "mount_point"
                 continue
             if stat.S_ISDIR(info.st_mode):
-                pending.extend(node.iterdir())
+                pending.extend([f"{node}/{name}" for name in os.listdir(node)])
     except OSError:
         return allocated, newest, changed, "tree_unknown"
     return allocated, newest, changed, reason
