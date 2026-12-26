@@ -56,7 +56,12 @@ from typing import Any
 from lu_machinery.agent_runtime.model_pause import normalize_role
 from lu_machinery.guardrails.delegate_ownership import TERMINAL_TASK_STATUSES
 from lu_machinery.opsec.prepublish import normalize_repository
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, repository_identity, same_repository
+from lu_machinery.orchestration.fleet_repos import (
+    FleetRepoError,
+    clear_repository_cache,
+    repository_identity,
+    same_repository,
+)
 from lu_machinery.orchestration.integration_sweep import (
     MARKER_PREFIX,
     REJECTED,
@@ -143,9 +148,17 @@ def _record_task_id(record: Mapping[str, Any], fallback: str) -> str:
     return recorded if type(recorded) is str and REVIEW_TASK_ID.fullmatch(recorded) and ".." not in recorded else fallback
 
 
-def _repository_key(value: object) -> int | str | None:
+def _repository_key(value: object, keys: dict[str, int | str | None] | None = None) -> int | str | None:
     if type(value) is not str:
         return None
+    if keys is None:
+        return _resolve_repository_key(value)
+    if value not in keys:
+        keys[value] = _resolve_repository_key(value)
+    return keys[value]
+
+
+def _resolve_repository_key(value: str) -> int | str | None:
     # The dispatcher stores an absolute origin for file transport. Paths compare verbatim.
     if value.isprintable() and Path(value).is_absolute():
         return value
@@ -161,7 +174,10 @@ def _repository_key(value: object) -> int | str | None:
     return hosted if hosted != "unknown" else None
 
 
-def _require_record_shape(task_id: str, record: Mapping[str, Any], *, reply: str | None = None) -> None:
+def _require_record_shape(
+    task_id: str, record: Mapping[str, Any], *, reply: str | None = None,
+    keys: dict[str, int | str | None] | None = None,
+) -> None:
     """Check the ledger's wire types before interpreting any review evidence."""
     if type(task_id) is not str or not REVIEW_TASK_ID.fullmatch(task_id) or ".." in task_id:
         name = _record_task_id(record, "<unknown>")
@@ -179,7 +195,7 @@ def _require_record_shape(task_id: str, record: Mapping[str, Any], *, reply: str
     status = record.get("status")
     if "status" in record and (type(status) is not str or not status.strip()):
         raise invalid("status", "a non-empty string")
-    if "repository" in record and _repository_key(record["repository"]) is None:
+    if "repository" in record and _repository_key(record["repository"], keys) is None:
         raise invalid("repository", "a hosted repository name or an absolute file origin")
 
     for field in (
@@ -396,7 +412,11 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
         for path in (*sorted((task_root / ARCHIVE_DIR_NAME).glob("*.json")), *sorted(task_root.glob("*.json")))
         if not _is_dispatcher_sidecar(path)
     ]
-    target_repository = _repository_key(repository)
+    # The fleet catalog is cached by path. Pick up edits between scans, then resolve
+    # each spelling once for both selection and validation in this scan.
+    clear_repository_cache()
+    keys: dict[str, int | str | None] = {}
+    target_repository = _repository_key(repository, keys)
     records = []
     copies: list[tuple[str, str]] = []
     try:
@@ -426,10 +446,10 @@ def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dic
                 continue
             if "repository" not in record:
                 continue
-            if _repository_key(record["repository"]) not in (target_repository, None):
+            if _repository_key(record["repository"], keys) not in (target_repository, None):
                 continue
             # An invalid repository or role cannot establish that this is another repository's work or a non-review.
-            _require_record_shape(_record_task_id(record, path.stem), record)
+            _require_record_shape(_record_task_id(record, path.stem), record, keys=keys)
             if _is_review_task(record):
                 records.append((path, record))
     finally:
@@ -459,8 +479,9 @@ def lineage_runs(
             if records is None:
                 records = _review_records(task_root, repository=repository)
             else:
+                keys: dict[str, int | str | None] = {}
                 for path, record in records:
-                    _require_record_shape(_record_task_id(record, path.stem), record)
+                    _require_record_shape(_record_task_id(record, path.stem), record, keys=keys)
             created_at = None
             if pr_view is None and number is not None and branch and any(
                 record.get("pr") is None and branch in _review_branches(record) and record.get("started_at")

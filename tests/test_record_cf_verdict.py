@@ -5984,6 +5984,8 @@ _BAKED = ("org/repos", "neworg/repos")
 
 def _transferred(monkeypatch, active):
     """Make the fleet registry one transferred row whose host selector chooses *active*."""
+    from functools import cache
+
     from lu_machinery.common import git_credentials
     from lu_machinery.orchestration import fleet_repos
 
@@ -5991,7 +5993,7 @@ def _transferred(monkeypatch, active):
         "case", "org/repos", "repo", "public-labs", default=True,
         repository_id=4242, visibility="public", alternate_github="neworg/repos",
     )
-    monkeypatch.setattr(fleet_repos, "_repository_catalog", lambda _path: {"case": row})
+    monkeypatch.setattr(fleet_repos, "_repository_catalog", cache(lambda _path: {"case": row}))
     monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda path=None: {"case": row})
     monkeypatch.setattr(recorder, "load_fleet_repos", lambda: {"case": row})
     monkeypatch.setattr(
