@@ -47,14 +47,6 @@ const {
   accountPanel, renderPaceTable, fetchJson, replaceHtmlPreservingFocus,
 } = Machinery;
 
-const UNIFIED_VERDICT_META = {
-  ok: {label: "Ok", cls: "ok"},
-  too_fast: {label: "Too fast", cls: "warn"},
-  too_slow: {label: "Too slow", cls: "warn"},
-  used_up: {label: "Used up", cls: "bad"},
-  unknown: {label: "Unknown", cls: "muted"},
-};
-
 function labelAccount(value) {
   return typeof poolDisplayLabel === "function" ? poolDisplayLabel(value) : value;
 }
@@ -187,10 +179,8 @@ function renderLimitRow(item, receivedAt) {
   const src = item.reading_source === "provider" ? "Provider · " : item.reading_source === "estimate" ? "Estimate · " : "";
   const ageS = typeof item.reading_age_s === "number" && Number.isFinite(item.reading_age_s) ? item.reading_age_s : null;
   const ageAttrs = ageS !== null ? ` data-limit-age="${ageS}" data-limit-received="${receivedAt}" data-limit-cat="${escapeHtml(item.category || "")}"` : "";
-  const verdictMeta = Object.hasOwn(UNIFIED_VERDICT_META, item.verdict) ? UNIFIED_VERDICT_META[item.verdict] : null;
-  const verdictTag = verdictMeta ? `<span class="limit-kind ${verdictMeta.cls}">${escapeHtml(verdictMeta.label)}</span>` : "";
   return `<li class="limit-row ${rowCls}">`
-    + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(account)}</span><span class="limit-kind">${escapeHtml(kind)}</span>${verdictTag}</div>`
+    + `<div class="limit-row-head"><span class="limit-name">${escapeHtml(account)}</span><span class="limit-kind">${escapeHtml(kind)}</span></div>`
     + `<div class="limit-facts"><span class="limit-forecast ${forecastCls}">${forecastHtml}</span>`
     + `<span class="limit-routing ${routing.cls}">${escapeHtml(routing.text)}</span></div>`
     + `<span class="limit-meta">${escapeHtml(src)}<span${ageAttrs}>${escapeHtml(ageS !== null ? plainAge(ageS) : "reading age unknown")}</span></span></li>`;

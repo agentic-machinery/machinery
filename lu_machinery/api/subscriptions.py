@@ -963,6 +963,33 @@ def forecast_text(forecast: Mapping[str, Any]) -> str:
                               "at the plan's deadline" if forecast.get("ends_with") == "plan" else "at the reset")
 
 
+def account_word(
+    verdict: str, *, used_pct: float | None, left_at_end_pct: float | None, short_s: float | None,
+    back_at: datetime | None, now: datetime,
+) -> tuple[str, str]:
+    """The kind and the words of one row of the account table, from the numbers that the row shows.
+
+    Only the pages read them. Routing reads ``verdict``, which calls an account ``ok`` that loses up to
+    ``TOO_SLOW_EXPIRE_PCT`` at its reset, or that has almost nothing left and its reset near.
+    """
+    empty = verdict == "used_up" or (used_pct is not None and used_pct > pool_pace.EXHAUSTED_USED_PCT)
+    if back_at is not None and back_at <= now:  # the meter does not show the new week yet
+        due = f"reset due since {back_at:%H:%M} UTC"
+        return ("used_up", f"used up, {due}") if empty else ("unknown", due)
+    if verdict == "unknown":
+        return "unknown", "unknown"
+    if empty:
+        if back_at is None:
+            return "used_up", "used up"
+        same_day = back_at.astimezone(UTC).date() == now.astimezone(UTC).date()
+        return "used_up", f"used up, back at {f'{back_at:%H:%M} UTC' if same_day else _day_and_time(back_at)}"
+    if verdict == "too_fast":
+        return "too_fast", "empty too early" if short_s is None else f"empty {_rough_span(short_s)} too early"
+    if left_at_end_pct is not None and left_at_end_pct > ON_PACE_BAND_PCT:
+        return "too_slow", f"about {left_at_end_pct:.0f} % will be left"
+    return "ok", "on plan"
+
+
 def _headroom(status: str, reason: str, leftover: int | None = None, resets: float | None = None,
               **measured: Any) -> dict[str, Any]:
     result = {"status": status, "reason": reason, "projected_left_pct": leftover, "resets_in_s": resets,
@@ -1621,6 +1648,13 @@ def _plan_day(value: object) -> datetime | None:
         return None
 
 
+def free_reset_passed(expires: object, now: datetime) -> bool:
+    """Whether a free reset can no longer be used. A bare day counts to its end; without a readable date it has not passed."""
+    day = _plan_day(expires)
+    end = day + timedelta(days=1) if day is not None else _moment(expires)  # not-a-parameter: the end of that day
+    return end is not None and end <= now
+
+
 def _month_back(moment: datetime, day: int) -> datetime | None:
     """``moment`` one month earlier on the recurrence's ``day``, clamped to that month's end."""
     year, month = (moment.year, moment.month - 1) if moment.month > 1 else (moment.year - 1, 12)
@@ -2127,6 +2161,16 @@ def pool_statuses(
     statuses = {pool: pool_status(_dict(rows.get(account)), pool=pool, plans=plans, now=now, model=models.get(pool),
                                   readings=readings, thresholds=thresholds)
                 for account, pool in pool_ids.items()}
+    _judge_pools(statuses, now)
+    return statuses
+
+
+# How long an announced reset that has not come yet still counts.
+ANNOUNCED_RESET_GRACE = timedelta(hours=5)  # not-a-parameter: owner rule (#2982)
+
+
+def _judge_pools(statuses: dict[str, dict[str, Any]], now: datetime) -> None:
+    """Write the one verdict (:func:`pool_pace.account_verdict`) into every pool's status."""
     fallbacks = pool_pace.fallback_siblings(statuses, now)
     for pool, state in statuses.items():
         has_fb = fallbacks.get(pool, False)
@@ -2158,7 +2202,62 @@ def pool_statuses(
             full_speed=v["full_speed"],
             required_burn_weekly_pct_per_hour=v["required_burn_pct_per_hour"],
         )
-    return statuses
+
+
+def announced_codex_reset(batch_state: Path, now: datetime) -> datetime | None:
+    """The reset that Codex announced for all its accounts (``cto/codex-reset.json``, written by the CTO seat).
+
+    It counts from ``seen_at`` until five hours after ``scheduled_for``. A missing or damaged file is no announcement.
+    """
+    try:
+        raw = _dict(json_depth.loads((batch_state / "cto" / "codex-reset.json").read_text(encoding="utf-8"), max_depth=8))  # not-a-parameter: one flat object
+    except (OSError, ValueError, RecursionError):
+        return None
+    scheduled, seen = _moment(raw.get("scheduled_for")), _moment(raw.get("seen_at"))
+    if scheduled is None or seen is None or not seen <= now < scheduled + ANNOUNCED_RESET_GRACE:
+        return None
+    return scheduled
+
+
+def with_announced_reset(
+    states: Mapping[str, Mapping[str, Any]], snapshot: Mapping[str, Any], end: datetime | None,
+    *, config: Mapping[str, Any] | None, now: datetime,
+) -> dict[str, dict[str, Any]]:
+    """The pools' statuses for the pages, with the week of the Codex pools ending at the announced reset (``end``).
+
+    The announced moment takes the place of the meter's later reset in the forecast, the even line and the verdict.
+    Only pages call this: account choice and routing keep the statuses of :func:`pool_statuses`.
+    """
+    shown = {pool: dict(state) for pool, state in states.items()}
+    if end is None:
+        return shown
+    rows = {row.get("account"): row for provider in snapshot.get("providers") or [] for row in provider.get("accounts") or []}
+    accounts = {pool: account for account, pool in active_pool_ids().items()}
+    for pool, state in shown.items():
+        reset, began = _moment(state.get("weekly_resets_at")), _moment(state.get("window_started_at"))
+        if not pool.startswith("codex:") or reset is None or not max(now, end) < reset:
+            continue
+        if began is not None and began > end - timedelta(hours=1):  # not-a-parameter: the announced reset has happened
+            continue
+        state["announced_reset_at"] = _iso(end)
+        row = _dict(rows.get(accounts.get(pool)))
+        burn = _number(_dict(state.get("unspent_headroom")).get("burn_pct_per_hour")) if end > now else None
+        forecast = _forecast(_dict(row.get("reading")), _dict(row.get("weekly")), burn, end,
+                             _headroom_thresholds((config or {}).get("unspent_headroom")), now)
+        if end <= now:  # the week is over and the new one is not on the meter: no pace until then
+            if forecast["reason"] == "recent_use_unknown":
+                forecast = _headroom("unknown", "reset_passed", resets=(end - now).total_seconds())
+            state.update(target_used_pct=None, required_burn_pct_per_hour=None, unspent_headroom=forecast)
+            continue
+        # After an early reset the level at which this window began is not in the status: no even line then.
+        start = None if state.get("window_start_source") == "early_reset" else began
+        state.update(
+            drain_deadline_at=_iso(end), target_at=_iso(end), target_source="plan",
+            target_used_pct=round(100.0 * ((now - start) / (end - start)), 1) if start is not None and start < now else None,
+            unspent_headroom=public_forecast({**forecast, "ends_with": "reset"}),
+        )
+    _judge_pools(shown, now)
+    return shown
 
 
 class PoolPaceCollector:

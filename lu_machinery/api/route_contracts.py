@@ -720,6 +720,24 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="page-life-detail.v1",
     ),
     RouteContract(
+        "/api/state/page-live/v1/{kind}/{slug}",
+        "exact",
+        "http",
+        "One content page as it is now: the public page and each version of it in an open pull request, with steps "
+        "counted by the same rules, the time of the last change and of this look, and the state of each source.",
+        "Content files, task records, public telemetry, the page's permanent record and Fleet Comms, collected for this "
+        "page when one of them moved. Open pull requests come from a background GitHub read; the request never waits for it.",
+        "Local-only (shared body-read guard), Cache-Control: no-store. ?known=<revision> answers without the page when "
+        "nothing changed. GitHub is read every 30 s while somebody looks, with conditional requests and an hourly budget. "
+        "Returns 404 when the page is absent and 503 when our files cannot be read.",
+        ("pages.html", "operators", "agents"),
+        "Shows a change of state within 10 s, and a change on GitHub within 60 s.",
+        "low; a late or unreachable source is named with its age",
+        "keep beside the stored detail, which covers every page",
+        locality="mixed",
+        response_schema_version="page-life-live.v1",
+    ),
+    RouteContract(
         "/api/state/page-requests/v1/{kind}/{slug}",
         "exact",
         "http",
@@ -1282,9 +1300,10 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "How each page was made: every lesson, life and history lesson with its planned steps beside what really happened, "
         "the difference, the proof and what comes next. Pages that wait for something come first; ?page={kind}/{slug} is "
         "the address of one page, ?view=steps lists the steps and ?view=plan compares the plan, the files and the public site.",
-        "GET /api/state/pages/v1 and GET /api/state/page/v1/{kind}/{slug}. "
+        "GET /api/state/pages/v1, GET /api/state/page-live/v1/{kind}/{slug} and GET /api/state/page/v1/{kind}/{slug}. "
         "GET and POST /api/state/page-requests/v1/{kind}/{slug}.",
-        "Asks again when the answer is older than the 180-second collection (420-second stale bound); a failed call keeps "
+        "The list asks again when its answer is older than the 180-second collection (420-second stale bound). An open "
+        "page asks every 5 seconds while it is visible, and names a late source with its age; a failed call keeps "
         "the last answer and says so, and an unknown value shows its reason.",
         ("humans", "operators"),
         "Shows requests alongside the proof of work. Only the coordinator can start work.",

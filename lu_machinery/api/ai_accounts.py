@@ -495,7 +495,7 @@ def _weekly_limit(
         item["required_burn_pct_per_hour"] = pstate.get("required_burn_weekly_pct_per_hour")
         item["held_by_line"] = pstate.get("held_by_line")
         item["full_speed"] = pstate.get("full_speed")
-    resets_at = subscriptions._moment(weekly.get("resets_at"))
+    resets_at = subscriptions._moment(pstate.get("announced_reset_at") or weekly.get("resets_at"))
     fresh_ok = reading.get("status") == "fresh" and weekly.get("status") == "ok"
     used = subscriptions._window_used_pct(weekly) if fresh_ok else None
     if used is not None:
@@ -783,6 +783,10 @@ async def ai_accounts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     credit_models = fresh_config["credit_pools"] if fresh_config is not None else local["credit_models"]
     pool_states = subscriptions.pool_statuses(
         fresh_snapshot, config=fresh_config, now=now, readings=subscriptions.READINGS,
+    )
+    pool_states = subscriptions.with_announced_reset(
+        pool_states, fresh_snapshot, subscriptions.announced_codex_reset(ctx.roots.batch_state_dir, now),
+        config=fresh_config, now=now,
     )
     credit_statuses = dict(local["credits"])
     for pool, model in credit_models.items():

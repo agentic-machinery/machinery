@@ -578,7 +578,9 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/fleet/messages",
         },
         "pull-requests.html": {"/api/git/pull-requests"},
-        "pages.html": {"/api/state/pages/v1", "/api/state/page/v1", "/api/state/page-requests/v1"},
+        "pages.html": {
+            "/api/state/pages/v1", "/api/state/page/v1", "/api/state/page-live/v1", "/api/state/page-requests/v1",
+        },
         "prompts.html": {"/api/state/prompts/v1"},
         "routing.html": {"/api/runtime/routing"},
         "model-stats.html": {"/api/fleet/model-stats"},
