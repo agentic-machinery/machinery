@@ -7241,18 +7241,23 @@ def test_shortened_long_verify_words_reply_recovers_safe_offloaded_output_and_fa
         assert res_bad.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded", case_name
         assert res_bad.dropped_claims[0]["truncated_events"][0]["reason"] == expected_subreason, case_name
 
-    # End-to-end recorder refuses out-of-bounds offloaded file with the distinct diagnostic code.
+    # End-to-end recorder refuses out-of-bounds offloaded file AND reviewer-writable <task-id>.artifacts (#3003 F1).
     tasks_fail, comments_fail, calls_fail = setup_record(monkeypatch, tmp_path / "rec-fail")
     (tasks_fail / "logs").mkdir(exist_ok=True)
-    (tasks_fail / "logs" / "review-one.stdout.log").write_text(
-        agy_step(agy_preview(outside_secret.as_uri())), encoding="utf-8",
-    )
-    write_task(tasks_fail, reply=reply_ok, review_profile="ukrainian", sources_mcp_call_count=1)
-    with pytest.raises(recorder.RecordError, match="captured_output_truncated_or_offloaded"):
-        recorder.record("review-one", pr_number=42, task_root=tasks_fail, lock_root=tmp_path / "locks-fail")
-    assert comments_fail == [] and calls_fail == {"posts": 0, "statuses": 0}
+    artifacts_dir = tasks_fail / "review-one.artifacts"
+    artifacts_dir.mkdir(parents=True)
+    forged_artifact = artifacts_dir / "forged-sources.json"
+    forged_artifact.write_text(full_mcp_json, encoding="utf-8")
+    for bad_uri in (outside_secret.as_uri(), forged_artifact.as_uri()):
+        (tasks_fail / "logs" / "review-one.stdout.log").write_text(agy_step(agy_preview(bad_uri)), encoding="utf-8")
+        write_task(tasks_fail, reply=reply_ok, review_profile="ukrainian", sources_mcp_call_count=1)
+        with pytest.raises(recorder.RecordError, match="captured_output_truncated_or_offloaded") as refused_fail:
+            recorder.record("review-one", pr_number=42, task_root=tasks_fail, lock_root=tmp_path / "locks-fail")
+        assert "offloaded_outside_allowed_roots" in str(refused_fail.value)
+        assert comments_fail == [] and calls_fail == {"posts": 0, "statuses": 0}
 
-    # 5. A truncated verify_words call alongside a clean verify_words call still fails closed (cannot hide a miss).
+    # F2: retained .tool-results.json carrying a truncated export body when AGY omits inline output fails closed
+    # both alone and alongside a clean verify_words call at another step.
     clean_small = agy_step(
         json.dumps({
             "content": [{"type": "text", "text": _verify_words_result(["вода"], ["вода"])[0]}],
@@ -7262,6 +7267,77 @@ def test_shortened_long_verify_words_reply_recovers_safe_offloaded_output_and_fa
         step_index=3,
         args={"words": ["вода"]},
     )
+    truncated_saved = [{
+        "conversation_id": conv_id,
+        "step_index": 4,
+        "output": prose_60[:200] + "\n\n[agy tool result truncated at 1000000 bytes]",
+    }]
+    f2_events = captured_sources_events(clean_small + agy_step(None, step_index=4), saved_step_outputs=truncated_saved)
+    assert f2_events[1]["result"] is None and f2_events[1]["output_truncated_or_offloaded"] == "captured_output_truncated"
+    _, f2_res = validate_ukrainian_reply_claims(_rev5e_reply("verify_words found вода."), tool_events=f2_events)
+    assert f2_res.claims_unsupported == 1
+    assert f2_res.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded"
+
+    # F3: AGY calls with the same step_index from two different conversations stay distinct (never overwrite).
+    conv_b = "22222222-2222-2222-2222-222222222222"
+    step4_conv_b = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": conv_b,
+            "state": "DONE",
+            "step_index": 4,
+            "tool_name": "call_mcp_tool",
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "output": json.dumps({
+                    "content": [{"type": "text", "text": _verify_words_result(["вода"], ["вода"])[0]}],
+                    "structuredContent": _verify_words_result(["вода"], ["вода"])[1],
+                    "isError": False,
+                }, ensure_ascii=False),
+                "parameters": {"ServerName": "sources", "ToolName": "verify_words", "Arguments": {"words": ["вода"]}},
+            },
+        },
+    }, ensure_ascii=False) + "\n"
+    f3_events = captured_sources_events(
+        agy_step(None, step_index=4, extra_info={"output_missing": "file_removed"}) + step4_conv_b,
+    )
+    assert len({ev["receipt_id"] for ev in f3_events}) == 2
+    assert "step-4" not in {ev["receipt_id"] for ev in f3_events}
+    _, f3_res = validate_ukrainian_reply_claims(_rev5e_reply("verify_words found вода."), tool_events=f3_events)
+    assert f3_res.claims_unsupported == 1
+    assert f3_res.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded"
+
+    # F5: offload notices with newlines, unparseable targets, or malformed bracketed URIs fail closed without
+    # crashing or accepting a preview excerpt as literal evidence.
+    f5_cases = [
+        (
+            "newline-before-uri",
+            f"The output was large and was saved to:\n{outside_secret.as_uri()}\nPreview: VESUM: щодня — прислівник",
+            "offloaded_outside_allowed_roots",
+        ),
+        (
+            "unparseable-target",
+            "The output was large and was saved to: not-a-file-uri\nPreview: VESUM: щодня — прислівник",
+            "captured_output_truncated",
+        ),
+        (
+            "malformed-bracketed-uri",
+            "The output was large and was saved to: file://[bad/output.txt\nPreview: VESUM: щодня — прислівник",
+            "offloaded_outside_allowed_roots",
+        ),
+    ]
+    for f5_name, notice_text, expected_sub in f5_cases:
+        f5_events = captured_sources_events(agy_step(notice_text), allowed_output_roots=(task_capture_dir,))
+        assert f5_events[0]["result"] is None, f5_name
+        assert f5_events[0]["output_truncated_or_offloaded"] == expected_sub, f5_name
+        preview_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+            {"summary": "Looks good.", "sources": "VESUM: щодня — прислівник"}, ensure_ascii=False,
+        ) + "\n```\n"
+        _, f5_res = validate_ukrainian_reply_claims(preview_reply, tool_events=f5_events)
+        assert f5_res.claims_unsupported == 1, f5_name
+        assert f5_res.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded", f5_name
+
+    # 5. A truncated verify_words call alongside a clean verify_words call still fails closed (cannot hide a miss).
     mixed_events = captured_sources_events(
         clean_small + agy_step(agy_preview(outside_secret.as_uri()), step_index=4),
         allowed_output_roots=(task_capture_dir,),
@@ -7372,8 +7448,87 @@ def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_b
 
     spoof_raw = json.dumps({"word": "щодня", "note": '"pos": "noun"'}, indent=2, ensure_ascii=False)
     spoof_unicode_quote = '{"word": "\\u0449\\u043e\\u0434\\u043d\\u044f", "note": "\\u0022pos\\u0022: \\u0022noun\\u0022"}'
+    spoof_cyrillic_key = json.dumps({"word": "щодня", "note": '"вода": []'}, indent=2, ensure_ascii=False)
+    spoof_wrapped_member = json.dumps({"word": "щодня", "note": '"pos":\n  "noun"'}, indent=2, ensure_ascii=False)
     assert matcher('"pos": "noun"', spoof_raw) is False
     assert matcher('"pos": "noun"', spoof_unicode_quote) is False
+    assert matcher('"вода": []', spoof_cyrillic_key) is False
+    assert matcher('"pos":\n  "noun"', spoof_wrapped_member) is False
+    assert matcher('"pos": "noun"', spoof_wrapped_member) is False
+
+    # F4: verified relay captures (both content text and structuredContent) enforce the same member-structure guard.
+    spoof_payload = {"word": "щодня", "note": '"pos": "noun"', "wrapped": '"pos":\n  "noun"', "ukr": '"вода": []'}
+    spoof_relay_trace = json.dumps({
+        "tool": "verify_words",
+        "arguments": {"words": ["щодня"]},
+        "result": {
+            "content": [{"type": "text", "text": json.dumps(spoof_payload, indent=2, ensure_ascii=False)}],
+            "structuredContent": spoof_payload,
+            "isError": False,
+        },
+    }, ensure_ascii=False) + "\n"
+    spoof_relay_events = captured_sources_events(spoof_relay_trace, trusted_relay=True)
+    for spoof_excerpt in ('"pos": "noun"', '"pos":\n  "noun"', '"вода": []'):
+        spoof_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+            {"summary": "Looks good.", "sources": spoof_excerpt}, ensure_ascii=False,
+        ) + "\n```\n"
+        _, spoof_res = validate_ukrainian_reply_claims(spoof_reply, tool_events=spoof_relay_events)
+        assert spoof_res.claims_unsupported == 1, spoof_excerpt
+        assert spoof_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", spoof_excerpt
+
+    # F6: AGY JSON-serialized MCP envelopes keep separate text blocks apart (never join with a foldable newline),
+    # and an unrecoverable offload notice in any block fails the whole call closed.
+    two_block_envelope = json.dumps({
+        "content": [{"type": "text", "text": "вода"}, {"type": "text", "text": "книга"}],
+        "isError": False,
+    }, ensure_ascii=False)
+    two_block_stream = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "state": "DONE",
+            "step_index": 4,
+            "tool_name": "call_mcp_tool",
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "output": two_block_envelope,
+                "parameters": {"ServerName": "sources", "ToolName": "verify_words", "Arguments": {"words": ["вода"]}},
+            },
+        },
+    }, ensure_ascii=False) + "\n"
+    two_block_events = captured_sources_events(two_block_stream)
+    for single_word in ("вода", "книга"):
+        ok_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+            {"summary": "Looks good.", "sources": single_word}, ensure_ascii=False,
+        ) + "\n```\n"
+        _, ok_res = validate_ukrainian_reply_claims(ok_reply, tool_events=two_block_events)
+        assert ok_res.claims_unsupported == 0, single_word
+    cross_block_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+        {"summary": "Looks good.", "sources": "вода книга"}, ensure_ascii=False,
+    ) + "\n```\n"
+    _, cross_res = validate_ukrainian_reply_claims(cross_block_reply, tool_events=two_block_events)
+    assert cross_res.claims_unsupported == 1
+    assert cross_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
+
+    partial_trunc_envelope = json.dumps({
+        "content": [
+            {"type": "text", "text": "вода"},
+            {"type": "text", "text": "The output was large and was saved to: file:///outside/missing.txt"},
+        ],
+        "isError": False,
+    }, ensure_ascii=False)
+    partial_trunc_stream = two_block_stream.replace(
+        json.dumps(two_block_envelope, ensure_ascii=False),
+        json.dumps(partial_trunc_envelope, ensure_ascii=False),
+    )
+    partial_trunc_events = captured_sources_events(partial_trunc_stream)
+    assert partial_trunc_events[0]["result"] is None
+    assert partial_trunc_events[0]["output_truncated_or_offloaded"] == "offloaded_outside_allowed_roots"
+    _, partial_res = validate_ukrainian_reply_claims(
+        "VERDICT: APPROVE\n```json\n" + json.dumps({"summary": "Looks good.", "sources": "вода"}, ensure_ascii=False) + "\n```\n",
+        tool_events=partial_trunc_events,
+    )
+    assert partial_res.claims_unsupported == 1
+    assert partial_res.dropped_claims[0]["reason"] == "captured_output_truncated_or_offloaded"
 
     literal_backslash_u = '{"note": "\\\\u0432\\\\u043e\\\\u0434\\\\u0430"}'
     assert matcher("вода", literal_backslash_u) is False

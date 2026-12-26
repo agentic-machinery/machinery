@@ -5636,7 +5636,10 @@ def _safe_subdir(base: Path, rel: str) -> Path | None:
 
 
 def _task_allowed_sources_roots(task_root: Path, task_id: str) -> tuple[Path, ...]:
-    """Per-task capture directories allowed for offloaded Sources outputs (never shared ``logs/`` or host dirs)."""
+    """Host-owned per-task capture directories allowed for offloaded Sources outputs.
+
+    Never includes reviewer-writable ``<task-id>.artifacts``, shared ``logs/``, or arbitrary host paths (#3003 F1).
+    """
     if not TASK_ID.fullmatch(task_id) or ".." in PurePosixPath(task_id).parts:
         return ()
     roots: list[Path] = []
@@ -5644,7 +5647,6 @@ def _task_allowed_sources_roots(task_root: Path, task_id: str) -> tuple[Path, ..
         for rel in (
             f"logs/{task_id}.tool-results",
             f"{task_id}.tool-results",
-            f"{task_id}.artifacts",
         ):
             safe_dir = _safe_subdir(base, rel)
             if safe_dir is not None:

@@ -1639,10 +1639,11 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[st
 _LINE_BREAK = re.compile(r"(?<![ \t])[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
 # Valid JSON string literal (linear-time, disjoint branches).
 _JSON_STRING_LITERAL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')
-# A claim containing a JSON member fragment (``"pos": "noun"``) must match actual JSON structure
-# (raw or Unicode-unescaped), never text hidden inside a decoded JSON string value (#1867).
+# A claim containing a JSON member fragment (``"pos": "noun"``, ``"вода": []``, or line-wrapped
+# ``"pos":\n  "noun"``) must match actual JSON structure (raw or Unicode-unescaped), never text
+# hidden inside a decoded JSON string value (#1867, #3003 F4).
 _JSON_MEMBER_FRAGMENT_RE = re.compile(
-    r'"[A-Za-z_][A-Za-z0-9_-]*"[ \t]*:[ \t]*(?:"|-?\d|true\b|false\b|null\b|[\[{])'
+    r'"(?:[^"\\\r\n]|\\.)+"[ \t\r\n]*:[ \t\r\n]*(?:"|-?\d|true\b|false\b|null\b|[\[{])'
 )
 
 
@@ -1811,9 +1812,13 @@ def _verify_words_views(call: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     counts only when its words are exactly the words of the call; otherwise the view is unreadable and refuses.
     """
     views = _result_views(call, "matches")
-    text = call.get("result")
-    answer = _VERIFY_WORDS_TEXT.fullmatch(text) if not views and isinstance(text, str) else None
-    if answer is None:
+    if views:
+        return views
+    raw = call.get("result")
+    texts = (raw,) if isinstance(raw, str) else raw if isinstance(raw, tuple) else ()
+    text = next((part for part in texts if isinstance(part, str) and _VERIFY_WORDS_TEXT.fullmatch(part)), None)
+    answer = _VERIFY_WORDS_TEXT.fullmatch(text) if text is not None else None
+    if answer is None or text is None:
         return views
     rows = [_VERIFY_WORDS_LINE.fullmatch(line) for line in answer["lines"].rstrip().split("\n")]
     args = _result_arguments(call.get("arguments"))
@@ -1949,13 +1954,19 @@ def _result_arguments(value: Any) -> Any:
 _MAX_OFFLOADED_SOURCES_BYTES = 2 * 1024 * 1024  # not-a-parameter: safety cap on per-task offloaded Sources file read
 _MAX_SAVED_TOOL_RESULTS_BYTES = 16 * 1024 * 1024  # not-a-parameter: safety cap on per-task tool-results export read
 _SAVED_STEP_HEADER_RE = re.compile(r"\ACreated At: [^\n]*\nCompleted At: [^\n]*(?:\n|\Z)")
+_OFFLOAD_NOTICE_RE = re.compile(
+    r"The output was large and was saved to:|"
+    r"The tool's output was truncated due to being too long\.|"
+    r"Full output saved to:",
+    re.IGNORECASE,
+)
 _AGY_SAVED_POINTER_RE = re.compile(
     r"(?:The output was large and was saved to:|"
-    r"You can find the full output in a file at)[ \t]+(?P<target>file://[^\s<>)\r\n]+)",
+    r"You can find the full output in a file at)[ \t\r\n]+(?P<target>file://[^\s<>)\r\n]+)",
     re.IGNORECASE,
 )
 _PERSISTED_SAVED_POINTER_RE = re.compile(
-    r"Full output saved to:[ \t]*(?P<target>(?:file://)?/[^\s<>)\r\n]+)",
+    r"Full output saved to:[ \t\r\n]*(?P<target>(?:file://)?/[^\s<>)\r\n]+)",
     re.IGNORECASE,
 )
 _TRUNCATED_OUTPUT_MARKER_RE = re.compile(
@@ -1979,7 +1990,7 @@ def _offloaded_output_pointer(text: str) -> str | None:
             if "you can find the full output in a file at" in match.group(0).casefold() and target.endswith("."):
                 target = target[:-1]
             return target
-    if "<persisted-output>" in folded or "output too large" in folded:
+    if "<persisted-output>" in folded or "output too large" in folded or "full output saved to:" in folded:
         match = _PERSISTED_SAVED_POINTER_RE.search(text)
         if match is not None:
             target = match.group("target")
@@ -1991,7 +2002,10 @@ def _offloaded_output_pointer(text: str) -> str | None:
 
 def _is_truncated_or_offloaded_text(text: str) -> bool:
     """Whether ``text`` is a provider truncation/offload notice rather than a full Sources reply."""
-    return _offloaded_output_pointer(text) is not None or _TRUNCATED_OUTPUT_MARKER_RE.search(text) is not None
+    return (
+        _OFFLOAD_NOTICE_RE.search(text) is not None
+        or _TRUNCATED_OUTPUT_MARKER_RE.search(text) is not None
+    )
 
 
 def _map_output_missing_reason(reason: Any) -> str:
@@ -2011,7 +2025,10 @@ def _parse_offloaded_target_path(target: str) -> PurePosixPath | None:
     if not target or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in target):
         return None
     if "://" in target:
-        parsed = urllib.parse.urlparse(target)
+        try:
+            parsed = urllib.parse.urlparse(target)
+        except ValueError:
+            return None
         if parsed.scheme.casefold() != "file" or parsed.netloc != "" or not parsed.path:
             return None
         raw_path = urllib.parse.unquote(parsed.path)
@@ -2106,38 +2123,50 @@ def _safe_read_offloaded_output(
     return text, None
 
 
-def _captured_output(value: Any, *, envelope_text: bool = True) -> str | None:
+def _captured_output_parts(value: Any, *, envelope_text: bool = True) -> tuple[str, ...]:
+    """Extract captured Sources output keeping separate MCP text blocks apart (#3003 F6)."""
     from lu_machinery.agent_runtime.tool_calls import tool_output_failed
 
     # An MCP error result, as a mapping or as its JSON text, is error text, never Sources output.
     if tool_output_failed(value) or (isinstance(value, Mapping) and set(value) == {"Err"}):
-        return None
+        return ()
     if isinstance(value, str):
         if envelope_text:
             decoded = next(_json_text_block_object(value), None)
             if decoded is not None and _mcp_result_envelope(decoded):
-                unwrapped = _captured_output(decoded, envelope_text=False)
-                if unwrapped is not None:
+                unwrapped = _captured_output_parts(decoded, envelope_text=False)
+                if unwrapped:
                     return unwrapped
-        return value
+        return (value,) if value else ()
     if isinstance(value, Mapping):
         if set(value) == {"Ok"}:
-            return _captured_output(value["Ok"], envelope_text=envelope_text)
+            return _captured_output_parts(value["Ok"], envelope_text=envelope_text)
         if "content" in value:
-            content_text = _captured_output(value["content"], envelope_text=False)
-            if content_text is not None:
-                return content_text
+            content_parts = _captured_output_parts(value["content"], envelope_text=False)
+            if content_parts:
+                return content_parts
             for key in _STRUCTURED_KEYS:
                 if isinstance(value.get(key), Mapping):
-                    return json.dumps(value[key], ensure_ascii=False)
-            return None
-        return json.dumps(value, ensure_ascii=False)
+                    return (json.dumps(value[key], ensure_ascii=False),)
+            return ()
+        return (json.dumps(value, ensure_ascii=False),)
     if isinstance(value, list):
-        return "\n".join(
+        return tuple(
             part["text"] for part in value
-            if isinstance(part, Mapping) and isinstance(part.get("text"), str)
-        ) or None
-    return None
+            if isinstance(part, Mapping) and isinstance(part.get("text"), str) and part["text"]
+        )
+    return ()
+
+
+def _pack_output_parts(parts: Sequence[str]) -> str | tuple[str, ...] | None:
+    unique = tuple(dict.fromkeys(part for part in parts if part))
+    if not unique:
+        return None
+    return unique[0] if len(unique) == 1 else unique
+
+
+def _captured_output(value: Any, *, envelope_text: bool = True) -> str | tuple[str, ...] | None:
+    return _pack_output_parts(_captured_output_parts(value, envelope_text=envelope_text))
 
 
 def _resolve_captured_tool_output(
@@ -2146,42 +2175,62 @@ def _resolve_captured_tool_output(
     allowed_output_roots: Sequence[Path] = (),
     saved_entry: Mapping[str, Any] | None = None,
     output_missing: Any = None,
-) -> tuple[str | None, tuple[dict[str, Any], ...], str | None]:
+) -> tuple[str | tuple[str, ...] | None, tuple[dict[str, Any], ...], str | None]:
     """Resolve one captured Sources tool output, recovering safe offloaded payloads or failing closed."""
     saved_text = saved_entry.get("output") if isinstance(saved_entry, Mapping) else None
-    saved_valid = (
-        saved_text
-        if isinstance(saved_text, str) and saved_text.strip() and not _is_truncated_or_offloaded_text(saved_text)
-        else None
-    )
+    saved_nonempty = isinstance(saved_text, str) and bool(saved_text.strip())
+    saved_truncated = saved_nonempty and _is_truncated_or_offloaded_text(saved_text)
+    saved_valid = saved_text if saved_nonempty and not saved_truncated else None
     saved_missing = saved_entry.get("output_missing") if isinstance(saved_entry, Mapping) else None
 
-    extracted = _captured_output(raw_output) if raw_output is not None else None
-    if extracted is None:
+    parts = _captured_output_parts(raw_output) if raw_output is not None else ()
+    if not parts:
         if saved_valid is not None:
-            return _captured_output(saved_valid), _structured_result_views(saved_valid), None
+            saved_parts = _captured_output_parts(saved_valid)
+            if any(_is_truncated_or_offloaded_text(part) for part in saved_parts):
+                return None, (), "captured_output_truncated"
+            return _pack_output_parts(saved_parts), _structured_result_views(saved_valid), None
+        if saved_truncated:
+            return None, (), "captured_output_truncated"
         if saved_missing:
             return None, (), _map_output_missing_reason(saved_missing)
         if output_missing:
             return None, (), _map_output_missing_reason(output_missing)
         return None, (), None
 
-    if _is_truncated_or_offloaded_text(extracted):
+    if any(_is_truncated_or_offloaded_text(part) for part in parts):
         if saved_valid is not None:
-            return _captured_output(saved_valid), _structured_result_views(saved_valid), None
-        pointer = _offloaded_output_pointer(extracted)
-        if pointer is not None:
+            saved_parts = _captured_output_parts(saved_valid)
+            if any(_is_truncated_or_offloaded_text(part) for part in saved_parts):
+                return None, (), "captured_output_truncated"
+            return _pack_output_parts(saved_parts), _structured_result_views(saved_valid), None
+        resolved_parts: list[str] = []
+        resolved_views: list[dict[str, Any]] = []
+        for part in parts:
+            if not _is_truncated_or_offloaded_text(part):
+                resolved_parts.append(part)
+                resolved_views.extend(_structured_result_views(part))
+                continue
+            pointer = _offloaded_output_pointer(part)
+            if pointer is None:
+                if saved_missing:
+                    return None, (), _map_output_missing_reason(saved_missing)
+                return None, (), "captured_output_truncated"
             resolved, reason = _safe_read_offloaded_output(pointer, allowed_roots=allowed_output_roots)
-            if resolved is not None:
-                return _captured_output(resolved), _structured_result_views(resolved), None
-            if saved_missing:
-                return None, (), _map_output_missing_reason(saved_missing)
-            return None, (), reason
-        if saved_missing:
-            return None, (), _map_output_missing_reason(saved_missing)
-        return None, (), "captured_output_truncated"
+            if resolved is None:
+                if saved_truncated:
+                    return None, (), "captured_output_truncated"
+                if saved_missing:
+                    return None, (), _map_output_missing_reason(saved_missing)
+                return None, (), reason
+            unpacked = _captured_output_parts(resolved)
+            if any(_is_truncated_or_offloaded_text(sub) for sub in unpacked):
+                return None, (), "captured_output_truncated"
+            resolved_parts.extend(unpacked)
+            resolved_views.extend(_structured_result_views(resolved))
+        return _pack_output_parts(resolved_parts), tuple(resolved_views), None
 
-    return extracted, _structured_result_views(raw_output), None
+    return _pack_output_parts(parts), _structured_result_views(raw_output), None
 
 
 def _structured_source_texts(value: Any) -> Iterator[str]:
@@ -2305,12 +2354,10 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
                 ):
                     text = block["text"]
                     candidates.append(text)
-                    candidates.extend(_json_text_block_values(text))
                     views.extend(_json_text_block_object(text))
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
                 candidates.append(json.dumps(structured, ensure_ascii=False, separators=(",", ":")))
-                candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
                 views.append(structured)
             texts = tuple(dict.fromkeys(candidates))
         captured.append({
@@ -2349,7 +2396,8 @@ def captured_sources_events(
 
     saved_by_step = _saved_step_index(saved_step_outputs)
     events = []
-    captured = []
+    agy_entries: list[tuple[Any, Any, dict[str, Any]]] = []
+    step_index_counts: dict[Any, int] = {}
     for line in jsonl_lines(trace):
         try:
             event = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
@@ -2369,33 +2417,46 @@ def captured_sources_events(
             continue
         # A DONE step that carries an ``error`` did not complete (the AGY provider's own call count agrees).
         failed = tool_call_failed(step) or tool_call_failed(info)
+        conv = step.get("conversation_id")
+        idx = step.get("step_index")
         if failed:
-            result_text: str | None = None
+            result_value: str | tuple[str, ...] | None = None
             structured: tuple[dict[str, Any], ...] = ()
             trunc_reason: str | None = None
         else:
-            conv = step.get("conversation_id")
-            idx = step.get("step_index")
             saved_entry = (
                 saved_by_step.get((conv, idx))
                 if isinstance(conv, str) and isinstance(idx, int) and not isinstance(idx, bool)
                 else None
             )
-            result_text, structured, trunc_reason = _resolve_captured_tool_output(
+            result_value, structured, trunc_reason = _resolve_captured_tool_output(
                 info.get("output"),
                 allowed_output_roots=allowed_output_roots,
                 saved_entry=saved_entry,
                 output_missing=info.get("output_missing"),
             )
         entry: dict[str, Any] = {
-            "receipt_id": f"step-{step.get('step_index')}",
+            "receipt_id": f"step-{idx}",
             "tool": params.get("ToolName"),
             "arguments": params.get("Arguments"),
-            "result": result_text,
+            "result": result_value,
             "structured": structured,
         }
         if trunc_reason is not None:
             entry["output_truncated_or_offloaded"] = trunc_reason
+        key_idx = idx if isinstance(idx, (int, str)) and not isinstance(idx, bool) else str(idx)
+        step_index_counts[key_idx] = step_index_counts.get(key_idx, 0) + 1
+        agy_entries.append((conv, key_idx, entry))
+
+    captured: list[dict[str, Any]] = []
+    seen_receipt_ids: dict[str, int] = {}
+    for conv, key_idx, entry in agy_entries:
+        if step_index_counts.get(key_idx, 0) > 1:
+            conv_label = conv if isinstance(conv, str) and conv else "unknown"
+            base_rid = f"step-{conv_label}:{key_idx}"
+            occ = seen_receipt_ids.get(base_rid, 0)
+            seen_receipt_ids[base_rid] = occ + 1
+            entry["receipt_id"] = base_rid if occ == 0 else f"{base_rid}#{occ}"
         captured.append(entry)
     # ``codex exec --json`` reports one call as ``item.started`` and then ``item.completed`` with the same item
     # id; only the completion is the call (#3003 review F9). A start that never completes stays, with no result.
@@ -2510,6 +2571,8 @@ def validate_item_claims(
 
     ledger = attempt_hooks().ledger()
     indexed: dict[str, dict[str, Any]] = {}
+    all_events: list[dict[str, Any]] = []
+    ambiguous_receipts: set[str] = set()
     foreign: dict[str, dict[str, Any]] = {}
     if ledger_path is not None and Path(ledger_path).exists():
         try:
@@ -2533,16 +2596,26 @@ def validate_item_claims(
                 )
                 if record_identity == expected_identity:
                     indexed[rid] = record
+                    all_events.append(record)
                 else:
                     foreign[rid] = record
             else:
                 indexed[rid] = record
+                all_events.append(record)
 
     if binding is None:
         for event in tool_events:
             rid = event.get("receipt_id")
             if isinstance(rid, str):
-                indexed[rid] = dict(event)
+                copy = dict(event)
+                all_events.append(copy)
+                if rid in ambiguous_receipts:
+                    continue
+                if rid in indexed:
+                    ambiguous_receipts.add(rid)
+                    indexed.pop(rid, None)
+                else:
+                    indexed[rid] = copy
 
     if binding is not None:
         try:
@@ -2583,7 +2656,7 @@ def validate_item_claims(
                     children_handled: bool = False) -> bool:
         nonlocal claims_total, claims_unsupported
         unsupported = False
-        candidates = list(indexed.values())
+        candidates = list(all_events)
         if "evidence" in row:
             references = row["evidence"]
             references = references if isinstance(references, list) else [references]
@@ -2653,14 +2726,14 @@ def validate_item_claims(
                 for claim in claims:
                     # A ``sources`` excerpt stays literal. A result form is read from every captured call, never
                     # only the receipts a reply cites, so a cited clean call cannot hide a contradicting one.
-                    if not sources and _tool_result_claim_supported(claim, list(indexed.values())):
+                    if not sources and _tool_result_claim_supported(claim, all_events):
                         continue
                     unsupported = True
                     claims_unsupported += 1
                     named_tools = (
                         set(_RESULT_TOOL.findall(unicodedata.normalize("NFC", claim))) if not sources else set()
                     )
-                    trunc_pool = indexed.values() if named_tools else candidates
+                    trunc_pool = all_events if named_tools else candidates
                     relevant_truncated = [
                         {
                             "receipt_id": event.get("receipt_id"),
@@ -2681,7 +2754,7 @@ def validate_item_claims(
                         ),
                         "captured_event_ids": [event.get("receipt_id") for event in candidates],
                         "uncaptured_event_ids": [
-                            event.get("receipt_id") for event in indexed.values()
+                            event.get("receipt_id") for event in all_events
                             if not result_texts(event)
                         ],
                     }
@@ -2714,6 +2787,8 @@ def validate_item_claims(
             return False, "empty_quote"
         if receipt in foreign:
             return False, "foreign_attempt_receipt"
+        if receipt in ambiguous_receipts:
+            return False, "ambiguous_receipt"
         if receipt not in indexed:
             return False, "receipt_not_found"
         rec = indexed[receipt]

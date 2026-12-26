@@ -111,10 +111,11 @@ against each call's own JSON result (its `structuredContent` or a text block tha
 whichever seat captured the call. Any other wording needs a literal excerpt, and `sources` excerpts are always literal.
 When a provider writes a long Sources reply to a file and leaves only a shortened preview in its
 stream, the recorder reads the full reply only from this review run's verified relay capture, its
-retained `.tool-results.json` export, or its own per-task capture directory (within a bounded size
-limit, never following symlinks or reading arbitrary host paths). If a required Sources reply is
-truncated, unreadable, oversized, or outside those bounds, the recorder fails closed with
-`captured_output_truncated_or_offloaded` rather than accepting a partial preview.
+retained `.tool-results.json` export, or its own host-owned per-task capture directory (within a
+bounded size limit, never reading reviewer-writable artifacts, shared `logs/`, symlinks, or
+arbitrary host paths). If a required Sources reply is truncated, unreadable, oversized, or outside
+those bounds, the recorder fails closed with `captured_output_truncated_or_offloaded` rather than
+accepting a partial preview.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
