@@ -1102,3 +1102,23 @@ def tree_api(api, path):
         ref = child
     api[f"git/trees/{ref}?recursive=1"] = {
         "truncated": False, "tree": [{"path": parts[-1], "type": "blob", "mode": "100644"}]}
+
+
+def test_page_runner_does_not_schedule_readers_for_a_version_number_alone():
+    """Only callers checking the edition need to see a change confined to the version index."""
+    files = [{"filename": f"site/page-versions/{PAGE}/index.json", "status": "modified"}]
+    metadata = set()
+    assert proof.changed(files) == []
+    assert proof.changed(files, metadata) == [PAGE] and metadata == {PAGE}
+
+
+def test_removed_recording_invalidates_the_page_even_when_the_index_also_changes(tmp_path, monkeypatch):
+    """Both the GitHub diff and its local fallback must include deleted inputs of an existing page."""
+    audio = "site/public/audio/a1/lesson-05/word.wav"
+    metadata = set()
+    files = [{"filename": audio, "status": "removed"},
+             {"filename": f"site/page-versions/{PAGE}/index.json", "status": "modified"}]
+    assert proof.changed(files, metadata) == [PAGE] and not metadata
+    monkeypatch.setattr(proof, "product_root", lambda: tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"D\0{audio}\0".encode())
+    assert audio in proof.local_changes(BASE, HEAD)

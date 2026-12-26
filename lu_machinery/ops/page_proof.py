@@ -677,10 +677,15 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
         yield Step(page, step, 2, "cannot read evidence")
 
 
+def edition_path(path):
+    return path.startswith(("site/page-versions/", "site/src/data/a1/lessons/", "site/public/audio/a1/",
+                            "site/src/data/bio/entries/", "site/src/data/history/lessons/"))
+
+
 def changed(files, metadata=None):
     return changed_paths((
         path for f in files for path in (f["filename"], f.get("previous_filename"))
-        if path and (path.startswith("site/page-versions/") or (path == f["filename"] and f["status"] != "removed"))
+        if path and ((metadata is not None and edition_path(path)) or (path == f["filename"] and f["status"] != "removed"))
     ), metadata)
 
 
@@ -710,7 +715,8 @@ def changed_paths(paths, metadata=None):
                 (indexes if path.startswith("site/page-versions/") else pages).add(page)
     if metadata is not None:
         metadata.update(indexes - pages)
-    return sorted(pages | indexes)
+        pages.update(indexes)
+    return sorted(pages)
 
 
 def github(reader, cwd, env):
@@ -817,6 +823,8 @@ def comparison(get, base, head, metadata=None):
     diff = get(f"compare/{base}...{head}?per_page=1")
     if diff["status"] not in ("ahead", "identical") or not isinstance(diff["files"], list):
         raise ValueError
+    if metadata is None:
+        metadata = set()
     # GitHub truncates the file list at 300.
     return changed_paths(local_changes(base, head), metadata) if len(diff["files"]) >= 300 else changed(diff["files"], metadata)
 
@@ -828,7 +836,7 @@ def local_changes(base, head):
     ).decode().rstrip("\0")
     fields = iter(changes.split("\0") if changes else ())
     return [path for status, path in zip(fields, fields, strict=True)
-            if status != "D" or path.startswith("site/page-versions/")]
+            if status != "D" or edition_path(path)]
 
 
 def deployment(get):
