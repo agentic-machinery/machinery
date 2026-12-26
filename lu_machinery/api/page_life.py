@@ -1429,6 +1429,8 @@ def collect_task_and_verdict_index(
     # 2. Enrich from local task store records (owned_paths, prompt_sha256, page label, live tasks).
     tasks_dir = ctx.roots.resolved_tasks_dir
     batch = collector_task_batch(tasks_dir)
+    if since is not None and batch is None and not tasks_dir.is_dir():
+        raise OSError("no list of tasks")  # without it the look would say that nobody works
     if batch is not None or tasks_dir.is_dir():
         # The scheduled wave has already read and validated the hot files.
         # Keep the same newest-first bound as a standalone refresh.

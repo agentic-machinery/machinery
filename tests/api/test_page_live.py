@@ -313,18 +313,37 @@ def test_a_silent_source_keeps_its_last_answer_and_its_age(
     before = watch.look()
     assert _source(before, "github")["state"] == "late"
 
-    # A failed read of the history, or of the list of tasks, is not kept as an answer.
-    _write_json(ctx.roots.resolved_tasks_dir / "note.json", {})
-    for module, name in ((page_life, "collect_git_file_index"), (page_life, "_read_json_file")):
-        broken = {"collect_git_file_index": lambda *_, **__: (False, {}, {})}.get(name) or (lambda *_, **__: _raise(OSError("busy")))
+    # A failed read of the history, of the telemetry or of the list of tasks, or a Git that hangs, is not kept as an answer.
+    tasks_dir, listing = ctx.roots.resolved_tasks_dir, Path.iterdir
+    watch.live._github.main = "0" * 40  # not in our copy: the look asks Git
+    hang = subprocess.TimeoutExpired("git", 1)
+    for target, name, broken in (
+        (page_life, "collect_git_file_index", lambda *_, **__: (False, {}, {})),
+        (page_life.telemetry_reader, "events", lambda *_, **__: _raise(OSError("busy"))),
+        (Path, "iterdir", lambda self: _raise(OSError("busy")) if self == tasks_dir else listing(self)),
+        (watch.live, "_is_here", lambda sha: _raise(hang)),
+    ):
         with monkeypatch.context() as patch:
-            patch.setattr(module, name, broken)
+            patch.setattr(target, name, broken)
             watch.live._history = None
             watch.live._pages[PAGE].marks = None
             silent = watch.look()
             assert _source(silent, "files")["state"] == "unreachable" and silent["page"] == before["page"]
-        assert _source(watch.look(), "files")["state"] == "ok"
+        assert _source(watch.look(), "files")["state"] == "late"
+    watch.live._github.main = watch.github.main
+
+    # Without the list of tasks nobody knows who works: the last answer stays, and the page names the source.
+    _write_json(tasks_dir / "read-draft.json", {
+        "task_id": "read-draft", "status": "running", "agent": "agy", "model": "gemini-4-neon-high", "repo": "public", "page": PAGE,
+        "mode": "read-only", "started_at": page_live._utc(watch.now)})
     before = watch.look()
+    assert before["page"]["tasks"][0]["status"] == "running"
+    away = tasks_dir.rename(tasks_dir.with_name("away"))
+    silent = watch.look()
+    assert _source(silent, "tasks")["state"] == "unreachable" and silent["page"] == before["page"]
+    away.rename(tasks_dir)
+    before = watch.look()
+    assert _source(before, "tasks")["state"] == "ok"
 
     monkeypatch.setattr(watch.live, "_head", lambda: _raise(OSError("gone")))
     watch.now += 100

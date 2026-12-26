@@ -140,7 +140,7 @@ class Live:
             for item in () if key in known else self._pages_of(f"pulls/{key[0]}/files"):
                 files[item["filename"]] = item["status"]
                 if item["status"] == "renamed":
-                    files[item["previous_filename"]] = "removed"
+                    files.setdefault(item["previous_filename"], "removed")  # two files can change places
             return Pull(number=key[0], title=str(row["title"]), url=str(row["html_url"]), head=key[1],
                         draft=row.get("draft") is True, files=files)
 
@@ -382,16 +382,18 @@ class Live:
                     entry.checked_at = now
                 elif marks == entry.marks:
                     entry.checked_at = now
+                files = self._files_source(entry.checked_at, head, github)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 _log.warning("page live: %s not collected", page, exc_info=True)
-                fault, head = "files_unreadable", ""
+                fault = "files_unreadable"
                 if entry.answer is None:
                     raise OSError(fault) from None
-            answer, checked_at = entry.answer, entry.checked_at
+                files = {"id": "files", "state": "unreachable", "read_at": _utc(entry.checked_at), "reason": fault, "since": None}
+            answer = entry.answer
             own = self._own_sources(entry, now, silent=fault is not None)
         live = {
             "revision": answer["revision"], "looked_at": _utc(now), "changed_at": _last_change(answer, now),
-            "sources": [self._files_source(fault, checked_at, head, github), *own, _github_source(github, now)],
+            "sources": [files, *own, _github_source(github, now)],
         }
         if known == answer["revision"]:
             return {"schema_version": SCHEMA, "unchanged": True, "live": live}
@@ -413,10 +415,8 @@ class Live:
                             "read_at": None if read_at is None else _utc(read_at)})
         return sources
 
-    def _files_source(self, fault: str | None, checked_at: float, head: str, github: _GitHub) -> dict[str, Any]:
-        source = {"id": "files", "state": "ok", "read_at": _utc(checked_at), "reason": fault, "since": None}
-        if fault:
-            return {**source, "state": "unreachable"}
+    def _files_source(self, checked_at: float, head: str, github: _GitHub) -> dict[str, Any]:
+        source = {"id": "files", "state": "ok", "read_at": _utc(checked_at), "reason": None, "since": None}
         if github.main and github.main != head and not self._is_here(github.main):
             return {**source, "state": "late", "reason": "files_behind_github", "since": github.main_at}
         return source
