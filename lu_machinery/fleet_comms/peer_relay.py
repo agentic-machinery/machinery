@@ -998,8 +998,27 @@ def _login_bin_path() -> Iterator[None]:
             os.environ["PATH"] = previous
 
 
+def _reply_pipe_closed(caller: TextIO | None) -> bool:
+    """Linux reports POLLERR on a pipe writer with no readers, even when the pipe is full.
+
+    Only trust sshd's anonymous pipe. A named FIFO can acquire another reader.
+    Request EOF is normal (ssh -n), and an unknown transport must still get its reply.
+    """
+    if sys.platform != "linux" or type(caller) is not io.TextIOWrapper:
+        return False
+    try:
+        fd = caller.fileno()
+        if os.readlink(f"/proc/self/fd/{fd}") != f"pipe:[{os.fstat(fd).st_ino}]":
+            return False
+        poll = select.poll()
+        poll.register(fd, 0)
+        return poll.poll(0) == [(fd, select.POLLERR)]
+    except (OSError, ValueError):
+        return False
+
+
 def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str, *,
-                      local_brief: tuple[str, str] | None = None) -> int:
+                      local_brief: tuple[str, str] | None = None, caller: TextIO | None = None) -> int:
     from lu_machinery.dispatcher import store
     from lu_machinery.dispatcher.ownership import in_pr_scope
     from lu_machinery.orchestration import pr_ownership
@@ -1120,6 +1139,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
             from lu_machinery.review import closeout_cli
 
             model = _review_author(request, record)
+            # Only the standalone preview, after authorization and the durable request receipt.
+            # Dispatch's own route check must always run, even if its announcements cannot be delivered.
+            if _reply_pipe_closed(caller):
+                return EXIT_REFUSED
             try:
                 code, result = closeout_cli.resolve_placed_pr(repo, repository, number, head, model, request)
             except closeout_cli.CloseoutStateError:
@@ -2123,7 +2146,7 @@ def _resolve_coordinator_public_repo(identifier: object, *, fallback_key: str | 
 
 
 def _coordinator_review_operation(
-    server: str, record: Mapping[str, Any], request: Mapping[str, Any], body: str,
+    server: str, record: Mapping[str, Any], request: Mapping[str, Any], body: str, caller: TextIO,
 ) -> int:
     """Run one bounded review-loop operation on main for an active placed coordinator turn."""
     from lu_machinery.dispatcher import git, store
@@ -2192,6 +2215,8 @@ def _coordinator_review_operation(
             if verb == "turn-review-resolve":
                 from lu_machinery.review import closeout_cli
 
+                if _reply_pipe_closed(caller):
+                    return EXIT_REFUSED
                 try:
                     code, result = closeout_cli.resolve_placed_pr(
                         repo_key, repository, number, head, request["author_model"], request,
@@ -2345,7 +2370,7 @@ def _coordinator_seat_inbox(server: str, record: Mapping[str, Any], stream: str,
             return exc.code if isinstance(exc.code, int) else EXIT_REFUSED
 
 
-def _serve_coordinator(server: str, request: Mapping[str, Any], body: str) -> int:
+def _serve_coordinator(server: str, request: Mapping[str, Any], body: str, caller: TextIO) -> int:
     """Execute one bounded coordinator relay verb without holding the parent lock across slow calls."""
     record, stream = _placed_coordinator_record(request["task"], request["nonce"], server)
     verb = request["verb"]
@@ -2372,7 +2397,7 @@ def _serve_coordinator(server: str, request: Mapping[str, Any], body: str) -> in
     if verb in {"driver-state-show", "driver-state-note", "driver-state-render", "driver-state-handoff"}:
         return _coordinator_driver_state(server, record, stream, request, body)
     if verb in {"turn-review-resolve", "turn-review-budget", "turn-review-record", "turn-review-finding"}:
-        return _coordinator_review_operation(server, record, request, body)
+        return _coordinator_review_operation(server, record, request, body, caller)
     if verb in {"seat-receive", "seat-ack"}:
         return _coordinator_seat_inbox(server, record, stream, request)
     raise Refused("relay_request_invalid")
@@ -2443,11 +2468,12 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     except Refused as exc:
         return _refusal(exc.code, **exc.details)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
+    caller = sys.stdout  # the response channel before the operation's output is captured
     if request["verb"] in _COORDINATOR_FIELDS:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                code = _serve_coordinator(server, request, body)
+                code = _serve_coordinator(server, request, body, caller)
             except Refused as exc:
                 code = _refusal(exc.code, **exc.details)
             except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
@@ -2494,7 +2520,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
                 previous = os.environ.get(TASK_ID_ENV)
                 os.environ[TASK_ID_ENV] = request["task"]
                 try:
-                    code = _review_operation(request, record, body)
+                    code = _review_operation(request, record, body, caller=caller)
                 except Refused as exc:
                     code = _refusal(exc.code, **exc.details)
                 except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
