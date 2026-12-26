@@ -246,7 +246,8 @@ _GEMINI_PRIVATE = {"gemini_api_key_file": "<gemini-api-key-file>",
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
 _BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300,
-                    "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120, "helper-dispatch": 300}
+                    "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS["helper-dispatch"] = _BROKER_TIMEOUTS["review-dispatch"]  # the same host step, a read-only start
 _PAGE_BROWSER_START_S = 45  # not-a-parameter: bounds one browser start, below the client's own wait
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
