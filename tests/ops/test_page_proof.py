@@ -842,3 +842,149 @@ def test_verdict_posted_by_a_stranger_is_not_a_review(site, capsys):
     site[2]["issues/comments/8"]["author_association"] = "NONE"
     assert proof.main(["--page", PAGE]) == 1
     assert f"{PAGE}  final_read  missing  GitHub comment" in capsys.readouterr().out
+
+
+FROZEN_MARK = (
+    "---\ntitle: Aspect\n---\n"
+    "import MarkTheWords from '@site/src/components/MarkTheWords';\n"
+    "import { MarkTheWordsActivity } from '@site/src/components/MarkTheWords';\n\n"
+    "Прочитайте текст.\n\n"
+    "<MarkTheWords client:only='react' isUkrainian={false}>\n"
+    '  <MarkTheWordsActivity instruction="Позначте дієслово." text="Я писав звіт." '
+    'correctWords={JSON.parse(`["писав"]`)} />\n'
+    "</MarkTheWords>\n"
+)
+REPAIRED_MARK = (
+    "---\ntitle: Aspect\n---\n"
+    "import MarkTheWords from '@site/src/components/MarkTheWords';\n\n"
+    "Прочитайте текст.\n\n"
+    "<MarkTheWords client:only='react' isUkrainian={true} "
+    'instruction="Позначте дієслово." text="Я писав звіт." answers={JSON.parse(`["писав"]`)} />\n'
+)
+PLAIN_ORDER = (
+    "---\ntitle: Word order\n---\n"
+    "import Unjumble from '@site/src/components/Unjumble';\n\n"
+    "Складіть речення.\n\n"
+    '<Unjumble client:only=\'react\' items={JSON.parse(`[{"jumbled": "Я / писав", "answer": "Я писав."}]`)} '
+    'instruction={"Поставте слова."} />\n'
+)
+REPAIRED_ORDER = PLAIN_ORDER.replace(" />", " isUkrainian={true} />")
+WAITING_FP = "sha256-v2-b64:" + "A" * 43
+
+
+def _b64(text):
+    return {"content": base64.b64encode(text.encode()).decode(), "encoding": "base64"}
+
+
+@pytest.fixture
+def repair(site):
+    """Set up a public pre-check docs page and a candidate commit that repairs one exercise."""
+    root, _, api = site
+
+    def setup(page, before, after, *, public_waiting=None, target_waiting=None, extra_base=None, extra_head=None):
+        doc = f"site/src/content/docs/{page}.mdx"
+        api[f"contents/{proof.BEFORE_CHECK}?ref={BASE}"] = _b64(
+            json.dumps({page: WAITING_FP} if public_waiting is None else public_waiting)
+        )
+        if target_waiting is not None:
+            api[f"contents/{proof.BEFORE_CHECK}?ref={HEAD}"] = _b64(json.dumps(target_waiting))
+        api[f"contents/{doc}?ref={BASE}"] = _b64(before)
+        api[f"contents/{doc}?ref={HEAD}"] = _b64(after)
+        for path, text in (extra_base or {}).items():
+            api[f"contents/{path}?ref={BASE}"] = _b64(text)
+        for path, text in (extra_head or {}).items():
+            api[f"contents/{path}?ref={HEAD}"] = _b64(text)
+        api["commits/main"] = {"sha": HEAD}
+        api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
+            "status": "ahead", "files": [{"filename": doc, "status": "modified"}],
+        }
+        api["pulls/77"] = {"head": {"sha": HEAD}, "changed_files": 1}
+        api["pulls/77/files?per_page=100&page=1"] = [{"filename": doc, "status": "modified"}]
+        local_doc = root / doc
+        local_doc.parent.mkdir(parents=True, exist_ok=True)
+        local_doc.write_text(after)
+        return doc
+
+    return root, api, setup
+
+
+@pytest.mark.parametrize(("page", "before", "after"), [
+    ("a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK),
+    ("b1/aspect-past-tense", FROZEN_MARK, REPAIRED_MARK),
+    ("b2/idioms-nature", PLAIN_ORDER, REPAIRED_ORDER),
+])
+def test_repaired_exercise_on_pre_check_page_passes_publication(repair, capsys, page, before, after):
+    """Defect class: a pre-check docs page whose only change is an exercise form repair blocks publication."""
+    root, _, setup = repair
+    setup(page, before, after)
+    assert proof.publication(None, None, None) is None
+    assert not (root / "page-history" / f"{page}.json").exists()
+    assert proof.main(["--pr", "77"]) == 0
+    assert f"{page}  before_check  proved  exercise form only" in capsys.readouterr().out
+    assert proof.main(["--page", page]) == 0
+    assert f"{page}  before_check  proved  exercise form only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("fault", "before", "after", "extra_head"), [
+    ("changed word", FROZEN_MARK, REPAIRED_MARK.replace("Прочитайте текст.", "Перепишіть текст."), None),
+    ("changed instruction", FROZEN_MARK, REPAIRED_MARK.replace("Позначте дієслово.", "Знайдіть дієслово."), None),
+    ("changed mark answer", FROZEN_MARK, REPAIRED_MARK.replace('["писав"]', '["звіт"]'), None),
+    ("changed order answer", PLAIN_ORDER, REPAIRED_ORDER.replace("Я писав.", "Писав я."), None),
+    ("added sentence", FROZEN_MARK, REPAIRED_MARK + "\nДодане речення.\n", None),
+    ("added sound", FROZEN_MARK, REPAIRED_MARK + '\n<audio src="/audio/new.mp3" />\n', None),
+    ("added picture", FROZEN_MARK, REPAIRED_MARK + "\n![map](/img/map.webp)\n", None),
+    ("shadowed md file", FROZEN_MARK, REPAIRED_MARK, {"site/src/content/docs/b1/aspect-past-tense.md": REPAIRED_MARK}),
+])
+def test_exercise_repair_refuses_changed_word_answer_sentence_sound_or_picture(
+    repair, fault, before, after, extra_head,
+):
+    """Defect class: a word, answer, sentence, sound, picture or shadowed file slips through as an exercise form repair."""
+    page = "b1/aspect-past-tense"
+    repair[2](page, before, after, target_waiting={page: "sha256-v2-b64:" + "B" * 43}, extra_head=extra_head)
+    refusal = proof.publication(None, None, None)
+    assert refusal is not None and page in refusal and "missing" in refusal, fault
+    assert proof.main(["--pr", "77"]) == 1
+
+
+@pytest.mark.parametrize(("case", "public_waiting", "target_waiting", "expected_code"), [
+    ("outside list", {}, None, 1),
+    ("invented entry in target", {}, {"b1/aspect-past-tense": WAITING_FP}, 1),
+    ("invalid public entry", {"b1/aspect-past-tense": "not-a-fingerprint"}, None, 1),
+    ("corrupt public list", [], None, 2),
+])
+def test_exercise_repair_requires_public_before_check_entry_not_invented(
+    repair, case, public_waiting, target_waiting, expected_code,
+):
+    """Defect class: a page outside the live deployment's before-check.json, or an entry invented in the target commit, passes."""
+    page = "b1/aspect-past-tense"
+    repair[2](page, FROZEN_MARK, REPAIRED_MARK, public_waiting=public_waiting, target_waiting=target_waiting)
+    refusal = proof.publication(None, None, None)
+    assert refusal is not None, case
+    assert proof.main(["--pr", "77"]) == expected_code
+
+
+@pytest.mark.parametrize(("case", "page", "before", "after", "extra_base"), [
+    ("a1 workflow", "a1/around-the-city", FROZEN_MARK, REPAIRED_MARK, None),
+    ("bio workflow", "bio/anna-yaroslavna", FROZEN_MARK, REPAIRED_MARK, None),
+    ("hist workflow", "hist/baturyn-1708", FROZEN_MARK, REPAIRED_MARK, None),
+    ("workflow at public base", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
+     {"plans/workflow/a2.json": '{"steps": []}' }),
+    ("teacher record at public base", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
+     {"plans/teacher-reads/a2/aspect-concept.json": '{"page": "a2/aspect-concept"}' }),
+    ("hidden draft", "b1/aspect-past-tense",
+     FROZEN_MARK.replace("title: Aspect\n", "title: Aspect\ndraft: true\n"),
+     REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\ndraft: true\n"), None),
+    ("hidden published false", "b1/aspect-past-tense",
+     FROZEN_MARK.replace("title: Aspect\n", "title: Aspect\npublished: false\n"),
+     REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\npublished: false\n"), None),
+    ("missing frontmatter", "b1/aspect-past-tense",
+     FROZEN_MARK.split("---\n", 2)[2], REPAIRED_MARK.split("---\n", 2)[2], None),
+])
+def test_exercise_repair_never_applies_to_new_workflows_or_hidden_pages(
+    repair, case, page, before, after, extra_base,
+):
+    """Defect class: a new-workflow page (A1, life, history), a graduated page or a hidden page bypasses proof via before-check.json."""
+    repair[2](page, before, after, extra_base=extra_base)
+    refusal = proof.publication(None, None, None)
+    assert refusal is not None and page in refusal, case
+    assert proof.main(["--pr", "77"]) == 1
