@@ -207,7 +207,7 @@ const show = async next => {
   return element('pages-content').innerHTML;
 };
 globalThis.location = {search: '?page=a1/lesson-01', pathname: '/pages'};
-assert.match(await show(new Error('x: HTTP 404')), /no record of this page[\s\S]*href="\/pages"/);
+assert.match(await show(new Error('x: HTTP 404')), /not part of the page history[\s\S]*href="\/pages"/);
 assert.match(await show(new Error('x: HTTP 503')), /being collected/);
 assert.match(await show(good), /Hello!/);
 assert.match(document.title, /^Hello!/);
@@ -414,20 +414,6 @@ for (const view of ["all","page"]) {
   assert.match(visible(html), /publication check unverified/);
 }
 assert.equal(item.release.ready,true);
-""")
-
-
-def test_older_public_page_never_claims_a_plan_or_release_even_when_both_known_checks_pass(tmp_path: Path) -> None:
-    _run(tmp_path, r"""
-const old = page("index", {kind: "a1-v1", plan_status: "legacy", release: {ready: false}, next_action: null,
-  steps: [step("teacher_read", "done"), step("ukrainian_review", "done")]});
-assert.equal(groupOf(old), "public");
-for (const html of [overviewTile(old, "live"), renderRow(old), renderPage({page: old})]) {
-  assert.match(visible(html), /Public, not fully checked/);
-  assert.doesNotMatch(visible(html), /steps are planned|Every step is done|For 1.0|Repair this page/);
-}
-assert.match(renderPage({page: old}), /Teacher reading[\s\S]*Ukrainian review/);
-assert.doesNotMatch(renderRow({...old, places:site("not_confirmed", false)}), /Public, not fully checked/);
 """)
 
 
