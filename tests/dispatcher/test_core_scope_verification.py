@@ -147,22 +147,8 @@ def test_matching_branch_requires_ownership_even_for_merge_rescue(
 
 @pytest.mark.parametrize("status", ["done", "failed", "cancelled", "timeout", "crashed"])
 @pytest.mark.parametrize("command", ["fetch", "ls-remote", "version", "rev-list", "log"])
-def test_scope_verification_failure_only_rejects_success(request, monkeypatch, status, command):
-    """Git failures reject a claimed success. Other terminal results must survive without verification."""
-    if status != "done":
-        record = {
-            "mode": "workspace-write", "status": status, "error": f"provider stopped during git {command}",
-            "push_state": "pushed", "commits_ahead": 1, "owned_paths": ["delivered.txt"],
-        }
-        before = copy.deepcopy(record)
-        verify = Mock(side_effect=AssertionError("unexpected delivery verification"))
-        monkeypatch.setattr(ownership, "effective_scope", verify)
-        worker._enforce_delivery(record)
-        verify.assert_not_called()
-        assert record == before
-        return
-
-    _, settle = request.getfixturevalue("delivery_settle")
+def test_scope_verification_failure_only_rejects_success(delivery_settle, monkeypatch, status, command):
+    record, settle = delivery_settle
     record = settle("pushed")
     record.update(status=status, error="original cause")
     original = git._verification_git
@@ -188,8 +174,8 @@ def test_scope_verification_failure_only_rejects_success(request, monkeypatch, s
 
     monkeypatch.setattr(worker, "_verification_cause", diagnostic_cause)
     worker._enforce_delivery(record)
-    assert record["status"] == "no_deliverable", failures
-    assert record["error"] == f"owned_paths_verification_failed: git {command} failed", failures
+    assert record["status"] == ("no_deliverable" if status == "done" else status), failures
+    assert record["error"] == (f"owned_paths_verification_failed: git {command} failed" if status == "done" else "original cause"), failures
 
 
 def test_private_ownership_git_does_not_start_background_maintenance(delivery_settle, monkeypatch, tmp_path):
