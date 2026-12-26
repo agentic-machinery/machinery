@@ -9,6 +9,41 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.155"></a>
+## [0.1.155] - 2026-12-26
+
+### Added
+
+- Coordinator shifts report CPU time and peak memory; stale public burn rows gain no internal key ([#3684](https://github.com/agentic-machinery/machinery/pull/3684))
+- Replay recurring fleet mistakes in isolated Claude Code cases ([#3677](https://github.com/agentic-machinery/machinery/pull/3677))
+- Let an AGY write worker start a read-only helper ([#3683](https://github.com/agentic-machinery/machinery/pull/3683))
+
+### Changed
+
+- Batch digest reference reads ([#3682](https://github.com/agentic-machinery/machinery/pull/3682))
+- Catalog generated code patterns for the audit ([#3676](https://github.com/agentic-machinery/machinery/pull/3676))
+- Read the Claude adapter defaults from configuration ([#3680](https://github.com/agentic-machinery/machinery/pull/3680))
+- Wake local workers on pending replies ([#3672](https://github.com/agentic-machinery/machinery/pull/3672))
+- Defer account imports during prepared status lookup ([#3673](https://github.com/agentic-machinery/machinery/pull/3673))
+- Read one page per request ([#3678](https://github.com/agentic-machinery/machinery/pull/3678))
+- Skip checkout resolution for discarded ref updates ([#3685](https://github.com/agentic-machinery/machinery/pull/3685))
+- Limit reply searches to workers still waiting ([#3687](https://github.com/agentic-machinery/machinery/pull/3687))
+- Reuse review history and allowance groups across statistics views ([#3662](https://github.com/agentic-machinery/machinery/pull/3662))
+- Skip closed deliveries when claiming mail ([#3689](https://github.com/agentic-machinery/machinery/pull/3689))
+- Revalidate shared dashboard assets by their bytes ([#3697](https://github.com/agentic-machinery/machinery/pull/3697))
+- Limit task reads in reconcile and stalled work ([#3694](https://github.com/agentic-machinery/machinery/pull/3694))
+- Limit coordinator report reads to recent deliveries ([#3698](https://github.com/agentic-machinery/machinery/pull/3698))
+- Skip success timing details in error windows ([#3700](https://github.com/agentic-machinery/machinery/pull/3700))
+- Read bridge, ai_llm and Codex home models from configuration (S03a) ([#3699](https://github.com/agentic-machinery/machinery/pull/3699))
+- SILENT FAILURES — keep empty reports from clearing telemetry cases ([#3705](https://github.com/agentic-machinery/machinery/pull/3705))
+
+### Fixed
+
+- Pass over a permanently refused queue entry for the week ([#3686](https://github.com/agentic-machinery/machinery/pull/3686))
+- Omit pytest overlayfs xino fallback warnings from error digests ([#3692](https://github.com/agentic-machinery/machinery/pull/3692))
+- Read SQLite metrics and plane status without psycopg ([#3693](https://github.com/agentic-machinery/machinery/pull/3693))
+- Preserve large artifact trees through sealed and quiet import ([#3695](https://github.com/agentic-machinery/machinery/pull/3695))
+
 <a id="v0.1.154"></a>
 ## [0.1.154] - 2026-12-26
 
@@ -3873,7 +3908,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.154...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.155...HEAD
+[0.1.155]: https://github.com/agentic-machinery/machinery/compare/v0.1.154...v0.1.155
 [0.1.154]: https://github.com/agentic-machinery/machinery/compare/v0.1.153...v0.1.154
 [0.1.153]: https://github.com/agentic-machinery/machinery/compare/v0.1.152...v0.1.153
 [0.1.152]: https://github.com/agentic-machinery/machinery/compare/v0.1.151...v0.1.152
