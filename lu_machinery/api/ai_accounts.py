@@ -784,6 +784,10 @@ async def ai_accounts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     pool_states = subscriptions.pool_statuses(
         fresh_snapshot, config=fresh_config, now=now, readings=subscriptions.READINGS,
     )
+    pool_states = subscriptions.with_announced_reset(
+        pool_states, fresh_snapshot, subscriptions.announced_codex_reset(ctx.roots.batch_state_dir, now),
+        config=fresh_config, now=now,
+    )
     credit_statuses = dict(local["credits"])
     for pool, model in credit_models.items():
         if model.get("enabled") and model.get("reading") == "plan_credits":

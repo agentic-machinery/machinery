@@ -1698,7 +1698,7 @@
       too_fast: {symbol: "▲", label: "Too fast", cls: "is-too-fast", textCls: "bad", tier: 1},
       too_slow: {symbol: "▽", label: "Too slow", cls: "is-too-slow", textCls: "warn", tier: 2},
       unknown: {symbol: "?", label: "Unknown", cls: "is-unknown", textCls: "warn", tier: 3},
-      ok: {symbol: "●", label: "Ok", cls: "is-ok", textCls: "ok", tier: 4},
+      ok: {symbol: "●", label: "On plan", cls: "is-ok", textCls: "ok", tier: 4},
     }[verdict] || null;
   }
 
@@ -1727,23 +1727,6 @@
       return m ? `in ${h} h ${m} m` : `in ${h} h`;
     }
     return `in ${totalMin} m`;
-  }
-
-  function formatAccountDuration(seconds) {
-    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
-    const totalMin = Math.max(1, Math.round(seconds / 60));
-    if (totalMin >= 1440) {
-      const totalHours = Math.round(seconds / 3600);
-      const d = Math.floor(totalHours / 24);
-      const h = totalHours % 24;
-      return h ? `${d} d ${h} h` : `${d} d`;
-    }
-    if (totalMin >= 60) {
-      const h = Math.floor(totalMin / 60);
-      const m = totalMin % 60;
-      return m ? `${h} h ${m} m` : `${h} h`;
-    }
-    return `${totalMin} m`;
   }
 
   function formatAccountResetDate(iso) {
@@ -1851,7 +1834,6 @@
       shouldBeLeftPct: null,
       resetsAt: entry.expiresAt,
       resetPassed: Boolean(entry.expiresAt && accountReportedDate(entry.expiresAt)?.getTime() <= Date.now()),
-      runsOutAt: null,
       runsOutBeforeResetS: null,
       projectedExpirePct: null,
       burnPpPerH: null,
@@ -1865,15 +1847,18 @@
     };
   }
 
-  function normalizeResetCredits(rawResetCredits, fresh) {
+  function normalizeResetCredits(rawResetCredits, fresh, now) {
     if (!fresh) return null;
     if (rawResetCredits && typeof rawResetCredits === "object" && rawResetCredits.status === "ok"
-      && typeof rawResetCredits.available_count === "number" && rawResetCredits.available_count > 0) {
+      && typeof rawResetCredits.available_count === "number") {
+      // A bare day counts to its end. A page that stays open drops a reset when its time passes.
       const dates = (Array.isArray(rawResetCredits.expires_at) ? rawResetCredits.expires_at : [])
-        .map(v => ({raw: v, dt: accountReportedDate(v)}))
-        .filter(x => x.dt)
-        .sort((a, b) => a.dt.getTime() - b.dt.getTime());
-      return {count: rawResetCredits.available_count, earliestExpiry: dates[0]?.raw || null};
+        .map(v => ({raw: v, end: accountReportedDate(v)?.getTime() + (/^\d{4}-\d{2}-\d{2}$/.test(v) ? 86400000 : 0)}))
+        .filter(x => Number.isFinite(x.end))
+        .sort((a, b) => a.end - b.end);
+      const live = dates.filter(x => x.end > now);
+      const count = rawResetCredits.available_count - (dates.length - live.length);
+      if (count > 0) return {count, earliestExpiry: live[0]?.raw || null};
     }
     return null;
   }
@@ -1894,7 +1879,6 @@
       shouldBeLeftPct: null,
       resetsAt: null,
       resetPassed: false,
-      runsOutAt: null,
       runsOutBeforeResetS: null,
       projectedExpirePct: null,
       burnPpPerH: null,
@@ -1958,31 +1942,12 @@
     return "unknown";
   }
 
-  function buildVerdictDetail(row, now = Date.now()) {
+  function buildVerdictDetail(row) {
     if (row.kind === "credit_only" || row.kind === "sign_in_only") return row.verdictDetail || "";
     if (row.reading.status === "stale") return "reading is stale";
     if (row.reading.status === "missing") return accountPlainReason(row.reading.reason) || "no reading yet";
-    if (row.verdict === "used_up") {
-      const waitTxt = row.resetsAt ? formatAccountDuration((accountReportedDate(row.resetsAt)?.getTime() - now) / 1000) : "";
-      return waitTxt ? `empty now · ${waitTxt} to reset` : "empty now";
-    }
-    if (row.verdict === "too_fast") {
-      const runDt = accountReportedDate(row.runsOutAt);
-      if (runDt && runDt.getTime() <= now) return "projected empty; awaiting reading";
-      if (typeof row.runsOutBeforeResetS === "number" && Number.isFinite(row.runsOutBeforeResetS) && row.runsOutBeforeResetS > 0) {
-        return `empty ${formatAccountDuration(row.runsOutBeforeResetS)} too early`;
-      }
-      return row.forecast || "empty too early";
-    }
-    if (row.verdict === "too_slow") {
-      const pctVal = typeof row.projectedExpirePct === "number" && Number.isFinite(row.projectedExpirePct)
-        ? Math.round(row.projectedExpirePct) : null;
-      if (pctVal !== null && pctVal > 0) return `${pctVal}% lost at reset`;
-      return row.forecast || "left over at reset";
-    }
-    if (row.verdict === "ok") {
-      return row.fullSpeed ? "fine · full speed" : "fine";
-    }
+    if (row.verdict === "ok") return row.fullSpeed ? "full speed" : "";
+    if (row.verdict !== "unknown" || row.word) return "";
     return accountPlainReason(row.unknownReason) || "cannot be judged";
   }
 
@@ -2043,7 +2008,11 @@
       const leftPct = usedPct !== null ? Math.max(0, Math.min(100, 100 - usedPct)) : null;
       const targetUsed = fresh && !expired && validPct(acct.target_used_pct) ? acct.target_used_pct : null;
       const shouldBeLeftPct = targetUsed !== null ? Math.max(0, Math.min(100, 100 - targetUsed)) : null;
-      const verdict = deriveCentralVerdict(acct.verdict, acct.status, acct.exhausted === true, fresh && !expired);
+      const central = deriveCentralVerdict(acct.verdict, acct.status, acct.exhausted === true, fresh && !expired);
+      // The server decides the words and their sign (subscriptions.account_word). A row that the page or the store
+      // withdrew keeps no words.
+      const worded = central !== "unknown" && typeof acct.word === "string" && accountVerdictMeta(acct.word_kind);
+      const verdict = worded ? acct.word_kind : central;
       const burnPpPerH = fresh && !expired && typeof acct.burn_pp_per_h === "number" && Number.isFinite(acct.burn_pp_per_h)
         ? acct.burn_pp_per_h : null;
       const rawNeed = typeof acct.required_burn_pp_per_h === "number" && Number.isFinite(acct.required_burn_pp_per_h)
@@ -2093,18 +2062,18 @@
           reason: rowStale ? "stale_reading" : (acct?.reading?.reason || null),
         },
         verdict,
+        word: worded ? acct.word : null,
         unknownReason: rowStale ? "stale_reading" : resetPassed ? "reset_passed"
-          : expired ? "deadline_passed" : (acct.status_reason || acct?.reading?.reason || null),
-        forecast: fresh ? (acct.forecast || null) : null,
+          : expired ? (acct.announced_reset_at ? "reset_passed" : "deadline_passed") : (acct.status_reason || acct?.reading?.reason || null),
         routingHeld: fresh && !expired && acct.routing_held_reason ? (accountPlainReason(acct.routing_held_reason) || "held") : null,
         planProblem,
         fullSpeed: fresh && acct.full_speed === true,
         leftPct,
         shouldBeLeftPct,
         resetsAt: fresh ? (acct.resets_at || null) : null,
+        announcedResetAt: fresh && !resetPassed ? (acct.announced_reset_at || null) : null,
         resetPassed: Boolean(fresh && resetPassed),
-        resetCredits: normalizeResetCredits(acct.reset_credits, fresh && !resetPassed),
-        runsOutAt: fresh ? (acct.runs_out_at || null) : null,
+        resetCredits: normalizeResetCredits(acct.reset_credits, fresh && !resetPassed, now),
         runsOutBeforeResetS: fresh && typeof acct.runs_out_before_reset_s === "number" ? acct.runs_out_before_reset_s : null,
         projectedExpirePct: fresh
           ? (typeof acct.projected_expire_pct === "number" ? acct.projected_expire_pct : acct.projected_unused_pct)
@@ -2134,11 +2103,11 @@
     return {rows, boundS, snapshotStale: sectionStale, receivedAt: now};
   }
 
-  function renderAccountVerdictCell(row, now) {
+  function renderAccountVerdictCell(row) {
     const meta = accountVerdictMeta(row.verdict) || accountVerdictMeta("unknown");
-    const detail = buildVerdictDetail(row, now);
+    const detail = buildVerdictDetail(row);
     const parts = [
-      `<span class="acct-verdict ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span> ${escapeHtml(meta.label)}</span>`,
+      `<span class="acct-verdict ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span> ${escapeHtml(row.word ? row.word[0].toUpperCase() + row.word.slice(1) : meta.label)}</span>`,
     ];
     if (detail) parts.push(`<div class="acct-sub ${row.verdict === "ok" ? "ok" : row.verdict === "unknown" ? "muted" : meta.textCls}">${escapeHtml(detail)}</div>`);
     if (row.routingHeld) parts.push(`<div class="acct-sub bad">⚠ held: ${escapeHtml(row.routingHeld)}</div>`);
@@ -2153,7 +2122,7 @@
     if (row.reading.status === "missing") return text("no reading", "bad");
     if (row.resetPassed) return text("awaiting reading", "warn");
     if (!validPct(row.leftPct)) return text("unknown", "warn");
-    const leftText = `${Math.round(row.leftPct)}% left`;
+    const leftText = row.leftPct > 0 && row.leftPct < 1 ? "under 1% left" : `${Math.round(row.leftPct)}% left`;
     const shouldText = validPct(row.shouldBeLeftPct) ? `should be ${Math.round(row.shouldBeLeftPct)}%` : "target unknown";
     const behind = validPct(row.shouldBeLeftPct) && row.leftPct < row.shouldBeLeftPct - 1;
     return td(`<div class="acct-main${behind ? " warn" : ""}">${escapeHtml(leftText)}</div>`
@@ -2163,12 +2132,7 @@
   function renderAccountResetCell(row, now) {
     if (row.kind === "sign_in_only") return text("not read here", "muted");
     if (row.kind === "credit_only") {
-      if (!row.resetsAt) return text("no end date", "muted");
-      const dt = accountReportedDate(row.resetsAt);
-      if (!dt) return text("unknown", "muted");
-      const left = formatAccountTimeLeft((dt.getTime() - now) / 1000);
-      return td(`<div class="acct-main reset-date">${escapeHtml(formatAccountShortDate(row.resetsAt))}</div>`
-        + (left ? `<div class="acct-sub muted reset-in">${escapeHtml(left)}</div>` : ""));
+      return text("not reported", "muted");
     }
     if (row.reading.status === "stale") return text("stale", "warn");
     if (row.reading.status === "missing") return text("no reading", "bad");
@@ -2181,8 +2145,10 @@
     if (row.resetPassed || dt.getTime() <= now) {
       return td(`<div class="acct-main warn">passed · awaiting reading</div><div class="acct-sub muted">${escapeHtml(utc(row.resetsAt))}</div>${rcHtml}`);
     }
-    const left = formatAccountTimeLeft((dt.getTime() - now) / 1000);
-    return td(`<div class="acct-main reset-date">${escapeHtml(formatAccountResetDate(row.resetsAt))}</div>`
+    const announced = accountReportedDate(row.announcedResetAt);
+    const left = formatAccountTimeLeft(((announced || dt).getTime() - now) / 1000);
+    return td(`<div class="acct-main reset-date">${escapeHtml(formatAccountResetDate(row.announcedResetAt || row.resetsAt))}</div>`
+      + (announced ? '<div class="acct-sub muted">announced by the provider</div>' : "")
       + (left ? `<div class="acct-sub muted reset-in">${escapeHtml(left)}</div>` : "")
       + rcHtml);
   }
@@ -2241,7 +2207,8 @@
     const html = items.map(c => {
       if (c.stale) return '<div class="acct-credit-item warn">⚠ stale</div>';
       const endDate = formatAccountShortDate(c.expiresAt);
-      const endVerb = c.kind === "plan_credits" ? "renews" : "ends";
+      // Google names no end date for these credits: the one we have is our own setting.
+      const endVerb = c.kind === "plan_credits" ? "renews" : /^gemini:/.test(c.id) ? "our own end date:" : "ends";
       const days = endDate ? accountDaysUntil(c.expiresAt, now) : null;
       const endNote = endDate
         ? `${endVerb} ${endDate}${days !== null && days >= 0 && days <= 14 ? ` (${days} d)` : ""}`
@@ -2264,7 +2231,7 @@
     const plan = row.plan;
     if (!plan || typeof plan !== "object") return text("unknown", "muted");
     if (plan.status === "credit_expiry") {
-      return plan.ends_on ? text(`ends ${plan.ends_on}`, "muted") : text("not configured", "muted");
+      return text("not reported", "muted");
     }
     if (plan.status !== "ok") return text("unknown", "muted");
     if (plan.cancelled) {
@@ -2342,7 +2309,7 @@
         + (row.ownComputerUsage ? `<div class="acct-sub muted">Own computers · 7 days<br>${escapeHtml(row.ownComputerUsage)}</div>` : "");
       const cells = [
         td(nameHtml, "acct-name"),
-        renderAccountVerdictCell(row, now),
+        renderAccountVerdictCell(row),
         renderAccountWeeklyCell(row),
         renderAccountResetCell(row, now),
         renderAccountSpeedCell(row),

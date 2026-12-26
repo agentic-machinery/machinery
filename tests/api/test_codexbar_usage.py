@@ -2347,7 +2347,7 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     assert 'Current catalog models.' not in rendered
     row = _home_row(rendered, 'Codex a')
     assert '70% left' in row and 'deficit' not in row.lower()
-    assert 'Too fast' in row and 'too early' in row
+    assert '▲</span> Empty ' in row and 'too early' in row
     assert 'Thu 3 Jan, 00:00 UTC' in row and 'in 1 d 12 h' in row
     assert 'fresh' in row and '30 s old' in row
     pools = {

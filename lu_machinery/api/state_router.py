@@ -4631,6 +4631,17 @@ def compute_account_pace(
             status = "unknown"
             status_reason = str(weekly.get("reason") or "no_weekly_window")
 
+    announced_dt = subscriptions._moment(verdict.get("announced_reset_at")) if effective_status == "fresh" else None
+    # The sentence the pages show. ``verdict`` stays what routing reads.
+    word_kind, word = subscriptions.account_word(
+        acct_verdict["verdict"],
+        used_pct=used_exact,
+        left_at_end_pct=acct_verdict["projected_expire_pct"],
+        short_s=acct_verdict["runs_out_before_reset_s"],
+        back_at=announced_dt or subscriptions._moment(resets_at),
+        now=now,
+    )
+
     routing_held_reason: str | None = None
     if (
         effective_status == "fresh"
@@ -4663,17 +4674,18 @@ def compute_account_pace(
             }
         else:
             banked = panel_values.mapping(row.get("banked_resets"))
-            if banked.get("status") == "ok" and isinstance(banked.get("count"), int) and banked["count"] > 0:
-                expiries = [
-                    str(item["expires_on"])
-                    for item in (banked.get("items") or [])
-                    if isinstance(item, Mapping) and isinstance(item.get("expires_on"), str) and item["expires_on"]
-                ]
-                reset_credits_out = {
-                    "status": "ok",
-                    "available_count": banked["count"],
-                    "expires_at": expiries[:16],
-                }
+            if banked.get("status") == "ok" and isinstance(banked.get("count"), int):
+                expiries, left = [], banked["count"]
+                for item in panel_values.rows(banked.get("items"), 64):
+                    if not isinstance(item.get("expires_on"), str) or not item["expires_on"]:
+                        continue
+                    if subscriptions.free_reset_passed(item["expires_on"], now):
+                        count = item.get("count")
+                        left -= count if isinstance(count, int) else 1
+                    else:
+                        expiries.append(item["expires_on"])
+                if left > 0:
+                    reset_credits_out = {"status": "ok", "available_count": left, "expires_at": expiries[:16]}
 
     return {
         "pool": pool,
@@ -4682,6 +4694,8 @@ def compute_account_pace(
         "watch_only": subscriptions.is_watch_only(account),
         "verdict": acct_verdict["verdict"],
         "verdict_label": acct_verdict["verdict_label"],
+        "word": word,
+        "word_kind": word_kind,
         "projected_expire_pct": acct_verdict["projected_expire_pct"],
         "required_burn_pp_per_h": acct_verdict["required_burn_pct_per_hour"],
         "held_by_line": acct_verdict["held_by_line"],
@@ -4712,6 +4726,7 @@ def compute_account_pace(
         "plan_problem": panel_values.choice(verdict.get("plan_problem"), subscriptions.PLAN_PROBLEMS),
         "resets_at": resets_at,
         "resets_in_s": resets_in_s,
+        "announced_reset_at": subscriptions._iso(announced_dt) if announced_dt is not None else None,
         "target_at": target_at,
         "deadline_at": deadline_at,
         "five_hour": five_hour,
@@ -4748,6 +4763,11 @@ def build_pace_snapshot(
         if pool_states is None
         else pool_states
     )
+    if ctx is not None:
+        states = subscriptions.with_announced_reset(
+            states, subs_snap, subscriptions.announced_codex_reset(ctx.roots.batch_state_dir, current_time),
+            config=pace_cfg, now=current_time,
+        )
     public_logins = _cached_public_logins(current_time) if logins is None else panel_values.mapping(logins)
     logins_state = str(public_logins.get("state") or "unknown")
     login_by_account = {

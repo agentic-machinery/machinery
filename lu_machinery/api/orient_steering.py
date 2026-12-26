@@ -1165,7 +1165,9 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
             subs = readers.subscriptions
             snap = subs.subscriptions_snapshot(now=now)
             cfg = subs.pace_config_or_none()
-            states = subs.pool_statuses(snap, config=cfg, now=now, readings=subs.READINGS)
+            states = subs.with_announced_reset(
+                subs.pool_statuses(snap, config=cfg, now=now, readings=subs.READINGS), snap,
+                subs.announced_codex_reset(ctx.roots.batch_state_dir, now), config=cfg, now=now)
             subs_bundle.update(snapshot=snap, config=cfg, pool_states=states)
         return subs_bundle["snapshot"], subs_bundle["config"], subs_bundle["pool_states"]
 
