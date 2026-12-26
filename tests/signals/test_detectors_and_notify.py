@@ -282,6 +282,38 @@ def test_telemetry_completeness_replay_freshness_missing_thresholds_and_healthy_
     assert by_subj_unavail["unknown-share:lead_time_p50_s"].reason_code == "telemetry_measure_unavailable"
 
 
+@pytest.mark.parametrize(
+    ("metrics", "expected"),
+    [
+        ([], ReadingStatus.UNKNOWN),
+        ([None, {}], ReadingStatus.UNKNOWN),
+        ([{"id": "lead_time", "this_week": {}}], ReadingStatus.UNKNOWN),
+        ([{"id": "lead_time", "this_week": {"denominator": 12, "unknown_share": None}}], ReadingStatus.UNKNOWN),
+        ([{"id": "lead_time", "this_week": {"denominator": True, "unknown_share": 0.0}}], ReadingStatus.UNKNOWN),
+        # A measured week with no events is distinct from a missing measurement.
+        ([{"id": "lead_time", "this_week": {"denominator": 0, "unknown_share": None}}], ReadingStatus.CLEAR),
+    ],
+)
+def test_unusable_process_metrics_cannot_clear_a_telemetry_incident(
+    metrics: list[Any], expected: ReadingStatus,
+) -> None:
+    """A fresh envelope and healthy settlement feed cannot establish that measurements recovered."""
+    spec = load_registry(check_imports=False, check_runbooks=False).by_id("telemetry-completeness")
+    assert spec is not None
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+
+    def fetch(url: str, _timeout: float) -> dict[str, Any]:
+        result: dict[str, Any] = {"metrics": metrics} if url.endswith("/process-report") else {"unknown_by_reason": {}}
+        return {"generated_at": now.isoformat(), "result": result}
+
+    output = detect_telemetry_completeness(
+        spec, now=now, fetcher=fetch,
+        thresholds={UNKNOWN_SHARE_THRESHOLD_KEY: 0.05, UNRECORDED_CAUSE_THRESHOLD_KEY: 0},
+    )
+    assert output.source_unknown == (expected is ReadingStatus.UNKNOWN)
+    assert [reading.status for reading in output.readings] == [expected]
+
+
 def test_operator_cli_signed_out_and_monitor_health_detectors() -> None:
     """Defect class: CLI sign-out or Monitor outage goes undetected or stale alerts falsely clear (AC-07)."""
     reg = load_registry(check_imports=False, check_runbooks=False)
