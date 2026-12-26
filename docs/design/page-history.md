@@ -21,6 +21,22 @@ Both serve a stored snapshot, collected every 3 minutes from the step files in t
 (`plans/workflow/*.json`), the proof files, the Git history and the task records. The program works the
 actual state out from proofs. Nobody types it in.
 
+### The open page
+
+`GET /api/state/page-live/v1/{kind}/{slug}` gives one page as it is now. An open page asks every 5 seconds while it
+is visible, with the revision it shows. When nothing changed the answer holds only the times and the sources.
+`lu_machinery/api/page_live.py` collects that one page again when the task records, the reviews, the messages or our
+files moved. It writes nothing: the collection of all pages keeps the permanent records.
+
+- A page in work has a row for what is public now and a row for each open pull request that changes its files. The
+  same program counts both. For the new version the files of the pull request lie over the merged ones. It cannot
+  be published or looked at before the merge, so those steps stay open.
+- A row has no count until all its files are read. A merged version stays until its files are in our copy.
+- GitHub is read every 30 seconds in the background, and only while somebody looks. The answer never waits for it.
+- `sources` names our files, the task records, the messages and GitHub, each with the time of its last good read.
+  The page names a late or silent source with its age and keeps the last answer from it.
+- A page without a step file (KubeDojo) has no live view. The page then shows the stored records.
+
 A checked step keeps the time of the approval that the page's reading record links for it. A later approval of
 the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
 recordings it names (`sound_sha256`). Then it may also be older than a repeated final reading. Every other step keeps

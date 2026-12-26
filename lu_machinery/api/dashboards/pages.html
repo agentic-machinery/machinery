@@ -40,6 +40,9 @@
   .pl-rows li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   .pl-rows p { margin: 2px 0 0; max-width: 80ch; }
   .pl-rows a { font-weight: 600; }
+  .pl-now { max-width: 80ch; margin: 10px 0; border-top: 1px solid var(--line); }
+  .pl-now h3 { margin: 0 0 2px; color: var(--fg); }
+  #pages-live p { margin: 0 0 4px; }
   .pl-group { font-size: 14px; color: var(--fg); margin: 18px 0 2px; }
   .pl-cells { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0; }
   .pl-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; border: 1px solid; border-radius: 4px; font-size: 12px; font-weight: 700; line-height: 1; }
@@ -113,6 +116,7 @@
       <label>Find a title <input class="pl-search" id="filter-text" type="search" autocomplete="off"></label>
     </form>
     <p id="pages-count" class="muted" role="status" hidden></p>
+    <div id="pages-live" hidden></div>
     <div id="pages-content" class="stacked">Loading…</div>
   </section>
   <dialog id="page-confirm" aria-labelledby="request-title"></dialog>
@@ -126,6 +130,8 @@ const {
 
 const LIST_URL = "/api/state/pages/v1";
 const DETAIL_URL = "/api/state/page/v1";
+const LIVE_URL = "/api/state/page-live/v1";
+const LIVE_EVERY_MS = 5000; // not-a-parameter: an open page shows a change within 10 seconds
 const REQUESTS_URL = "/api/state/page-requests/v1";
 // Where the content lives: its files and pull requests, and the public site. The server fills in the repository's name.
 const content = {files: null, site: null};
@@ -181,6 +187,9 @@ const REASONS = {
   git_unavailable: "The history of the files could not be read.",
   a1_unit_unknown: "The plan does not say which unit this lesson belongs to, so its files cannot be found.",
   proof_file_unreadable: "The record exists, but it cannot be read.",
+  version_not_read_yet: "Its files are being read from GitHub.",
+  version_unreadable: "One of its files could not be read, so its steps are not counted.",
+  page_not_found: "Its files do not hold this page.",
 };
 
 const COUNTED_REASONS = [
@@ -425,14 +434,18 @@ function versionHistory(page) {
     + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
 }
 
-function renderRow(page) {
+function stepCells(page) {
   const steps = list(page.steps);
   const earlier = steps.filter(predates).length;
   const accepted = steps.filter(isAccepted).length, done = steps.filter(step => step.status === "done").length;
   const label = `${done} of ${steps.length - earlier} steps are done${accepted ? `, ${accepted} accepted without being done` : ""}`
     + (earlier ? `, ${earlier} predate record keeping` : "");
-  const cells = done + accepted + earlier
-    ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : "";
+  return {label, html: done + accepted + earlier
+    ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : ""};
+}
+
+function renderRow(page) {
+  const cells = stepCells(page).html;
   return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
     + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${!isCoverage(page) && page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
     + versionHistory(page) + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
@@ -834,6 +847,59 @@ function renderBackground(page) {
   return out.length ? `<h3>Behind it</h3>${out.join("")}` : "";
 }
 
+// A page in work has two rows: what is public now, and each new version in an open pull request.
+function renderVersions(page, work) {
+  if (!work.length) return versionHistory(page);
+  const said = item => {
+    const {label, html} = stepCells(item);
+    return `${html}<p>${escapeHtml(label)}.</p>`;
+  };
+  const rows = work.map(item => {
+    const url = safeHttpUrl(item.url);
+    const name = `pull request ${item.number}`;
+    const state = item.merged_at ? `Merged ${day(item.merged_at)}. It is not in our files yet.`
+      : `${item.draft ? "A draft. " : ""}Last change to its files: ${day(item.changed_at) || "not known"}.`;
+    const open = list(item.steps).filter(step => !settled(step));
+    return `<li data-detail-key="work:${escapeHtml(item.number)}"><h3>New version in work</h3>`
+      + `<p>${url ? `<a href="${escapeHtml(url)}">${escapeHtml(name)}</a>` : escapeHtml(name)} · ${titleHtml(item.title || "")}</p>`
+      + (item.steps ? said(item) + (open.length ? fold(`work-open:${escapeHtml(item.number)}`, `${count(open.length, "step", "steps")} still open`,
+        `<ul>${open.map(step => `<li>${escapeHtml(`${stepName(step)}: ${differenceText(step, item.steps)}`)}</li>`).join("")}</ul>`) : "")
+        : `<p class="warn">${escapeHtml(`Its steps are not known. ${reasonText(item.reason) || words(item.reason)}`)}</p>`)
+      + `<p class="muted">${escapeHtml(state)}</p></li>`;
+  }).join("");
+  return `<ul class="pl-rows pl-now"><li><h3>${isPublic(page) ? "Public now" : "In our files now"}</h3>${versionHistory(page)}${said(page)}</li>${rows}</ul>`;
+}
+
+const OWN_SOURCES = {files: "Our own files", tasks: "The list of tasks", messages: "The messages"};
+const SOURCE_REASONS = {
+  github_rate_limited: "The limit of calls is reached.",
+};
+
+// Each source that is late or silent is named with its age. Its last answer stays on the page.
+function sourceText(source, now) {
+  const read = toDate(source.read_at);
+  const from = read ? `What you see from there is from ${clockUtc(read)} (${plainAge((now - read) / 1000) || "age not known"}).` : "Nothing from there is shown.";
+  if (source.id === "files" && source.state === "late") {
+    const since = toDate(source.since);
+    return `Our copy of the merged files is behind GitHub. The change of ${day(source.since) || "a time that is not known"}`
+      + ` (${(since && plainAge((now - since) / 1000)) || "age not known"}) is not here yet.${read ? ` Our copy was read at ${clockUtc(read)}.` : ""}`;
+  }
+  if (Object.hasOwn(OWN_SOURCES, source.id)) return `${OWN_SOURCES[source.id]} cannot be read at the moment. ${from}`;
+  if (source.state === "reading") return "GitHub is being read. A new version in work can be missing here.";
+  if (source.state === "late") return `GitHub was not read in time. ${from}`;
+  return `GitHub cannot be read at the moment. ${SOURCE_REASONS[source.reason] ? `${SOURCE_REASONS[source.reason]} ` : ""}${from}`;
+}
+
+// The line above the page. It changes with every look, the page below only when something happened.
+function liveHtml(live, silent = null, now = Date.now()) {
+  if (!live) return '<p class="warn">The live view does not answer. These are the stored records, and versions in work are not shown.</p>';
+  const looked = toDate(live.looked_at);
+  const warnings = list(live.sources).filter(source => source?.state !== "ok").map(source => sourceText(source, now));
+  if (silent) warnings.unshift(`${silent} Newer changes can be missing here.`);
+  return `<p>Last change: <b>${escapeHtml(day(live.changed_at) || "not known")}</b> · Last look: <b>${looked ? clockUtc(looked) : "not known"}</b></p>`
+    + warnings.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("");
+}
+
 function renderPage(data) {
   const page = object(data.page);
   if (!page) return "<p>Not known: the answer holds no page.</p>";
@@ -852,7 +918,7 @@ function renderPage(data) {
     : "Not known: the records name no steps for this page.";
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${isCoverage(page) ? "" : page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
-    + versionHistory(page) + `<p>${escapeHtml(summary)}</p>`
+    + renderVersions(page, list(data.work).filter(object)) + `<p>${escapeHtml(summary)}</p>`
     + (isCoverage(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
     + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${isCoverage(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
@@ -949,10 +1015,10 @@ function filterAddress(filter) {
   return search ? `/pages?${search}` : "/pages";
 }
 
-function sourceUrl(address) {
+function sourceUrl(address, base = DETAIL_URL) {
   if (address.view !== "page") return LIST_URL;
   const [kind, ...slug] = address.page.split("/");
-  return `${DETAIL_URL}/${encodeURIComponent(kind)}/${encodeURIComponent(slug.join("/"))}`;
+  return `${base}/${encodeURIComponent(kind)}/${encodeURIComponent(slug.join("/"))}`;
 }
 
 function render(address, data, reading, opened, failure = null) {
@@ -984,6 +1050,8 @@ function boot() {
   let last = null;   // the last good answer; it stays on the page when a later call fails
   let failure = null;   // why the newest call gave nothing; it stays until a call succeeds
   let orders = [], revision = 0;
+  let stored = false;   // the page has no live view: no step file names its kind
+  let taken = null;   // an answer that the live look already has, for the next painting
   let held = null;   // the list is large and collected every few minutes: a young answer is used again without a call
 
   element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
@@ -1015,12 +1083,61 @@ function boot() {
     replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened, failure));
   }
 
+  function paintLive(silent = null) {
+    const box = element("pages-live");
+    box.hidden = !last || stored;
+    if (last) box.innerHTML = liveHtml(object(last.data.live), silent);
+  }
+
+  // The stored records help only when there is no live answer yet: they can be older than what is on the page.
+  async function readPage(url) {
+    const answer = taken;
+    taken = null;
+    if (answer) return answer;
+    try {
+      const reading = await Machinery.fetchJson(sourceUrl(address, LIVE_URL));
+      stored = false;
+      return reading;
+    } catch (error) {
+      if (last?.data.live) throw error;
+      stored = /HTTP 404/.test(String(error?.message));
+      return Machinery.fetchJson(url);
+    }
+  }
+
+  let looking = false;
+  async function lookAgain() {
+    const shown = object(last?.data.live);
+    if (looking || stored || document.visibilityState === "hidden") return;
+    looking = true;
+    try {
+      if (!shown) {   // the first live answer failed: ask again now, and not at the next refresh of the panel
+        await runner.loadPanel(runner.panels[0]);
+        return;
+      }
+      const reading = await Machinery.fetchJson(`${sourceUrl(address, LIVE_URL)}?known=${encodeURIComponent(shown.revision)}`);
+      if (last.data.live !== shown) return;   // the page was painted again in the meantime
+      if (reading.data.unchanged === true && !failure) {
+        last = Object.assign(last, reading, {data: {...last.data, live: reading.data.live}});
+        paintLive();
+      } else {
+        taken = reading.data.unchanged === true ? {...reading, data: {...last.data, live: reading.data.live}} : reading;
+        await runner.loadPanel(runner.panels[0]);
+      }
+    } catch (error) {
+      paintLive(failureText(error, true));
+    } finally {
+      taken = null;
+      looking = false;
+    }
+  }
+
   const runner = createPanelRunner({
     singleAsOf: true,
     fetchJson: async url => {
       if (!isPage && held && panelFreshness(held).state === "fresh" && panelAgeSeconds(held) < panelBoundSeconds(held) / 2) return held;
       held = null;
-      const reading = await Machinery.fetchJson(url);
+      const reading = await (isPage ? readPage(url) : Machinery.fetchJson(url));
       if (!isPage) reading.data = expandList(reading.data);
       const page = reading.data.page;
       if (isPage && page?.workflow_sha256) {
@@ -1049,10 +1166,12 @@ function boot() {
         else if (last) return render(address, last.data, last, opened, failure);
         if (isPage && object(data.page)) document.title = `${pageTitle(data.page)} — How each page was made — Machinery`;
         paintFilters(data);
+        if (isPage) paintLive();
         return render(address, data, readings[0], opened);
       },
       renderError: error => {
         failure = failureText(error, isPage);
+        if (isPage) paintLive(failure);
         if (last) return render(address, last.data, last, opened, failure);
         return `<p class="warn">${escapeHtml(failure)}</p>${isPage ? '<p><a href="/pages">Look for it in all pages</a></p>' : ""}`;
       },
@@ -1086,6 +1205,10 @@ function boot() {
     repaint();
   });
   runner.start();
+  if (isPage) {
+    setInterval(lookAgain, LIVE_EVERY_MS);
+    document.addEventListener("visibilitychange", lookAgain);
+  }
 }
 
 if (typeof document === "object" && document?.getElementById("pages-content")) boot();
