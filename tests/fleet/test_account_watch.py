@@ -1704,3 +1704,30 @@ def test_verdict_change_sends_one_message_per_transition(tmp_path):
     assert len(verdict_msgs) == 3
     assert "claude:b verdict changed to unknown" in verdict_msgs[2][1]
 
+
+
+def test_tick_reads_the_six_hours_of_the_forecast_and_not_the_whole_history(tmp_path: Path, monkeypatch) -> None:
+    """Faults: each run parses a history that nobody prunes, or its tail ends before the oldest reading of the burn."""
+    now = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.UTC)
+    reset = now + dt.timedelta(hours=60)
+    lines = []
+    for minute in range(3 * 24 * 60, -1, -1):  # one sample a minute; used rises in the first of the last six hours only
+        at = aw._utc(now - dt.timedelta(minutes=minute))
+        used = 40.0 if minute > 360 else 40.0 + min(360 - minute, 60) / 10
+        lines.append(json.dumps({
+            "provider": "claude", "slot": "claude:a", "window": "weekly", "observed_at": at, "source_observed_at": at,
+            "used_percent": used, "resets_at": aw._utc(reset), "status": "known", "reason": None,
+        }) + "\n")
+    history = tmp_path / "samples.jsonl"
+    history.write_text("".join(lines), encoding="utf-8")
+    parsed: list[object] = []
+    validate = aw.quota_history._validate
+    monkeypatch.setattr(aw.quota_history, "_validate", lambda row: parsed.append(row) or validate(row))
+    monkeypatch.setattr(aw.quota_history, "_TAIL_BYTES", 16 * 1024, raising=False)  # about an hour of these samples
+    report = aw.tick(
+        budget=_budget(now, {"claude:a": _pool_row(now, used_pct=46.0, hours_left=60.0, burn=9.0, in_flight=1)}),
+        config=subscriptions.read_pace_config(), history_path=history, state_dir=tmp_path / "state", now=now,
+        dry_run=True, notify_fn=lambda _r, _b, _k: True,
+    )
+    assert report["pools"]["claude:a"]["effective_burn_pct_per_hour"] == 1.0
+    assert len(parsed) < len(lines) / 2

@@ -26,6 +26,8 @@ from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
 
 # Deepest JSON this module reads (json_depth): the Monitor routing-budget response and its own sample lines.
 _JSON_MAX_DEPTH = 128
+# First read of :func:`load_since`: over two days of samples ten minutes apart.
+_TAIL_BYTES = 1024 * 1024  # not-a-parameter: first read size, doubled until the asked time is covered
 
 SLOTS = (
     "codex", "codex:a", "codex:b", "claude:a", "claude:b", "grok",
@@ -341,20 +343,51 @@ def _validate(row: Any) -> dict[str, Any] | None:
     return {**row, **parsed, "observed_at": observed}
 
 
+def _sample(line: bytes) -> dict[str, Any] | None:
+    """One stored line as a valid sample, else None: invalid or too deeply nested JSON, or an unhashable value."""
+    try:
+        return _validate(json_depth.loads(line, max_depth=_JSON_MAX_DEPTH))
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
 def load(path: Path) -> tuple[list[dict[str, Any]], int]:
     """Valid samples in file order, and the count of lines that are not valid records."""
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
         return [], 0
-    parsed = []
-    for line in filter(bytes.strip, raw.split(b"\n")):  # JSONL is LF-delimited; U+2028 stays inside a record
-        try:
-            parsed.append(_validate(json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)))
-        except (TypeError, ValueError, RecursionError):  # invalid or too deeply nested JSON, or an unhashable value
-            parsed.append(None)
+    # JSONL is LF-delimited; U+2028 stays inside a record
+    parsed = [_sample(line) for line in filter(bytes.strip, raw.split(b"\n"))]
     samples = [sample for sample in parsed if sample is not None]
     return samples, len(parsed) - len(samples)
+
+
+def load_since(path: Path, since: dt.datetime) -> list[dict[str, Any]]:
+    """Valid samples in file order, from the end of the append-only file back to one observed before ``since``.
+
+    Older samples come along; a caller filters by time. The bytes read double until the time is covered or the
+    file is read whole, so a dense or damaged tail never hides a needed sample. Collections append in time
+    order except for ones that overlap: a caller adds a margin to ``since`` for those.
+    """
+    try:
+        handle = path.open("rb")
+    except FileNotFoundError:
+        return []
+    with handle:
+        size, span = handle.seek(0, os.SEEK_END), _TAIL_BYTES
+        while True:
+            start = max(0, size - span)
+            handle.seek(start)
+            lines = handle.read().split(b"\n")
+            if start == 0:
+                break
+            del lines[0]  # cut by the seek
+            oldest = next(filter(None, map(_sample, lines)), None)
+            if oldest is not None and dt.datetime.fromisoformat(oldest["observed_at"]) < since:
+                break
+            span *= 2
+    return [sample for sample in map(_sample, lines) if sample is not None]
 
 
 def _weekday(stamp: str | None) -> str | None:
