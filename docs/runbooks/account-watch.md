@@ -75,6 +75,17 @@ again with `--worklist-start`. It chooses the server, honors earlier admission t
 the load limit. With `--no-queue`, a refusal leaves the job on this list alone. A proven refusal
 leaves room for later jobs on the same tick.
 
+A refusal that names the job itself is permanent: a bad brief, option or owned path, a closed or
+unusable card, a model the catalog does not allow, or a missing safety boundary. The watch sends
+`claude-cto` one notice with the reason and passes the job over on that account until its allowance
+resets. Later jobs can still start. `status --json` lists these jobs under `permanent_refusals` with
+the account, reason and reset time. To try one sooner, repair the cause, then remove the job and
+enqueue it again. The next tick after a reset or a removal drops the old record.
+
+Every other refusal is tried again on the next tick: capacity, load, pace, placement, an account
+fault, a live writer on the same paths, an open dependency, a Git or GitHub failure, or an unknown
+cause. Exit 2 alone does not make a refusal permanent, because a Git failure exits 2 as well.
+
 The watch reserves each attempt before invoking dispatch. A writer reserves its paths and generated
 companions. Another writer in the same repository must avoid those paths, their parents and their
 descendants. Dispatch also checks other live writers at admission.

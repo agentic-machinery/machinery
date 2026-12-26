@@ -1453,6 +1453,137 @@ def test_lost_pre_admission_refusal_does_not_wedge_the_next_tick(tmp_path):
     assert len(calls) == 1 and _state(tmp_path)["totals"] == {"codex:a": 1}
 
 
+def _refuse(cmd, now, bucket=None, error=None):
+    """What the dispatcher leaves: its marker, then a refusal record or, for a brief or option, its last stderr line."""
+    task = cmd[cmd.index("--task-id") + 1]
+    if bucket is None:
+        return 2, f"worklist_refused {task}\ndispatcher: {error}"
+    aw.store.record_path(f"refusal-{task}").write_text(json.dumps(dict(
+        task_id=f"refusal-{task}", run_nonce="a" * 32, schema_version=2, status="failed", requested_task_id=task,
+        never_started_reason=bucket, error=f"{bucket}: {error}", finished_at=now.isoformat(), pid=None)))
+    return 2, f"worklist_refused {task}"
+
+
+def _refusal_cycles(tmp_path, bucket, error, *, ticks=2):
+    """Queue a refused job before valid ones; return the item tried first to last in each tick, and the notices."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    bad = aw.enqueue_item(state, _writer(tmp_path))
+    for idx in range(ticks):
+        aw.enqueue_item(state, {**bad, "item_id": f"good-{idx}", "max_duration_s": 60})
+    tried, notices = [], []
+    for idx in range(ticks):
+        at = now + dt.timedelta(hours=idx)
+        tried.append([])
+
+        def dispatch(cmd, at=at):
+            item = json.loads((state / "account_watch_state.json").read_text())["dispatches"]["codex:a"]["item_id"]
+            tried[-1].append(item)
+            return _refuse(cmd, at, bucket, error) if item == bad["item_id"] else _record(cmd, at)
+
+        pools = {"codex:a": _pool_row(at, used_pct=20, hours_left=100 - idx)}
+        _cycle(tmp_path, pools, dispatch, at, notify_fn=_capture_notice(notices))
+    return bad, tried, [body for _, body in notices if "refused" in body or "failed" in body]
+
+
+@pytest.mark.parametrize("bucket, error", [
+    (None, "brief_path_missing: docs/gone.md absent at start, so it cannot be deleted"),
+    (None, "invalid_agent_model"),
+    ("route_eligibility", "task_card_unreadable: o/r#1: worklist requires an open issue"),
+    ("route_eligibility", "model 'old' is retired in the model catalog (old); use new"),
+    ("boundary_refusal", "push_gate_undeclared"),
+])
+def test_permanent_refusal_is_passed_over_for_the_week_while_later_jobs_start(tmp_path, capsys, bucket, error):
+    """#2914 F7: the watch forgot a permanent refusal after each tick and tried the broken job first again."""
+    bad, tried, notices = _refusal_cycles(tmp_path, bucket, error)
+    assert tried == [[bad["item_id"], "good-0"], ["good-1"]]
+    assert len(notices) == 1 and error in notices[0]
+    assert aw.main(["--state-dir", str(tmp_path / "state"), "status"]) == 0
+    [shown] = json.loads(capsys.readouterr().out)["permanent_refusals"]
+    assert (shown["item_id"], shown["pool"]) == (bad["item_id"], "codex:a") and error in shown["reason"]
+
+
+@pytest.mark.parametrize("bucket, error", [
+    ("admission_capacity", "host is busy"),
+    ("headroom", "model paused"),
+    ("route_eligibility", "owned_path_overlap_refused: owned paths overlap live write tasks brief_fix"),
+    ("route_eligibility", "task_card_dependency_refused: o/r#1 depends on o/r#2 (open); dispatch once they close"),
+    ("route_eligibility", "task_card_unreadable: o/r#1: GitHub read failed"),
+    ("route_eligibility", "placement_server_ineligible: peer: quarantined"),
+    ("route_eligibility", "cannot read model catalog model_catalog.yaml: busy"),
+    (None, "git fetch failed"),
+    (None, "brief_base_unreadable: cannot inspect the planned Git tree"),
+])
+def test_transient_refusal_is_tried_again_on_the_next_tick(tmp_path, bucket, error):
+    """A temporary cause recorded as permanent would lose the job for a whole week. Exit 2 is the same for both."""
+    bad, tried, _ = _refusal_cycles(tmp_path, bucket, error)
+    assert tried == [[bad["item_id"], "good-0"], [bad["item_id"], "good-1"]]
+    assert not _state(tmp_path)["permanent_refusals"]
+
+
+@pytest.mark.parametrize("change", ["reset", "requeued"])
+def test_permanent_refusal_ends_with_the_window_or_the_queue_entry(tmp_path, change):
+    """A skip that outlives its allowance window, or follows a repaired entry with the same ID, blocks good work."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    job = aw.enqueue_item(state, _writer(tmp_path))
+    pools = {"codex:a": _pool_row(now, used_pct=20, hours_left=30)}
+    _cycle(tmp_path, pools, lambda cmd: _refuse(cmd, now, "boundary_refusal", "push_gate_undeclared"), now)
+    assert len(_state(tmp_path)["permanent_refusals"]) == 1
+    if change == "reset":
+        pools = {"codex:a": _pool_row(now, used_pct=20, hours_left=30 + 168)}
+    else:
+        aw.remove_item(state, job["item_id"])
+        aw.enqueue_item(state, {**job, "created_at": (now + dt.timedelta(minutes=1)).isoformat()})
+    calls = []
+    _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+    assert len(calls) == 1 and _state(tmp_path)["permanent_refusals"] == {}
+
+
+def test_late_permanent_refusal_is_kept_and_an_unsent_notice_is_tried_again(tmp_path):
+    """A supervisor can refuse after the tick ended. Its reason, or a notice that failed once, must not be lost."""
+    now = dt.datetime.now(dt.UTC)
+    aw.enqueue_item(tmp_path / "state", _writer(tmp_path))
+    pools = {"codex:a": _pool_row(now, used_pct=30, hours_left=100)}
+    calls, notices = [], []
+
+    def spawning(cmd):
+        calls.append(cmd)
+        return _record(cmd, now, status="spawning", provider_started_at=None)
+
+    _cycle(tmp_path, pools, spawning, now)
+    _record(calls[0], now, provider_started_at=None, provider_pgid=None, status="failed",
+            never_started_reason="boundary_refusal", error="worker_filesystem_boundary: no bubblewrap")
+    for notify in (lambda *_: False, _capture_notice(notices), _capture_notice(notices)):
+        _cycle(tmp_path, pools, spawning, now, notify_fn=notify)
+    assert len(calls) == 1
+    assert len(notices) == 1 and "no bubblewrap" in notices[0][1]
+
+
+def test_state_written_before_permanent_refusals_still_loads(tmp_path, capsys):
+    """A state file of the previous release has no such field. The tick and ``status`` must not fail on it."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    aw.enqueue_item(state, _writer(tmp_path))
+    aw._write_json(state, "account_watch_state.json", {"schema_version": aw.STATE_SCHEMA, "totals": {"codex:a": 4}})
+    assert aw.main(["--state-dir", str(state), "status"]) == 0
+    assert json.loads(capsys.readouterr().out)["permanent_refusals"] == []
+    calls = []
+    _cycle(tmp_path, {"codex:a": _pool_row(now, used_pct=30)}, _capture_dispatch(calls, now=now), now)
+    assert len(calls) == 1 and _state(tmp_path)["totals"] == {"codex:a": 5}
+
+
+@pytest.mark.parametrize("stderr, kept", [
+    ("dispatcher: brief header: note\ndispatcher: brief_sha256_mismatch\n", True),
+    ("dispatcher: brief header: note\nprivate detail\n", False),
+])
+def test_refused_dispatch_keeps_only_the_dispatchers_last_line(monkeypatch, stderr, kept):
+    """A refused brief leaves no record, so losing the cause makes it transient. Other stderr must stay out."""
+    monkeypatch.setattr(aw.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
+        returncode=2, stdout="worklist_refused aw-1\n", stderr=stderr))
+    assert _REAL_DISPATCH(["x"]) == (2, "worklist_refused aw-1" + ("\ndispatcher: brief_sha256_mismatch" if kept else ""))
+
+
 @pytest.mark.parametrize("evidence, expected", [
     ({"provider_pgid": None}, "later"),
     ({"provider_pgid": None, "status": "cancelled"}, "later"),
