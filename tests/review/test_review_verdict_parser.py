@@ -129,3 +129,68 @@ def test_review_score_is_tolerant_and_never_raises(reply, expected):
     from lu_machinery.review.verdict_parser import review_score
 
     assert review_score(reply) == expected
+
+
+def test_same_schema_content_is_checked_against_the_metaschema_once(monkeypatch):
+    """Defect class: every validation of one recorded verdict repeats the slow metaschema check (#3655)."""
+    from jsonschema import Draft202012Validator
+
+    from lu_machinery.review.review_contract import load_schema, validate_reviewer_payload
+
+    checked = []
+    direct = Draft202012Validator.check_schema
+    monkeypatch.setattr(Draft202012Validator, "check_schema", lambda schema: (checked.append(schema), direct(schema)))
+    payload = {
+        "schema_version": "code-review-findings.v1",
+        "overall": {"correctness": "correct", "explanation": "Reviewed.", "confidence": 0.9, "review_complete": True},
+        "findings": [],
+    }
+    for _ in range(3):  # a fresh copy each time, as load_schema() returns; the comment avoids a warm cache
+        validate_reviewer_payload(payload, schema={**load_schema(), "$comment": "checked once"})
+    assert len(checked) == 1
+
+
+def test_simultaneous_first_validations_share_one_metaschema_check(monkeypatch):
+    """Defect class: threads that validate at the same moment each repeat the slow first check (#3655)."""
+    import contextlib
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from jsonschema import Draft202012Validator
+
+    from lu_machinery.review.review_contract import validate_reviewer_payload
+
+    checked = []
+    both_checking = threading.Barrier(2)
+    direct = Draft202012Validator.check_schema
+
+    def check(schema):
+        checked.append(schema)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_checking.wait(timeout=1)  # holds a first check open until a second one overlaps it
+        direct(schema)
+
+    monkeypatch.setattr(Draft202012Validator, "check_schema", check)
+    schema = {"$comment": "checked by two threads", "properties": {"findings": {"type": "array"}}}
+    with ThreadPoolExecutor(2) as pool:
+        for reply in [pool.submit(validate_reviewer_payload, {"findings": []}, schema=schema) for _ in range(2)]:
+            assert reply.result() == {"findings": []}
+    assert len(checked) == 1
+
+
+def test_schema_damaged_after_a_valid_check_is_refused_with_the_direct_error():
+    """Defect class: a cached pass hides a later edit, or the cache's sorted keys reword the refusal."""
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+
+    from lu_machinery.review.review_contract import ContractError, validate_reviewer_payload
+
+    schema = {"type": "object", "properties": {"findings": {"type": "array"}}}
+    validate_reviewer_payload({"findings": []}, schema=schema)
+    schema["type"] = {"b": 1, "a": 2}  # the same object, keys out of order
+    with pytest.raises(SchemaError) as direct:
+        Draft202012Validator.check_schema(schema)
+    for _ in range(2):
+        with pytest.raises(ContractError) as refused:
+            validate_reviewer_payload({"findings": []}, schema=schema)
+        assert str(refused.value) == f"schema_meta_invalid:{direct.value.message}"

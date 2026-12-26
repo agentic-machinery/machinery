@@ -9,9 +9,11 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from lu_machinery.common import github_client
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import issue_stream_audit
 from lu_machinery.orchestration.issue_stream_audit import (
@@ -1205,6 +1207,91 @@ def test_subissue_batch_caps_singleton_retries_with_budget(monkeypatch):
     assert len(calls) == 3
     assert budget.remaining == 0
     assert all(pages[n] is issue_stream_audit.INCOMPLETE_NODE for n in (1, 2, 3, 4, 5))
+
+
+@pytest.fixture
+def ten_readers(monkeypatch):
+    """Lets a read finish only once ten are in flight; no pool may be able to run more."""
+    capacities = []
+
+    class Pool(ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            capacities.append(max_workers)
+            super().__init__(max_workers)
+
+    monkeypatch.setattr(issue_stream_audit, "ThreadPoolExecutor", Pool, raising=False)
+    # A read that comes alone breaks the barrier; the limit only ends that failure.
+    barrier = threading.Barrier(10)
+    yield lambda: barrier.wait(timeout=20)
+    assert capacities and max(capacities) <= 10
+
+
+def test_tree_parents_are_read_ten_requests_at_a_time(monkeypatch, ten_readers):
+    """Defects: requests sent one after the other, more than ten at once, or a page given to another parent."""
+
+    def fake_gh_json(args, *, cwd):
+        ten_readers()
+        return {"data": {"repository": {f"i{n}": _page([n + 1000], False) for n in args.fields["cursors"]}}}
+
+    monkeypatch.setattr(issue_stream_audit, "_gh_json", fake_gh_json)
+    monkeypatch.setattr(issue_stream_audit, "_MAX_SUBISSUE_DEPTH", 1)
+    roots = set(range(1, 21))
+    membership = issue_stream_audit.fetch_tree_membership(roots, repo_slug="acme/repo")
+    assert {root: native for root, (native, _refs) in membership.items()} == {n: {n + 1000} for n in roots}
+
+
+def test_tree_retries_the_parents_of_a_failed_group(monkeypatch):
+    """Defects: a parent read in a group of its own loses its one retry, or a failed read hides its neighbours."""
+    failed_once = set()
+
+    def fake_gh_json(args, *, cwd):
+        cursors = args.fields["cursors"]
+        if 3 in cursors or (5 in cursors and 5 not in failed_once):
+            failed_once.update(cursors)
+            raise RuntimeError("gh read-subissue-batch… failed")
+        return {"data": {"repository": {f"i{n}": _page([n + 1000], False) for n in cursors}}}
+
+    monkeypatch.setattr(issue_stream_audit, "_gh_json", fake_gh_json)
+    monkeypatch.setattr(issue_stream_audit, "_MAX_SUBISSUE_DEPTH", 1)
+    warnings: list[dict] = []
+    membership = issue_stream_audit.fetch_tree_membership({1, 2, 3, 4, 5}, None, warnings, repo_slug="acme/repo")
+    assert {root for root, (native, _refs) in membership.items() if native} == {1, 2, 4, 5}
+    assert [w for w in warnings if w["code"] == "traversal_incomplete"] == [{"code": "traversal_incomplete", "issue": 3}]
+
+
+def test_issue_states_are_read_ten_at_a_time_and_a_failed_one_is_unavailable(monkeypatch, ten_readers):
+    """Defects: states read one after the other, a known open issue read again, or a failed read taken for a state."""
+
+    def fake_gh_json(args, *, cwd):
+        ten_readers()
+        number = int(args[2])
+        if number == 7:
+            raise RuntimeError("gh issue view… failed")
+        return {"number": number, "state": "CLOSED"}
+
+    monkeypatch.setattr(issue_stream_audit, "_gh_json", fake_gh_json)
+    states, unavailable = issue_stream_audit.fetch_issue_states(
+        set(range(1, 22)), known_open_issue_numbers={21}, repo_slug="acme/repo"
+    )
+    assert states == {**dict.fromkeys(set(range(1, 21)) - {7}, "CLOSED"), 21: "OPEN"}
+    assert unavailable == {7}
+
+
+@pytest.mark.parametrize("budget", [github_client.CallerBudget(max_core_calls=3), None])
+def test_reads_on_other_threads_share_one_budget(monkeypatch, budget):
+    """Defects: a read loses the caller's budget, or reads without one overspend the landing reserve together."""
+    seen = []
+
+    def fake_gh_json(args, *, cwd):
+        seen.append(github_client.active_caller_budget())
+        return {"number": int(args[2]), "state": "OPEN"}
+
+    monkeypatch.setattr(issue_stream_audit, "_gh_json", fake_gh_json)
+    with github_client.caller_budget_scope(budget):
+        issue_stream_audit.fetch_issue_states({1, 2, 3}, repo_slug="acme/repo")
+    assert len(seen) == 3
+    assert seen[0] is not None and all(one is seen[0] for one in seen)
+    assert budget is None or seen[0] is budget
 
 
 def _run_audit_fake_gh(calls, *, owner: str, name: str, open_issues: list[dict], tree: dict):
