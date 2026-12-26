@@ -1802,7 +1802,7 @@ class PlacementRun:
     # -- commit and publish
 
     def commit(self, final_dest: Path | None, *, response: bytes | None = None,
-               land: Callable[[], str | None] | None = None) -> str:
+               land: Callable[[], str | None] | None = None, no_changes: bool = False) -> str:
         """The single locked decision for the run's current launch.
 
         Cancellation and the publish deadline are read here. A run that passes them records its commit claim
@@ -1812,6 +1812,9 @@ class PlacementRun:
         ``land`` (a placed write run's landing of its commits) runs after the claim is durable and outside the lock,
         so a cancel then answers ``cancel_too_late`` rather than waiting on it; a refusal it returns settles the run
         ``failed`` with that code, before anything is promoted or published.
+
+        A clean writer without commits keeps its verified answer under the same claim. It never publishes
+        a deferred message or counts as a successful delivery.
         """
         with self._locked() as record:
             if record["status"] in TERMINAL:
@@ -1829,6 +1832,8 @@ class PlacementRun:
             result = None
             try:
                 delivery = self._verified_delivery(record, launch, staged)
+                if no_changes:
+                    delivery = None
                 paths = _artifact_paths(launch["files"], staged, bounded=record["mode"] == "read-only")
                 if paths:
                     self._prepare_artifacts(record, staged, paths, launch["files"])
@@ -1866,6 +1871,10 @@ class PlacementRun:
                 {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
                  "body_sha256": _sha256(delivery["body"].encode())}
                 if delivery else {"state": "none"})
+            if no_changes:
+                record["commit"]["no_changes"] = True
+                if DELIVERY_BLOB in launch["files"]:
+                    record["final_delivery"] = {"state": "abandoned", "reason": "no_deliverable"}
             if land is not None:
                 record["landing"] = {"state": "landing"}
             _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
@@ -2173,12 +2182,14 @@ class PlacementRun:
                                "manifest_sha256": tree["manifest_sha256"]}
 
     def _promote(self, record: dict[str, Any], staged: Path, delivery: Mapping[str, str] | None) -> str | None:
-        """Install the claimed result; settle the run ``done`` when it publishes nothing, else return None."""
+        """Install the claimed result and settle locally unless a publication is outstanding."""
         self._promote_artifacts(record)
         result = record["result"]
         if result is not None:
             _install(staged / result["source"], Path(result["path"]), self.result_root)
             result["state"] = "promoted"
+        if record["commit"].get("no_changes"):
+            return self._close(record, "no_deliverable", "placement_commits_missing", commit_owner=True)
         if delivery is None:
             return self._close(record, "done", None, commit_owner=True)
         return None  # ``_locked`` writes the promotion before ``_publish``
