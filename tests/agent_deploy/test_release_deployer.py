@@ -5,6 +5,7 @@ are literals, never constructed by the deployer's inventory or renderer.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -902,8 +903,9 @@ def git_environment():
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
-def test_fresh_install_syncs_outputs_together_but_repairs_sync_each_file(consumer, monkeypatch):
-    """A first install must avoid a sync per output, without weakening later repairs."""
+@pytest.mark.parametrize("retry", [False, True])
+def test_fresh_install_syncs_outputs_together_but_repairs_sync_each_file(consumer, monkeypatch, retry):
+    """A retry must still sync matching outputs before ownership after a failed first barrier."""
     synced = []
     fsync = os.fsync
     sync_outputs = plan.Tree.sync_outputs
@@ -912,6 +914,8 @@ def test_fresh_install_syncs_outputs_together_but_repairs_sync_each_file(consume
         assert not (consumer / plan.STATE).exists()
         assert all((consumer / path).is_file() for path in EXPECTED)
         synced.append("outputs")
+        if retry and len(synced) == 1:
+            raise OSError(errno.ENOSPC, "writeback failed")
         sync_outputs(tree)
 
     def count(fd):
@@ -920,9 +924,13 @@ def test_fresh_install_syncs_outputs_together_but_repairs_sync_each_file(consume
 
     monkeypatch.setattr(os, "fsync", count)
     monkeypatch.setattr(plan.Tree, "sync_outputs", barrier)
-    assert invoke(monkeypatch, consumer) == 0
     manifest = consumer / plan.STATE
-    assert synced == ["outputs", manifest.stat().st_ino, manifest.parent.stat().st_ino, manifest.parent.stat().st_ino]
+    if retry:
+        assert invoke(monkeypatch, consumer) == 1
+        assert not manifest.exists()
+    assert invoke(monkeypatch, consumer) == 0
+    expected = ["outputs", "outputs"] if retry else ["outputs"]
+    assert synced == [*expected, manifest.stat().st_ino, manifest.parent.stat().st_ino, manifest.parent.stat().st_ino]
     synced.clear()
     missing = consumer / ".claude/hooks/fleet.sh"
     missing.unlink()

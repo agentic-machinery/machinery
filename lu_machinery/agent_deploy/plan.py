@@ -13,6 +13,7 @@ import errno
 import fcntl
 import hashlib
 import importlib.resources as resources  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
+import io
 import json
 import os
 import re
@@ -285,7 +286,12 @@ class Tree:
         return found
 
     def sync_outputs(self) -> None:
-        """Use the fd held since before the writes so Linux can report writeback errors."""
+        """Sync the local filesystem before first publication.
+
+        Linux 5.8+ reports writeback errors on the fd held since before the writes.
+        A crash before this barrier can leave partial files. Preflight refuses differing
+        unowned bytes for manual reconciliation, even when the name matches the plan.
+        """
         if ctypes.CDLL(None, use_errno=True).syncfs(self.fd) != 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error))
@@ -357,11 +363,13 @@ class CommitInputs:
         with subprocess.Popen(  # fixed git argv on the held checkout fd, no shell; object reads by ID only
             ["git", "-C", f"/proc/self/fd/{tree.fd}", "--no-replace-objects", "cat-file", "--batch"],
             pass_fds=(tree.fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            # Avoid a second flush on broken pipes and keep surplus reply bytes visible to communicate().
+            bufsize=0,
             env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
         ) as batch:
             try:
                 yield cls(batch, commit)
-                trailing, _ = batch.communicate(timeout=30)
+                trailing, _ = batch.communicate(timeout=30)  # not-a-parameter: local Git process shutdown bound
                 if batch.returncode or trailing:
                     raise Invalid("cannot read deployment inputs from the commit")
             except (BrokenPipeError, subprocess.TimeoutExpired) as exc:
@@ -390,7 +398,6 @@ class CommitInputs:
         # pipe cannot leave Git and the parent both blocked on writes.
         for oid in oids:
             request.write(oid.encode() + b"\n")
-            request.flush()
             line = response.readline(128)
             header = line[:-1].split(b" ") if line.endswith(b"\n") else []
             if len(header) != 3 or header[0] != oid.encode() or not header[2].isdigit():
@@ -399,7 +406,7 @@ class CommitInputs:
             # A damaged size must not trigger a huge allocation before EOF.
             data = bytearray()
             while len(data) < size:
-                chunk = response.read(min(size - len(data), 1024 * 1024))
+                chunk = response.read(min(size - len(data), io.DEFAULT_BUFFER_SIZE))
                 if not chunk:
                     raise Invalid("cannot read deployment inputs from the commit")
                 data.extend(chunk)
