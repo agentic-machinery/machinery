@@ -2119,8 +2119,9 @@ _MAX_PR_CLOSING_ISSUES = 20
 _DUPLICATE_CLOSED_WINDOW_DAYS = 14
 _MIN_REPLACEMENT_REASON_CHARS = 20
 _MAX_CLOSED_PR_PAGES = 50
-_CLOSED_PR_PAGES_AT_ONCE = 4
-_CLOSED_PR_LOOK_ROWS = 10  # Not one: rows updated in the same second have no fixed order.
+_CLOSED_PR_PAGES_AT_ONCE = 4  # not-a-parameter: a fixed safety limit, the same on every host
+# Not one row: rows updated in the same second have no fixed order.
+_CLOSED_PR_LOOK_ROWS = 10  # not-a-parameter: part of the algorithm, the same on every host
 RETRY_DIAGNOSIS_MARKER = "<!-- retry-diagnosis -->"
 
 
@@ -2763,7 +2764,7 @@ def _find_duplicate_pr_conflicts(
         # The client keeps its caller budget and landing class in context variables.
         return call if pool is None else pool.submit(contextvars.copy_context().run, call).result
 
-    def start_closed(page_num: int, per_page: int = 100):
+    def start_closed(page_num: int, per_page: int = 100):  # not-a-parameter: GitHub's largest page
         return start(f"state=closed&sort=updated&direction=desc&per_page={per_page}&page={page_num}")
 
     def positions(rows) -> list[object]:
@@ -2775,7 +2776,7 @@ def _find_duplicate_pr_conflicts(
             result = read()
             if result.returncode:
                 raise _ClosedPullsMoved
-            return positions(json_depth.loads(result.stdout, max_depth=512))
+            return positions(json_depth.loads(result.stdout, max_depth=512))  # not-a-parameter: parser safety limit
         except (github_client.GitHubRateLimited, gate.PublishBlocked, subprocess.SubprocessError, OSError, ValueError, TypeError):
             raise _ClosedPullsMoved from None
 
