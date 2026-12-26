@@ -471,6 +471,8 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
 def local_origin(world, tmp_path, monkeypatch):
     from lu_machinery.fleet_comms.authority import AuthorityService
 
+    # Landing checks this fixture's inbox, even when pytest itself runs on a placed worker.
+    monkeypatch.delenv(peer_relay.RELAY_ENV, raising=False)
     monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "plane"))
     with AuthorityService(root=tmp_path / "plane"):
         pass
@@ -3863,13 +3865,8 @@ def test_bundle_placed_work_does_not_execute_clean_filter_or_fsmonitor(tmp_path)
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("second_pr_unowned", [False, True])
-def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_paths(
-    world, local_origin, tmp_path, monkeypatch, second_pr_unowned,
-):
-    """Defect class (#3494 / #3167, cto-opus56-reviewpace & cto-opus56-geminireview): a placed write run that
-    squash-merges a second PR on another branch settles as failed (publication_unverifiable) instead of done, or
-    skips owned-path verification on that second PR."""
+def _placed_after_merge(world, local_origin, tmp_path, monkeypatch, case, *, answer=""):
+    """Build a real peer and remote, with the forge reporting the generated squash merge."""
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 
     remote = local_origin
@@ -3895,26 +3892,61 @@ def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_p
         if argv[:1] != [sys.executable]:
             return real_popen(argv, **kwargs)
         cwd, stdout = kwargs["cwd"], kwargs["stdout"]
+        if case == "no_change":
+            Path(argv[1]).write_text(answer + '\nchanges: "none"')
+            stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+            return SimpleNamespace(returncode=0)
         # First PR (#8) on the recorded worktree branch, squash-merged and branch deleted.
         branch1 = store.read(TASK)["worktree_branch"]
+        author = "other" if case == "foreign_pr" else TASK
         (cwd / "placed.txt").write_text("first pr\n")
         run_git(cwd, "add", "placed.txt")
-        run_git(cwd, *identity, "commit", "-qm", f"First PR\n\nX-Agent: codex/{TASK}")
+        run_git(cwd, *identity, "commit", "-qm", f"First PR\n\nX-Agent: codex/{author}")
         tip1 = run_git(cwd, "rev-parse", "HEAD")
         real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch1}")
         merge1 = run_git(remote, *identity, "commit-tree", tip1 + "^{tree}", "-p", "main", "-m", "Squash #8")
         run_git(remote, "update-ref", "refs/heads/main", merge1)
         run_git(remote, "update-ref", "refs/pull/8/head", tip1)
         run_git(remote, "update-ref", "-d", f"refs/heads/{branch1}")
-        pr_info[8] = {"branch": branch1, "tip": tip1, "merge": merge1, "msg": f"First PR\n\nX-Agent: codex/{TASK}"}
+        pr_info[8] = {"branch": branch1, "tip": tip1, "merge": merge1, "msg": f"First PR\n\nX-Agent: codex/{author}"}
 
+        if case in {"merged", "merged_unowned"}:
+            second_merge(cwd, branch1)
+        else:
+            suffix = "-watch" if case == "intake" else "-b"
+            branch = branch1 + suffix
+            if case != "intake":
+                run_git(cwd, "fetch", "-q", str(remote), "main")
+                run_git(cwd, "checkout", "-q", "-b", branch, "FETCH_HEAD")
+            author = "other" if case == "foreign_commit" else TASK
+            name = "unowned.txt" if case == "outside" else "placed.txt"
+            (cwd / name).write_text("follow-up\n")
+            run_git(cwd, "add", name)
+            run_git(cwd, *identity, "commit", "-qm", f"Follow up\n\nX-Agent: codex/{author}")
+            run_git(cwd, *identity, "commit", "--allow-empty", "-qm", f"Last\n\nX-Agent: codex/{TASK}")
+            tip = run_git(cwd, "rev-parse", "HEAD")
+            if case in {"salvage", "occupied"}:
+                # The object exists and a stale tracking ref names a task branch. Only an unrelated
+                # branch still has it on the remote. Neither is proof of a live task branch.
+                real_git(cwd, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/unrelated")
+                run_git(world.repo, "fetch", "-q", str(remote), f"unrelated:refs/remotes/origin/{branch}")
+                if case == "occupied":
+                    run_git(remote, "update-ref", f"refs/heads/salvage/{TASK}", merge1)
+            else:
+                real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
+            follow.update(branch=branch, tip=tip)
+        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+        return SimpleNamespace(returncode=0)
+
+    def second_merge(cwd, branch1):
         # Second PR (#9) on a new branch, squash-merged and branch deleted (reviewpace / geminireview shape).
         branch2 = f"{branch1}-second"
         run_git(cwd, "fetch", "-q", str(remote), "main")
         run_git(cwd, "checkout", "-q", "-b", branch2, "FETCH_HEAD")
         (cwd / "placed.txt").write_text("second pr\n")
         run_git(cwd, "add", "placed.txt")
-        if second_pr_unowned:
+        if case == "merged_unowned":
             (cwd / "unowned.txt").write_text("sneaky\n")
             run_git(cwd, "add", "unowned.txt")
         run_git(cwd, *identity, "commit", "-qm", f"Second PR\n\nX-Agent: codex/{TASK}")
@@ -3926,12 +3958,10 @@ def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_p
         run_git(remote, "update-ref", "-d", f"refs/heads/{branch2}")
         pr_info[9] = {"branch": branch2, "tip": tip2, "merge": merge2, "msg": f"Second PR\n\nX-Agent: codex/{TASK}"}
 
-        Path(argv[1]).write_text('Done.\nchanges: {"files":["placed.txt"],"outside":[]}')
-        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
-        return SimpleNamespace(returncode=0)
-
     def github(*args, missing_commit=False):
         started = store.read(TASK)["started_at"]
+        if case == "stale":
+            started = "2001-01-01T00:00:00Z"
         if missing_commit:
             for num, info in pr_info.items():
                 if args[-1] == f"repos/{slug}/commits/{info['tip']}/pulls":
@@ -3961,20 +3991,47 @@ def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_p
                 }
                 for num, info in pr_info.items() if info["branch"] == branch_q
             ]
+            if case == "conflict" and rows:
+                rows.append(dict(rows[0], number=10, merge_commit_sha="b" * 40))
             return json.dumps([rows])
         for num, info in pr_info.items():
             if args[-1] == f"repos/{slug}/pulls/{num}/commits?per_page=100":
                 return json.dumps([[{"commit": {"message": info["msg"]}}]])
         raise AssertionError(f"unexpected gh call: {args}")
 
+    follow, pushes = {}, []
+
+    def observe(path, *args, **kwargs):
+        if args[0] == "push":
+            pushes.append(args[-1])
+        if case == "offline" and args[:2] == ("ls-remote", "--heads") and follow:
+            raise subprocess.TimeoutExpired(["git", "ls-remote"], 1)
+        return real_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(git, "_verification_git", observe)
+    monkeypatch.setattr(git, "_require_public_push", lambda *_: None)
     monkeypatch.setattr(git, "_gh", github)
     world.hands.write = provider
-    world.hands.commits = True
+    world.hands.commits = case != "no_change"
     world.enable(("codex:workspace-write",))
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
                                   "--owned-path", "placed.txt")
     assert code == 0, output.err
     record = world.supervise()
+    return record, pr_info, follow, pushes
+
+
+@pytest.mark.parametrize("second_pr_unowned", [False, True])
+def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_paths(
+    world, local_origin, tmp_path, monkeypatch, second_pr_unowned,
+):
+    """Defect class (#3494 / #3167, cto-opus56-reviewpace & cto-opus56-geminireview): a placed write run that
+    squash-merges a second PR on another branch settles as failed (publication_unverifiable) instead of done, or
+    skips owned-path verification on that second PR."""
+    slug = "agentic-machinery/machinery"
+    record, pr_info, _, pushes = _placed_after_merge(
+        world, local_origin, tmp_path, monkeypatch, "merged_unowned" if second_pr_unowned else "merged")
+    assert not pushes
     if second_pr_unowned:
         assert record["status"] == "no_deliverable"
         assert record["error"] == "outside_owned_paths: unowned.txt"
@@ -3982,6 +4039,57 @@ def test_placed_write_second_branch_squash_merge_settles_done_and_checks_owned_p
         assert (record["status"], record["error"]) == ("done", None)
         assert record["delivery_merge_sha"] == pr_info[9]["merge"]
         assert set(record["delivery_prs"]) == {f"{slug}#8", f"{slug}#9"}
+
+
+@pytest.mark.parametrize("case", ["docs", "intake", "salvage", "occupied", "foreign_commit", "foreign_pr",
+                                  "stale", "conflict", "offline", "outside"])
+def test_placed_merge_requires_proof_for_every_followup_commit(world, local_origin, tmp_path, monkeypatch, case):
+    """#3494: follow-ups on the squash (docs) or PR head (intake) were lost to publication_unverifiable.
+    A foreign intermediate commit, ambiguous merge or failed read must never authorize publication or cleanup.
+    """
+    record, prs, follow, pushes = _placed_after_merge(world, local_origin, tmp_path, monkeypatch, case)
+    first = prs[8]
+    assert not run_git(local_origin, "branch", "--list", first["branch"])
+    salvage = f"refs/heads/salvage/{TASK}"
+    if case not in {"docs", "intake", "salvage"}:
+        assert record["status"] == "failed" and record["error"].startswith("placement_landing_")
+        assert not pushes and "placement_followup" not in record
+        if case == "occupied":
+            assert run_git(local_origin, "rev-parse", salvage) == first["merge"]
+        return
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["delivery_pr"] == "agentic-machinery/machinery#8"
+    assert record["delivery_merge_sha"] == first["merge"]
+    ref = salvage if case == "salvage" else "refs/heads/" + follow["branch"]
+    assert pushes == ([follow["tip"] + ":" + salvage] if case == "salvage" else [])
+    assert record["placement_followup"] == {"ref": ref, "tip": follow["tip"]}
+    assert run_git(local_origin, "rev-parse", ref) == follow["tip"]
+
+
+def test_clean_placed_writer_keeps_answer_without_claiming_delivery(world, local_origin, tmp_path, monkeypatch):
+    """#3494: abandoning a clean exit at the start head destroyed the only copy of the parsed answer."""
+    from lu_machinery.dispatcher import task_inputs
+    from tests.dispatcher.test_task_inputs import _write_task
+
+    answer = "No edits needed.\n" + "x" * 329_000
+    record, _, _, pushes = _placed_after_merge(world, local_origin, tmp_path, monkeypatch, "no_change", answer=answer)
+    assert (record["status"], record["error"]) == ("no_deliverable", "placement_commits_missing")
+    assert record["commits_ahead"] == 0 and record["worktree_dirty_on_exit"] is False
+    assert not pushes and not world.messages
+    assert record["result_sha256"] == store.digest(answer.encode())
+    assert Path(record["result_file"]).read_text() == answer
+    _write_task(world.tasks, "recipient", run_nonce="b" * 32, status="running", mode="workspace-write",
+                result_bytes=None)
+    receipt = task_inputs.stage_result(TASK, record["run_nonce"], "recipient", env={"SESSION_SEAT": "cto"},
+                                       tasks_root=world.tasks)
+    assert Path(receipt["path"]).read_text() == answer
+    with pytest.raises(ValueError, match="source_task_"):
+        task_inputs.verify_source(TASK, record["run_nonce"], caller=task_inputs.CallerIdentity(kind="cto"),
+                                  tasks_root=world.tasks)
+    Path(record["result_file"]).write_text("changed after settlement")
+    with pytest.raises(ValueError, match="result_digest_mismatch"):
+        task_inputs.stage_result(TASK, record["run_nonce"], "recipient", env={"SESSION_SEAT": "cto"},
+                                 tasks_root=world.tasks)
 
 
 def test_placed_write_rebased_other_branch_squash_merge_settles_done(world, local_origin, tmp_path, monkeypatch):

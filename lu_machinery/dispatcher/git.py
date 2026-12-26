@@ -1802,7 +1802,8 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
                                     snapshot in run("rev-list", pr_head, "--not", parent, start).splitlines())
             paths.update(history)
             covered_commits.update((pr_head, merge_sha))
-            delivery = dict(repo=repo, number=number, merged_at=pr["mergedAt"], merge_sha=merge_sha)
+            delivery = dict(repo=repo, number=number, merged_at=pr["mergedAt"], merge_sha=merge_sha,
+                            head=pr_head, branch=pr["headRefName"])
             deliveries.append(delivery)
             strong_delivery = strong_delivery or strong
             if exact_snapshot:
@@ -2290,7 +2291,7 @@ class PlacedLandingRefused(ValueError):
 
 
 def _published_pull_request(record: dict, branch: str, tip: str, default: str) -> dict | None:
-    """Find one exact publication. Conflicting evidence must never trigger a replacement push."""
+    """Find an exact publication or a single earlier merge to check for follow-up work."""
     repo, base = _repo_and_base(record)
     if repo is None:
         return None
@@ -2298,11 +2299,39 @@ def _published_pull_request(record: dict, branch: str, tip: str, default: str) -
     if not pulls:
         return None
     # As in merged_delivery, a stacked PR can be retargeted to the default after its parent lands.
-    exact = [pr for pr in pulls if _same_repo_pr(pr, repo) and pr["head"].get("ref") == branch
-             and pr["head"].get("sha") == tip and pr["base"].get("ref") in (base, default)]
-    if len(exact) != 1 or type(exact[0].get("number")) is not int or exact[0]["number"] <= 0:
+    candidates = [pr for pr in pulls if _same_repo_pr(pr, repo) and pr["head"].get("ref") == branch
+                  and pr["base"].get("ref") in (base, default)]
+    matches = [pr for pr in candidates if pr["head"].get("sha") == tip]
+    if not matches and len(pulls) == 1 and branch == record["worktree_branch"] and not record.get("publish_branch"):
+        matches = [pr for pr in candidates if pr.get("merged_at") and pr["base"]["ref"] == default
+                   and pr["head"].get("sha") != record["worktree_start_sha"]]
+    if len(matches) != 1 or type(matches[0].get("number")) is not int or matches[0]["number"] <= 0:
         raise ValueError("ambiguous placed publication")
-    return exact[0]
+    return matches[0]
+
+
+def _placed_followup_paths(record: dict, run: Callable[..., str], pr: dict, tip: str, upstream: str) -> list[str]:
+    """Prove the earlier delivery and attribute every non-upstream commit before saving an extra tip."""
+    start, head, merge = record["worktree_start_sha"], pr["head"]["sha"], pr["merge_commit_sha"]
+    if not _OBJECT_NAME.fullmatch(head):
+        raise ValueError("invalid earlier head")
+    # A second merged PR has its own delivery and ownership walk (#3505). Leave that case to _tip_merged.
+    probe = dict(record, head_sha=tip, commits_ahead=1)
+    if merged_delivery(probe, covered=True) or probe.get("merged_delivery_lookup") != "no_match":
+        raise ValueError("not a separate follow-up")
+    delivery = merged_delivery(dict(record, head_sha=start, commits_ahead=0), covered=True)
+    if (not delivery or len(delivery["pull_requests"]) != 1 or delivery["number"] != pr["number"]
+            or delivery["merge_sha"] != merge or delivery["head"] != head or delivery["branch"] != pr["head"]["ref"]):
+        raise ValueError("unverified earlier delivery")
+    # A continuation can descend from the original PR head or from its squash on main.
+    commits = run("log", "--format=%H %(trailers:key=X-Agent,valueonly,separator=%x2C)",
+                  tip, "--not", upstream, start).splitlines()
+    author = f"{record['agent']}/{record['task_id']}"
+    if not commits or any(row.partition(" ")[2] != author for row in commits):
+        raise ValueError("unattributed placed follow-up")
+    if not any(row.partition(" ")[0] == head for row in commits):
+        run("merge-base", "--is-ancestor", merge, tip)
+    return list(delivery["paths"])
 
 
 def _is_head_of(record: dict, given: dict, tip: str) -> bool:
@@ -2314,7 +2343,7 @@ def _is_head_of(record: dict, given: dict, tip: str) -> bool:
 
 
 def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: str, tip: str,
-                     held: str | None) -> tuple[str, bool]:
+                     held: str | None) -> tuple[str, bool, list[str] | None]:
     """Bind the ownership walk to the advertised default, before this PR entered its history."""
     from lu_machinery.dispatcher import ownership
 
@@ -2340,6 +2369,7 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
 
     common = fork_point(upstream)
     pr = None
+    earlier_paths = None
     if held != tip or common == tip:
         try:
             pr = _published_pull_request(record, branch, tip, default)
@@ -2352,15 +2382,21 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
             raise ValueError("unverified placed merge")
         if pr["base"]["ref"] == default:
             run("merge-base", "--is-ancestor", merge, upstream)
-            # A fast-forward has no separate merge parent. Its tip's parent may be authored.
-            common = start if merge == tip else fork_point(run("rev-parse", "--verify", merge + "^1"))
+            if pr["head"]["sha"] != tip:
+                try:
+                    earlier_paths = _placed_followup_paths(record, run, pr, tip, upstream)
+                except ValueError:
+                    raise PlacedLandingRefused("placement_landing_refused:publication_unverifiable") from None
+            else:
+                # A fast-forward has no separate merge parent. Its tip's parent may be authored.
+                common = start if merge == tip else fork_point(run("rev-parse", "--verify", merge + "^1"))
         else:
             # A stacked parent's later commits cannot extend the original reservation.
             common = start
     # delivered_paths(commits_expected=True) refuses an empty walk even if the tip is on main.
     if recorded == default:
         run("merge-base", "--is-ancestor", base, common)
-    return common, pr is not None
+    return common, pr is not None and earlier_paths is None, earlier_paths
 
 
 PLACED_UNFINISHED_REF = "refs/placed/unfinished"
@@ -2668,7 +2704,8 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     The worker publishes its own work from the peer: it pushes the task branch and opens its pull request. When
     the remote branch holds the bundle's tip, or a pull request of the repository has that branch at that tip as
     its head (merged, and its branch since deleted), main pushes nothing. Otherwise main pushes the tip itself,
-    the fallback for a worker that did not publish.
+    the fallback for a worker that did not publish. After a verified merge, preserve further work on a live
+    task branch or a create-only salvage ref and leave the checkout at start for merged delivery settlement.
 
     ``bundle`` is the Git bundle the peer made of its commits on the start head. The task's own worktree, still
     clean at that head, fetches its objects (checked) and every check runs before anything moves or leaves:
@@ -2739,10 +2776,10 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
                 branch, ref, held = given["branch"], f"refs/heads/{given['branch']}", seen
                 break
         try:
-            upstream, published = _placed_upstream(record, tree, run, branch, tip, held)
+            upstream, published, earlier_paths = _placed_upstream(record, tree, run, branch, tip, held)
             paths = sorted(set(ownership.delivered_paths(
                 run, tip, upstream, start, commits_expected=True,
-                record=record)) - {""})
+                record=record)).union(earlier_paths or ()) - {""})
             if refuse_paths(paths):
                 raise refuse("outside_owned_paths")
             # Only ownership excludes upstream. Keep the original bundle-wide LFS check, including
@@ -2755,6 +2792,15 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             raise refuse("paths_unverifiable") from None
         if any(_lfs_paths(tree, commit, paths) for commit in (start, *run("rev-list", tip, "--not", start).split())):
             raise refuse("lfs_paths")
+        if earlier_paths is not None:
+            prefix = ref + "-"
+            salvage = SALVAGE_PREFIX + record["task_id"]
+            _git(tree, "check-ref-format", salvage, isolate=True)
+            listing = _verification_git(tree, "ls-remote", "--heads", "--", remote, prefix + "*", salvage,
+                                        credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
+            refs = {name: sha for sha, name in (line.split() for line in listing.splitlines())}
+            ref = next((name for name, sha in refs.items() if name.startswith(prefix) and sha == tip), salvage)
+            held = refs.get(ref)
     except PlacedLandingRefused:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2769,7 +2815,7 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     try:
         if held not in (expected, tip) and not published:
             raise refuse("remote_moved")
-        if held != tip and not published:
+        if held != tip and not published and earlier_paths is None:
             # Work on top of a given pull request that is not on main yet belongs to that one. Its head may have moved
             # on since, and it may have merged with this tip in it: settlement then finds the same merge.
             given_work = set(ownership.inherited_heads(record)).intersection(
@@ -2804,6 +2850,9 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             # The push may have published the tip although the remote shows otherwise now (a lost acknowledgment,
             # then another writer moving or deleting the branch): never a refusal, always the attempted ref and tip.
             raise unknown("remote_differs")
+    if earlier_paths is not None:
+        record["placement_followup"] = attempted
+        return tip
     try:
         run("merge", "--quiet", "--ff-only", "--no-stat", tip)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

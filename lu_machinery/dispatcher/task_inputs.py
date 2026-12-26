@@ -6,8 +6,9 @@ workers and orchestrator turns). A running task on another server gets the file 
 request (``hands_serve``), which writes it with this module's own code. This module reuses that single mechanism and enforces fail-closed checks
 for:
 
-* source integrity (AC-01): exact v2 record, exact ``run_nonce``, terminal ``done`` with a valid finish
-  timestamp, valid ``result_sha256``, and exact byte-digest match of the sibling ``.result`` file under
+* source integrity (AC-01): exact v2 record, exact ``run_nonce``, terminal ``done`` (explicit ``stage-result``
+  also accepts a placed writer's verified no-change answer), a valid finish timestamp, valid
+  ``result_sha256``, and exact byte-digest match of the sibling ``.result`` file under
   ``task_archive_lock``;
 * caller authorization (AC-02): either the CTO seat outside any dispatched task, or the live starter run
   whose ``(task_id, run_nonce)`` matches the source task's ``(parent_task_id, parent_run_nonce)`` (and, for
@@ -364,6 +365,7 @@ def verify_source(
     source_run_nonce: str,
     *,
     caller: CallerIdentity,
+    allow_no_changes: bool = False,
     repo_root: Path | None = None,
     tasks_root: Path | None = None,
 ) -> VerifiedTaskResult:
@@ -400,7 +402,14 @@ def verify_source(
         check_source_authorization(caller, record)
 
         status = record.get("status")
-        if status != "done":
+        placed = record.get("placement")
+        no_changes = (
+            allow_no_changes and status == "no_deliverable" and record.get("mode") == "workspace-write"
+            and record.get("error") == "placement_commits_missing" and record.get("returncode") == 0
+            and record.get("worktree_dirty_on_exit") is False and record.get("commits_ahead") == 0
+            and isinstance(placed, dict) and placed.get("no_changes") is True
+        )
+        if status != "done" and not no_changes:
             if (isinstance(status, str) and status in store.ACTIVE) or record.get("settling_at"):
                 raise _refuse("source_task_unfinished")
             raise _refuse("source_task_not_done")
@@ -788,6 +797,7 @@ def stage_result(
         source_task_id,
         source_run_nonce,
         caller=caller,
+        allow_no_changes=True,
         tasks_root=root,
     )
 

@@ -1648,6 +1648,8 @@ def _enforce_delivery(record: dict) -> None:
     if (provider_failed or cause) and rescuable and (
             record.get("worktree_dirty_on_exit") is False or record.get("worktree_untracked_only_on_exit") is True):
         if merged := git.merged_delivery(record):
+            if record.get("placement_followup"):
+                merged["paths"] = sorted(set(merged["paths"]).union(record["audit_committed"]))
             _record_delivery(record, merged)
             paths = merged["paths"]
             cause = _outside_cause(paths, owned) if owned else None
@@ -3644,6 +3646,9 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
         try:
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside)
+            if record.get("placement_followup"):
+                # Recovery must be able to name the branch even if we die as the sidecar commits.
+                store.replace(record, require_existing=True)
         except git.PlacedLandingRefused as exc:
             if exc.code in (
                 "placement_landing_refused:publication_unverifiable",
@@ -3712,6 +3717,8 @@ def _project_placement(record: dict, outcome: dict) -> None:
         record["placement"]["recovery_bundle"] = bundle
     if (result := outcome.get("result")) and result.get("state") == "promoted":
         record["result_sha256"] = result.get("sha256")
+        if (outcome.get("commit") or {}).get("no_changes") is True:
+            record["placement"]["no_changes"] = True
     if launch := outcome.get("launches", {}).get(str(outcome.get("current_launch"))):
         record["returncode"] = launch.get("exit_status")
         if "memory" in launch:
@@ -4064,11 +4071,14 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             # or carry only refs/placed/unfinished (which never lands and stays in the recovery bundle).
             peer = run.read()["launches"][str(n)].get("change_capture")
             head = peer.get("head") if isinstance(peer, dict) else None
-            if head and head == record.get("worktree_start_sha") and (
-                _merged_without_commits(record) or _open_scoped_without_commits(record)
-            ):
-                run.commit(spec.final_file, response=text.encode())
-                return
+            if head and head == record.get("worktree_start_sha"):
+                if _merged_without_commits(record) or _open_scoped_without_commits(record):
+                    run.commit(spec.final_file, response=text.encode())
+                    return
+                if (commits_blob is None and peer.get("dirty") == [] and isinstance(peer.get("gaps"), list)
+                        and not _PEER_TREE_GAPS.intersection(peer["gaps"])):
+                    run.commit(spec.final_file, response=text.encode(), no_changes=True)
+                    return
             run.abandon("no_deliverable", "placement_commits_missing")
             return
         # The landing runs inside the run's durable commit claim: a cancel accepted before it settles the run with
