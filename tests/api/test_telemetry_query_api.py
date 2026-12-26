@@ -679,10 +679,10 @@ const untrustedIdle = ui.renderTrace(null, null, {
 assert.match(untrustedIdle, /shown only for trusted local callers/);
 assert.doesNotMatch(untrustedIdle, /grafana\.example\.invalid/);
 
-// 503 busy and unknown capacity never paint as empty healthy state.
-const busyHtml = ui.renderTrace(null, {status: 503, detail: 'telemetry_busy'}, {taskId: 'heldout-fix-1'});
-assert.match(busyHtml, /busy with concurrent scans/);
-assert.match(busyHtml, /data-retry-trace/);
+// A 503 and unknown capacity never paint as empty healthy state.
+const unavailableHtml = ui.renderTrace(null, {status: 503, detail: 'telemetry_unavailable'}, {taskId: 'heldout-fix-1'});
+assert.match(unavailableHtml, /store is unavailable/);
+assert.match(unavailableHtml, /data-retry-trace/);
 const unknownCapHtml = ui.renderErrors(data.errorsTrusted, null, {result: {state: 'unknown', settlements: null}}, null);
 assert.match(unknownCapHtml, /Unknown \(no settlements observed in this window\)/);
 

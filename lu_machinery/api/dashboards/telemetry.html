@@ -277,7 +277,6 @@ const OUTCOME_TONE = {
   ok: "ok", failed: "bad", pending: "warn", unknown: "unk",
   approved: "ok", changes_requested: "warn", unrecorded: "unk", delegated: "info",
 };
-const BUSY_RETRY_LIMIT = 2;
 const TIME_PAD_MS = 5 * 60 * 1000;
 const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
 const HEX_ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
@@ -836,7 +835,6 @@ function describeApiError(err, subject) {
   if (!err) return "";
   if (err.status === 404) return `${subject} not found (or not visible in the current caller scope).`;
   if (err.status === 422) return `Invalid query${err.reason ? `: ${err.reason}` : ""}.`;
-  if (err.status === 503 && err.detail === "telemetry_busy") return "Telemetry is busy with concurrent scans; retry shortly.";
   if (err.status === 503 && err.detail === "telemetry_unavailable") return "Telemetry store is unavailable (unreadable scope or evidence directory).";
   return `${subject} failed: ${err.message || "request error"}`;
 }
@@ -1835,51 +1833,35 @@ let windowController = null, errorsFilterController = null, traceController = nu
 
 function enqueueTelemetry(taskFn) { const next = requestChain.then(taskFn, taskFn); requestChain = next.catch(() => {}); return next; }
 function abortError() { return Object.assign(new Error("aborted"), {name: "AbortError"}); }
-function delayAbortable(ms, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(abortError()); return; }
-    const onAbort = () => { clearTimeout(timer); reject(abortError()); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    signal?.addEventListener("abort", onAbort, {once: true});
-  });
-}
 
 function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
   return enqueueTelemetry(async () => {
-    for (let attempt = 0; attempt <= BUSY_RETRY_LIMIT; attempt += 1) {
+    if (signal?.aborted) throw abortError();
+    const ac = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => ac.abort();
+    signal?.addEventListener("abort", onParentAbort, {once: true});
+    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
+    let response, rawText;
+    try {
+      response = await fetch(url, {signal: ac.signal, cache: "no-store", headers: {Accept: "application/json"}});
+      rawText = await response.text();
+    } catch (err) {
       if (signal?.aborted) throw abortError();
-      const ac = new AbortController();
-      let timedOut = false;
-      const onParentAbort = () => ac.abort();
-      signal?.addEventListener("abort", onParentAbort, {once: true});
-      const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
-      let response, rawText;
-      try {
-        response = await fetch(url, {signal: ac.signal, cache: "no-store", headers: {Accept: "application/json"}});
-        rawText = await response.text();
-      } catch (err) {
-        if (signal?.aborted) throw abortError();
-        if (timedOut) throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
-        throw err;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onParentAbort);
-      }
-      if (signal?.aborted) throw abortError();
-      let body = null;
-      if (rawText) { try { body = JSON.parse(rawText); } catch { body = null; } }
-      if (response.ok) {
-        if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
-        return body;
-      }
-      if (response.status === 503 && body?.detail === "telemetry_busy" && attempt < BUSY_RETRY_LIMIT) {
-        const ra = Number(response.headers?.get?.("Retry-After") || "1");
-        await delayAbortable(Math.min(2000, Math.max(500, (Number.isFinite(ra) ? ra : 1) * 1000)), signal);
-        continue;
-      }
-      throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {status: response.status, detail: body?.detail || null, reason: body?.reason || null});
+      if (timedOut) throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
     }
-    throw Object.assign(new Error("telemetry_busy"), {status: 503, detail: "telemetry_busy"});
+    if (signal?.aborted) throw abortError();
+    let body = null;
+    if (rawText) { try { body = JSON.parse(rawText); } catch { body = null; } }
+    if (response.ok) {
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
+      return body;
+    }
+    throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {status: response.status, detail: body?.detail || null, reason: body?.reason || null});
   });
 }
 
