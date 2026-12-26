@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import re
@@ -16,6 +15,7 @@ import pytest
 import yaml
 
 from lu_machinery import release_cut
+from lu_machinery.lint import json_readers, lint_test_dates, lint_test_waits
 from lu_machinery.pre_commit import declared_hook_stages
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -259,7 +259,7 @@ def test_hook_scopes_reads_but_ci_and_rule_changes_keep_full_scan(
         assert str(other) in local("pytest.ini")[1]
 
     # Count reads as well: reading every file and filtering the findings is still a full scan.
-    lint = importlib.import_module(f"lu_machinery.lint.{module}")
+    lint = {"json-readers": json_readers, "lint-test-dates": lint_test_dates, "lint-test-waits": lint_test_waits}[hook_id]
     reads = []
     read = Path.read_text
 
