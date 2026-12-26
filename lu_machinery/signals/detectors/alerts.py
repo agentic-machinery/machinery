@@ -98,6 +98,18 @@ def detect_monitor_health(
                 ),
             ),
         )
+    # Legacy health responses omit checked_at. A supplied timestamp must be usable and fresh.
+    checked_at: datetime | None = current
+    if "checked_at" in payload:
+        try:
+            checked_at = _parse_iso_utc(payload["checked_at"])
+        except OverflowError:  # UTC conversion crossed the representable date range.
+            checked_at = None
+        max_age_s = spec.freshness.max_age_s if spec.freshness is not None else 120
+        if checked_at is None or not -300 <= (current - checked_at).total_seconds() <= max_age_s:
+            reason = "monitor_health_checked_at_invalid" if checked_at is None else "monitor_health_stale"
+            reading = SignalReading("_source", ReadingStatus.UNKNOWN, reason, observed_at=checked_at)
+            return DetectorOutput(spec.id, (reading,), source_unknown=True, unknown_reason=reason)
     return DetectorOutput(
         signal_id=spec.id,
         readings=(
@@ -105,7 +117,7 @@ def detect_monitor_health(
                 subject="monitor-api",
                 status=ReadingStatus.CLEAR,
                 reason_code="monitor_healthy",
-                observed_at=current,
+                observed_at=checked_at,
             ),
         ),
     )
