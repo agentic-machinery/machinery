@@ -1422,6 +1422,14 @@ def _classify_window_errors(
     return accounting, work_health
 
 
+def _error_entry(event: Mapping[str, Any]) -> dict[str, Any]:
+    # Successful settlements contribute only to accounting and trace coverage.
+    # Keep the actual stage: even a success can carry an invalid admission marker.
+    if event["event_type"] == emit.SETTLEMENT_EVENT and _outcome(event) == "ok":
+        return {"stage": _stage(event), "outcome": "ok"}
+    return _entry(event)
+
+
 def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
            stage: str | None = None, failure_code: str | None = None,
            settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
@@ -1432,7 +1440,7 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
         raise QueryError("failure_code is malformed")
     window = _window(since, hours, settings)
     events = read.in_window(window)
-    entries = [_entry(event) for event in events]
+    entries = [_error_entry(event) for event in events]
     accounting, work_health = _classify_window_errors(read, events, entries, settings)
     failures = [entry for entry in entries if entry["outcome"] == "failed"]
     failures.sort(key=_event_time)
