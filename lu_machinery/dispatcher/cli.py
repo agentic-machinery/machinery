@@ -2874,6 +2874,14 @@ def main(
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
+            if placed and os.environ.get("LU_AGY_REVIEW_BROKER"):
+                # Its launcher's broker only answers for test slots, and main's relay starts nothing but reviews for a
+                # writer: a start from here would need a new right for every worker on that server.
+                raise ValueError("relay_helper_placed_unsupported: a worker in Google's app on a second server cannot "
+                                 "start a helper; ask your coordinator to start it")
+            if agy_broker and not args.print_advisory_binding:
+                return peer_relay.helper_dispatch(
+                    args, vars(parser.parse_args(["dispatch", "--agent", args.agent, "--model", args.model])), agy_broker)
             # Only the executable owns the caller's streams. A queued retry already runs under
             # its detached waiter. Relays call main(argv) in their own host process.
             if (initialize_process and argv is None and not detached and queue.TICKET_ENV not in os.environ

@@ -115,6 +115,54 @@ The dispatcher supplies no Sources MCP server to Cursor workspace-write workers.
 Sources server in Cursor's existing configuration, those workers have no Sources MCP. The dispatcher
 refuses Ukrainian-content write tasks in that case with `cursor_sources_mcp_unavailable`.
 
+## Helpers of an AGY write worker
+
+A local write worker on the bound AGY account runs in its own PID namespace, where the dispatcher cannot prove a
+memory cap. Its launcher's broker (`LU_AGY_REVIEW_BROKER`) therefore starts its reviews, and also its read-only
+helpers (`helper-dispatch`). The worker uses the ordinary commands:
+
+```bash
+"$LU_PYTHON" -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --effort high --mode read-only \
+  --worktree --task-id "$HELPER_TASK" --prompt-file brief.md
+"$LU_PYTHON" -m lu_machinery.dispatch wait "$HELPER_TASK" --run-nonce "$HELPER_NONCE" --reply --timeout 300
+```
+
+The host reads the parent's record again for every request and starts the helper through ordinary admission, as a
+child of exactly that run. A full host refuses at once and queues nothing. The same request sent again answers with
+the child it already started; to start a second helper with the same brief, give it another `--task-id`.
+
+**The order must state the cap** as `Follow-up cap: N`, with N in digits. The host reads it from the order whose
+digest the task record holds. Every helper that the run started counts, finished ones included. Reviews do not
+count. An order without that text allows no helper.
+
+The broker never passes these on. Each has its own code and creates nothing:
+
+| Request | Code |
+| --- | --- |
+| No cap in the order, two different caps, or the cap is reached | `relay_helper_cap_missing`, `relay_helper_cap_unclear`, `relay_helper_cap_reached` |
+| The order or the children cannot be read | `relay_helper_order_unreadable`, `relay_helper_count_unknown` |
+| A write mode | `relay_helper_mode_forbidden` |
+| An orchestrator start or a stream | `relay_helper_orchestrator_forbidden` |
+| Another repository than the parent's | `relay_helper_cross_repository` |
+| A parent that has ended, or another run of it | `relay_helper_parent_ended`, `relay_helper_run_mismatch` |
+| A parent that is not a local AGY write worker | `relay_helper_parent_unsupported` |
+| An account or provider | `relay_helper_account_forbidden` |
+| A server | `relay_helper_server_forbidden` |
+| A deadline, budget or token limit | `relay_helper_limit_forbidden` |
+| A host path, tree, input file or another task's result | `relay_helper_input_forbidden` |
+| A bypass: forced admission, pace, priority, dependency, initiator, advisory or trial claims | `relay_helper_bypass_forbidden` |
+| A pull request, branch, pinned head or review option | `relay_helper_review_forbidden`; use the review route |
+| Any other option | `relay_helper_option_unsupported` |
+
+The brief crosses as text of at most 64 KiB. The host opens no path that the worker names.
+
+A worker on a second server gets `relay_helper_placed_unsupported`. Its launcher's broker answers only for test
+slots, and main's relay starts nothing but reviews for a writer. Serving helpers there would give every worker on
+that server a new right to start tasks on main. Its coordinator starts the helper instead.
+
+These checks bound what the broker does for a worker. They do not confine the worker: this route has no write
+boundary (see [Routes](#routes)), so it runs with the dispatching user's file rights, the task store included.
+
 ## Read-only review dispatches
 
 Read-only native Claude, Codex, Cursor, Grok and OpenCode also run through `write_boundary.launcher`. The worktree and Git metadata

@@ -6,12 +6,24 @@ import io
 import json
 import os
 import sys
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from lu_machinery.dispatcher import checks, cli, git, ownership, placement, providers, store, worker, write_boundary
+from lu_machinery.dispatcher import (
+    checks,
+    cli,
+    git,
+    host_admission,
+    ownership,
+    placement,
+    providers,
+    store,
+    worker,
+    write_boundary,
+)
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import closeout_cli, record_cf_verdict
@@ -464,3 +476,220 @@ def test_broker_dispatch_reaches_direct_budget_gate_before_launch(author, tmp_pa
     assert budget.call_args.args[2] == HEAD
     launch.assert_not_called()
     assert store.read(CHILD, missing_ok=True) is None
+
+
+HELPER = "helper-child"
+ANSWER = b"The page has three broken links.\n"
+HELPER_COMMAND = ["dispatch", "--agent", "codex", "--model", MODEL, "--effort", "high", "--mode", "read-only", "--worktree"]
+
+
+def _order(author, text):
+    """Seal ``text`` as the parent's order, as ``store.create`` does."""
+    prompt = text.encode()
+    store.record_path(TASK).with_suffix(".prompt").write_bytes(prompt)
+    author.record.update(schema_version=2, repository_id=REPO, prompt_sha256=hashlib.sha256(prompt).hexdigest())
+    store.record_path(TASK).write_text(json.dumps(author.record), encoding="utf-8")
+
+
+def _helper_record(author, task_id, **changes):
+    child = {
+        "task_id": task_id, "run_nonce": CHILD_NONCE, "schema_version": 2, "status": "done", "mode": "read-only",
+        "parent_task_id": TASK, "parent_run_nonce": NONCE, "repo": "machinery", "repository": REPO,
+        "repository_id": REPO, "agent": "codex", "model": MODEL, "result_sha256": hashlib.sha256(ANSWER).hexdigest(),
+    } | changes
+    store.record_path(task_id).write_text(json.dumps(child), encoding="utf-8")
+    (author.tasks / f"{task_id}.result").write_bytes(ANSWER)
+
+
+@pytest.fixture
+def helper(author, monkeypatch, capsys):
+    """A projected writer whose order allows one follow-up. ``starts`` holds what reached the host's own dispatch."""
+    _order(author, "# Order\n\nOwned paths: docs/x.md. Follow-up cap: 1.\n")
+    monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/broker.sock")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    starts = []
+
+    def broker(verb, fields, *, path):
+        assert path == "/broker.sock" and verb in write_boundary._AGY_REVIEW_VERBS
+        code = _host_request(monkeypatch, verb, json.loads(json.dumps(fields)))
+        captured = capsys.readouterr()
+        return {"returncode": code, "stdout": captured.out, "stderr": captured.err}
+
+    def admit(args, _submission=None):
+        assert write_boundary.AGY_REVIEW_BROKER_ENV not in os.environ
+        assert cli._parent_linkage(args.task_id).items() >= dict(parent_task_id=TASK, parent_run_nonce=NONCE).items()
+        starts.append(args)
+        _helper_record(author, args.task_id)
+        print(args.task_id, CHILD_NONCE, sep="\n")
+        return 0
+
+    monkeypatch.setattr(write_boundary, "broker_call", broker)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    return SimpleNamespace(starts=starts, admit=admit)
+
+
+def _refused(capsys):
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["content_included"] is False
+    return answer["error"]
+
+
+def _reservations(author):
+    ledger = author.tasks / f"{TASK}.artifacts" / f"coordinator-dispatches-{NONCE}.json"
+    return json.loads(ledger.read_text())["entries"] if ledger.exists() else {}
+
+
+def test_writer_starts_a_helper_on_the_host_and_reads_its_answer(helper, author, capsys):
+    """Defect class (#3170): the projected CLI starts a helper in its own PID namespace, where no memory cap can be
+    proven, or the host adds, drops or changes an option of an ordinary dispatch, or its answer is withheld."""
+    command = [*HELPER_COMMAND, "--task-id", HELPER, "--prompt-file", str(author.brief)]
+    assert cli.main([*command, "--no-queue"]) == 0
+    assert capsys.readouterr().out.splitlines() == [HELPER, CHILD_NONCE]
+    direct = cli.build_parser().parse_args(
+        [*HELPER_COMMAND, "--task-id", HELPER, "--repo", "machinery", "--prompt", BRIEF.decode()])
+    assert [vars(args) for args in helper.starts] == [vars(direct)]
+    assert cli.main(["wait", HELPER, "--run-nonce", CHILD_NONCE, "--reply"]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert (answer["result"], answer["status"]) == (ANSWER.decode(), "done")
+
+
+def test_helper_wait_serves_only_this_runs_helper(helper, author, capsys):
+    """Defect class: a writer reads the answer of another task's or another run's helper."""
+    for foreign in ({"parent_task_id": "another-writer"}, {"parent_run_nonce": "f" * 32}, {"mode": "workspace-write"}):
+        _helper_record(author, HELPER, **foreign)
+        assert cli.main(["wait", HELPER, "--run-nonce", CHILD_NONCE, "--reply"]) == 3
+        assert _refused(capsys) == "relay_review_child_not_owned"
+
+
+@pytest.mark.parametrize(("options", "reason"), [
+    (["--mode", "workspace-write"], "relay_helper_mode_forbidden"),
+    (["--mode", "orchestrator"], "relay_helper_orchestrator_forbidden"),
+    (["--stream", "epic:1"], "relay_helper_orchestrator_forbidden"),
+    (["--repo", "public"], "relay_helper_cross_repository"),
+    (["--claude-account", "a"], "relay_helper_account_forbidden"),
+    (["--provider", "openrouter"], "relay_helper_account_forbidden"),
+    (["--server", "main"], "relay_helper_server_forbidden"),
+    (["--hard-timeout", "0"], "relay_helper_limit_forbidden"),
+    (["--max-budget-usd", "5"], "relay_helper_limit_forbidden"),
+    (["--input", "/etc/hostname"], "relay_helper_input_forbidden"),
+    (["--input-from-task", f"other:{'a' * 32}"], "relay_helper_input_forbidden"),
+    (["--cwd", "/tmp"], "relay_helper_input_forbidden"),
+    (["--worktree", "elsewhere"], "relay_helper_input_forbidden"),
+    (["--force-admission", "now"], "relay_helper_bypass_forbidden"),
+    (["--pace-override", "now"], "relay_helper_bypass_forbidden"),
+    (["--initiator", "claude-cto"], "relay_helper_bypass_forbidden"),
+    (["--risk", "low"], "relay_helper_review_forbidden"),
+    (["--research-role", "review"], "relay_helper_review_forbidden"),
+    (["--owned-path", "docs"], "relay_helper_option_unsupported"),
+])
+def test_host_refuses_each_forbidden_helper_option(helper, author, capsys, options, reason):
+    """Defect class: the sandbox widens its helper with a mode, repository, account, server, limit, input or bypass."""
+    assert cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look", *options]) == 3
+    assert _refused(capsys) == reason
+    assert (helper.starts, _reservations(author), store.read(HELPER, missing_ok=True)) == ([], {}, None)
+
+
+def test_every_dispatch_option_is_allowed_or_refused_by_the_host(helper):
+    """Defect class: an option that the dispatcher gains reaches the host start without a decision about helpers."""
+    options = {action.dest for action in cli.build_parser()._subparsers._group_actions[0].choices["dispatch"]._actions}
+    base = {"agent": "codex", "model": MODEL, "mode": "read-only"}
+    for option in options - peer_relay._HELPER_FIELDS:
+        with pytest.raises(peer_relay.Refused, match="relay_helper_"):
+            peer_relay._helper_request(TASK, base | {option: "x"})
+    assert not peer_relay._HELPER_FIELDS & peer_relay._HELPER_REFUSED.keys()
+    assert peer_relay._HELPER_FIELDS | peer_relay._HELPER_REFUSED.keys() <= options
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"status": "done"}, "relay_helper_parent_ended"), ({"settling_at": "now"}, "relay_helper_parent_ended"),
+    ({"run_nonce": "f" * 32}, "relay_helper_run_mismatch"), ({"agent": "claude"}, "relay_helper_parent_unsupported"),
+    ({"mode": "read-only"}, "relay_helper_parent_unsupported"),
+    ({"orchestrator": {"stream": "epic:1"}}, "relay_helper_parent_unsupported"),
+    ({"server": "peer", "placement": {"server": "peer"}}, "relay_helper_parent_unsupported"),
+    ({"prompt_sha256": "0" * 64}, "relay_helper_order_unreadable"),
+])
+def test_host_reads_the_parent_again_before_a_helper(helper, author, monkeypatch, capsys, change, reason):
+    """Defect class: a broker that outlives its run, or serves another kind of run, still starts helpers."""
+    store.record_path(TASK).write_text(json.dumps(author.record | change), encoding="utf-8")
+    fields = {"agent": "codex", "model": MODEL, "mode": "read-only", "task_id": HELPER}
+    assert _host_request(monkeypatch, "helper-dispatch", {"fields": fields, "body": "look"}) == 3
+    assert _refused(capsys) == reason
+    assert (helper.starts, _reservations(author)) == ([], {})
+
+
+@pytest.mark.parametrize(("order", "outcome"), [
+    ("No cap here, only a follow-up cap (an order without one: none).", "relay_helper_cap_missing"),
+    ("Follow-up cap: none", "relay_helper_cap_missing"),
+    ("follow-up cap\n\n3. Next step", "relay_helper_cap_missing"),
+    ("Follow-up cap: 1. Later: follow-up cap: 4.", "relay_helper_cap_unclear"),
+    ("Follow-up cap: 0.", "relay_helper_cap_reached"),
+    ("**Follow-up cap:** 1", None), ("Follow-up cap: 1. Again, follow-up cap: 1.", None),
+])
+def test_helper_needs_the_one_cap_that_the_order_states(helper, author, capsys, order, outcome):
+    """Defect class: an order without a clear cap starts helpers, or a number near the words is read as the cap."""
+    _order(author, order)
+    code = cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"])
+    if outcome is None:
+        assert code == 0 and len(helper.starts) == 1
+    else:
+        assert code == 3 and _refused(capsys) == outcome
+        assert (helper.starts, _reservations(author)) == ([], {})
+
+
+def test_cap_counts_finished_helpers_from_records_but_no_review(helper, author, capsys):
+    """Defect class: a finished helper frees its place, a lost ledger resets the count, or a review uses the cap up."""
+    _seal_child(author)
+    assert cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"]) == 0
+    (author.tasks / f"{TASK}.artifacts" / f"coordinator-dispatches-{NONCE}.json").unlink()
+    capsys.readouterr()
+    assert cli.main([*HELPER_COMMAND, "--task-id", "second", "--prompt", "look again"]) == 3
+    assert _refused(capsys) == "relay_helper_cap_reached"
+    assert [args.task_id for args in helper.starts] == [HELPER]
+
+
+@pytest.mark.parametrize("named", [["--task-id", HELPER], []])
+def test_repeated_helper_request_starts_one_child(helper, capsys, named):
+    """Defect class: after a lost answer the same command starts a second helper, or is refused at the full cap."""
+    for _ in range(2):
+        assert cli.main([*HELPER_COMMAND, *named, "--prompt", "look"]) == 0
+        assert capsys.readouterr().out.splitlines() == [helper.starts[0].task_id, CHILD_NONCE]
+    assert len(helper.starts) == 1
+
+
+def test_request_during_a_start_cannot_pass_the_cap(helper, author, monkeypatch, capsys):
+    """Defect class: two requests both count the children before either has a record, and both start."""
+    answers = []
+
+    def slow_start(args, _submission=None):
+        for task_id in (HELPER, "second"):  # the same request again, and another one, while this start has no record
+            fields = {"agent": "codex", "model": MODEL, "effort": "high", "mode": "read-only", "task_id": task_id}
+            with redirect_stdout(io.StringIO()) as out:
+                _host_request(monkeypatch, "helper-dispatch", {"fields": fields, "body": "look"})
+            answers.append(json.loads(out.getvalue())["error"])
+        return helper.admit(args)
+
+    monkeypatch.setattr(cli, "_dispatch", slow_start)
+    assert cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"]) == 0
+    assert answers == ["relay_dispatch_in_progress", "relay_helper_cap_reached"]
+    assert len(helper.starts) == 1
+
+
+def test_helper_meets_host_admission_and_a_refusal_keeps_its_place_free(helper, author, monkeypatch, capsys):
+    """Defect class: a helper that the host has no room for starts anyway, or uses up the cap without running."""
+    refusal = host_admission.Refused("no room", 3, refusal_reason=store.RefusalReason.HOST_CAPACITY)
+    monkeypatch.setattr(cli, "_dispatch", Mock(side_effect=refusal))
+    command = [*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"]
+    assert cli.main(command) == 3
+    assert _refused(capsys) == store.RefusalReason.HOST_CAPACITY.value
+    assert _reservations(author) == {}
+    monkeypatch.setattr(cli, "_dispatch", helper.admit)
+    assert cli.main(command) == 0
+
+
+def test_placed_writer_gets_a_clear_refusal_for_a_helper(helper, monkeypatch, capsys):
+    """Defect class: on a second server the start falls through to the sandbox and fails with a memory-cap error."""
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, "/placed")
+    monkeypatch.setattr("lu_machinery.fleet_comms.authority.stop_refusal", lambda: None)
+    assert cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"]) == 2
+    assert "relay_helper_placed_unsupported: " in capsys.readouterr().err
+    assert helper.starts == []

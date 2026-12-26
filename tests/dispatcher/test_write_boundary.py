@@ -784,7 +784,7 @@ def test_write_boundary_broker_bounds_release_verify_polls_and_refuses_when_clos
     })
     slots_broker._handle(ok_conn)
     assert ok_conn.reply["returncode"] == 0
-    for forbidden_verb in ("github-read", "fleet-publish", "review-dispatch"):
+    for forbidden_verb in ("github-read", "fleet-publish", "review-dispatch", "helper-dispatch"):
         refused_conn = _BrokerTestConnection({
             "verb": forbidden_verb,
             "request_id": "e" * 32,
@@ -1178,8 +1178,9 @@ for name, path in (("worktree", "a.txt"), ("git", sys.argv[3]), ("other-task", s
         results[name] = True
 open(sys.argv[1], "w").write(json.dumps(results))
 ''')
-    verbs = ["review-dispatch", "review-wait", "budget-check", "record-verdict", "fleet-publish", "fleet-deliveries",
-             "closeout-request", "push", "fetch-base", "pr-create", "pr-edit", "pr-comment", "pr-merge", "pr-ownership"]
+    verbs = ["review-dispatch", "review-wait", "helper-dispatch", "budget-check", "record-verdict", "fleet-publish",
+             "fleet-deliveries", "closeout-request", "push", "fetch-base", "pr-create", "pr-edit", "pr-comment",
+             "pr-merge", "pr-ownership"]
     code = write_boundary.main([
         "--task-id", "wb-test", "--worktree", str(worktree), "--scratch", str(write_boundary.scratch("wb-test")),
         "--receipt", str(receipt), "--mode", "read-only", "--task-artifacts", "--", sys.executable, "-I",
