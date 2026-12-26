@@ -546,6 +546,8 @@ signals:
       - {kind: ui_predicate, ref: "index.html:renderBriefOwnerOrders"}
       - {kind: route, ref: /api/state/pages/v1}
       - {kind: route, ref: "/api/state/page/v1/{kind}/{slug}"}
+      - {kind: route, ref: "/api/state/page-requests/v1/{kind}/{slug}"}
+      - {kind: ui_predicate, ref: "pages.html:pageActions"}
       - {kind: route, ref: /api/state/seat/v1}
       - {kind: route, ref: /api/worktrees}
       - {kind: alert, ref: BotGatewayDeliveryUnwaked}

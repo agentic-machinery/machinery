@@ -9,12 +9,14 @@ prompts remain readable only inside the Monitor.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
-from lu_machinery.api import page_life, panel_values
+from lu_machinery.api import page_life, panel_values, snapshot_store
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import (
@@ -181,3 +183,67 @@ async def get_page_v1(
         ),
     }
     return JSONResponse(content=payload, headers=headers)
+
+
+def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
+    """Validate against the same snapshot as the detail view. A POST never starts a collection."""
+    if snapshot_store.is_snapshot_serve_mode(ctx):
+        record = snapshot_store.get_snapshot_reader(ctx).read_snapshot("state:pages:v1")
+        if record is None or record.status_code != 200 or record.unavailable:
+            raise page_life.RequestRefused(503, "records_unavailable")
+        age = snapshot_store._true_age_s(record, time.time())
+        snapshot = snapshot_store._load_json_dict(record.body)
+        if snapshot is None:
+            raise page_life.RequestRefused(503, "records_unavailable")
+    else:
+        stored = stored_snapshot(ctx, schedule_refresh=False)
+        if stored is None:
+            raise page_life.RequestRefused(503, "records_unavailable")
+        snapshot, age = stored
+    if age > STALE_AFTER_SECONDS or snapshot.get("availability") != "ok":
+        raise page_life.RequestRefused(503, "records_unavailable")
+    data = snapshot["pages"].get(page)
+    if not isinstance(data, dict):
+        raise page_life.RequestRefused(404, "page_not_found")
+    return data
+
+
+async def _requests(
+    request: Request, ctx: MonitorContext, kind: str, slug: str, command: page_life.PageRequest | None,
+) -> JSONResponse:
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+    if not page_life.valid_kind(kind) or not page_life.valid_slug(slug):
+        return JSONResponse({"detail": "invalid_page"}, 400, headers=_NO_STORE)
+    page = f"{kind}/{slug}"
+    try:
+        if command is None:
+            orders = await asyncio.to_thread(page_life.page_orders, ctx, page)
+        else:
+            if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                return JSONResponse({"detail": "json_required"}, 415, headers=_NO_STORE)
+            orders = await asyncio.to_thread(
+                page_life.send_page_request, ctx, page, command, lambda: _request_page(ctx, page),
+            )
+    except page_life.RequestRefused as exc:
+        return JSONResponse({"detail": exc.reason_code}, exc.status, headers=_NO_STORE)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+        return JSONResponse({"detail": "requests_unavailable"}, 503, headers=_NO_STORE)
+    return JSONResponse({"schema_version": "page-requests.v1", "orders": orders}, headers=_NO_STORE)
+
+
+@router.get("/page-requests/v1/{kind}/{slug}")
+async def get_page_requests(
+    kind: str, slug: str, request: Request, ctx: MonitorContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Read live Fleet receipts for one page, without message bodies."""
+    return await _requests(request, ctx, kind, slug, None)
+
+
+@router.post("/page-requests/v1/{kind}/{slug}")
+async def post_page_request(
+    kind: str, slug: str, request: Request, command: page_life.PageRequest, ctx: MonitorContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Ask the coordinator for permitted page work or withdraw a request."""
+    return await _requests(request, ctx, kind, slug, command)

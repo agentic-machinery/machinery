@@ -293,7 +293,8 @@ def collect_efficiency_metrics_authority(plane_db: Path, *, now: datetime | None
     if _authority_file_missing(plane_db):
         return metrics
     with _connect_ro(plane_db) as conn, _read_snapshot(conn):
-        if _table_exists(conn, "authority_deliveries"):
+        deliveries = _table_exists(conn, "authority_deliveries")
+        if deliveries:
             for r in conn.execute(
                 "SELECT state, COUNT(*) AS c FROM authority_deliveries GROUP BY state"
             ):
@@ -313,13 +314,14 @@ def collect_efficiency_metrics_authority(plane_db: Path, *, now: datetime | None
             ).fetchone()["c"]
             metrics["retired_endpoint_pending"] = {"gemini": int(gemini_pending)}
 
-        if _table_exists(conn, "authority_jobs"):
+        jobs = _table_exists(conn, "authority_jobs")
+        if jobs:
             for r in conn.execute(
                 "SELECT state, COUNT(*) AS c FROM authority_jobs GROUP BY state"
             ):
                 metrics["jobs"][str(r["state"])] = int(r["c"])
 
-        failure_summary = _authority_failure_windows(conn, now=observed_at)
+        failure_summary = _authority_failure_windows(conn, deliveries=deliveries, jobs=jobs, now=observed_at)
         metrics.update(failure_summary)
         lifetime = failure_summary["failure_lifetime"]
         if "dead_letters" in lifetime:
@@ -482,7 +484,9 @@ def _dead_letter_query(
                 FROM authority_dead_letters"""
 
 
-def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dict[str, Any]:
+def _authority_failure_windows(
+    conn: Any, *, deliveries: bool, jobs: bool, now: datetime | None = None,
+) -> dict[str, Any]:
     """Count terminal events, not creation cohorts; never read message bodies.
 
     Jobs with exactly one message recipient inherit it (a request message names
@@ -497,8 +501,6 @@ def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dic
     observed_at = normalize_observation_time(now)
     windows: dict[str, Any] = {label: {} for label in OBSERVATION_WINDOWS}
     lifetime: dict[str, int] = {}
-    deliveries = _table_exists(conn, "authority_deliveries")
-    jobs = _table_exists(conn, "authority_jobs")
     job_columns = _column_names(conn, "authority_jobs") if jobs else set()
     # A request message names its recipient; since #594 it has no delivery to name it.
     message_recipient = (

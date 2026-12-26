@@ -240,6 +240,28 @@ def authority_db(request, tmp_path, monkeypatch):
             writer.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
 
 
+def test_authority_metrics_do_not_repeat_schema_probes_within_snapshot(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from lu_machinery.fleet_comms import efficiency_metrics
+
+    db = _seed_authority_plane(tmp_path / "plane")
+    statements: list[str] = []
+    conn = efficiency_metrics.open_readonly(db)
+    conn.set_trace_callback(statements.append)
+    monkeypatch.setattr(efficiency_metrics, "open_readonly", lambda path: conn)
+
+    metrics = collect_efficiency_metrics_authority(db, now=datetime(2026, 8, 2, tzinfo=UTC))
+    assert metrics["deliveries"]["queued"] == 2
+    assert metrics["jobs"]["queued"] == 1
+    assert metrics["failure_windows"]["24h"]["dead_letters"]["total"] == 1
+    assert statements[0] == "BEGIN" and statements[-1] == "ROLLBACK"
+    probes = [sql for sql in statements if "sqlite_master" in sql]
+    for table in ("authority_deliveries", "authority_jobs"):
+        assert sum(table in sql for sql in probes) == 1
+    assert len(statements) <= 14
+
+
 def test_authority_metrics_engine_parity(authority_db, tmp_path, monkeypatch):
     import hashlib
     from datetime import UTC, datetime
