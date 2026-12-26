@@ -993,9 +993,13 @@ def fleet_deliveries(
                             + order_sql,
                             (*params, limit, offset),
                         ).fetchall()
-                        count = connection.execute(
-                            f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
-                        ).fetchone()[0]
+                        # An empty page beyond the first can overshoot the actual total.
+                        if len(rows) < limit and (rows or offset == 0):
+                            count = offset + len(rows)
+                        else:
+                            count = connection.execute(
+                                f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
+                            ).fetchone()[0]
                         tasks_dir = ctx.roots.batch_state_dir / "tasks"
                         stream_names = _epic_stream_names(ctx.roots.state_root)
                         task_cache: dict[str, bool] = {}
