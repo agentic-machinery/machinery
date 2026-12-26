@@ -19,6 +19,7 @@ from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import store
 from lu_machinery.fleet_comms import authority
+from lu_machinery.fleet_comms.artifacts import ArtifactStore, ArtifactStoreError
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry import emit
 from tests.api.test_page_life import _populate_sample_repo, _write_json
@@ -295,6 +296,42 @@ def test_a_record_and_its_calls_hold_no_secret_server_path_tutor_text_or_private
     assert page["history"]["private_tasks"][0]["status"] == "done"
     assert sorted(str(message.get("text_withheld")) for message in page["history"]["messages"]) == [
         "None", "private_task", "private_tutor_text"]
+
+
+def _unreadable(*_: object) -> bytes:
+    raise ArtifactStoreError("test")
+
+
+def test_a_prompt_run_keeps_its_allowance_and_start_but_never_a_message_text(
+    ctx: MonitorContext, tmp_path: Path, seats: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: an open security hole that a run reports to its coordinator is stored for good, or what a run
+    used and started from is gone when its task record is archived (#3729)."""
+    page, reading = "prompt/security-hunt", {"remaining_pct": 50.0, "at": "2026-12-25T09:00:00Z"}
+    path = store.record_path("codex")
+    for status in ("running", "done"):
+        store.replace({**_record("codex", repo="machinery", page=page), "status": status, "worktree_start_sha": "ab" * 20,
+                       "allowance": {"pool": "claude:b", "start": reading, "finish": "unknown"}}, path)
+        # The first message comes while the run is going, and it names a page of its own.
+        _send(tmp_path, f"{status}: the door of {PAGE} is open", sender="claude-cto", recipient="codex")
+        messages = _page(ctx, tmp_path)["history"]["messages"]
+    record = page_history.read(ctx.roots.batch_state_dir, page)
+    assert record["tasks"][0]["start_sha"] == "ab" * 20
+    assert record["tasks"][0]["allowance"] == {"pool": "claude:b", "start": reading}
+    assert [message["text_withheld"] for message in [*record["fleet_messages"], *messages]] == ["prompt_run"] * 4
+    # Nobody of the prompt has a part in this one, and only its end names a prompt.
+    store.replace({**_record("other", repo="machinery"), "status": "running"}, store.record_path("other"))
+    _send(tmp_path, f"The door of {PAGE} is open {'and ' * 3000} see prompt/walk", sender="claude-cto", recipient="other")
+    messages = _page(ctx, tmp_path)["history"]["messages"]
+    assert len(messages) == 3 and "door" not in json.dumps([record, messages])
+    # A body that cannot be read is asked for again for a day; its first words alone are never kept.
+    _send(tmp_path, f"A door of {PAGE} is open {'and ' * 3000} see prompt/walk", sender="claude-cto", recipient="other")
+    with monkeypatch.context() as broken:
+        broken.setattr(ArtifactStore, "read_bytes", _unreadable)
+        assert len(_page(ctx, tmp_path)["history"]["messages"]) == 3
+        broken.setattr(page_history, "_BODY_RETRY", timedelta(0))
+        assert "not_checked" in {one["text_withheld"] for one in _page(ctx, tmp_path)["history"]["messages"]}
+    assert "door" not in json.dumps(_page(ctx, tmp_path)["history"])
 
 
 def test_an_unreadable_message_store_is_said_and_keeps_the_rest(ctx: MonitorContext, tmp_path: Path) -> None:
