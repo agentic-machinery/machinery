@@ -2178,9 +2178,9 @@ def _resolve_captured_tool_output(
 ) -> tuple[str | tuple[str, ...] | None, tuple[dict[str, Any], ...], str | None]:
     """Resolve one captured Sources tool output, recovering safe offloaded payloads or failing closed."""
     saved_text = saved_entry.get("output") if isinstance(saved_entry, Mapping) else None
-    saved_nonempty = isinstance(saved_text, str) and bool(saved_text.strip())
-    saved_truncated = saved_nonempty and _is_truncated_or_offloaded_text(saved_text)
-    saved_valid = saved_text if saved_nonempty and not saved_truncated else None
+    saved_str = saved_text if isinstance(saved_text, str) and saved_text.strip() else None
+    saved_truncated = saved_str is not None and _is_truncated_or_offloaded_text(saved_str)
+    saved_valid = saved_str if saved_str is not None and not saved_truncated else None
     saved_missing = saved_entry.get("output_missing") if isinstance(saved_entry, Mapping) else None
 
     parts = _captured_output_parts(raw_output) if raw_output is not None else ()
