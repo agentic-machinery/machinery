@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from hashlib import sha256
 from uuid import uuid4
 
@@ -19,7 +21,7 @@ TEXT = "site/src/data/bio/entries/example/entry.json"
 RECEIPT = "site/src/data/source-checks/bio/example.json"
 TUTOR = b"private tutor sample"
 WORKFLOW = "a" * 64
-REAL_LAUNCH = runner.Runner.launch
+LAUNCH = runner.Runner.launch
 SOURCE = "two independent checkers from different companies, then the repair editor"
 
 
@@ -66,15 +68,25 @@ class Timer:
         self.snapshot = {"availability": "ok", "git_available": True, "pages": self.pages,
                          "collected_at": "2026-12-26T14:00:00Z"}
         monkeypatch.setattr(life, "collect_page_life_snapshot", lambda ctx: self.snapshot)
+        monkeypatch.setattr(runner, "with_plan", lambda page, root: page)  # sample() has the plan's fields already
+        monkeypatch.setattr(runner.Runner, "prepare", lambda _, task_id, page, step: [page["slug"], step["id"]])
         monkeypatch.setattr(runner.Runner, "launch", lambda _, *args: self.start(*args))
-        monkeypatch.setattr(runner.Runner, "cancel", lambda _, *args: self.cancelled.append(args))
+        monkeypatch.setattr(runner.Runner, "cancel", lambda _, *args: self.cancel(*args))
+
+    def meta(self, page, key):
+        return {"Page": page, "action": "redo" if key else "repair", "request_id": uuid4().hex, "step": key,
+                "steps": [key] if key else [], "task_id": "page-" + uuid4().hex,
+                "revision": life._request_revision(self.pages[page])}
 
     def order(self, page=PAGE, key="source_check", *, stop=None, legacy=False):
-        token = stop or uuid4().hex
-        meta = {"Page": page, "action": "stop" if stop else "redo" if key else "repair",
-                "request_id": token, "step": key, "steps": [key] if key else [], "task_id": "page-" + uuid4().hex}
-        if not legacy:
-            meta["runner_revision"] = runner.revision(self.pages[page])
+        meta = self.meta(page, key)
+        if legacy:
+            del meta["revision"]
+        if stop:
+            meta.update(action="stop", request_id=stop)
+        return self.mail(page, meta, meta["request_id"])
+
+    def mail(self, page, meta, token):
         with AuthorityService(root=self.plane) as service, service._write_transaction():
             service._publish_message_tx(
                 deliver=True, sender=life._SENDER, targets=life.authority._admit_recipients((life._RECIPIENT,), mode=life.authority.BRIDGE_MODE), kind="page-request", channel=None,
@@ -85,34 +97,57 @@ class Timer:
         return token
 
     def tick(self):
-        runner.Runner(self.ctx, tutor=self.tutor).tick()
+        """One timer run. Returns what held back a single page."""
+        client = runner.Runner(self.ctx, tutor=self.tutor)
+        client.tick()
+        return client.faults
+
+    def cancel(self, *args):
+        self.cancelled.append(args)
+
+    def age(self, page=PAGE):
+        """The last start was handed over longer ago than a start can stay without a trace."""
+        runs = self.runs(page)
+        runs[-1]["attempts"][-1]["handed_at"] = "2026-12-26T00:00:00Z"
+        runner._save(self.batch, page, runs)
 
     def runs(self, page=PAGE):
         return history.read(self.batch, page).get("runner", [])
 
+    def task(self, name):
+        return json.loads(self.task_file(name).read_text())
+
+    def tasks(self):
+        return [self.task(name) for name, _ in self.starts]
+
     def task_file(self, name):
         return self.batch / "tasks" / (name + ".json")
 
-    def start(self, task_id, page, step):
-        self.starts.append((task_id, step["id"]))
+    def start(self, task_id, args):
+        slug, key = args
+        self.starts.append((task_id, key))
+        self.record(task_id, slug)
+        return "started"
+
+    def record(self, task_id, slug="example"):
         file = self.task_file(task_id)
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(json.dumps({"task_id": task_id, "status": "running", "run_nonce": uuid4().hex,
-                                    "page": "life/" + page["slug"], "repo": "public", "model": "claude-opus-5-6"}))
-        return "started"
+                                    "page": "life/" + slug, "repo": "public", "model": "claude-opus-5-6"}))
 
-    def finish(self, status="done", *, prove=True):
+    def finish(self, status="done", *, prove=True, **fields):
         task_id, key = self.starts[-1]
         file = self.task_file(task_id)
         task = json.loads(file.read_text())
         task.update(status=status, finished_at="2026-12-26T13:59:00Z", duration_s=8, delivery_merge_sha="e" * 40,
                     head_sha="d" * 40, allowance={"pool": "example", "start": {"remaining_pct": 50},
                                                 "finish": {"remaining_pct": 49}})
+        task.update(fields)
         file.write_text(json.dumps(task))
         if prove:
             step = next(s for s in self.pages[task["page"]]["steps"] if s["id"] == key)
             step["status"] = "done"
-            step["proof"] = ({"kind": "github_verdict", "task_id": task_id, "verdict": "APPROVE",
+            step["proof"] = ({"kind": "github_verdict", "task_id": task_id, "verdict": "APPROVED",
                               "reviewed_sha": task["head_sha"]} if key == "final_read" else {
                 "kind": key, "sha256": sha256(task_id.encode()).hexdigest(), "commit": task["delivery_merge_sha"],
                 "required_checkers": 2, "completed_checkers": ["claude-opus-5-6", "gpt-6.2-sol"],
@@ -145,10 +180,10 @@ def test_two_presses_and_crash_after_admission_do_not_duplicate_a_task(timer, mo
 
     def crash(*args):
         original(*args)
-        raise InterruptedError
+        raise SystemExit  # the timer is ended right after the dispatcher took the task
 
     monkeypatch.setattr(timer, "start", crash)
-    with pytest.raises(InterruptedError):
+    with pytest.raises(SystemExit):
         timer.tick()
     monkeypatch.setattr(timer, "start", original)
     history.add(timer.batch, PAGE, {"tasks": [{"task_id": "unrelated", "run_nonce": "a"}]})
@@ -236,7 +271,7 @@ def test_repair_stops_on_unproved_dependency_and_before_decisions(timer):
 
 def test_replaced_task_nonce_and_stale_preview_cannot_run_again(timer):
     timer.order()
-    timer.pages[PAGE]["sources"][0]["sha256"] = "9" * 64
+    timer.pages[PAGE]["steps"][3]["status"] = "outdated"
     timer.tick()
     assert not timer.starts
     timer.order()
@@ -258,58 +293,57 @@ def test_one_checker_family_cannot_prove_a_two_company_comparison(timer):
     assert [key for _, key in timer.starts] == ["source_check", "source_check"]
 
 
-def test_starter_never_inherits_a_pace_override_or_writes_outside_the_page(tmp_path, monkeypatch):
-    import sys
+def _starter(batch, text):
+    file = batch / "cto" / "start-task.py"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text)
+    return file
 
+
+def test_starter_never_inherits_a_pace_override_or_writes_outside_the_page(tmp_path, monkeypatch):
+    """Defect class: a page request that passes the pace of the accounts or gets a path of another page."""
     ctx = fixture_context(tmp_path)
-    batch = ctx.roots.batch_state_dir
-    starter = batch / "cto" / "start-task.py"
-    starter.parent.mkdir(parents=True, exist_ok=True)
-    starter.write_text(
-        "import json, sys\nfrom pathlib import Path\n"
-        "Path(__file__).with_suffix('.json').write_text(json.dumps(sys.argv[1:]))\n"
-        "print('HOLD: no account')\nsys.exit(3)\n"
-    )
+    starter = _starter(ctx.roots.batch_state_dir,
+                       "import sys\nfrom pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\n"
+                       "print('HOLD: no account')\nsys.exit(3)\n")
     monkeypatch.setenv("LU_PYTHON", sys.executable)
     client = runner.Runner(ctx)
     page = sample()
     step = page["steps"][1]
-    assert client.launch("page-first", page, step) == "hold"
-    args = json.loads(starter.with_suffix(".json").read_text())
+    args = client.prepare("page-first", page, step)
+    assert not starter.with_suffix(".ran").exists()
+    assert client.launch("page-first", args) == "hold" and starter.with_suffix(".ran").exists()
     assert "--order" not in args and args[args.index("--page") + 1] == PAGE
     assert {args[i + 1] for i, flag in enumerate(args) if flag == "--path"} == {RECEIPT, TEXT}
     step["output"] = "site/src/data/source-checks/bio/another.json"
-    assert client.launch("page-second", page, step) != "hold"
-    assert json.loads(starter.with_suffix(".json").read_text()) == args
+    assert isinstance(client.prepare("page-second", page, step), str)
 
 
 def test_private_tutor_is_pinned_and_never_part_of_a_brief(tmp_path, monkeypatch):
-    import sys
-
+    """Defect class: a changed or leaked private reading input."""
     ctx = fixture_context(tmp_path)
     tutor = tmp_path / "input"
     tutor.write_bytes(b"old")
     client = runner.Runner(ctx, tutor=tutor)
     page = sample()
     step = page["steps"][2]
-    starter = ctx.roots.batch_state_dir / "cto" / "start-task.py"
-    starter.parent.mkdir(parents=True, exist_ok=True)
-    starter.write_text(
-        "import sys\nfrom pathlib import Path\n"
-        "assert sys.argv[sys.argv.index('--family')+1]=='gemini' and '--private' in sys.argv\n"
-        "assert Path(sys.argv[sys.argv.index('--input')+1]).read_bytes()==b'private tutor sample'\n"
-        "assert b'private tutor sample' not in Path(sys.argv[sys.argv.index('--brief')+1]).read_bytes()\n"
-    )
     monkeypatch.setenv("LU_PYTHON", sys.executable)
-    assert client.launch("page-read", page, step) != "started"
+    assert isinstance(client.prepare("page-read", page, step), str)
     tutor.write_bytes(TUTOR)
-    assert client.launch("page-read", page, step) == "started"
+    args = client.prepare("page-read", page, step)
+    assert args[args.index("--family") + 1] == "gemini" and "--private" in args
+    assert args[args.index("--input") + 1] == str(tutor)
+    with open(args[args.index("--brief") + 1], "rb") as brief:
+        assert TUTOR not in brief.read()
 
 
-def test_owner_override_cannot_make_a_decision_automatic():
-    fields = runner.step_fields({"id": "quality", "planned_who": "writer", "needs_decision": False,
-                                 "proof": {"kind": "github_verdict", "actor": "owner"}}, "life", "example")
-    assert fields["needs_decision"] is True
+@pytest.mark.parametrize("change", [{"proof": {"kind": "file", "path": "plans/bio-drafts/{slug}/draft.md", "actor": "owner"}},
+                                    {"redo": {"role": ["writer"], "invalidates": []}},
+                                    {"needs_decision": True}])
+def test_plan_that_asks_for_a_decision_or_names_no_known_role_starts_nothing(tmp_path, change):
+    """Defect class: an owner step or an unreadable role treated as an ordinary worker's step."""
+    page = real_page(tmp_path, **change)
+    assert page["steps"][0]["needs_decision"] is True
 
 
 def test_changed_text_reopens_a_previous_check_before_the_next_reading(timer):
@@ -334,6 +368,7 @@ def test_withdrawal_during_launch_preparation_never_reaches_the_starter(timer, m
 
     monkeypatch.setattr(runner, "_save", withdraw)
     timer.tick()
+    timer.tick()
     assert not timer.starts and timer.runs()[0]["state"] == "stopped"
 
 
@@ -349,32 +384,230 @@ def test_opened_pr_does_not_override_a_different_delivery_commit(timer):
     assert [key for _, key in timer.starts] == ["source_check", "source_check"]
 
 
-def test_starter_timeout_preserves_the_claim_without_resending(timer, monkeypatch):
-    import sys
-
-    monkeypatch.setenv("LU_PYTHON", sys.executable)
-    starter = timer.batch / "cto" / "start-task.py"
-    starter.parent.mkdir(parents=True, exist_ok=True)
-    starter.write_text("raise SystemExit(124)")
-    monkeypatch.setattr(runner.Runner, "launch", REAL_LAUNCH)
+def test_lost_start_is_found_late_or_repeated_once_under_the_same_id(timer, monkeypatch):
+    """Defect class: a start without a record that holds the page for ever, or that runs twice."""
     timer.order()
-    with pytest.raises(RuntimeError, match="timed out"):
+    with monkeypatch.context() as m:
+        m.setattr(timer, "start", lambda *args: "started")  # the starter was ended before the dispatcher
         timer.tick()
+        first = timer.runs()[0]["attempts"][0]["task_id"]
+        timer.tick()
+        assert timer.runs()[0]["state"] == "running"  # too early to call it lost
+        timer.age()
+        timer.tick()
+        assert timer.runs()[0]["state"] == "waiting" and not timer.runs()[0]["attempts"]
+    timer.record(first)  # it was only late
     timer.tick()
     run, = timer.runs()
-    assert run["state"] == "running" and len(run["attempts"]) == 1
+    assert not timer.starts and run["state"] == "running" and run["attempts"][0]["task_id"] == first
 
 
-def test_malformed_role_does_not_authorize_an_automatic_step():
-    fields = runner.step_fields({"id": "write", "planned_who": ["writer"], "proof": {"kind": "file"}},
-                                "a1", "lesson-01")
-    assert fields["needs_decision"] is True
+def test_start_that_never_leaves_a_record_stops_after_two_tries(timer, monkeypatch):
+    """Defect class: an endless loop of starts that nobody sees."""
+    tries = []
+    timer.order()
+    monkeypatch.setattr(timer, "start", lambda task, args: tries.append(task) or "started")
+    for _ in range(3):
+        timer.tick()
+        if timer.runs()[0]["state"] == "running":
+            timer.age()
+        timer.tick()
+    assert len(tries) == 2 and len(set(tries)) == 1 and timer.runs()[0]["state"] == "stopped"
 
 
-def test_unreadable_saved_state_does_not_reopen_the_page_slot(timer):
+def test_queued_start_keeps_its_slot_and_can_be_withdrawn(timer, monkeypatch):
+    """Defect class: a start that waits in the dispatcher's queue taken for a lost one and started again."""
+    token = timer.order()
+    monkeypatch.setattr(timer, "start", lambda *args: "started")
+    timer.tick()
+    timer.age()
+    name = timer.runs()[0]["attempts"][0]["task_id"]
+    monkeypatch.setattr(runner.queue, "rows", lambda tasks: [{"task_id": name, "status": "queued", "run_nonce": "n"}])
+    timer.tick()
+    assert timer.runs()[0]["state"] == "running"
+    timer.order(stop=token)
+    timer.tick()
+    assert timer.cancelled == [(name, "n")] and timer.runs()[0]["state"] == "running"
+
+
+@pytest.mark.parametrize("code, state", [(124, "running"), (2, "stopped"), (3, "waiting")])
+def test_starter_exit_decides_whether_a_start_may_still_exist(timer, monkeypatch, code, state):
+    """Defect class: a start that timed out repeated blindly, or a refused one waited for."""
+    monkeypatch.setenv("LU_PYTHON", sys.executable)
+    starter = _starter(timer.batch, f"raise SystemExit({code})")
+    monkeypatch.setattr(runner.Runner, "prepare", lambda *_: [sys.executable, "-I", str(starter)])
+    monkeypatch.setattr(runner.Runner, "launch", LAUNCH)
+    timer.order()
+    timer.tick()
+    run, = timer.runs()
+    assert run["state"] == state and len(run["attempts"]) == (0 if code == 3 else 1)
+
+
+def test_unreadable_saved_state_keeps_its_slot_and_other_pages_go_on(timer):
+    """Defect class: a damaged record taken for a free page, or one that stops all pages."""
     token = timer.order()
     timer.tick()
     runner._save(timer.batch, PAGE, [{"request_id": token, "state": ["running"], "attempts": []}])
-    with pytest.raises(history.HistoryError):
-        timer.tick()
-    assert len(timer.starts) == 1
+    for slug in ("second", "third"):
+        timer.pages["life/" + slug] = sample(slug)
+        timer.order("life/" + slug)
+    assert timer.tick()
+    assert [task["page"] for task in timer.tasks()] == [PAGE, "life/second"]
+
+
+def test_failed_cancellation_holds_back_its_own_page_only(timer, monkeypatch):
+    """Defect class: one task that cannot be stopped keeps every other page from starting or stopping."""
+    other = "life/second"
+    timer.pages[other] = sample("second")
+    first, second = timer.order(), timer.order(other)
+    timer.tick()
+    names = [name for name, _ in timer.starts]
+
+    def cancel(task_id, nonce):
+        timer.cancelled.append(task_id)
+        if task_id == names[0]:
+            raise RuntimeError
+
+    monkeypatch.setattr(timer, "cancel", cancel)
+    timer.order(stop=first)
+    timer.order(other, stop=second)
+    assert timer.tick() == [f"{PAGE}: RuntimeError"]
+    assert timer.runs()[0]["state"] == "running" and timer.cancelled == names
+    timer.tick()
+    assert timer.cancelled == [*names, names[0]]  # tried again, the other one was accepted
+
+
+def test_stop_never_cancels_the_run_that_replaced_ours(timer):
+    """Defect class: a Stop that ends another run under the same task ID, or frees its slot too early."""
+    token = timer.order()
+    timer.tick()
+    timer.tick()
+    name = timer.starts[0][0]
+    timer.record(name)
+    timer.order(stop=token)
+    timer.tick()
+    assert not timer.cancelled and timer.runs()[0]["state"] == "running"
+    timer.finish("cancelled", prove=False)
+    timer.tick()
+    assert timer.runs()[0]["state"] == "stopped"
+
+
+def test_stale_order_does_not_swallow_the_press_for_the_new_version(timer):
+    """Defect class: an order for an old page version that makes a fresh one count as a double press."""
+    for slug in ("first", "second"):
+        timer.pages["life/" + slug] = sample(slug)
+        timer.order("life/" + slug)
+    timer.order()
+    timer.tick()
+    assert timer.runs()[0]["state"] == "waiting"
+    timer.pages[PAGE]["steps"][3]["status"] = "outdated"
+    timer.order()
+    timer.order()
+    timer.tick()
+    assert [run["state"] for run in timer.runs()] == ["stopped", "waiting", "stopped"]
+
+
+@pytest.mark.parametrize("damage", [
+    lambda meta: {}, lambda meta: {**meta, "request_id": 7}, lambda meta: {**meta, "step": ["edit"]},
+    lambda meta: {k: v for k, v in meta.items() if k != "step"}, lambda meta: {**meta, "revision": None},
+    lambda meta: {**meta, "task_id": {}}, lambda meta: {k: v for k, v in meta.items() if k != "action"},
+    lambda meta: {**meta, "Page": "life/another"},
+])
+def test_malformed_receipt_blocks_its_page_and_no_other(timer, damage):
+    """Defect class: a receipt of a wrong shape that starts work, or ends the timer for all pages."""
+    other = "life/second"
+    timer.pages[other] = sample("second")
+    timer.order()
+    timer.mail(PAGE, damage(timer.meta(PAGE, "source_check")), uuid4().hex)
+    timer.order(other)
+    assert timer.tick() == [f"{PAGE}: unreadable request"]
+    assert [task["page"] for task in timer.tasks()] == [other]
+
+
+@pytest.mark.parametrize("meta", [None, [], "text", 7])
+def test_receipt_that_is_no_object_is_refused_by_type(meta):
+    """Defect class: a traceback of another kind than the one that blocks the page."""
+    with pytest.raises(ValueError):
+        runner._receipt(meta, PAGE, "queued")
+
+
+def real_page(root, **change):
+    """A page with a draft, a final reading and the publication, as the collector itself serves it."""
+    draft = {"id": "draft", "title": "Draft", "required_for_publish": True, "needs": [], "inputs": [],
+             "redo": {"role": "first-writer", "invalidates": ["final_read"]},
+             "prompt": {"path": "docs/order.md", "name": "Order", "private": False},
+             "proof": {"kind": "file", "path": "plans/bio-drafts/{slug}/draft.md"}, **change}
+    flow = {
+        "schema": "page-workflow.v1", "kind": "life", "title": "Lives", "url_template": "/bio/{slug}/",
+        "pages": {"page_file": TEXT.replace("example", "{slug}"), "title_field": "title", "published_field": "published",
+                  "discovery": [TEXT.replace("example", "{slug}")], "exclude_slugs": []},
+        "steps": [draft, {
+            "id": "final_read", "title": "Final reading", "required_for_publish": True, "needs": ["draft"], "inputs": [],
+            "redo": {"role": "reviewer", "invalidates": ["publish"]},
+            "prompt": {"path": "docs/order.md", "name": "Order", "private": False},
+            "proof": {"kind": "github_verdict", "profile": "ukrainian"},
+        }, {
+            "id": "publish", "title": "Publish", "required_for_publish": True, "needs": ["final_read"], "inputs": [],
+            "redo": {"role": "coordinator", "invalidates": []},
+            "proof": {"kind": "json_field", "path": TEXT.replace("example", "{slug}"), "field": "published", "equals": True},
+        }],
+    }
+    for name, text in {"plans/workflow/life.json": json.dumps(flow), "docs/order.md": "Write.",
+                       TEXT: '{"title": "Example", "published": false}',
+                       "plans/bio-drafts/example/draft.md": "First text."}.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    git(root, "init", "-q")
+    commit(root, "Start (#70)")
+    return runner.with_plan(life.collect_page_life_snapshot(fixture_context(root))["pages"][PAGE], root)
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args], cwd=root, check=True,
+                          capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+def commit(root, title):
+    git(root, "add", "plans", "docs", "site")
+    git(root, "commit", "-qm", title)
+    return git(root, "rev-parse", "HEAD")
+
+
+def test_real_collector_leads_from_the_draft_to_its_own_final_reading_and_no_further(tmp_path, monkeypatch):
+    """Defect class: a runner that knows another form of proof than the collector writes, so a real verdict never counts."""
+    collect, plan, prepare = life.collect_page_life_snapshot, runner.with_plan, runner.Runner.prepare
+    real_page(tmp_path)
+    timer = Timer(tmp_path, monkeypatch)
+    monkeypatch.setattr(life, "collect_page_life_snapshot", collect)
+    monkeypatch.setattr(runner, "with_plan", plan)
+    monkeypatch.setattr(runner.Runner, "prepare", lambda *a: ["example", a[3]["id"]] if isinstance(prepare(*a), list) else prepare(*a))
+    monkeypatch.setenv("LU_PYTHON", sys.executable)
+    timer.pages[PAGE] = collect(timer.ctx)["pages"][PAGE]
+    timer.order(key="draft")
+    timer.tick()
+    assert [key for _, key in timer.starts] == ["draft"]
+
+    (tmp_path / "plans/bio-drafts/example/draft.md").write_text("Second text.")
+    (tmp_path / TEXT).write_text('{"title": "Example two", "published": false}')
+    timer.finish(prove=False, finished_at=life._isoformat_z(), delivery_merge_sha=commit(tmp_path, "Rewrite (#77)"))
+    timer.tick()
+    assert [key for _, key in timer.starts] == ["draft", "final_read"]
+
+    final = timer.task(timer.starts[-1][0])
+    timer.finish(prove=False, finished_at=life._isoformat_z(), delivery_merge_sha=None)
+    head = "c" * 40
+    for name, parent in (("someone-else", "another-task"), ("page-reviewer", final["task_id"])):
+        timer.task_file(name).write_text(json.dumps({
+            "task_id": name, "run_nonce": name, "status": "done", "repo": "public", "pinned_head": head,
+            "parent_task_id": parent, "parent_run_nonce": final["run_nonce"]}))
+    verdict = {"pr": 77, "reviewed_sha": head, "review_round": 1, "verdict": "APPROVED", "model": "gemini-4-neon-high",
+               "review_profile": "ukrainian", "ts": life._isoformat_z()}
+    history.add(timer.batch, PAGE, {"verdicts": [history.verdict_row({**verdict, "task_id": "page-reviewer"})]})
+    step = next(s for s in collect(timer.ctx)["pages"][PAGE]["steps"] if s["id"] == "final_read")
+    assert step["status"] == "done", step
+    foreign = {**step, "proof": {**step["proof"], "task_id": "someone-else"}}
+    assert not runner._proven(foreign, {"before": None}, timer.task(final["task_id"]), timer.task("someone-else"))
+    timer.tick()
+    run, = timer.runs()
+    assert [a["state"] for a in run["attempts"]] == ["done", "done"]
+    assert run["state"] == "stopped" and run["steps"] == ["publish"]

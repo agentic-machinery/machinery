@@ -13,8 +13,9 @@ import os
 import re
 import sqlite3
 import subprocess
-from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from lu_machinery.api import page_life as life
 from lu_machinery.api.monitor_context import MonitorContext, production_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import project_interpreter
+from lu_machinery.dispatcher import queue
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
@@ -36,8 +38,12 @@ MAX_PAGES = 2  # not-a-parameter: #2805 AC-03
 MAX_TRIES = 2  # not-a-parameter: #2805 AC-03
 _BOUNDARY = {"owner_read", "publish", "published", "live_check"}
 _FINISHED = ("done", "stopped")
+_GONE = {"expired", "failed", "dead_lettered"}
+# The starter is ended after one refresh. A start that has no record and no place in the queue after two never happened.
+LOST_AFTER = timedelta(seconds=2 * life.REFRESH_SECONDS)
 _DIGEST = re.compile("[0-9a-f]{64}")
 _COMMIT = re.compile("[0-9a-f]{40}")
+_TOKEN = re.compile("[0-9a-f]{32}")
 
 
 def _digest(value: object) -> str:
@@ -55,20 +61,35 @@ def revision(page: Mapping[str, Any]) -> str:
     ])
 
 
-def step_fields(step: Row, kind: str, slug: str) -> Row:
-    """Keep the plan used by preview and execution on the evaluated step."""
-    spec = step["proof"]
-    output = life._expand_template(spec.get("path"), kind=kind, slug=slug)
-    role = step.get("planned_who")
-    return {
-        "invalidates": (step.get("redo") or {}).get("invalidates", []),
-        "output": output,
-        "needs_decision": bool(
-            step.get("step_error") or step.get("needs_decision") or spec.get("actor") == "owner"
-            or spec["kind"] in {"owner_read", "live_check"} or not isinstance(role, str) or role not in _FAMILIES
-            or step["id"] in _BOUNDARY
-        ),
-    }
+def with_plan(page: Mapping[str, Any], root: Path) -> Row:
+    """The page with what its workflow file says about each step. The collector serves only part of it."""
+    workflows, _, _ = life.load_workflows(root)
+    flow = next((w for w in workflows if w["kind"] == page["kind"]), None)
+    if flow is None or flow["workflow_sha256"] != page["workflow_sha256"]:
+        raise ValueError("The plan changed while it was read")
+    kind, slug = page["kind"], page["slug"]
+    unit = life._a1_units(root).get(slug) if any(s["uses_unit"] for s in flow["steps"]) else None
+    specs = {s["id"]: s for s in flow["steps"]}
+    steps = []
+    for step in page["steps"]:
+        spec = specs[step["id"]]
+        proof, error = spec["proof"], spec["step_error"]
+        if spec["uses_unit"]:
+            if unit:
+                proof, _ = life._unit_paths(proof, [], unit)
+            else:
+                error = "a1_unit_unknown"
+        role = spec["planned_who"]
+        steps.append({
+            **step,
+            "invalidates": (spec["redo"] or {}).get("invalidates", []),
+            "output": life._expand_template(proof.get("path") or "", kind=kind, slug=slug),
+            "needs_decision": bool(
+                error or spec["needs_decision"] or proof.get("actor") == "owner"
+                or proof["kind"] in {"owner_read", "live_check"} or role not in _FAMILIES or step["id"] in _BOUNDARY
+            ),
+        })
+    return {**page, "steps": steps}
 
 
 def plan(page: Mapping[str, Any], step: str | None) -> list[str]:
@@ -121,21 +142,30 @@ def _proof(step: Row) -> str | None:
     if step["status"] != "done":
         return None
     if evidence.get("kind") == "github_verdict":
-        if evidence.get("verdict") == "APPROVE" and _COMMIT.fullmatch(evidence.get("reviewed_sha") or ""):
+        if evidence.get("verdict") == "APPROVED" and _COMMIT.fullmatch(evidence.get("reviewed_sha") or ""):
             return _digest(evidence)
         return None
     value = evidence.get("sha256")
     return value if value and _DIGEST.fullmatch(value) else None
 
 
-def _proven(step: Row, attempt: Row, task: Row) -> bool:
+def _own_review(proof: Row, task: Row, review: Row | None) -> bool:
+    """The verdict comes from this run, or from the reviewer that this run started, on the head that was reviewed."""
+    if not review or review["task_id"] != proof["task_id"] or review["status"] != "done":
+        return False
+    mine = review["run_nonce"] == task["run_nonce"] or (
+        review.get("parent_task_id") == task["task_id"] and review.get("parent_run_nonce") == task["run_nonce"])
+    return bool(mine and proof["reviewed_sha"] == (review.get("pinned_head") or review.get("head_sha")))
+
+
+def _proven(step: Row, attempt: Row, task: Row, review: Row | None = None) -> bool:
     """A previous proof or a different task's result cannot settle this attempt."""
     key = _proof(step)
     if not key or key == attempt["before"]:
         return False
     proof = step["proof"]
     if proof["kind"] == "github_verdict":
-        return bool(proof["task_id"] == task["task_id"] and proof["reviewed_sha"] == task.get("head_sha"))
+        return _own_review(proof, task, review)
     if proof["kind"] == "source_check":
         checkers = {concrete_family(m, what="checker") for m in proof["completed_checkers"]}
         if len(checkers) < max(2, proof["required_checkers"]):
@@ -147,36 +177,58 @@ def _proven(step: Row, attempt: Row, task: Row) -> bool:
     return proof.get("pr_number") in history.task_prs(task)
 
 
-def _orders(ctx: MonitorContext) -> list[Row]:
-    """Read typed Fleet receipts, including withdrawals, without taking anyone's mail."""
-    orders = []
+def _receipt(meta: object, page: str, delivery: object) -> tuple[str, Row | None]:
+    """The request ID with the order, or without one for a Stop, a report or an older receipt."""
+    if not isinstance(meta, dict):
+        raise ValueError("The receipt is not an object")
+    texts = ("Page", "action", "request_id", "task_id")
+    if any(not isinstance(meta.get(key), str) for key in texts):
+        raise ValueError("The receipt lacks a field")
+    token = meta["request_id"]
+    if meta["Page"] != page or not _TOKEN.fullmatch(token):
+        raise ValueError("The receipt names another page or request")
+    if meta["action"] not in {"redo", "repair"} or "revision" not in meta:
+        return token, None  # Older receipts stay with the coordinator.
+    step = meta.get("step")
+    if ((meta["action"] == "redo") != (step is not None) or (step is not None and not life.valid_step_id(step))
+            or not re.fullmatch("page-[a-f0-9]{32}", meta["task_id"]) or not isinstance(delivery, str)
+            or not isinstance(meta["revision"], str) or not _DIGEST.fullmatch(meta["revision"])):
+        raise ValueError("The order is incomplete")
+    return token, {key: meta.get(key) for key in (*texts, "step", "revision")} | {"delivery": delivery}
+
+
+def _orders(ctx: MonitorContext) -> tuple[list[Row], set[str]]:
+    """Typed Fleet receipts and the pages with an unreadable one, without taking anyone's mail.
+
+    An unreadable receipt may be a Stop, so nothing new starts on its page. Other pages go on.
+    """
+    orders, unreadable, stopped = [], set(), set()
     with ArtifactStore.open_readonly(root=life._request_root(ctx)) as store:
         rows = store.connection.execute(
-            """SELECT m.created_at, meta.thread_id, meta.provenance_json, d.state
+            """SELECT meta.thread_id, meta.provenance_json, d.state
                FROM authority_message_metadata meta JOIN comms_messages m USING (message_id)
                LEFT JOIN authority_deliveries d USING (message_id)
                WHERE m.conversation_id = ? AND m.sender = ? AND m.recipient = ? AND m.kind = ?
                ORDER BY m.created_at, m.rowid""",
             (life._REQUESTS, life._SENDER, life._RECIPIENT, "page-request"),
         )
-        stopped = set()
-        for created, thread, raw, delivery in rows:
-            meta = json_depth.loads(raw, max_depth=life._MAX_JSON_DEPTH)
-            page, token = meta["Page"], meta["request_id"]
-            if thread != f"{life._REQUESTS}:{page}" or page.strip() != page or not life.parse_page_ref(page):
-                raise ValueError("Invalid page address")
-            if meta["action"] == "stop":
+        for thread, raw, delivery in rows:
+            page = str(thread).removeprefix(f"{life._REQUESTS}:")
+            if not life.parse_page_ref(page) or page.strip() != page:
+                continue
+            try:
+                meta = json_depth.loads(raw, max_depth=life._MAX_JSON_DEPTH)
+                token, order = _receipt(meta, page, delivery)
+            except (ValueError, TypeError, RecursionError):
+                unreadable.add(page)
+                continue
+            if order:
+                orders.append(order)
+            elif meta["action"] == "stop":
                 stopped.add((page, token))
-            elif meta["action"] in {"redo", "repair"} and "runner_revision" in meta:
-                if (not re.fullmatch("[a-f0-9]{32}", token) or not re.fullmatch("page-[a-f0-9]{32}", meta["task_id"])
-                        or not _DIGEST.fullmatch(meta["runner_revision"])):
-                    raise ValueError("Invalid order")
-                if (meta["action"] == "redo") != (meta["step"] is not None) or delivery is None:
-                    raise ValueError("Incomplete page request")
-                orders.append(dict(meta, created_at=created, delivery=delivery))
     for order in orders:
-        order["stop"] = (order["Page"], order["request_id"]) in stopped
-    return orders
+        order["stop"] = (order["Page"], order["request_id"]) in stopped or order["delivery"] in _GONE
+    return orders, unreadable
 
 
 def page_runs(batch: Path, page: str) -> list[Row]:
@@ -219,6 +271,15 @@ def _task(batch: Path, name: str) -> Row | None:
     return row
 
 
+def _queued(batch: Path, name: str) -> Row | None:
+    """A start that the dispatcher accepted but holds back has a place in its queue and no record yet."""
+    return next((row for row in queue.rows(batch / "tasks") if row["task_id"] == name), None)
+
+
+def _over(task: Row) -> bool:
+    return task["status"] in emit._terminal_statuses()
+
+
 def _stop(run: Row, why: str) -> None:
     if run["attempts"] and run["attempts"][-1]["state"] == "running":
         run["attempts"][-1]["state"] = "stopped"
@@ -249,6 +310,7 @@ class Runner:
         self.tutor = tutor
         self.ctx = ctx
         self.batch = ctx.roots.batch_state_dir
+        self.faults: list[str] = []  # Each one held back one page only.
 
     def tick(self) -> None:
         root = self.batch / history.DIR_NAME
@@ -263,89 +325,152 @@ class Runner:
         finally:
             os.close(fd)
 
+    def _fault(self, page: str, exc: Exception) -> None:
+        self.faults.append(f"{page}: {type(exc).__name__}")
+
     def _tick(self) -> None:
-        orders = _orders(self.ctx)
-        pages = {o["Page"] for o in orders}
-        logs = {key: page_runs(self.batch, key) for key in pages}
-        known = {run["request_id"]: run for runs in logs.values() for run in runs}
-        active = {key for key, runs in logs.items() if any(r["state"] == "running" for r in runs)}
-        pending = [o for o in orders if known.get(o["request_id"], {}).get("state") not in _FINISHED]
+        orders, unreadable = _orders(self.ctx)
+        self.faults += [f"{page}: unreadable request" for page in sorted(unreadable)]
+        logs: dict[str, list[Row]] = {}
+        damaged = set()
+        for page in {o["Page"] for o in orders}:
+            try:
+                logs[page] = page_runs(self.batch, page)
+            except history.HistoryError as exc:
+                damaged.add(page)  # Its slot stays taken. A lost record is not a free page.
+                self._fault(page, exc)
+        pending = []
+        for order in orders:
+            if order["Page"] not in logs:
+                continue
+            page, count = order["Page"], len(logs[order["Page"]])
+            run = self._run(order, logs[page])
+            if run["state"] not in _FINISHED:
+                pending.append((order, run))
+            if len(logs[page]) > count:
+                self._each(page, run, logs, lambda: None)  # Shown as waiting or as a double, whatever happens next.
+        for order, run in pending:
+            if order["stop"]:  # Settle stops even if it is impossible to collect proofs.
+                self._each(order["Page"], run, logs, lambda order=order, run=run: self._withdraw(order["Page"], run))
+        active = damaged | {page for page, runs in logs.items() if any(r["state"] == "running" for r in runs)}
+        pending = [(o, r) for o, r in pending if not o["stop"] and o["Page"] not in unreadable]
         if not pending:
             return
-
-        # Settle stops even if it is impossible to collect proofs.
-        for order in pending:
-            page, token = order["Page"], order["request_id"]
-            runs = logs[page]
-            if token not in known:
-                run: Row = {"request_id": token, "state": "waiting", "attempts": [], "steps": [],
-                            "revision": order["runner_revision"], "reason": "Waiting for a page slot"}
-                if any(r["state"] not in _FINISHED for r in runs):
-                    _stop(run, "Already ordered for this page version")
-                runs.append(run)
-                known[token] = run
-                _save(self.batch, page, runs)
-            run = known[token]
-            if order["stop"] or order["delivery"] in {"expired", "failed", "dead_lettered"}:
-                self._withdraw(page, run)
-                _save(self.batch, page, runs)
 
         snapshot = life.collect_page_life_snapshot(self.ctx)
         if snapshot.get("availability") != "ok" or not snapshot.get("git_available"):
             raise ValueError("Current page evidence unavailable")
         visited: set[str] = set()
-        for order in pending:
-            page, token = order["Page"], order["request_id"]
-            run = known[token]
-            if (run["state"] in _FINISHED or page in visited or order["stop"]
-                    or order["delivery"] in {"expired", "failed", "dead_lettered"}):
-                continue
-            if page not in active and len(active) >= MAX_PAGES:
+        for order, run in pending:
+            page = order["Page"]
+            if run["state"] in _FINISHED or page in visited or (page not in active and len(active) >= MAX_PAGES):
                 continue
             visited.add(page)
             active.add(page)
+            self._each(page, run, logs, lambda order=order, run=run: self._advance(order, run, logs[order["Page"]], snapshot))
+
+    def _each(self, page: str, run: Row, logs: dict[str, list[Row]], act: Callable[[], None]) -> None:
+        """One page's failure is written on that page. It neither frees its slot nor stops the others."""
+        try:
             try:
-                self._advance(order, run, logs[page], snapshot)
-            except (KeyError, TypeError, ValueError) as exc:
-                _stop(run, f"Cannot verify the order or its evidence ({type(exc).__name__})")
+                act()
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError, sqlite3.Error) as exc:
+                self._fault(page, exc)
+                if isinstance(exc, history.HistoryError):
+                    return  # Nothing was saved, so the next tick decides again from the last state.
+                if run["state"] == "running" or not isinstance(exc, (KeyError, TypeError, ValueError)):
+                    run["reason"] = f"Cannot read or reach what this step needs ({type(exc).__name__}), trying again"
+                else:
+                    _stop(run, f"Cannot verify the order or its evidence ({type(exc).__name__})")
             _save(self.batch, page, logs[page])
+        except (history.HistoryError, OSError) as exc:
+            self._fault(page, exc)
+
+    def _run(self, order: Row, runs: list[Row]) -> Row:
+        """The saved run of this order. A second press for the same version is the same work, one for a newer version is not."""
+        token = order["request_id"]
+        if known := next((r for r in runs if r["request_id"] == token), None):
+            return known
+        run: Row = {"request_id": token, "state": "waiting", "attempts": [], "steps": [],
+                    "ordered": order["revision"], "reason": "Waiting for a page slot"}
+        for other in runs:
+            if other["state"] in _FINISHED:
+                continue
+            if other.get("ordered") == order["revision"]:
+                _stop(run, "Already ordered for this page version")
+            elif not other["attempts"]:
+                _stop(other, "Replaced by an order for a newer page version")
+        runs.append(run)
+        return run
 
     def _withdraw(self, page: str, run: Row) -> None:
         if run["state"] == "running":
             attempt = run["attempts"][-1]
-            task = self._identify(page, attempt)
-            if task is None:
+            task, own = self._identify(page, attempt)
+            if task is None and not self._lost(attempt):
                 run["reason"] = "Stop requested, waiting for the launch record"
                 return
-            if task["status"] not in emit._terminal_statuses():
-                if not attempt.get("cancel_requested") and task["status"] in life._ACTIVE_TASK_STATUSES:
+            if task and not _over(task):
+                if own and not attempt.get("cancel_requested"):
+                    run["reason"] = "Stop requested, the task could not be stopped yet"
                     self.cancel(task["task_id"], task["run_nonce"])
                     attempt["cancel_requested"] = True
-                run["reason"] = "Stop requested, waiting for the task to finish"
+                run["reason"] = ("Stop requested, waiting for the task to finish" if own
+                                 else "Stop requested, another run holds this task")
                 return
         _stop(run, "Request withdrawn")
 
-    def _identify(self, page: str, attempt: Row) -> Row | None:
+    def _identify(self, page: str, attempt: Row) -> tuple[Row | None, bool]:
+        """The task of this attempt and whether it is still the run that was started."""
         task = _task(self.batch, attempt["task_id"])
-        if task is not None and (task.get("page") != page or task.get("repo") != "public"
-                                 or attempt.setdefault("nonce", task["run_nonce"]) != task["run_nonce"]):
-            raise ValueError("Wrong task, page or run")
-        return task
+        if task is None:
+            queued = _queued(self.batch, attempt["task_id"])
+            return queued, queued is not None
+        own = task.get("page") == page and task.get("repo") == "public"
+        if own:
+            own = attempt.setdefault("nonce", task["run_nonce"]) == task["run_nonce"]
+        return task, own
+
+    def _lost(self, attempt: Row) -> bool:
+        started = life._parse_utc_ts(attempt["handed_at"])
+        return started is None or datetime.now(UTC) - started > LOST_AFTER
 
     def _advance(self, order: Row, run: Row, runs: list[Row], snapshot: Row) -> None:
         name = order["Page"]
         page = snapshot["pages"].get(name)
         if (not page or f"{page['kind']}/{page['slug']}" != name
                 or page.get("workflow_sha256") != run.setdefault("workflow", page["workflow_sha256"])):
+            if run["state"] == "running":
+                task, _ = self._identify(name, run["attempts"][-1])
+                if task and not _over(task):
+                    run["reason"] = "The page disappeared or the plan changed, waiting for the task to end"
+                    return
             _stop(run, "The page disappeared or the plan changed")
             return
+        page = with_plan(page, life._resolve_content_root(self.ctx))
         steps = {s["id"]: s for s in page["steps"]}
         current = revision(page)
         if run["state"] == "running":
             attempt = run["attempts"][-1]
-            task = self._identify(name, attempt)
-            if task is None or task["status"] not in emit._terminal_statuses():
-                run["reason"] = "Waiting for launch confirmation" if task is None else "Task in progress"
+            task, own = self._identify(name, attempt)
+            if task is None:
+                if not self._lost(attempt):
+                    run["reason"] = "Waiting for launch confirmation"
+                    return
+                # The same ID is used again: should the lost start appear after all, the dispatcher refuses a second one.
+                run["attempts"].pop()
+                run["lost"] = run.get("lost", 0) + 1
+                if run["lost"] >= MAX_TRIES:
+                    _stop(run, "The starter left no task twice")
+                else:
+                    run.update(state="waiting", reason="The starter left no task, trying again")
+                return
+            if not _over(task):
+                run["reason"] = ("Another run holds this task" if not own else
+                                 "Waiting for account pace or capacity" if task["status"] == "queued" else "Task in progress")
+                return
+            if not own:
+                _stop(run, "Another run took the place of this task")
                 return
             finished = life._parse_utc_ts(task.get("finished_at"))
             collected = life._parse_utc_ts(snapshot["collected_at"])
@@ -357,8 +482,10 @@ class Runner:
                 return
             step = steps[attempt["step"]]
             result = history.task_row(task, match_kind="page_label")
-            attempt.update({k: result[k] for k in ("duration_s", "allowance", "finished_at") if k in result})
-            if task["status"] == "done" and _proven(step, attempt, task):
+            attempt.update({k: result[k] for k in ("started_at", "finished_at", "duration_s", "allowance") if k in result})
+            verdict = (step.get("proof") or {}).get("kind") == "github_verdict" and step["proof"].get("task_id")
+            review = _task(self.batch, verdict) if verdict else None
+            if task["status"] == "done" and _proven(step, attempt, task, review):
                 attempt["state"] = "done"
                 run["steps"].pop(0)
                 # A repair can invalidate checks we already visited. Only
@@ -372,8 +499,9 @@ class Runner:
                 if attempt["try"] >= MAX_TRIES:
                     _stop(run, f"{why} after two tries at {step['id']}")
                     return
-            run.update(state="waiting", revision=current)
-        elif current != run["revision"]:
+            run.update(state="waiting", revision=current, ordered=life._request_revision(page))
+        elif current != run.get("revision", current) or (
+                "revision" not in run and life._request_revision(page) != order["revision"]):
             _stop(run, "The page or its inputs changed after the preview")
             return
         elif not run["steps"]:
@@ -381,7 +509,7 @@ class Runner:
             if selected is not None and not steps[selected]["requestable"]:
                 _stop(run, "This step cannot be repeated")
                 return
-            run["steps"] = plan(page, selected)
+            run.update(steps=plan(page, selected), revision=current)
 
         if not run["steps"]:
             run.update(state="done", reason="Every requested step has proof")
@@ -394,27 +522,35 @@ class Runner:
         if any(not _proof(steps[dep]) for dep in step["needs"]):
             _stop(run, f"An earlier step lacks proof for {key}")
             return
+        number = 1 + sum(a["step"] == key for a in run["attempts"])
+        task_id = order["task_id"] if not run["attempts"] else f"{order['task_id']}-{key}-{number}"
+        attempt = {"step": key, "try": number, "task_id": task_id, "before": _proof(step),
+                   "state": "running", "inputs": _inputs(page), "handed_at": datetime.now(UTC).isoformat()}
+        if self._identify(name, attempt)[0] is not None:
+            if not run.get("lost"):
+                _stop(run, "This task was already started")
+                return
+            run["attempts"].append(attempt)  # The start that seemed lost is there after all.
+            run.update(state="running", reason="Task in progress")
+            return
         if (page.get("next_action") or {}).get("in_progress") or any(
             t["status"] in life._ACTIVE_TASK_STATUSES for t in page["tasks"]
         ):
             run["reason"] = "Another task is working on this page"
             return
-        number = 1 + sum(a["step"] == key for a in run["attempts"])
-        task_id = order["task_id"] if not run["attempts"] else f"{order['task_id']}-{key}-{number}"
-        if number > MAX_TRIES or _task(self.batch, task_id) is not None:
-            _stop(run, "This task was already started")
+        args = self.prepare(task_id, page, step)
+        if isinstance(args, str):
+            _stop(run, args)
             return
-        attempt = {"step": key, "try": number, "task_id": task_id, "before": _proof(step),
-                   "state": "running", "inputs": _inputs(page)}
         run["attempts"].append(attempt)
         run.update(state="running", reason="Starting the task")
-        _save(self.batch, name, runs)  # a crash from here on must reconcile, never launch twice
-        latest = next(o for o in _orders(self.ctx) if o["request_id"] == order["request_id"])
-        if latest["stop"] or latest["delivery"] in {"expired", "failed", "dead_lettered"}:
-            attempt["state"] = "stopped"
-            _stop(run, "Request withdrawn")
+        _save(self.batch, name, runs)  # From here on a start must be found or proven lost, never repeated blindly.
+        latest, unreadable = _orders(self.ctx)
+        if name in unreadable or not any(o["request_id"] == order["request_id"] and not o["stop"] for o in latest):
+            run["attempts"].pop()
+            run.update(state="waiting", reason="Stop requested before the start")
             return
-        outcome = self.launch(task_id, page, step)
+        outcome = self.launch(task_id, args)
         if outcome == "hold":
             run["attempts"].pop()
             run.update(state="waiting", reason="Waiting for account pace or capacity")
@@ -430,8 +566,8 @@ class Runner:
         if result.returncode:
             raise RuntimeError("The dispatcher could not confirm cancellation")
 
-    def launch(self, task_id: str, page: Row, step: Row) -> str:
-        """Only fixed coordinator arguments and checked-in workflow data enter the starter."""
+    def prepare(self, task_id: str, page: Row, step: Row) -> list[str] | str:
+        """The starter's arguments, or why there are none. Only checked-in workflow data enters them."""
         starter = self.batch / "cto" / "start-task.py"
         key, kind, slug = step["id"], page["kind"], page["slug"]
         role = step["planned"]["who"]
@@ -481,16 +617,16 @@ class Runner:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         filename = f"{task_id}.md"
         history.replace_file(directory, filename, brief.encode())
+        return [*args, "--brief", str(directory / filename), "--", *extra]
+
+    def launch(self, task_id: str, args: list[str]) -> str:
         # A launch may not hold admission across another page-history refresh.
-        result = run_command([*args, "--brief", str(directory / filename), "--", *extra],
-                             cwd=self.batch, timeout_s=int(life.REFRESH_SECONDS))
-        if result.returncode == 124:
-            raise RuntimeError("Launch timed out, awaiting reconciliation")
-        if result.returncode == 3 and result.stdout.startswith("HOLD:"):
-            return "hold"
-        if result.returncode and _task(self.batch, task_id) is None:
-            return "The starter did not confirm dispatch"
-        return "started"
+        result = run_command(args, cwd=self.batch, timeout_s=int(life.REFRESH_SECONDS))
+        if result.returncode in {0, 124}:  # After a timeout the next ticks look for the record.
+            return "started"
+        if _task(self.batch, task_id) or _queued(self.batch, task_id):
+            return "started"
+        return "hold" if result.returncode == 3 else f"The starter refused this task (exit {result.returncode})"
 
 
 _KINDS = {"life": "bio", "history": "hist", "a1": "a1"}
@@ -535,10 +671,13 @@ Related: docs/design/page-history.md, #2805.""",
     parser.add_argument("--tutor", type=Path, help="Approved private tutor input file for readings (default: unavailable).")
     args = parser.parse_args(argv)
     try:
-        Runner(production_context(), tutor=args.tutor).tick()
+        runner = Runner(production_context(), tutor=args.tutor)
+        runner.tick()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error, KeyError, TypeError) as exc:
         parser.exit(1, f"Could not advance page requests ({type(exc).__name__}).\n")
-    return 0
+    for fault in runner.faults:
+        print(fault, file=sys.stderr)
+    return 1 if runner.faults else 0
 
 
 if __name__ == "__main__":
