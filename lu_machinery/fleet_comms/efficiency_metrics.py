@@ -17,7 +17,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,24 +77,23 @@ def _authority_file_missing(db_path: Path) -> bool:
 @contextmanager
 def _connect_ro(db_path: Path) -> Iterator[Any]:
     """Open the configured authority read-only, without creating schema or files."""
+    authority = assert_component_supported(StoreId.FLEET_COMMS, "efficiency_metrics")
+    if authority is not Authority.PG:
+        if not db_path.is_file():
+            raise FileNotFoundError(db_path)
+        with closing(open_readonly(db_path)) as sqlite_conn:
+            sqlite_conn.row_factory = sqlite3.Row
+            yield sqlite_conn
+        return
+
     import psycopg
     from psycopg.rows import dict_row
 
-    authority = assert_component_supported(StoreId.FLEET_COMMS, "efficiency_metrics")
-    if authority is not Authority.PG and not db_path.is_file():
-        raise FileNotFoundError(db_path)
-    conn = (
-        cp_connect(StoreId.FLEET_COMMS, path=db_path, read_only=True)
-        if authority is Authority.PG
-        else open_readonly(db_path)
-    )
+    conn = cp_connect(StoreId.FLEET_COMMS, path=db_path, read_only=True)
     try:
-        if authority is Authority.PG:
-            conn.row_factory = dict_row
-            conn.autocommit = True
-            conn.execute("SET TIME ZONE 'UTC'")
-        else:
-            conn.row_factory = sqlite3.Row
+        conn.row_factory = dict_row
+        conn.autocommit = True
+        conn.execute("SET TIME ZONE 'UTC'")
         yield conn
     except psycopg.Error as exc:
         raise EfficiencyMetricsReadError("control-plane store 'fleet_comms' metrics read failed") from exc
