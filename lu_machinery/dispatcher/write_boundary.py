@@ -142,7 +142,7 @@ _BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
 _AGY_PUBLISH_VERBS = ("fleet-publish", "fleet-deliveries", "page-browser")
 _AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify", "supervisor-liveness")
-_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify", "supervisor-liveness")
+_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "helper-dispatch", "test-slots-release-verify", "supervisor-liveness")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
 # Read-only host probes that keep no state: a caller may repeat them, so they skip replay tracking.
 _STATELESS_VERBS = frozenset({"test-slots-release-verify", "supervisor-liveness"})
@@ -247,6 +247,7 @@ _GEMINI_PRIVATE = {"gemini_api_key_file": "<gemini-api-key-file>",
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
 _BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300,
                     "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS["helper-dispatch"] = _BROKER_TIMEOUTS["review-dispatch"]  # the same host step, a read-only start
 _PAGE_BROWSER_START_S = 45  # not-a-parameter: bounds one browser start, below the client's own wait
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8

@@ -148,6 +148,35 @@ _COORDINATOR_FIELDS = {
     "seat-receive": frozenset({"recipient"}),
     "seat-ack": frozenset({"delivery_id", "fence_token", "recipient"}),
 }
+# A local AGY writer's read-only helper (#3170): the only options its sandbox may set. Every other option is refused,
+# so one that the dispatcher gains later stays refused until it is added here.
+_HELPER_FIELDS = frozenset({
+    "agent", "model", "mode", "effort", "job_kind", "task_id", "repo", "research_role", "research_task_family",
+    "research_track", "dry_run",
+})
+_HELPER_REFUSED = {
+    "stream": "relay_helper_orchestrator_forbidden",
+    "server": "relay_helper_server_forbidden",
+    **dict.fromkeys((*_ACCOUNT_FLAGS, "account_reason", "provider"), "relay_helper_account_forbidden"),
+    **dict.fromkeys(("hard_timeout", "silence_timeout", "initial_response_timeout", "max_budget_usd", "max_tokens"),
+                    "relay_helper_limit_forbidden"),
+    **dict.fromkeys(("cwd", "worktree", "input", "input_from_task", "read_path", "output_schema"),
+                    "relay_helper_input_forbidden"),
+    **dict.fromkeys(("force_admission", "pace_override", "priority", "priority_reason", "allow_open_dependency",
+                     "initiator", "advisory_task", "advisory_role", "advisory_binding", "trial_role",
+                     "trial_qualified_task"), "relay_helper_bypass_forbidden"),
+    **dict.fromkeys(("pr", "branch", "pinned_head", "require_review_verdict", "review_profile", "review_author_model",
+                     "review_mode", "risk", "subject_seat", "subject_family", "review_id", "attempt_id",
+                     "review_attempt", "review_access"), "relay_helper_review_forbidden"),
+}
+# The cap an order states as a line or sentence of its own, e.g. "Follow-up cap: N." or "- **Follow-up cap:** N".
+# Every other mention ("no follow-up cap: N", "Follow-up cap: N-M") makes the order unclear, never a number.
+_CAP_MENTION = re.compile(r"follow-up\s+cap\**\s*:", re.IGNORECASE)
+_FOLLOW_UP_CAP = re.compile(
+    r"(?:^ {0,3}(?:[-*] +)?|[.;]\**\s+)\**follow-up\s+cap\**:\**[ \t]*([0-9]{1,2})"
+    r"(?=\**(?:[.;]\**(?:\s|\Z)|[ \t\r]*$))", re.IGNORECASE | re.MULTILINE)
+# ``order_docs.deliver`` appends repository pages to the order under this heading. They state no cap for it.
+_DELIVERED_DOCS = "\n---\n## Delivered Onboarding and Runbooks (from `"
 _BODY_VERBS = frozenset({
     "publish", "review-dispatch", "review-finding", "turn-dispatch",
     "driver-state-note", "driver-state-handoff", "turn-review-finding",
@@ -1238,6 +1267,20 @@ def turn_dispatch(args: argparse.Namespace, broker: str | None) -> int:
     if args.worktree not in (None, "") or (args.prompt is None) == (args.prompt_file is None):
         raise ValueError("relay_turn_options_unsupported: provide one prompt and no explicit worktree path")
     fields["idempotency_key"] = args.task_id or uuid.uuid4().hex
+    body = _caller_brief(args)
+    if broker:
+        result = write_boundary.broker_call("turn-dispatch", {"fields": fields, "body": body}, path=broker)
+        sys.stderr.write(result["stderr"])
+        code, output = int(result["returncode"]), result["stdout"]
+    else:
+        with redirect_stdout(io.StringIO()) as out:
+            code = coordinator_forward("turn-dispatch", fields, body)
+        output = out.getvalue()
+    return _print_started(args, code, output)
+
+
+def _caller_brief(args: argparse.Namespace) -> str:
+    """The brief as text, read with the caller's own rights. The host never opens a path that a caller names."""
     if args.prompt == "-" or args.prompt_file == "-":
         raw = sys.stdin.buffer.read(BODY_MAX_BYTES + 1)
     elif args.prompt is not None:
@@ -1247,14 +1290,11 @@ def turn_dispatch(args: argparse.Namespace, broker: str | None) -> int:
             raw = stream.read(BODY_MAX_BYTES + 1)
     if len(raw) > BODY_MAX_BYTES:
         raise ValueError("relay_body_too_large")
-    if broker:
-        result = write_boundary.broker_call("turn-dispatch", {"fields": fields, "body": raw.decode()}, path=broker)
-        sys.stderr.write(result["stderr"])
-        code, output = int(result["returncode"]), result["stdout"]
-    else:
-        with redirect_stdout(io.StringIO()) as out:
-            code = coordinator_forward("turn-dispatch", fields, raw.decode())
-        output = out.getvalue()
+    return raw.decode()
+
+
+def _print_started(args: argparse.Namespace, code: int, output: str) -> int:
+    """Print the started child as a direct dispatch does, or the host's refusal or dry-run answer as it came."""
     if code or args.dry_run:
         sys.stdout.write(output)
         return code
@@ -1267,6 +1307,24 @@ def turn_dispatch(args: argparse.Namespace, broker: str | None) -> int:
     return 0
 
 
+def helper_dispatch(args: argparse.Namespace, defaults: Mapping[str, Any], broker: str) -> int:
+    """Ask the host to start a read-only helper of this AGY writer. The host decides on every option (#3170).
+
+    ``defaults`` are the parser's own values, so only what the caller set is sent and nothing is dropped silently.
+    """
+    from lu_machinery.dispatcher import write_boundary
+
+    if (args.prompt is None) == (args.prompt_file is None):
+        raise ValueError("provide exactly one of --prompt or --prompt-file")
+    given = {key: value for key, value in vars(args).items()
+             if key not in {"command", "prompt", "prompt_file", "no_queue"}  # the host never queues a helper
+             and (key in {"agent", "model", "mode"} or value != defaults.get(key))
+             and not (key == "worktree" and value == "")}
+    result = write_boundary.broker_call("helper-dispatch", {"fields": given, "body": _caller_brief(args)}, path=broker)
+    sys.stderr.write(result["stderr"])
+    return _print_started(args, int(result["returncode"]), result["stdout"])
+
+
 def local_review_main(argv: Sequence[str]) -> int:
     """Run one request from the launch-bound local AGY broker in its own host process."""
     from lu_machinery.dispatcher import ownership, placement, store
@@ -1274,10 +1332,10 @@ def local_review_main(argv: Sequence[str]) -> int:
 
     task, nonce, verb = argv
     try:
-        if (verb not in {"review-dispatch", "review-wait", "turn-dispatch", "turn-cancel"}
+        if (verb not in {"review-dispatch", "review-wait", "helper-dispatch", "turn-dispatch", "turn-cancel"}
                 or os.environ.get(ownership.TASK_ID_ENV) != task):
             raise Refused("relay_review_parent_mismatch")
-        if verb == "turn-dispatch":
+        if verb in {"turn-dispatch", "helper-dispatch"}:
             # Only the prompt crosses as text. Never resolve a sandbox caller's prompt path on the host.
             from lu_machinery.dispatcher.write_boundary import _MAX_REQUEST
 
@@ -1288,10 +1346,12 @@ def local_review_main(argv: Sequence[str]) -> int:
             if not isinstance(payload, dict) or set(payload) != {"fields", "body"}:
                 raise Refused("relay_request_invalid")
             fields, body = payload["fields"], payload["body"]
-            if not isinstance(fields, dict) or not fields.keys() <= _COORDINATOR_DISPATCH_FIELDS:
-                raise Refused("relay_request_invalid")
             if not isinstance(body, str) or len(body.encode()) > BODY_MAX_BYTES:
                 raise Refused("relay_body_invalid")
+            if verb == "helper-dispatch":
+                return _helper_dispatch(task, nonce, fields, body)
+            if not isinstance(fields, dict) or not fields.keys() <= _COORDINATOR_DISPATCH_FIELDS:
+                raise Refused("relay_request_invalid")
             request = parse_request(json.dumps({**fields, "task": task, "nonce": nonce, "verb": verb}))
             return _coordinator_turn_dispatch(None, request, body)
         payload = json_depth.loads(sys.stdin.buffer.read(REQUEST_MAX_BYTES + 1), max_depth=8)
@@ -1306,6 +1366,11 @@ def local_review_main(argv: Sequence[str]) -> int:
         request = parse_request(json.dumps({**payload, "task": task, "nonce": nonce, "verb": verb}))
         if verb == "turn-cancel":
             return _coordinator_turn_cancel(None, _local_agy_turn(task, nonce), request)
+        if verb == "review-wait" and _is_own_helper(request):
+            return _coordinator_turn_wait(_helper_parent(task, nonce), {
+                "child_task": request["review_task"], "child_nonce": request.get("review_nonce"),
+                "timeout": min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S), "reply": request.get("reply", True),
+            })
         request = _await_review(request, lambda: store.read(task, nonce) or {})
         with store.task_state_lock(store.record_path(task)):
             record = store.read(task, nonce)
@@ -1318,7 +1383,8 @@ def local_review_main(argv: Sequence[str]) -> int:
     except Refused as exc:
         return _refusal(exc.code, **exc.details)
     except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
-        return _refusal("relay_review_operation_unavailable")
+        return _refusal("relay_helper_operation_unavailable" if verb == "helper-dispatch"
+                        else "relay_review_operation_unavailable")
 
 
 class _Relayed(io.StringIO):
@@ -1603,7 +1669,6 @@ def _local_agy_turn(task: str, nonce: str) -> dict[str, Any]:
 
 
 def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], body: str) -> int:
-    from lu_machinery.dispatcher import cli as dispatcher_cli
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration import dispatch_admission
 
@@ -1613,8 +1678,6 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
         raise Refused("relay_body_invalid")
     task, nonce, key = request["task"], request["nonce"], request["idempotency_key"]
     fingerprint = _coordinator_dispatch_fingerprint(request, body)
-    parent_path = store.record_path(task)
-
     is_review = dispatch_admission.is_read_only_review(request)
 
     def owner() -> dict[str, Any]:
@@ -1633,23 +1696,47 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
             raise Refused("turn_child_cap_unknown") from None
         return cap, live
 
-    if request.get("dry_run"):
+    return _start_relayed_child(
+        task, nonce, key, fingerprint, request.get("task_id"),
+        owner=owner, cap_and_count=lambda _parent: _cap_and_count(),
+        argv_for=lambda child: _coordinator_dispatch_argv(request, body, child_task_id=child),
+        dry_run=bool(request.get("dry_run")), is_review=is_review,
+        cap_code="turn_review_child_cap" if is_review else "turn_child_cap", refused_code="relay_turn_dispatch_refused",
+    )
+
+
+def _start_relayed_child(
+    task: str, nonce: str, key: str, fingerprint: str, requested_task_id: str | None, *,
+    owner: Callable[[], dict[str, Any]], cap_and_count: Callable[[dict[str, Any]], tuple[int, int]],
+    argv_for: Callable[[str | None], list[str]], dry_run: bool, is_review: bool, cap_code: str, refused_code: str,
+) -> int:
+    """Start one child of ``task``'s exact run, at most once for ``key`` and never beyond the cap.
+
+    ``owner`` authorizes the parent and ``cap_and_count`` gives its cap and the children that already count. Both
+    run again under the parent's lock, which also holds the reservation, so parallel requests cannot pass together.
+    """
+    from lu_machinery.dispatcher import cli as dispatcher_cli
+    from lu_machinery.dispatcher import store
+
+    parent_path = store.record_path(task)
+
+    if dry_run:
         record = owner()
-        cap, live = _cap_and_count()
+        cap, live = cap_and_count(record)
         try:
             pending = store.count_pending_relayed_dispatches(task, nonce, review_slot=is_review)
         except (OSError, ValueError):
             raise Refused("relay_dispatch_ledger_unavailable") from None
         if live + pending >= cap:
-            raise Refused("turn_review_child_cap" if is_review else "turn_child_cap")
-        argv = _coordinator_dispatch_argv(request, body, child_task_id=request.get("task_id"))
+            raise Refused(cap_code)
+        argv = argv_for(requested_task_id)
         out, err = io.StringIO(), io.StringIO()
         refusals: list[dispatcher_cli.DispatchRefusal] = []
         with _coordinator_env(record), _login_bin_path(), redirect_stdout(out), redirect_stderr(err):
             code = dispatcher_cli.main(argv, initialize_process=True, refusal_out=refusals)
         if code != 0:
             reason, details = _dispatch_refusal_payload(
-                refusals[0] if refusals else None, default_code="relay_turn_dispatch_refused",
+                refusals[0] if refusals else None, default_code=refused_code,
             )
             raise Refused(reason, **details)
         return _emit_json_bounded({"admitted": True, "dry_run": True, "idempotency_key": key})
@@ -1657,17 +1744,17 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
     def _reserve() -> tuple[dict[str, Any], dict[str, Any]]:
         with store.task_state_lock(parent_path):
             current = owner()
-            cap, live = _cap_and_count()
+            cap, live = cap_and_count(current)
             try:
                 reservation = store.reserve_relayed_dispatch(
                     task, nonce, key, fingerprint,
-                    requested_child_task_id=request.get("task_id"),
+                    requested_child_task_id=requested_task_id,
                     cap=cap,
                     live_child_count=live,
                     review_slot=is_review,
                 )
-            except store.RefusalError as exc:
-                raise Refused(exc.refusal_reason.value) from None
+            except store.RefusalError:  # the reservation has one typed refusal: the cap is reached
+                raise Refused(cap_code) from None
             except store.TaskRecordError:
                 raise Refused("relay_dispatch_ledger_unavailable") from None
             except ValueError as exc:
@@ -1691,7 +1778,7 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
         })
 
     child_task_id = reservation["task_id"]
-    argv = _coordinator_dispatch_argv(request, body, child_task_id=child_task_id)
+    argv = argv_for(child_task_id)
     out, err = io.StringIO(), io.StringIO()
     refusals = []
     # Never hold the parent task-state lock across the child dispatch call.
@@ -1714,7 +1801,7 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
         if recovered is not None:
             return _emit_json_bounded({**recovered, "replayed": False})
         reason, details = _dispatch_refusal_payload(
-            refusals[0] if refusals else None, default_code="relay_turn_dispatch_refused",
+            refusals[0] if refusals else None, default_code=refused_code,
         )
         raise Refused(reason, **details)
     lines = [line.strip() for line in out.getvalue().splitlines() if line.strip()]
@@ -1726,6 +1813,140 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
     child_nonce = lines[1]
     committed = store.commit_relayed_dispatch(task, nonce, key, child_task_id, child_nonce)
     return _emit_json_bounded({**committed, "replayed": False})
+
+
+def _helper_parent(task: str, nonce: str) -> dict[str, Any]:
+    """The live local AGY writer that this broker was launched for, read again from the host's task store."""
+    from lu_machinery.dispatcher import placement, store
+    from lu_machinery.telemetry import emit
+
+    record = store.read(task, missing_ok=True)
+    if record is None or record.get("task_id") != task:
+        raise Refused("relay_helper_parent_unknown")
+    if record.get("run_nonce") != nonce:
+        raise Refused("relay_helper_run_mismatch")
+    status = record.get("status")
+    if not isinstance(status, str) or status not in store.ACTIVE or record.get("settling_at"):
+        raise Refused("relay_helper_parent_ended")
+    if (record.get("agent") != "agy" or record.get("mode") != "workspace-write" or "orchestrator" in record
+            or not placement.is_local_task(record)):
+        raise Refused("relay_helper_parent_unsupported")
+    emit.check_traceparent(os.environ, record)
+    return record
+
+
+def _helper_cap_and_count(parent: Mapping[str, Any]) -> tuple[int, int]:
+    """The follow-up cap in the parent's order, and the helpers that this run has started, finished ones included.
+
+    The count comes from the task records, not only from the reservations: those lie in the parent's artifacts
+    directory, where the parent writes. A review the parent ordered is not a follow-up.
+    """
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+    from lu_machinery.review.verdict_parser import _without_code_fences
+
+    task, nonce = parent["task_id"], parent["run_nonce"]
+    try:
+        order = store.record_path(task).with_suffix(".prompt").read_bytes()
+        if store.digest(order) != parent.get("prompt_sha256"):
+            raise ValueError("order digest mismatch")
+        text = _without_code_fences(order.decode("utf-8").partition(_DELIVERED_DOCS)[0], keep_unclosed=False)
+    except (OSError, ValueError):
+        raise Refused("relay_helper_order_unreadable") from None
+    stated, mentions = _FOLLOW_UP_CAP.findall(text), len(_CAP_MENTION.findall(text))
+    if not mentions:
+        raise Refused("relay_helper_cap_missing")
+    caps = {int(number) for number in stated}
+    if len(stated) != mentions or len(caps) != 1:
+        raise Refused("relay_helper_cap_unclear")
+
+    def counts(child: dict[str, Any]) -> bool:
+        return (child.get("parent_task_id") == task and child.get("parent_run_nonce") == nonce
+                and not dispatch_admission.is_read_only_review(child)
+                and not dispatch_admission.is_unspawned_terminal_record(child))
+
+    try:
+        children = store.list_tasks(include_archive=True, strict=True, match_record=counts,
+                                    not_before=store.run_cutoff(dict(parent)))
+    except (OSError, ValueError):
+        raise Refused("relay_helper_count_unknown") from None
+    return caps.pop(), len({(child["task_id"], child.get("run_nonce")) for child in children})
+
+
+def _helper_request(task: str, fields: object) -> dict[str, Any]:
+    """Check what the sandbox asked for against the allowlist. A refused option has the code of its class."""
+    from lu_machinery.agent_runtime.model_pause import normalize_role
+    from lu_machinery.review.language_lane import is_ukrainian_review
+
+    if not isinstance(fields, dict) or len(json.dumps(fields).encode()) > REQUEST_MAX_BYTES:
+        raise Refused("relay_request_invalid")
+    if fields.get("mode") == "orchestrator":
+        raise Refused("relay_helper_orchestrator_forbidden")
+    if fields.get("mode") != "read-only":
+        raise Refused("relay_helper_mode_forbidden")
+    for key in sorted(fields.keys() - _HELPER_FIELDS):
+        raise Refused(_HELPER_REFUSED.get(key, "relay_helper_option_unsupported"))
+    # The dispatcher's own classifiers: it treats each alias and a Ukrainian task family as a review.
+    if normalize_role(str(fields.get("research_role") or "")) == "review" or is_ukrainian_review(fields):
+        raise Refused("relay_helper_review_forbidden")
+    if type(fields.get("dry_run", False)) is not bool or not {"agent", "model"} <= fields.keys():
+        raise Refused("relay_request_invalid")
+    for key in fields.keys() - {"dry_run", "repo", "task_id"}:
+        _token(fields[key])
+    if "task_id" in fields and _token(fields["task_id"], _TASK) == task:
+        raise Refused("relay_request_invalid")
+    if "repo" in fields and (not isinstance(fields["repo"], str) or not _GIT_REF.fullmatch(fields["repo"])):
+        raise Refused("relay_request_invalid")
+    return dict(fields)
+
+
+def _helper_dispatch(task: str, nonce: str, fields: object, body: str) -> int:
+    """Start a read-only helper of this exact local AGY writer run, in the writer's own repository (#3170)."""
+    from lu_machinery.dispatcher import git
+    from lu_machinery.orchestration.fleet_repos import same_repository
+
+    request = _helper_request(task, fields)
+    if not body.strip() or body == "-":
+        raise Refused("relay_dispatch_prompt_missing")
+    if "\x00" in body:
+        raise Refused("relay_body_invalid")
+    parent = _helper_parent(task, nonce)
+    repo = parent.get("repo")
+    if not isinstance(repo, str) or not repo:
+        raise Refused("relay_helper_parent_unbound")
+    if request.get("repo", repo) != repo and not same_repository(request["repo"], parent.get("repository")):
+        raise Refused("relay_helper_cross_repository")
+    fingerprint = _coordinator_dispatch_fingerprint(request, body)
+
+    def argv_for(child: str | None) -> list[str]:
+        named = {key: value for key, value in request.items() if key not in {"dry_run", "repo", "task_id"}}
+        return ["dispatch", "--worktree", f"--repo={repo}", f"--prompt={body}",
+                *(f"--{key.replace('_', '-')}={value}" for key, value in named.items()),
+                *([f"--task-id={child}"] if child is not None else []), *(["--dry-run"] if request.get("dry_run") else [])]
+
+    root, _ = git.resolve_repo(repo)
+    with chdir(root):
+        return _start_relayed_child(
+            # Without a task ID the request itself is the key: sent again, it answers with the child it started.
+            task, nonce, request.get("task_id") or f"helper-{fingerprint}", fingerprint, request.get("task_id"),
+            owner=lambda: _helper_parent(task, nonce), cap_and_count=_helper_cap_and_count, argv_for=argv_for,
+            dry_run=bool(request.get("dry_run")), is_review=False,
+            cap_code="relay_helper_cap_reached", refused_code="relay_helper_dispatch_refused",
+        )
+
+
+def _is_own_helper(request: Mapping[str, Any]) -> bool:
+    """Whether a ``review-wait`` names a read-only child of this run that is no review. Reviews keep their own checks."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import dispatch_admission
+
+    try:
+        child = store.read_for_wait(request["review_task"], request.get("review_nonce"))
+    except (OSError, ValueError):
+        return False
+    return (child is not None and child.get("mode") == "read-only"
+            and child.get("parent_task_id") == request["task"] and child.get("parent_run_nonce") == request["nonce"]
+            and not dispatch_admission.is_read_only_review(child))
 
 
 def _coordinator_turn_wait(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
