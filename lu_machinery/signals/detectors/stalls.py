@@ -184,7 +184,11 @@ def detect_unanswered_questions(
     spec: SignalSpec, *, now: datetime, thresholds: Mapping[str, Any] | None = None,
     tasks_dir: Path | None = None, database: Path | None = None,
 ) -> DetectorOutput:
-    """A running worker asked a seat, and that seat has not read the message or not answered the question."""
+    """Report unanswered questions from running workers, one reading per asked seat.
+
+    A missing sender record means nobody is waiting. A damaged one makes the source
+    unknown only if the question is still unanswered.
+    """
     _ = thresholds
     try:
         tasks = tasks_dir or default_tasks_dir()
