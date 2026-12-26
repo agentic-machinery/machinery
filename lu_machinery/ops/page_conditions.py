@@ -27,12 +27,14 @@ def _site_faults(teacher, pr, records):
 
 
 def teacher_conditions(pr, records):
+    from lu_machinery.orchestration.merge_queue_keeper import READ_SECONDS
+
     # The site's environment provides teacher_read's HTML dependencies. Its fetch_ticket
     # reads all comment pages via gh. No PR code, files, or command arguments are installed.
     root = resolve_main_root_without_git(product_root())
     result = github_client.run(
         [str(project_interpreter(root, env={})), "-I", "-B", __file__],
-        input=json.dumps([pr, records]), cwd=root, text=True, capture_output=True, timeout=120, check=False,
+        input=json.dumps([pr, records]), cwd=root, text=True, capture_output=True, timeout=READ_SECONDS, check=False,
     )
     if result.returncode:
         raise OSError
@@ -57,7 +59,7 @@ def _connection(reader, cwd, env, number, head, key, fields):
         result = reader(
             ["gh", "api", "--method", "POST", "graphql", "--input", "-"],
             input=json.dumps(dict(query=query, variables=variables)), cwd=cwd, env=env,
-            text=True, capture_output=True, timeout=30, check=False,
+            text=True, capture_output=True, timeout=proof.page_life._GIT_TIMEOUT_S, check=False,
         )
         if result.returncode:
             raise OSError
@@ -85,8 +87,9 @@ def _connection(reader, cwd, env, number, head, key, fields):
         variables["cursor"] = cursor
 
 
-def _conditions(reader, cwd, env, pr, paths, read, comments):
+def _conditions(reader, cwd, env, pr, pages, read, comments):
     number, head = pr["number"], pr["head"]["sha"]
+    paths = sorted(path for group in pages.values() for path in group)
     reviews = _connection(reader, cwd, env, number, head, "reviews", "state author{login}")
     threads = _connection(reader, cwd, env, number, head, "reviewThreads", "isResolved path")
     if (not isinstance(pr["title"], str) or not isinstance(pr["body"], str | None)
@@ -99,7 +102,12 @@ def _conditions(reader, cwd, env, pr, paths, read, comments):
         raise ValueError
     data = dict(number=number, title=pr["title"], body=pr["body"] or "", headRefOid=head,
                 comments=comments, reviews=reviews, reviewThreads=threads, files=[{"path": p} for p in paths])
-    records = {path: read.raw(path).decode() for path in paths if path.startswith("plans/teacher-reads/")}
+    records = {}
+    for page, changed in pages.items():
+        kind, slug = page.split("/")
+        path = proof.RECORD.format(kind=kind, slug=slug)
+        if path in changed:
+            records[path] = read.raw(path).decode()
     return teacher_conditions(data, records)
 
 
@@ -116,27 +124,30 @@ def check(number, head, evidence, reader, cwd, env):
                 or any(not isinstance(f["status"], str) or not f["status"] for f in files)
                 or pr["changed_files"] != len(files) or len({f["filename"] for f in files}) != len(files)):
             raise ValueError
-        pages = {page: paths for page, paths in proof.pr_paths(files).items()
+        pages = {page: paths for page, paths in proof.pr_paths(files, include_notes=True).items()
                  if page.split("/")[0] in proof.NEW_WORKFLOWS}
         if not pages:
             return None
         label = ", ".join(sorted(pages))
         step = "page proof"
         read = proof.contents(get, head)
-        for row in proof.target(get, head, sorted(pages), (number, head), read=read, review_data=(comments, login)):
-            if row.step == proof.HIDDEN:
-                print(row, file=sys.stderr)
-                del pages[row.page]
-            elif row.code:
+        for page in sorted(pages):
+            if proof.hidden(page, read, strict=True):
+                print(proof.Step(page, proof.HIDDEN, 0, ""), file=sys.stderr)
+                del pages[page]
+        targets = sorted(pages.keys() & proof.pr_paths(files).keys())
+        for row in proof.target(get, head, targets, (number, head), read=read, review_data=(comments, login)):
+            if row.code:
                 repair = "restore access and retry" if row.code == 2 else "correct the record or repeat this step"
                 failures.append(f"{' '.join(str(row).splitlines())} — {repair}")
         if pages:
             label = ", ".join(sorted(pages))
             step = "teacher conditions"
-            paths = sorted(path for group in pages.values() for path in group)
-            for fault in _conditions(reader, cwd, env, pr, paths, read, comments):
+            for fault in _conditions(reader, cwd, env, pr, pages, read, comments):
                 action = "unknown — restore access to" if "unreadable" in fault else "resolve"
                 failures.append(f"{label}  {step}  {action} {' '.join(fault.split())}")
+    except github_client.GitHubRateLimited:
+        raise
     except proof.UNKNOWN:
         failures.append(f"{label}  {step}  unknown — refresh evidence for the reviewed head and retry")
     return "\n".join(failures) or None

@@ -25,7 +25,7 @@ setup = recovery_setup
 
 @pytest.mark.parametrize("case", [
     "wrong PR", "wrong record", "green", "hidden", "unrelated", "unreadable", "moved", "truncated",
-    "thread", "receipt only", "partial GraphQL", "renamed record", "unreadable switch",
+    "live check only", "thread", "receipt only", "partial GraphQL", "renamed record", "unreadable switch",
 ])
 def test_bad_page_never_reaches_queue_and_unrelated_work_still_lands(
     case, site, synthetic_opsec, monkeypatch, capsys,
@@ -35,12 +35,17 @@ def test_bad_page_never_reaches_queue_and_unrelated_work_still_lands(
     monkeypatch.delenv("AGENT_NO_MERGE", raising=False)
     monkeypatch.setattr(publisher.gate, "catalog", lambda: {"public": {"github": proof.SITE, "default": True}})
     path = {"hidden": LIFE, "unreadable switch": LIFE, "unrelated": "README.md", "receipt only": SOUND}.get(case, RECORD)
+    if case == "live check only":
+        path = f"plans/teacher-reads/live-checks/{PAGE}.json"
+        api[f"contents/{path}?ref={HEAD}"] = {"content": "e30="}
     files = [{"filename": path, "status": "modified"}]
     if case == "renamed record":
         files = [{"filename": "other.json", "previous_filename": RECORD, "status": "renamed"}]
     comments, login = proof.closeout_cli.load_pull_request_comments(root, proof.SITE, 42)
+    if case == "live check only":
+        comments = []
     monkeypatch.setattr(publisher, "_refuse_incomplete_seats", lambda *_: (files, comments, login))
-    api["pulls/42"].update(changed_files=2 if case == "truncated" else 1, title="Page", body="Refs #3", comments=1)
+    api["pulls/42"].update(changed_files=2 if case == "truncated" else 1, title="Page", body="Refs #3", comments=len(comments))
     if case == "moved":
         api["pulls/42"]["head"]["sha"] = "0" * 40
     if case == "unreadable":
@@ -110,10 +115,12 @@ def test_bad_page_never_reaches_queue_and_unrelated_work_still_lands(
     )
     err = capsys.readouterr().err
     assert history.read_bytes() == original
-    if case in {"green", "hidden", "unrelated"}:
+    if case in {"green", "hidden", "unrelated", "live check only"}:
         assert code == 0 and len(writes) == 1 and writes[0]["variables"]["head"] == HEAD, err
         if case == "green":
             assert "reviewThreads" in calls and f"contents/{SOUND}?ref={HEAD}" in calls
+        elif case == "live check only":
+            assert "reviewThreads" in calls and f"contents/{RECORD}?ref={HEAD}" not in calls
         elif case == "hidden":
             assert "bio/person  hidden, not checked" in err and "reviewThreads" not in calls
         else:
@@ -148,3 +155,14 @@ def test_unreadable_pr_cannot_spend_recovery_or_bypass_gate_via_keeper(setup, ro
     assert publisher.recovery.first_attempt(
         publisher.recovery.ledger_path(root), "github.com/unit/public", 42, transport.head,
     ) is None
+
+
+def test_rate_limit_reaches_keeper_with_reset_time(monkeypatch):
+    """Treating rate exhaustion as one PR failure would continue the keeper sweep."""
+    def limited(_):
+        raise publisher.github_client.GitHubRateLimited(9001)
+
+    monkeypatch.setattr(proof, "github", lambda *_: limited)
+    with pytest.raises(publisher.github_client.GitHubRateLimited) as error:
+        page_conditions.check(42, HEAD, ([], [], "seat"), None, None, {})
+    assert error.value.reset_at == 9001

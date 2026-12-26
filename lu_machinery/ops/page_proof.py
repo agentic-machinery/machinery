@@ -21,7 +21,7 @@ import yaml
 
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
-from lu_machinery.common import json_depth
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
@@ -613,6 +613,8 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
                 yield owner_read(page, owner, get)
         step = "ukrainian_review"
         yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data)
+    except github_client.GitHubRateLimited:
+        raise
     except UNKNOWN:
         yield Step(page, step, 2, "cannot read evidence")
 
@@ -628,14 +630,20 @@ def recorded(files):
     return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
 
 
-def pr_paths(files):
+def pr_paths(files, *, include_notes=False):
     """Group the PR's changes by page, including evidence-only edits that deploy ignores."""
     pages = {}
     # CI diffs without rename detection. Removing a recording or a record also changes its page.
     for path in integration_sweep.pr_file_paths(files):
-        refs = [*changed_paths([path]), *recorded([{'filename': path}])]
+        refs = [*changed_paths([path]), *recorded([{"filename": path}])]
+        if match := re.fullmatch(r"plans/a1-course/lessons/(lesson-\d+)/receipt\.json", path):
+            refs.append(f"a1/{match[1]}")
+        # CI checks open conditions on editorial notes and post-publication records.
+        # These alone do not change the text or the evidence used by publication.
+        if not refs and not include_notes:
+            continue
         for pattern, replacement in (
-            (r"plans/a1-course/lessons/(lesson-\d+)/(?:receipt\.json|edit-notes\.md)", r"a1/\1"),
+            (r"plans/a1-course/lessons/(lesson-\d+)/edit-notes\.md", r"a1/\1"),
             (r"plans/bio-drafts/([^/]+)/(?:changes|additions)\.md", r"bio/\1"),
             (r"plans/history-drafts/([^/]+)/(?:changes|additions)\.md", r"hist/\1"),
             (r"(?:plans/teacher-reads/live-checks|site/src/data/language-checks)/((?:bio|hist|a1)/[^/]+)\.json", r"\1"),
