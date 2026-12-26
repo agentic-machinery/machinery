@@ -84,7 +84,7 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     assert len(all_epics) == len(set(all_epics))
 
     machinery_audit = load_registry(REGISTRY_PATH, repo="machinery", audit_only=True)
-    assert machinery_audit == {"epics": [1415, 1532, 1907, 2145, 2425, 2631, 2862, 3151]}
+    assert machinery_audit == {"epics": [1415, 1532, 1907, 2145, 2425, 2631, 2862, 3151, 3744]}
 
 
 def test_audit_assigns_program_child_to_exactly_one_epic_and_stream():
