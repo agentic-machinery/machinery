@@ -621,14 +621,20 @@ def changed(files):
     return changed_paths(f["filename"] for f in files if f["status"] != "removed")
 
 
+def recorded(files):
+    """Pages whose record of readings changes, also when their text does not. Readers see no record."""
+    found = (re.fullmatch(r"(?:plans/teacher-reads(?:/owner-reads)?|site/src/data/source-checks)/([^/]+/[^/]+)\.json", f["filename"])
+             for f in files)
+    return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
+
+
 def pr_paths(files):
     """Group the PR's changes by page, including evidence-only edits that deploy ignores."""
     pages = {}
     # CI diffs without rename detection. Removing a recording or a record also changes its page.
     for path in integration_sweep.pr_file_paths(files):
-        refs = changed_paths([path])
+        refs = [*changed_paths([path]), *recorded([{'filename': path}])]
         for pattern, replacement in (
-            (r"(?:plans/teacher-reads(?:/owner-reads)?|site/src/data/source-checks)/([^/]+/[^/]+)\.json", r"\1"),
             (r"plans/a1-course/lessons/(lesson-\d+)/(?:receipt\.json|edit-notes\.md)", r"a1/\1"),
             (r"plans/bio-drafts/([^/]+)/(?:changes|additions)\.md", r"bio/\1"),
             (r"plans/history-drafts/([^/]+)/(?:changes|additions)\.md", r"hist/\1"),
