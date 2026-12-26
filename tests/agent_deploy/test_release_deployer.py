@@ -902,6 +902,28 @@ def git_environment():
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
+def test_commit_deployment_starts_one_batch_per_pass(consumer, monkeypatch):
+    """Tree walks and blob reads share one Git process within each apply or check."""
+    commit_all(consumer, "product inputs")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=consumer, text=True).strip()
+    starts = []
+    popen = subprocess.Popen
+
+    def count(args, *positional, **options):
+        process = popen(args, *positional, **options)
+        if args[-2:] == ["cat-file", "--batch"]:
+            starts.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", count)
+    with plan.selected_tree(str(consumer), check=False) as tree:
+        assert plan.deploy(tree, check=False, inputs_commit=head) == 0
+    assert len(starts) == 1
+    with plan.selected_tree(str(consumer), check=True) as tree:
+        assert plan.deploy(tree, check=True, inputs_commit=head) == 0
+    assert [process.returncode for process in starts] == [0, 0]
+
+
 def commit_all(root, message):
     for command in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null",
                                     "commit", "-q", "-m", message]):
