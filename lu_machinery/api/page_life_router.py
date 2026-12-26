@@ -92,7 +92,8 @@ async def get_pages_v1(
             **_NO_STORE,
             **panel_values.snapshot_headers(None if unavailable else 0.0, STALE_AFTER_SECONDS, unavailable=unavailable),
         }
-        return JSONResponse(content=snapshot, headers=headers)
+        packed = await asyncio.to_thread(page_life.packed_snapshot, snapshot)
+        return JSONResponse(content=packed, headers=headers)
 
     if view is not None:
         return JSONResponse(status_code=400, content={"detail": f"unknown view: {view!r}"}, headers=_NO_STORE)

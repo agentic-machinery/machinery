@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
-from lu_machinery.api import page_life, page_life_router
+from lu_machinery.api import opsec_sanitize, page_life, page_life_router
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_collector import SnapshotCollector
 from lu_machinery.api.snapshot_store import SNAPSHOT_SPECS_BY_KEY, snapshot_db_path
@@ -2545,6 +2545,40 @@ def test_listing_hundreds_of_pages_does_not_repeat_detail_or_drop_searchable_tit
     for slug in ("oleksa-dovbush", "entry-599"):
         detail = client.get(f"/api/state/page/v1/bio/{slug}").json()["page"]
         assert detail["steps"][0]["proof"] == source["steps"][0]["proof"]
+
+
+def test_repeated_rows_neither_stop_the_page_list_nor_get_lost_in_the_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rows that every page and step repeats push the body over the response limit, so the old list stays (#3731)."""
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    ctx = fixture_context(tmp_path).with_roots(project_root=repo)
+    snap = page_life.collect_page_life_snapshot(ctx)
+    source = snap["pages"]["bio/oleksa-dovbush"]
+    task = {"task_id": "writer", "owned_paths": [f"plans/bio-drafts/{i}.md" for i in range(50)]}
+    message = {"message_id": "m1", "text": "Read the sources again. " * 50}
+    for i in range(20):
+        snap["pages"][f"bio/entry-{i}"] = {
+            **source, "slug": f"entry-{i}", "tasks": [task],
+            "history": {**source["history"], "messages": [message]},
+            "steps": [{**step, "tasks": [task]} for step in source["steps"]],
+        }
+    monkeypatch.setattr(page_life, "collect_page_life_snapshot", lambda ctx: snap)
+    plain = len(json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode())
+    monkeypatch.setattr(opsec_sanitize, "MAX_SANITIZED_RESPONSE_BYTES", plain - 1)
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    collector = SnapshotCollector(ctx, db_path=snapshot_db_path(ctx), specs=(spec,))
+    try:
+        assert asyncio.run(collector.collect_one(spec))
+    finally:
+        collector.close()
+    app = api_main.create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    for slug in ("oleksa-dovbush", "entry-19"):
+        expected = page_life.project_detail_response(snap, kind="bio", slug=slug)
+        assert expected is not None
+        assert client.get(f"/api/state/page/v1/bio/{slug}").json()["page"] == expected["page"]
 
 
 def test_page_refresh_reuses_task_inventory_without_losing_grants_or_private_work(
