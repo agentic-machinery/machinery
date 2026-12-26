@@ -937,7 +937,11 @@ def test_repaired_exercise_on_pre_check_page_passes_publication(repair, capsys, 
     ("import spliced in body", FROZEN_MARK, REPAIRED_MARK.replace("Прочитайте", f"Прочит{proof._FROZEN_IMPORT}айте"), None),
     ("import spliced in text", FROZEN_MARK, REPAIRED_MARK.replace("Я писав", f"Я пис{proof._FROZEN_IMPORT}ав"), None),
     ("import spliced in answers", FROZEN_MARK, REPAIRED_MARK.replace('["писав"]', f'["пис{proof._FROZEN_IMPORT}ав"]'), None),
-    ("import line in body", FROZEN_MARK, REPAIRED_MARK + "\n" + proof._FROZEN_IMPORT, None),
+    ("import line in body", FROZEN_MARK, REPAIRED_MARK.replace("Прочитайте текст.\n\n", f"Прочитайте текст.\n{proof._FROZEN_IMPORT}\n"), None),
+    ("duplicated leading import", FROZEN_MARK, REPAIRED_MARK.replace(
+        "import MarkTheWords from '@site/src/components/MarkTheWords';\n",
+        f"import MarkTheWords from '@site/src/components/MarkTheWords';\n{proof._FROZEN_IMPORT * 2}",
+    ), None),
 ])
 def test_exercise_repair_refuses_changed_word_answer_sentence_sound_or_picture(
     repair, fault, before, after, extra_head,
@@ -967,30 +971,36 @@ def test_exercise_repair_requires_public_before_check_entry_not_invented(
     assert proof.main(["--pr", "77"]) == expected_code
 
 
-@pytest.mark.parametrize(("case", "page", "before", "after", "extra_base"), [
-    ("a1 workflow", "a1/around-the-city", FROZEN_MARK, REPAIRED_MARK, None),
-    ("bio workflow", "bio/anna-yaroslavna", FROZEN_MARK, REPAIRED_MARK, None),
-    ("hist workflow", "hist/baturyn-1708", FROZEN_MARK, REPAIRED_MARK, None),
+@pytest.mark.parametrize(("case", "page", "before", "after", "extra_base", "extra_head"), [
+    ("a1 workflow", "a1/around-the-city", FROZEN_MARK, REPAIRED_MARK, None, None),
+    ("bio workflow", "bio/anna-yaroslavna", FROZEN_MARK, REPAIRED_MARK, None, None),
+    ("hist workflow", "hist/baturyn-1708", FROZEN_MARK, REPAIRED_MARK, None, None),
     ("workflow at public base", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
-     {"plans/workflow/a2.json": '{"steps": []}' }),
+     {"plans/workflow/a2.json": '{"steps": []}'}, None),
+    ("null workflow at public base", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
+     {"plans/workflow/a2.json": "null"}, None),
+    ("null workflow at target", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
+     None, {"plans/workflow/a2.json": "null"}),
     ("teacher record at public base", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
-     {"plans/teacher-reads/a2/aspect-concept.json": '{"page": "a2/aspect-concept"}' }),
+     {"plans/teacher-reads/a2/aspect-concept.json": '{"page": "a2/aspect-concept"}'}, None),
     ("null record at public base", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
-     {"plans/teacher-reads/a2/aspect-concept.json": "null"}),
+     {"plans/teacher-reads/a2/aspect-concept.json": "null"}, None),
+    ("null record at target", "a2/aspect-concept", FROZEN_MARK, REPAIRED_MARK,
+     None, {"plans/teacher-reads/a2/aspect-concept.json": "null"}),
     ("hidden draft", "b1/aspect-past-tense",
      FROZEN_MARK.replace("title: Aspect\n", "title: Aspect\ndraft: true\n"),
-     REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\ndraft: true\n"), None),
+     REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\ndraft: true\n"), None, None),
     ("hidden published false", "b1/aspect-past-tense",
      FROZEN_MARK.replace("title: Aspect\n", "title: Aspect\npublished: false\n"),
-     REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\npublished: false\n"), None),
+     REPAIRED_MARK.replace("title: Aspect\n", "title: Aspect\npublished: false\n"), None, None),
     ("missing frontmatter", "b1/aspect-past-tense",
-     FROZEN_MARK.split("---\n", 2)[2], REPAIRED_MARK.split("---\n", 2)[2], None),
+     FROZEN_MARK.split("---\n", 2)[2], REPAIRED_MARK.split("---\n", 2)[2], None, None),
 ])
 def test_exercise_repair_never_applies_to_new_workflows_or_hidden_pages(
-    repair, case, page, before, after, extra_base,
+    repair, case, page, before, after, extra_base, extra_head,
 ):
     """Defect class: a new-workflow page (A1, life, history), a graduated page or a hidden page bypasses proof via before-check.json."""
-    repair[2](page, before, after, extra_base=extra_base)
+    repair[2](page, before, after, extra_base=extra_base, extra_head=extra_head)
     refusal = proof.publication(None, None, None)
     assert refusal is not None and page in refusal, case
     assert proof.main(["--pr", "77"]) == 1
