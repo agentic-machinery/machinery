@@ -189,7 +189,7 @@ async function refresh() {
   current = pace([reset, peer]);
   const after = row(await refresh(), "codex:a");
   assert.match(after, /less than 1 h measured[\s\S]*100% left[\s\S]*target unknown/);
-  assert.doesNotMatch(after, /1\.25 pp\/h|empty 2 h|Ok/);
+  assert.doesNotMatch(after, /1\.25 pp\/h|empty 2 h|On plan/i);
   assert.match(after, /data-label="Agents"[^>]*>0</);
   globalThis.performance.now = () => 600000;
   brief.accounts.onTick(brief.accounts, null, null, now + 600000);
@@ -1939,7 +1939,7 @@ assert.doesNotMatch(stalePlain, /should be 60%|2030-01-06T00:00:00Z/);
 const mixedPace = {...pace, accounts: [
   {...pace.accounts[0], reading: {status:'stale', age_s: 901}},
   freshRow('Codex b', 'codex:b', {verdict:'too_fast', target_used_pct: 31.4, burn_pp_per_h: 0.3,
-    required_burn_pp_per_h: 0.6, forecast: 'at this speed used up on 3 Jan 12:00 UTC'}),
+    required_burn_pp_per_h: 0.6, word: 'empty 36 hours too early', word_kind: 'too_fast'}),
 ]};
 const mixedHtml = show(mixedPace);
 const rowByAccount = (fragment, acct) => {
@@ -1955,9 +1955,8 @@ assert.doesNotMatch(staleCodexA, /should be 60%/);
 const freshCodexB = rowByAccount(mixedHtml, 'Codex b');
 assert.ok(freshCodexB, 'expected Codex b row');
 assert.match(freshCodexB, /should be 69%/);
-assert.match(freshCodexB, /at this speed used up on 3 Jan 12:00 UTC/);
 assert.match(freshCodexB, /0\.30 pp\/h need 0\.60 pp\/h/);
-assert.match(freshCodexB, /Too fast/);
+assert.match(freshCodexB, /▲ Empty 36 hours too early/);
 
 // A missing pace snapshot cannot revive the previous budget figures.
 assert.doesNotMatch(show(null), /Weekly left/);
@@ -1987,8 +1986,8 @@ const withoutAccount = show({...mixedPace, accounts: []}, {
 });
 assert.match(withoutAccount, /Codex b[\s\S]*12 USD left/);
 const [beforeLimits, afterLimits = ''] = withLimitsHtml.split('id="limits-summary"');
-assert.match(beforeLimits, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*ends 2030-02-01/);
-assert.match(beforeLimits, /Google AI plan b[\s\S]*not measured[\s\S]*ends 2030-02-01/);
+assert.match(beforeLimits, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*our own end date: 2030-02-01/);
+assert.match(beforeLimits, /Google AI plan b[\s\S]*not measured[\s\S]*our own end date: 2030-02-01/);
 assert.ok(afterLimits.includes('DeepSeek'), 'non-table API limit should appear after the account table');
 assert.ok(!afterLimits.includes('Codex b'), 'table-covered weekly limit must not be repeated in boxes');
 assert.ok(!afterLimits.includes('Google AI plan b'), 'table-covered Google AI plan credit must not be repeated in boxes');

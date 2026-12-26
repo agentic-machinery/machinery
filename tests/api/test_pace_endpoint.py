@@ -1150,6 +1150,7 @@ const section = {
   accounts: [
     {
       pool: "codex:a", account: "Codex a", provider: "codex", status: "runs_dry", verdict: "too_fast", exhausted: false,
+      word: "empty 2 days too early", word_kind: "too_fast",
       used_pct: 68.0, target_used_pct: 42.5, burn_pp_per_h: 0.95, affordable_pp_per_h: 0.43,
       required_burn_pp_per_h: 0.43, in_flight: 3,
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
@@ -1164,6 +1165,7 @@ const section = {
     },
     {
       pool: "agy:gemini", account: "AGY Gemini", provider: "agy", status: "leaves_unused", verdict: "too_slow", exhausted: false,
+      word: "about 28 % will be left", word_kind: "too_slow",
       used_pct: 36.0, target_used_pct: 50.0, burn_pp_per_h: 0.43, affordable_pp_per_h: 0.76,
       required_burn_pp_per_h: 0.76, in_flight: 3,
       forecast: "used 36 %, at this speed 28 % is left over at the reset",
@@ -1176,6 +1178,7 @@ const section = {
     },
     {
       pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", verdict: "ok", exhausted: false,
+      word: "on plan", word_kind: "ok",
       used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.70,
       required_burn_pp_per_h: 0.70, in_flight: 1,
       forecast: "used 50 %, at this speed 0 % is left over at the reset",
@@ -1188,6 +1191,7 @@ const section = {
     },
     {
       pool: "claude:b", account: "Claude b", provider: "claude", status: "leaves_unused", verdict: "too_slow", exhausted: false,
+      word: "about 40 % will be left", word_kind: "too_slow",
       used_pct: 30.0, target_used_pct: 50.0, burn_pp_per_h: 0.35, affordable_pp_per_h: 0.65,
       required_burn_pp_per_h: 0.65, in_flight: 0,
       projected_at_reset_pct: 60.0, projected_unused_pct: 40.0, projected_expire_pct: 40,
@@ -1228,20 +1232,18 @@ const section = {
 const out = api.renderBriefPace(section, {receivedAt: nowMs, ageHeader: "0"}, nowMs, section, {receivedAt: nowMs, ageHeader: "0"});
 // AC-01: all 11 columns present on /machinery, including share left + should be left, reset, verdict, speed, agents, 5h, prepaid credits (Google AI a & b), plan end, per-server sign-in, reading age.
 assert.match(out, /32% left[\s\S]*should be 58%/);
-assert.match(out, /empty 1 d 17 h too early/);
-assert.match(out, /28% lost at reset/);
 assert.match(out, /too early in window/);
 assert.match(out, /0\.95 pp\/h[\s\S]*need 0\.43 pp\/h/);
 assert.match(out, /now unknown[\s\S]*need 0\.59 pp\/h/);
 assert.match(out, /main · signed in[\s\S]*host-peer · signed in/);
 assert.match(out, /renews 2027-01-03/);
-assert.match(out, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*ends 2027-01-01/);
-assert.match(out, /Google AI plan b[\s\S]*not measured[\s\S]*ends 2027-01-01/);
+assert.match(out, /Google AI plan a[\s\S]*\$63\.72 USD[\s\S]*our own end date: 2027-01-01/);
+assert.match(out, /Google AI plan b[\s\S]*not measured[\s\S]*our own end date: 2027-01-01/);
 assert.equal(out.match(/plan not used: the plan&#39;s deadline has passed/g)?.length, 1);
 // Non-colour central #3590 verdict badges + display labels + 5-hour column
-assert.match(out, /▲<\/span> Too fast/);
-assert.match(out, /▽<\/span> Too slow/);
-assert.match(out, /●<\/span> Ok/);
+assert.match(out, /▲<\/span> Empty 2 days too early/);
+assert.match(out, /▽<\/span> About 28 % will be left/);
+assert.match(out, /●<\/span> On plan/);
 assert.match(out, /\?<\/span> Unknown/);
 assert.match(out, /Gemini account a \(Gemini\)/);
 assert.match(out, /Gemini account a \(Claude\/GPT\)/);
@@ -1264,7 +1266,7 @@ assert.doesNotMatch(out, /Claude a[\s\S]*?<\/tr>.*0% left/);
 const staleOut = api.renderBriefPace(section, {receivedAt: nowMs, ageHeader: "0"}, nowMs + 1000 * 1000);
 assert.match(staleOut, /Stale reading/);
 assert.match(staleOut, /⚠ STALE/);
-assert.doesNotMatch(staleOut, /0\.95 pp\/h|32% left|28% lost at reset|empty 1 d 17 h|Mon 21 Dec|66% left|free in 40 m|\$63\.72 USD/);
+assert.doesNotMatch(staleOut, /0\.95 pp\/h|32% left|About 28 %|Empty 2 days|Mon 21 Dec|66% left|free in 40 m|\$63\.72 USD/);
 // A plan that cannot be used is no meter figure: it stays named while the reading is old.
 assert.match(staleOut, /plan not used: the plan&#39;s deadline has passed/);
 
@@ -1272,16 +1274,17 @@ assert.match(staleOut, /plan not used: the plan&#39;s deadline has passed/);
 const verdictOut = api.renderBriefPace({
   ...section,
   accounts: [
-    {...section.accounts[0], verdict: "too_fast", verdict_label: "too fast"},
-    {...section.accounts[1], verdict: "too_slow", verdict_label: "too slow"},
-    {...section.accounts[2], verdict: "ok", verdict_label: "ok"},
-    {...section.accounts[3], verdict: "used_up", verdict_label: "used up", exhausted: true},
+    // Rows stored by an older Monitor have no words: the plain label of the verdict stands in.
+    {...section.accounts[0], verdict: "too_fast", word: undefined},
+    {...section.accounts[1], verdict: "too_slow", word: undefined},
+    {...section.accounts[2], verdict: "ok", word: undefined},
+    {...section.accounts[3], verdict: "used_up", word: undefined, exhausted: true},
     {...section.accounts[5], verdict: "unknown", verdict_label: "unknown"},
   ],
 }, {receivedAt: nowMs, ageHeader: "0"}, nowMs);
 assert.match(verdictOut, /Too fast/);
 assert.match(verdictOut, /Too slow/);
-assert.match(verdictOut, /Ok/);
+assert.match(verdictOut, /On plan/);
 assert.match(verdictOut, /Used up/);
 assert.match(verdictOut, /Unknown/);
 """

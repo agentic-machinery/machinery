@@ -282,3 +282,220 @@ const runner = new Function("Machinery", inline.split("runner.start();")[0] + "r
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+# --- the words of the account table (#2982), with the rows of 2026-12-26, 21:37 UTC -----------------------------------
+_TONIGHT = datetime(2026, 12, 26, 21, 37, tzinfo=UTC)
+_ANNOUNCED = datetime(2026, 12, 26, 22, 0, tzinfo=UTC)
+_CODEX_WEEK_END = datetime(2027, 1, 2, 4, 0, tzinfo=UTC)
+
+
+def _week(
+    monkeypatch: pytest.MonkeyPatch, used: float, reset: datetime, burn: float, *, now: datetime = _TONIGHT,
+    account: str = "Codex a", **facts: Any,
+) -> dict[str, Any]:
+    """The stored reading of one account that used ``burn`` points an hour in the last two hours."""
+    monkeypatch.setattr(subscriptions, "closed_pools", frozenset)
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(lambda _pool: [
+        (used - 2 * burn, reset, now - timedelta(hours=2)), (used, reset, now)]))
+    provider = account.split()[0].lower()
+    row = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now), "windows": {
+        "weekly": {"used_pct": used, "resets_at": _iso(reset), "window_minutes": 10080}}}, now, provider=provider)
+    return {"generated_at": _iso(now), "stale_after_s": 900, "providers": [
+        {"provider": provider, "label": provider, "accounts": [{"account": account, **row, **facts}]}]}
+
+
+def _shown(snapshot: dict[str, Any], now: datetime = _TONIGHT, ctx: Any = None) -> dict[str, Any]:
+    pace = state_router.build_pace_snapshot(
+        now=now, ctx=ctx, snapshot=snapshot, logins={}, in_flight_by_pool={}, pool_burn={})
+    return pace["accounts"][0]
+
+
+def _announce(tmp_path: Path, text: str | None = None, end: datetime = _ANNOUNCED) -> Any:
+    ctx = fixture_context(tmp_path)
+    path = ctx.roots.batch_state_dir / "cto" / "codex-reset.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text if text is not None else json.dumps({
+        "scheduled_for": end.isoformat(), "seen_at": (end - timedelta(hours=13, minutes=48)).isoformat(),
+        "used_then": 66, "owner_set": True}), encoding="utf-8")
+    return ctx
+
+
+@pytest.mark.parametrize(("used", "reset", "burn", "kind", "word"), [
+    # 0.4 % left, reset in 14 minutes. Routing calls it ok: it lasts to the reset.
+    (99.6, _TONIGHT + timedelta(minutes=14), 0.6, "used_up", "used up, back at 21:51 UTC"),
+    (100.0, _TONIGHT + timedelta(days=3), 0.6, "used_up", "used up, back at 29 Dec 21:37 UTC"),
+    # 0.77 points an hour, needed 0.96.
+    (59.7, _TONIGHT + timedelta(hours=42), 0.77, "too_slow", "about 8 % will be left"),
+    (59.7, _TONIGHT + timedelta(hours=42), 0.95, "ok", "on plan"),
+    (59.7, _TONIGHT + timedelta(hours=42), 1.12, "too_fast", "empty 6 hours too early"),
+])
+def test_the_word_of_an_account_follows_from_its_numbers(
+    monkeypatch: pytest.MonkeyPatch, used: float, reset: datetime, burn: float, kind: str, word: str,
+) -> None:
+    """Defect class: an account that is empty, or that loses a part of its week, is shown as fine."""
+    row = _shown(_week(monkeypatch, used, reset, burn, account="Claude a"))
+    assert (row["word_kind"], row["word"]) == (kind, word)
+
+
+def test_the_words_do_not_change_what_routing_reads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class: a word for the page, or an announced reset, moves the verdict that chooses accounts."""
+    nearly_empty = _shown(_week(monkeypatch, 99.6, _TONIGHT + timedelta(minutes=14), 0.6, account="Claude a"))
+    assert (nearly_empty["verdict"], nearly_empty["word_kind"]) == ("ok", "used_up")
+
+    snapshot = _week(monkeypatch, 97.0, _CODEX_WEEK_END, 3.0)
+    states = subscriptions.pool_statuses(
+        snapshot, config=subscriptions.read_pace_config(), now=_TONIGHT, readings=subscriptions.READINGS)
+    before = json.dumps(states, default=str)
+    shown = subscriptions.with_announced_reset(
+        states, snapshot, _ANNOUNCED, config=subscriptions.read_pace_config(), now=_TONIGHT)
+    assert (states["codex:a"]["verdict"], shown["codex:a"]["verdict"]) == ("too_fast", "ok")
+    assert json.dumps(states, default=str) == before
+
+
+@pytest.mark.parametrize(("used", "burn", "word"), [
+    (97.0, 3.0, "on plan"), (100.0, 3.0, "used up, back at 22:00 UTC"), (66.0, 3.0, "about 33 % will be left"),
+])
+def test_an_announced_reset_ends_the_week_of_a_codex_account(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, used: float, burn: float, word: str,
+) -> None:
+    """Defect class: an account that is used up on purpose before an announced reset reads "empty 6 days too early"."""
+    row = _shown(_week(monkeypatch, used, _CODEX_WEEK_END, burn), ctx=_announce(tmp_path))
+    assert row["word"] == word
+    assert (row["announced_reset_at"], row["deadline_at"]) == (_iso(_ANNOUNCED), _iso(_ANNOUNCED))
+    # The numbers beside the word count to the same end: 17 h 37 min of an 18-hour week are over.
+    assert row["target_used_pct"] == 97.9
+    assert row["required_burn_pp_per_h"] == pytest.approx((100.0 - used) * 60 / 23)
+
+
+def test_an_announced_reset_counts_only_while_its_file_is_valid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: an old, damaged or already used announcement keeps ending the week, or a late reset is forgotten."""
+    early = "empty 6 days too early"
+    snapshot = _week(monkeypatch, 97.0, _CODEX_WEEK_END, 3.0)
+    for text in ("{", "[]", "{}", json.dumps({"scheduled_for": _ANNOUNCED.isoformat()})):
+        assert _shown(snapshot, ctx=_announce(tmp_path, text))["word"] == early
+    ctx = _announce(tmp_path)
+    claude = _week(monkeypatch, 97.0, _CODEX_WEEK_END, 3.0, account="Claude a")
+    assert _shown(claude, ctx=ctx)["announced_reset_at"] is None
+
+    late = _ANNOUNCED + timedelta(hours=4, minutes=59)
+    row = _shown(_week(monkeypatch, 100.0, _CODEX_WEEK_END, 0.0, now=late), late, ctx)
+    assert row["word"] == "used up, reset due since 22:00 UTC"
+    row = _shown(_week(monkeypatch, 66.0, _CODEX_WEEK_END, 3.0, now=late), late, ctx)
+    assert (row["word_kind"], row["word"]) == ("unknown", "reset due since 22:00 UTC")
+    # No number of the row counts to the meter's later reset any more.
+    assert {row[key] for key in ("target_used_pct", "required_burn_pp_per_h", "affordable_pp_per_h", "deadline_at",
+                                 "runs_out_at", "projected_expire_pct")} == {None}
+    over = _ANNOUNCED + timedelta(hours=5)
+    row = _shown(_week(monkeypatch, 100.0, _CODEX_WEEK_END, 0.0, now=over), over, ctx)
+    assert row["word"] == "used up, back at 2 Jan 04:00 UTC"
+    # The reset has come: the meter counts a new week from 22:00.
+    row = _shown(_week(monkeypatch, 4.0, _ANNOUNCED + timedelta(days=7), 1.0, now=late), late, ctx)
+    assert (row["announced_reset_at"], row["word"]) == (None, "empty 3 days too early")
+
+
+@pytest.mark.parametrize("age_min", [24, 40])
+def test_a_stored_row_loses_its_words_with_its_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, age_min: int,
+) -> None:
+    """Defect class: the stored answer still says "on plan" after the week, or the reading, that it was said of is over."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    built = now - timedelta(minutes=age_min)
+    ctx = _announce(tmp_path, end=built + timedelta(minutes=23))
+    monkeypatch.setattr(subscriptions, "STALE_AFTER_S", 1800)
+    pace = state_router.build_pace_snapshot(
+        now=built, ctx=ctx, snapshot=_week(monkeypatch, 97.0, now + timedelta(days=6), 3.0, now=built),
+        logins={}, in_flight_by_pool={}, pool_burn={})
+    assert pace["accounts"][0]["word"] == "on plan"
+    writer = snapshot_store.SnapshotStoreWriter(snapshot_store.snapshot_db_path(ctx))
+    writer.write_snapshot(key="state:pace:v1", status_code=200, content_type="application/json",
+                          body=json.dumps(pace).encode(), collected_at=built.timestamp(), stale_after_s=1800.0)
+    writer.close()
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        row = client.get("/api/state/pace/v1").json()["accounts"][0]
+    assert (row["verdict"], row["word"], row["word_kind"]) == ("unknown", "unknown", "unknown")
+
+
+@pytest.mark.parametrize(("used", "minutes", "group", "word"), [
+    (97.0, 23, "fine", "on plan"), (100.0, 23, "runs_out", "used up, back at "), (97.0, -15, "unknown", "reset due since "),
+])
+def test_the_lists_beside_the_table_know_the_announced_reset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, used: float, minutes: int, group: str, word: str,
+) -> None:
+    """Defect class: the list of limits running out warns of an account, or names a reset, against the table beside it."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    end = now + timedelta(minutes=minutes)
+    snapshot = _week(monkeypatch, used, now + timedelta(days=6), 3.0, now=now)
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_kwargs: snapshot)
+    ctx = _announce(tmp_path, end=end)
+    with TestClient(create_app(ctx), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        limits = client.get("/api/ai-accounts/v1").json()["limits"]
+        brief = client.get("/api/monitor/brief/v1").json()
+    item = next(item for item in limits[group] if item["id"] == "codex:a:weekly")
+    assert item["comes_back_at"] == _iso(end)
+    listed = [item["comes_back_at"] for item in brief["running_out"]["items"] if item["id"] == "codex:a:weekly"]
+    assert listed == ([_iso(end)] if group == "runs_out" else [])
+    assert next(row for row in brief["pace"]["accounts"] if row["pool"] == "codex:a")["word"].startswith(word)
+
+
+def test_a_free_reset_disappears_when_its_date_has_passed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: "+3 free resets (ends 2026-12-25)" is still offered on 26 December."""
+    def resets(*items: tuple[int, str | None]) -> dict[str, Any] | None:
+        entries = account_logins._banked([{"count": count, "expires_on": day} for count, day in items], _TONIGHT.date())
+        banked = subscriptions._banked_from_facts({"pools": {"Codex a": {"banked_resets": entries}}}, "Codex a")
+        return _shown(_week(monkeypatch, 50.0, _CODEX_WEEK_END, 1.0, banked_resets=banked))["reset_credits"]
+
+    assert resets((3, "2026-12-25")) is None
+    # The last day itself still counts, and so does a reset without a date. Every dated reset has its own entry.
+    assert resets((3, "2026-12-25"), (2, "2026-12-26"), (1, None)) == {
+        "status": "ok", "available_count": 3, "expires_at": ["2026-12-26"] * 2}
+    # The provider lists each reset with its time, and its count can include one that has passed since the reading.
+    listed = {"status": "ok", "source": "provider", "count": 2, "items": [
+        {"kind": "weekly", "count": 1, "expires_on": day} for day in ("2026-12-26T21:36:00Z", "2027-01-09T08:00:00Z")]}
+    row = _shown(_week(monkeypatch, 50.0, _CODEX_WEEK_END, 1.0, banked_resets=listed))
+    assert row["reset_credits"] == {"status": "ok", "available_count": 1, "expires_at": ["2027-01-09T08:00:00Z"]}
+
+
+def test_the_page_shows_the_words_of_the_server_and_no_foreign_end_date(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class: the page words a row itself, keeps a passed free reset, or gives our own date as Google's."""
+    row = _shown(_week(monkeypatch, 100.0, _CODEX_WEEK_END, 3.0), ctx=_announce(tmp_path))
+    row["reset_credits"] = {"status": "ok", "available_count": 4, "expires_at": ["2026-12-25"] * 3 + ["2026-12-26T21:50:00Z"]}
+    late = _shown(_week(monkeypatch, 66.0, _CODEX_WEEK_END, 3.0, now=_ANNOUNCED + timedelta(minutes=15)),
+                  _ANNOUNCED + timedelta(minutes=15), _announce(tmp_path))
+    pace = {"schema_version": "state-pace.v1", "state": "fresh", "age_s": 0, "bound_s": 900, "accounts": [row]}
+    credits = {"credit_pools": [{"id": "gemini:a:api_credit", "account": "Google AI plan a", "unit": "USD",
+                                 "left": {"value": 63.72, "age_s": 30}, "expires_at": {"value": "2027-01-05T00:00:00Z"}}]}
+    script = r"""
+const assert = require("node:assert/strict"), Machinery = require(process.argv[1]);
+const {pace, credits, now, late} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const show = (at, account = {}) => {
+  const reading = {receivedAt: at, ageHeader: "0"};
+  const html = Machinery.renderPaceTable({...pace, accounts: [{...pace.accounts[0], ...account}]}, reading, at, credits, reading);
+  const cells = name => html.match(new RegExp(`<tr[^>]*data-pool="${name}"[\\s\\S]*?</tr>`))[0]
+    .split("</td>").map(cell => cell.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+  return {codex: cells("codex:a"), google: cells("gemini:a:api_credit")};
+};
+const at = Date.parse(now), tonight = show(at);
+assert.equal(tonight.codex[1], "✖ Used up, back at 22:00 UTC");
+assert.equal(tonight.codex[3], "Sat 26 Dec, 22:00 UTC announced by the provider in 23 m +1 free reset (ends 2026-12-26)");
+assert.doesNotMatch(show(at + 14 * 60000).codex[3], /free reset/);
+// The page stayed open past the announced reset: its words no longer hold.
+assert.match(show(at + 24 * 60000).codex[1], /^\? Unknown reset passed/);
+// The announced reset is late: the words of the server stand, and no number counts to the meter's reset.
+const overdue = show(at + 38 * 60000, late).codex;
+assert.match(overdue[1], /^\? Reset due since 22:00 UTC/);
+assert.match(overdue[2], /34% left target unknown/);
+// 0.4 % is not a whole percent.
+assert.match(show(at, {used_pct: 99.6}).codex[2], /^under 1% left/);
+assert.match(tonight.google[7], /our own end date: 2027-01-05/);
+assert.doesNotMatch([...tonight.google.slice(0, 7), ...tonight.google.slice(8)].join(" "), /2027/);
+"""
+    result = subprocess.run(
+        ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js"))],
+        input=json.dumps({"pace": pace, "credits": credits, "now": _iso(_TONIGHT), "late": late}),
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
