@@ -559,7 +559,7 @@ def validate_reviewer_payload(
     except ImportError as exc:  # pragma: no cover - venv always has jsonschema
         raise ContractError("jsonschema_unavailable", exit_code=EXIT_INVALID) from exc
 
-    sch = schema if schema is not None else load_schema()
+    sch: Any = schema if schema is not None else load_schema()
     try:
         try:
             check_schema(sch)
