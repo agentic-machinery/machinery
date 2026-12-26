@@ -23,6 +23,7 @@ from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration.task_record_store import archived_task_record_path
+from tests.dispatcher.test_core_admission import write_scaler as write_scaler
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.telemetry.test_refusal_reasons import batch, dispatch  # noqa: F401
 
@@ -1062,6 +1063,31 @@ def test_a_waiter_skips_full_tries_only_until_its_limit_clears(waiting, monkeypa
     monkeypatch.setattr(queue.time, "sleep", tick)
     monkeypatch.setattr(queue, "_attempt", attempt)
     _wait_on(monkeypatch, waiting, 0, ticket)
+
+
+def test_skipping_a_queued_writer_must_not_starve_the_scaler_of_pressure_samples(waiting, write_scaler, monkeypatch):
+    """The first waiting writer must still lower the dynamic cap while the host is overloaded."""
+    write_scaler.occupy(1)
+    assert write_scaler.at(0)["max_live_write_workers"] == 2
+    write_scaler.occupy(0)
+    write_scaler.inputs.load = 2
+    ticket = _submit("first", "--server", "main", refusal=_refusal()).ticket
+    ticks = []
+
+    def tick(seconds):
+        ticks.append(seconds)
+        if len(ticks) == 2:
+            queue.cancel("first")
+        assert len(ticks) <= 2
+
+    def attempt(*_args):
+        assert write_scaler.at(30)["write_scaler"]["reason"] == "pressure"
+        return subprocess.CompletedProcess([], os.EX_TEMPFAIL, b"", b"")
+
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, 0, ticket)
+    assert json.loads(write_scaler.state.read_text())["limit"] == 1
 
 
 @pytest.mark.parametrize("opens", ["peer", "refused"])

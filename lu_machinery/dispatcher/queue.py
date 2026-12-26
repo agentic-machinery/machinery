@@ -982,6 +982,9 @@ def _main_full(ticket: Ticket) -> bool:
     from lu_machinery.orchestration import dispatch_admission as admission
 
     limits = admission.load_thresholds()
+    # The first writer's locked check feeds the scaler even when pressure refuses the start.
+    if ticket["write"] and limits.write_scaler is not None:
+        return bool(_ahead(ticket, [placement.MAIN]))
     probe = admission.probe_host()
     load = probe.load_per_cpu
     if load is None or not math.isfinite(load) or load < 0 or probe.mem_available_bytes is None:
@@ -996,8 +999,7 @@ def _main_full(ticket: Ticket) -> bool:
     if pressure is not None or admission.host_failures(probe, limits):
         return True
     # Renew a shared limit before waiting on a writer-only one: readers may now pass this writer.
-    # A dynamic write cap needs the scaler's locked sample, taken only by a real try.
-    if ticket["waits_for"] == ["write_workers"] and limits.write_scaler is None:
+    if ticket["waits_for"] == ["write_workers"]:
         from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
         workers = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness)
@@ -1011,13 +1013,15 @@ def _waiting_for_turn(ticket: Ticket, meter: str) -> bool:
     from lu_machinery.orchestration import dispatch_admission as admission
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
+    limits = admission.load_thresholds()
+    if ticket["write"] and limits.write_scaler is not None:
+        return False  # subscription refusals also contribute a locked pressure sample
     if _ahead_on_meter(ticket, meter):
         return True
     budget, error = host_admission._monitor_json(pool_selector.read_budget)
     if budget is None:
         return False
     now = datetime.now(UTC)
-    limits = admission.load_thresholds()
     keeps_line = ticket.get("keeps_line", True)
     scan = admission.scan_task_records(tasks_dir(), record_liveness=worker_liveness, now=now, meter=meter,
                                        min_interval_s=limits.min_meter_launch_interval_s)
