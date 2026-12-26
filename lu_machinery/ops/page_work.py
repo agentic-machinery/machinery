@@ -41,6 +41,7 @@ FINISHED = "Every reading of this text has its answer"
 _PAUSE_S = 20.0  # not-a-parameter: how often other pages are looked at while one is being prepared
 _BUILD_S = 600  # not-a-parameter: guard of one build step, a page takes about 20 seconds
 _KINDS = {"bio": "life", "life": "life", "hist": "history", "history": "history"}
+_TEXTS = {"bio": "site/src/data/bio/entries/{}", "hist": "site/src/data/history/lessons/{}"}
 _BUILDS = {"bio": "src/trail-post/bio/build-fixture.mjs", "hist": "src/trail-post/history/build-fixture.ts"}
 _FAMILIES = {"openai": "gpt", "anthropic": "claude", "google": "gemini"}
 _HARNESS = {"codex": "gpt", "claude": "claude"}  # The others run models of several companies.
@@ -120,8 +121,7 @@ def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
                 "number": number, "head": head, "pages": pages,
                 "foreign": next((f["filename"] for f in files if not _DATA.fullmatch(f["filename"])),
                                 None if whole else "more files or commits than GitHub lists"),
-                "agents": sorted({agent for c in commits for agent in _AGENT.findall(c["commit"]["message"])
-                                  or ([] if len(c["parents"]) > 1 else [f"unknown/{c['sha'][:7]}"])}),
+                "agents": sorted({agent for c in commits for agent in _AGENT.findall(c["commit"]["message"])}),
             }
         rows.append(row)
     if rows != list(known.values()):
@@ -134,6 +134,14 @@ def _run(args: Sequence[str | Path], cwd: Path, env: Mapping[str, str]) -> str:
     if done.returncode:
         raise BuildError(f"{Path(args[0]).name} {Path(args[1]).name} ended with {done.returncode}", done.stdout + done.stderr)
     return done.stdout
+
+
+def _writers(root: Path, page: str, head: str, git: Mapping[str, str]) -> list[str]:
+    """Who changed the text of this page on the branch. Its sources, other pages and merges of main do not count."""
+    kind, slug = page.split("/")
+    log = _run(["git", "log", "--no-merges", "--format=%x01%h%n%B", f"origin/main..{head}", "--", _TEXTS[kind].format(slug)], root, git)
+    return sorted({agent for commit in log.split("\x01")[1:]
+                   for agent in _AGENT.findall(commit) or [f"unknown/{commit.split(maxsplit=1)[0]}"]})
 
 
 def _spans(text: str, headings: Sequence[Sequence[str]]) -> list[list[str]]:
@@ -171,6 +179,7 @@ def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Pat
         git = sanitized_git_env()
         _run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", f"refs/pull/{number}/head"], root, git)
         _run(["git", "archive", f"--output={tar}", head], root, git)
+        agents = _writers(root, page, head, git)
         _run(["tar", "-xf", tar, "-C", tree], work, git)
         site = tree / "site"
         (site / "node_modules").symlink_to(root / "site/node_modules")
@@ -192,7 +201,7 @@ def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Pat
         parts.append({**whole, "part": "all", "units": ["whole"]})
     (made / "sentences.md").write_text(whole_text, encoding="utf-8")
     (made / "packet.json").write_text(json.dumps({
-        "head": head, "fingerprint": manifest["fingerprint"], "plan_sha256": manifest["plan_sha256"],
+        "head": head, "agents": agents, "fingerprint": manifest["fingerprint"], "plan_sha256": manifest["plan_sha256"],
         "tutor_sha256": manifest["tutor_sha256"],
         "parts": [{"part": p["part"], "units": p["units"], "task_id": p["task_id"], "brief": Path(p["brief"]).name,
                    "inputs": [Path(i).name for i in p["inputs"]]} for p in parts],
@@ -316,7 +325,7 @@ class Work(runner.Runner):
         packet = self._packet(page, pull, entry, pool)
         if isinstance(packet, str):
             return packet
-        needs = self._needs(packet, entry, self._authors(pull, item["writers"]))
+        needs = self._needs(packet, entry, self._authors(packet["agents"], item["writers"]))
         entry["steps"] = sorted({need["step"] for need in needs} | {a["step"] for a in entry["attempts"] if a["state"] == "running"})
         for need in needs:
             count = sum((a["step"], a["part"]) == (need["step"], need["part"]) for a in entry["attempts"])
@@ -333,10 +342,10 @@ class Work(runner.Runner):
             return "Readings are running"
         return "Waiting for account pace or capacity" if needs else FINISHED
 
-    def _authors(self, pull: Row, told: Sequence[str]) -> set[str]:
-        """The companies that wrote this pull request, by the model in the task record. Who is not known may not be passed over."""
+    def _authors(self, agents: Sequence[str], told: Sequence[str]) -> set[str]:
+        """The companies that wrote this text, by the model in the task record. Who is not known may not be passed over."""
         families = set(told)
-        for agent in pull["agents"]:
+        for agent in agents:
             harness, name = agent.split("/")
             task = runner._task(self.batch, name) if proof.TASK.fullmatch(name) else None
             try:

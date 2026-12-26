@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -52,7 +53,7 @@ class Site:
         """A new head. ``text`` says what its orders look like."""
         self.pulls[number] = {"head": head * 40, "files": [
             f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base}
-        for harness, name in (agent.split("/") for agent in agents if agent):
+        for harness, name in (agent.split("/") for agent in agents):
             if harness in HARNESS and not (self.tasks / f"{name}.json").exists():
                 self.write(name, status="done", run_nonce="n", model=MODELS[HARNESS[harness]])
         self.texts[head * 40] = {"parts": {"1": ["one"], "2": ["two"]}, "ids": IDS, "open": IDS, "whole": [], "writers": [], **text}
@@ -70,8 +71,7 @@ class Site:
         if name.endswith("/files"):
             return [{"filename": f, "status": "modified"} for f in pull["files"]]
         if name.endswith("/commits"):
-            return [{"sha": "c" * 40, "parents": [{}], "commit": {"message": f"Change\n\nX-Agent: {a}\n" if a else "Change"}}
-                    for a in pull["agents"]]
+            return [{"commit": {"message": f"Change\n\nX-Agent: {a}\n"}} for a in pull["agents"]]
         return {"head": {"sha": pull["head"]}, "changed_files": len(pull["files"]), "commits": len(pull["agents"]), **pull.get("now", {})}
 
     def prepare(self, root, page, number, head, tutor, out):
@@ -89,7 +89,8 @@ class Site:
             parts.append({"part": part, "units": units, "task_id": f"page-p{part}", "brief": f"brief-{part}.md", "inputs": ["tutor.md"]})
         (out / "tutor.md").write_bytes(tutor.read_bytes())
         (out / "packet.json").write_text(json.dumps({
-            "head": head, "fingerprint": self.answer(head)["fingerprint"], "plan_sha256": PLAN, "tutor_sha256": TUTOR, "parts": parts,
+            "head": head, "agents": next(p for p in self.pulls.values() if p["head"] == head)["agents"],
+            "fingerprint": self.answer(head)["fingerprint"], "plan_sha256": PLAN, "tutor_sha256": TUTOR, "parts": parts,
             "sentences": text["ids"], "open": text["open"], "whole": text["whole"], "writers": text["writers"]}))
 
     def answer(self, head):
@@ -323,7 +324,7 @@ def test_list_of_files_that_github_cuts_off_stops_the_page(site):
     assert not site.built and "more files" in site.entry()["reason"]
 
 
-@pytest.mark.parametrize("agent", ["opencode/unknown-one", "agy/unknown-one", "cursor-agent/unknown-one", ""])
+@pytest.mark.parametrize("agent", ["opencode/unknown-one", "agy/unknown-one", "cursor-agent/unknown-one", "unknown/1234567"])
 def test_author_whose_company_is_not_known_is_never_passed_over(site, agent):
     """Defect class: a company that compares its own page, because the page's author was not recognised."""
     site.push(agents=[agent])
@@ -571,6 +572,30 @@ def test_build_gets_no_token_and_leaves_a_folder_only_when_it_is_complete(tmp_pa
     packet = json.loads((out / "packet.json").read_text())
     assert [p["part"] for p in packet["parts"]] == ["1", "all"] and packet["open"] == [IDS[0]]
     assert envs and not any("secret" in env.values() or env["HOME"] == os.environ["HOME"] for env in envs)
+
+
+def test_only_who_changed_the_text_of_this_page_is_its_writer(tmp_path):
+    """Defect class: a page without readers, because who collected its sources or wrote another page counts as its writer."""
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def commit(path, message):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(message)
+        git("add", ".")
+        git("commit", "-m", message)
+
+    entry = "site/src/data/bio/entries/example/entry.json"
+    git("init", "-b", "main")
+    commit(entry, "On main\n\nX-Agent: codex/before")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    commit("plans/bio-drafts/example-sources/sources.md", "Sources\n\nX-Agent: agy/sources")
+    commit("site/src/data/bio/entries/other/entry.json", "Other\n\nX-Agent: codex/other")
+    commit(entry, "Text\n\nX-Agent: claude-cto/first")
+    assert work._writers(tmp_path, PUBLIC, "HEAD", os.environ) == ["claude-cto/first"]
+    commit(entry, "Text without a name")
+    assert [a.split("/")[0] for a in work._writers(tmp_path, PUBLIC, "HEAD", os.environ)] == ["claude-cto", "unknown"]
 
 
 def test_command_that_fails_keeps_what_it_said(tmp_path):
