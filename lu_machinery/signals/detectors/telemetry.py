@@ -56,7 +56,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def default_json_fetcher(url: str, timeout_s: float) -> Mapping[str, Any]:
+def default_json_fetcher(url: str, timeout_s: float, *, public_view: bool = False) -> Mapping[str, Any]:
     """Fetch a bounded JSON mapping from the local Monitor API over HTTP/HTTPS only."""
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -69,6 +69,9 @@ def default_json_fetcher(url: str, timeout_s: float) -> Mapping[str, Any]:
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
     )
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "signal-loop/1"})
+    if public_view:
+        # Monitor restricts forwarded requests to the public view even on a direct local connection.
+        req.add_header("Forwarded", "for=unknown")
     with opener.open(req, timeout=timeout_s) as resp:
         if getattr(resp, "status", 200) != 200:
             raise ValueError(f"monitor returned HTTP {getattr(resp, 'status', 'unknown')}")

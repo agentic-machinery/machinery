@@ -110,6 +110,30 @@ signals:
       - {kind: ui_predicate, ref: "retros.html:renderDetail"}
       - {kind: ui_predicate, ref: "retros.html:renderRetros"}
 
+  - id: monitor-reports-stale
+    source: {kind: api, ref: "GET /api/telemetry/v1/process-report"}
+    detector: lu_machinery.signals.detectors.monitor_reports:detect_monitor_reports
+    level: act-now
+    opaque_category: availability
+    owner: monitor
+    parent: monitor-api-unhealthy
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 4, cooldown_s: 600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 300}
+    verify: {clears_within_s: 600}
+    escalate_after_s: 600
+    runbook: docs/runbooks/signals.md#monitor-dashboard-reports
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: route, ref: /api/telemetry/v1/process-report}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_reports:report_unreadable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_reports:report_unavailable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_reports:report_stale"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_reports:report_fresh"}
+
   - id: telemetry-completeness
     source: {kind: api, ref: "GET /api/telemetry/v1/process-report + /api/telemetry/v1/errors?window=7d"}
     detector: lu_machinery.signals.detectors.telemetry:detect_telemetry_completeness

@@ -224,6 +224,7 @@ def _registered_callables() -> dict[str, Any]:
     from lu_machinery.signals.detectors import retro as retro_detectors
     from lu_machinery.signals.detectors import stalls as stall_detectors
     from lu_machinery.signals.detectors import telemetry as telemetry_detectors
+    from lu_machinery.signals.detectors.monitor_reports import detect_monitor_reports
     from lu_machinery.signals.handlers import propose as propose_handlers
 
     return {
@@ -240,6 +241,7 @@ def _registered_callables() -> dict[str, Any]:
             stall_detectors.detect_released_not_installed
         ),
         "lu_machinery.signals.detectors.stalls:detect_no_movement": stall_detectors.detect_no_movement,
+        "lu_machinery.signals.detectors.monitor_reports:detect_monitor_reports": detect_monitor_reports,
         "lu_machinery.signals.detectors.telemetry:detect_telemetry_completeness": (
             telemetry_detectors.detect_telemetry_completeness
         ),
