@@ -73,8 +73,7 @@ _PUBLIC_KEY = re.compile(r"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,52}=
 _SLICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
 _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
-_LOCK_POLL_S = 0.05
-WATCH_SECONDS = 60.0  # bound an abandoned request even if the SSH client disappears
+_LOCAL_POLL_S = 0.05
 _PROBE_STALE_S = 3600.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
@@ -454,7 +453,7 @@ class Host:
                     if time.monotonic() > deadline:
                         raise NoAnswer("busy") from None
                     # A bounded lock poll: flock has no timeout of its own.
-                    time.sleep(_LOCK_POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+                    time.sleep(_LOCAL_POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
             yield
         finally:
             os.close(fd)
@@ -871,13 +870,13 @@ class Host:
         """
         with self.locked():
             path = self._launch_cgroup(h, n)
-        end = time.monotonic() + WATCH_SECONDS
+        end = time.monotonic() + self.settings.systemd_timeout_s
         while path is not None and path.exists():
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return {"changed": False}
-            # Only stat the recorded directory, at the watchdog's cadence.
-            time.sleep(min(remaining, 0.1))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+            # Use the same local filesystem polling cadence as lock acquisition.
+            time.sleep(min(remaining, _LOCAL_POLL_S))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         return {"changed": True}
 
     def stop(self, h: str, linger: bool) -> dict[str, Any]:

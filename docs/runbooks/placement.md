@@ -21,7 +21,8 @@ limits subsequent delays to `settings.stop_check_interval_s` (default 1 second).
 
 After a check sees a live cgroup, main also opens one `watch` request for that launch.
 The peer reads the cgroup path under its lock, releases the lock and checks the directory
-every 100 ms for up to 60 seconds. Its disappearance asks main to check the unit early.
+every 50 ms for up to `systemd_timeout_s` (default 60 seconds). Its disappearance asks
+main to check the unit early.
 The regular checks continue. After a watch expires, the next check can start another.
 If the peer lacks the verb or the connection fails, main keeps polling for this launch.
 A stop or cancel does not wait for the watch to finish.
