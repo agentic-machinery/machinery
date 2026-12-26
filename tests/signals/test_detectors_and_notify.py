@@ -20,11 +20,13 @@ from lu_machinery.signals.detectors.telemetry import (
 )
 from lu_machinery.signals.notify import (
     HEARTBEAT_USER_AGENT,
+    DeliveryReceipt,
     FleetCommsNotifier,
     StandaloneEmailNotifier,
     evaluate_escalation,
     ping_external_heartbeat,
     render_opaque_external_alert,
+    resolve_lane_recipient,
 )
 from lu_machinery.signals.registry import load_registry
 from lu_machinery.signals.types import CaseState, ReadingStatus
@@ -861,3 +863,38 @@ def test_heartbeat_skips_network_request_if_setup_consumes_deadline(
     assert detail == "heartbeat_deadline_exceeded"
     assert opened == 0
 
+
+
+def test_missing_generic_channel_does_not_swallow_or_duplicate_a_monitor_notice(tmp_path: Path) -> None:
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    plane = tmp_path / "plane"
+    notifier = FleetCommsNotifier(plane_root=plane)
+    channel, recipient = resolve_lane_recipient("monitor")
+
+    def send(key: str) -> DeliveryReceipt:
+        return notifier.send(
+            recipient=recipient, channel=channel, body="Page list unavailable",
+            idempotency_key=key, correlation_id="signal:pages",
+        )
+
+    direct = send("first")
+    assert direct.ok and direct.receipt_id
+    assert send("first").receipt_id == direct.receipt_id
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("codex-monitor", "test-reader")
+        assert lease is not None and lease.delivery.message_id == direct.receipt_id
+        body = service.read_delivery_body(
+            lease.delivery.delivery_id, worker_id="test-reader", fence_token=lease.fence_token,
+        )
+        assert body == "Page list unavailable"
+        assert service.acknowledge_delivery(
+            lease.delivery.delivery_id, worker_id="test-reader", fence_token=lease.fence_token,
+        ).state == "acknowledged"
+        assert service.claim_next_delivery("codex-monitor", "test-reader") is None
+        configured = service.create_channel(channel)
+
+    routed = send("second")
+    assert routed.ok and routed.receipt_id
+    with AuthorityService(root=plane) as service:
+        assert service.get_message(routed.receipt_id).channel_id == configured.channel_id

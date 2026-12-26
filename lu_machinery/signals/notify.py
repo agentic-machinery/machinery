@@ -31,7 +31,8 @@ from urllib.parse import urlsplit
 
 from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.config_layer import load_config_data
-from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService
+from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService, AuthorityServiceError
+from lu_machinery.fleet_comms.bottleneck_alerts import ALERT_CHANNEL
 from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.secret_redactor import redact_text
 from lu_machinery.signals.types import OPAQUE_CATEGORIES, SIGNAL_LEVELS, CaseState, SignalSpec, StallLadder
@@ -215,7 +216,7 @@ def resolve_lane_recipient(owner_lane: str) -> tuple[str, str]:
                 if isinstance(lane, dict) and owner_lane in {lane.get("name"), lane.get("epic")}:
                     sender = lane.get("sender")
                     if isinstance(sender, str) and sender.strip():
-                        return "fleet-comms", sender.strip()
+                        return ALERT_CHANNEL, sender.strip()
     except Exception:
         pass
     return "cto", DURABLE_CTO_RECIPIENT
@@ -433,10 +434,19 @@ class FleetCommsNotifier:
         try:
             root = self._plane_root if self._plane_root is not None else default_plane_root()
             with AuthorityService(root=root) as service:
+                # A lane has an explicit recipient even on planes without the generic channel.
+                destination: str | None = channel
+                if channel == ALERT_CHANNEL:
+                    try:
+                        service.get_channel(channel)
+                    except AuthorityServiceError as exc:
+                        if str(exc) != "channel_not_found":
+                            raise
+                        destination = None
                 res = service.publish_message(
                     sender=self._sender,
                     body=body,
-                    channel=channel,
+                    channel=destination,
                     recipients=(recipient,),
                     kind="system",
                     correlation_id=correlation_id,
@@ -446,7 +456,7 @@ class FleetCommsNotifier:
             msg_id = str(res.message_id or "")
             return DeliveryReceipt(
                 ok=bool(msg_id),
-                channel=f"fleet-comms:{channel}",
+                channel=f"fleet-comms:{destination or 'direct'}",
                 recipient=recipient,
                 receipt_id=msg_id or None,
                 error=None if msg_id else "missing_message_id",
