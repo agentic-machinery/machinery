@@ -19,6 +19,7 @@ TEXT = "site/src/data/bio/entries/example/entry.json"
 RECEIPT = "site/src/data/source-checks/bio/example.json"
 TUTOR = b"private tutor sample"
 WORKFLOW = "a" * 64
+REAL_LAUNCH = runner.Runner.launch
 SOURCE = "two independent checkers from different companies, then the repair editor"
 
 
@@ -334,3 +335,31 @@ def test_withdrawal_during_launch_preparation_never_reaches_the_starter(timer, m
     monkeypatch.setattr(runner, "_save", withdraw)
     timer.tick()
     assert not timer.starts and timer.runs()[0]["state"] == "stopped"
+
+
+def test_opened_pr_does_not_override_a_different_delivery_commit(timer):
+    timer.order()
+    timer.tick()
+    timer.finish()
+    file = timer.task_file(timer.starts[0][0])
+    task = json.loads(file.read_text())
+    file.write_text(json.dumps({**task, "prs": [45]}))
+    timer.pages[PAGE]["steps"][1]["proof"].update(commit="a" * 40, pr_number=45)
+    timer.tick()
+    assert [key for _, key in timer.starts] == ["source_check", "source_check"]
+
+
+def test_starter_timeout_preserves_the_claim_without_resending(timer, monkeypatch):
+    import sys
+
+    monkeypatch.setenv("LU_PYTHON", sys.executable)
+    starter = timer.batch / "cto" / "start-task.py"
+    starter.parent.mkdir(parents=True, exist_ok=True)
+    starter.write_text("raise SystemExit(124)")
+    monkeypatch.setattr(runner.Runner, "launch", REAL_LAUNCH)
+    timer.order()
+    with pytest.raises(RuntimeError, match="timed out"):
+        timer.tick()
+    timer.tick()
+    run, = timer.runs()
+    assert run["state"] == "running" and len(run["attempts"]) == 1

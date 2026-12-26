@@ -23,8 +23,10 @@ from lu_machinery.api import page_history as history
 from lu_machinery.api import page_life as life
 from lu_machinery.api.monitor_context import MonitorContext, production_context
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import project_interpreter
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
+from lu_machinery.orchestration.process_identity import run_command
 from lu_machinery.review.second_seat import concrete_family
 from lu_machinery.telemetry import emit
 
@@ -137,9 +139,11 @@ def _proven(step: Row, attempt: Row, task: Row) -> bool:
         checkers = {concrete_family(m, what="checker") for m in proof["completed_checkers"]}
         if len(checkers) < max(2, proof["required_checkers"]):
             return False
-    return bool(proof.get("commit") and (
-        proof["commit"] == task.get("delivery_merge_sha") or proof.get("pr_number") in history.task_prs(task)
-    ))
+    if not _COMMIT.fullmatch(proof.get("commit") or ""):
+        return False
+    if task.get("delivery_merge_sha"):
+        return bool(proof["commit"] == task["delivery_merge_sha"])
+    return proof.get("pr_number") in history.task_prs(task)
 
 
 def _orders(ctx: MonitorContext) -> list[Row]:
@@ -404,10 +408,12 @@ class Runner:
             _stop(run, outcome)
 
     def cancel(self, task_id: str, nonce: str) -> None:
-        subprocess.run(
-            [os.environ["LU_PYTHON"], "-I", "-m", "lu_machinery.dispatch", "cancel", task_id, "--run-nonce", nonce],
-            check=True, capture_output=True, timeout=60,
+        result = run_command(
+            [str(project_interpreter()), "-I", "-m", "lu_machinery.dispatch", "cancel", task_id, "--run-nonce", nonce],
+            cwd=self.batch, timeout_s=60,
         )
+        if result.returncode:
+            raise RuntimeError("The dispatcher could not confirm cancellation")
 
     def launch(self, task_id: str, page: Row, step: Row) -> str:
         """Only fixed coordinator arguments and checked-in workflow data enter the starter."""
@@ -423,7 +429,7 @@ class Runner:
             return "The planned prompt is unavailable"
         label = f"{kind}/{slug}"
         public = f"{_KINDS[kind]}/{slug}"
-        args = [os.environ["LU_PYTHON"], "-I", str(starter), "--task", task_id, "--repo", "public",
+        args = [str(project_interpreter()), "-I", str(starter), "--task", task_id, "--repo", "public",
                 "--family", family, "--ukrainian"]
         extra = ["--page", label]
         if prompt.get("private"):
@@ -460,9 +466,11 @@ class Runner:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         filename = f"{task_id}.md"
         history.replace_file(directory, filename, brief.encode())
-        result = subprocess.run([*args, "--brief", str(directory / filename), "--", *extra],
-                                capture_output=True, timeout=120)
-        if result.returncode == 3 and result.stdout.startswith(b"HOLD:"):
+        result = run_command([*args, "--brief", str(directory / filename), "--", *extra],
+                             cwd=self.batch, timeout_s=120)
+        if result.returncode == 124:
+            raise RuntimeError("Launch timed out, awaiting reconciliation")
+        if result.returncode == 3 and result.stdout.startswith("HOLD:"):
             return "hold"
         if result.returncode and _task(self.batch, task_id) is None:
             return "The starter did not confirm dispatch"
