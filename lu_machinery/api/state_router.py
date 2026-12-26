@@ -3494,7 +3494,7 @@ _ROUTING_FLAGS = frozenset({
     "uncovered", "available", "exhausted", "verified", "blocked", "observed", "forbidden",
     "allowlist_applies", "raw_deficit", "model_allowed", "snapshot_stale", "window_exhausted", "credit_relief",
     "model_permission", "pace_visible", "is_free_tier", "local_only", "is_available", "conserve", "spend_allowed",
-    "spend_down", "full_speed",
+    "spend_down", "credit_used_up", "full_speed",
     # What the dispatcher decides by: an account kept for reviews, and one with another of its kind to fall back on.
     "reserved_for_reviews", "has_fallback",
 })

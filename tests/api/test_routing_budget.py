@@ -2235,9 +2235,9 @@ def test_spend_down_config_validation_and_default_false(tmp_path) -> None:
 
 def test_spend_down_pool_uses_credit_headroom_skips_pace_cap_and_conserve_while_non_spend_down_keeps_caps() -> None:
     """Defect class (#3009): a spend_down pool stays weekly-pace-capped (extra_workers=0, runs_out_before_reset,
-    weekly_used_up) or closed by conserve, or enabling spend_down removes pace/conserve caps on non-spend_down pools.
+    weekly_used_up) or closed by conserve, or depleted credits block the remaining week or bypass its caps.
     """
-    from lu_machinery.dispatcher import pool_pace
+    from lu_machinery.dispatcher import allowance_pacing, pool_pace
 
     now = datetime(2026, 12, 19, 7, 15, tzinfo=UTC)
     read_at = (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
@@ -2330,13 +2330,35 @@ def test_spend_down_pool_uses_credit_headroom_skips_pace_cap_and_conserve_while_
     )
     assert credit_lane.plan_closed({"pool_pace": conserved["codex:b"]}) is True
 
-    # 4. Fail-closed on exhausted (0), unreadable, missing, or stale credits for spend_down=True.
-    exhausted = subscriptions.pool_status(
-        _row("Codex a", used=70.0, credits={"status": "ok", "balance": 0.0, "unit": "credits"}),
-        pool="codex:a", plans={}, now=now, model=shipped["subscription_pools"]["codex:a"],
-    )
+    # 4. Empty credits must not block a measured week or bypass either window.
+    pool = "codex:a"
+    week = {"usedPercent": 70, "resetsAt": reset_at, "windowMinutes": 10080}
+    entry = {"read_at": read_at, "usage": {"usage": {"secondary": week}, "credits": {"remaining": 0}}}
+    account = subscriptions._cache_account(entry, now, provider="codex")
+    account["account"] = "Codex a"
+    account["session"] = subscriptions._window("Session", 10, (now + timedelta(hours=2)).isoformat(), 300, now)
+    snap["providers"][0]["accounts"] = [account]
+    states = subscriptions.pool_statuses(snap, plans={}, now=now, config=shipped)
+    pools = state_router._pool_view({"pools": states, "subscriptions": snap}, {}, now=now)
+    budget = state_router._public_routing_budget({"generated_at": now.isoformat(), "pools": pools})
+    windows = allowance_pacing.windows(pool, budget, now.timestamp(), shipped, priority=True)
+    assert [(w.name, w.remaining) for w in windows] == [("weekly", 30), ("five_hour", 90)]
+    assert budget["pools"][pool]["extra_workers"] == 0  # ahead of weekly pace
+    # A missing marker (old snapshot) cannot authorize a mode mismatch.
+    del budget["pools"][pool]["credit_used_up"]
+    with pytest.raises(ValueError, match="policy_mismatch"):
+        allowance_pacing.windows(pool, budget, now.timestamp(), shipped, priority=True)
+
+    week["usedPercent"] = 100
+    exhausted = subscriptions.pool_status(subscriptions._cache_account(entry, now, provider="codex"),
+                                          pool=pool, plans={}, now=now, model=shipped["subscription_pools"][pool])
     assert (exhausted["status"], exhausted["pace_reason"], exhausted["spend_allowed"]) == ("near_cap", "credit_used_up", False)
     assert state_router._extra_workers(exhausted) == 0
+
+    entry["usage"]["credits"]["remaining"] = 0.01
+    funded = subscriptions.pool_status(subscriptions._cache_account(entry, now, provider="codex"),
+                                       pool=pool, plans={}, now=now, model=shipped["subscription_pools"][pool])
+    assert (funded["spend_down"], funded["credit_balance"], funded["spend_allowed"]) == (True, 0.01, True)
 
     for bad_credits, r_status in (
         ({"status": "unknown", "reason": "balance_not_read"}, "fresh"),
