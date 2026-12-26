@@ -33,9 +33,9 @@ def _nonfinite(_: str) -> None:
     raise Invalid("invalid number")
 
 
-def decode(raw: bytes | str) -> Any:
+def decode(raw: bytes | str, *, max_depth: int) -> Any:
     try:
-        return json_depth.loads(raw, max_depth=32, object_pairs_hook=_unique, parse_constant=_nonfinite)
+        return json_depth.loads(raw, max_depth=max_depth, object_pairs_hook=_unique, parse_constant=_nonfinite)
     except Invalid:
         raise
     except (ValueError, RecursionError) as exc:
@@ -62,13 +62,13 @@ def directories(page: str) -> list[str]:
     return [f"site/src/data/{folder}/{slug}"]
 
 
-def local_inputs(root: Path, page: str) -> Iterable[str]:
+def local_inputs(root: Path, page: str, *, timeout: float) -> Iterable[str]:
     """Use the checkout's files, including untracked edits but excluding ignored scratch."""
     folders = directories(page)
     if (root / ".git").exists():
         data = subprocess.check_output(
             ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *folders],
-            cwd=root, env=sanitized_git_env(), timeout=10, stderr=subprocess.DEVNULL,
+            cwd=root, env=sanitized_git_env(), timeout=timeout, stderr=subprocess.DEVNULL,
         )
         files = [root / name.decode() for name in data.split(b"\0") if name]
     else:
@@ -92,10 +92,10 @@ def fingerprint(page: str, paths: Iterable[str], read: Callable[[str], bytes | N
     return hashlib.sha256(json.dumps([page, hashes], separators=(",", ":")).encode()).hexdigest()
 
 
-def versions(page: str, raw: bytes | None, current_digest: Callable[[], str]) -> dict[str, Any]:
+def versions(page: str, raw: bytes | None, current_digest: Callable[[], str], *, max_depth: int) -> dict[str, Any]:
     if raw is None:
         raise Invalid("missing version index")
-    data = decode(raw)
+    data = decode(raw, max_depth=max_depth)
     if not isinstance(data, dict) or set(data) != {"schema", "page", "selected", "kept"}:
         raise Invalid("unknown or missing version fields")
     if data["schema"] != "page-versions.v1" or data["page"] != page or not isinstance(data["kept"], list):
@@ -129,5 +129,6 @@ def versions(page: str, raw: bytes | None, current_digest: Callable[[], str]) ->
     return {"selected": data["selected"], "kept": data["kept"]}
 
 
-def local_versions(root: Path, page: str, raw: bytes | None) -> dict[str, Any]:
-    return versions(page, raw, lambda: fingerprint(page, local_inputs(root, page), lambda p: (root / p).read_bytes()))
+def local_versions(root: Path, page: str, raw: bytes | None, *, timeout: float, max_depth: int) -> dict[str, Any]:
+    paths = local_inputs(root, page, timeout=timeout)
+    return versions(page, raw, lambda: fingerprint(page, paths, lambda p: (root / p).read_bytes()), max_depth=max_depth)

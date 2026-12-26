@@ -565,25 +565,39 @@ def commit_inputs(page, head, get):
                     raise page_state.Invalid("linked page input")
                 yield name.decode()
         return
-    listing = get(f"git/trees/{head}?recursive=1")
-    if not listing or listing.get("truncated") is not False:
-        raise OSError("incomplete page tree")
-    for item in listing["tree"]:
-        path = item["path"]
-        if any(path == folder or path.startswith(folder + "/") for folder in folders):
-            if item["type"] == "tree":
-                continue
-            if item["type"] != "blob" or item["mode"] not in ("100644", "100755"):
-                raise page_state.Invalid("linked page input")
-            yield path
+
+    def entries(ref):
+        listing = get(f"git/trees/{ref}")
+        if not listing or listing.get("truncated") is not False:
+            raise OSError("incomplete page tree")
+        return listing["tree"]
+
+    for folder in folders:
+        ref = head
+        for part in folder.split("/"):
+            entry = next((e for e in entries(ref) if e["path"] == part), None)
+            if entry is None:
+                break  # optional recordings directory
+            if entry["type"] != "tree" or not SHA.fullmatch(entry["sha"]):
+                raise page_state.Invalid("linked page directory")
+            ref = entry["sha"]
+        else:
+            for item in entries(f"{ref}?recursive=1"):
+                if item["type"] == "tree":
+                    continue
+                if item["type"] != "blob" or item["mode"] not in ("100644", "100755"):
+                    raise page_state.Invalid("linked page input")
+                yield f"{folder}/{item['path']}"
 
 
 def version(page, read, get, head):
     raw = read.raw(f"site/page-versions/{page}/index.json")
     if head:
-        edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw))
+        edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw),
+                                      max_depth=page_life._MAX_JSON_DEPTH)
     else:
-        edition = page_state.local_versions(product_root(), page, raw)
+        edition = page_state.local_versions(product_root(), page, raw, timeout=page_life._GIT_TIMEOUT_S,
+                                            max_depth=page_life._MAX_JSON_DEPTH)
     return Step(page, "version", 0, edition["selected"]["version"])
 
 
@@ -663,11 +677,11 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
         yield Step(page, step, 2, "cannot read evidence")
 
 
-def changed(files):
-    return changed_paths(
+def changed(files, metadata=None):
+    return changed_paths((
         path for f in files for path in (f["filename"], f.get("previous_filename"))
         if path and (path.startswith("site/page-versions/") or (path == f["filename"] and f["status"] != "removed"))
-    )
+    ), metadata)
 
 
 def recorded(files):
@@ -677,8 +691,8 @@ def recorded(files):
     return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
 
 
-def changed_paths(paths):
-    pages = set()
+def changed_paths(paths, metadata=None):
+    pages, indexes = set(), set()
     for path in paths:
         for pattern, replacement in (
             (r"site/page-versions/([^/]+/[^/]+)/index\.json", r"\1"),
@@ -693,8 +707,10 @@ def changed_paths(paths):
                 page = match.expand(replacement)
                 if not page_life.parse_page_ref(page):
                     raise ValueError
-                pages.add(page)
-    return sorted(pages)
+                (indexes if path.startswith("site/page-versions/") else pages).add(page)
+    if metadata is not None:
+        metadata.update(indexes - pages)
+    return sorted(pages | indexes)
 
 
 def github(reader, cwd, env):
@@ -737,7 +753,7 @@ class Reader:
 
     def __call__(self, path):
         data = self.raw(path)
-        return None if data is None else page_state.decode(data)
+        return None if data is None else page_state.decode(data, max_depth=page_life._MAX_JSON_DEPTH)
 
 
 def contents(get, commit):
@@ -772,24 +788,37 @@ def public_reader(get):
     return Reader(fetch)
 
 
-def target(get, head, pages, pr=None, public=None):
+def target(get, head, pages, pr=None, public=None, metadata=()):
     read = contents(get, head)
     base = public if public is not None else public_reader(get)
     for page in pages:
         if hidden(page, read):
             yield Step(page, HIDDEN, 0, "")
-        else:
-            yield from prove(page, read, get, pr, head, base)
+            continue
+        if page in metadata and page_state.VERSIONED.fullmatch(page):
+            kind, slug = page.split("/")
+            source = SWITCH.get(kind, "site/src/data/a1/lessons/{}/lesson.ts").format(slug)
+            if read.raw(source) is None and read.raw(f"site/page-versions/{page}/index.json") is None:
+                continue  # page deleted or renamed together with its index
+            try:
+                row = version(page, read, get, head)
+            except page_state.Invalid as exc:
+                yield Step(page, "version", 1, str(exc))
+                continue
+            if row.reason == "0.9":
+                yield row
+                continue
+        yield from prove(page, read, get, pr, head, base)
 
 
-def comparison(get, base, head):
+def comparison(get, base, head, metadata=None):
     if not SHA.fullmatch(base) or not SHA.fullmatch(head):
         raise ValueError
     diff = get(f"compare/{base}...{head}?per_page=1")
     if diff["status"] not in ("ahead", "identical") or not isinstance(diff["files"], list):
         raise ValueError
     # GitHub truncates the file list at 300.
-    return changed_paths(local_changes(base, head)) if len(diff["files"]) >= 300 else changed(diff["files"])
+    return changed_paths(local_changes(base, head), metadata) if len(diff["files"]) >= 300 else changed(diff["files"], metadata)
 
 
 def local_changes(base, head):
@@ -818,8 +847,11 @@ def publication(reader, cwd, env):
         head = get("commits/main")["sha"]
         base_sha = deployment(get)
         public = contents(get, base_sha)
-        for page in comparison(get, base_sha, head):
-            rows = list(target(get, head, [page], public=public))
+        metadata = set()
+        for page in comparison(get, base_sha, head, metadata):
+            rows = list(target(get, head, [page], public=public, metadata=metadata))
+            if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
+                continue  # metadata alone cannot create a publication receipt
             if rows[0].step == HIDDEN:
                 print(rows[0], file=sys.stderr)
                 continue
@@ -883,7 +915,10 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
             if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
                 raise ValueError
-            rows = list(target(get, head, sorted({*changed(files), *recorded(files)}), (args.pr, head)))
+            metadata = set()
+            records = recorded(files)
+            pages = sorted({*changed(files, metadata), *records})
+            rows = list(target(get, head, pages, (args.pr, head), metadata=metadata - records))
         for row in rows:
             print(row)
         return max((row.code for row in rows), default=0)

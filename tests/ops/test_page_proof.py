@@ -116,7 +116,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(proof, "github", lambda *_: api.get)
     write(tmp_path / PATH, {"title": "Lesson"})
     add_version(tmp_path, PAGE, PATH)
-    api[f"git/trees/{HEAD}?recursive=1"] = {"truncated": False, "tree": [{"path": PATH, "type": "blob", "mode": "100644"}]}
+    tree_api(api, PATH)
     for path in (PATH, f"site/page-versions/{PAGE}/index.json"):
         api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode((tmp_path / path).read_bytes()).decode()}
     return tmp_path, record, api
@@ -1067,3 +1067,38 @@ def test_removed_version_alone_cannot_bypass_publication(site):
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
         "status": "ahead", "files": [{"filename": f"site/page-versions/{PAGE}/index.json", "status": "removed"}]}
     assert PAGE in (proof.publication(None, None, None) or "")
+
+
+def test_index_only_does_not_make_an_unchanged_public_story_owe_new_readings(site, publish):
+    """Metadata for a 0.9 story should need a valid edition, while changed text still owes all readings."""
+    _, _, api = site
+    index = f"site/page-versions/{PERSON}/index.json"
+    story = '{"published":true}'
+    digest = sha(json.dumps([PERSON, {LIFE: sha(story)}], separators=(",", ":")))
+    edition = dict(version="0.9", date="2026-12-25", sha256=digest, change="First number.")
+    record = dict(schema="page-versions.v1", page=PERSON, kept=[], selected=edition)
+    tree_api(api, LIFE)
+    texts = {LIFE: story, index: json.dumps(record)}
+    assert publish(texts, [index]) is None
+    assert "teacher_read" in publish(texts, [index, LIFE])
+    edition["sha256"] = "0" * 64
+    assert "version" in publish({index: json.dumps(record)}, [index])
+
+
+def test_remote_version_uses_only_the_page_tree_when_the_full_repository_is_truncated(site):
+    """A complete page tree still proves its edition in a repository with a truncated recursive listing."""
+    _, _, api = site
+    api[f"git/trees/{HEAD}?recursive=1"] = {"truncated": True, "tree": []}
+    tree_api(api, PATH)
+    assert proof.version(PAGE, proof.contents(api.get, HEAD), api.get, HEAD).code == 0
+
+
+def tree_api(api, path):
+    ref = HEAD
+    parts = path.split("/")
+    for part in parts[:-1]:
+        child = sha(f"{ref}/{part}")[:40]
+        api[f"git/trees/{ref}"] = {"truncated": False, "tree": [{"path": part, "sha": child, "type": "tree"}]}
+        ref = child
+    api[f"git/trees/{ref}?recursive=1"] = {
+        "truncated": False, "tree": [{"path": parts[-1], "type": "blob", "mode": "100644"}]}
