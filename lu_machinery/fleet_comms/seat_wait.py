@@ -35,6 +35,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -65,6 +66,7 @@ from lu_machinery.fleet_comms.authority import (
     pending_delivery_snapshot,
 )
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root, validate_plane_root
+from lu_machinery.hygiene.tmp_sweep import _StoreWatch
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.dispatch_admission import (
@@ -872,7 +874,46 @@ class _WorkerWatcher:
         self._watched: set[tuple[str, str]] = set()
         self._settled_fingerprints: dict[str, tuple[int, int, int]] = {}
         self._state_identity: tuple[int, ...] | None = None
+        self._watch: _StoreWatch | None = None
+        self._full_scan_due: float | None = None
+        self._active_files: dict[str, tuple[int, int, int]] = {}
         self._initialize()
+        # Start before the first poll, which always scans (startup can leave
+        # unreported terminal workers). Without events use the normal scan.
+        with contextlib.suppress(AttributeError, OSError):
+            self._watch = _StoreWatch(tasks_dir)
+            self._close_watch = weakref.finalize(self, self._watch.close)
+
+    def _stop_watch(self) -> None:
+        if self._watch is not None:
+            self._watch = None
+            self._close_watch()
+
+    def _changed_files(self) -> set[str] | None:
+        """Return names to recheck, or None when a full pass is needed."""
+        # A directory timestamp alone misses in-place updates. Drain events
+        # BEFORE scanning so writes during the scan invalidate the next tick.
+        if self._watch is None:
+            return None
+        try:
+            changed = self._watch.poll()
+            st = self._tasks_dir.stat()
+            if changed is None or self._watch.identity != (st.st_dev, st.st_ino):
+                self._stop_watch()
+                return None
+            if self._full_scan_due is None or monotonic() >= self._full_scan_due:
+                return None
+            if not changed:
+                if self._scanned_dir != (st.st_mtime_ns, st.st_ctime_ns):
+                    return None
+                for name, fp in self._active_files.items():
+                    info = (self._tasks_dir / name).stat()
+                    if fp != (info.st_ino, info.st_mtime_ns, info.st_size):
+                        return None
+            return changed
+        except OSError:
+            self._stop_watch()
+            return None
 
     @contextlib.contextmanager
     def _state_lock(self) -> Iterator[None]:
@@ -895,6 +936,7 @@ class _WorkerWatcher:
         watched_task_ids: set[str],
         reported_set: set[tuple[str, str]],
         known_settled: Mapping[str, tuple[int, int, int]],
+        changed_files: set[str] | None = None,
     ) -> tuple[list[tuple[str, tuple[int, int, int], dict[str, Any]]], dict[str, tuple[int, int, int]], set[str]]:
         """Scan hot records without holding the watcher state lock."""
         try:
@@ -915,6 +957,14 @@ class _WorkerWatcher:
                     name = entry.name
                     if not name.endswith(".json") or name.endswith(task_record_store._DISPATCHER_SIDECAR_SUFFIXES):
                         continue
+                    # Inode alone misses in-place writes and rapid inode reuse.
+                    # Only reuse a validated hint if no event named this file.
+                    if changed_files is not None and name not in changed_files:
+                        known = known_settled.get(name)
+                        if known is not None and known[0] == entry.inode() and name[:-5] not in watched_task_ids:
+                            next_settled[name] = known
+                            present_files.add(name)
+                            continue
                     try:
                         lst = entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
@@ -922,6 +972,7 @@ class _WorkerWatcher:
                     except OSError as exc:
                         raise WorkerWatcherError("task_store_io_error") from exc
                     if stat.S_ISLNK(lst.st_mode):
+                        self._stop_watch()  # Target writes can originate outside this directory.
                         try:
                             st = os.stat(entry.path)
                         except FileNotFoundError as exc:
@@ -933,6 +984,8 @@ class _WorkerWatcher:
                         st = lst
                     if not stat.S_ISREG(st.st_mode):
                         raise WorkerWatcherError("task_record_corrupt")
+                    if st.st_nlink != 1:
+                        self._stop_watch()
                     present_files.add(name)
                     fp = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
                     stem = name[:-5]
@@ -954,6 +1007,7 @@ class _WorkerWatcher:
             raise WorkerWatcherError("task_store_missing") from exc
         except OSError as exc:
             raise WorkerWatcherError("task_store_io_error") from exc
+        self._scanned_dir = (dir_stat.st_mtime_ns, dir_stat.st_ctime_ns)
         return seat_records, next_settled, present_files
 
     @staticmethod
@@ -1030,9 +1084,9 @@ class _WorkerWatcher:
         self._state_identity = identity
         return True
 
-    def _save_persisted(self, hot_keys: set[tuple[str, str]], present_files: set[str]) -> None:
-        # A failed write must never make an uncommitted report suppress a retry.
-        self._state_identity = None
+    def _save_persisted(
+        self, hot_keys: set[tuple[str, str]], present_files: set[str], *, history_only: bool = False
+    ) -> None:
         # Keep every reported entry still present in hot tasks plus the most recent historical entries.
         in_hot = [
             pair for pair in self._reported if pair in hot_keys or f"{pair[0]}.json" in present_files
@@ -1040,7 +1094,12 @@ class _WorkerWatcher:
         historical = [
             pair for pair in self._reported if pair not in hot_keys and f"{pair[0]}.json" not in present_files
         ][-_MAX_REPORTED_HISTORY:]
-        self._reported = list(dict.fromkeys([*historical, *in_hot]))
+        reported = list(dict.fromkeys([*historical, *in_hot]))
+        if history_only and reported == self._reported:
+            return
+        # A failed write must never make an uncommitted report suppress a retry.
+        self._state_identity = None
+        self._reported = reported
         self._reported_set = set(self._reported)
         pruned_fps = {name: fp for name, fp in self._settled_fingerprints.items() if name in present_files}
         self._settled_fingerprints = pruned_fps
@@ -1055,7 +1114,8 @@ class _WorkerWatcher:
             tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
             tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(tmp_path, self._state_path)
-            self._state_identity = self._state_file_identity()
+            with contextlib.suppress(OSError):
+                self._state_identity = self._state_file_identity()
         except OSError as exc:
             raise WorkerWatcherError("watcher_state_io_error") from exc
 
@@ -1145,17 +1205,29 @@ class _WorkerWatcher:
 
     def poll_ended(self) -> list[dict[str, str]]:
         """Discover new active workers and return unreported terminal workers, persisting reported ones."""
+        changed_files = self._changed_files()
+        # Once events are consumed, even a lock timeout must force a fresh pass.
+        deadline = self._full_scan_due
+        self._full_scan_due = None
         with self._state_lock():
+            previous = self._state_identity
             self._load_persisted()
+            snapshot = self._state_identity
+            if snapshot is None or snapshot != previous:
+                changed_files = None
+            if changed_files is not None and not changed_files:
+                self._full_scan_due = deadline
+                return []
             watched_snapshot = set(self._watched)
             reported_snapshot = set(self._reported_set)
-            settled_snapshot = dict(self._settled_fingerprints)
+            settled_snapshot = self._settled_fingerprints
 
         watched_ids = {task_id for task_id, _ in watched_snapshot}
         seat_records, next_settled, present_files = self._scan_hot(
             watched_task_ids=watched_ids,
             reported_set=reported_snapshot,
             known_settled=settled_snapshot,
+            changed_files=changed_files,
         )
 
         hot_by_key: dict[tuple[str, str], tuple[str, tuple[int, int, int], dict[str, Any]]] = {}
@@ -1172,6 +1244,9 @@ class _WorkerWatcher:
 
         with self._state_lock():
             existed = self._load_persisted()
+            # A peer can add watched keys during the scan. An archived run
+            # can also advance without producing any hot-directory event.
+            can_reuse = self._state_identity == snapshot and not disappeared_statuses
             ended: dict[tuple[str, str], str] = {}
             changed = not existed
             for key, (name, fp, rec) in hot_by_key.items():
@@ -1195,11 +1270,15 @@ class _WorkerWatcher:
                         self._reported.append(key)
                         self._reported_set.add(key)
                 changed = True
-            # Fingerprints are hints. A restart validates stale entries against the
-            # store. Flush them with the next durable watched/reported change.
+            # A restart validates stale fingerprints. Only the order and
+            # eviction of historical reports can make a cache change durable.
+            check_history = bool(self._reported) and next_settled != self._settled_fingerprints
             self._settled_fingerprints = next_settled
-            if changed:
-                self._save_persisted(set(hot_by_key), present_files)
+            if changed or check_history:
+                self._save_persisted(set(hot_by_key), present_files, history_only=not changed)
+            if can_reuse:
+                self._active_files = {name: fp for key, (name, fp, _) in hot_by_key.items() if key in self._watched}
+                self._full_scan_due = monotonic() + 60.0 if changed_files is None else deadline
             return [
                 {"task_id": task_id, "run_nonce": run_nonce, "status": status}
                 for (task_id, run_nonce), status in sorted(ended.items())

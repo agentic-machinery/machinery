@@ -1396,7 +1396,8 @@ def test_sre_timers_routine_reports_filed_while_alerts_wake(
 
 
 def test_watcher_does_not_reread_unchanged_state_or_replay_peer_reports(
-    isolated_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plane, tasks, _ = isolated_env
     state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
@@ -1427,7 +1428,8 @@ def test_watcher_does_not_reread_unchanged_state_or_replay_peer_reports(
 
 
 def test_watcher_does_not_rewrite_state_for_foreign_progress_but_saves_worker_end(
-    isolated_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plane, tasks, _ = isolated_env
     state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
@@ -1451,6 +1453,65 @@ def test_watcher_does_not_rewrite_state_for_foreign_progress_but_saves_worker_en
     assert watcher.poll_ended() == [{"task_id": "worker", "run_nonce": "a" * 32, "status": "done"}]
     assert writes == 1
     assert seat_wait._WorkerWatcher(tasks, state_path=state).poll_ended() == []
+
+
+def test_quiet_watcher_skips_record_stats_but_not_in_place_relaunch_or_damage(
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plane, tasks, _ = isolated_env
+    state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
+    _write_task(tasks, "running")
+    settled = _write_task(tasks, "old", status="done")
+    watcher = seat_wait._WorkerWatcher(tasks, state_path=state)
+    assert watcher.poll_ended() == []
+    stats: list[str] = []
+    entry_stat = os.DirEntry.stat
+
+    def count_stat(entry: os.DirEntry[str], *, follow_symlinks: bool = True) -> os.stat_result:
+        stats.append(entry.name)
+        return entry_stat(entry, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os.DirEntry, "stat", count_stat)
+    assert watcher.poll_ended() == []
+    assert not stats
+    _write_task(tasks, "foreign", initiator="devops")
+    assert watcher.poll_ended() == []
+    assert sorted(stats) == ["foreign.json", "running.json"]
+    stats.clear()
+    started = seat_wait.monotonic()
+    monkeypatch.setattr(seat_wait, "monotonic", lambda: started + 61)
+    assert watcher.poll_ended() == []
+    assert sorted(stats) == ["foreign.json", "old.json", "running.json"]
+    stats.clear()
+    _write_task(tasks, "old", status="failed", run_nonce="b" * 32)
+    assert watcher.poll_ended() == [{"task_id": "old", "run_nonce": "b" * 32, "status": "failed"}]
+    assert "old.json" in stats
+    assert watcher.poll_ended() == []
+    settled.write_text("{", encoding="utf-8")
+    with pytest.raises(seat_wait.WorkerWatcherError, match="task_record_corrupt"):
+        watcher.poll_ended()
+    with pytest.raises(seat_wait.WorkerWatcherError, match="task_record_corrupt"):
+        watcher.poll_ended()
+
+
+def test_fingerprint_only_updates_do_not_lose_report_history_eviction(
+    isolated_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plane, tasks, _ = isolated_env
+    state = seat_wait._worker_state_path(plane, "claude-cto", tasks)
+    monkeypatch.setattr(seat_wait, "_MAX_REPORTED_HISTORY", 1)
+    watcher = seat_wait._WorkerWatcher(tasks, state_path=state)
+    first = _write_task(tasks, "first", status="done")
+    second = _write_task(tasks, "second", status="done")
+    assert len(watcher.poll_ended()) == 2
+    second.unlink()
+    assert watcher.poll_ended() == []
+    first.unlink()
+    assert watcher.poll_ended() == []
+    _write_task(tasks, "second", status="done")
+    assert watcher.poll_ended() == [{"task_id": "second", "run_nonce": "a" * 32, "status": "done"}]
 
 
 def test_worker_watcher_lock_free_scan_fingerprint_cache_and_typed_error_controls(
