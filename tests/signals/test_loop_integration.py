@@ -245,10 +245,19 @@ def test_hysteresis_propose_idempotency_unknown_stays_open_and_verified_resolve(
         assert "resolved" in events
 
 
-def test_stale_monitor_success_cannot_resolve_outage_until_fresh_check(
+@pytest.mark.parametrize(
+    ("age", "reason"),
+    [
+        pytest.param(timedelta(minutes=18), "monitor_health_stale", id="stale-replay"),
+        pytest.param(None, "monitor_health_checked_at_invalid", id="null-timestamp"),
+    ],
+)
+def test_untrusted_monitor_success_cannot_resolve_outage_until_fresh_check(
     signals_pg: dict[str, str],  # noqa: F811
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    age: timedelta | None,
+    reason: str,
 ) -> None:
     reg = _slice1_registry("monitor-api-unhealthy")
     connect = _conn_factory(signals_pg["service_dsn"])
@@ -277,19 +286,19 @@ def test_stale_monitor_success_cannot_resolve_outage_until_fresh_check(
     old = (now - timedelta(hours=1)).isoformat()
     assert tick("degraded", old).cases_opened == 0
     assert tick("degraded", old).cases_opened == 1
-    replay = tick("ok", (now - timedelta(minutes=18)).isoformat())
+    replay = tick("ok", (now - age).isoformat() if age is not None else None)
     assert replay.cases_resolved == 0
     assert replay.unknown_sources == 1
     with connect() as conn:
         case = active_case_for_subject(conn, signal_id="monitor-api-unhealthy", subject="monitor-api")
         assert case is not None and case.status == "open"
         rows = fetch_action_rows(conn, signal_id="monitor-api-unhealthy")
-        assert rows[-1]["metadata"]["unknown_reason"] == "monitor_health_stale"
+        assert rows[-1]["metadata"]["unknown_reason"] == reason
 
-    for invalid in (None, "bad", "2026-12-20T20:06:00"):
+    for invalid in ("bad", "2026-12-20T20:06:00"):
         assert tick("ok", invalid).unknown_sources == 1
-    for age in (121, -301):
-        checked = now - timedelta(seconds=age)
+    for age_s in (121, -301):
+        checked = now - timedelta(seconds=age_s)
         assert tick("ok", checked.isoformat()).unknown_sources == 1
 
     # The registered 120-second limit includes its endpoint.

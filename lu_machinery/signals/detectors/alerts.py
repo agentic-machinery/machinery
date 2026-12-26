@@ -21,6 +21,12 @@ from lu_machinery.signals.detectors.telemetry import (
 from lu_machinery.signals.types import DetectorOutput, ReadingStatus, SignalReading, SignalSpec
 
 
+def _is_stale(spec: SignalSpec, *, now: datetime, observed_at: datetime) -> bool:
+    max_age_s = spec.freshness.max_age_s if spec.freshness is not None else 120
+    age_s = (now - observed_at).total_seconds()
+    return age_s > max_age_s or age_s < -300.0
+
+
 def _read_ops_alerts(
     spec: SignalSpec,
     *,
@@ -31,7 +37,6 @@ def _read_ops_alerts(
 ) -> tuple[list[Mapping[str, Any]] | None, datetime | None, str | None]:
     base = (monitor_base_url or os.environ.get(MONITOR_BASE_URL_ENV) or DEFAULT_MONITOR_BASE_URL).rstrip("/")
     fetch = fetcher or default_json_fetcher
-    max_age_s = spec.freshness.max_age_s if spec.freshness is not None else 120
     try:
         payload = fetch(f"{base}/api/ops/v1/alerts", timeout_s)
     except (OSError, http.client.HTTPException, urllib.error.URLError, ValueError):
@@ -44,8 +49,7 @@ def _read_ops_alerts(
     observed_at = _parse_iso_utc(payload.get("observed_at"))
     if observed_at is None:
         return None, None, "alerts_observed_at_missing"
-    age_s = (now - observed_at).total_seconds()
-    if age_s > max_age_s or age_s < -300.0:
+    if _is_stale(spec, now=now, observed_at=observed_at):
         return None, observed_at, "alerts_source_stale"
 
     alerts = payload.get("alerts")
@@ -105,8 +109,7 @@ def detect_monitor_health(
             checked_at = _parse_iso_utc(payload["checked_at"])
         except OverflowError:  # UTC conversion crossed the representable date range.
             checked_at = None
-        max_age_s = spec.freshness.max_age_s if spec.freshness is not None else 120
-        if checked_at is None or not -300 <= (current - checked_at).total_seconds() <= max_age_s:
+        if checked_at is None or _is_stale(spec, now=current, observed_at=checked_at):
             reason = "monitor_health_checked_at_invalid" if checked_at is None else "monitor_health_stale"
             reading = SignalReading("_source", ReadingStatus.UNKNOWN, reason, observed_at=checked_at)
             return DetectorOutput(spec.id, (reading,), source_unknown=True, unknown_reason=reason)
