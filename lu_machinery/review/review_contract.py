@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -545,6 +546,10 @@ def correction_refusal(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> s
     return None
 
 
+# Threads that validate at the same moment wait for the first check of the schema instead of repeating it.
+_SCHEMA_CHECK_LOCK = threading.Lock()
+
+
 def validate_reviewer_payload(
     payload: dict[str, Any],
     *,
@@ -562,7 +567,8 @@ def validate_reviewer_payload(
     sch: Any = schema if schema is not None else load_schema()
     try:
         try:
-            check_schema(sch)
+            with _SCHEMA_CHECK_LOCK:
+                check_schema(sch)
         except SchemaError:
             # The memoised check sorts the keys, which can change the error text. Raise the direct one.
             Draft202012Validator.check_schema(sch)

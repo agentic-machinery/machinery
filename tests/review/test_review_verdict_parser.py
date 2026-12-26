@@ -150,6 +150,34 @@ def test_same_schema_content_is_checked_against_the_metaschema_once(monkeypatch)
     assert len(checked) == 1
 
 
+def test_simultaneous_first_validations_share_one_metaschema_check(monkeypatch):
+    """Defect class: threads that validate at the same moment each repeat the slow first check (#3655)."""
+    import contextlib
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from jsonschema import Draft202012Validator
+
+    from lu_machinery.review.review_contract import validate_reviewer_payload
+
+    checked = []
+    both_checking = threading.Barrier(2)
+    direct = Draft202012Validator.check_schema
+
+    def check(schema):
+        checked.append(schema)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_checking.wait(timeout=1)  # holds a first check open until a second one overlaps it
+        direct(schema)
+
+    monkeypatch.setattr(Draft202012Validator, "check_schema", check)
+    schema = {"$comment": "checked by two threads", "properties": {"findings": {"type": "array"}}}
+    with ThreadPoolExecutor(2) as pool:
+        for reply in [pool.submit(validate_reviewer_payload, {"findings": []}, schema=schema) for _ in range(2)]:
+            assert reply.result() == {"findings": []}
+    assert len(checked) == 1
+
+
 def test_schema_damaged_after_a_valid_check_is_refused_with_the_direct_error():
     """Defect class: a cached pass hides a later edit, or the cache's sorted keys reword the refusal."""
     from jsonschema import Draft202012Validator
