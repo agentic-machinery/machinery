@@ -2091,6 +2091,7 @@ def owner_orders_list(
     as_of: datetime | None = None,
     owner_messages_dir: Path | None = None,
     scan_owner_messages: bool = True,
+    standing_proofs: dict[str, list[datetime]] | None = None,
 ) -> dict[str, Any]:
     """Return a grouped Monitor preview or every unproven item in chronological order."""
     from psycopg import IsolationLevel
@@ -2227,6 +2228,9 @@ def owner_orders_list(
                 dispositions["proven_standing_steps"] += 1
                 continue
             dispositions["red_standing_steps"] += 1
+            if standing_proofs is not None:
+                # Digest-only history, excluded from the list and Monitor payloads.
+                standing_proofs[ident] = [ev["utc"] for ev in qualifying]
             red_flags: list[str] = []
             if registered_sc is None:
                 red_flags.append("standing_check_unregistered")
@@ -2397,7 +2401,9 @@ def _digest_overdue(item: Mapping[str, Any]) -> bool:
     return bool(item["overdue"] or item["category"] == "standing_step")
 
 
-def _digest_changes(items: list[dict[str, Any]], since: datetime) -> str:
+def _digest_changes(
+    items: list[dict[str, Any]], since: datetime, standing_proofs: Mapping[str, list[datetime]],
+) -> str:
     """Count current items that entered the list or crossed their first due date since the last snapshot."""
     new = newly_overdue = 0
     for item in items:
@@ -2411,13 +2417,16 @@ def _digest_changes(items: list[dict[str, Any]], since: datetime) -> str:
         was_proven = False
         if item["category"] == "standing_step":
             check = item["standing_check"] or {}
-            last_proof = item["proof"]["last_evidence_at"] if item["proof"]["qualifying_count"] else None
-            start = timestamp(last_proof) if last_proof else created
+            proofs = standing_proofs.get(item["id"])
+            if proofs is None:
+                proof = item["proof"]
+                proofs = [timestamp(proof["last_evidence_at"])] if proof["qualifying_count"] else []
+            last_proof = next((when for when in proofs if when <= since), None)
             period = check.get("period_hours", OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS)
-            if start + timedelta(hours=period) <= since:
+            if (last_proof or created) + timedelta(hours=period) <= since:
                 continue
             # Fresh proof excluded the step from the previous list even with a past target.
-            was_proven = last_proof is not None and start <= since
+            was_proven = last_proof is not None
         if not was_proven and item["overdue"] and timestamp(item["target_utc"]) < since:
             continue
         newly_overdue += 1
@@ -2426,6 +2435,7 @@ def _digest_changes(items: list[dict[str, Any]], since: datetime) -> str:
 
 def format_owner_orders_digest(
     report: Mapping[str, Any], *, slot: str | None = None, since: datetime | None = None,
+    standing_proofs: Mapping[str, list[datetime]] | None = None,
 ) -> dict[str, Any]:
     """Summarize the full list once, with overdue items first and oldest first within each group."""
     from lu_machinery.api.opsec_scan import scan_text
@@ -2454,7 +2464,7 @@ def format_owner_orders_digest(
         reminder = owner_orders_line({**counts, "waiting": waits[:3]})
         lines.append(f"For the owner — {reminder}" + (" …" if len(waits) > 3 else ""))
     lines.append(headline)
-    lines.append(_digest_changes(items, since) if since else "First digest — no previous snapshot.")
+    lines.append(_digest_changes(items, since, standing_proofs or {}) if since else "First digest — no previous snapshot.")
     ranked = sorted(items, key=lambda item: (not _digest_overdue(item), timestamp(item["created_utc"]), item["id"]))
     public_keys = _public_repo_keys() or set()
     for idx, item in enumerate(ranked[:OWNER_ORDERS_MAX_LINES], start=1):
@@ -2496,14 +2506,17 @@ def owner_orders_digest(
     resolved_sender = sender if sender is not None else _default_digest_sender()
     if not resolved_sender or not resolved_sender.strip() or any(not ch.isprintable() for ch in resolved_sender):
         raise ValueError("--sender must be a non-empty printable seat name")
-    report = owner_orders_list(conn, min_age_days=min_age_days, limit=limit, include_all=True)
+    standing_proofs: dict[str, list[datetime]] = {}
+    report = owner_orders_list(
+        conn, min_age_days=min_age_days, limit=limit, include_all=True, standing_proofs=standing_proofs,
+    )
     previous = conn.execute(
         "SELECT id, occurred_at FROM driver_state.journal_entries "
         "WHERE project = 'fleet' AND source_key LIKE 'owner-orders-digest:%' "
         "ORDER BY occurred_at DESC, id DESC LIMIT 1"
     ).fetchone()
     since = previous["occurred_at"].astimezone(UTC) if previous else None
-    digest = format_owner_orders_digest(report, slot=slot, since=since)
+    digest = format_owner_orders_digest(report, slot=slot, since=since, standing_proofs=standing_proofs)
     result: dict[str, Any] = {
         "schema": "owner_orders_digest.v1",
         "published": False,

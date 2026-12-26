@@ -69,11 +69,21 @@ def test_previous_digest_cutoff_distinguishes_new_and_newly_overdue(outbox):
     assert "3 overdue" in sent[1]
 
 
-def test_past_target_does_not_hide_expiry_of_previously_fresh_standing_proof(outbox):
+@pytest.mark.parametrize(("hours", "renewed"), [(24, False), (12, True), (24, True)])
+def test_past_target_does_not_hide_expiry_of_previously_fresh_standing_proof(outbox, hours, renewed):
     conn, sent = outbox
     ident = _watch_item(conn, 1, statement="Check every day", target_utc=conn.now - timedelta(days=3))
+    conn.events.append({
+        "item_id": ident, "what": tracker.STANDING_CHECK_EVENT, "utc": conn.now,
+        "to_value": json.dumps({"check": "verify release", "period_hours": hours}),
+    })
     tracker.record_evidence(conn, ident, "Checked", "gh run view 123", "success")
     assert tracker.owner_orders_digest(conn, publish=True)["counts"]["unproven_total"] == 0
+    if renewed:
+        conn.now += timedelta(hours=1)
+        tracker.record_evidence(conn, ident, "Rechecked", "gh run view 124", "success")
+        if hours == 24:
+            conn.now += timedelta(days=1)
     conn.now += timedelta(days=1)
     tracker.owner_orders_digest(conn, publish=True)
     assert "1 newly overdue" in sent[1]
