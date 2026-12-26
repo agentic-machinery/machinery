@@ -119,27 +119,70 @@ def plan(page: Mapping[str, Any], step: str | None) -> list[str]:
     return ([step] if step else []) + ordered
 
 
+def _decides(step: Mapping[str, Any]) -> bool:
+    """A person, not the runner, goes on from here."""
+    return bool(step["id"] in _BOUNDARY or step["needs_decision"] or step["status"] in {"unknown", "accepted_without_step"})
+
+
+def preview(page: Mapping[str, Any], root: Path, runs: Sequence[Row]) -> Row:
+    """What each button starts, where it stops for a decision, and what the same steps took before.
+
+    A step that cannot be repeated has no entry. ValueError says that the plan changed while it was read.
+    """
+    page = with_plan(page, root)
+    steps = {s["id"]: s for s in page["steps"]}
+
+    def told(step: str | None) -> Row:
+        work = plan(page, step)
+        stop = next((key for key in work if _decides(steps[key])), None)
+        work = work[:work.index(stop)] if stop else work
+        return {"steps": work, "stops_at": stop, **estimate(work, runs)}
+
+    return {"repair": told(None), "redo": {key: told(key) for key, s in steps.items() if s["requestable"]}}
+
+
+def _spent(parts: Sequence[Row]) -> dict[str, float] | None:
+    """Allowance by pool. Parts that ran together share a meter, so each fall counts once and a reset is unknown."""
+    readings: dict[str, list[tuple[str, float]]] = {}
+    for part in parts:
+        meter = part.get("allowance")
+        if not isinstance(meter, dict) or not meter.get("pool"):
+            return None
+        for end in (meter.get("start"), meter.get("finish")):
+            if not isinstance(end, dict) or not isinstance(end.get("remaining_pct"), (int, float)):
+                return None  # The record says "unknown" for a reading that it does not have.
+            readings.setdefault(meter["pool"], []).append((str(end.get("at") or ""), end["remaining_pct"]))
+    spent = {}
+    for pool, seen in readings.items():
+        left = [value for _, value in sorted(seen, key=lambda reading: reading[0])]
+        if not 0 <= left[-1] <= left[0] <= 100 or left != sorted(left, reverse=True):
+            return None
+        spent[pool] = left[0] - left[-1]
+    return spent
+
+
 def estimate(steps: Sequence[str], runs: Sequence[Row]) -> Row:
-    """Last proved run per step. A reset or a missing meter is not a zero."""
-    last = {a["step"]: a for run in runs for a in run["attempts"] if a.get("state") == "done"}
+    """The last run of each step that ended with a proof. A reset or a missing meter is not a zero.
+
+    The parts of one step start together, so the longest of them is the time of the step.
+    """
+    last: dict[str, dict[str | None, Row]] = {}
+    for run in runs:
+        done: dict[str, dict[str | None, Row]] = {}
+        for attempt in run["attempts"]:
+            if attempt.get("state") == "done":
+                done.setdefault(attempt["step"], {})[attempt.get("part")] = attempt
+        last |= done
     seconds: float | None = 0
     points: dict[str, float] | None = {}
     for key in steps:
-        item = last.get(key, {})
-        duration = item.get("duration_s")
-        if seconds is not None and isinstance(duration, (int, float)) and duration >= 0:
-            seconds += duration
-        else:
-            seconds = None
-        meter = item.get("allowance") or {}
-        pool = meter.get("pool")
-        start = meter.get("start", {}).get("remaining_pct")
-        end = meter.get("finish", {}).get("remaining_pct")
-        if (points is not None and pool and isinstance(start, (int, float)) and isinstance(end, (int, float))
-                and 0 <= end <= start <= 100):
-            points[pool] = round(points.get(pool, 0) + start - end, 3)
-        else:
-            points = None
+        parts = list(last.get(key, {}).values())
+        times = [part.get("duration_s") for part in parts]
+        known = [time for time in times if isinstance(time, (int, float)) and time >= 0]
+        seconds = seconds + max(known) if seconds is not None and known and len(known) == len(times) else None
+        spent = _spent(parts) if parts else None
+        points = None if points is None or spent is None else {
+            pool: round(points.get(pool, 0) + spent.get(pool, 0), 3) for pool in points | spent}
     return {"seconds": seconds, "weekly_points": points}
 
 
@@ -627,7 +670,7 @@ class Runner:
             return
         key = run["steps"][0]
         step = steps[key]
-        if key in _BOUNDARY or step["needs_decision"] or step["status"] in {"unknown", "accepted_without_step"}:
+        if _decides(step):
             _stop(run, f"Waiting for a decision at {key}")
             return
         if any(not _proof(steps[dep]) for dep in step["needs"]):

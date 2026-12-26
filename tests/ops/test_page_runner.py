@@ -178,6 +178,55 @@ def test_backward_checks_run_once_and_publication_never_starts(timer):
     assert runner.estimate(["publish"], [run]) == {"seconds": None, "weekly_points": None}
 
 
+def meter(start, finish, *, pool="example", begin="10:00", end="10:10"):
+    return {"pool": pool, "start": {"remaining_pct": start, "at": f"2026-12-26T{begin}:00Z"},
+            "finish": {"remaining_pct": finish, "at": f"2026-12-26T{end}:00Z"}}
+
+
+def part(name, seconds, allowance, step="teacher_read"):
+    return {"step": step, "part": name, "state": "done", "duration_s": seconds, "allowance": allowance}
+
+
+def test_parts_that_ran_together_count_their_time_and_allowance_once():
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", 420, meter(49, 48, begin="10:01", end="10:08")),
+                        part("3", 60, meter(90, 89, pool="other"))]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": 600, "weekly_points": {"example": 3, "other": 1}}
+
+
+@pytest.mark.parametrize("second", [
+    meter(95, 40, begin="10:20", end="10:30"), {}, None, {"pool": "example", "start": {"remaining_pct": 47}, "finish": "unknown"},
+], ids=["reset between the parts", "no meter", "null", "no last reading"])
+def test_one_part_without_a_usable_meter_makes_the_allowance_unknown(second):
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", 420, second)]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": 600, "weekly_points": None}
+
+
+def test_one_part_without_a_time_makes_the_time_unknown():
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", None, meter(47, 46, begin="10:10", end="10:20"))]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": None, "weekly_points": {"example": 4}}
+
+
+def test_only_the_last_run_of_a_step_is_counted():
+    before = {"attempts": [part("1", 600, meter(50, 40)), part("2", 900, meter(50, 40)), part(None, 30, meter(40, 39), "final_read")]}
+    latest = {"attempts": [part("1", 100, meter(30, 29)), {**part("2", 999, meter(29, 9)), "state": "stopped"}]}
+    assert runner.estimate(["teacher_read", "final_read"], [before, latest]) == {"seconds": 130, "weekly_points": {"example": 2}}
+
+
+def test_the_preview_names_the_steps_that_really_start_and_where_the_run_stops(timer):
+    page = timer.pages[PAGE]
+    timer.order()
+    timer.tick()
+    while timer.runs()[-1]["state"] != "stopped":
+        timer.finish()
+        timer.tick()
+    page["steps"][0]["requestable"] = False
+    told = runner.preview(page, timer.batch, timer.runs())
+    again = told["redo"]["source_check"]
+    assert again == {"steps": [key for _, key in timer.starts], "stops_at": "publish", "seconds": 32, "weekly_points": {"example": 4}}
+    assert page["steps"][0]["id"] not in told["redo"]
+    assert told["repair"]["stops_at"] == timer.runs()[-1]["steps"][0]
+
+
 def test_two_presses_and_crash_after_admission_do_not_duplicate_a_task(timer, monkeypatch):
     timer.order()
     timer.order()
