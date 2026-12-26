@@ -1917,9 +1917,12 @@ def _cmd_verify_receipts(args: argparse.Namespace) -> int:
     consumer_receipt: dict[str, Any] | None = None
     if args.receipts_dir.is_dir():
         for path in sorted(args.receipts_dir.rglob("shard-*.json")):
+            if path.samefile(args.plan):
+                continue
             loaded = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_DEPTH)
-            if isinstance(loaded, dict):
-                receipts.append(loaded)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"expected a JSON object in shard receipt {path.name}")
+            receipts.append(loaded)
         consumer_files = sorted(args.receipts_dir.rglob("consumer-acceptance.json"))
         if consumer_files:
             loaded_c = json_depth.loads(consumer_files[0].read_text(encoding="utf-8"), max_depth=_JSON_DEPTH)
