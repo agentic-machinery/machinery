@@ -852,7 +852,9 @@ def test_placed_claude_write_requires_peer_binding_and_keeps_refusal_reason(
     if bound:
         assert status == 0, (out / "stderr").read_text()
         (call,) = _calls(accounts, "run")
-        assert call["env"]["CLAUDE_CONFIG_DIR"] == str(accounts.config_dir)
+        assert call["owner"] == BOUND_ACCOUNT_UUID
+        assert call["live_access_only"]
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in call["env"]
         assert str(environment.WORKER_SITE) in call["env"]["PYTHONPATH"].split(os.pathsep)  # a suite guard adds its own
         argv = call["argv"]
         assert argv[argv.index("--setting-sources") + 1] == "project,local"

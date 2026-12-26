@@ -7,9 +7,13 @@ only have a Monitor URL (no editable ``learn_ukrainian_v4_runtime``).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
-from collections.abc import Callable, Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -18,58 +22,252 @@ from typing import Any, cast
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, load_codex_account_binding
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
+from lu_machinery.config_layer.agent_defaults import agent_default_model, opencode_settings
+from lu_machinery.config_layer.loader import (
+    config_cache_key,
+    load_runtime_config,
+    read_runtime_yaml,
+    resolve_override_dir,
+)
 from lu_machinery.dispatcher.store import TERMINAL, parse_utc_timestamp
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 
-DEFAULT_NEAR_CAP_USD = 5.0
-DEFAULT_WARM_USD = 20.0
-
-CODEX_API_PRICE_DATE = "2026-12-02"
+MODEL_PRICES_CONFIG = "model_prices.yaml"
 CODEX_API_ESTIMATE_SOURCE = "dispatch_token_estimate"
 GEMINI_API_ESTIMATE_SOURCE = CODEX_API_ESTIMATE_SOURCE
-# https://developers.openai.com/api/docs/pricing, standard short context.
-# USD per million uncached input, cached input, and output tokens.
-_CODEX_API_PRICES = {
-    "gpt-6.2-sol": (Decimal("2"), Decimal("0.10"), Decimal("10")),
-    "gpt-6.2-astra": (Decimal("8"), Decimal("0.40"), Decimal("40")),
-    "gpt-6-luna": (Decimal("0.10"), Decimal("0.01"), Decimal("0.50")),
-}
-# https://developers.openai.com/api/docs/models/gpt-6.2-sol and
-# https://developers.openai.com/api/docs/guides/prompt-caching (default retention):
-# USD per million uncached input, cached read, output (incl. reasoning), and cache-write tokens.
-_OPENAI_STEP_PRICES: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {
-    "gpt-6.2-sol": (Decimal("2"), Decimal("0.10"), Decimal("10"), Decimal("2.50")),
-}
-# Per-request long-context threshold (total input tokens: uncached + cache read + cache write)
-# and long-context prices (2x input / 2x cached read / 1.5x output / 2x cache write over 272K).
-_OPENAI_LONG_CONTEXT_TIERS: dict[str, tuple[int, tuple[Decimal, Decimal, Decimal, Decimal]]] = {
-    "gpt-6.2-sol": (272_000, (Decimal("4"), Decimal("0.20"), Decimal("15"), Decimal("5"))),
-}
-_StepPrices = tuple[Decimal, Decimal, Decimal] | tuple[Decimal, Decimal, Decimal, Decimal]
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
-# Gemini API credits (owner order 2026-12-10). https://aistudio.google.com/docs/pricing, Gemini 4 Neon,
-# standard paid tier: USD per million input, cached (implicit caching) input, and output tokens, thinking included.
-GEMINI_API_PRICE_DATE = "2026-12-10"
-_GEMINI_API_PRICES = (Decimal("3"), Decimal("0.15"), Decimal("15"))
-_GEMINI_API_ALERT_FRACTION = Decimal("0.8")
+
+
+@dataclass(frozen=True)
+class _StepRates:
+    input: Decimal
+    cached_input: Decimal
+    output: Decimal
+    cache_write: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class _LongContextTier:
+    threshold_input_tokens: int
+    rates: _StepRates
+
+
+@dataclass(frozen=True)
+class _ModelPrice:
+    model_id: str
+    date: str
+    source: str
+    input: Decimal
+    output: Decimal
+    cached_input: Decimal | None
+    cache_write: Decimal | None
+    cache_write_5m: Decimal | None
+    cache_write_1h: Decimal | None
+    long_context: _LongContextTier | None
+    tiered_context: bool
+    advised: bool
+    fast_mode: bool
+
+
+@dataclass(frozen=True)
+class _CodexRouteConfig:
+    agent: str
+    account: str
+    recorded_accounts: frozenset[str]
+    shared_opencode_provider: str
+    shared_openai_account: str
+
+
+@dataclass(frozen=True)
+class _ModelPricesSnapshot:
+    cache_key: tuple[Any, ...]
+    fingerprint: str
+    by_name: Mapping[str, _ModelPrice]
+    claude_speed: Mapping[str, Decimal]
+    claude_geo: Mapping[str, Decimal]
+    codex_grant_date: str
+    codex_alert_fraction: Decimal
+    gemini_alert_fraction: Decimal
+    codex_route: _CodexRouteConfig
+    opencode_credit_routes: Mapping[str, tuple[str, str]]
+    credit_pool_accounts: Mapping[str, Mapping[str, frozenset[str]]]
+
+    def lookup(self, model: object) -> _ModelPrice | None:
+        if not isinstance(model, str):
+            return None
+        text = model.strip()
+        if not text:
+            return None
+        direct = self.by_name.get(text)
+        if direct is not None:
+            return direct
+        stripped = text.split("/", 1)[1] if "/" in text else text
+        if stripped in self.by_name:
+            return self.by_name[stripped]
+        base = stripped.split("[", 1)[0]
+        return self.by_name.get(base)
+
+
+def _dec(value: Any) -> Decimal:
+    return Decimal(str(value))
+
+
+def _opt_dec(entry: Mapping[str, Any], key: str) -> Decimal | None:
+    return _dec(entry[key]) if key in entry else None
+
+
+def _parse_model_prices(data: Mapping[str, Any], cache_key: tuple[Any, ...]) -> _ModelPricesSnapshot:
+    fingerprint = hashlib.sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    by_name: dict[str, _ModelPrice] = {}
+    for model_id, raw in data["models"].items():
+        lc_raw = raw.get("long_context")
+        long_context: _LongContextTier | None = None
+        if isinstance(lc_raw, Mapping):
+            long_context = _LongContextTier(
+                threshold_input_tokens=int(lc_raw["threshold_input_tokens"]),
+                rates=_StepRates(
+                    input=_dec(lc_raw["input"]),
+                    cached_input=_dec(lc_raw["cached_input"]),
+                    output=_dec(lc_raw["output"]),
+                    cache_write=_opt_dec(lc_raw, "cache_write"),
+                ),
+            )
+        price = _ModelPrice(
+            model_id=str(model_id),
+            date=str(raw["date"]),
+            source=str(raw["source"]),
+            input=_dec(raw["input"]),
+            output=_dec(raw["output"]),
+            cached_input=_opt_dec(raw, "cached_input"),
+            cache_write=_opt_dec(raw, "cache_write"),
+            cache_write_5m=_opt_dec(raw, "cache_write_5m"),
+            cache_write_1h=_opt_dec(raw, "cache_write_1h"),
+            long_context=long_context,
+            tiered_context=bool(raw.get("tiered_context", False)),
+            advised=bool(raw.get("advised", False)),
+            fast_mode=bool(raw.get("fast_mode", False)),
+        )
+        by_name[price.model_id] = price
+        for alias in raw.get("aliases") or ():
+            by_name[str(alias)] = price
+
+    mult = data["claude_multipliers"]
+    est = data["credit_estimates"]
+    codex_raw = est["codex_route"]
+    codex_route = _CodexRouteConfig(
+        agent=str(codex_raw["agent"]),
+        account=str(codex_raw["account"]),
+        recorded_accounts=frozenset(str(v) for v in codex_raw["recorded_accounts"]),
+        shared_opencode_provider=str(codex_raw["shared_opencode_provider"]),
+        shared_openai_account=str(codex_raw["shared_openai_account"]),
+    )
+    oc_routes = {
+        str(provider): (str(row["agent"]), str(row["account"]))
+        for provider, row in est["opencode_credit_routes"].items()
+    }
+    pool_accounts = {
+        str(agent): {
+            str(label): frozenset(str(name) for name in recorded)
+            for label, recorded in labels.items()
+        }
+        for agent, labels in est["credit_pool_accounts"].items()
+    }
+    return _ModelPricesSnapshot(
+        cache_key=cache_key,
+        fingerprint=fingerprint,
+        by_name=by_name,
+        claude_speed={str(k): _dec(v) for k, v in mult["speed"].items()},
+        claude_geo={str(k): _dec(v) for k, v in mult["geo"].items()},
+        codex_grant_date=str(est["codex_grant_date"]),
+        codex_alert_fraction=_dec(est["codex_alert_fraction"]),
+        gemini_alert_fraction=_dec(est["gemini_alert_fraction"]),
+        codex_route=codex_route,
+        opencode_credit_routes=oc_routes,
+        credit_pool_accounts=pool_accounts,
+    )
+
+
+_prices_lock = threading.RLock()
+_cached_prices: _ModelPricesSnapshot | None = None
+
+
+def load_model_prices(*, env: Mapping[str, str] | None = None) -> _ModelPricesSnapshot:
+    """Return the validated live snapshot of ``lu_machinery/config/model_prices.yaml``."""
+    global _cached_prices
+    directory, _ = resolve_override_dir(env=env)
+    if env is None and directory is None:
+        key = config_cache_key(MODEL_PRICES_CONFIG)
+        with _prices_lock:
+            if _cached_prices is not None and _cached_prices.cache_key == key:
+                return _cached_prices
+            res = load_runtime_config(MODEL_PRICES_CONFIG)
+            snapshot = _parse_model_prices(res.data, key)
+            _cached_prices = snapshot
+            return snapshot
+    # With an active override directory or explicit env, always go through config_layer so
+    # same-millisecond edits, invalid-override retention and trust checks take effect at once.
+    res = load_runtime_config(MODEL_PRICES_CONFIG, env=env)
+    return _parse_model_prices(res.data, config_cache_key(MODEL_PRICES_CONFIG, env=env))
+
+
+class _LiveCreditPoolAccounts(Mapping[str, Mapping[str, frozenset[str]]]):
+    """Live mapping view over ``credit_estimates.credit_pool_accounts`` in ``model_prices.yaml``."""
+
+    def _current(self) -> Mapping[str, Mapping[str, frozenset[str]]]:
+        return load_model_prices().credit_pool_accounts
+
+    def __getitem__(self, key: str) -> Mapping[str, frozenset[str]]:
+        return self._current()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._current())
+
+    def __len__(self) -> int:
+        return len(self._current())
+
+
+# The API-key dispatch labels whose runs draw a credit pool, per agent, and the labels their task
+# records carry, read live from model_prices.yaml.
+CREDIT_POOL_ACCOUNTS: Mapping[str, Mapping[str, frozenset[str]]] = _LiveCreditPoolAccounts()
+
 # What one task-record file version contributes: its start, run identity and cost, or None
 # when that version is no run of the metered route. Keyed by path and the version's stat stamp.
 _CodexApiRun = tuple[datetime | None, tuple[str, str] | None, Decimal | None] | None
 _Stamp = tuple[int, int, int, int, int]
-# The last scan's runs by path, per meter and tasks directory. Each scan publishes a new map holding
-# only the files it saw since the grant, so vanished and rewritten versions leave it at once.
+# The last scan's runs by path, per meter and (tasks directory, price table fingerprint). Each scan
+# publishes a new map holding only the files it saw since the grant, so vanished and rewritten
+# versions leave it at once, and a price override invalidates cached run costs immediately.
 _last_runs: dict[str, tuple[str, dict[str, tuple[_Stamp, _CodexApiRun]]]] = {}
+# What one task-record file version adds to the credit pools: (agent, dispatch label, start, run identity,
+# cost or None when it cannot be priced, cost is a lower bound), or None. Keyed by path and stat stamp.
+_CreditRun = tuple[str, str, datetime, tuple[str, str], Decimal | None, bool] | None
+_last_credit_runs: tuple[str, dict[str, tuple[_Stamp, _CreditRun]]] = ("", {})
 
 
-def _codex_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+def _never_started(record: Mapping[str, Any]) -> bool:
+    """Whether the dispatcher refused this run before its provider started: it spent nothing, exactly."""
+    reason = record.get("never_started_reason")
+    return record.get("usage") is None and isinstance(reason, str) and bool(reason)
+
+
+def _record_model(record: Mapping[str, Any]) -> str | None:
+    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
+    return model if isinstance(model, str) and model.strip() else None
+
+
+def _codex_api_run_cost(
+    record: Mapping[str, Any], *, prices: _ModelPricesSnapshot | None = None,
+) -> Decimal | None:
     usage = record.get("usage")
-    if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
+    if _never_started(record):
         return Decimal(0)
     if not isinstance(usage, dict):
         return None
-    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-    prices = _CODEX_API_PRICES.get(model) if isinstance(model, str) else None
-    if prices is None:
+    snap = load_model_prices() if prices is None else prices
+    entry = snap.lookup(_record_model(record))
+    if entry is None or entry.cached_input is None:
         return None
     tokens = tuple(usage.get(key) for key in _CODEX_API_TOKENS)
     if any(type(count) is not int or not 0 <= count < 2**53 for count in tokens):
@@ -77,7 +275,11 @@ def _codex_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
     total_input, cached_input, output = cast("tuple[int, int, int]", tokens)
     if cached_input > total_input:
         return None
-    return ((total_input - cached_input) * prices[0] + cached_input * prices[1] + output * prices[2]) / 1_000_000
+    return (
+        (total_input - cached_input) * entry.input
+        + cached_input * entry.cached_input
+        + output * entry.output
+    ) / 1_000_000
 
 
 def _token_count(value: object) -> int | None:
@@ -86,8 +288,8 @@ def _token_count(value: object) -> int | None:
 
 def _opencode_step_cost(
     step: object,
-    prices: _StepPrices,
-    long_tier: tuple[int, _StepPrices] | None = None,
+    rates: _StepRates,
+    long_tier: _LongContextTier | None = None,
 ) -> tuple[Decimal, int] | None:
     """Price one OpenCode token map and return ``(usd, total_input_tokens)``, or ``None`` if malformed."""
     if not isinstance(step, dict):
@@ -102,19 +304,19 @@ def _opencode_step_cost(
         return None
     uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
     total_input = uncached + cache_read + cache_write
-    active = long_tier[1] if long_tier is not None and total_input > long_tier[0] else prices
-    # Gemini bills cache writes at the input rate (3-tuple); OpenAI bills them at a separate rate (4-tuple).
-    cache_write_rate = active[3] if len(active) == 4 else active[0]
+    active = long_tier.rates if long_tier is not None and total_input > long_tier.threshold_input_tokens else rates
+    # Gemini bills cache writes at the input rate (cache_write is None); OpenAI bills them at a separate rate.
+    cache_write_rate = active.input if active.cache_write is None else active.cache_write
     cost = (
-        uncached * active[0]
+        uncached * active.input
         + cache_write * cache_write_rate
-        + cache_read * active[1]
-        + (output + reasoning) * active[2]
+        + cache_read * active.cached_input
+        + (output + reasoning) * active.output
     ) / 1_000_000
     return cost, total_input
 
 
-def _opencode_step_tokens_cost(record: Mapping[str, Any], prices: tuple[Decimal, Decimal, Decimal]) -> Decimal | None:
+def _opencode_step_tokens_cost(record: Mapping[str, Any], rates: _StepRates) -> Decimal | None:
     """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
 
     Only a ``done`` run's usage is complete: OpenCode reports tokens when a step finishes, so a run that
@@ -128,22 +330,41 @@ def _opencode_step_tokens_cost(record: Mapping[str, Any], prices: tuple[Decimal,
         return None
     if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
         return None
-    priced = _opencode_step_cost(record.get("usage"), prices)
+    priced = _opencode_step_cost(record.get("usage"), rates)
     return None if priced is None else priced[0]
 
 
-def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
-    # The endpoint serves one model (its dispatch refuses any other), so the endpoint sets the price.
-    return _opencode_step_tokens_cost(record, _GEMINI_API_PRICES)
+def _gemini_api_run_cost(
+    record: Mapping[str, Any], *, prices: _ModelPricesSnapshot | None = None,
+) -> Decimal | None:
+    if _never_started(record):
+        return Decimal(0)
+    snap = load_model_prices() if prices is None else prices
+    model = _record_model(record)
+    if model is None:
+        provider = record.get("provider")
+        model = opencode_settings()["models"].get(provider) if isinstance(provider, str) else None
+    entry = snap.lookup(model)
+    if entry is None or entry.cached_input is None:
+        return None
+    rates = _StepRates(
+        input=entry.input,
+        cached_input=entry.cached_input,
+        output=entry.output,
+        cache_write=entry.cache_write,
+    )
+    return _opencode_step_tokens_cost(record, rates)
 
 
-def _openai_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+def _openai_api_run_cost(
+    record: Mapping[str, Any], *, prices: _ModelPricesSnapshot | None = None,
+) -> Decimal | None:
     """Price an OpenCode OpenAI API run per request (step) before summing, honoring long-context tiers.
 
-    When ``step_usage`` is recorded, each request is priced against the model's context threshold (e.g.
-    272,000 total input tokens for ``gpt-6.2-sol``). Historical records carrying only summed ``usage`` are
-    priced only when total input is at or below that threshold (so no individual request could have crossed
-    it); otherwise they return ``None`` (incomplete/unpriced) rather than undercounting spend.
+    When ``step_usage`` is recorded, each request is priced against the model's configured context threshold.
+    Historical records carrying only summed ``usage`` are priced only when total input is at or below that
+    threshold (so no individual request could have crossed it); otherwise they return ``None``
+    (incomplete/unpriced) rather than undercounting spend.
     """
     if _never_started(record):
         return Decimal(0)
@@ -151,12 +372,17 @@ def _openai_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
         return None
     if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
         return None
-    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-    key = model.removeprefix("openai/") if isinstance(model, str) else None
-    prices = _OPENAI_STEP_PRICES.get(key) if isinstance(key, str) else None
-    if prices is None or key is None:
+    snap = load_model_prices() if prices is None else prices
+    entry = snap.lookup(_record_model(record))
+    if entry is None or entry.cached_input is None or entry.cache_write is None:
         return None
-    long_tier = _OPENAI_LONG_CONTEXT_TIERS.get(key)
+    rates = _StepRates(
+        input=entry.input,
+        cached_input=entry.cached_input,
+        output=entry.output,
+        cache_write=entry.cache_write,
+    )
+    long_tier = entry.long_context
     usage = record.get("usage")
     if not isinstance(usage, dict):
         return None
@@ -166,15 +392,15 @@ def _openai_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
             return None
         total = Decimal(0)
         for step in steps:
-            priced = _opencode_step_cost(step, prices, long_tier)
+            priced = _opencode_step_cost(step, rates, long_tier)
             if priced is None:
                 return None
             total += priced[0]
         return total
-    flat = _opencode_step_cost(usage, prices)
+    flat = _opencode_step_cost(usage, rates)
     if flat is None:
         return None
-    if long_tier is not None and flat[1] > long_tier[0]:
+    if long_tier is not None and flat[1] > long_tier.threshold_input_tokens:
         return None  # summed totals above the per-request threshold cannot establish which requests crossed it
     return flat[0]
 
@@ -189,18 +415,22 @@ def _metered_run(path: Path, record: Mapping[str, Any], cost: Decimal | None) ->
     return started, run, cost
 
 
-def _codex_api_run(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
+def _codex_api_run(
+    path: Path, record: Mapping[str, Any] | None, *, prices: _ModelPricesSnapshot | None = None,
+) -> _CodexApiRun:
     """The run one record version contributes to account a's OpenAI API credit estimate, or None."""
     if not record:
         return None
-    if record.get("agent") == "codex" and record.get("codex_account") in ("api", "a-api"):
-        return _metered_run(path, record, _codex_api_run_cost(record))
-    if record.get("agent") == "opencode" and record.get("provider") == "openai-a":
-        return _metered_run(path, record, _openai_api_run_cost(record))
+    snap = load_model_prices() if prices is None else prices
+    route = snap.codex_route
+    if record.get("agent") == route.agent and record.get("codex_account") in route.recorded_accounts:
+        return _metered_run(path, record, _codex_api_run_cost(record, prices=snap))
+    if record.get("agent") == "opencode" and record.get("provider") == route.shared_opencode_provider:
+        return _metered_run(path, record, _openai_api_run_cost(record, prices=snap))
     return None
 
 
-def _credit_row(source: str, price_date: str, now: datetime) -> dict[str, Any]:
+def _credit_row(source: str, price_date: str | None, now: datetime) -> dict[str, Any]:
     return {
         "kind": "prepaid_credits",
         "currency": "USD",
@@ -219,13 +449,14 @@ def _credit_row(source: str, price_date: str, now: datetime) -> dict[str, Any]:
 
 def _estimate_spend(
     row: dict[str, Any], meter: str, tasks_dir: Path, *, now: datetime, since: datetime, budget: Decimal,
-    alert_fraction: Decimal, run_of: Callable[[Path, Mapping[str, Any] | None], _CodexApiRun],
+    alert_fraction: Decimal, price_fingerprint: str,
+    run_of: Callable[[Path, Mapping[str, Any] | None], _CodexApiRun],
     always_read: Callable[[], Iterable[tuple[Path, Mapping[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant).
 
     The scan skips record files last written before ``since``. ``always_read`` yields records to consider
-        even so (a live run's record can keep its pre-``since`` write time until it settles). They are read first,
+    even so (a live run's record can keep its pre-``since`` write time until it settles). They are read first,
     and a live record counts only when the directory scan that follows did not read that file: the scan's
     version is the newer one. A run live at the first read and settled before the scan reaches it is read by
     the scan (its settlement write postdates ``since``); one settled after is counted from its live record. No
@@ -268,7 +499,7 @@ def _estimate_spend(
 
     live = [] if always_read is None else [(os.fspath(path), run_of(path, record)) for path, record in always_read()]
 
-    directory_key = os.fspath(tasks_dir)
+    directory_key = f"{os.fspath(tasks_dir)}\0{price_fingerprint}"
     last = _last_runs.get(meter)
     previous = last[1] if last is not None and last[0] == directory_key else {}
     current: dict[str, tuple[_Stamp, _CodexApiRun]] = {}
@@ -317,33 +548,44 @@ def _estimate_spend(
     return row
 
 
+def _price_date_for_model(prices: _ModelPricesSnapshot, model: str | None) -> str | None:
+    entry = prices.lookup(model)
+    return None if entry is None else entry.date
+
+
 def codex_api_credit_estimate(
     tasks_dir: Path, *, now: datetime, environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Estimate from dispatch records, assigning each run to its UTC start date."""
     env = os.environ if environ is None else environ
     now = now.astimezone(UTC)
-    row = _credit_row(CODEX_API_ESTIMATE_SOURCE, CODEX_API_PRICE_DATE, now)
+    prices = load_model_prices()
+    price_date = _price_date_for_model(prices, agent_default_model(prices.codex_route.agent))
+    row = _credit_row(CODEX_API_ESTIMATE_SOURCE, price_date, now)
     try:
         budget = load_codex_account_binding(environ=env).budget_usd
     except CodexAccountRefused:
         row["balance_probe_state"] = "binding_unavailable"
         return row
-    if not 0 < budget <= Decimal("1e15"):
+    if not 0 < budget <= Decimal("1e15"):  # not-a-parameter: numeric ceiling for finite JSON float conversion
         row["balance_probe_state"] = "invalid_credit_settings"
         return row
     row["reference_budget_usd"] = float(budget)
     try:
-        grant = date.fromisoformat(env.get("LU_CODEX_API_CREDIT_GRANTED_ON", "2026-12-02"))
-        alert_fraction = Decimal(env.get("LU_CODEX_API_CREDIT_ALERT_FRACTION", "0.8"))
+        grant = date.fromisoformat(env.get("LU_CODEX_API_CREDIT_GRANTED_ON", prices.codex_grant_date))
+        raw_fraction = env.get("LU_CODEX_API_CREDIT_ALERT_FRACTION")
+        alert_fraction = prices.codex_alert_fraction if raw_fraction is None else Decimal(raw_fraction)
     except (ValueError, InvalidOperation):
         row["balance_probe_state"] = "invalid_credit_settings"
         return row
     if not alert_fraction.is_finite() or not 0 < alert_fraction < 1:
         row["balance_probe_state"] = "invalid_credit_settings"
         return row
-    return _estimate_spend(row, "codex", tasks_dir, now=now, since=datetime.combine(grant, time.min, tzinfo=UTC),
-                           budget=budget, alert_fraction=alert_fraction, run_of=_codex_api_run)
+    return _estimate_spend(
+        row, "codex", tasks_dir, now=now, since=datetime.combine(grant, time.min, tzinfo=UTC),
+        budget=budget, alert_fraction=alert_fraction, price_fingerprint=prices.fingerprint,
+        run_of=lambda path, record: _codex_api_run(path, record, prices=prices),
+    )
 
 
 def _bound_opencode_credit_estimate(
@@ -352,7 +594,9 @@ def _bound_opencode_credit_estimate(
     now: datetime,
     account: str,
     meter_prefix: str,
-    price_date: str,
+    price_date: str | None,
+    price_fingerprint: str,
+    alert_fraction: Decimal,
     load_binding: Callable[[str, Mapping[str, str] | None], Any],
     match_cost: Callable[[Mapping[str, Any]], tuple[bool, Decimal | None]],
     environ: Mapping[str, str] | None = None,
@@ -394,9 +638,11 @@ def _bound_opencode_credit_estimate(
     meter = f"{meter_prefix}:{account}:{since.isoformat()}"
     if launching_task_id is not None:
         meter += f":launch:{launching_task_id}"
-    return _estimate_spend(row, meter, tasks_dir, now=now, since=since,
-                           budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of,
-                           always_read=lambda: _active_records(tasks_dir))
+    return _estimate_spend(
+        row, meter, tasks_dir, now=now, since=since,
+        budget=binding.budget_usd, alert_fraction=alert_fraction, price_fingerprint=price_fingerprint,
+        run_of=run_of, always_read=lambda: _active_records(tasks_dir),
+    )
 
 
 def gemini_api_credit_estimate(
@@ -416,20 +662,23 @@ def gemini_api_credit_estimate(
     """
     from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, gemini_api_binding
 
+    prices = load_model_prices()
     endpoints = [name for name, label in GEMINI_ENDPOINTS.items() if label == account]
     if len(endpoints) != 1:
-        row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, GEMINI_API_PRICE_DATE, now.astimezone(UTC))
+        row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, None, now.astimezone(UTC))
         row["balance_probe_state"] = "binding_unavailable"
         return row
     target = endpoints[0]
+    price_date = _price_date_for_model(prices, opencode_settings()["models"].get(target))
 
     def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
         if record.get("agent") == "opencode" and record.get("provider") == target:
-            return True, _gemini_api_run_cost(record)
+            return True, _gemini_api_run_cost(record, prices=prices)
         return False, None
 
     return _bound_opencode_credit_estimate(
-        tasks_dir, now=now, account=account, meter_prefix="gemini", price_date=GEMINI_API_PRICE_DATE,
+        tasks_dir, now=now, account=account, meter_prefix="gemini", price_date=price_date,
+        price_fingerprint=prices.fingerprint, alert_fraction=prices.gemini_alert_fraction,
         load_binding=gemini_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
     )
 
@@ -445,22 +694,30 @@ def openai_api_credit_estimate(
     """
     from lu_machinery.dispatcher.providers.opencode import OPENAI_ENDPOINTS, openai_api_binding
 
+    prices = load_model_prices()
     endpoints = [name for name, label in OPENAI_ENDPOINTS.items() if label == account]
     if len(endpoints) != 1:
-        row = _credit_row(CODEX_API_ESTIMATE_SOURCE, CODEX_API_PRICE_DATE, now.astimezone(UTC))
+        row = _credit_row(CODEX_API_ESTIMATE_SOURCE, None, now.astimezone(UTC))
         row["balance_probe_state"] = "binding_unavailable"
         return row
     target = endpoints[0]
+    price_date = _price_date_for_model(prices, opencode_settings()["models"].get(target))
+    route = prices.codex_route
 
     def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
         if record.get("agent") == "opencode" and record.get("provider") == target:
-            return True, _openai_api_run_cost(record)
-        if account == "a" and record.get("agent") == "codex" and record.get("codex_account") in ("api", "a-api"):
-            return True, _codex_api_run_cost(record)
+            return True, _openai_api_run_cost(record, prices=prices)
+        if (
+            account == route.shared_openai_account
+            and record.get("agent") == route.agent
+            and record.get("codex_account") in route.recorded_accounts
+        ):
+            return True, _codex_api_run_cost(record, prices=prices)
         return False, None
 
     return _bound_opencode_credit_estimate(
-        tasks_dir, now=now, account=account, meter_prefix="openai", price_date=CODEX_API_PRICE_DATE,
+        tasks_dir, now=now, account=account, meter_prefix="openai", price_date=price_date,
+        price_fingerprint=prices.fingerprint, alert_fraction=prices.gemini_alert_fraction,
         load_binding=openai_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
     )
 
@@ -485,45 +742,6 @@ def gemini_api_credit_estimates(
             for account in dict.fromkeys(GEMINI_ENDPOINTS.values())}
 
 
-# Claude API credits on the API-key accounts (owner confirmation 2026-12-10: they pay our Claude Code
-# dispatches). https://platform.claude.com/docs/en/about-claude/pricing, standard (non-batch) prices:
-# USD per million uncached input, 5-minute cache write, 1-hour cache write, cache read and output tokens
-# (output includes thinking). Haiku 5.5 is priced at its base tier (prompts up to 100k tokens): a run's
-# totals cannot show which of its requests crossed that line, so its cost is a lower bound.
-_CLAUDE_API_PRICES = {
-    "claude-opus-5-5": (Decimal("4"), Decimal("5"), Decimal("8"), Decimal("0.20"), Decimal("20")),
-    "claude-sonnet-5-5": (Decimal("2"), Decimal("2.50"), Decimal("4"), Decimal("0.10"), Decimal("10")),
-    "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.125"), Decimal("0.20"), Decimal("0.01"), Decimal("0.50")),
-    "claude-fable-5-2": (Decimal("8"), Decimal("10"), Decimal("16"), Decimal("0.20"), Decimal("40")),
-    "claude-fable-5-1": (Decimal("10"), Decimal("12.50"), Decimal("20"), Decimal("0.25"), Decimal("50")),
-}
-_CLAUDE_TIERED_MODELS = frozenset({"claude-haiku-5-5"})
-# A workspace-write run of these models may consult the Opus advisor (providers.claude.advisor_enabled),
-# billed at Opus prices. The record keeps the main model's usage only, so such a run's cost is a lower bound.
-_CLAUDE_ADVISED_MODELS = frozenset({"claude-sonnet-5-5", "claude-haiku-5-5"})
-# Fast mode doubles every listed price (Opus 5.5 $8/$40, Fable 5.2 $16/$80); US-only inference is 1.1x.
-_CLAUDE_FAST_MODELS = frozenset({"claude-opus-5-5", "claude-fable-5-2"})
-_CLAUDE_SPEED = {"standard": Decimal(1), "fast": Decimal(2)}
-_CLAUDE_GEO = {"global": Decimal(1), "us": Decimal("1.1")}
-# The API-key dispatch labels whose runs draw a credit pool, per agent, and the labels their task
-# records carry (Codex account a's key is also recorded as ``a-api``, as in the Codex estimate).
-CREDIT_POOL_ACCOUNTS = {
-    "codex": {"api": frozenset({"api", "a-api"})},
-    "claude": {"kk": frozenset({"kk"}), "szb": frozenset({"szb"})},
-    "opencode": {"b": frozenset({"openai-b"})},
-}
-# What one task-record file version adds to the credit pools: (agent, dispatch label, start, run identity,
-# cost or None when it cannot be priced, cost is a lower bound), or None. Keyed by path and stat stamp.
-_CreditRun = tuple[str, str, datetime, tuple[str, str], Decimal | None, bool] | None
-_last_credit_runs: tuple[str, dict[str, tuple[_Stamp, _CreditRun]]] = ("", {})
-
-
-def _never_started(record: Mapping[str, Any]) -> bool:
-    """Whether the dispatcher refused this run before its provider started: it spent nothing, exactly."""
-    reason = record.get("never_started_reason")
-    return record.get("usage") is None and isinstance(reason, str) and bool(reason)
-
-
 def _reported_claude_cost(usage: Mapping[str, Any]) -> Decimal | None:
     """Prefer the CLI's total, or sum its USD costs when it priced every model."""
     total = usage.get("total_cost_usd")
@@ -541,7 +759,9 @@ def _reported_claude_cost(usage: Mapping[str, Any]) -> Decimal | None:
     return sum(costs, Decimal(0))
 
 
-def _claude_api_run_cost(record: Mapping[str, Any]) -> tuple[Decimal | None, bool]:
+def _claude_api_run_cost(
+    record: Mapping[str, Any], *, prices: _ModelPricesSnapshot | None = None,
+) -> tuple[Decimal | None, bool]:
     """A Claude run's USD cost and whether the known cost covers only part of the run."""
     usage = record.get("usage")
     if _never_started(record):
@@ -553,14 +773,20 @@ def _claude_api_run_cost(record: Mapping[str, Any]) -> tuple[Decimal | None, boo
         return reported, partial
     # Historical records carry only the main model's token counters. Retain the estimated
     # subtotal while the advisor, Haiku's long-context tier, or an interruption may add cost.
-    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-    if not isinstance(model, str):
-        return None, True
-    prices = _CLAUDE_API_PRICES.get(model)
+    snap = load_model_prices() if prices is None else prices
+    entry = snap.lookup(_record_model(record))
     speed_name, geo_name = usage.get("speed", "standard"), usage.get("inference_geo", "global")
-    speed = _CLAUDE_SPEED.get(speed_name) if isinstance(speed_name, str) else None
-    geo = _CLAUDE_GEO.get(geo_name) if isinstance(geo_name, str) else None
-    if prices is None or speed is None or geo is None or (speed != 1 and model not in _CLAUDE_FAST_MODELS):
+    speed = snap.claude_speed.get(speed_name) if isinstance(speed_name, str) else None
+    geo = snap.claude_geo.get(geo_name) if isinstance(geo_name, str) else None
+    if (
+        entry is None
+        or entry.cached_input is None
+        or entry.cache_write_5m is None
+        or entry.cache_write_1h is None
+        or speed is None
+        or geo is None
+        or (speed != 1 and not entry.fast_mode)
+    ):
         return None, True
     split = usage.get("cache_creation", {})
     if not isinstance(split, dict):
@@ -573,32 +799,38 @@ def _claude_api_run_cost(record: Mapping[str, Any]) -> tuple[Decimal | None, boo
     uncached, write_5m, write_1h, read, output, written = cast("tuple[int, int, int, int, int, int]", counts)
     if write_5m + write_1h != written:
         return None, True  # the cache write split does not account for every written token
-    priced = (uncached * prices[0] + write_5m * prices[1] + write_1h * prices[2] + read * prices[3]
-              + output * prices[4])
+    priced = (
+        uncached * entry.input
+        + write_5m * entry.cache_write_5m
+        + write_1h * entry.cache_write_1h
+        + read * entry.cached_input
+        + output * entry.output
+    )
     partial = (
         partial or "modelUsage" in usage or "total_cost_usd" in usage or record.get("status") != "done"
-        or record.get("provider_terminal_failure") is True or model in _CLAUDE_TIERED_MODELS
-        or (record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS)
+        or record.get("provider_terminal_failure") is True or entry.tiered_context
+        or (record.get("mode") == "workspace-write" and entry.advised)
     )
     return priced * speed * geo / 1_000_000, partial
 
 
-def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
+def _credit_run(
+    path: Path, record: Mapping[str, Any] | None, *, prices: _ModelPricesSnapshot | None = None,
+) -> _CreditRun:
     """The settled API-key run one record version adds to a credit pool, or None."""
     if not record or record.get("status") not in TERMINAL:
         return None  # not a run, or still in flight: its usage is not final yet
+    snap = load_model_prices() if prices is None else prices
     agent = record.get("agent")
     if agent == "opencode":
         provider = record.get("provider")
         started = parse_utc_timestamp(record.get("started_at"))
-        if started is None or provider not in ("openai-a", "openai-b"):
+        mapped = snap.opencode_credit_routes.get(provider) if isinstance(provider, str) else None
+        if started is None or mapped is None:
             return None
         run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
-        if provider == "openai-a":
-            # Account a's OpenAI API credits (codex:a:api_credit) are shared with codex --codex-account api.
-            return "codex", "api", started, run, _openai_api_run_cost(record), False
-        return "opencode", "b", started, run, _openai_api_run_cost(record), False
-    accounts = CREDIT_POOL_ACCOUNTS.get(agent) if isinstance(agent, str) else None
+        return mapped[0], mapped[1], started, run, _openai_api_run_cost(record, prices=snap), False
+    accounts = snap.credit_pool_accounts.get(agent) if isinstance(agent, str) else None
     recorded = record.get(f"{agent}_account") if accounts else None
     label = next((label for label, names in (accounts or {}).items()
                   if isinstance(recorded, str) and recorded in names), None)
@@ -607,9 +839,9 @@ def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
         return None  # another route, or a settled run that never started and spent nothing
     run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
     if agent == "claude":
-        cost, partial = _claude_api_run_cost(record)
+        cost, partial = _claude_api_run_cost(record, prices=snap)
         return agent, label, started, run, cost, partial
-    return cast(str, agent), label, started, run, _codex_api_run_cost(record), False
+    return cast(str, agent), label, started, run, _codex_api_run_cost(record, prices=snap), False
 
 
 def api_credit_cycle_spends(
@@ -631,6 +863,7 @@ def api_credit_cycle_spends(
     lower = dict.fromkeys(starts, False)
     if not starts:
         return {}
+    prices = load_model_prices()
     oldest = datetime.combine(min(starts.values()), time.min, tzinfo=UTC).timestamp()
     read_errors = 0
     root_error: OSError | None = None
@@ -641,7 +874,7 @@ def api_credit_cycle_spends(
         if path == tasks_dir:
             root_error = error
 
-    directory_key = os.fspath(tasks_dir)
+    directory_key = f"{os.fspath(tasks_dir)}\0{prices.fingerprint}"
     previous = _last_credit_runs[1] if _last_credit_runs[0] == directory_key else {}
     current: dict[str, tuple[_Stamp, _CreditRun]] = {}
     seen: set[tuple[str, str]] = set()
@@ -659,7 +892,7 @@ def api_credit_cycle_spends(
             stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             known = previous.get(key)
             credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
-                path, read_monitor_task(path, tasks_dir=tasks_dir))
+                path, read_monitor_task(path, tasks_dir=tasks_dir), prices=prices)
         except (OSError, ValueError):
             read_errors += 1
             continue
@@ -684,8 +917,6 @@ def api_credit_cycle_spends(
 
 def load_prepaid_budgets(budget_config_path: Path | None = None) -> dict[str, Any]:
     path = budget_config_path or machinery_path("config/agent_budgets.yaml")
-    from lu_machinery.config_layer.loader import read_runtime_yaml
-
     try:
         data = read_runtime_yaml(path)
     except OSError:
@@ -733,9 +964,14 @@ def api_lane_status_from_account(
     remaining = api_account_remaining_usd(lane, account)
     if remaining is None:
         return "unknown"
-    config = (budgets if budgets is not None else load_prepaid_budgets()).get(lane) or {}
-    if remaining <= 0 or remaining < float(config.get("near_cap_usd", DEFAULT_NEAR_CAP_USD)):
+    config = (budgets if budgets is not None else load_prepaid_budgets()).get(lane)
+    if not isinstance(config, Mapping):
+        raise KeyError(f"agent_budgets.yaml: missing prepaid budget section for lane {lane!r}")
+    for key in ("near_cap_usd", "warm_usd"):
+        if key not in config:
+            raise KeyError(f"agent_budgets.yaml: missing {lane}.{key}")
+    if remaining <= 0 or remaining < float(config["near_cap_usd"]):
         return "near_cap"
-    if remaining < float(config.get("warm_usd", DEFAULT_WARM_USD)):
+    if remaining < float(config["warm_usd"]):
         return "warm"
     return "cool"

@@ -76,6 +76,41 @@ def _per_branch_pull_reads(monkeypatch) -> None:
     monkeypatch.setattr(cleanup, "_read_pull_index", lambda repo: (_PerBranchPullIndex(repo), None))
 
 
+def test_retained_inventory_skips_absent_payloads_but_reports_unreadable_files(tmp_path, monkeypatch):
+    """The indexed hot scan must still mark an incomplete inventory, including damage to sidecars."""
+    from lu_machinery.orchestration import task_record_store
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    for i in range(70):
+        path = tasks / f"task{i}.json"
+        path.write_text(json.dumps({
+            "schema_version": 2, "task_id": path.stem, "status": "done",
+            "worktree_path": str(tmp_path / path.stem),
+        }))
+        os.utime(path, (1, 1))
+    list(task_record_store.iter_indexed_task_records(tasks, include_archive=False, strict=True))
+    (tmp_path / "task5").mkdir()
+    (tasks / "bad.sandbox.json").write_text("{")
+    (tasks / "unreadable.json").write_text("{}")
+    read = task_record_store._read_regular_with_stat
+    reads = []
+
+    def observe(path, *args, **kwargs):
+        reads.append(path.name)
+        if path.name == "unreadable.json":
+            raise PermissionError
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_record_store, "_read_regular_with_stat", observe)
+    result = cleanup.settle_terminal_worktrees(apply=False, github=cleanup.GitHubReads())
+    assert result["complete"] is False
+    assert result["unreadable"] == ["bad.sandbox.json", "unreadable.json"]
+    assert [row["task_id"] for row in result["trees"]] == ["task5"]
+    assert reads == ["bad.sandbox.json", "task5.json", "unreadable.json"]
+
+
 def test_detached_state_root_settles_only_in_apply_mode(monkeypatch) -> None:
     """A detached task store can be inventoried in dry-run mode and settled in apply mode."""
     from lu_machinery.dispatcher import worker
@@ -2250,6 +2285,89 @@ def test_terminal_record_without_worktree_is_skipped(rescue_repo, monkeypatch, s
     assert result["rescue"] == {"summary": {"candidate": 0}, "tasks": []}
 
 
+def test_rescue_skips_indexed_missing_trees_without_losing_shared_or_damaged_rows(rescue_repo, monkeypatch):
+    """Matching by task name loses borrowers. Reading every payload defeats the folder filter."""
+    from lu_machinery.orchestration import task_record_store
+
+    repo, tree, tasks = rescue_repo
+    archive = tasks / "archive"
+    archive.mkdir()
+    (tree / "dirty").touch()
+    _git(tree, "commit", "--allow-empty", "-m", "unpublished")
+    unrecorded = tree.with_name("unrecorded")
+    _git(repo, "worktree", "add", "-b", "test/unrecorded", str(unrecorded))
+    (unrecorded / "dirty").touch()
+    now = datetime.now(UTC)
+    old = (now - timedelta(hours=8)).isoformat()
+
+    def write(directory, name, path, **extra):
+        data = dict(schema_version=2, task_id=name, status="done", finished_at=old, worktree_path=path)
+        target = directory / f"{name}.json"
+        target.write_text(json.dumps(data | extra))
+        os.utime(target, (1, 1))
+        return target
+
+    absent = set()
+    for directory in (tasks, archive):
+        for i in range(70):
+            absent.add(write(directory, f"gone-{i}", str(tree.with_name(f"gone-{i}"))))
+    write(tasks, "owner", str(tree))
+    write(tasks, "held", str(tree), worktree_retention_hold=True)
+    write(tasks, "recent", str(tree), finished_at=(now - timedelta(hours=5)).isoformat())
+    write(tasks, "outside", str(repo.parent))
+    absent.add(write(tasks, "pathless", None))
+    write(archive, "borrower", str(tree.relative_to(repo)))
+    damaged = write(archive, "damaged", None)
+    # Seed the real sorted index, then invalidate one previously excluded entry.
+    list(task_record_store.iter_indexed_task_records(tasks, include_archive=True, strict=True))
+    damaged.write_bytes(b"{")
+    reads = set()
+    read = task_record_store._read_regular_with_stat
+
+    def observe(path, *args, **kwargs):
+        reads.add(path)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_record_store, "_read_regular_with_stat", observe)
+    report = cleanup.report_terminal_worktrees(repo)
+    assert report["summary"] == {"candidate": 2}
+    assert [(row["task_id"], row["action"]) for row in report["tasks"]] == [
+        ("owner", "report"), ("borrower", "report"), ("damaged", "error"),
+    ]
+    for row in report["tasks"][:2]:
+        assert (row["worktree_path"], row["dirty"], row["unpushed"]) == (str(tree.relative_to(repo)), 1, 1)
+    assert (unrecorded / "dirty").is_file()
+    assert not reads.intersection(absent)
+
+
+def test_rescue_does_not_block_archive_moves_during_git(rescue_repo, monkeypatch):
+    """Git probes must neither block a move nor report the moved record a second time."""
+    import fcntl
+
+    repo, tree, tasks = rescue_repo
+    (tasks / "probe.json").write_text(json.dumps({
+        "task_id": "probe", "status": "done", "finished_at": "2000-01-01T00:00:00Z", "worktree_path": str(tree),
+    }))
+    (tree / "dirty").touch()
+    inspect = cleanup._inspect_terminal_git
+    archive = tasks / "archive"
+    archive.mkdir()
+
+    def probe(*args):
+        descriptor = os.open(tasks, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if (tasks / "probe.json").exists():
+                (tasks / "probe.json").rename(archive / "probe.json")
+        finally:
+            os.close(descriptor)
+        return inspect(*args)
+
+    monkeypatch.setattr(cleanup, "_inspect_terminal_git", probe)
+    assert cleanup.report_terminal_worktrees(repo)["summary"] == {"candidate": 1}
+    assert (archive / "probe.json").is_file()
+
+
 def test_rescue_report_survives_a_listed_terminal_record_moving(tmp_path, monkeypatch):
     """Defect class: archiving a listed terminal task yields a false rescue error."""
     monkeypatch.setattr(cleanup.worktree_git, "control_plane_root", lambda repo: repo)
@@ -2260,14 +2378,14 @@ def test_rescue_report_survives_a_listed_terminal_record_moving(tmp_path, monkey
     hot.write_text(json.dumps({"task_id": "retired", "status": "done"}))
     from lu_machinery.orchestration import task_record_store
 
-    read_bytes = task_record_store.read_regular_bytes
+    read_bytes = task_record_store._read_regular_with_stat
 
-    def archive_before_read(path):
+    def archive_before_read(path, identity=None):
         if path == hot and hot.exists():
             hot.rename(archived)
-        return read_bytes(path)
+        return read_bytes(path, identity)
 
-    monkeypatch.setattr(task_record_store, "read_regular_bytes", archive_before_read)
+    monkeypatch.setattr(task_record_store, "_read_regular_with_stat", archive_before_read)
 
     assert cleanup.report_terminal_worktrees(tmp_path) == {"summary": {"candidate": 0}, "tasks": []}
     assert archived.is_file()

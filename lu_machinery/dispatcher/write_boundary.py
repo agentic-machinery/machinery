@@ -2902,7 +2902,6 @@ class _Boundary:
         from lu_machinery.agent_runtime.env_sanitize import (
             CLAUDE_POLICY_CACHE_NAMES,
             CLAUDE_PROFILE_STORE_ENTRIES,
-            claude_access_record,
             claude_profile_store_dirs,
         )
 
@@ -2944,6 +2943,7 @@ class _Boundary:
             helper = json_depth.loads(copies.get(login / "settings.json", b"{}"), max_depth=512).get("apiKeyHelper")
         except (ValueError, AttributeError):
             helper = None
+        access = None
         if helper is not None:
             words = shlex.split(helper) if isinstance(helper, str) else []
             key = Path(words[1]) if len(words) == 2 and words[0] == "cat" else None
@@ -2951,21 +2951,23 @@ class _Boundary:
                 raise Refused("the selected Claude key helper is not 'cat <absolute file>'")
             reads.append(Path(os.path.realpath(key)))
         elif os.path.lexists(login / ".credentials.json"):
-            from lu_machinery.agent_runtime.attempt_boundary import _claude_oauth_record
+            from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused
+            from lu_machinery.agent_runtime.codex_accounts import checked_claude_access
             from lu_machinery.review.isolation import ReviewIsolationError
 
             try:
-                selected = _claude_oauth_record(login / ".credentials.json")
-            except ReviewIsolationError as exc:
-                raise Refused(str(exc)) from None
-            if selected is None:
-                raise Refused("claude_account_credentials_missing")
-            copies[login / ".credentials.json"] = json.dumps({"claudeAiOauth": claude_access_record(selected[1])}).encode()
+                access = checked_claude_access(login, home)
+            except (OSError, ClaudeAccountRefused, ReviewIsolationError):
+                raise Refused("claude_account_credentials_unavailable") from None
         projection = self.base / "claude-login"
         projection.mkdir(mode=0o700)
         for path, content in copies.items():
             _write_private(projection / path.name, content, 0o600)
         self.receipt["claude_login"] = {"copies": sorted(path.name for path in copies), "key_file": bool(reads)}
+        if access is not None:
+            # Mount a directory, not the current inode. The timer replaces the file by rename.
+            reads.append(access)
+            (projection / ".credentials.json").symlink_to(access / ".credentials.json")
         return (projection, login), reads
 
     def _codex_home(self, credentials: list[Path]) -> Path:

@@ -437,6 +437,7 @@ tests/fleet/test_grok_product_usage.py
 tests/fleet/test_idle_settle.py
 tests/fleet/test_ignored_task_output.py
 tests/fleet/test_pr_owner_check.py
+tests/fleet/test_prepaid_status.py
 tests/fleet/test_quota_history.py
 tests/fleet/test_reaper_regenerable_cap.py
 tests/fleet/test_regenerable_output.py
@@ -736,6 +737,7 @@ tests/dispatcher/test_queued_start.py
 tests/dispatcher/test_real_run.py
 tests/dispatcher/test_dispatch_card_gate.py
 tests/dispatcher/test_dispatch_docs_injection.py
+tests/dispatcher/test_coordinator_models.py
 tests/dispatcher/test_core_branch_start.py
 tests/dispatcher/test_core_delivery.py
 tests/dispatcher/test_core_delivery_heads.py
@@ -760,6 +762,7 @@ tests/dispatcher/test_placed_coordinator_relay.py
 tests/dispatcher/test_placed_github_read.py
 tests/dispatcher/test_path_grants.py
 tests/dispatcher/test_placed_relay.py
+tests/dispatcher/test_placed_review_ledger.py
 tests/dispatcher/test_placed_sources.py
 tests/dispatcher/test_placement_dispatch.py
 tests/dispatcher/test_placement_review_dispatch.py

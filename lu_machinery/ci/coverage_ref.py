@@ -173,7 +173,15 @@ def run_shard(output: Path, shard: int, pytest_args: list[str]) -> int:
 
 def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result: str) -> int:
     output.mkdir(parents=True, exist_ok=True)
-    manifest = {
+    shards: list[dict[str, object]] = []
+    errors: list[str] = []
+    failed_nodeids: list[str] = []
+    crashed_nodeids: list[str] = []
+    unfinished_nodeids: list[str] = []
+    unmapped_files: list[str] = []
+    unreported_files: list[str] = []
+    non_reportable_files: list[str] = []
+    manifest: dict[str, object] = {
         "sha": sha,
         "workflow_run_id": os.environ["GITHUB_RUN_ID"],
         "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -184,20 +192,19 @@ def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result:
         "matrix_result": matrix_result,
         "versions": {},
         "complete": False,
-        "shards": [],
-        "errors": [],
+        "shards": shards,
+        "errors": errors,
         "tests_passed": False,
-        "failed_nodeids": [],
-        "crashed_nodeids": [],
-        "unfinished_nodeids": [],
-        "unmapped_files": [],
-        "unreported_files": [],
-        "non_reportable_files": [],
+        "failed_nodeids": failed_nodeids,
+        "crashed_nodeids": crashed_nodeids,
+        "unfinished_nodeids": unfinished_nodeids,
+        "unmapped_files": unmapped_files,
+        "unreported_files": unreported_files,
+        "non_reportable_files": non_reportable_files,
     }
-    errors = manifest["errors"]
-    data_files = []
+    data_files: list[str] = []
     seen_nodeids: set[str] = set()
-    duration_hashes = set()
+    duration_hashes: set[str] = set()
     # Plain pytest failures return success from run_shard. Any failed job therefore
     # has an additional failure, such as pg_skip_guard or an artifact upload.
     if matrix_result != "success":
@@ -216,7 +223,7 @@ def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result:
             directory = root / f"coverage-shard-{shard}"
             try:
                 receipt = loads((directory / "receipt.json").read_text(encoding="utf-8"), max_depth=512)
-                manifest["shards"].append(receipt)
+                shards.append(receipt)
                 if manifest["core"] is None:
                     manifest["core"] = receipt.get("core")
                     manifest["subprocess_patch"] = receipt.get("subprocess_patch")
@@ -256,9 +263,9 @@ def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result:
                 if not (completed | failed | crashed) <= set(nodeids):
                     raise ValueError("outcome IDs were not collected")
                 unfinished = set(nodeids) - completed
-                manifest["failed_nodeids"].extend(sorted(failed))
-                manifest["crashed_nodeids"].extend(sorted(crashed))
-                manifest["unfinished_nodeids"].extend(sorted(unfinished))
+                failed_nodeids.extend(sorted(failed))
+                crashed_nodeids.extend(sorted(crashed))
+                unfinished_nodeids.extend(sorted(unfinished))
                 if unfinished or crashed or receipt["collection_errors"]:
                     errors.append(f"shard {shard}: unfinished tests, worker crash or collection errors")
                 if receipt["pytest_exit_status"] not in (0, 1) or (
@@ -296,14 +303,17 @@ def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result:
             cov.set_option("run:relative_files", True)
             cov.combine(data_paths=data_files, strict=True, keep=True)
             cov.save()
-            source_roots = set(cov.get_option("run:source"))
+            raw_source_roots = cov.get_option("run:source")
+            if not isinstance(raw_source_roots, list):
+                raise TypeError(f"run:source must be a list, got {type(raw_source_roots).__name__}")
+            source_roots = set(raw_source_roots)
             reportable = []
             for name in sorted(cov.get_data().measured_files()):
                 path = Path(name)
                 # Jinja2 template code and the hook test's embedded Python carry
                 # non-.py filenames. They are listed, never missing evidence.
                 if path.suffix != ".py":
-                    manifest["non_reportable_files"].append(name)
+                    non_reportable_files.append(name)
                     continue
                 if (
                     path.is_absolute()
@@ -314,33 +324,36 @@ def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result:
                     or not path.is_file()
                     or not path.resolve().is_relative_to(Path.cwd())
                 ):
-                    manifest["unmapped_files"].append(name)
+                    unmapped_files.append(name)
                     errors.append(f"unmapped measured path: {name}")
                 else:
                     reportable.append(name)
             if manifest["contexts"] and not cov.get_data().measured_contexts() - {""}:
                 errors.append("requested per-test contexts were not retained")
             report_path = output / "coverage.json"
-            report = {"meta": {"branch_coverage": True}, "files": {}}
+            report_files: dict[str, dict[str, object]] = {}
+            report: dict[str, object] = {"meta": {"branch_coverage": True}, "files": report_files}
             if reportable:
                 try:
                     cov.json_report(morfs=reportable, outfile=str(report_path), ignore_errors=True)
-                    report = loads(report_path.read_text(encoding="utf-8"), max_depth=512)
+                    loaded_report = loads(report_path.read_text(encoding="utf-8"), max_depth=512)
+                    report = loaded_report
+                    report_files = loaded_report["files"]
                 except coverage.exceptions.NoDataError:
                     pass  # Every unreportable file is a completeness error below.
             # Keep a diagnostic report even if all paths or sources are unusable;
             # the combined database still retains every measured arc.
-            manifest["unreported_files"] = sorted(set(reportable) - set(report["files"]))
-            for name in manifest["unreported_files"]:
+            unreported_files[:] = sorted(set(reportable) - set(report_files))
+            for name in unreported_files:
                 errors.append(f"unreported measured path: {name}")
             # coverage JSON reports branch arcs only; preserve *all* executed arcs too.
-            for name, file_data in report["files"].items():
+            for name, file_data in report_files.items():
                 file_data["executed_arcs"] = sorted(cov.get_data().arcs(name) or [])
             report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             manifest["coverage_sha256"] = hashlib.sha256(report_path.read_bytes()).hexdigest()
             manifest["total_collected_count"] = len(seen_nodeids)
             manifest["complete"] = not errors
-            manifest["tests_passed"] = not errors and not manifest["failed_nodeids"]
+            manifest["tests_passed"] = not errors and not failed_nodeids
     except Exception as error:
         # This is the artifact boundary: even missing coverage/dependencies must leave a failure manifest.
         errors.append(f"combine: {error}")
@@ -354,7 +367,7 @@ def combine(root: Path, output: Path, sha: str, shard_count: int, matrix_result:
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         # Bound both entry counts and lengths, including errors. Full IDs and
         # diagnostics remain in the artifact even for very large parameter sets.
-        preview = {}
+        preview: dict[str, object] = {}
         for key, value in summary.items():
             if isinstance(value, list):
                 preview[f"{key}_count"] = len(value)

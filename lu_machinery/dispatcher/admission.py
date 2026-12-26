@@ -294,28 +294,38 @@ def claude_budget(label: str | None, requested: str | None) -> float | None:
         raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code} (account {label})") from None
 
 
-def claude_launch(spec, invocation, *, pin_access: bool = False):
+def claude_launch(spec, invocation, *, writer: bool = False):
     """Serialize a labelled status check with renewal. Never weaken the guard to accept token changes."""
     from lu_machinery.agent_runtime.attempt_boundary import (
+        DEFAULT_CLAUDE_ACCOUNT,
         SECOND_CLAUDE_ACCOUNT,
         ClaudeAccountRefused,
         load_claude_account_binding,
     )
     from lu_machinery.agent_runtime.codex_accounts import _login_lock
+    from lu_machinery.dispatcher.write_boundary import BROKER_ENV
 
     try:
         if spec.agent == "claude" and spec.claude_account == SECOND_CLAUDE_ACCOUNT:
             binding = load_claude_account_binding(SECOND_CLAUDE_ACCOUNT)
-            with _login_lock(binding.config_dir):
-                return _claude_launch(spec, invocation, pin_access=pin_access)
-        return _claude_launch(spec, invocation, pin_access=pin_access)
+            login = binding.config_dir
+        elif (spec.agent == "claude" and spec.claude_account in (None, DEFAULT_CLAUDE_ACCOUNT)
+              and (writer or invocation.env.get(BROKER_ENV))):
+            env = invocation.env
+            login = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude")
+            if not os.path.lexists(login / ".credentials.json"):
+                return invocation
+        else:
+            return _claude_launch(spec, invocation, writer=False)
+        with _login_lock(login) as lock:
+            return _claude_launch(spec, invocation, writer=writer, lock=lock)
     except ClaudeAccountRefused as exc:
         raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code}") from None
     except OSError:
         raise ValueError("CLAUDE_ACCOUNT_REFUSED: claude_account_config_dir_unavailable") from None
 
 
-def _claude_launch(spec, invocation, *, pin_access: bool):
+def _claude_launch(spec, invocation, *, writer: bool, lock: int | None = None):
     """Bind a labelled Claude run to its verified login, at the launch boundary (#10619).
 
     Composes the legacy worker-side checks (``adapters/claude.py`` ``_claude_account_binding`` and
@@ -325,8 +335,8 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
     environment, must report the bound subscription login and nothing else, so a checkout setting
     such as ``apiKeyHelper`` refuses (``claude_account_auth_method_conflict``); the inputs must not
     change while verified and no machine policy may exist. The returned argv runs the CLI behind
-    the legacy launch guard, which recomputes the inputs digest in the spawned process. The default
-    label and other seats are returned unchanged. A refusal raises ``ValueError`` with the code.
+    the legacy launch guard, which recomputes the inputs digest in the spawned process. A default
+    subscription shares the timer’s verified access view. A refusal raises ``ValueError`` with the code.
 
     An API-key label (C-2643) runs the same way, except that the run's one ``--settings`` (repeats
     are last-wins) becomes the bound directory's own ``settings.json``, whose key helper is then
@@ -345,13 +355,14 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
         resolve_claude_account_label,
         verify_claude_account,
     )
+    from lu_machinery.agent_runtime.codex_accounts import _claude_owner, _prove_claude_login, claude_worker_access
     from lu_machinery.agent_runtime.env_sanitize import (
         claude_access_record,
         claude_credential_fingerprint,
         claude_fingerprints_match,
         claude_labelled_inputs_digest,
         claude_login_credential_fingerprint,
-        pin_claude_access,
+        claude_writer_config,
     )
     from lu_machinery.dispatcher.types import Invocation
     from lu_machinery.dispatcher.write_boundary import BROKER_ENV
@@ -362,12 +373,17 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
     try:
         label = resolve_claude_account_label(spec.claude_account)
         if label == DEFAULT_CLAUDE_ACCOUNT:
-            if pin_access:
+            if lock is not None:
                 env = invocation.env
                 login = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude")
-                selected = _claude_oauth_record(login / ".credentials.json")
-                if selected:
-                    pin_claude_access(env, selected[0])
+                selected = _claude_oauth_record(Path(".credentials.json"), dir_fd=lock)
+                if not selected or not os.path.samestat(os.fstat(lock), (Path.home() / ".claude").stat()):
+                    raise ClaudeAccountRefused("claude_account_unverified")
+                account = _claude_owner(label, lock)
+                _prove_claude_login(selected[1], account)
+                access_dir = claude_worker_access(login, lock, account["accountUuid"], selected[1])
+                if writer:
+                    claude_writer_config(env, login, access_dir, default=True)
             return invocation
         binding = verify_claude_account(label)
         if binding is None:  # only the default label verifies without a binding
@@ -383,24 +399,23 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
         if sources != adapter.LABELLED_ACCOUNT_SETTING_SOURCES:
             raise ClaudeAccountRefused("claude_account_settings_changed")
 
-        def digest(projected: str | None = None) -> str:
+        def digest(projected: str | None = None, view: str | None = None) -> str:
             return claude_labelled_inputs_digest(
                 login_dir=login_dir, cwd=spec.worktree, settings=settings, setting_sources=sources, environ=env,
-                projected_credential=projected,
+                projected_credential=projected, projected_login_dir=view,
             )
 
         verified = digest()
-        projected = access = None
-        if not binding.api_key and (pin_access or env.get(BROKER_ENV)):
+        projected = None
+        selected = None
+        if not binding.api_key and (writer or env.get(BROKER_ENV)):
             # Bind the actual record the boundary will project. The full record still has to
             # match the one classified by the provider, before and after the status probes.
-            selected = _claude_oauth_record(binding.config_dir / ".credentials.json")
+            if lock is None or not os.path.samestat(os.fstat(lock), binding.config_dir.stat()):
+                raise ClaudeAccountRefused("claude_account_settings_changed")
+            selected = _claude_oauth_record(Path(".credentials.json"), dir_fd=lock)
             if not selected or not claude_fingerprints_match(claude_credential_fingerprint(selected[1]), binding.credential):
                 raise ClaudeAccountRefused("claude_account_settings_changed")
-            if pin_access:
-                access = selected[0]
-            else:
-                projected = digest(claude_credential_fingerprint(claude_access_record(selected[1])))
         adapter._verify_labelled_auth_method(
             (argv[0],), settings, cwd=spec.worktree, env=env, login_dir=login_dir, api_key=binding.api_key
         )
@@ -411,9 +426,14 @@ def _claude_launch(spec, invocation, *, pin_access: bool):
         ):
             raise ClaudeAccountRefused("claude_account_settings_changed")
         refuse_claude_machine_policy()
-        if access is not None:
-            # Only after the status checks, and only the exact access token whose plan we proved.
-            pin_claude_access(env, access)
+        if selected is not None and lock is not None and binding.account_uuid:
+            access_dir = claude_worker_access(binding.config_dir, lock, binding.account_uuid, selected[1])
+            launch_env = env.copy()
+            view = claude_writer_config(launch_env, binding.config_dir, access_dir, default=False) if writer else None
+            projected = digest(claude_credential_fingerprint(claude_access_record(selected[1])), view)
+            if not claude_fingerprints_match(digest(), verified):
+                raise ClaudeAccountRefused("claude_account_settings_changed")
+            env = launch_env
         note_claude_account_verified(
             label, CLAUDE_AUTH_API_KEY_HELPER if binding.api_key else CLAUDE_AUTH_SUBSCRIPTION_LOGIN
         )
