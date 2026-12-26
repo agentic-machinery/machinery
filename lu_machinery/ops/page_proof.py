@@ -331,7 +331,7 @@ def posted(link, get):
     """The comment behind a link, when it exists and somebody of the project wrote it."""
     match = re.fullmatch(rf"https://github.com/{re.escape(SITE)}/(pull|issues)/(\d+)#(issuecomment-|discussion_r)(\d+)", link)
     comment = match and get(f"{'issues' if match[3] == 'issuecomment-' else 'pulls'}/comments/{match[4]}")
-    if comment and comment.get("html_url") == link and comment.get("author_association") in integration_sweep.TRUSTED_ASSOCIATIONS:
+    if comment and comment.get("html_url") == link and str(comment.get("author_association")) in integration_sweep.TRUSTED_ASSOCIATIONS:
         return comment
     return None
 
