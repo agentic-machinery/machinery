@@ -18,8 +18,10 @@ from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import product_root
+from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+from lu_machinery.review import closeout_cli
 from lu_machinery.review.model_catalog import canonical_model_id
 from lu_machinery.review.second_seat import concrete_family
 from lu_machinery.state_paths import batch_state_dir
@@ -53,18 +55,13 @@ class Runs:
 
     def __init__(self, state, page):
         self.root = state / "tasks"
-        self.root.stat()
         self.page = page
         self.history = page_history.read(state, page)
         self.used = set()
-
-    @cached_property
-    def names(self):
-        names = {self.root: os.listdir(self.root)}
+        self.names = {self.root: os.listdir(self.root)}
         archive = self.root / store.ARCHIVE_DIR_NAME
         with suppress(FileNotFoundError):
-            names[archive] = os.listdir(archive)
-        return names
+            self.names[archive] = os.listdir(archive)
 
     @cached_property
     def results(self):
@@ -123,21 +120,20 @@ class Runs:
                 reason = "outside run time"
                 continue
             if fp is not None:
-                prompt = store.read_regular_bytes(path.with_suffix(".prompt"))
+                prompt = store.read_regular_bytes(self.root / path.with_suffix(".prompt").name)
                 if digest(prompt) != run.get("prompt_sha256") or not mentions(prompt.decode(), fp):
                     reason = "page fingerprint absent from input"
                     continue
-            if answer is not None or sound:
-                result = store.read_regular_bytes(path.with_suffix(".result"))
-                if digest(result) != run.get("result_sha256"):
-                    reason = "result hash differs"
-                    continue
-                if sound and f"Sound run: {nonce} {sound}" not in result.decode().splitlines():
-                    reason = "run did not confirm these measurements"
-                    continue
-                if answer is not None and result not in (answer, answer + b"\n"):
-                    reason = "answer differs"
-                    continue
+            result = store.read_regular_bytes(path.with_suffix(".result"))
+            if digest(result) != run.get("result_sha256"):
+                reason = "result hash differs"
+                continue
+            if sound and f"Sound run: {nonce} {sound}" not in result.decode().splitlines():
+                reason = "run did not confirm these measurements"
+                continue
+            if answer is not None and result not in (answer, answer + b"\n"):
+                reason = "answer differs"
+                continue
             self.used.add(key)
             return Step(self.page, step, 0, key[0] if emit.record_visibility(run) == emit.PUBLIC else "private run", run)
         return Step(self.page, step, 1, reason)
@@ -167,9 +163,7 @@ def readings(page, rec, runs, required):
     if not isinstance(names, list) or len(names) != len(lines) or ("task" in rec and not all(names)):
         yield Step(page, "teacher_read", 1, "expected one task per answer")
         return
-    previous = None
-    proved = []
-    points = []
+    previous, proved, points = None, [], []
     for line, answer, name in zip(lines, answers, names, strict=True):
         version = answer["fingerprint"]
         step = "teacher_read" if not proved or version == before != fp else "teacher_reread"
@@ -251,7 +245,33 @@ def sound_check(page, rec, runs, receipt):
     return runs.find("sound", run["runner"], nonce=run["run_id"], at=at, sound=rec["sound_sha256"])
 
 
-def prove(page, read, get):
+def head_review(page, runs, get, path, pr, target_sha):
+    step = "ukrainian_review"
+    if pr is None:
+        ok, commits, _ = page_life.collect_git_file_index(product_root(), [path])
+        if not ok:
+            raise OSError
+        number = commits.get(path, {}).get("pr_number")
+        pull = get(f"pulls/{number}") if number else None
+        if not pull or pull["merge_commit_sha"] != commits[path]["sha"]:
+            return Step(page, step, 1, "no matching publication PR")
+        paths = local_changes(commits[path]["sha"], target_sha)
+        if path in paths or page in changed_paths(paths):
+            return Step(page, step, 1, "changed since review")
+        pr = number, pull["head"]["sha"]
+    number, head = pr
+    comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), SITE, number)
+    verdict = integration_sweep.lookup_verdict(comments, head, login, learner_content=True)
+    if verdict.state != "APPROVED" or not verdict.task or verdict.family not in verdict.ukrainian_seats:
+        return Step(page, step, 2 if verdict.state == "unknown" else 1, "no final approval")
+    row = runs.find(step, verdict.task, model=verdict.model)
+    if row.run and (row.run.get("worktree_base_sha") != head
+                    or page_life._parse_utc_ts(row.run["started_at"]) != verdict.started):
+        return Step(page, step, 1, "wrong reviewed head")
+    return row
+
+
+def prove(page, read, get, pr=None, target_sha=None):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
@@ -265,11 +285,10 @@ def prove(page, read, get):
             required.setdefault("final_read", {})
         if kind == "a1" and slug == "index":
             required = {}
-        elif kind == "a1":
-            absent = {"teacher_read", "teacher_repairs", "teacher_reread", "sound", "ukrainian_check", "final_read"} - required.keys()
-            if absent:
-                yield Step(page, "workflow", 1, "incomplete plan")
-                return
+        elif kind == "a1" and {"teacher_read", "teacher_repairs", "teacher_reread", "sound",
+                               "ukrainian_check", "final_read"} - required.keys():
+            yield Step(page, "workflow", 1, "incomplete plan")
+            return
 
         def path(sid, default):
             return page_life._expand_template(required.get(sid, {}).get("path", default), kind=kind, slug=slug)
@@ -288,16 +307,19 @@ def prove(page, read, get):
         step = "sound"
         if step in required or "sound_check_run" in rec:
             yield sound_check(page, rec, runs, read(path(step, "plans/a1-course/lessons/{slug}/receipt.json")))
+        step = "ukrainian_review"
+        yield head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
     except UNKNOWN:
         yield Step(page, step, 2, "cannot read evidence")
 
 
 def changed(files):
+    return changed_paths(f["filename"] for f in files if f["status"] != "removed")
+
+
+def changed_paths(paths):
     pages = set()
-    for file in files:
-        if file["status"] == "removed":
-            continue
-        path = file["filename"]
+    for path in paths:
         for pattern, replacement in (
             (r"site/src/data/a1/lessons/([^/]+)/.+", r"a1/\1"),
             (r"site/src/pages/a1/index\.astro", "a1/index"),
@@ -329,7 +351,7 @@ def github(reader, cwd, env):
     return get
 
 
-def target(get, head, pages):
+def target(get, head, pages, pr=None):
     if not SHA.fullmatch(head):
         raise ValueError
 
@@ -340,7 +362,7 @@ def target(get, head, pages):
         return json_depth.loads(base64.b64decode(data["content"]), max_depth=page_life._MAX_JSON_DEPTH)
 
     for page in pages:
-        yield from prove(page, read, get)
+        yield from prove(page, read, get, pr, head)
 
 
 def comparison(get, base, head):
@@ -349,13 +371,15 @@ def comparison(get, base, head):
     diff = get(f"compare/{base}...{head}?per_page=1")
     if diff["status"] not in ("ahead", "identical") or not isinstance(diff["files"], list):
         raise ValueError
-    if len(diff["files"]) >= 300:  # GitHub truncates the file list.
-        paths = subprocess.check_output(
-            ["git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", base, head, "--"],
-            cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
-        ).decode().split("\0")
-        return changed({"filename": path, "status": "modified"} for path in paths if path)
-    return changed(diff["files"])
+    # GitHub truncates the file list at 300.
+    return changed_paths(local_changes(base, head)) if len(diff["files"]) >= 300 else changed(diff["files"])
+
+
+def local_changes(base, head):
+    return subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", base, *([head] if head else []), "--"],
+        cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
+    ).decode().split("\0")
 
 
 def deployment(get):
@@ -428,11 +452,9 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
             if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
                 raise ValueError
-            rows = list(target(get, head, changed(files)))
+            rows = list(target(get, head, changed(files), (args.pr, head)))
         for row in rows:
             print(row)
-        if not rows:
-            print("No changed pages")
         return max((row.code for row in rows), default=0)
     except UNKNOWN:
         print("Page proof unknown, cannot read the pull request or evidence")

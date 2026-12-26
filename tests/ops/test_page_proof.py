@@ -4,13 +4,16 @@ import base64
 import hashlib
 import json
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 
 from lu_machinery.api import page_history
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.opsec import prepublish as gate
+from lu_machinery.orchestration.stale_task_records import archive_terminal
 from lu_machinery.publish import github as pub
+from lu_machinery.review import closeout_cli
 from tests.opsec_fixtures import CATALOG
 
 PAGE = "a1/lesson-05"
@@ -81,7 +84,22 @@ def site(tmp_path, monkeypatch):
         record["step_timestamps"][step] = stamp(n)
         api[f"issues/comments/{n}"] = dict(created_at=stamp(n), html_url=url, body=body)
         add(step, n, fp, body)
+    add("independent", 9, NEW, "VERDICT: APPROVE")
+    task = tasks / "independent.json"
+    write(task, dict(json.loads(task.read_text()), page=None, worktree_base_sha=HEAD, pr=42, review_profile="ukrainian"))
+    api["pulls/42"] = {"head": {"sha": HEAD}, "merge_commit_sha": BASE}
+    marker = (f"### Cross-family review\nReview profile: ukrainian\nSources MCP calls: 1\nhead: {HEAD}\n"
+              "Reviewer family: google\nVERDICT: APPROVED\nReviewer model: gemini-4-neon-high\nReviewer effort: high\n"
+              "Authored by: gpt-6.3-astra\nTask id: independent\n\n"
+              f"<!-- cf-verdict v1 sha={HEAD} task=independent started={stamp(9)[:-1]}.000000Z verdict=APPROVED "
+              "model=gemini-4-neon-high family=google review_profile=ukrainian sources_calls=1 effort=high -->")
+    comment = dict(body=marker, user={"login": "seat"}, author_association="MEMBER",
+                   created_at=stamp(11), updated_at=stamp(11), id=999)
+    monkeypatch.setattr(closeout_cli, "load_pull_request_comments", lambda *_: ([comment], "seat"))
+    monkeypatch.setattr(proof.page_life, "collect_git_file_index", lambda _, files: (
+        True, {files[0]: {"pr_number": 42, "sha": BASE}}, {}))
     write(tmp_path / RECORD, record)
+    monkeypatch.setattr(proof, "local_changes", lambda *_: [])
     monkeypatch.setattr(proof, "github", lambda *_: api.get)
     return tmp_path, record, api
 
@@ -135,16 +153,17 @@ def test_invented_steps_cannot_be_proved_by_consistent_page_history(site, capsys
     assert f"{PAGE}  {step}  missing" in capsys.readouterr().out
 
 
-def test_archived_hash_lookup_does_not_depend_on_the_dashboard_or_modify_history(site, capsys):
+@pytest.mark.parametrize("named", [True, False])
+def test_archived_prompt_stays_in_hot_store_and_lookup_does_not_modify_history(site, capsys, named):
     root, record, _ = site
-    del record["task"]
+    if not named:
+        del record["task"]
     write(root / RECORD, record)
     history = root / "page-history" / f"{PAGE}.json"
     history.unlink()
     tasks = root / "tasks"
-    (tasks / "archive").mkdir()
-    for path in tasks.glob("first.*"):
-        path.rename(tasks / "archive" / path.name)
+    archive_terminal(tasks, apply=True, now=datetime(2100, 1, 1, tzinfo=UTC))
+    assert (tasks / "archive/first.json").exists()
     assert proof.main(["--page", PAGE]) == 0
     assert "teacher_read  proved  first" in capsys.readouterr().out
     assert not history.exists()
@@ -184,7 +203,7 @@ def test_renamed_learner_page_is_not_treated_as_code(path, page):
     assert proof.changed([{"filename": path, "status": "renamed"}]) == [page]
 
 
-@pytest.mark.parametrize("case", ["missing", "unknown", "code", "proved", "moved"])
+@pytest.mark.parametrize("case", ["missing", "unknown", "code", "proved", "private", "moved"])
 def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, case, monkeypatch, synthetic_opsec):
     root, _, api = site
     monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
@@ -201,6 +220,9 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
         "status": "ahead", "files": [{"filename": "site/src/theme.css" if case == "code" else PATH, "status": "added"}]}
     for path in [RECORD, SOUND, "plans/workflow/a1.json"]:
         api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode((root / path).read_bytes()).decode()}
+    if case == "private":
+        task = root / "tasks/first.json"
+        write(task, dict(json.loads(task.read_text()), ticket_source_private=True))
     if case == "missing":
         del api["issues/comments/8"]
     if case == "unknown":
@@ -227,8 +249,17 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
         pub.publish("workflow-run", **fields)
         assert len(sent) == 1 and sent[0][:4] == ["gh", "workflow", "run", "deploy-pages.yml"]
         history = page_history.read(root, PAGE)
-        assert [row["publication_proof"]["head"] for row in history["tasks"] if "publication_proof" in row] == (
-            [HEAD] * 5 if case == "proved" else [])
+        proofs = {row["task_id"]: row["publication_proof"] for row in history["tasks"] if "publication_proof" in row}
+        if case == "code":
+            assert not proofs
+        else:
+            assert proofs["independent"] == {"head": HEAD, "step": "ukrainian_review"}
+            assert proofs["first"] == {"head": HEAD, "step": "teacher_read"}
+            assert set(proofs) == {"first", "last", "sound", "independent", "ukrainian_check", "final_read"}
+        if case == "private":
+            private = next(row for row in history["tasks"] if row.get("private"))
+            assert not private.keys() & {"model", "result_sha256", "prompt_sha256"}
+            assert "publication_proof" not in page_history.public_view(private)
 
 
 @pytest.mark.parametrize(("case", "page", "step"), [
@@ -309,3 +340,28 @@ def test_truncated_github_difference_cannot_hide_a_late_page_change(tmp_path, mo
     (tmp_path / PATH).unlink()
     files = [{"filename": f"code/{n}", "status": "modified"} for n in range(300)]
     assert proof.comparison(lambda _: {"status": "ahead", "files": files}, base, head) == [PAGE]
+
+
+def test_a2_teacher_answers_cannot_replace_the_final_head_ukrainian_review(site, capsys):
+    """The record predates workflow files. A review of the previous revision is stale."""
+    root, record, api = site
+    page = "a2/practice"
+    record["page"] = page
+    for key in ("writer", "editor", "reviewer", "verdicts", "step_timestamps", "sound_check_run", "sound_sha256"):
+        del record[key]
+    for name in ("first", "last"):
+        task = root / "tasks" / f"{name}.json"
+        write(task, dict(json.loads(task.read_text()), page=page))
+    write(root / f"plans/teacher-reads/{page}.json", record)
+    api["pulls/42"]["head"]["sha"] = BASE
+    assert proof.main(["--page", page]) == 1
+    assert "ukrainian_review  missing" in capsys.readouterr().out
+    api["pulls/42"]["head"]["sha"] = HEAD
+    assert proof.main(["--page", page]) == 0
+    assert "ukrainian_review  proved  independent" in capsys.readouterr().out
+
+
+def test_new_lesson_changes_cannot_reuse_a_previous_publication_review(site, monkeypatch, capsys):
+    monkeypatch.setattr(proof, "local_changes", lambda *_: [PATH])
+    assert proof.main(["--page", PAGE]) == 1
+    assert "ukrainian_review  missing" in capsys.readouterr().out
