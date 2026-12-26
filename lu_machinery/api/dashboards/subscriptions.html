@@ -171,8 +171,8 @@ function renderLimitRow(item, receivedAt) {
     forecastHtml = `<span class="${red ? "bad" : "warn"}"><span class="headroom-pill">${red ? "RED" : "AMBER"}</span>${escapeHtml(amt)}</span>${back ? ` · ${back}` : ""}`;
   } else if (item.category === "fine") {
     rowCls = "is-fine";
-    forecastCls = "ok";
-    forecastHtml = "Fine";
+    forecastCls = "";
+    forecastHtml = '<span class="limits-fine">Fine</span>';
   } else {
     const parts = [escapeHtml(item.forecast || `Unknown: ${plainReason(item.reason) || "cannot be judged"}`)];
     if (item.window === "credit" && typeof item.balance === "number") parts.push(escapeHtml(`${formatAmount(item.balance, item.unit)} left`));
@@ -228,7 +228,10 @@ function renderLimitsBlock(aiAccounts, receivedAt = Date.now(), covered = null) 
   // Keep the original ranking for the headline, even when the first row is a different account.
   const items = [limits.runs_out, limits.unspent, limits.fine, limits.unknown]
     .flatMap(group => Array.isArray(group) ? group : []).filter(keep)
-    .sort((a, b) => String(limitName(a).account).localeCompare(String(limitName(b).account)));
+    .sort((a, b) => {
+      const left = limitName(a), right = limitName(b);
+      return String(left.account).localeCompare(String(right.account)) || String(left.kind).localeCompare(String(right.kind));
+    });
   if (covered && !items.length) return "";
   const headline = covered
     ? '<p class="limits-scope">Other limits not listed in the account table above. Forecast and routing come from separate sources.</p>'

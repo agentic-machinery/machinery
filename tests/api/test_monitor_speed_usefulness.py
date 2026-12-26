@@ -2076,6 +2076,14 @@ assert.match(limitsHeadline(aiAccounts.limits), /Gemini account b \(Claude\/GPT\
 const names = [...html.matchAll(/class="limit-name">([^<]+)</g)].map(match => match[1]);
 assert.deepEqual(names, ["Codex a", "Gemini account a (Gemini)", "Gemini account b (Claude/GPT)",
   "Gemini account b (Gemini)", "Google AI plan a"]);
+// Two limits of the same account must not trade places as one runs out.
+const weekly = aiAccounts.limits.runs_out[1];
+const session = {...weekly, window: "session", kind_label: "5-hour"};
+for (const [urgent, other] of [[weekly, session], [session, weekly]]) {
+  const limits = {runs_out: [urgent], fine: [{...other, category: "fine"}]};
+  const both = renderLimitsBlock({limits}, now);
+  assert.deepEqual([...both.matchAll(/class="limit-kind">([^<]+)</g)].map(m => m[1]), ["5-hour", "Weekly"]);
+}
 assert.match(html, /Used up now/);
 assert.match(html, /Routing: held \(weekly window used up\)/);
 assert.match(html, /at this speed used up on 1 Jan 11:00 UTC, 4 hours too early/);
