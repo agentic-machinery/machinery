@@ -1213,6 +1213,66 @@ def test_ending_wave_releases_query_worker_while_loader_is_stalled(
         assert loader.result(timeout=3).status_code == (503 if public else 200)
 
 
+def test_trusted_wave_releases_waiting_spec_as_unavailable_without_losing_last_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled shared load must leave one real query worker free and a typed failure on the waiting job."""
+    from lu_machinery.telemetry import query
+
+    ctx = fixture_context(tmp_path)
+    spec = SNAPSHOT_SPECS_BY_KEY["telemetry:errors:6h:trusted"]
+    collector = SnapshotCollector(ctx, specs=[spec], include_metrics=False)
+    reader = SnapshotStoreReader(collector.db_path)
+    started, waiting, release = threading.Event(), threading.Event(), threading.Event()
+    original = query.open_read
+
+    def stall(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        assert release.wait(10)
+        return original(*args, **kwargs)
+
+    async def exercise() -> None:
+        assert await collector.collect_one(spec)
+        good = reader.read_snapshot(spec.key)
+        assert good is not None
+        monkeypatch.setattr(query, "open_read", stall)
+        pool = telemetry_router._query_executor
+        root = ctx.roots.batch_state_dir
+        with telemetry_router.reuse_wave_reads():
+            owner = telemetry_router._active_trusted_wave
+            assert owner is not None
+            loader = pool.submit(telemetry_router._open_read_for_query, root, query.TRUSTED_CALLER, None, owner)
+            assert await asyncio.to_thread(started.wait, 3)
+            signal = owner.inflight[root]
+            wait = signal.wait
+
+            def observe_wait() -> bool:
+                waiting.set()
+                return wait(8)
+
+            monkeypatch.setattr(signal, "wait", observe_wait)
+            follower = asyncio.create_task(collector.collect_one(spec))
+            assert await asyncio.to_thread(waiting.wait, 3)
+        assert not await asyncio.wait_for(follower, 3)
+        assert not loader.done()
+        assert reader.read_snapshot(spec.key) == good
+        status = next(s for s in reader.read_statuses() if s.key == spec.key)
+        assert (status.state, status.last_error, status.consecutive_failures) == ("unavailable", "telemetry_unavailable", 1)
+        monkeypatch.setattr(query, "open_read", original)
+        with telemetry_router.reuse_wave_reads():
+            assert await asyncio.wait_for(collector.collect_one(spec), 3)
+        assert not loader.done()
+        release.set()
+        loader.result(timeout=3)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        reader.close()
+        collector.close()
+
+
 def test_collector_clamps_telemetry_snapshot_collected_at_to_wave_read_load_time(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1479,8 +1539,57 @@ def test_inventory_stalled_or_failed_leader_does_not_poison_next_cycle(tmp_path)
     assert not CollectorTaskBatch(index).directories()[tmp_path].failures
 
 
+def test_task_inventory_reads_credit_pools_once_and_reprojects_on_membership_change(tmp_path, monkeypatch):
+    """Catch a full price-config read per task and stale billing evidence after a pool override."""
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, read_monitor_task
+    from lu_machinery.fleet import prepaid_status
+    from lu_machinery.orchestration import task_record_store
+
+    ctx = fixture_context(tmp_path)
+    root = ctx.roots.batch_state_dir / "tasks"
+    archive = root / task_record_store.ARCHIVE_DIR_NAME
+    archive.mkdir(parents=True)
+    paths = (root / "hot.json", archive / "old.json", archive / "other.json")
+    for path in paths:
+        path.write_text(json.dumps({
+            "schema_version": 2, "task_id": path.stem, "agent": "codex", "status": "done",
+            "codex_account": path.stem, "usage": {"input_tokens": 17},
+        }))
+    loads = parses = 0
+    members = frozenset({"hot", "old"})
+    parse = task_record_store.parse_task_record
+
+    def counted_parse(path, *args, **kwargs):
+        nonlocal parses
+        if path in paths:
+            parses += 1
+        return parse(path, *args, **kwargs)
+
+    def prices():
+        nonlocal loads
+        loads += 1
+        return SimpleNamespace(credit_pool_accounts={"codex": {"api": members}})
+
+    collector = SnapshotCollector(ctx, specs=(), include_metrics=False)
+    monkeypatch.setattr(prepaid_status, "load_model_prices", prices)
+    monkeypatch.setattr(task_record_store, "parse_task_record", counted_parse)
+    try:
+        for expected, cold in ((members, True), (members, False), (frozenset({"other"}), True)):
+            members = expected
+            loads = parses = 0
+            with CollectorTaskBatch(collector._task_index).use():
+                assert delegate_router.list_delegate_tasks(ctx=ctx)["total"] == len(paths)
+                assert delegate_router.recent_finished_tasks(ctx=ctx)["total"] == len(paths)
+                metered = {path.stem for path in paths if read_monitor_task(path, tasks_dir=root).get("usage")}
+                assert metered == expected
+                assert loads == 1
+                assert parses == (len(paths) if cold else 0)
+    finally:
+        collector.close()
+
+
 def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_path):
-    """Trimming task payloads must not publish a private ticket, alter a refusal or lose a metered run."""
+    """Trimming task payloads must not leak a reason, drop owner priority, alter a refusal or lose a metered run."""
     from lu_machinery.api import runtime_router
     from lu_machinery.fleet import prepaid_status
 
@@ -1498,6 +1607,7 @@ def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_pa
     assert prepaid_status._codex_api_run_cost(base) is not None
     for changes in (
         {}, {"options": {"data_class": "private"}}, {"ticket_source_private": True},
+        {"priority": "owner", "priority_reason": "not for the index"},
         {"options": {"repository": "org/unknown"}}, {"require_review_verdict": True, "review_risk": "critical"},
         {"status": "failed", "never_started_reason": "admission_capacity", "requested_task_id": "requested",
          "launch_mode": "subprocess", "admission": {"admitted": False, "meter_defer": "cadence"}},
