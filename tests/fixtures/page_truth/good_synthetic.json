@@ -95,6 +95,40 @@
       }
     },
     {
+      "id": "good-hist-release-1-0-with-live-check",
+      "kind": "history",
+      "page": "hist/event-valid",
+      "base": "hist_release",
+      "overrides": {
+        "include_live_check": true
+      },
+      "expected": {
+        "version": "1.0",
+        "accept_version_index": true,
+        "release_ready": true,
+        "may_be_published": true,
+        "proven_steps": [
+          "sources",
+          "scenes",
+          "draft",
+          "fact_check",
+          "edit",
+          "additions",
+          "render",
+          "hidden_page",
+          "language_check",
+          "source_check",
+          "teacher_read",
+          "teacher_repairs",
+          "teacher_reread",
+          "final_read",
+          "publish",
+          "live_check"
+        ],
+        "missing_steps": []
+      }
+    },
+    {
       "id": "good-hist-release-1-0",
       "kind": "history",
       "page": "hist/event-valid",

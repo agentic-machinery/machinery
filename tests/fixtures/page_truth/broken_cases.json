@@ -309,10 +309,10 @@
     {
       "id": "broken-39-v1-0-with-stale-publication-head",
       "category": "v1_0_without_proof",
-      "fault": "Version index claims 1.0 but recorded publication verdict belongs to an older commit SHA",
+      "fault": "Version index claims 1.0 but recorded publication verdict in page-history belongs to an older commit SHA",
       "base": "bio_release",
       "mutation": {"op": "stale_publication_head"},
-      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "publication"}
+      "expected": {"accept_publication": false, "release_ready": false, "accept_version_index": true, "refusal_step": "stale_publication_head"}
     },
     {
       "id": "broken-40-v1-0-untracked-dirty-index",

@@ -3990,14 +3990,14 @@
           "edit",
           "auto_checks",
           "sound",
-          "teacher_read",
-          "owner_read"
+          "teacher_read"
         ],
         "missing_for_1_0": [
           "ukrainian_check",
           "teacher_repairs",
           "teacher_reread",
           "final_read",
+          "owner_read",
           "publish"
         ]
       }

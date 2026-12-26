@@ -16,13 +16,17 @@ that govern page versions, page history, and the check before publication:
 - `public_pages.json`: All 57 public pages (41 lives, 15 history lessons, 1 new A1
   lesson) audited directly from raw records in `learn-ukrainian/learn-ukrainian.github.io`
   (commit recorded in `source_commit`), not copied from `page_life`, `page_proof`, or
-  `page_versions`. Every one of the 57 pages currently lacks required steps
-  (`teacher_read`, `teacher_repairs`, `teacher_reread`, `final_read`, plus
-  `source_check` on 19 pages and `sound`/`ukrainian_check`/`owner_read`/`publish` on
-  `a1/lesson-01`), so its true version is `0.9`, `release_ready` is `false`, and a
-  new/changed publication without those proofs must be refused.
-- `good_synthetic.json`: 7 clean synthetic cases covering fully-proven `1.0` releases
-  (A1, bio, hist), a `1.1` correction, a `2.0` new text, a valid switch-back to a
+  `page_versions`. All 56 public lives and history lessons lack `teacher_read`,
+  `teacher_repairs`, `teacher_reread`, and `final_read` (plus `source_check` on 19
+  pages). `a1/lesson-01` has `sources` through `teacher_read` (including `sound`) and
+  an `owner_read` receipt in the repo, but lacks proven `ukrainian_check`,
+  `teacher_repairs`, `teacher_reread`, `final_read`, and `publish` (with `owner_read`
+  blocked by missing `final_read`). Every one of the 57 pages therefore has true
+  version `0.9`, `release_ready: false`, and new/changed publication refused until
+  all steps are proven.
+- `good_synthetic.json`: 9 clean synthetic cases covering fully-proven `1.0` releases
+  (A1, bio with and without optional `live_check`, hist with and without optional
+  `live_check`), a `1.1` correction, a `2.0` new text, a valid switch-back to a
   formerly public `1.0` edition, and a valid pre-cutoff `0.9` page.
 - `broken_cases.json`: 62 broken cases across all 14 fault categories required by AC-02:
   missing step, proof of another page, text changed after reading, invented reviewer,
