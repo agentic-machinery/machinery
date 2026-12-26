@@ -143,8 +143,25 @@ printf '%s\n' "question: <one decision, the options, your recommendation>; reply
 ```
 
 `--kind question` puts it before all other mail of the CTO; never set it on a report. Go on with independent
-work, then wait up to 30 minutes, one call a minute (`sleep 60`, then receive). The recipient is your bare
-task ID:
+work. When none remains, wait for the answer for up to 30 minutes. Before each interval set
+`WAIT_SECONDS` to the smaller of 60 and the seconds left. Keep the same deadline across drains and retries.
+
+Only workers with direct access to the local Fleet authority and support for `deliveries wait` use
+this read-only wake-up. On placed, relayed or brokered routes (`LU_PLACED_LAUNCH`, `LU_FLEET_COMMS_RELAY`
+or `LU_WRITE_BOUNDARY_BROKER`), or if support is missing or uncertain, keep `sleep "$WAIT_SECONDS"`
+then receive instead.
+
+```bash
+"$PY" -I -m lu_machinery.fleet_comms deliveries wait \
+  --recipient "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --timeout "$WAIT_SECONDS"
+```
+
+On `pending` or `timeout`, immediately drain with `receive` below, even at the deadline. Only `receive`
+supplies the body and fence. If the first receive after `pending` is empty, sleep out the rest of the
+interval before receiving again to avoid spinning on leased mail. On `unknown` or a failed wait,
+keep the output and exit code, report the reason and stop dependent work. Resume the sleep/receive
+schedule for the remaining time. Always drain for stops and [release pauses](references/delivery.md#release-pause)
+using your bare task ID.
 
 ```bash
 "$PY" -I -m lu_machinery.fleet_comms deliveries receive \
