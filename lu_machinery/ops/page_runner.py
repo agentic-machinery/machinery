@@ -30,7 +30,7 @@ from lu_machinery.dispatcher import queue, worker
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
 from lu_machinery.orchestration.dead_worker_state import worker_liveness
-from lu_machinery.orchestration.dispatch_admission import is_admission_hold_record
+from lu_machinery.orchestration.dispatch_admission import is_admission_hold_record, is_unspawned_terminal_record
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.process_identity import CommandResult, run_command
 from lu_machinery.review.second_seat import IdentityError, concrete_family
@@ -297,7 +297,11 @@ def _settled(task: Row) -> bool:
     """Whether the result is final. The dispatcher says "done" first, adds the merge and the verdict later, and sometimes has to look again."""
     if not _over(task) or _maybe_alive(task) or (task.get("verdict_record") or {}).get("state") == "pending":
         return False
-    if task.get("pid") is None or task.get("delivery_merge_sha"):
+    if task.get("pid") is None:
+        return True
+    if task.get("worktree_disposition") is None:  # Until then nobody has looked whether its provider really ended.
+        return False
+    if task.get("delivery_merge_sha"):
         return True
     return not worker._unsettled(task) and not str(task.get("merged_delivery_lookup") or "").startswith("error:")
 
@@ -484,7 +488,7 @@ class Runner:
         if "nonce" in attempt:
             own = attempt["nonce"] == task["run_nonce"]
         elif task.get("page") is None:  # A place in the queue, or a start that ended there, does not name the page.
-            own = "waiter_alive" in task or is_admission_hold_record(task) or (
+            own = "waiter_alive" in task or is_admission_hold_record(task) or is_unspawned_terminal_record(task) or (
                 task.get("pid") is None and "admission_queue" in task)
         else:
             own = task["page"] in {page, _public(page)} and task.get("repo") == "public"

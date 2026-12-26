@@ -17,6 +17,7 @@ from lu_machinery.api import page_life as life
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.ops import page_runner as runner
+from lu_machinery.orchestration import dispatch_admission as admission
 
 PAGE = "life/example"
 TEXT = "site/src/data/bio/entries/example/entry.json"
@@ -579,16 +580,24 @@ def test_run_whose_process_is_gone_is_settled_wherever_it_stopped(timer, monkeyp
     assert (name, task["run_nonce"]) in settled and timer.runs()[0]["state"] == "running"
 
 
-@pytest.mark.parametrize("why", [{"admission_queue": {"tries": 1}}, {"admission_hold": {"run_nonce": "n"}}])
-def test_start_that_ended_before_it_ran_uses_the_second_try(timer, monkeypatch, why):
+@pytest.mark.parametrize("seen_first", [True, False])
+@pytest.mark.parametrize("why", ["queue", "hold", "setup"])
+def test_start_that_ended_before_it_ran_uses_the_second_try(timer, monkeypatch, why, seen_first):
     """Defect class: our own start taken for another run, since a start that never ran names no page."""
     timer.order()
     timer.tick()
     name = timer.starts[0][0]
-    start = {"task_id": name, "run_nonce": "n", "status": "spawning", "pid": None, **why}
-    ended = json.dumps({**start, "status": "crashed", "finished_at": "2026-12-26T13:59:00Z"})
-    timer.task_file(name).write_text(json.dumps(start) if "admission_hold" in why else ended)
-    monkeypatch.setattr(runner.Runner, "settle", lambda *_: timer.task_file(name).write_text(ended))
+    start = {"schema_version": 2, "task_id": name, "run_nonce": "n", "status": "spawning", "pid": None,
+             "admission_hold": {"run_nonce": "n"}}
+    # The dispatcher's own rule ends the hold and takes its mark away, so the ended record no longer shows it.
+    ended = admission.moved_aside_run(start)
+    if why == "queue":
+        ended.update(status="cancelled", admission_queue={"tries": 1}, returncode_reason=None)
+    if why == "setup":
+        ended.update(status="failed", never_started_reason="setup_failed", requested_task_id=name)
+    assert ended and "admission_hold" not in ended
+    timer.task_file(name).write_text(json.dumps(start if seen_first else ended))
+    monkeypatch.setattr(runner.Runner, "settle", lambda *_: timer.task_file(name).write_text(json.dumps(ended)))
     timer.age()
     timer.tick()
     assert len(timer.starts) == 2 and timer.runs()[0]["state"] == "running"
@@ -597,7 +606,10 @@ def test_start_that_ended_before_it_ran_uses_the_second_try(timer, monkeypatch, 
 @pytest.mark.parametrize("later", [{"delivery_merge_sha": "e" * 40, "worktree_disposition": "removed"},
                                    {"verdict_record": {"state": "recorded"}},
                                    {"status": "done", "delivery_merge_sha": "e" * 40, "merged_delivery_lookup": "merged",
-                                    "worktree_disposition_reason": "merged"}])
+                                    "worktree_disposition_reason": "merged"},
+                                   {"worktree_disposition": "removed", "worktree_disposition_reason": "merged"},
+                                   {"delivery_merge_sha": "e" * 40, "worktree_disposition": "retained",
+                                    "worktree_disposition_reason": "dirty"}])
 def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypatch, later):
     """Defect class: a step repeated in the seconds between "done" and the record of its merge or verdict."""
     timer.order()
@@ -611,6 +623,10 @@ def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypa
     if "status" in later:  # GitHub refused the question whether the change was merged. The dispatcher asks again later.
         early.update(status="no_deliverable", worktree_disposition="retained", worktree_disposition_reason="clean",
                      merged_delivery_lookup="error:rate_limited")
+    if later.get("worktree_disposition_reason") == "merged":  # The dispatcher's clean-up looks at this tree again.
+        early = {"worktree_disposition": "retained", "worktree_disposition_reason": "unpublished", **early}
+        early.pop("delivery_merge_sha", None)
+        whole["delivery_merge_sha"] = "e" * 40
     file.write_text(json.dumps(early))
     timer.tick()
     assert len(timer.starts) == 1
@@ -629,6 +645,25 @@ def test_finished_task_is_judged_after_the_dispatcher_settled_it(timer, monkeypa
     page["proof"] = proof
     timer.tick()
     assert timer.runs()[0]["attempts"][0]["state"] == "done"
+
+
+def test_stopped_page_is_free_only_after_the_look_at_its_provider(timer):
+    """Defect class: a merge taken for the end of the worker, so a second one starts beside a provider that still runs."""
+    token = timer.order()
+    timer.tick()
+    timer.finish(finished_at=life._isoformat_z(), worktree_disposition=None, delivery_merge_sha="e" * 40)
+    timer.order(stop=token)
+    timer.order(key="teacher_read")
+    timer.tick()
+    assert timer.runs()[0]["state"] == "running" and len(timer.starts) == 1
+    timer.finish(finished_at=life._isoformat_z(), worktree_disposition="retained",
+                 worktree_disposition_reason="provider_processes_alive", delivery_merge_sha="e" * 40)
+    timer.tick()
+    assert timer.runs()[0]["state"] == "running" and len(timer.starts) == 1
+    timer.finish(finished_at=life._isoformat_z(), worktree_disposition="removed",
+                 worktree_disposition_reason="merged", delivery_merge_sha="e" * 40)
+    timer.tick()
+    assert [run["state"] for run in timer.runs()] == ["stopped", "running"] and len(timer.starts) == 2
 
 
 def test_task_that_the_dispatcher_never_settles_ends_the_order_and_is_not_repeated(timer):
