@@ -11,11 +11,9 @@ Validates:
 
 from fastapi.testclient import TestClient
 
-from lu_machinery.api.main import app, create_app
+from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import EMPTY
-
-client = TestClient(app)
 
 # ==================== Endpoint existence ====================
 
@@ -115,38 +113,29 @@ class TestStaticServing:
         assert failed.headers["x-content-type-options"] == "nosniff"
         assert failed.headers["content-security-policy"] == "frame-ancestors 'none'"
 
-    def test_static_path_traversal_is_rejected(self, tmp_path, monkeypatch):
-
-        import lu_machinery.api.main as api_main
-
+    def test_static_path_traversal_is_rejected(self, tmp_path):
+        """A traversal request must not serve a file outside the dashboard root."""
         dashboards_dir = tmp_path / "dashboards"
         dashboards_dir.mkdir()
         (dashboards_dir / "index.html").write_text("ok", "utf-8")
         outside_file = tmp_path / "secret.txt"
         outside_file.write_text("secret", "utf-8")
 
-        base_ctx = api_main.app.state.ctx
-        patched_ctx = base_ctx.with_roots(dashboards_dir=dashboards_dir)
-        monkeypatch.setattr(api_main.app.state, "ctx", patched_ctx)
+        local = TestClient(create_app(fixture_context(tmp_path), product=EMPTY))
 
-        r = client.get("/%2e%2e/secret.txt")
+        r = local.get("/%2e%2e/secret.txt")
 
         assert r.status_code == 403
         assert r.json()["detail"] == "Path traversal not allowed"
 
-    def test_artifacts_page_that_no_one_ships_is_not_found(self, tmp_path, monkeypatch):
+    def test_artifacts_page_that_no_one_ships_is_not_found(self, tmp_path):
         """Defect class: with no artifacts.html in the dashboards directory and none declared by
         the product, /artifacts/ handed a missing file to FileResponse and answered HTTP 500 (#722)."""
 
-        import lu_machinery.api.main as api_main
+        (tmp_path / "dashboards").mkdir()
+        local = TestClient(create_app(fixture_context(tmp_path), product=EMPTY), raise_server_exceptions=False)
 
-        dashboards_dir = tmp_path / "dashboards"
-        dashboards_dir.mkdir()
-        patched_ctx = api_main.app.state.ctx.with_roots(dashboards_dir=dashboards_dir)
-        monkeypatch.setattr(api_main.app.state, "ctx", patched_ctx)
-        monkeypatch.setattr(api_main.app.state, "product", None, raising=False)
-
-        r = TestClient(app, raise_server_exceptions=False).get("/artifacts/")
+        r = local.get("/artifacts/")
 
         assert r.status_code == 404
 
