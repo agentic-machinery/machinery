@@ -37,7 +37,7 @@ class Site:
         self.tutor.write_text("private words")
         self.pulls = {}
         self.texts = {}
-        self.built, self.starts, self.outcomes = [], [], {}
+        self.built, self.starts, self.outcomes, self.args = [], [], {}, {}
         self.asked = []
         self.diff = {"status": "ahead", "files": [{"filename": "site/src/data/bio/entries/example/entry.json"}]}
         monkeypatch.setattr(work, "prepare", self.prepare)
@@ -63,7 +63,7 @@ class Site:
         name = endpoint.split("?")[0]
         if name == "pulls":
             return [{"number": n, "base": {"ref": p["base"]},
-                     "head": {"sha": p["head"], "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
+                     "head": {"sha": p["head"], "ref": f"codex/branch-{n}", "repo": {"full_name": "someone/fork" if p["fork"] else proof.SITE}}}
                     for n, p in self.pulls.items()]
         if name.startswith("compare/"):
             return self.diff
@@ -102,6 +102,7 @@ class Site:
         if outcome != "started":
             return outcome
         self.starts.append(task_id)
+        self.args[task_id] = args
         prompt = Path(args[args.index("--brief") + 1]).read_bytes()
         (self.tasks / f"{task_id}.prompt").write_bytes(prompt)
         self.write(task_id, status="running", page=args[args.index("--page") + 1], repo="public", pid=os.getpid(),
@@ -227,7 +228,9 @@ def test_checker_who_stopped_early_gets_the_rest_of_its_own_order(site):
     assert proof.ORDER_SENTENCE.findall((site.tasks / f"{rest}.prompt").read_text()) == IDS[4:]
 
 
-@pytest.mark.parametrize("part, reply", [("1-1", "Fine page."), ("1-1", '{"fingerprint": "other", "must": []}'), ("gpt-1", "All good.")])
+@pytest.mark.parametrize("part, reply", [("1-1", "Fine page."), ("1-1", '{"fingerprint": "other", "must": []}'),
+                                         ("1-1", json.dumps({"fingerprint": hashlib.sha256(b"1" * 40).hexdigest(), "plan_sha256": PLAN,
+                                                             "tutor_sha256": TUTOR, "must": [{"issue": "No quote"}]})), ("gpt-1", "All good.")])
 def test_answer_in_a_wrong_form_stops_the_page_and_is_not_paid_for_again(site, part, reply):
     """Defect class: a fault of form repaired by a new reading."""
     site.run()
@@ -235,6 +238,88 @@ def test_answer_in_a_wrong_form_stops_the_page_and_is_not_paid_for_again(site, p
     site.finish()
     site.run()
     assert site.parts() == ALL and site.entry()["state"] == "stopped" and "tool needs a repair" in site.entry()["reason"]
+
+
+def found(site, *, settle="repaired", why="Note 4", points_left=0):
+    """Every reading ends. The teacher and one comparison found something, and the repair gives this answer."""
+    site.run()
+    site.finish("1-1", reply=json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}]}))
+    site.finish("gpt-1", reply="\n".join(json.dumps({"id": i, "verdict": "wrong" if i == IDS[1] else "ok", "why": "Other year"}) for i in IDS))
+    site.finish()
+    site.run()
+    start, = [t for t in site.starts if site.part(t) == "repair-1"]
+    brief = (site.tasks / f"{start}.prompt").read_text()
+    points = [json.loads(line) for line in brief.split("## Points")[1].splitlines() if line]
+    site.finish("repair-1", reply="\n".join(json.dumps({"point": p["point"], "status": settle, "proof": why})
+                                             for p in points[points_left:]))
+    return brief, points
+
+
+def test_what_the_readers_found_goes_to_one_repair_and_only_the_changed_parts_are_read_again(site):
+    """Defect class: points that wait for a person, or a repair that makes the whole page be read again."""
+    _, points = found(site)
+    assert [p["issue"] for p in points] == ["Too hard", "Other year"] and "Sentence " + IDS[1] in points[1]["sentences"][0]
+    args = site.args[site.starts[-1]]
+    assert "site/src/data/bio/entries/example" in args and args[args.index("--branch") + 1] == "codex/branch-7"
+    changed = [*IDS[:1], "f" * 8, *IDS[2:]]
+    site.push(head="2", parts={"1": ["one again"], "2": ["two"]}, ids=changed, open=["f" * 8])
+    site.run()
+    assert site.parts() == sorted([*ALL, "repair-1", "1-2", "changed-1"])
+    site.finish()
+    site.run()
+    assert site.entry()["reason"] == work.FINISHED and site.parts().count("repair-2") == 0
+
+
+def test_repair_goes_to_a_company_that_wrote_the_page(site):
+    """Defect class: a reader's company that becomes a writer, so that nobody is left to compare the page."""
+    found(site)
+    family = json.loads((site.tasks / f"{site.starts[-1]}.json").read_text())["model"]
+    assert family == MODELS["gemini"]
+
+
+def test_declined_points_need_no_new_commit(site):
+    """Defect class: a page that waits for a change although every point was answered with a source."""
+    found(site, settle="declined")
+    site.run()
+    assert site.entry()["reason"] == work.FINISHED
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ({}, "no new commit"), ({"settle": "done"}, "does not settle every point"), ({"why": " "}, "does not settle every point"),
+    ({"settle": "declined", "points_left": 1}, "does not settle every point"),
+])
+def test_repair_without_a_commit_or_a_clear_answer_stops_the_page(site, answer, reason):
+    """Defect class: a point taken for settled although nothing changed or nobody answered it."""
+    found(site, **answer)
+    site.run()
+    assert reason in site.entry()["reason"] and site.entry()["state"] == "stopped"
+
+
+def test_branch_name_that_could_be_read_as_an_option_never_reaches_the_starter(site):
+    """Defect class: a branch whose name changes the order of the repair."""
+    with pytest.raises(ValueError, match="unusual name"):
+        work.repair_order(PUBLIC, {"ref": "--force\n", "number": 7, "head": "1" * 40}, [], "page-1")
+
+
+def test_sentence_with_an_unknown_verdict_is_asked_again(site):
+    """Defect class: a sentence taken for compared, because its number stands in an answer that says nothing."""
+    site.run()
+    site.finish("gpt-1", reply="\n".join(json.dumps({"id": i, "verdict": "ok" if i in IDS[:4] else "maybe"}) for i in IDS))
+    site.run()
+    rest = next(t for t in site.starts if site.part(t) == "gpt-2")
+    assert proof.ORDER_SENTENCE.findall((site.tasks / f"{rest}.prompt").read_text()) == IDS[4:]
+
+
+def test_two_pages_of_one_branch_are_repaired_one_after_the_other(site):
+    """Defect class: two repairs that push to the same branch at the same time."""
+    files = ("entry.json", "site/src/data/bio/entries/second/entry.json")
+    site.list("bio/example", "bio/second")
+    site.push(files=files)
+    site.run()
+    site.finish(reply=json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}],
+                                  "id": " ".join(IDS), "verdict": "ok"}))
+    site.run()
+    assert site.parts().count("repair-1") == 1 and "same branch" in site.entry("life/second")["reason"]
 
 
 def test_failed_run_uses_the_second_try_and_then_asks(site):
