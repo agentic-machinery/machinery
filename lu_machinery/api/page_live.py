@@ -72,6 +72,8 @@ class _GitHub:
     pulls: tuple[Pull, ...] = ()
     contents: Mapping[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = field(default_factory=dict)
     gates: Mapping[int, dict[str, Any]] = field(default_factory=dict)  # what each looked version waits for on GitHub
+    # What happened to each looked version, also after it left the list of open pull requests.
+    events: Mapping[int, tuple[Pull, dict[tuple[Any, ...], dict[str, Any]]]] = field(default_factory=dict)
     main: str | None = None
     main_at: str | None = None
     read_at: float | None = None
@@ -159,17 +161,23 @@ class Live:
                 if (row["head"].get("repo") or {}).get("id") == row["base"]["repo"]["id"])))
         # A merged version stays in view until its files are here. Until then neither row would show it.
         still_open = {pull.number for pull in found}
+        events = {number: (pull, dict(rows)) for number, (pull, rows) in self._github.events.items()
+                  if any(self._touches(pull, page) for page in list(self._pages))}
         for gone in self._github.pulls:
             if gone.number in still_open:
                 continue
             pull = gone
             if gone.merged_at is None:
                 row = self._get(f"pulls/{gone.number}")
+                if gone.number in events:
+                    what = "merged" if row.get("merged_at") else "closed"
+                    events[gone.number][1][what,] = {"what": what, "at": row.get("merged_at") or row["closed_at"]}
                 if not row.get("merged_at"):
                     continue
                 pull = replace(gone, merged_at=str(row["merged_at"]), merge_sha=str(row["merge_commit_sha"]))
             if any(self._touches(pull, page) for page in list(self._pages)) and not self._is_here(str(pull.merge_sha)):
                 found.append(pull)
+        found.sort(key=lambda pull: pull.number)  # a comment on one pull request does not move the rows of the page
         heads = {pull.head for pull in found}
         contents = {key: value for key, value in self._github.contents.items() if key[0] in heads}
         looked: dict[int, Pull] = {}
@@ -179,30 +187,41 @@ class Live:
                     self._load(pull, page, contents)
                     if pull.merged_at is None:
                         looked[pull.number] = pull
-        places: dict[int, dict[str, Any]] = {}
+        queue: dict[int, dict[str, Any]] = {}
         silent_queue: Exception | None = None
         try:
-            places = self._queue(sorted(looked)) if looked else {}
+            queue = self._queue(sorted(looked)) if looked else {}
         except _GITHUB_FAULTS as fault:  # its own limit at GitHub: the versions and checks are good without it
             silent_queue = fault
-        gates = {number: {"checks": self._checks(pull.head), "queue": places.get(number)} for number, pull in looked.items()}
+        gates = {}
+        for number, pull in looked.items():
+            checks, tries = self._checks(pull.head)
+            place = self._github.gates.get(number, {}).get("place") if silent_queue else queue.get(number, {}).get("place")
+            gates[number] = {"checks": checks, "place": place}
+            rows = {**(events[number][1] if number in events else {}), **tries}
+            rows.update({(event["what"], event["at"], event["state"]): event for event in queue.get(number, {}).get("events") or ()})
+            events[number] = (pull, rows)
         with self._lock:
             state = self._github
-            state.contents, state.gates = contents, gates
-            state.pulls, state.read_at = tuple(found), self._clock()
+            state.contents, state.gates, state.events, state.pulls = contents, gates, events, tuple(found)
+            if silent_queue is None or state.read_at is None:  # else the kept place is as old as the last whole reading
+                state.read_at = self._clock()
             state.main, state.main_at = str(main["sha"]), str(main["commit"]["committer"]["date"])
         if silent_queue:  # the page names GitHub as not fully read
             raise silent_queue
 
-    def _checks(self, head: str) -> list[dict[str, Any]]:
-        """The checks that still run or did not pass. Only the newest run of a name counts."""
-        newest: dict[str, dict[str, Any]] = {}
-        for run in self._pages_of(f"commits/{head}/check-runs", "check_runs"):
-            if run["conclusion"] != "skipped" and run["id"] > newest.get(run["name"], {"id": 0})["id"]:
-                newest[run["name"]] = run
-        return [{"name": page_life._safe_text(name), "state": run["conclusion"] or "running",
-                 "since": run["completed_at"] or run["started_at"]}
-                for name, run in sorted(newest.items()) if run["conclusion"] not in ("success", "neutral")]
+    def _checks(self, head: str) -> tuple[list[dict[str, Any]], dict[tuple[Any, ...], dict[str, Any]]]:
+        """The checks that still run or did not pass, by the newest run of each name, and every try of one that failed."""
+        runs = sorted((run for run in self._pages_of(f"commits/{head}/check-runs?filter=all", "check_runs")
+                       if run["conclusion"] != "skipped"), key=lambda run: run["id"])
+        newest = {run["name"]: run for run in runs}
+        waits = [{"name": page_life._safe_text(name), "state": run["conclusion"] or "running",
+                  "since": run["completed_at"] or run["started_at"]}
+                 for name, run in sorted(newest.items()) if run["conclusion"] not in ("success", "neutral")]
+        failed = {run["name"] for run in runs if run["conclusion"] not in (None, "success", "neutral")}
+        return waits, {("check", run["id"]): {"what": "check", "at": run["completed_at"], "state": run["conclusion"],
+                                              "name": page_life._safe_text(run["name"])}
+                       for run in runs if run["conclusion"] and run["name"] in failed}
 
     def _pages_of(self, endpoint: str, name: str | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -305,7 +324,12 @@ class Live:
                        all((pull.head, path) in github.contents for path in self._needed(pull, page)),
                        repr(github.gates.get(pull.number)))
                       for pull in github.pulls if self._touches(pull, page))
-        return head, tuple(marks), pulls
+        return head, tuple(marks), pulls, repr(self._events(page, github))
+
+    def _events(self, page: str, github: _GitHub) -> list[dict[str, Any]]:
+        """What GitHub said about each version of the page since the Monitor looks at it."""
+        return [{"pr": number, **row} for number, (pull, rows) in sorted(github.events.items()) if self._touches(pull, page)
+                for row in rows.values()]
 
     def _collect(self, page: str, head: str, github: _GitHub, now: datetime) -> dict[str, Any]:
         kind, _, slug = page.partition("/")
@@ -332,7 +356,7 @@ class Live:
         # Who reviews or repairs a pull request belongs to the version, not to the public page. Both are named.
         pages = [detail["page"], *(found for _, found in versions if found)]
         work = [row for row, _ in versions]
-        running, changes = _running(pages, work, runs), _changes(pages, work, runs)
+        running, changes = _running(pages, work, runs), _changes(pages, work, runs, self._events(page, github))
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
         body = [said, work, running, changes]
         return {"detail": detail, "work": work, "running": running, "changes": changes, "whole": whole,
@@ -490,30 +514,42 @@ def _running(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list
     """What goes on now, and what each version waits for. An empty list says that nothing runs."""
     step_of = {task["task_id"]: step["id"] for page in pages for step in reversed(page["steps"])
                for task in step.get("tasks") or ()}
+    # The runner knows the step of its task before a proof can name it.
+    step_of.update({attempt["task_id"]: attempt["step"] for run in runs for attempt in run.get("attempts") or ()})
     open_prs = {row["number"] for row in work}
     rows = [{"what": "task", "step": step_of.get(task["task_id"]), "who": task.get("model"), "mode": task.get("mode"),
              "since": task.get("started_at"), "pr": next((pr for pr in task.get("prs") or () if pr in open_prs), None),
              "task_id": task["task_id"], "state": task["status"]}
             for task in _tasks(pages) if task["status"] in page_life._ACTIVE_TASK_STATUSES]
+    named = [row["task_id"] for row in rows]
+    for run in runs:
+        last = (run.get("attempts") or [{}])[-1]
+        if run.get("state") == "running" and last.get("task_id") not in named:
+            # Its task is private or has ended, and the runner still waits for the proof, the merge or the settlement.
+            rows.append({"what": "runner", "state": "running", "step": last.get("step"), "try": last.get("try"),
+                         "since": last.get("started_at") or last.get("handed_at"), "reason": _plain(run.get("reason"))})
+        elif run.get("state") == "waiting":
+            rows.append({"what": "runner", "state": "waiting", "step": next(iter(run.get("steps") or ()), None), "try": None,
+                         "since": last.get("finished_at") or last.get("handed_at"), "reason": _plain(run.get("reason"))})
     if not rows and any((page.get("next_action") or {}).get("in_progress") for page in pages):
         rows.append({"what": "private_task", "since": None})
-    for run in runs:
-        if run.get("state") in ("waiting", "running"):
-            last = (run.get("attempts") or [{}])[-1]
-            if str(last.get("task_id")) not in step_of:
-                rows.append({"what": "runner", "state": run["state"], "step": last.get("step"), "try": last.get("try"),
-                             "since": last.get("started_at"), "reason": run.get("reason"), "pr": run.get("pr")})
     for row in work:
         gate = row["gate"] or {}
         if row["merged_at"]:
             rows.append({"what": "publication", "since": row["merged_at"], "pr": row["number"]})
-        elif place := (gate.get("queue") or {}).get("place"):
+        elif place := gate.get("place"):
             rows.append({"what": "queue", "pr": row["number"], **place})
         rows += [{"what": "check", "pr": row["number"], **check} for check in gate.get("checks") or ()]
     return rows
 
 
-def _changes(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _plain(reason: object) -> str | None:
+    """A sentence of the page runner without secrets and server details."""
+    return page_history.clean_text(reason)[0] if isinstance(reason, str) else None
+
+
+def _changes(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list[dict[str, Any]],
+             events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every recorded change of state, the newest first. A failed or repeated try keeps its row and its cause."""
     page = pages[0]
     verdicts = {(row.get("task_id"), row.get("review_round"), row.get("reviewed_sha")): row
@@ -524,21 +560,19 @@ def _changes(pages: list[dict[str, Any]], work: list[dict[str, Any]], runs: list
     rows += [{"what": "task", "at": task.get("finished_at") or task.get("started_at"), "who": task.get("model"),
               "mode": task.get("mode"), "state": task.get("status"), "reason": task.get("cause"), "task_id": task["task_id"]}
              for task in _tasks(pages) if task["task_id"] not in reviewed or task.get("status") != "done"]
-    rows += [{"what": "attempt", "at": last.get("finished_at") or last.get("started_at"), "step": last.get("step"),
-              "try": last.get("try"), "state": last.get("state"), "reason": run.get("reason") if last is tries[-1] else None,
-              "pr": run.get("pr"), "task_id": last.get("task_id")}
+    # No task id: the task of a try can be private. A run that stopped has its last word in its own reason.
+    rows += [{"what": "attempt", "at": last.get("finished_at") or last.get("started_at") or last.get("handed_at"),
+              "step": last.get("step"), "try": last.get("try"), "state": last.get("state"),
+              "reason": _plain(last.get("reason") or (run.get("reason") if last is tries[-1] and run.get("state") == "stopped"
+                                                      and last.get("state") != "done" else None))}
              for run in runs for tries in [run.get("attempts") or []] for last in tries]
     public = {(step["id"], step["when"]) for step in page["steps"]}
     for number, steps in ((None, page["steps"]), *((row["number"], row["steps"] or ()) for row in work)):
         rows += [{"what": "step", "at": step["when"], "who": ", ".join(step["who"] or ()) or None, "step": step["id"],
                   "state": step["status"], "reason": step["reason"], "pr": number}
                  for step in steps if step["when"] and (number is None or (step["id"], step["when"]) not in public)]
-    for row in work:
-        rows += [{"what": what, "at": row[name], "pr": row["number"]}
-                 for what, name in (("files", "changed_at"), ("merged", "merged_at")) if row[name]]
-        gate = row["gate"] or {}
-        rows += [{"what": "check", "at": check["since"], "pr": row["number"], **check} for check in gate.get("checks") or ()]
-        rows += [{"pr": row["number"], **event} for event in (gate.get("queue") or {}).get("events") or ()]
+    rows += [{"what": "files", "at": row["changed_at"], "pr": row["number"]} for row in work if row["changed_at"]]
+    rows += events
     timed = [(moment, row) for row in rows if (moment := page_life._parse_utc_ts(row["at"]))]
     return [row for _, row in sorted(timed, key=lambda item: item[0], reverse=True)][:_MAX_CHANGES]
 

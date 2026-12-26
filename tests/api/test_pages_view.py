@@ -556,6 +556,7 @@ data.running = [
   {what: 'check', name: 'Links <b>', state: 'running', since: at, pr: 7},
   {what: 'check', name: 'Frontend', state: 'failure', since: at, pr: 7},
 ];
+assert.equal(runningText({what: 'task', who: 'gpt-6.2-sol', mode: 'read-only', state: 'running', pr: 7}), 'A review of the new version: GPT 6.2 Sol reads and checks it');
 const [runs, held] = plain(renderRunning(data)).split('The new version cannot go on:');
 assert.match(runs, /Final reading: Gemini 4 Neon reads and checks it, since 26 Dec 2026, 21:14 UTC · pull request 7/);
 assert.match(runs, /Sound: the page runner waits, try 2\. Reason: no capacity/);
@@ -578,6 +579,8 @@ const html = renderChanges(data);
 assert.match(plain(html), /21:14 UTC GPT 6\.2 Sol asked for changes\. · pull request 7/);
 assert.match(plain(html), /Sound: does not count, by Gemini 4 Neon and GPT 6\.2 Sol\. It was done before an earlier step was finished/);
 assert.match(plain(html), /Sound, try 1: failed\./);
+assert.equal(changeText({what: 'closed', at, pr: 7}), 'The new version was given up: its pull request was closed.');
+assert.equal(changeText({what: 'check', at, name: 'Links', state: 'success'}), 'The check “Links” passed.');
 assert.equal(changeText({what: 'queue', at, state: 'queued', reason: null}), 'The new version entered the merge queue.');
 assert.equal(changeText({what: 'queue', at, state: 'removed', reason: 'failed_checks'}), 'The new version left the merge queue. Reason: failed checks.');
 assert.match(html, /1 earlier change<\/summary>[\s\S]*Claude Opus 5\.6 \(writing\) ran out of time\. Reason: process deadline timeout/);

@@ -223,6 +223,7 @@ def test_failed_or_proofless_attempt_stops_after_second_try(timer, status):
     run, = timer.runs()
     assert [key for _, key in timer.starts] == ["source_check", "source_check"]
     assert timer.starts[0][0] != timer.starts[1][0] and run["state"] == "stopped" and run["reason"]
+    assert [a["reason"] for a in run["attempts"]] == [{"done": "No fresh proof", "failed": "Task failed"}[status]] * 2
 
 
 def test_unrelated_edit_blocks_advance_even_with_fresh_proof(timer):

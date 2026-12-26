@@ -582,6 +582,7 @@ class Runner:
             else:
                 attempt["state"] = "stopped"
                 why = "No fresh proof" if task["status"] == "done" else f"Task {task['status']}"
+                attempt["reason"] = why  # the reason of the run changes with the next try
                 if attempt["try"] >= MAX_TRIES:
                     _stop(run, f"{why} after two tries at {step['id']}")
                     return

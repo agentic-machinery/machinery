@@ -2989,6 +2989,9 @@ def _repeated_after_repair(
     )
 
 
+_EVENT_AFTER_COMMENT = timedelta(seconds=30)  # not-a-parameter: the recorder writes both in one go, the comment first
+
+
 def _first_approval(ev: Mapping[str, Any], sid: str, teachers: Sequence[Mapping[str, Any]]) -> str | None:
     """The time of the approval that the current reading record names for this step.
 
@@ -3065,11 +3068,12 @@ def _bind_receipts(
         if pkind == "github_verdict":
             first = _first_approval(ev, sid, teachers)
             if first is not None:
-                # The record is written after the approval that it links, so its author is the last one up to then.
+                # The linked comment repeats a recorded approval or is that record. Its event follows within seconds.
                 limit = _parse_utc_ts(first)
                 approvals = [(moment, str(row.get("model") or "")) for row in ev["verdicts"]
                              if row.get("verdict") == "APPROVED" and row.get("pr") == ev["proof"]["pr"]
-                             and (moment := _parse_utc_ts(row.get("ts"))) and limit and moment <= limit]
+                             and step["proof"].get("profile") in (None, row.get("review_profile"))
+                             and (moment := _parse_utc_ts(row.get("ts"))) and limit and moment <= limit + _EVENT_AFTER_COMMENT]
                 author = max(approvals)[1] if approvals else None
                 ev.update(when=first, who=[author] if author else [])
         # Only the current sound receipt can date a replacement recording.
