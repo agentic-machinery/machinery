@@ -461,6 +461,8 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     expected_apis = {
         "index.html": {
             "/api/monitor/brief/v1",
+            "/api/state/pace/v1",
+            "/api/ai-accounts/v1",
             "/api/journal",
             "/api/ops/v1/alerts",
             "/api/session-streams/v1/coordinators",
@@ -469,6 +471,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         },
         "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning", "/api/git/pull-requests", "/api/journal"},
         "subscriptions.html": {
+            "/api/state/pace/v1",
             "/api/state/routing-budget",
             "/api/runtime/logins",
             "/api/ai-accounts/v1",

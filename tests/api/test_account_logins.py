@@ -569,28 +569,35 @@ def test_a_stale_pace_copy_names_no_sign_in_state():
     assert stale and (row["sign_in"]["status"], row["sign_in"]["logged_in"]) == ("unknown", None)
 
 
-def test_the_page_has_a_row_for_a_sign_in_that_only_the_second_server_has():
+def test_the_page_has_a_row_for_a_sign_in_that_only_the_second_server_has(monkeypatch):
     """Defect class (PR 3609 round 1): main has no Gemini account b, so the page hides that the second server lost it; or
     an account that has its own rows gets another one."""
+    from lu_machinery.api import state_router, subscriptions
+
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: True)
+
     script = """
 const fs = require("fs");
 globalThis.Machinery = require(process.argv[1]);
-const html = fs.readFileSync(process.argv[2], "utf8"), tag = '<script src="/machinery.js"></script>';
-const after = html.slice(html.indexOf(tag) + tag.length);
-const body = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("const PANELS = ["));
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-console.log(new Function("Machinery", `${body};return renderUsage;`)(Machinery)(input.subs, input.budget, input.logins));
+const reading = {ageHeader: "0", receivedAt: Date.now()};
+console.log(Machinery.renderPaceTable(input, reading, Date.now()));
 """
     logins = {"state": "ok", "accounts": [{"account": "AGY", "logged_in": True}], "servers": [
         {"server": "peer-x", "account": name, "logged_in": name == "AGY"} for name in ("AGY", "AGY b")]}
     account = {"account": "AGY Gemini", "reading": {}, "plan": {}}
 
-    def render(budget):
+    def render(include_peer):
+        accounts = [account]
+        if include_peer:
+            accounts.append({"account": "AGY b Gemini", "reading": {}, "plan": {}})
+        pace = state_router.build_pace_snapshot(
+            snapshot={"providers": [{"provider": "agy", "accounts": accounts}]},
+            pool_states={}, logins=logins,
+        )
         page = subprocess.run(
-            ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")),
-             str(machinery_path("api/dashboards/subscriptions.html"))],
-            input=json.dumps({"subs": {"providers": [{"provider": "agy", "label": "AGY", "accounts": [account]}]},
-                              "budget": budget, "logins": logins}),
+            ["node", "-e", script, str(machinery_path("api/dashboards/machinery.js"))],
+            input=json.dumps(pace),
             capture_output=True, text=True, check=True, timeout=15).stdout
         head_cells = page.split("<thead>", 1)[1].split("</thead>", 1)[0].count("<th")
         matched = [
@@ -601,9 +608,9 @@ console.log(new Function("Machinery", `${body};return renderUsage;`)(Machinery)(
         ]
         return head_cells, matched
 
-    head_cells, [row] = render(None)
+    head_cells, [row] = render(False)
     assert "peer-x · SIGNED OUT" in row and row.count("<td") == head_cells
-    _, [row] = render({"pools": {"agy:gemini:b": {}}})  # then it has a row of its own already
+    _, [row] = render(True)  # then it has a row of its own already
     assert "Gemini account b (Gemini)" in row and "peer-x · SIGNED OUT" in row
 
 

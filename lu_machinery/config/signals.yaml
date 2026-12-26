@@ -721,7 +721,7 @@ signals:
       - {kind: ui_predicate, ref: "machinery.js:tickAccountReadingAges"}
       - {kind: ui_predicate, ref: "index.html:formatLimitLine"}
       - {kind: ui_predicate, ref: "index.html:renderBriefLimits"}
-      - {kind: ui_predicate, ref: "index.html:renderBriefPace"}
+      - {kind: ui_predicate, ref: "machinery.js:renderPaceTable"}
       - {kind: ui_predicate, ref: "subscriptions.html:routingSummary"}
       - {kind: ui_predicate, ref: "subscriptions.html:renderLimitRow"}
       - {kind: ui_predicate, ref: "subscriptions.html:apiRows"}
