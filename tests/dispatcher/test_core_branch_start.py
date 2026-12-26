@@ -128,7 +128,7 @@ def test_unpushed_change_without_a_provable_merged_delivery_is_still_refused(mer
     else:
         del world.record["commits_ahead"]
         world.published = (None, False)
-        expected = "no_commits_or_unknown"
+        expected = "commit_count_unknown: count_missing"
     worker._enforce_delivery(world.record)
     assert (world.record["status"], world.record["error"]) == ("no_deliverable", expected)
     assert "delivery_pr" not in world.record

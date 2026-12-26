@@ -114,7 +114,7 @@ def test_v2_record_without_owned_paths_remains_readable(sandbox):
 @pytest.mark.parametrize("owned", [None, []])
 @pytest.mark.parametrize("model,cause", [
     ("pushed", None), ("dirty", "worktree_dirty_or_unknown"),
-    ("unpushed", "work_not_pushed_or_unknown"), ("echo", "no_commits_or_unknown"),
+    ("unpushed", "work_not_pushed_or_unknown"), ("echo", "no_commits_no_changes"),
 ])
 def test_write_settle_without_ownership(delivery_settle, owned, model, cause):
     _, settle = delivery_settle

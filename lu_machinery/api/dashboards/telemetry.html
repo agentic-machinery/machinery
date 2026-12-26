@@ -1356,7 +1356,10 @@ function renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter
   };
   const cards = `<div class="summary-grid">`
     + renderFilterableKvCard("Where: failures by stage (click to filter)", errRes.failures_by_stage, {emptyText, attr: "data-filter-failure-stage", active: filterStage, labelFor: k => STAGE_LABELS[k] || k})
-    + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {emptyText, attr: "data-filter-failure-code", active: filterCode, maxItems: 10})
+    + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {
+      emptyText, attr: "data-filter-failure-code", active: filterCode, maxItems: 10,
+      labelFor: k => errRes.monitor?.failure_labels?.[k] ? `${errRes.monitor.failure_labels[k]} (${k})` : k,
+    })
     + capCard
     + renderKvCard("Unknown outcomes (stage & reason)", unknownCombined, emptyText)
     + renderKvCard("Review outcomes & delegated", reviewAndDelegated, "No review outcomes.")

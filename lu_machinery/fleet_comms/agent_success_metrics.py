@@ -42,6 +42,8 @@ REASONS = (
     "outside_owned_paths",
     "owned_paths_verification_failed",
     "worktree_dirty_or_unknown",
+    "no_commits_no_changes",
+    "commit_count_unknown",
     "no_commits_or_unknown",
     "work_not_pushed_or_unknown",
     "unknown",

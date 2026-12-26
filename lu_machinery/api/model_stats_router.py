@@ -82,6 +82,7 @@ from lu_machinery.telemetry.emit import record_visibility
 from . import planning
 from .config import monitor_projects
 from .model_stats_rows import (
+    COMMIT_COUNT_CAUSES,
     DELIVERABLE_WRITE_CATEGORIES,
     NATIVE_ALIASES,
     NO_DELIVERABLE_CAUSES,
@@ -1567,6 +1568,8 @@ def _failed_work(row: _Row, event: Mapping[str, Any] | None, merged: Container[t
     if event is None:
         return "undecided"
     cause = event.get("settle_cause")
+    if not isinstance(cause, str):
+        cause = None
     if cause == "orchestrator_handoff" or event.get("delivery_prs"):
         return None
     if cause == "orchestrator_orphaned_children":
@@ -1576,7 +1579,7 @@ def _failed_work(row: _Row, event: Mapping[str, Any] | None, merged: Container[t
         opened = event.get("opened_prs")
         if any((row.raw["repo"], str(pr)) in merged for pr in opened or ()):
             return None
-        if opened is None or opened or cause == "no_commits_or_unknown":
+        if opened is None or opened or cause in COMMIT_COUNT_CAUSES:
             return "undecided"
     if row.status in ("timeout", "cancelled", "crashed", "rate_limited"):
         return "stopped"
