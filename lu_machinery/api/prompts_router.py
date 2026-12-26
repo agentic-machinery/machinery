@@ -24,7 +24,7 @@ from lu_machinery.api import page_history, subscriptions
 from lu_machinery.api.journal_router import _is_private_repo, owner_waits_reading
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.occupancy import parse_host_id_map
-from lu_machinery.api.runtime_router import local_body_read_refusal_response
+from lu_machinery.api.runtime_router import local_body_read_refusal_response, routing_pools
 from lu_machinery.api.state_helpers import cache_get_or_compute, ctx_scoped_ttl_key
 from lu_machinery.config_layer.agent_defaults import load_agent_defaults
 from lu_machinery.config_layer.loader import ConfigLayerError
@@ -237,14 +237,14 @@ def _names_to_hide(document: Mapping[str, Any], found: Mapping[str, Mapping[str,
                 for name in (repo.key, repo.local_name, slug, slug.partition("/")[2])}
     tasks = {*(task for note in notes for task in note.get("tasks", ())), *(task for rows in found.values() for task in rows),
              *(entry["task"] for entry in document["list"])}
-    # "claude:b", "Codex b-api", "gemini-a", "account b": each label the settings know, after any provider or alone with its hyphen.
+    # "claude:b", "Codex b-api", "gemini-a", "account b": each label the settings know, after any provider, or alone unless it is an everyday word.
     labels = {label for entry in accounts.values() for part in entry.values() for label in ([part] if isinstance(part, str) else part)}
-    pools = {*subscriptions.POOL_IDS.values(), *_SLOTS, *_SLOTS.values()}
+    pools = {*subscriptions.POOL_IDS.values(), *_SLOTS, *_SLOTS.values(), *(name for pool in routing_pools() for name in pool)}
     owners = {*accounts, *(pool.partition(":")[0] for pool in pools), "openai", "account", "accounts"}
-    either = ["|".join(sorted(map(re.escape, words), key=len, reverse=True)) for words in (owners, labels, {one for one in labels if "-" in one})]
+    either = ["|".join(sorted(map(re.escape, words), key=len, reverse=True)) for words in (owners, labels, {one for one in labels if len(one) > 1 and one not in {"api", "sub"}})]
     account = re.compile(rf"(?<![^\W_])(?:(?:{either[0]})[-_ :]+(?:{either[1]})|{either[2]})(?![^\W_])", re.I)
-    names = {**dict.fromkeys((name for name in (*subscriptions.POOL_IDS, *pools) if re.search(r"[ :_]", name)), "an account"),
-             **dict.fromkeys([socket.gethostname(), *parse_host_id_map(), *servers, *(entry.host_key_alias for entry in servers.values())], "a server"),
+    names = {**dict.fromkeys((name for name in (*subscriptions.POOL_IDS, *pools) if re.search(r"[ :_+]", name)), "an account"),
+             **dict.fromkeys([socket.gethostname(), *(hosts := parse_host_id_map()), *hosts.values(), *servers, *(entry.host_key_alias for entry in servers.values())], "a server"),
              **dict.fromkeys(tasks, "a run"), **dict.fromkeys(private, "a private project"),
              **{str(note["link"]).rpartition("://")[2]: "a link" for note in notes if note.get("link")}}
     return [(re.compile(r"https?://\S+", re.I), "a link"),
