@@ -19,10 +19,19 @@ of a running placed worker. Each check starts a process on the peer. Reducing th
 costs CPU on every running launch. A stop or cancel makes a check due immediately and
 limits subsequent delays to `settings.stop_check_interval_s` (default 1 second).
 
+After a check sees a live cgroup, main also opens one `watch` request for that launch.
+The peer reads the cgroup path under its lock, releases the lock and checks the directory
+every 100 ms for up to 60 seconds. Its disappearance asks main to check the unit early.
+The regular checks continue. After a watch expires, the next check can start another.
+If the peer lacks the verb or the connection fails, main keeps polling for this launch.
+A stop or cancel does not wait for the watch to finish.
+
 When diagnosing a slow finish, separate the wait for the next check from the time spent
 importing files. Main must confirm that the unit is quiet and its cgroup is gone, then
 verify the gate, seal and output digests before it can commit a successful result.
-Import has its own `settings.import_seconds` budget.
+Import has its own `settings.import_seconds` budget. The first lost read reply in that
+import gets a retry after at most one second. Later retries use `settings.retry_interval_s`.
+Neither delay extends the budget.
 
 Two optional settings bound how long a call waits for a server that disappeared.
 `settings.ssh_alive_interval_s` (default 15) is the silence in seconds after which ssh asks

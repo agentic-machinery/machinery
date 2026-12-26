@@ -74,6 +74,7 @@ _SLICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
 _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCK_POLL_S = 0.05
+WATCH_SECONDS = 60.0  # bound an abandoned request even if the SSH client disappears
 _PROBE_STALE_S = 3600.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
@@ -350,6 +351,7 @@ SCHEMA: dict[str, frozenset[str]] = {
     "stage": frozenset({"h", "source_task_id", "source_nonce", "sha256", "length"}),
     "start": frozenset({"h", "n", "launch_digest"}),
     "check": frozenset({"h"}),
+    "watch": frozenset({"h", "n"}),
     "stop": frozenset({"h", "linger"}),
     "get": frozenset({"h", "n", "name", "offset", "limit"}),
     "release": frozenset({"h"}),
@@ -512,13 +514,17 @@ class Host:
 
     def cgroup_present(self, h: str, n: int) -> bool:
         """The cgroup the gate recorded from inside the unit still exists; no record means the gate never ran."""
+        path = self._launch_cgroup(h, n)
+        return path is not None and path.exists()
+
+    def _launch_cgroup(self, h: str, n: int) -> Path | None:
         gate = _read_doc(self.launch_dir(h, n) / "gate.json")
         if gate is None:
-            return False
+            return None
         path = gate.get("cgroup")
         if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
             raise Refusal("gate_record_invalid")
-        return (self.settings.cgroup_root / path.lstrip("/")).exists()
+        return self.settings.cgroup_root / path.lstrip("/")
 
     def _launch_busy(self, h: str, n: int) -> bool:
         return self.unit_active(placement_base.unit_name(h, n)) or self.cgroup_present(h, n)
@@ -857,6 +863,22 @@ class Host:
                     "seal_present": _synced(self.launch_dir(h, n) / "seal"),
                 }
             return {"fence": self._tombstoned(h) or self._fenced(h), "launches": launches}
+
+    def watch(self, h: str, n: int) -> dict[str, bool]:
+        """Main saw a live cgroup. Wait for it to disappear without holding the lock needed by stop.
+
+        A missing gate or a concurrent release can wake main too. Only check can establish quiet.
+        """
+        with self.locked():
+            path = self._launch_cgroup(h, n)
+        end = time.monotonic() + WATCH_SECONDS
+        while path is not None and path.exists():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return {"changed": False}
+            # Only stat the recorded directory, at the watchdog's cadence.
+            time.sleep(min(remaining, 0.1))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+        return {"changed": True}
 
     def stop(self, h: str, linger: bool) -> dict[str, Any]:
         """Fence (unless ``linger``), then stop every active launch by unit name and wait for each stop job."""
@@ -1830,6 +1852,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = host.start(request["h"], request["n"], request["launch_digest"])
         elif verb == "check":
             header = host.check(request["h"])
+        elif verb == "watch":
+            header = host.watch(request["h"], request["n"])
         elif verb == "stop":
             header = host.stop(request["h"], request["linger"])
         elif verb == "get":

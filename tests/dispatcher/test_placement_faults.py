@@ -2893,3 +2893,99 @@ def test_the_final_message_of_a_placed_read_only_worker_carries_its_page(tmp_pat
     message_id = pl.FleetPublisher().publish("key-1", "cto", TASK, "claude-cto", "the reading")
     with AuthorityService(root=tmp_path / "plane") as service:
         assert service.get_message(message_id).provenance["Page"] == "bio/oleksa-dovbush"
+
+
+@pytest.fixture
+def watched_child(world: World, monkeypatch):
+    _default_pace(world)
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    watches = []
+
+    def watch(h, n):
+        assert (h, n) == (world.h, 1)
+        watches.append(pl.LaunchWatch())
+        return watches[-1]
+
+    monkeypatch.setattr(world.hands, "watch", watch, raising=False)
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=0)
+    return child, watches
+
+
+def test_watch_wakes_one_check_but_cannot_open_the_import_barrier(world: World, watched_child) -> None:
+    """A premature watch reply must neither import a live launch nor cause a storm of early checks."""
+    child, watches = watched_child
+    assert len(watches) == 1
+    watches[0].wake.set()
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=0)
+    assert world.hands.count("check") == 2 and world.hands.count("get") == 0
+    assert len(watches) == 1 and child.returncode is None
+    child.terminate()
+    assert watches[0].cancel.is_set()
+    assert child.wait(timeout=0) == -15
+
+
+def test_watch_survives_short_waits_and_wakes_the_verified_import(world: World, watched_child) -> None:
+    """A watchdog timeout must leave one watch armed until the launch ends, without delaying import a full interval."""
+    child, watches = watched_child
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=0)
+    assert len(watches) == 1 and not watches[0].cancel.is_set()
+    world.hands.stop(world.h, linger=True)
+    watches[0].wake.set()
+    assert child.wait(timeout=0) == 0
+    assert world.hands.count("check") == 2 and world.hands.count("get") > 0
+    assert world.run.commit(world.final) == "done" and world.final.read_bytes() == outputs()["final"]
+
+
+def test_expired_watch_renews_but_cancel_bypasses_the_replacement(world: World, watched_child) -> None:
+    """A long job must retain early notification, and a later cancel must not wait on a pending watch."""
+    child, watches = watched_child
+    assert len(watches) == 1
+    watches[0].expired.set()
+    world.clock.t += world.settings.retry_interval_s
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=0)
+    assert len(watches) == 2 and not watches[1].cancel.is_set()
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert child.wait(timeout=0) == -15 and watches[1].cancel.is_set()
+    assert world.hands.count("get") == 0 and world.record()["status"] == "cancelled"
+
+
+def test_lost_import_reply_retries_early_only_once_across_blobs(world: World, clock: FakeClock, monkeypatch) -> None:
+    """The first loss must retry promptly at the same offset, with later losses back on the configured pace."""
+    settings = _default_pace(world)
+    original = world.hands.get
+    attempts = []
+
+    def get(h, n, name, offset, limit, *, timeout):
+        attempts.append((name, offset, clock.t))
+        if name in ("seal", "stdout") and sum(row[0] == name for row in attempts) == 1:
+            raise pl.HandsReplyLost("get")
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    monkeypatch.setattr(world.hands, "get", get)
+    assert finish(world) == 0
+    for name, delay in (("seal", 1.0), ("stdout", settings.retry_interval_s)):
+        first, retry = [row for row in attempts if row[0] == name][:2]
+        assert retry[1:] == (first[1], first[2] + delay)
+
+
+def test_stop_wakes_a_blocked_waiter_after_sending_the_stop(world: World, watched_child, monkeypatch) -> None:
+    """An early wake races ahead of stop, checks the live unit and makes the waiter pay another stop interval."""
+    child, watches = watched_child
+    assert len(watches) == 1
+    original = world.hands.stop
+    observed = []
+
+    def stop(h, *, linger):
+        observed.append(watches[0].wake.is_set())
+        original(h, linger=linger)
+
+    monkeypatch.setattr(world.hands, "stop", stop)
+    child.terminate()
+    assert observed == [False] and watches[0].wake.is_set()
+    assert child.wait(timeout=0) == -15

@@ -30,6 +30,7 @@ import re
 import selectors
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime
@@ -203,7 +204,8 @@ class SshHands:
         ]
 
     def _call(self, verb: str, fields: Mapping[str, object] | None = None, *, stdin: bytes = b"",
-              timeout: float | None = None, data_max: int = 0) -> tuple[dict[str, Any], bytes]:
+              timeout: float | None = None, data_max: int = 0,
+              cancel: threading.Event | None = None) -> tuple[dict[str, Any], bytes]:
         request = json.dumps({"v": PROTOCOL, "verb": verb, **(fields or {})}, sort_keys=True, separators=(",", ":"))
         if len(request.encode()) > REQUEST_MAX_BYTES:
             raise PlacementError("placement_request_too_large", verb)
@@ -212,7 +214,11 @@ class SshHands:
         # ssh's request for a sign of life waits behind the data of an upload, so a slow link delays the answer of a
         # live server: an upload is bounded by its own timeout instead.
         alive = max(self.alive_count_max, math.ceil(seconds / self.alive_interval_s)) if stdin else None
-        returncode, out, authenticated = _run(self.argv(request, alive_count_max=alive), stdin, seconds, limit)
+        argv = self.argv(request, alive_count_max=alive)
+        if cancel is None:
+            returncode, out, authenticated = _run(argv, stdin, seconds, limit)
+        else:
+            returncode, out, authenticated = _run(argv, stdin, seconds, limit, cancel)
         if returncode is None:
             raise HandsReplyLost(verb)  # late or oversize: the request may have run
         if returncode == _SSH_FAILED and not out and not authenticated:
@@ -369,6 +375,25 @@ class SshHands:
         fence: Any = reply.get("fence")
         return CheckReply(fence, launches)  # values as sent: placement._check_reply_valid decides
 
+    def watch(self, h: str, n: int) -> placement.LaunchWatch:
+        """One bounded call across the watchdog's short waits. A failed watch leaves polling in charge."""
+        signal = placement.LaunchWatch()
+
+        def listen() -> None:
+            try:
+                reply, _ = self._call("watch", {"h": h, "n": n}, cancel=signal.cancel)
+            except (HandsRefused, HandsReplyLost, HandsUnreachable, OSError):
+                return  # includes verb_unknown from older peers
+            if set(reply) == {"ok", "changed"} and type(reply["changed"]) is bool:
+                if reply["changed"]:
+                    signal.wake.set()
+                else:
+                    signal.expired.set()
+
+        with contextlib.suppress(RuntimeError):  # no thread available: the scheduled check still runs
+            threading.Thread(target=listen, name="placement-watch", daemon=True).start()
+        return signal
+
     def stop(self, h: str, *, linger: bool = False) -> None:
         self._call("stop", {"h": h, "linger": linger})
 
@@ -416,7 +441,8 @@ def _inventory_row(row: object) -> Any:
     return Inventory(row["task_id"], row["nonce"], units, row["run_dir"], row["fence"])
 
 
-def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int | None, bytes, bool]:
+def _run(argv: list[str], stdin: bytes, timeout: float, limit: int,
+         cancel: threading.Event | None = None) -> tuple[int | None, bytes, bool]:
     """Run ``ssh`` with one deadline over writing, reading and exit: its exit status (``None`` when the deadline
     passes or stdout exceeds ``limit``), its stdout, and whether it logged a completed authentication. The process
     group is killed before it is reaped on every path."""
@@ -450,9 +476,9 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int
                 proc.stdin.close()
             while selector.get_map():
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or (cancel is not None and cancel.is_set()):
                     return result(None)
-                for key, _ in selector.select(remaining):
+                for key, _ in selector.select(remaining if cancel is None else min(remaining, 0.1)):
                     if key.fileobj is proc.stdin:
                         if proc.stdin.closed:
                             continue  # closed by the stdout end earlier in this same batch of events
