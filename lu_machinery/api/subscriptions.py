@@ -475,11 +475,12 @@ def _cache_usage(entry: Mapping[str, Any], read_at: datetime, now: datetime, *, 
     balance = _number(credits.get("remaining")) if isinstance(credits, dict) else None
     if not isinstance(credits, dict):
         result["credits"] = {"status": "none"}
-    elif credits.get("balanceReadSucceeded") is False or balance is None or balance < 0:
+    elif credits.get("balanceReadSucceeded") is False or balance is None:
         # Older CodexBar reports omit the success flag; only an explicit failure voids the balance.
         result["credits"] = _unknown("balance_not_read")
     else:
-        result["credits"] = {"status": "ok", "balance": round(balance, 1), "unit": "credits", "renews_on": None}
+        # Round for display only. A small positive balance is not depleted.
+        result["credits"] = {"status": "ok", "balance": max(0.0, balance), "unit": "credits", "renews_on": None}
 
     banked = usage.get("codexResetCredits")
     if _count(banked) is not None:  # older CodexBar reports a bare count
@@ -1820,10 +1821,10 @@ def account_credit_balance(row: Mapping[str, Any]) -> tuple[float | None, str | 
     if reading.get("status") != "fresh" or credits.get("status") != "ok":
         return None, None
     balance = _number(credits.get("balance"))
-    if balance is None or balance < 0:
+    if balance is None:
         return None, None
     unit = credits.get("unit")
-    return balance, unit if isinstance(unit, str) and unit else "credits"
+    return max(0.0, balance), unit if isinstance(unit, str) and unit else "credits"
 
 
 def _recorded_reset(
@@ -1910,10 +1911,15 @@ def pool_status(
         burn_now = readings.recent_burn(pool, used, reset, read_at, window_start if window_start == recorded else None)
     target, target_reason, conserve, reserve, drain_deadline = _pool_target(
         pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
-    spend_down = bool(model.get("spend_down")) if model is not None else False
+    credit_balance, _credit_unit = account_credit_balance(row)
+    # Readers use spend_down to select credit-only admission. A depleted balance
+    # with a measured week left must take the ordinary path, including plan holds.
+    spend_down = bool(model and model.get("spend_down"))
+    credit_used_up = spend_down and credit_balance == 0
+    if credit_used_up and weekly.get("status") == "ok" and used is not None and used < 100:
+        spend_down = False
     if spend_down:
         conserve = False
-    credit_balance, _credit_unit = account_credit_balance(row)
     # The window a readable plan entry is bound to, shown beside the meter's own reset
     # (``weekly_resets_at``) so a stale binding names both moments (#2393).
     plan = (plans or {}).get(pool) if pool is not None else None
@@ -1943,7 +1949,7 @@ def pool_status(
         used_pct_exact=used,  # the shown ``used_pct`` is rounded: too coarse for a limit
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         owner_reserve_pct=model.get("owner_reserve_pct") if model is not None else None,
-        spend_down=spend_down, credit_balance=credit_balance,
+        spend_down=spend_down, credit_balance=credit_balance, credit_used_up=credit_used_up,
         reserved_for_reviews=bool(model.get("reserved_for_reviews", False)) if model is not None else pool_pace.is_review_reserved(pool),
         headroom_source="credits" if spend_down else "plan",
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
