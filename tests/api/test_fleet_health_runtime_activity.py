@@ -603,6 +603,39 @@ def test_fleet_seats_distinguishes_empty_and_unavailable_external_rosters(fleet_
     assert queue["total"] == cto["queued"] == 1
 
 
+def test_fleet_deliveries_avoids_recounting_only_when_page_proves_total(fleet_panels, monkeypatch):
+    client, _ctx, _roster, db = fleet_panels
+    _add_delivery(db, 1, "eggbot", "2026-11-22T20:00:00Z")
+    _add_delivery(db, 2, "eggbot", "2026-11-22T21:00:00Z", missing=True)
+    trace = []
+    open_readonly = fleet_router.open_readonly
+
+    def observe_sql(*args, **kwargs):
+        conn = open_readonly(*args, **kwargs)
+        conn.set_trace_callback(trace.append)
+        return conn
+
+    monkeypatch.setattr(fleet_router, "open_readonly", observe_sql)
+    statements = []
+    for state, limit, offset, size, total, next_offset in (
+        ("queued", 50, 0, 2, 2, None),
+        ("queued", 50, 1, 1, 2, None),
+        ("failed", 50, 0, 0, 0, None),
+        ("queued", 50, 5, 0, 2, None),
+        ("queued", 2, 0, 2, 2, None),
+        ("queued", 1, 0, 1, 2, 1),
+    ):
+        trace.clear()
+        page = client.get("/api/fleet/deliveries", params={
+            # allow-fixed-date: until pins the observation clock for both static deliveries.
+            "state": state, "since": "all", "until": "2026-11-23T00:00:00Z", "limit": limit, "offset": offset,
+        }).json()
+        assert (len(page["deliveries"]), page["total"], page["next_offset"]) == (size, total, next_offset)
+        statements.append(len(trace))
+    # BEGIN, table check and page read, plus a count only for ambiguous pages.
+    assert statements == [3, 3, 3, 4, 4, 4]
+
+
 def test_fleet_deliveries_is_body_free_and_queued_totals_include_older_and_orphan_rows(fleet_panels, monkeypatch):
     """Defect class: the delivery join leaks message fields or drops rows counted in the queued backlog."""
     client, _ctx, _roster, db = fleet_panels
