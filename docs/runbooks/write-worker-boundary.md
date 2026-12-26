@@ -131,15 +131,16 @@ The host reads the parent's record again for every request and starts the helper
 child of exactly that run. A full host refuses at once and queues nothing. The same request sent again answers with
 the child it already started; to start a second helper with the same brief, give it another `--task-id`.
 
-**The order must state the cap** as `Follow-up cap: N`, with N in digits. The host reads it from the order whose
-digest the task record holds. Every helper that the run started counts, finished ones included. Reviews do not
-count. An order without that text allows no helper.
+**The order must state the cap** as `Follow-up cap: N`, with N in digits, as a line or sentence of its own. The host
+reads it from the order whose digest the task record holds, without fenced blocks and the pages that the dispatcher
+appends. An order without that text allows no helper, and neither does one that also words a cap in another way,
+such as a range. Every helper that the run started counts, finished ones included. Reviews do not count.
 
 The broker never passes these on. Each has its own code and creates nothing:
 
 | Request | Code |
 | --- | --- |
-| No cap in the order, two different caps, or the cap is reached | `relay_helper_cap_missing`, `relay_helper_cap_unclear`, `relay_helper_cap_reached` |
+| No cap in the order, an unclear or second different cap, or the cap is reached | `relay_helper_cap_missing`, `relay_helper_cap_unclear`, `relay_helper_cap_reached` |
 | The order or the children cannot be read | `relay_helper_order_unreadable`, `relay_helper_count_unknown` |
 | A write mode | `relay_helper_mode_forbidden` |
 | An orchestrator start or a stream | `relay_helper_orchestrator_forbidden` |
@@ -151,7 +152,7 @@ The broker never passes these on. Each has its own code and creates nothing:
 | A deadline, budget or token limit | `relay_helper_limit_forbidden` |
 | A host path, tree, input file or another task's result | `relay_helper_input_forbidden` |
 | A bypass: forced admission, pace, priority, dependency, initiator, advisory or trial claims | `relay_helper_bypass_forbidden` |
-| A pull request, branch, pinned head or review option | `relay_helper_review_forbidden`; use the review route |
+| A pull request, branch, pinned head, review option, review role or Ukrainian task family | `relay_helper_review_forbidden`; use the review route |
 | Any other option | `relay_helper_option_unsupported` |
 
 The brief crosses as text of at most 64 KiB. The host opens no path that the worker names.

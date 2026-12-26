@@ -169,8 +169,14 @@ _HELPER_REFUSED = {
                      "review_mode", "risk", "subject_seat", "subject_family", "review_id", "attempt_id",
                      "review_attempt", "review_access"), "relay_helper_review_forbidden"),
 }
-# The cap an order states, e.g. "Follow-up cap: N." or "**Follow-up cap:** N". Any other wording is no cap.
-_FOLLOW_UP_CAP = re.compile(r"\bfollow-up cap\**:[* \t]*(\d{1,2})\b(?!\.\d)", re.IGNORECASE)
+# The cap an order states as a line or sentence of its own, e.g. "Follow-up cap: N." or "- **Follow-up cap:** N".
+# Every other mention ("no follow-up cap: N", "Follow-up cap: N-M") makes the order unclear, never a number.
+_CAP_MENTION = re.compile(r"follow-up\s+cap\**\s*:", re.IGNORECASE)
+_FOLLOW_UP_CAP = re.compile(
+    r"(?:^ {0,3}(?:[-*] +)?|[.;]\**\s+)\**follow-up\s+cap\**:\**[ \t]*([0-9]{1,2})"
+    r"(?=\**(?:[.;]\**(?:\s|\Z)|[ \t\r]*$))", re.IGNORECASE | re.MULTILINE)
+# ``order_docs.deliver`` appends repository pages to the order under this heading. They state no cap for it.
+_DELIVERED_DOCS = "\n---\n## Delivered Onboarding and Runbooks (from `"
 _BODY_VERBS = frozenset({
     "publish", "review-dispatch", "review-finding", "turn-dispatch",
     "driver-state-note", "driver-state-handoff", "turn-review-finding",
@@ -1837,17 +1843,22 @@ def _helper_cap_and_count(parent: Mapping[str, Any]) -> tuple[int, int]:
     """
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration import dispatch_admission
+    from lu_machinery.review.verdict_parser import _without_code_fences
 
     task, nonce = parent["task_id"], parent["run_nonce"]
     try:
         order = store.record_path(task).with_suffix(".prompt").read_bytes()
         if store.digest(order) != parent.get("prompt_sha256"):
             raise ValueError("order digest mismatch")
-        caps = {int(number) for number in _FOLLOW_UP_CAP.findall(order.decode("utf-8"))}
+        text = _without_code_fences(order.decode("utf-8").partition(_DELIVERED_DOCS)[0], keep_unclosed=False)
     except (OSError, ValueError):
         raise Refused("relay_helper_order_unreadable") from None
-    if len(caps) != 1:
-        raise Refused("relay_helper_cap_unclear" if caps else "relay_helper_cap_missing")
+    stated, mentions = _FOLLOW_UP_CAP.findall(text), len(_CAP_MENTION.findall(text))
+    if not mentions:
+        raise Refused("relay_helper_cap_missing")
+    caps = {int(number) for number in stated}
+    if len(stated) != mentions or len(caps) != 1:
+        raise Refused("relay_helper_cap_unclear")
 
     def counts(child: dict[str, Any]) -> bool:
         return (child.get("parent_task_id") == task and child.get("parent_run_nonce") == nonce
@@ -1864,6 +1875,9 @@ def _helper_cap_and_count(parent: Mapping[str, Any]) -> tuple[int, int]:
 
 def _helper_request(task: str, fields: object) -> dict[str, Any]:
     """Check what the sandbox asked for against the allowlist. A refused option has the code of its class."""
+    from lu_machinery.agent_runtime.model_pause import normalize_role
+    from lu_machinery.review.language_lane import is_ukrainian_review
+
     if not isinstance(fields, dict) or len(json.dumps(fields).encode()) > REQUEST_MAX_BYTES:
         raise Refused("relay_request_invalid")
     if fields.get("mode") == "orchestrator":
@@ -1872,7 +1886,8 @@ def _helper_request(task: str, fields: object) -> dict[str, Any]:
         raise Refused("relay_helper_mode_forbidden")
     for key in sorted(fields.keys() - _HELPER_FIELDS):
         raise Refused(_HELPER_REFUSED.get(key, "relay_helper_option_unsupported"))
-    if fields.get("research_role") == "review":
+    # The dispatcher's own classifiers: it treats each alias and a Ukrainian task family as a review.
+    if normalize_role(str(fields.get("research_role") or "")) == "review" or is_ukrainian_review(fields):
         raise Refused("relay_helper_review_forbidden")
     if type(fields.get("dry_run", False)) is not bool or not {"agent", "model"} <= fields.keys():
         raise Refused("relay_request_invalid")

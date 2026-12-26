@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from lu_machinery.dispatcher import (
     checks,
@@ -24,6 +25,7 @@ from lu_machinery.dispatcher import (
     worker,
     write_boundary,
 )
+from lu_machinery.docs import order_docs
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import closeout_cli, record_cf_verdict
@@ -579,7 +581,9 @@ def test_helper_wait_serves_only_this_runs_helper(helper, author, capsys):
     (["--pace-override", "now"], "relay_helper_bypass_forbidden"),
     (["--initiator", "claude-cto"], "relay_helper_bypass_forbidden"),
     (["--risk", "low"], "relay_helper_review_forbidden"),
-    (["--research-role", "review"], "relay_helper_review_forbidden"),
+    *((["--research-role", role], "relay_helper_review_forbidden") for role in ("review", "Review", "reviewer", "critique")),
+    *((["--research-task-family", family], "relay_helper_review_forbidden")
+      for family in ("ukrainian-review", "Ukrainian-Authoring")),
     (["--owned-path", "docs"], "relay_helper_option_unsupported"),
 ])
 def test_host_refuses_each_forbidden_helper_option(helper, author, capsys, options, reason):
@@ -619,11 +623,17 @@ def test_host_reads_the_parent_again_before_a_helper(helper, author, monkeypatch
 
 @pytest.mark.parametrize(("order", "outcome"), [
     ("No cap here, only a follow-up cap (an order without one: none).", "relay_helper_cap_missing"),
-    ("Follow-up cap: none", "relay_helper_cap_missing"),
+    ("Follow-up cap: none", "relay_helper_cap_unclear"),
+    *((f"{text}\n", "relay_helper_cap_unclear") for text in (
+        "Follow-up cap: 1-2", "Follow-up cap: 1–2", "Follow-up cap: 1/2", "Follow-up cap: 2,000", "Follow-up cap: 1.5",
+        "Follow-up cap: 12-26", "Follow-up cap: 1 or 2", "There is no follow-up cap: 2", "Non-follow-up cap: 2",
+        "Follow-up cap: 1.\nThe old order had a follow-up cap: 1")),
+    ("```text\nFollow-up cap: 1.\n```\n", "relay_helper_cap_missing"),
+    ("```text\nFollow-up cap: 4.\n```\nFollow-up cap: 1.", None),
     ("follow-up cap\n\n3. Next step", "relay_helper_cap_missing"),
     ("Follow-up cap: 1. Later: follow-up cap: 4.", "relay_helper_cap_unclear"),
     ("Follow-up cap: 0.", "relay_helper_cap_reached"),
-    ("**Follow-up cap:** 1", None), ("Follow-up cap: 1. Again, follow-up cap: 1.", None),
+    ("- **Follow-up cap:** 1", None), ("**Follow-up cap: 1.**\r\n", None), ("Follow-up cap: 1. Follow-up cap: 1.", None),
 ])
 def test_helper_needs_the_one_cap_that_the_order_states(helper, author, capsys, order, outcome):
     """Defect class: an order without a clear cap starts helpers, or a number near the words is read as the cap."""
@@ -634,6 +644,23 @@ def test_helper_needs_the_one_cap_that_the_order_states(helper, author, capsys, 
     else:
         assert code == 3 and _refused(capsys) == outcome
         assert (helper.starts, _reservations(author)) == ([], {})
+
+
+@pytest.mark.parametrize(("order", "outcome"), [("# Order\n", "relay_helper_cap_missing"), ("Follow-up cap: 1.\n", None)])
+def test_a_delivered_page_states_no_cap(helper, author, tmp_path, capsys, order, outcome):
+    """Defect class: a page that the dispatcher appends to the order grants a cap, or contradicts the order's own."""
+    pages = tmp_path / "pages"
+    (pages / "docs/knowledge").mkdir(parents=True)
+    (pages / "docs/page.md").write_text("Follow-up cap: 4.\n", encoding="utf-8")
+    (pages / order_docs.SETTINGS).write_text(yaml.safe_dump({"dispatch_injection": [
+        {"role": "infra", "path_globs": ["docs/**"], "onboarding": "docs/page.md"}]}), encoding="utf-8")
+    delivered = order_docs.deliver(pages, "workspace-write", ["docs/x.md"], order.encode()).decode()
+    assert "Follow-up cap: 4." in delivered
+    _order(author, delivered)
+    code = cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"])
+    assert (code, len(helper.starts)) == ((0, 1) if outcome is None else (3, 0))
+    if outcome is not None:
+        assert _refused(capsys) == outcome
 
 
 def test_cap_counts_finished_helpers_from_records_but_no_review(helper, author, capsys):
