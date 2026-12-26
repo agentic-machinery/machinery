@@ -537,7 +537,8 @@ does not change that pause. With the packaged settings a waiter checks for host 
 Before running dispatch again, the waiter checks for earlier starts using the same capacity. It reads the current
 placement settings so a newly available peer can take the job. A peer with no earlier start needs a full placement
 check. On main, the waiter can skip a try while load, available memory, memory pressure or a fixed writer cap still
-blocks the start. With the optional write scaler, the first writer still makes a full try so the locked check can
+blocks the start. If a writer now needs capacity it shares with readers, a full try records that change so later
+readers wait their turn. With the optional write scaler, the first writer still makes a full try so the locked check can
 lower the cap under pressure. A full disk goes to dispatch for a final refusal. A pinned account can wait for an earlier
 turn or a fresh reading that still holds it. Dispatch chooses an unpinned account again.
 

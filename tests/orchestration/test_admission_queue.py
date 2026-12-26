@@ -1065,6 +1065,36 @@ def test_a_waiter_skips_full_tries_only_until_its_limit_clears(waiting, monkeypa
     _wait_on(monkeypatch, waiting, 0, ticket)
 
 
+@pytest.mark.parametrize("behind", [True, False])
+def test_a_new_reader_cannot_pass_a_writer_whose_wait_changed_to_load(waiting, monkeypatch, behind):
+    """Skipping the first shared refusal leaves a stale writer-only wait that later readers can bypass."""
+    if behind:
+        _submit("first", brief=b"1", refusal=_refusal())
+    ticket = _submit("writer", refusal=_refusal("write_workers")).ticket
+    if behind:
+        queue.cancel("first")
+    ticks = []
+
+    def tick(seconds):
+        ticks.append(seconds)
+        if len(ticks) == 3:
+            monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(64 * 1024**3, 0, 1, True))
+            assert isinstance(_submit("reader", brief=b"2", mode="read-only"), queue.Queued)
+            queue.cancel("writer")
+        assert len(ticks) <= 3
+
+    def attempt(*_args):
+        assert len(ticks) == 1
+        _retry(monkeypatch, ticket, _refusal("load"))
+        return subprocess.CompletedProcess([], os.EX_TEMPFAIL, b"", b"")
+
+    monkeypatch.setattr(adm, "probe_host", lambda: adm.HostProbe(64 * 1024**3, 2, 1, True))
+    monkeypatch.setattr(adm, "probe_disk", lambda: adm.DiskProbe(used_bytes=1, free_bytes=99))
+    monkeypatch.setattr(queue.time, "sleep", tick)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, int(behind), ticket)
+
+
 def test_skipping_a_queued_writer_must_not_starve_the_scaler_of_pressure_samples(waiting, write_scaler, monkeypatch):
     """The first waiting writer must still lower the dynamic cap while the host is overloaded."""
     write_scaler.occupy(1)

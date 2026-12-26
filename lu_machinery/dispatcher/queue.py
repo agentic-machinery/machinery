@@ -997,6 +997,9 @@ def _main_full(ticket: Ticket) -> bool:
         if disk.refused or disk.probe.used_percent is None:
             return False
     if pressure is not None or admission.host_failures(probe, limits):
+        # A first writer must record a newly shared limit before it can hold back later readers.
+        if not ticket["holds_back"] or (ticket["write"] and _SHARED_LIMITS.isdisjoint(ticket["waits_for"])):
+            return bool(_ahead(ticket, [placement.MAIN]))
         return True
     # Renew a shared limit before waiting on a writer-only one: readers may now pass this writer.
     if ticket["waits_for"] == ["write_workers"]:
