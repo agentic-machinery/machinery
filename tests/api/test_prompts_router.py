@@ -105,6 +105,17 @@ def test_no_name_that_the_owner_should_not_see_leaves_the_server(root: Path, mon
                 _view(root)
 
 
+def test_every_name_the_monitor_gives_an_account_or_a_server_is_hidden(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a list of names on another page of the Monitor grows, and a sentence with a new name is shown as it is."""
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-c=peer-blue")
+    accounts = {*(name for pool in prompts_router.routing_pools() for name in pool), "Grok+Cursor", "kk", "szb", "b-api"}
+    hidden = prompts_router._names_to_hide(rp.read(root), {})
+    assert {name: prompts_router._clean(f"It ran on {name}.", hidden) for name in accounts} == dict.fromkeys(accounts, "It ran on an account.")
+    assert prompts_router._clean("From fixture-c to peer-blue.", hidden) == "From a server to a server."
+    words = "Claude and Codex asked the API for a sub-task; Grok and Cursor did not."
+    assert prompts_router._clean(words, hidden) == words
+
+
 def test_the_headline_and_the_decisions_are_those_of_the_prompts(root: Path) -> None:
     """Defect class: the first sentence counts surprises as prompts, or shows a decision of another lane."""
     answer = _view(root)
