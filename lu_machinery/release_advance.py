@@ -1516,7 +1516,7 @@ def release_ci_wait(
     bound: dict[str, Any], get_json: Callable[[str], object], repository: str, pr_number: int,
     head_sha: str, step_prefix: str, version: str, *, before_review: bool = False,
 ) -> AdvanceReport | None:
-    """Only a successful required check at this head admits either dispatch or enqueue."""
+    """Raise on failed or unverifiable CI. A returned wait blocks enqueue and red-CI recovery, but permits review."""
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
     from lu_machinery.orchestration.integration_sweep import REQUIRED_CHECKS
     from lu_machinery.publish.merge_guard import bound_rollup_judgment
@@ -1854,11 +1854,14 @@ def _advance_pr_review(
                 f"{step_prefix}_review",
                 f"review was already dispatched for {repository}#{pr_number}@{head_sha[:12]} but no task record exists",
             )
-        if waiting := release_ci_wait(
+        # A failed check or an unverifiable head raises before we reserve a review.
+        # Pending checks run alongside review. _advance_pr waits for them before enqueue.
+        waiting = release_ci_wait(
             *ports.pr_checks_rollup(repository, pr_number), repository, pr_number, head_sha, step_prefix, version,
             before_review=True,
-        ):
-            return waiting
+        )
+        if waiting and marker == "review_retry_head":
+            return waiting  # Preserve the one retry until the reviewer has complete evidence.
         pr_state[marker] = head_sha
         _save_state(state_dir, state)
         try:
@@ -1867,7 +1870,7 @@ def _advance_pr_review(
             pr_state.pop(marker)  # no review started, so the next run may dispatch it
             raise
         if not dispatched:
-            # A rerun began between the tick and the dispatcher's fresh CI read.
+            # An older dispatcher or a retry during a rerun can return waiting_ci.
             pr_state.pop(marker)
             _save_state(state_dir, state)
             return AdvanceReport(

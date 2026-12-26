@@ -777,9 +777,9 @@ does these steps in order:
 11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
-    the new tag. Review starts only after the required CI Gate succeeds on
-    that PR head and all other CI checks have settled without failures. If CI is
-    still pending, the cut leaves dispatch to `release_cut advance`. For
+    the new tag. Review can start while CI runs on the same head. A failed
+    check, an unreadable check result or a changed head stops dispatch.
+    A pending or missing gate blocks both enqueue and a same-head retry. For
     product adoption PRs, `start_release_pr_review` routes to Neon
     (`gemini-4-neon-high` via `--agent agy --agy-account b`) instead of Sol
     (`codex:b`) whenever the resolver marks that seat eligible, preserving
@@ -789,7 +789,7 @@ does these steps in order:
     pin carries a fixed reason identifying the review resolver as the source
     of the selection.
 12. **Hand off to `release_cut advance`.** Once the release is promoted, the
-    adopt PR is marked ready, and its review is dispatched, waiting for CI,
+    adopt PR is marked ready, and its review is dispatched,
     reused or unnecessary (approved or trivial), `release_cut cut` removes
     rebuildable scratch, exits 0, and releases `release-cut.lock` immediately.
     It does not block on `complete_adoption_review()`, does not open a
@@ -811,8 +811,8 @@ does these steps in order:
     adoption commit whose `uv.lock` pins the release wheel (unless machinery
     `main` moved the pin since the release tag), refreshes `uv.lock`, records
     `claude-cto` decision custody in `pr_ownership`, and starts its
-    resolver-picked review of record once the same CI conditions hold.
-    The review brief supplies the exact head and CI result, the published
+    resolver-picked review of record alongside CI.
+    The brief gives the exact head, marks incomplete CI as pending, and includes the published
     wheel URL and SHA-256 for adoption, and the merged adoption PR and
     commit when the product pin changes. Once both PRs are
     `MERGED` and product `main`'s `uv.lock` pins the verified wheel:
@@ -854,8 +854,8 @@ per immutable head (re-invoking on an unchanged head with an active or
 recordable review dispatches nothing); and starts a fresh review with updated
 custody when the PR head moves. Without `--x-agent`, it derives the author
 model from the PR's committed branch facts. It prints one JSON receipt on
-stdout and exits 0 on success or 1 on refusal. A `waiting_ci` receipt
-means no reviewer started. For a manual dispatch, invoke the command
+stdout and exits 0 on success or 1 on refusal. A `waiting_ci` receipt means a same-head retry or
+an older dispatcher is waiting for CI. No reviewer started. For a manual retry, invoke the command
 again after CI succeeds. Use `--expected-head <sha>` to refuse a moved head.
 
 To finish an interrupted adoption review, use the task ID and run nonce
