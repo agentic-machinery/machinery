@@ -903,6 +903,51 @@ def _valid_disk_review(task_id: str, repository: str = "org/repo") -> str:
     })
 
 
+def test_repository_lookups_scale_with_spellings_not_records(tmp_path, monkeypatch):
+    """Repeated hot and archived names used to reopen the host binding for every shape check."""
+    from lu_machinery.review import review_lineage
+
+    seen = []
+    resolve = review_lineage.repository_identity
+
+    def counted(slug):
+        seen.append(slug)
+        return resolve(slug)
+
+    monkeypatch.setattr(review_lineage, "repository_identity", counted)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    for folder in (archive, tmp_path):
+        for name, repo in (("current", "org/repo"), ("other", "other/repo")):
+            (folder / f"{name}.json").write_text(_valid_disk_review(name, repo), encoding="utf-8")
+
+    records = review_records(tmp_path, repository="org/repo")
+    assert [path.parent for path, _ in records] == [archive, tmp_path]
+    assert seen == ["org/repo", "other/repo"]
+    seen.clear()
+    lineage_runs(tmp_path, repository="org/repo", number=42, branch=None, records=records)
+    assert seen == ["org/repo"]
+
+
+def test_catalog_edit_cannot_leave_a_stale_review_alias_between_scans(tmp_path, monkeypatch):
+    from lu_machinery.orchestration import fleet_repos
+
+    catalog = tmp_path / "repos.yaml"
+    monkeypatch.setattr(fleet_repos, "_CONFIG_PATH", catalog)
+    row = dict(github="org/repo", alternate_github="former/repo", local_name="repo",
+               default=True, repository_id=42, visibility="public")
+    (tmp_path / "old.json").write_text(_valid_disk_review("old", "former/repo"), encoding="utf-8")
+    catalog.write_text(json.dumps({"repos": {"repo": row}}), encoding="utf-8")
+    assert len(review_records(tmp_path, repository="org/repo")) == 1
+
+    row["alternate_github"] = "different/repo"
+    catalog.write_text(json.dumps({"repos": {"repo": row}}), encoding="utf-8")
+    assert review_records(tmp_path, repository="org/repo") == []
+    catalog.write_text("invalid", encoding="utf-8")
+    with pytest.raises(LineageRefused, match="fleet repository identity is unavailable"):
+        review_records(tmp_path, repository="org/repo")
+
+
 def test_dispatcher_sidecar_json_is_never_read_as_a_task_record(tmp_path, monkeypatch):
     """Defect class: a sidecar json next to task records is read as a task record.
 
