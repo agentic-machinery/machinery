@@ -56,6 +56,8 @@ _EXERCISE_RE = re.compile(
     re.MULTILINE,
 )
 _FROZEN_IMPORT = "import { MarkTheWordsActivity } from '@site/src/components/MarkTheWords';\n"
+_LEADING_IMPORTS = re.compile(r"^(?:[ \t]*\n|import [^\n]+;\n)+")
+_FROZEN_IMPORT_LINE = re.compile(rf"(?m)^{re.escape(_FROZEN_IMPORT)}")
 # The lesson site's `source:order` prints these lines and nobody else does.
 ORDER_PAGE = re.compile(r"(?m)^## The page: (\S+)$")
 ORDER_SENTENCE = re.compile(r"(?m)^- \[([0-9a-f]{8})\] ")
@@ -468,6 +470,18 @@ def head_review(page, runs, get, path, pr, target_sha):
     return rows or [Step(page, step, 1, "no review run")]
 
 
+def _strip_frozen_import(mdx):
+    """Strip the unused MarkTheWordsActivity import at most once, only inside the leading import block."""
+    front = FRONTMATTER.match(mdx)
+    if not front:
+        return mdx
+    rest = mdx[front.end():]
+    imports = _LEADING_IMPORTS.match(rest)
+    if not imports:
+        return mdx
+    return mdx[:front.end()] + _FROZEN_IMPORT_LINE.sub("", imports.group(0), count=1) + rest[imports.end():]
+
+
 def exercise_form(mdx):
     """Normalize repaired exercise forms so only learner words, answers and surrounding text remain."""
     def one_form(match):
@@ -477,7 +491,7 @@ def exercise_form(mdx):
             props = f"{match['words']} answers={{JSON.parse(`{match['answers']}`)}}"
         return f"<{name} client:only='react'{props} />"
 
-    return _EXERCISE_RE.sub(one_form, mdx.replace(_FROZEN_IMPORT, ""))
+    return _EXERCISE_RE.sub(one_form, _strip_frozen_import(mdx))
 
 
 def mdx_published(text):
@@ -515,10 +529,10 @@ def form_only_repair(page, alias, read, base):
     entry = waiting.get(page)
     if not isinstance(entry, str) or not FINGERPRINT.fullmatch(entry):
         return False
-    if base(f"{page_life.WORKFLOW_DIR_REL}/{alias}.json") is not None:
+    if base.raw(f"{page_life.WORKFLOW_DIR_REL}/{alias}.json") is not None:
         return False
     kind, slug = page.split("/")
-    if base(RECORD.format(kind=kind, slug=slug)) is not None:
+    if base.raw(RECORD.format(kind=kind, slug=slug)) is not None:
         return False
     base_suffix, base_raw = doc_source(page, base)
     target_suffix, target_raw = doc_source(page, read)
@@ -533,9 +547,10 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
     try:
         kind, slug = page.split("/")
         alias = {"bio": "life", "hist": "history"}.get(kind, kind)
-        workflow = read(f"{page_life.WORKFLOW_DIR_REL}/{alias}.json")
+        workflow_path = f"{page_life.WORKFLOW_DIR_REL}/{alias}.json"
+        workflow = read(workflow_path)
         base = public if public is not None else public_reader(get)
-        if workflow is None and kind not in NEW_WORKFLOWS and read(RECORD.format(kind=kind, slug=slug)) is None:
+        if read.raw(workflow_path) is None and kind not in NEW_WORKFLOWS and read.raw(RECORD.format(kind=kind, slug=slug)) is None:
             step = "before_check"
             if form_only_repair(page, alias, read, base):
                 yield Step(page, step, 0, "exercise form only")
