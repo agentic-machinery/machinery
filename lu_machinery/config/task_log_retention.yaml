@@ -1,0 +1,6 @@
+# Lossless compression policy defaults for lu_machinery.maintenance.task_log_retention (#3169).
+# Scheduled compression stays off by default (LU_TASK_LOG_COMPRESS=0) until all consumers are deployed.
+schema_version: task-log-retention.v1
+compression:
+  min_age_days: 1
+  min_bytes: 4096

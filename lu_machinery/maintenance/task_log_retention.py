@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
+import gzip
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import stat
 import subprocess
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,8 +27,11 @@ from typing import Any
 
 from lu_machinery import state_paths
 from lu_machinery.api import model_stats_rows
+from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
+from lu_machinery.common.task_log_io import CorruptTaskLogError, verify_gzip_fd
 from lu_machinery.common.task_scratch import ContainmentError, _rmdir_held, _rmtree_fd, fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.config_layer import ConfigLayerError, load_config_data
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import store, worker
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
@@ -53,6 +59,9 @@ _SIDE_DIRS = frozenset({".inputs", ".artifacts", ".evidence", ".snapshots"})
 _RECORD = "record"
 _RESULT = ".result"
 _LOCK = ".json.lock"
+_COMPRESS_TMP = "compress_tmp"
+_COMPRESS_CHUNK_BYTES = 65536  # not-a-parameter: internal streaming gzip buffer size
+_COMPRESS_LEVEL = 6
 _SUFFIXES = tuple(sorted(_DISPATCHER_SIDECAR_SUFFIXES, key=len, reverse=True))
 _ORPHAN_SIDECARS = (frozenset(_SUFFIXES) - {_LOCK, _RESULT}) | {"stream_log"}
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -60,12 +69,20 @@ _STAMPED_SNAPSHOTS = re.compile(r"(?P<base>.+)\.snapshots\.(?P<tag>\d{8}T\d{6}\d
 _REVIEW_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _RUN_NONCE = re.compile(r"[a-f0-9]{32}")
 _ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}(?=:)")
-_LOG_NAME = re.compile(r"(.+)\.(?:(?:stdout|stderr)\.log|[a-f0-9]{32}\.sources\.jsonl)")
+_RAW_STREAM_LOG = re.compile(r"(.+)\.(?:stdout|stderr)\.log")
+_LOG_NAME = re.compile(r"(.+)\.(?:(?:stdout|stderr)\.log(?:\.gz)?|[a-f0-9]{32}\.sources\.jsonl)")
+_COMPRESS_TMP_RE = re.compile(r"\.compress\.(.+)\.[1-9][0-9]*\.[0-9a-f]{16}\.tmp")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 # Bound descriptors and time spent holding the archive lock during large sweeps.
 _LOCK_BATCH_SIZE = 64
 _MAX_RECORD_BYTES = 32 * 1024 * 1024
+
+
+def compression_settings() -> Mapping[str, Any]:
+    """Live lossless-compression defaults from ``task_log_retention.yaml``."""
+    data: Mapping[str, Any] = load_config_data("task_log_retention.yaml")["compression"]
+    return data
 
 
 def _open_child(parent_fd: int, name: str, stack: ExitStack) -> int | None:
@@ -458,10 +475,20 @@ class Entry:
     state: str = "unknown"
     reason: str = "unrecognized_name"
     newest: str | None = None
+    compress_eligible: bool = False
+    compress_reason: str = "not_applicable"
 
     @property
     def path(self) -> Path:
         return Path(self.parent) / self.name
+
+
+def _is_raw_stream_log(entry: Entry) -> bool:
+    return (
+        entry.parent == "logs"
+        and entry.kind == "stream_log"
+        and _RAW_STREAM_LOG.fullmatch(entry.name) is not None
+    )
 
 
 def _measure_tree(
@@ -512,8 +539,11 @@ def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
 
 def _classify(parent: str, fd: int, name: str) -> tuple[str, str | None]:
     if parent == "logs":
-        match = _LOG_NAME.fullmatch(name)
-        return ("stream_log", match[1]) if match and _task_id(match[1]) else ("unknown", None)
+        if match := _LOG_NAME.fullmatch(name):
+            return ("stream_log", match[1]) if _task_id(match[1]) else ("unknown", None)
+        if match := _COMPRESS_TMP_RE.fullmatch(name):
+            return (_COMPRESS_TMP, match[1]) if _task_id(match[1]) else ("unknown", None)
+        return "unknown", None
     if name.endswith(".json"):
         try:
             record, _ = _read_record(fd, name)
@@ -553,7 +583,8 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> 
             elif task_id is not None:
                 expected_type = stat.S_ISDIR if kind in _SIDE_DIRS else stat.S_ISREG
                 if expected_type(info.st_mode):
-                    entry.state, entry.reason = "held", "task_record_missing"
+                    entry.state = "held"
+                    entry.reason = "stale_compress_tmp" if kind == _COMPRESS_TMP else "task_record_missing"
                 else:
                     entry.reason = "unsafe_entry_type"
             elif container:
@@ -578,7 +609,7 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> 
             entries.append(entry)
     record_owners = {entry.path.with_suffix(""): entry.task_id for entry in entries if entry.kind == _RECORD}
     for entry in entries:
-        if entry.kind in {_RECORD, _LOCK, "stream_log"} or entry.task_id is None:
+        if entry.kind in {_RECORD, _LOCK, "stream_log", _COMPRESS_TMP} or entry.task_id is None:
             continue
         # The reaper moves snapshot/result files alongside stamped records.
         # Resolve against the adjacent record, never the timestamp spelling alone.
@@ -759,6 +790,141 @@ def _apply_family(
     return deleted, unlinked
 
 
+def _cleanup_compress_tmp(entries: list[Entry], fds: dict[str, int]) -> int:
+    """Remove abandoned staging links for a locked task family without touching raw or .gz logs."""
+    logs_fd = fds.get("logs")
+    if logs_fd is None:
+        return 0
+    cleaned = 0
+    uid = os.geteuid()
+    for entry in entries:
+        if entry.kind != _COMPRESS_TMP or entry.state != "held":
+            continue
+        try:
+            current = os.stat(entry.name, dir_fd=logs_fd, follow_symlinks=False)
+            if current.st_uid != uid or _entry_identity(current) != _entry_identity(entry.info):
+                continue
+            os.unlink(entry.name, dir_fd=logs_fd)
+        except OSError:
+            continue
+        entry.reason = "cleaned_compress_tmp"
+        cleaned += 1
+    if cleaned:
+        with contextlib.suppress(OSError):
+            os.fsync(logs_fd)
+    return cleaned
+
+
+def _compress_entry(
+    entry: Entry,
+    records: dict[tuple[str, str], tuple[dict, str]],
+    fds: dict[str, int],
+    *,
+    check_orphan: Callable[[Entry], str | None] | None = None,
+) -> tuple[str, int, int]:
+    """Losslessly compress one raw log via exclusive staging, full-stream proof, and no-overwrite link."""
+    logs_fd = fds["logs"]
+    dst_name = f"{entry.name}.gz"
+    tmp_name: str | None = None
+    tmp_unlinked = False
+    src_fd: int | None = None
+    tmp_fd: int | None = None
+
+    def _source_unchanged() -> bool:
+        if check_orphan is not None and check_orphan(entry) is not None:
+            return False
+        if not _unchanged(fds, records):
+            return False
+        if _entry_identity(os.stat(entry.name, dir_fd=logs_fd, follow_symlinks=False)) != _entry_identity(entry.info):
+            return False
+        return src_fd is None or _entry_identity(os.fstat(src_fd)) == _entry_identity(entry.info)
+
+    try:
+        if not _source_unchanged():
+            return "compress_refused", 0, 0
+        src_fd = safe_open_below(logs_fd, entry.name, os.O_RDONLY)
+        src_info = os.fstat(src_fd)
+        if _entry_identity(src_info) != _entry_identity(entry.info):
+            return "compress_refused", 0, 0
+
+        tmp_name = f".compress.{entry.task_id}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=logs_fd,
+        )
+        hasher = hashlib.sha256()
+        raw_bytes = 0
+        # Duplicate tmp_fd so closing the gzip wrapper never closes tmp_fd before verification and fsync.
+        write_dup = os.dup(tmp_fd)
+        try:
+            raw_out = os.fdopen(write_dup, "wb", buffering=0)
+        except BaseException:
+            os.close(write_dup)
+            raise
+        with raw_out:
+            with gzip.GzipFile(
+                filename="", mode="wb", compresslevel=_COMPRESS_LEVEL, mtime=0, fileobj=raw_out,
+            ) as gz_out:
+                while chunk := os.read(src_fd, _COMPRESS_CHUNK_BYTES):
+                    hasher.update(chunk)
+                    raw_bytes += len(chunk)
+                    gz_out.write(chunk)
+            raw_out.flush()
+        if raw_bytes != src_info.st_size:
+            return "compress_refused", 0, 0
+        os.fsync(tmp_fd)
+        gz_size = os.fstat(tmp_fd).st_size
+        if gz_size >= raw_bytes:
+            return "incompressible", 0, 0
+        raw_digest = hasher.hexdigest()
+        verify_gzip_fd(tmp_fd, expected_sha256=raw_digest, expected_bytes=raw_bytes)
+        os.utime(tmp_fd, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
+        os.fsync(tmp_fd)
+        if not _source_unchanged():
+            return "compress_refused", 0, 0
+
+        try:
+            os.link(tmp_name, dst_name, src_dir_fd=logs_fd, dst_dir_fd=logs_fd)
+        except FileExistsError:
+            os.unlink(tmp_name, dir_fd=logs_fd)
+            tmp_unlinked = True
+            existing_fd = safe_open_below(logs_fd, dst_name, os.O_RDONLY)
+            try:
+                existing_size = os.fstat(existing_fd).st_size
+                decoded_bytes, decoded_digest = verify_gzip_fd(existing_fd)
+            finally:
+                os.close(existing_fd)
+            if (decoded_bytes, decoded_digest) != (raw_bytes, raw_digest):
+                return "compressed_exists", 0, 0
+            gz_size = existing_size
+            os.fsync(logs_fd)
+        else:
+            os.fsync(logs_fd)
+            os.unlink(tmp_name, dir_fd=logs_fd)
+            tmp_unlinked = True
+            os.fsync(logs_fd)
+
+        if not _source_unchanged():
+            return "compress_refused", 0, 0
+        os.unlink(entry.name, dir_fd=logs_fd)
+        os.fsync(logs_fd)
+        return "compressed", raw_bytes, gz_size
+    except (OSError, ValueError, CorruptTaskLogError, UnsafeEntryError):
+        return "compress_refused", 0, 0
+    finally:
+        if tmp_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(tmp_fd)
+        if src_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(src_fd)
+        if tmp_name is not None and not tmp_unlinked:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=logs_fd)
+
+
 @dataclass
 class SweepResult:
     entries: list[Entry] = field(default_factory=list)
@@ -767,11 +933,16 @@ class SweepResult:
     unlinked: int = 0
     errors: int = 0
     withheld_error: str = "none"
+    compressed: int = 0
+    compressed_before_bytes: int = 0
+    compressed_after_bytes: int = 0
+    cleaned_tmp: int = 0
 
 
 def sweep(
     task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None,
-    inputs_cutoff: float | None = None,
+    inputs_cutoff: float | None = None, compress_cutoff: float | None = None,
+    compress: bool = False, compress_min_bytes: int | None = None,
 ) -> SweepResult:
     """Use one plan for preview and apply, checking the complete collision history."""
     if not task_root.is_absolute():
@@ -780,8 +951,21 @@ def sweep(
         record_cutoff = cutoff - (DEFAULT_RECORD_AGE_DAYS - DEFAULT_MIN_AGE_DAYS) * 86400
     input_floor = (cutoff + (DEFAULT_MIN_AGE_DAYS - DEFAULT_INPUTS_AGE_DAYS) * 86400
                    if inputs_cutoff is None else inputs_cutoff)
-    if not all(map(math.isfinite, (cutoff, record_cutoff, input_floor))) or record_cutoff > cutoff:
-        raise ValueError("cutoffs must be finite and the record floor at least the payload floor")
+    if compress_cutoff is None or compress_min_bytes is None:
+        comp_cfg = compression_settings()
+        if compress_cutoff is None:
+            compress_cutoff = cutoff + (DEFAULT_MIN_AGE_DAYS - comp_cfg["min_age_days"]) * 86400
+        if compress_min_bytes is None:
+            compress_min_bytes = comp_cfg["min_bytes"]
+    compress_floor = compress_cutoff
+    if (not all(map(math.isfinite, (cutoff, record_cutoff, input_floor, compress_floor)))
+            or record_cutoff > cutoff or compress_floor < cutoff):
+        raise ValueError(
+            "cutoffs must be finite, with the record floor at least the payload floor "
+            "and the compress floor at most the payload floor"
+        )
+    if isinstance(compress_min_bytes, bool) or not isinstance(compress_min_bytes, int) or compress_min_bytes < 0:
+        raise ValueError("compress_min_bytes must be a non-negative integer")
     mounts = mount_points()
     if mounts is None:
         return SweepResult(withheld="mount_inventory", errors=1)
@@ -797,6 +981,9 @@ def sweep(
         def check_orphan(entry: Entry) -> str | None:
             floor = input_floor if entry.kind == ".inputs" else cutoff
             return _orphan_entry_reason(entry, fds, task_root, mounts, floor)
+
+        def check_orphan_compress(entry: Entry) -> str | None:
+            return _orphan_entry_reason(entry, fds, task_root, mounts, compress_floor)
 
         entries = _inventory(task_root, fds, mounts)
         result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error)
@@ -831,10 +1018,15 @@ def sweep(
                     records: dict[tuple[str, str], tuple[dict, str]] = {}
                     newest = None
                     has_inputs = any(entry.kind == ".inputs" and entry.state == "held" for entry in family)
+                    has_raw_logs = any(_is_raw_stream_log(entry) and entry.state == "held" for entry in family)
                     if reason is None:
-                        latest_cutoff = max(cutoff, input_floor) if has_inputs else cutoff
+                        latest_cutoff = max(
+                            cutoff,
+                            input_floor if has_inputs else cutoff,
+                            compress_floor if has_raw_logs else cutoff,
+                        )
                         reason, records, newest = _history(task_id, parents, family, latest_cutoff)
-                    payload_hold = inputs_hold = None
+                    payload_hold = inputs_hold = compress_hold = None
                     old_anchors = False
                     if newest is not None:
                         settled_at = newest.timestamp()
@@ -843,15 +1035,23 @@ def sweep(
                             inputs_hold = _recorded_hold(
                                 task_id, records, keep, too_recent=settled_at >= input_floor, inputs_only=True,
                             )
+                        if has_raw_logs:
+                            # Keep every existing hold raw; only settled, unheld logs qualify for compression.
+                            compress_hold = _recorded_hold(
+                                task_id, records, keep, too_recent=settled_at >= compress_floor, inputs_only=False,
+                            )
                         # A custom inputs floor can outlast the anchor floor.
                         # Preserve the recorded finish time until inputs can expire.
                         old_anchors = settled_at <= record_cutoff and inputs_hold is None
                     elif reason is None:
                         reason = keep.reference_reason(task_id)
                     unsafe = any(entry.task_id and entry.state == "unknown" and entry.kind != _LOCK for entry in family)
+                    uid = os.geteuid()
                     for entry in family:
                         if entry.kind == _LOCK:
                             entry.state, entry.reason = "held", "stable_lock"
+                        elif entry.kind == _COMPRESS_TMP and entry.state == "held":
+                            entry.reason = reason or "stale_compress_tmp"
                         elif entry.state == "held":
                             entry.newest = newest.isoformat() if newest else None
                             hold = reason
@@ -866,6 +1066,25 @@ def sweep(
                             if hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
                                 hold = "task_deliverable"
                             entry.state, entry.reason = ("held", hold) if hold else ("eligible", "past_floor")
+                        if entry.state == "held" and _is_raw_stream_log(entry):
+                            c_hold = reason
+                            if c_hold is None and records:
+                                c_hold = compress_hold
+                                if c_hold is None and entry.info.st_mtime >= compress_floor:
+                                    c_hold = "log_too_recent"
+                            elif c_hold is None:
+                                c_hold = check_orphan_compress(entry)
+                            if c_hold is None and entry.info.st_uid != uid:
+                                c_hold = "unsafe_entry_owner"
+                            if c_hold is None and entry.info.st_size <= compress_min_bytes:
+                                c_hold = "below_compress_threshold"
+                            if c_hold is None:
+                                entry.compress_eligible = True
+                                entry.compress_reason = "past_compress_floor"
+                            else:
+                                entry.compress_reason = c_hold
+                    if apply and compress and blocked.get(task_id) is None and not _family_hold(task_id, family, keep):
+                        result.cleaned_tmp += _cleanup_compress_tmp(family, fds)
                     if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.
                         family.sort(key=lambda e: (e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
@@ -877,11 +1096,25 @@ def sweep(
                             for entry in family:
                                 if entry.state == "eligible" and entry.reason != "deleted":
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
+                    if apply and compress and any(entry.compress_eligible for entry in family):
+                        for entry in family:
+                            if not entry.compress_eligible:
+                                continue
+                            outcome, before_b, after_b = _compress_entry(
+                                entry, records, fds, check_orphan=None if records else check_orphan_compress,
+                            )
+                            entry.compress_reason = outcome
+                            if outcome == "compressed":
+                                result.compressed += 1
+                                result.compressed_before_bytes += before_b
+                                result.compressed_after_bytes += after_b
+                            elif outcome == "compress_refused":
+                                result.errors += 1
         return result
 
 
 def _entry_sample(entry: Entry) -> dict[str, Any]:
-    return {
+    sample: dict[str, Any] = {
         "path": str(entry.path),
         "task_id": entry.task_id,
         "kind": entry.kind,
@@ -891,6 +1124,10 @@ def _entry_sample(entry: Entry) -> dict[str, Any]:
         "inodes": entry.inodes,
         "newest_finished_at": entry.newest,
     }
+    if entry.compress_reason != "not_applicable":
+        sample["compress_eligible"] = entry.compress_eligible
+        sample["compress_reason"] = entry.compress_reason
+    return sample
 
 
 def _receipt(
@@ -900,6 +1137,7 @@ def _receipt(
     counts: dict[str, Counter] = defaultdict(Counter)
     held: Counter[str] = Counter()
     samples: dict[str, list[Entry]] = defaultdict(list)
+    compressible_entries = compressible_allocated = 0
     for entry in result.entries:
         totals = Counter(entries=1, allocated_bytes=entry.allocated, inodes=entry.inodes)
         by_kind[entry.kind][entry.state].update(totals)
@@ -909,6 +1147,9 @@ def _receipt(
             by_kind[entry.kind][f"held:{entry.reason}"].update(totals)
         if entry.state == "eligible":
             samples[entry.kind].append(entry)
+        if entry.compress_eligible:
+            compressible_entries += 1
+            compressible_allocated += entry.allocated
     # Start closest to each floor and rotate kinds so a high-volume kind cannot
     # consume the entire review sample.
     for group in samples.values():
@@ -926,6 +1167,14 @@ def _receipt(
         "census": dict(counts["eligible"] + counts["held"] + counts["unknown"]),
         "by_kind": by_kind,
         "totals": counts,
+        "compression": {
+            "compressible_entries": compressible_entries,
+            "compressible_allocated_bytes": compressible_allocated,
+            "compressed_entries": result.compressed,
+            "compressed_before_bytes": result.compressed_before_bytes,
+            "compressed_after_bytes": result.compressed_after_bytes,
+            "cleaned_tmp": result.cleaned_tmp,
+        },
         "held_by_reason": held,
         "withheld_source": result.withheld,
         "withheld_error": result.withheld_error,
@@ -943,17 +1192,26 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
     allocated: Counter[str] = Counter()
     counts: Counter[str] = Counter()
     held: Counter[str] = Counter()
+    compressible_entries = compressible_allocated = 0
     for entry in result.entries:
         allocated[entry.state] += entry.allocated
         counts[entry.state] += 1
         if entry.state == "held":
             held[entry.reason] += 1
+        if entry.compress_eligible:
+            compressible_entries += 1
+            compressible_allocated += entry.allocated
     print(
         f"task-retention mode={'apply' if apply else 'report'} "
         f"status={'withheld' if result.withheld != 'none' else 'partial' if result.errors else 'complete'} "
         f"policy={_POLICY} scanned={len(result.entries)} allocated_bytes={sum(allocated.values())} "
         f"eligible_entries={counts['eligible'] if result.withheld == 'none' else 'unknown'} "
         f"eligible_allocated_bytes={allocated['eligible'] if result.withheld == 'none' else 'unknown'} "
+        f"compressible_entries={compressible_entries if result.withheld == 'none' else 'unknown'} "
+        f"compressible_allocated_bytes={compressible_allocated if result.withheld == 'none' else 'unknown'} "
+        f"compressed_entries={result.compressed} "
+        f"compressed_before_bytes={result.compressed_before_bytes} "
+        f"compressed_after_bytes={result.compressed_after_bytes} "
         f"deleted_entries={result.deleted} unlinked_logical_bytes={result.unlinked} "
         f"held_entries={counts['held']} held_allocated_bytes={allocated['held']} "
         f"unknown_entries={counts['unknown']} errors={result.errors} duration_s={time.monotonic() - started:.3f} "
@@ -981,10 +1239,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="Record and result floor from settlement, at least 30 days (default 30).")
     parser.add_argument("--inputs-age-days", type=float, default=DEFAULT_INPUTS_AGE_DAYS,
                         help="Staged inputs floor from settlement or orphan mtime, at least 1 day (default 1).")
+    parser.add_argument("--compress-age-days", type=float, default=None,
+                        help="Lossless gzip floor for settled raw stdout/stderr logs, from configured minimum up to payload floor.")
+    parser.add_argument("--compress-logs", action="store_true",
+                        help="Compress eligible settled raw stdout/stderr logs when --apply is set (off by default).")
     parser.add_argument("--apply", action="store_true", help="Unlink eligible entries. Default is report-only.")
     parser.add_argument("--summary", action="store_true", help="Print the public summary (the default).")
     parser.add_argument("--scheduled", action="store_true",
-                        help="Run at the configured UTC hour. Use LU_TASK_RETENTION_APPLY=1 to enable apply.")
+                        help="Run at the configured UTC hour. Use LU_TASK_RETENTION_APPLY=1 (and LU_TASK_LOG_COMPRESS=1 for compression).")
     parser.add_argument("--receipt", type=Path, help="Create a private JSON receipt at a new path in report-only mode.")
     parser.add_argument("--code-sha", help="Full Git commit SHA of the code running a private receipt.")
     args = parser.parse_args(argv)
@@ -998,12 +1260,36 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--receipt requires an unscheduled report and a full --code-sha")
     as_of = datetime.now(UTC)
     started = time.monotonic()
+    try:
+        comp_cfg = compression_settings()
+    except ConfigLayerError:
+        _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
+        return 1
+    compress_age_floor = float(comp_cfg["min_age_days"])
+    compress_min_bytes = int(comp_cfg["min_bytes"])
+    if args.compress_age_days is None:
+        if compress_age_floor > args.min_age_days:
+            _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
+            return 1
+        compress_age_days = compress_age_floor
+    else:
+        compress_age_days = args.compress_age_days
+        if (not math.isfinite(compress_age_days)
+                or compress_age_days < compress_age_floor
+                or compress_age_days > args.min_age_days):
+            parser.error(
+                f"--compress-age-days must be finite, at least {compress_age_floor:g} day(s), "
+                "and at most --min-age-days"
+            )
     apply = args.apply
+    compress = args.compress_logs
     if args.scheduled:
         try:
             hour = int(os.environ.get("LU_TASK_RETENTION_HOUR_UTC", str(DEFAULT_NIGHTLY_HOUR_UTC)))
             apply_value = os.environ.get("LU_TASK_RETENTION_APPLY", "0")
-            if not 0 <= hour <= 23 or apply_value not in {"0", "1"} or args.apply:
+            compress_value = os.environ.get("LU_TASK_LOG_COMPRESS", "0")
+            if (not 0 <= hour <= 23 or apply_value not in {"0", "1"} or compress_value not in {"0", "1"}
+                    or args.apply or args.compress_logs):
                 raise ValueError("invalid nightly retention settings")
         except ValueError:
             _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
@@ -1011,18 +1297,29 @@ def main(argv: list[str] | None = None) -> int:
         if as_of.hour != hour:
             return 0
         apply = apply_value == "1"
+        compress = apply and compress_value == "1"
     try:
-        result = sweep(tasks_dir(), cutoff=as_of.timestamp() - args.min_age_days * 86400,
-                       record_cutoff=as_of.timestamp() - args.record_age_days * 86400,
-                       inputs_cutoff=as_of.timestamp() - args.inputs_age_days * 86400, apply=apply)
+        result = sweep(
+            tasks_dir(),
+            cutoff=as_of.timestamp() - args.min_age_days * 86400,
+            record_cutoff=as_of.timestamp() - args.record_age_days * 86400,
+            inputs_cutoff=as_of.timestamp() - args.inputs_age_days * 86400,
+            compress_cutoff=as_of.timestamp() - compress_age_days * 86400,
+            apply=apply,
+            compress=compress,
+            compress_min_bytes=compress_min_bytes,
+        )
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         result = SweepResult(withheld="task_inventory", errors=1, withheld_error=_error_code(error))
     if args.receipt:
         try:
             fd = os.open(args.receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                settings = {"policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
-                            "inputs_days": args.inputs_age_days, "apply": apply}
+                settings = {
+                    "policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
+                    "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,
+                    "compress_min_bytes": compress_min_bytes, "compress_logs": compress, "apply": apply,
+                }
                 json.dump(_receipt(result, as_of, args.code_sha, settings), stream, sort_keys=True)
                 stream.write("\n")
         except OSError:
