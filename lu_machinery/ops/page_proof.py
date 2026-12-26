@@ -71,10 +71,14 @@ class Step:
     reason: str
     run: dict[str, Any] | None = None
 
+    @property
+    def outcome(self):
+        return ("proved", "missing", "unknown")[self.code]
+
     def __str__(self):
         if self.step == HIDDEN:
             return f"{self.page}  {HIDDEN}"
-        return f"{self.page}  {self.step}  {('proved', 'missing', 'unknown')[self.code]}  {self.reason}"
+        return f"{self.page}  {self.step}  {self.outcome}  {self.reason}"
 
 
 class Comparison(NamedTuple):
@@ -582,9 +586,8 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
         published = None
         if kind in SWITCH:
             published = ((read(SWITCH[kind].format(slug)) or {}).get("whats_new") or {}).get("published")
-            public_at = page_life._parse_utc_ts(published)
             # The site refuses an announcement older than the steps that a page owes, so the day can be trusted.
-            if public_at and public_at.date().isoformat() < steps.get("teacher_reread", {}).get("required_since", ""):
+            if page_life.predates_requirement(published, steps.get("teacher_reread", {}).get("required_since")):
                 del required["teacher_reread"]
         runs = Runs(batch_state_dir(), page)
         yield from readings(page, rec, runs, required)
@@ -597,7 +600,7 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
         if "source_check" in required:
             step = "source_check"
             spec = required[step]
-            needed = 1 if page_life._published_by(published, spec.get("one_checker_until")) else spec.get("min_checkers", page_life._DEFAULT_MIN_CHECKERS)
+            needed = page_life.required_source_checkers(published, spec)
             sources = read(path(step, SOURCES))
 
             was_public = (base(SWITCH[kind].format(slug)) or {}).get("published") is True
@@ -759,11 +762,15 @@ def publication(reader, cwd, env):
         public = contents(get, base_sha)
         for page in comparison(get, base_sha, head):
             rows = list(target(get, head, [page], public=public))
-            if failed := next((row for row in rows if row.code), None):
-                refusals.append(str(failed))
-                continue
             if rows[0].step == HIDDEN:
                 print(rows[0], file=sys.stderr)
+                continue
+            tracked = page.split("/")[0] in NEW_WORKFLOWS
+            result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
+            if result["verdict"] != "proved":
+                refusals.append(str(next(row for row in rows if row.code)))
+                if tracked:
+                    page_history.add(batch_state_dir(), page, {}, publication=result)
                 continue
             tasks = []
             for row in rows:
@@ -771,8 +778,8 @@ def publication(reader, cwd, env):
                     task = page_history.task_row(row.run, match_kind="page_proof", private=row.reason == "private run")
                     task["publication_proof"] = {"step": row.step, "head": head}
                     tasks.append(task)
-            if tasks:
-                page_history.add(batch_state_dir(), page, {"tasks": tasks})
+            if tasks or tracked:
+                page_history.add(batch_state_dir(), page, {"tasks": tasks}, publication=result if tracked else None)
         if head != get("commits/main")["sha"]:
             refusals.append("Page proof unknown because main moved")
     except UNKNOWN:

@@ -4,7 +4,8 @@ Telemetry events and message bodies are deleted after 30 days, and task records 
 page stays here: one JSON file per page, ``batch_state/page-history/<kind>/<slug>.json``, outside every retention
 rule and named in ``config/backup-allowlist.json``. The files are local state and never go to a public repository.
 
-Two writers fill a file. The dispatcher adds a settled task that names its page (``record_settled``), and the
+The publisher records its latest check, including refusals, separately from the tasks that supplied proof.
+The dispatcher adds a settled task that names its page (``record_settled``), and the
 page-life collector adds everything else it links to the page on each refresh: tasks found by path or pull request,
 verdicts and Fleet Comms messages. Rows are only added or completed, never removed: ``add`` reads the file again
 under one lock, merges by the row's key and replaces the file in one step, so two writers lose nothing and an
@@ -333,7 +334,19 @@ def merged(document: Mapping[str, Any], rows: Mapping[str, Iterable[Mapping[str,
     return result
 
 
+def publication_result(head: str, checks: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """Reduce all runs of each step. A later success cannot erase an earlier failure in the same check."""
+    outcomes = ("proved", "missing", "unknown")
+    steps: dict[str, str] = {}
+    for step, outcome in checks:
+        if not isinstance(step, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", step):
+            raise ValueError("invalid publication step")
+        steps[step] = max(steps.get(step, "proved"), outcome, key=outcomes.index)
+    return {"head": head, "steps": steps, "verdict": max(steps.values(), key=outcomes.index, default="unknown")}
+
+
 def add(batch_state: Path, page: str, rows: Mapping[str, Sequence[Mapping[str, Any]]], *,
+        publication: Mapping[str, Any] | None = None,
         now: datetime | None = None, wait_s: float = LOCK_WAIT_S) -> dict[str, Any]:
     """Merge ``rows`` into the page's record and return it; nothing is written when they say nothing new."""
     kind, slug = _split(page)
@@ -343,6 +356,8 @@ def add(batch_state: Path, page: str, rows: Mapping[str, Sequence[Mapping[str, A
         with locked(root, wait_s):
             current = read(batch_state, page)
             document = merged(current, rows)
+            if publication is not None:
+                document["publication"] = dict(publication)
             if document == current:
                 return current
             document["updated_at"] = _when((now or datetime.now(UTC)).isoformat())

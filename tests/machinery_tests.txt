@@ -421,6 +421,7 @@ tests/control_plane/test_authority_health.py
 tests/control_plane/test_authority_health_postgres.py
 tests/control_plane/test_component_interlock.py
 tests/control_plane/test_cto_report.py
+tests/control_plane/test_driver_tracker.py
 tests/control_plane/test_storage.py
 tests/control_plane/test_storage_contract.py
 tests/curriculum/test_claude_account_route_key.py
@@ -863,6 +864,7 @@ tests/signals/test_monitor_reports.py
 tests/signals/test_registry_and_coverage.py
 tests/signals/test_stalls.py
 tests/test_regular_prompts.py
+tests/api/test_prompts_router.py
 # Unified account verdict and 36-hour fallback rule (machinery#3584).
 tests/dispatcher/test_pool_pace.py
 # [support]

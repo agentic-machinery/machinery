@@ -1004,3 +1004,19 @@ def test_exercise_repair_never_applies_to_new_workflows_or_hidden_pages(
     refusal = proof.publication(None, None, None)
     assert refusal is not None and page in refusal, case
     assert proof.main(["--pr", "77"]) == 1
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_publisher_records_actual_step_outcome_including_a_later_refusal_for_monitor(site, publish, refused):
+    root, _, api = site
+    texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+    if refused:
+        del api["issues/comments/8"]
+    refusal = publish(texts, [PATH])
+    assert bool(refusal) == refused
+    report = page_history.read(root, PAGE)["publication"]
+    assert report["head"] == HEAD
+    assert report["steps"]["teacher_read"] == "proved"
+    assert report["steps"]["final_read"] == ("missing" if refused else "proved")
+    assert report["verdict"] == ("missing" if refused else "proved")
+    assert "response" not in repr(report) and "nonce-" not in repr(report)

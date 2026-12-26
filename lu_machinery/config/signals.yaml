@@ -95,6 +95,7 @@ signals:
     runbook: docs/runbooks/regular-prompts.md#late
     review_by: 2027-03-15
     surfaces:
+      - {kind: route, ref: /api/state/prompts/v1}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.regular_prompts:calendar_unusable"}
 
   - id: regular-prompts-late

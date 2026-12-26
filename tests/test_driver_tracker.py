@@ -1183,6 +1183,9 @@ class _OrderFakeConn:
                 key=lambda r: r["utc"],
             )
             return _OrderFakeCursor(rows=rows)
+        if q.startswith("SELECT id, occurred_at FROM driver_state.journal_entries"):
+            entries = [e for e in self.journal if e["source_key"].startswith("owner-orders-digest:")]
+            return _OrderFakeCursor(max(entries, key=lambda e: e["occurred_at"], default=None))
         if "INSERT INTO driver_state.journal_entries" in q:
             source_key = params[7]
             for existing in self.journal:
@@ -1191,6 +1194,7 @@ class _OrderFakeConn:
             entry_id = len(self.journal) + 1
             self.journal.append({
                 "id": entry_id, "project": params[1], "type": params[2],
+                "occurred_at": params[0] or self.now,
                 "headline": params[3], "body": params[4], "author_seat": params[6], "source_key": source_key,
             })
             return _OrderFakeCursor({"id": entry_id})
@@ -1476,38 +1480,27 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
     assert res["published"] is True
     assert res["journal_id"] == 1
-    assert len(published) == 2
+    assert len(published) == 1
     cmd, body = published[0]
     assert "--recipient" in cmd and "claude-cto" in cmd
-    assert "--idempotency-key" in cmd and "owner-orders-digest-2026-12-25-morning" in cmd
+    assert "--idempotency-key" in cmd and "owner-orders-digest-2026-12-25" in cmd
     lines = body.splitlines()
-    # 1 header line + at most 10 numbered item lines.
-    assert len(lines) == 11
-    assert sum(1 for line in lines[1:] if line[0].isdigit()) == 10
-    assert len(published[1][1].splitlines()) == 5
-    assert len(seen_keys) == 2
-    assert [line.split()[1] for _, part in published for line in part.splitlines()[1:]] == [
-        f"C-{n:04d}" for n in range(14, 0, -1)
+    assert len(lines) <= 25
+    assert [line.split()[1] for line in lines if line[0].isdigit()] == [
+        f"C-{n:04d}" for n in range(14, 4, -1)
     ]
     assert conn.journal[0]["type"] == "escalation"
-    assert conn.journal[0]["source_key"] == "owner-orders-digest:2026-12-25:morning"
+    assert conn.journal[0]["source_key"] == "owner-orders-digest:2026-12-25"
 
-    # Retrying in the same slot 60s later (different as_of) must succeed idempotently without duplicating journal/Fleet.
+    # A changed list cannot splice a second version into the day's delivery.
     conn.now = now + timedelta(seconds=60)
+    tracker.record_evidence(conn, "C-0014", "checked", "gh run view 123", "success")
     retry_res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
-    assert retry_res["published"] is True
-    assert len(seen_keys) == 2
+    assert retry_res["published"] is False
+    assert len(seen_keys) == 1
     assert retry_res["journal_id"] == 1
     assert len(conn.journal) == 1
-    assert len(published) == 2
-
-    # A partial delivery followed by a changed list cannot splice two versions together.
-    lost, _ = published.pop()
-    del seen_keys[lost[lost.index("--idempotency-key") + 1]]
-    tracker.record_evidence(conn, "C-0014", "checked", "gh run view 123", "success")
-    with pytest.raises(ValueError, match="page 1"):
-        tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
-    assert len(conn.journal) == 1 and len(published) == 1
+    assert len(published) == 1
 
 
 def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_evening(tmp_path, monkeypatch):

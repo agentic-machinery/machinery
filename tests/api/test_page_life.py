@@ -3023,3 +3023,165 @@ def test_new_source_requirement_does_not_invalidate_an_already_required_draft(tm
     _git_commit_all(repo, "Keep the earlier draft")
     page = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]["bio/story"]
     assert [step["status"] for step in page["steps"]] == ["before_recording", "done"]
+
+
+@pytest.mark.parametrize(("kind", "route"), [("life", "bio"), ("history", "hist"), ("a1", "a1")])
+def test_version_and_kept_copies_survive_packing_without_credit_for_missing_proof(tmp_path: Path, kind: str, route: str) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf.update(kind=kind, url_template=f"/{route}/{{slug}}/")
+    _write_json(repo / f"plans/workflow/{kind}.json", wf)
+    slug = "lesson-01"
+    _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {"published": True})
+    selected = {"version": "0.9", "date": "2026-12-26", "sha256": "a" * 64, "change": "First edition"}
+    kept = [{**selected, "state": state, "sha256": digest * 64, "change": state}
+            for state, digest in (("former", "b"), ("waiting", "c"))]
+    index = {"schema": "page-versions.v1", "page": f"{route}/{slug}", "selected": selected, "kept": kept}
+    _write_json(repo / f"site/page-versions/{route}/{slug}/index.json", index)
+    _git_commit_all(repo, "Select an edition and retain both copies")
+    snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo))
+    for row in (page_life.project_list_response(snapshot)["pages"][0],
+                page_life.project_dashboard_list(snapshot)["pages"][0],
+                page_life.project_detail_response(snapshot, kind=kind, slug=slug)["page"]):
+        assert row["versions"]["selected"] == selected
+        assert row["versions"]["kept"] == kept
+        assert "sources" in row["release"]["missing"]
+        assert not row["release"]["ready"]
+
+
+def test_damaged_missing_or_misaddressed_index_cannot_supply_a_version(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    selected = {"version": "1.0", "date": "2026-12-26", "sha256": "d" * 64, "change": "Release"}
+    faults = {
+        "missing": {}, "bad-json": {}, "wrong-page": {"page": "bio/other"}, "future-schema": {"schema": "page-versions.v2"},
+        "date": {"selected": {**selected, "date": "2026-02-31"}}, "hash": {"selected": {**selected, "sha256": "d"}},
+        "version": {"selected": {**selected, "version": 1}}, "kept": {"kept": [{**selected, "state": "current"}]},
+    }
+    for slug, fault in faults.items():
+        _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {"published": True})
+        if slug != "missing":
+            path = repo / f"site/page-versions/bio/{slug}/index.json"
+            _write_json(path, {"schema": "page-versions.v1", "page": f"bio/{slug}", "selected": selected, "kept": [], **fault})
+            if slug == "bad-json":
+                path.write_text("{")
+    _git_commit_all(repo, "Unreliable version records")
+    pages = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)["pages"]
+    assert {row["slug"] for row in pages.values()} == set(faults)
+    for row in pages.values():
+        assert row["versions"] is None
+        assert not row["release"]["ready"]
+
+
+def test_corrected_public_copy_keeps_announcement_and_compact_next_step_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    stamp = "2026-12-19T14:00:00Z"
+    path = repo / wf["pages"]["page_file"].format(slug="story")
+    _write_json(path, {"published": True, "whats_new": {"published": stamp}})
+    _write_json(repo / "plans/teacher-reads/before-check.json", {"bio/story": "a" * 64})
+    _git_commit_all(repo, "First published text")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", _LATER)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", _LATER)
+    _write_json(path, {"published": True, "whats_new": {"published": stamp}, "title": "Correction"})
+    _git_commit_all(repo, "Edit after the live check")
+    snapshot = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    page = snapshot["pages"]["bio/story"]
+    assert page["places"]["public_site"]["state"] == "stale"
+    assert page["published_at"] == stamp
+    page["steps"][0].update(when=stamp, status="outdated")
+    page["next_action"] = {"step_id": "sources"}
+    row = page_life.project_dashboard_list(snapshot)["row_states"][0]
+    assert row["steps"][0]["when"] == stamp
+
+
+@pytest.mark.parametrize("verdict", ["proved", "missing", "unknown"])
+def test_publication_verdict_beats_an_apparent_receipt_only_for_the_checked_revision(tmp_path: Path, verdict: str) -> None:
+    from lu_machinery.api import page_history
+
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf.update(kind="life")
+    wf["steps"] = [{**wf["steps"][0], "id": "source_check"}]
+    _write_json(repo / "plans/workflow/life.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": True})
+    _write_json(repo / "plans/teacher-reads/before-check.json", {"bio/story": "a" * 64})
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story", "kept": [],
+        "selected": {"version": "1.0", "date": "2026-12-26", "sha256": "a" * 64, "change": "First release"},
+    })
+    proof = repo / "plans/bio-drafts/story-sources/sources.md"
+    proof.parent.mkdir(parents=True)
+    proof.write_text("A local file alone cannot prove a finished review.")
+    head = _git_commit_all(repo, "Candidate")
+    page_history.add(ctx.roots.batch_state_dir, "bio/story", {}, publication={
+        "head": head, "steps": {"source_check": verdict}, "verdict": verdict,
+    })
+    page = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["life/story"]
+    assert page["release"]["ready"] is (verdict == "proved")
+    assert (page["steps"][0]["status"] == "done") is (verdict == "proved")
+    assert page["release"]["missing"] == ([] if verdict == "proved" else ["source_check"])
+    proof.write_text("An unchecked edit.")
+    _git_commit_all(repo, "Change the candidate")
+    changed = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["life/story"]
+    assert changed["release"]["verdict"] == "unknown"
+    assert not changed["release"]["ready"]
+
+
+def test_review_of_record_cannot_show_a_local_pass_after_publication_rejects_the_ukrainian_review(tmp_path: Path) -> None:
+    from lu_machinery.api import page_history
+
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"] = [{**wf["steps"][-2], "id": "review_of_record", "needs": [],
+                    "proof": {"kind": "github_verdict", "profile": "ukrainian"}}]
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": True})
+    head = _git_commit_all(repo, "Candidate (#100)")
+    result = page_history.publication_result(head, [("ukrainian_review", "missing"), ("ukrainian_review", "proved")])
+    page_history.add(ctx.roots.batch_state_dir, "bio/story", {}, publication=result)
+    page = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]
+    assert page["steps"][0]["reason"] == "publication_missing"
+    assert page["release"]["missing"] == ["review_of_record"]
+
+
+def test_untracked_release_index_cannot_upgrade_a_checked_tree_without_a_version(tmp_path: Path) -> None:
+    from lu_machinery.api import page_history
+
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"] = [{**wf["steps"][-1], "needs": []}]
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": True})
+    head = _git_commit_all(repo, "No version selected")
+    page_history.add(ctx.roots.batch_state_dir, "bio/story", {},
+                     publication=page_history.publication_result(head, [("teacher_read", "proved")]))
+    _write_json(repo / "site/page-versions/bio/story/index.json", {
+        "schema": "page-versions.v1", "page": "bio/story", "kept": [],
+        "selected": {"version": "1.0", "date": "2026-12-26", "sha256": "a" * 64, "change": "Uncommitted"},
+    })
+    page = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]
+    assert not page["release"]["ready"]
+
+
+def test_compact_list_keeps_public_address_separate_from_workflow_name_for_live_tiles(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["kind"] = "life"
+    _write_json(repo / "plans/workflow/life.json", wf)
+    _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": True})
+    _git_commit_all(repo, "Story listed under the life workflow")
+    snapshot = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert page_life.project_dashboard_list(snapshot)["pages"][0]["url"] == "/bio/story/"

@@ -866,6 +866,23 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="owner_waits.v1",
     ),
     RouteContract(
+        "/api/state/prompts/v1",
+        "exact",
+        "http",
+        "What each regular prompt did, what it brought and cost, when it runs next with which model, and what waits for the owner.",
+        "batch_state/regular-prompts/calendar.json joined with batch_state/page-history/prompt/*.json, the task records of runs that "
+        "are not in the history yet, and the owner-wait reading.",
+        "Read from the files per request, kept for 30 seconds (Cache-Control: no-store); as_of is the time of the reading. 503 "
+        "calendar_* with Retry-After when there is no usable calendar. Unreadable runs or waits are marked and never read as none.",
+        ("prompts.html", "operators", "coordinator"),
+        "The page history of content pages is another view of the same store; owner-waits lists the decisions of every lane.",
+        "low; loopback body-read guard, read-only, no task names, servers, accounts or private projects; free text is cleaned",
+        "keep as the reading of the regular prompts",
+        locality="cluster_authoritative",
+        mutates=False,
+        response_schema_version="regular-prompts.v1",
+    ),
+    RouteContract(
         "/api/state/owner-orders/v1",
         "exact",
         "http",
@@ -1274,6 +1291,21 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "high; confirmed clicks send bounded, unverified requests",
         "keep",
         label="Page history",
+        nav_group="projects",
+    ),
+    PageContract(
+        "prompts.html",
+        "/prompts",
+        "The regular prompts for the owner: one sentence on top, what waits for a word, then one line for each prompt with its "
+        "result and next date; a tap opens the rest.",
+        "GET /api/state/prompts/v1. The same template is written as one file with its data for a phone "
+        "(lu_machinery.regular_prompts export-page).",
+        "Reads on load and with the shared refresh; the age stands on top and is marked after 10 minutes.",
+        ("humans", "operators", "coordinator"),
+        "Milestones and journal show delivery; this page shows only the prompts of the calendar.",
+        "low; read-only, says what could not be read",
+        "keep",
+        label="Regular prompts",
         nav_group="projects",
     ),
     PageContract(
