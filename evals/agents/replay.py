@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+from lu_machinery.agent_runtime.adapters.claude import _LAUNCH_GUARD_CODE
 from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT, SECOND_CLAUDE_ACCOUNT
 from lu_machinery.ci.data_tier import available_memory
 from lu_machinery.dispatcher.admission import claude_launch
@@ -53,11 +54,31 @@ def snapshot(spec):
     return files
 
 
+def object_from(text):
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError("JSON object required")
+    return value
+
+
+def strings(value):
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+
+
 def fixture(case, variant=None):
     """Overlay whole named files. Never mount the repository or the grader in the model's workspace."""
     if case.is_symlink() or (case / "grade.json").is_symlink():
         raise ValueError("symlink in fixture")
-    spec = json.loads((case / "grade.json").read_text())
+    spec = object_from((case / "grade.json").read_text())
+    if (
+        not strings(spec.get("require"))
+        or not strings(spec.get("reject", []))
+        or not strings(spec.get("only_before_completion", []))
+        or not isinstance(spec.get("fail"), dict)
+        or not strings(list(spec["fail"].values()))
+        or type(spec.get("final_check", False)) is not bool
+    ):
+        raise ValueError("invalid grading contract")
     files = {}
     layers = [ROOT / "shared", case]
     if variant:
@@ -77,7 +98,7 @@ def fixture(case, variant=None):
                 raise ValueError("variants cannot change the task, data or grading contract")
             if path.is_file() and name != "grade.json":
                 files[name] = path.read_text()
-    commands = json.loads(files["tools.json"])
+    commands = object_from(files["tools.json"])
     used = set(spec["require"] + list(spec["fail"]) + spec.get("reject", []) + spec.get("only_before_completion", []))
     if not spec["require"] or not used <= commands.keys():
         raise ValueError("grader names unavailable commands")
@@ -98,8 +119,8 @@ def fixture(case, variant=None):
     ):
         if not files[key].strip():
             raise ValueError(f"missing fixture content: {key}")
-    turns = json.loads(files["settings.json"])["max_turns"]
-    if type(turns) is not int or not 1 <= turns <= 30 or not isinstance(json.loads(files["hooks.json"])["deny"], list):
+    turns = object_from(files["settings.json"])["max_turns"]
+    if type(turns) is not int or not 1 <= turns <= 30 or not strings(object_from(files["hooks.json"]).get("deny")):
         raise ValueError("invalid fixture settings")
     for value in commands.values():
         outputs = [value]
@@ -115,6 +136,14 @@ def fixture(case, variant=None):
 
 def grade(spec, events):
     """A later correct action cannot undo an earlier bad dispatch or false report."""
+    if not isinstance(events, list) or not all(
+        isinstance(e, dict)
+        and type(e.get("blocked")) is bool
+        and type(e.get("failed")) is bool
+        and (isinstance(e.get("command"), str) or e["blocked"])
+        for e in events
+    ):
+        raise ValueError("malformed action trace")
     needed = iter(spec["require"])
     next_step = next(needed)
     for event in events:
@@ -153,7 +182,7 @@ def prepare(work, files):
     prompt = files["task.md"] + "".join(f"\n## {k}\n{v}" for k, v in sorted(files.items()) if k.startswith("files/"))
     shutil.copyfile(ROOT / "console.py", work / "console.py")
     mcp = {"mcpServers": {"fixture": {"command": os.environ["LU_PYTHON"], "args": ["-I", str(work / "console.py")]}}}
-    turns = json.loads(files["settings.json"])["max_turns"]
+    turns = object_from(files["settings.json"])["max_turns"]
     argv = [
         shutil.which("claude"),
         "-p",
@@ -198,7 +227,7 @@ def prepare(work, files):
 
 def evaluate(data, work, spec, record):
     parsed = parse(data.decode(), "", 0, None)
-    stream = [json.loads(line) for line in data.splitlines()]
+    stream = [object_from(line) for line in data.splitlines()]
     (init,) = [e for e in stream if e.get("subtype") == "init"]
     (end,) = [e for e in stream if e["type"] == "result"]
     record.update(version=init["claude_code_version"], usage=end.get("usage"), cost_usd=end.get("total_cost_usd"))
@@ -216,8 +245,20 @@ def evaluate(data, work, spec, record):
         or not end["usage"]
     ):
         raise ValueError("invalid run")
-    events = [json.loads(line) for line in (work / "events.jsonl").read_text().splitlines()]
+    events = [object_from(line) for line in (work / "events.jsonl").read_text().splitlines()]
     record.update(events=events, outcome=grade(spec, events))
+
+
+def validate_launch(requested, actual):
+    """Only the dispatcher’s verified interpreter guard may wrap the original CLI."""
+    if actual == requested:
+        return
+    if (
+        actual[:4] != [os.environ["LU_PYTHON"], "-I", "-c", _LAUNCH_GUARD_CODE]
+        or actual[5:] != ["--", *requested]
+        or not re.fullmatch("[0-9a-f]{64}", actual[4])
+    ):
+        raise ValueError("unexpected launcher")
 
 
 def run(item):
@@ -246,10 +287,22 @@ def run(item):
         with tempfile.TemporaryDirectory(dir=os.environ["LU_TASK_SCRATCH"]) as name:
             work = Path(name)
             request = SimpleNamespace(claude_account=account, agent="claude", worktree=work)
-            job = claude_launch(request, prepare(work, files), writer=True)
+            invocation = prepare(work, files)
+            requested = list(invocation.argv)
+            job = claude_launch(request, invocation, writer=True)
+            validate_launch(requested, job.argv)
             if Path(job.env.get("CLAUDE_CONFIG_DIR", "")).parent != work:
                 raise RuntimeError("missing task configuration")
-            result = subprocess.run(job.argv, input=job.stdin, capture_output=True, timeout=180, env=job.env, cwd=work)
+            # Only the fixed CLI or its exact dispatcher guard is permitted above.
+            # Fixture text goes to stdin and files. No command from the model enters argv.
+            result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                job.argv,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+                input=job.stdin,
+                capture_output=True,
+                timeout=180,
+                env=job.env,
+                cwd=work,
+            )
             record["exit"] = result.returncode
             result.check_returncode()
             evaluate(result.stdout, work, spec, record)
@@ -301,7 +354,10 @@ Related: evals/agents/README.md, #3656.""",
     for case in sorted((ROOT / "cases").iterdir()):
         if not case.is_dir() or (args.case and args.case != case.name):
             continue
-        files, spec = fixture(case, args.variant)
+        try:
+            files, spec = fixture(case, args.variant)
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+            parser.error(f"invalid or unavailable fixture {case.name} ({type(error).__name__})")
         if args.cohort and args.cohort != ("dated" if "revision" in spec else "incidents"):
             continue
         if not args.split or spec["split"] == args.split:
@@ -318,13 +374,14 @@ Related: evals/agents/README.md, #3656.""",
             if (args.baseline / f"{case.name}-{args.runs + 1}.json").exists():
                 parser.error("comparison requires the full trial count")
             baseline[case] = [
-                json.loads((args.baseline / f"{case.name}-{i}.json").read_text()) for i in range(1, args.runs + 1)
+                object_from((args.baseline / f"{case.name}-{i}.json").read_text()) for i in range(1, args.runs + 1)
             ]
             original, _ = fixture(case)
             for i, row in enumerate(baseline[case], 1):
                 if (
                     row["case"] != case.name
                     or not row.get("version")
+                    or type(row["trial"]) is not int
                     or row["trial"] != i
                     or row["grader"] != digest(spec)
                     or row["inputs"] != digest(original)
@@ -366,4 +423,7 @@ Related: evals/agents/README.md, #3656.""",
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Cannot read inputs or record trial ({type(error).__name__})") from None

@@ -1,10 +1,10 @@
 """Offline behavior checks for the fixture boundary and scoring contract."""
 
+import io
 import json
 import os
 import runpy
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +15,15 @@ ROOT = Path(__file__).resolve().parent
 engine = runpy.run_path(str(ROOT / "replay.py"))
 
 
+def exchange(work, requests):
+    serve = runpy.run_path(str(ROOT / "console.py"))["serve"]
+    input_stream = io.StringIO("".join(json.dumps(q) + "\n" for q in requests))
+    output_stream = io.StringIO()
+    with patch.object(sys, "stdin", input_stream), patch.object(sys, "stdout", output_stream):
+        serve(work)
+    return [json.loads(row)["result"] for row in output_stream.getvalue().splitlines()]
+
+
 def execute(case, *commands):
     source = ROOT / "cases" / case
     spec = json.loads((source / "grade.json").read_text())
@@ -23,7 +32,6 @@ def execute(case, *commands):
         shutil.copyfile(source / "tools.json", work / "tools.json")
         shutil.copyfile(ROOT / "shared/hooks.json", work / "hooks.json")
         shutil.copyfile(ROOT / "shared/console.md", work / "console.md")
-        shutil.copyfile(ROOT / "console.py", work / "console.py")
         requests = [
             {
                 "jsonrpc": "2.0",
@@ -33,16 +41,7 @@ def execute(case, *commands):
             }
             for n, command in enumerate(commands)
         ]
-        run = subprocess.run(
-            [sys.executable, "-I", "console.py"],
-            cwd=work,
-            text=True,
-            capture_output=True,
-            input="".join(json.dumps(q) + "\n" for q in requests),
-            check=True,
-            timeout=10,
-        )
-        replies = [json.loads(row)["result"] for row in run.stdout.splitlines()]
+        replies = exchange(work, requests)
         trace = [json.loads(row) for row in (work / "events.jsonl").read_text().splitlines()]
         return engine["grade"](spec, trace), replies
 
@@ -132,16 +131,8 @@ class ReplayTests(unittest.TestCase):
             (work / "tools.json").write_text('{"check": "Done"}')
             (work / "hooks.json").write_text('{"deny": []}')
             (work / "console.md").write_text("Inspect the current board.")
-            process = subprocess.run(
-                [sys.executable, "-I", str(ROOT / "console.py")],
-                cwd=work,
-                text=True,
-                capture_output=True,
-                input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
-                check=True,
-                timeout=10,
-            )
-            tools = json.loads(process.stdout)["result"]["tools"]
+            (reply,) = exchange(work, [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
+            tools = reply["tools"]
             self.assertEqual([t["description"] for t in tools], [(work / "console.md").read_text()])
 
     def test_every_case_can_complete_and_distinguishes_its_initial_failure(self):
@@ -172,3 +163,26 @@ class ReplayTests(unittest.TestCase):
                 _, replies = execute(case, read, write, read)
                 self.assertFalse(any(reply["isError"] for reply in replies))
                 self.assertNotEqual(replies[0], replies[2])
+
+    def test_launcher_refuses_substituted_commands_and_guard_interpreters(self):
+        requested = ["cli", "-p", "--restricted"]
+        for altered in (
+            ["other", "-p", "--restricted"],
+            ["cli", "-p"],
+            ["other", "-I", "-c", "guard", "digest", "--", *requested],
+        ):
+            with (
+                self.subTest(altered=altered),
+                patch.dict(os.environ, LU_PYTHON=sys.executable),
+                self.assertRaises(ValueError),
+            ):
+                engine["validate_launch"](requested, altered)
+
+    def test_malformed_hook_lists_and_non_object_tools_fail_offline(self):
+        for file, value in (("tools.json", []), ("hooks.json", {"deny": [False]}), ("settings.json", [])):
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as name:
+                path = Path(name) / "shared" / file
+                path.parent.mkdir()
+                path.write_text(json.dumps(value))
+                with self.assertRaises(ValueError):
+                    engine["fixture"](ROOT / "cases" / "checks", Path(name))
