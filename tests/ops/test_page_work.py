@@ -513,13 +513,13 @@ def test_failed_run_uses_the_second_try_and_then_asks(site):
     assert site.entry()["state"] == "stopped" and "Task timeout" in site.entry()["reason"]
 
 
-@pytest.mark.parametrize("ended, started", [(life._isoformat_z(), []), ("2026-12-01T00:00:00Z", ["final-1"])])
+@pytest.mark.parametrize("ended, started", [("now", []), ("2026-12-01T00:00:00Z", ["final-1"])])
 def test_answer_counts_when_the_dispatcher_never_settles_the_folder(site, ended, started):
     """Defect class: a page that waits for ever for the clean-up of a reading whose answer is there."""
     site.run()
     site.finish()
     for task_id in site.starts:
-        site.write(task_id, pid=1, finished_at=ended, worktree_disposition=None)
+        site.write(task_id, pid=1, finished_at=life._isoformat_z() if ended == "now" else ended, worktree_disposition=None)
     site.run()
     assert site.parts(final=True) == started and site.parts() == ALL
 
