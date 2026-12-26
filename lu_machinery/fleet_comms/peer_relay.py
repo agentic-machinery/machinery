@@ -742,7 +742,7 @@ def _request_paths(request: Mapping[str, Any], record: Mapping[str, Any]) -> int
         with redirect_stderr(io.StringIO()):
             receipt = store.auto_grant_paths(request["task"], request["nonce"], request["paths"], request["reason"])
     except path_grants.Refused as exc:
-        raise Refused("path_grant_needs_coordinator", reason=exc.reason) from None
+        raise Refused("path_grant_needs_coordinator", reason=exc.reason, next=exc.next_step) from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Refused("relay_path_request_refused") from None
     print(json.dumps({**receipt, "content_included": False}))

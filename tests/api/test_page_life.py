@@ -1618,6 +1618,106 @@ def test_a1_evidence_is_bound_to_page_time_and_every_recording(
         assert steps()["sound"]["status"] == "outdated", key
 
 
+def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_current_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1 lesson 1 lost six proven steps: a repeat for a new head re-dated them, and the owner's sound digest was refused.
+
+    The times are those of learn-ukrainian 8570fb8b89.
+    """
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    final = next(s for s in wf["steps"] if s["proof"]["kind"] == "github_verdict")
+    final["id"] = "final_read"
+    owner_step = next(s for s in wf["steps"] if s["id"] == "owner_read")
+    owner_step["needs"] = ["final_read"]
+    repairs = next(i for i, s in enumerate(wf["steps"]) if s["id"] == "teacher_repairs")
+    wf["steps"].insert(repairs, {**final, "id": "ukrainian_check", "needs": ["teacher_read"]})
+    wf["steps"][repairs + 1]["needs"] = ["ukrainian_check"]
+    _write_json(repo / "plans/workflow/a1.json", wf)
+
+    def at(clock: str) -> str:
+        return f"2026-12-26T{clock}Z"
+
+    ctx = fixture_context(tmp_path)
+    events = []
+    for number, clock in enumerate(("18:55:12", "18:58:02", "20:03:09"), 1):
+        task = {"task_id": f"read-{number}", "run_nonce": f"{number:032x}", "agent": "codex", "status": "done",
+                "model": "gpt-6.2-sol", "mode": "read-only", "repo": "public", "pr": 14741, "review_profile": "ukrainian"}
+        _write_json(ctx.roots.resolved_tasks_dir / f"read-{number}.json", task)
+        events.append(json.dumps(telemetry_emit.review_round_event(
+            task, pr=14741, reviewed_sha=("a" if number < 3 else "b") * 40, review_round=number, verdict="APPROVED",
+            now=datetime.fromisoformat(at(clock)))))
+    log = ctx.roots.batch_state_dir / "telemetry/events/public/2026-12-26.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join(events) + "\n")
+
+    link = "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14741#issuecomment-"
+    teacher = {"page": "a1/lesson-01", "fingerprint": "sha256-v2-b64:" + "A" * 43, "model": "gemini-4-neon",
+               "date": "2026-12-26", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": at("18:08:10"),
+               "verdicts": {"ukrainian_check": link + "8100749713", "final_read": link + "8100886103"},
+               "step_timestamps": {"ukrainian_check": at("18:55:34"), "teacher_repairs": at("18:55:35"),
+                                   "teacher_reread": at("19:00:12"), "final_read": at("19:02:33"), "publish": at("19:35:24")}}
+    # The digest of this section by sound_section_sha256 in learn-ukrainian's teacher_read.py.
+    fact = {"word": "я", "said": "я", "instead": "", "by": 0, "away": 0.1, "vowels": [], "stress": []}
+    receipt = {"ukrainian": {"sha256": "a" * 64}, "recorded_at": at("17:36:17"), "sound_recorded_at": at("17:47:15"),
+               "sound": {"one.mp3": fact}}
+    owner = {"page": teacher["page"], "fingerprint": teacher["fingerprint"], "approved_by": "owner",
+             "recorded_at": at("19:23:59"), "source": link + "8101305384",
+             "sound_sha256": "sha256-b64:HKs286IixzhHi4ymfYD4I1raHzhLYUBr61FFEgmbQm0"}
+    folder = repo / "plans/a1-course/lessons/lesson-01"
+    teacher_path = repo / "plans/teacher-reads/a1/lesson-01.json"
+    owner_path = repo / "plans/teacher-reads/owner-reads/a1/lesson-01.json"
+    lesson = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("export const lesson = { title: 'Hello!' };")
+    _write_json(folder / "receipt.json", receipt)
+    (folder / "plan.md").write_text("# Plan")
+    _write_json(teacher_path, teacher)
+    _write_json(owner_path, owner)
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at("20:11:34"))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at("20:11:34"))
+    _git_commit_all(repo, "Lesson 1 (#14741)")
+
+    def steps() -> dict[str, Any]:
+        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=datetime(2026, 12, 26, 21, tzinfo=UTC))
+        assert not snap["workflow_errors"]
+        return {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
+
+    found = steps()
+    assert {sid: s["reason"] for sid, s in found.items() if s["status"] != "done"} == {"live_check": "proof_file_missing"}
+    assert found["ukrainian_check"]["when"] == at("18:55:34")
+    assert found["final_read"]["when"] == at("19:02:33")
+
+    for fault in ({"sound_sha256": "f" * 64}, {"sound_sha256": "yes"}, {"sound_sha256": None}, {"approved_sound": "yes"}):
+        _write_json(owner_path, {**owner, **fault})
+        assert steps()["owner_read"]["status"] == "outdated", fault
+    _write_json(owner_path, owner)
+    _write_json(folder / "receipt.json", {**receipt, "sound": {"one.mp3": {**fact, "away": 0.2}}})
+    assert steps()["owner_read"]["status"] == "outdated"
+    _write_json(folder / "receipt.json", receipt)
+    # A link to another pull request, or one link for two steps, names no approval of this step.
+    for links in ({**teacher["verdicts"], "final_read": link.replace("14741", "14527") + "1"},
+                  dict.fromkeys(teacher["verdicts"], link + "8100749713")):
+        _write_json(teacher_path, {**teacher, "verdicts": links})
+        assert steps()["final_read"]["when"] != at("19:02:33"), links
+
+    # The final reading was repeated after the approval of the same text and recordings. The approval stays.
+    def final_read_at(clock: str) -> None:
+        _write_json(teacher_path, {**teacher, "step_timestamps": {**teacher["step_timestamps"], "final_read": at(clock)}})
+
+    final_read_at("20:05:00")
+    assert {sid for sid, s in steps().items() if s["status"] != "done"} == {"live_check"}
+    _write_json(owner_path, {key: value for key, value in owner.items() if key != "sound_sha256"})
+    assert steps()["owner_read"]["status"] == "outdated"  # it does not say which recordings it is for
+    _write_json(owner_path, owner)
+    final_read_at("20:12:00")
+    assert steps()["publish"]["status"] == "outdated"  # the page went public before its final reading
+    _write_json(teacher_path, {**teacher, "step_timestamps": {**teacher["step_timestamps"], "teacher_reread": at("18:00:00")}})
+    assert steps()["teacher_reread"]["status"] == "outdated"  # every other step keeps the order of the plan
+
+
 def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> None:
     repo = tmp_path / "content"
     _init_git_repo(repo)
@@ -3185,3 +3285,134 @@ def test_compact_list_keeps_public_address_separate_from_workflow_name_for_live_
     _git_commit_all(repo, "Story listed under the life workflow")
     snapshot = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
     assert page_life.project_dashboard_list(snapshot)["pages"][0]["url"] == "/bio/story/"
+
+
+def test_legacy_pages_keep_public_history_without_promoting_readings_to_release_or_deployment(tmp_path: Path) -> None:
+    root = tmp_path / "content"
+    _init_git_repo(root)
+    ctx = fixture_context(tmp_path)
+    fp = "a" * 64
+    baseline = root / "plans/teacher-reads/before-check.json"
+    _write_json(baseline, {"a2/index": fp, "a1-v1/index": fp, "b1/index": fp, "b2/index": fp})
+    for key in ("a2/index", "a1-v1/index", "b1/index", "b2/index", "a2/new"):
+        source = root / f"site/src/content/docs/{key}.mdx"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('---\ntitle: "Course page"\n---\n')
+    _git_commit_all(root, "first public pages (#81)")
+    _write_json(baseline, {"a1-v1/index": fp, "b1/index": fp, "b2/index": fp})
+    for key in ("a2/index", "a2/new"):
+        _write_json(root / f"plans/teacher-reads/{key}.json", {
+            "page": key, "fingerprint": fp, "model": "reader", "date": "2026-12-19",
+            "must": [], "tutor_sha256": "b" * 64,
+        })
+    _git_commit_all(root, "record readings (#82)")
+    snap = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
+    rows = page_life.project_dashboard_list(snap)
+    assert {k["kind"] for k in rows["kinds"]} == {"a1-v1", "a2", "b1", "b2"}
+    assert rows["total_pages"] == 5
+    assert all(p["release"]["ready"] is False for p in rows["pages"])
+    assert snap["pages"]["a2/new"]["places"]["public_site"]["public"] is False
+    response = page_life.project_detail_response(snap, kind="a2", slug="index")
+    assert response is not None
+    detail = response["page"]
+    assert detail["places"]["public_site"]["public"] is True
+    assert detail["url"] == "/a2/" and detail["title"] == "Course page"
+    assert detail["request_revision"] is None and detail.get("next_action") is None
+    assert [s["id"] for s in detail["steps"] if s["status"] == "done"] == ["teacher_read"]
+    (root / "site/src/content/docs/a2/index.mdx").write_text("edited")
+    changed = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["a2/index"]
+    assert not any(s["status"] == "done" for s in changed["steps"])
+
+
+def test_old_course_review_needs_matching_file_pr_profile_and_reviewed_text(tmp_path: Path) -> None:
+    root = tmp_path / "content"
+    _init_git_repo(root)
+    ctx = fixture_context(tmp_path)
+    source = root / "site/src/content/docs/b1/story.mdx"
+    source.parent.mkdir(parents=True)
+    source.write_text("before")
+    old = _git_commit_all(root, "before (#90)")
+    source.write_text("after")
+    current = _git_commit_all(root, "new page (#91)")
+    now = datetime.now(UTC)
+    for index, (pr, sha, profile) in enumerate([(90, current, "ukrainian"), (91, old, "ukrainian"),
+                                                 (91, current, "code"), (91, current, "ukrainian")]):
+        row = page_life.page_history.verdict_row({
+            "task_id": f"review-{index}", "repo": "public", "pr": pr, "reviewed_sha": sha,
+            "review_profile": profile, "review_round": index + 1, "verdict": "APPROVED", "ts": now.isoformat(),
+        })
+        page_life.page_history.add(ctx.roots.batch_state_dir, "b1/story", {"verdicts": [row]}, now=now)
+        page = page_life.collect_page_life_snapshot(ctx, repo_root=root)["pages"]["b1/story"]
+        assert any(s["id"] == "ukrainian_review" and s["status"] == "done" for s in page["steps"]) == (index == 3)
+
+
+def test_kubedojo_coverage_binds_each_language_to_its_own_page_sources_and_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale report, edited page or seed, or English approval copied to a translation must not pass."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    kd = tmp_path / telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY].local_name
+    docs = kd / "src/content/docs"
+    rel = "k8s/cka/module-2.1-pods.md"
+    source = docs / rel
+    translation = docs / "uk" / rel
+    for path in (source, translation):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\ntitle: Pods\nslug: {path.relative_to(docs).with_suffix('')}\n---\n")
+    seed = kd / "docs/citation-seeds/k8s-cka-module-2.1-pods.json"
+    _write_json(seed, {"claims": ["A"]})
+    digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    layers = dict.fromkeys(("page_presence", "structural_checks", "technical_source", "editorial_review",
+                            "lab_execution", "deployed_smoke"), "pass")
+    refs = {f"{key}_refs": ["private details"] for key in ("reviewer", "acceptance", "evidence")}
+    receipt = {"path": rel, "page_digest": digest, "disposition": "retain", "independent_statuses": layers,
+               **refs, "source_acceptance": {"page_digest": digest, "schema": "kubedojo.source_acceptance.v1",
+                                             "seed_digest": "sha256:" + hashlib.sha256(seed.read_bytes()).hexdigest()}}
+    ledger = kd / "docs/content-upgrade/page-reviews.json"
+    _write_json(ledger, {"schema": "kubedojo.page_reviews.v1", "pages": [receipt]})
+    row = {"path": rel, "locale": "en", "title": "Pods", "receipt_status": "current", "disposition": "retain",
+           "layers": layers, "stale": False, "invalid": False, "needs_revision": False, "reasons": [],
+           "references": refs, "acceptance_recorded": True}
+    report = {"schema": "kubedojo.content_coverage.v1", "coverage_health": "known",
+              "pages": [row, {**row, "path": "uk/" + rel, "locale": "uk"}]}
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: json.dumps(report).encode())
+
+    def collect() -> dict[str, Any]:
+        snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
+        items = page_life.project_dashboard_list(snapshot)
+        result = {}
+        for page in items["pages"]:
+            if page["kind"].startswith("kubedojo"):
+                assert page_life.valid_slug(page["slug"])
+                detail = page_life.project_detail_response(snapshot, kind=page["kind"], slug=page["slug"])
+                assert detail and detail["page"]["request_revision"] is None
+                assert "private details" not in json.dumps(detail)
+                result[page["kind"]] = detail["page"]
+        return result
+
+    pages = collect()
+    assert set(pages) == {"kubedojo-en", "kubedojo-uk"}
+    english = pages["kubedojo-en"]
+    assert english["release"]["ready"] and english["places"]["public_site"]["public"]
+    assert english["url"].endswith("/k8s/cka/module-2.1-pods/")
+    assert not pages["kubedojo-uk"]["release"]["ready"]
+    assert "translation_fidelity" in pages["kubedojo-uk"]["missing_steps"]
+    row["acceptance_recorded"] = False
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    row["acceptance_recorded"] = True
+    layers["deployed_smoke"] = "unknown"
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    layers["deployed_smoke"] = "pass"
+    original = seed.read_bytes()
+    seed.write_text("{}")
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    seed.write_bytes(original)
+    source.write_text("changed after review")
+    assert not collect()["kubedojo-en"]["release"]["ready"]
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: None)
+    offline = collect()
+    assert set(offline) == set(pages) and not any(p["release"]["ready"] for p in offline.values())
