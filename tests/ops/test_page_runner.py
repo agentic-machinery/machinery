@@ -363,3 +363,18 @@ def test_starter_timeout_preserves_the_claim_without_resending(timer, monkeypatc
     timer.tick()
     run, = timer.runs()
     assert run["state"] == "running" and len(run["attempts"]) == 1
+
+
+def test_malformed_role_does_not_authorize_an_automatic_step():
+    fields = runner.step_fields({"id": "write", "planned_who": ["writer"], "proof": {"kind": "file"}},
+                                "a1", "lesson-01")
+    assert fields["needs_decision"] is True
+
+
+def test_unreadable_saved_state_does_not_reopen_the_page_slot(timer):
+    token = timer.order()
+    timer.tick()
+    runner._save(timer.batch, PAGE, [{"request_id": token, "state": ["running"], "attempts": []}])
+    with pytest.raises(history.HistoryError):
+        timer.tick()
+    assert len(timer.starts) == 1

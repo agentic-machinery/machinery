@@ -26,6 +26,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import project_interpreter
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.orchestration import task_record_store as records
+from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.process_identity import run_command
 from lu_machinery.review.second_seat import concrete_family
 from lu_machinery.telemetry import emit
@@ -34,7 +35,7 @@ type Row = dict[str, Any]
 MAX_PAGES = 2  # not-a-parameter: #2805 AC-03
 MAX_TRIES = 2  # not-a-parameter: #2805 AC-03
 _BOUNDARY = {"owner_read", "publish", "published", "live_check"}
-_FINISHED = {"done", "stopped"}
+_FINISHED = ("done", "stopped")
 _DIGEST = re.compile("[0-9a-f]{64}")
 _COMMIT = re.compile("[0-9a-f]{40}")
 
@@ -64,7 +65,7 @@ def step_fields(step: Row, kind: str, slug: str) -> Row:
         "output": output,
         "needs_decision": bool(
             step.get("step_error") or step.get("needs_decision") or spec.get("actor") == "owner"
-            or spec["kind"] in {"owner_read", "live_check"} or role not in _FAMILIES
+            or spec["kind"] in {"owner_read", "live_check"} or not isinstance(role, str) or role not in _FAMILIES
             or step["id"] in _BOUNDARY
         ),
     }
@@ -178,6 +179,20 @@ def _orders(ctx: MonitorContext) -> list[Row]:
     return orders
 
 
+def page_runs(batch: Path, page: str) -> list[Row]:
+    """Malformed history cannot be treated as a free slot or a fresh request."""
+    runs = history.read(batch, page).get("runner", [])
+    if not isinstance(runs, list) or not all(
+        isinstance(run, dict) and isinstance(run.get("request_id"), str)
+        and run.get("state") in ("waiting", "running", *_FINISHED)
+        and isinstance(run.get("attempts"), list) and isinstance(run.get("steps"), list)
+        and (run["state"] != "running" or run["attempts"])
+        for run in runs
+    ):
+        raise history.HistoryError("runner_record_damaged")
+    return runs
+
+
 def _save(batch: Path, page: str, runs: list[Row]) -> None:
     root = batch / history.DIR_NAME
     with history.locked(root, history.LOCK_WAIT_S):
@@ -251,7 +266,7 @@ class Runner:
     def _tick(self) -> None:
         orders = _orders(self.ctx)
         pages = {o["Page"] for o in orders}
-        logs = {key: history.read(self.batch, key).get("runner", []) for key in pages}
+        logs = {key: page_runs(self.batch, key) for key in pages}
         known = {run["request_id"]: run for runs in logs.values() for run in runs}
         active = {key for key, runs in logs.items() if any(r["state"] == "running" for r in runs)}
         pending = [o for o in orders if known.get(o["request_id"], {}).get("state") not in _FINISHED]
@@ -410,7 +425,7 @@ class Runner:
     def cancel(self, task_id: str, nonce: str) -> None:
         result = run_command(
             [str(project_interpreter()), "-I", "-m", "lu_machinery.dispatch", "cancel", task_id, "--run-nonce", nonce],
-            cwd=self.batch, timeout_s=60,
+            cwd=self.batch,
         )
         if result.returncode:
             raise RuntimeError("The dispatcher could not confirm cancellation")
@@ -448,7 +463,7 @@ class Runner:
         # Do not pass --order. A page request is not a pace override.
         source = prompt.get("path") or "the private tutor input"
         brief = (
-            f"Card: agentic-machinery/machinery#2805\nDelivery: {'report only' if review else 'full-send'}\n"
+            f"Card: {load_fleet_repos()['machinery'].github}#2805\nDelivery: {'report only' if review else 'full-send'}\n"
             f"Task-ID: {task_id}\nX-Agent: AGENT/{task_id}\nPage: {label}\n\n"
             f"Perform only {key} as {role} for {public} under {page['workflow_file']} "
             f"(SHA-256 {page['workflow_sha256']}). Follow {source} (SHA-256 {prompt['sha256']}) "
@@ -466,8 +481,9 @@ class Runner:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         filename = f"{task_id}.md"
         history.replace_file(directory, filename, brief.encode())
+        # A launch may not hold admission across another page-history refresh.
         result = run_command([*args, "--brief", str(directory / filename), "--", *extra],
-                             cwd=self.batch, timeout_s=120)
+                             cwd=self.batch, timeout_s=int(life.REFRESH_SECONDS))
         if result.returncode == 124:
             raise RuntimeError("Launch timed out, awaiting reconciliation")
         if result.returncode == 3 and result.stdout.startswith("HOLD:"):
