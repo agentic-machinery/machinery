@@ -89,13 +89,14 @@ def _compare_weeks(found: Mapping[str, Mapping[str, Mapping[str, Any]]], now: da
 
 
 def _cost(document: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """What each lead's account lost while it ran: an upper limit, others use it too. Null without proof of one weekly allowance."""
+    """Upper limit of what each lead's account lost while it ran, others use it too. Null without proof of one weekly allowance."""
     costs = []
     for row in rows:
         start, finish = (((row.get("allowance") or {}).get(side) or {}).get("remaining_pct") for side in ("start", "finish"))
-        lost = None if start is None or finish is None or not _ONE_WEEK.get(_readings(row)) else round((start - finish) * 10, 6)
+        lost = None if start is None or finish is None or not _ONE_WEEK.get(_readings(row)) else round(start - finish, 6)
+        per_point = 1 if start == int(start or 0) and finish == int(finish or 0) else 10  # some meters show whole points only: 0 means less than 1
         costs.append({"models": _names(document, [row.get("model")]),
-                      "at_most_points": math.ceil(lost) / 10 if lost is not None and lost >= 0 else None})
+                      "at_most_points": (math.floor(round(lost * per_point, 6)) + 1) / per_point if lost is not None and lost >= 0 else None})
     return costs
 
 

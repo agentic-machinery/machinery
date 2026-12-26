@@ -125,11 +125,10 @@ SAME = ((0, 40.0, "2026-12-30"), (2, 43.5, "2026-12-30"))
 
 
 @pytest.mark.parametrize(("allowance", "samples", "points"), [
-    (_allowance(60.0, 56.5), SAME, 3.5), (_allowance(60.0, 56.48), SAME, 3.6), (_allowance(60.0, None), SAME, None),
-    (_allowance(None, None), SAME, None), (_allowance(50.01, 50.02), SAME, None), (_allowance(60.0, 56.5), (), None),
+    (_allowance(60.0, 56.5), SAME, 3.6), (_allowance(60.0, 60.0), SAME, 1.0), (_allowance(60.0, 57.0), SAME, 4.0), (_allowance(60.0, None), SAME, None),
+    (_allowance(None, None), SAME, None), (_allowance(50.01, 50.02), SAME, None), (_allowance(60.0, 56.5), (), None), (_allowance(60.0, 56.5), SAME[::-1], 3.6),
     (_allowance(60.0, 56.5), ((0, 40.0, "2026-12-26"), (2, 43.5, "2027-01-02")), None),
-    (_allowance(60.0, 56.5), ((0, 40.0, "2026-12-30"), (2, 43.5, "2026-12-30"), (1, 39.8, "2026-12-30")), None),  # written out of order
-    (_allowance(60.0, 56.5), SAME[::-1], 3.5)])
+    (_allowance(60.0, 56.5), ((0, 40.0, "2026-12-30"), (2, 43.5, "2026-12-30"), (1, 39.8, "2026-12-30")), None)])  # written out of order
 def test_a_cost_that_was_not_measured_is_not_known(
     root: Path, monkeypatch: pytest.MonkeyPatch, allowance: dict[str, Any], samples: tuple[tuple[int, float, str], ...], points: float | None,
 ) -> None:
