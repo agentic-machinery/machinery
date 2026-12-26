@@ -495,8 +495,15 @@ answers.live = new Error('x: HTTP 404');
 await tick(Machinery.REFRESH_MS);
 assert.equal(element('pages-live').hidden, true);
 
-answers = {live: full(live('one', 1)), stored: new Error('not asked')};
+let count = asked.length;
+await tick(LIVE_EVERY_MS);
+assert.equal(asked.length, count);
+
+// After a failure that passes, the next tick of the live look shows the page, not the slower refresh.
+answers.live = new Error('x: HTTP 503');
 await tick(Machinery.REFRESH_MS);
+answers = {live: full(live('one', 1)), stored: new Error('not asked')};
+await tick(LIVE_EVERY_MS);
 assert.equal(element('pages-live').hidden, false);
 assert.match(top(), /Last change: 26 Dec 2026, 21:14 UTC · Last look: 21:30:01 UTC/);
 assert.doesNotMatch(element('pages-live').innerHTML + body(), /class="warn"/);
@@ -524,7 +531,7 @@ const late = {id: 'files', state: 'late', read_at: '2026-12-26T21:30:00Z', reaso
 answers.live = full(live('three', 8, {sources: [late, silent]}), {work: [{...work, steps: null, reason: 'version_unreadable'}]});
 await tick(LIVE_EVERY_MS);
 assert.match(plain(body()), /steps are not known\. One of its files could not be read/);
-assert.match(top(), /behind GitHub\. The change of 26 Dec 2026, 21:20 UTC is not here yet/);
+assert.match(top(), /behind GitHub\. The change of 26 Dec 2026, 21:20 UTC \(.* old\) is not here yet\. Our copy was read at 21:30:00 UTC/);
 assert.match(top(), /GitHub cannot be read[\s\S]*limit of calls[\s\S]*from 21:00:00 UTC \(.* old\)/);
 
 // When the Monitor falls silent the live answer stays, with a warning; the older stored one never replaces it.
@@ -541,7 +548,7 @@ assert.match(top(), /Last look: 21:30:09/);
 
 // A hidden page asks nothing.
 document.visibilityState = 'hidden';
-const count = asked.length;
+count = asked.length;
 await tick(LIVE_EVERY_MS);
 assert.equal(asked.length, count);
 """)

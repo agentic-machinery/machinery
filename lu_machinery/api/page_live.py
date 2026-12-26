@@ -42,7 +42,7 @@ _RECENT = timedelta(days=2)  # not-a-parameter: older events are in the page's p
 _MAX_LOOKS = 16  # not-a-parameter: pages kept in memory
 _READERS = 4  # not-a-parameter: a few reads at a time spare GitHub
 _GITHUB_TIMEOUT_S = 20.0  # not-a-parameter: bound of one GitHub read
-_TEXT = (".json", ".md", ".mdx", ".ts", ".tsv", ".txt")  # what a step can read; pictures and sound prove nothing here
+_MEDIA = (".avif", ".gif", ".jpeg", ".jpg", ".mp3", ".mp4", ".ogg", ".pdf", ".png", ".wav", ".webm", ".webp")
 _SHARED = ("plans/workflow/", "plans/a1-course/lessons.tsv", "site/src/data/language-checks/accepted.json")
 _CALLS_PER_HOUR = 1000  # not-a-parameter: looks may not take the calls that landing and the collector need
 _BUDGET = github_client.CallerBudget(
@@ -61,7 +61,7 @@ class Pull:
     url: str
     head: str
     draft: bool
-    files: Mapping[str, str]  # path: status
+    files: Mapping[str, str]  # path: status; a renamed file stands here twice, its old path as "removed"
     merged_at: str | None = None
     merge_sha: str | None = None
 
@@ -69,6 +69,7 @@ class Pull:
 @dataclass
 class _GitHub:
     pulls: tuple[Pull, ...] = ()
+    contents: Mapping[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = field(default_factory=dict)
     main: str | None = None
     main_at: str | None = None
     read_at: float | None = None
@@ -104,7 +105,6 @@ class Live:
         self._history: tuple[str, tuple[Path, Any]] | None = None
         self._content_head = ""
         self._own: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
-        self._commits: dict[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = {}
 
     # ---- GitHub, in the background ----
 
@@ -117,16 +117,17 @@ class Live:
         threading.Thread(target=self._refresh, name="page-live-github", daemon=True).start()
 
     def _refresh(self) -> None:
-        reason = None
+        reason: str | None = "github_unavailable"
         try:
             self.read_github()
+            reason = None
         except github_client.GitHubRateLimited:
             reason = "github_rate_limited"
-        except (OSError, RuntimeError, ValueError, LookupError, TypeError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
             _log.info("page live: GitHub not read", exc_info=True)
-            reason = "github_unavailable"
-        with self._lock:
-            self._github.running, self._github.reason = False, reason
+        finally:
+            with self._lock:
+                self._github.running, self._github.reason = False, reason
 
     def read_github(self) -> None:
         """Read the open pull requests and, for a page that somebody looks at, the files of its new version."""
@@ -135,8 +136,11 @@ class Live:
 
         def read(row: dict[str, Any]) -> Pull:
             key = (row["number"], row["head"]["sha"])
-            files = known[key].files if key in known else {
-                item["filename"]: item["status"] for item in self._pages_of(f"pulls/{key[0]}/files")}
+            files = dict(known[key].files) if key in known else {}
+            for item in () if key in known else self._pages_of(f"pulls/{key[0]}/files"):
+                files[item["filename"]] = item["status"]
+                if item["status"] == "renamed":
+                    files[item["previous_filename"]] = "removed"
             return Pull(number=key[0], title=str(row["title"]), url=str(row["html_url"]), head=key[1],
                         draft=row.get("draft") is True, files=files)
 
@@ -158,16 +162,17 @@ class Live:
                 pull = replace(gone, merged_at=str(row["merged_at"]), merge_sha=str(row["merge_commit_sha"]))
             if any(self._touches(pull, page) for page in list(self._pages)) and not self._is_here(str(pull.merge_sha)):
                 found.append(pull)
+        heads = {pull.head for pull in found}
+        contents = {key: value for key, value in self._github.contents.items() if key[0] in heads}
         for page in list(self._pages):
             for pull in found:
                 if self._touches(pull, page):
-                    self._load(pull, page)
+                    self._load(pull, page, contents)
         with self._lock:
             state = self._github
+            state.contents = contents
             state.pulls, state.read_at = tuple(found), self._clock()
             state.main, state.main_at = str(main["sha"]), str(main["commit"]["committer"]["date"])
-            heads = {pull.head for pull in found}
-            self._commits = {key: value for key, value in self._commits.items() if key[0] in heads}
 
     def _pages_of(self, endpoint: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -179,43 +184,51 @@ class Live:
                 break
         return rows
 
-    def _paths(self, pull: Pull, page: str) -> list[str]:
+    def _page_paths(self, page: str) -> tuple[set[str], set[str]]:
         own, key = self._own, (self._content_head, page)
         if key not in own:  # The list of a page's files changes only with our own files.
             kind, _, slug = page.partition("/")
             paths = page_life.page_paths(self._root(), kind, slug) or (set(), set())
             # Two threads ask, so the held list is replaced and never changed in place.
             self._own = own = {**{name: value for name, value in own.items() if name[0] == key[0]}, key: paths}
-        exact, folders = own[key]
+        return own[key]
+
+    def _paths(self, pull: Pull, page: str) -> list[str]:
+        exact, folders = self._page_paths(page)
         return [path for path in pull.files if path in exact or path.startswith(tuple(folders))]
 
     def _touches(self, pull: Pull, page: str) -> bool:
         return bool(self._paths(pull, page))
 
-    def _unread(self, pull: Pull, page: str) -> list[str]:
-        """The text files of this head that the page's steps can read and that are not here yet."""
-        return [path for path in sorted({*self._paths(pull, page), *(p for p in pull.files if p.startswith(_SHARED))})
-                if path.endswith(_TEXT) and pull.files[path] != "removed" and (pull.head, path) not in self._commits]
+    def _needed(self, pull: Pull, page: str) -> list[str]:
+        """The changed files that the page's steps can read. A recording or a picture counts only when a step names
+        it: the receipts, and not the media, prove the rest."""
+        exact, _ = self._page_paths(page)
+        return sorted(path for path in {*self._paths(pull, page), *(p for p in pull.files if p.startswith(_SHARED))}
+                      if path in exact or not path.lower().endswith(_MEDIA))
 
-    def _load(self, pull: Pull, page: str) -> None:
-        """Keep the text files of one head with the commit that last changed each. A head never changes."""
-        paths = self._unread(pull, page)
+    def _load(self, pull: Pull, page: str, contents: dict[tuple[str, str], tuple[bytes | None, dict[str, Any]]]) -> None:
+        """Add the files of one head with the commit that last changed each. A head never changes."""
+        paths = [path for path in self._needed(pull, page) if (pull.head, path) not in contents]
 
         def read(path: str) -> tuple[bytes | None, dict[str, Any]]:
             name = quote(path)
-            data = self._get(f"contents/{name}?ref={pull.head}")
             last = self._get(f"commits?path={name}&sha={pull.head}&per_page=1")
-            if data.get("encoding") != "base64" or not last:  # GitHub sends no text above 1 MB
+            if not last:
                 return None, {}
-            last = last[0]
-            return base64.b64decode(data["content"]), {
-                "sha": last["sha"], "short_sha": last["sha"][:12], "date": last["commit"]["committer"]["date"],
+            commit = {
+                "sha": last[0]["sha"], "short_sha": last[0]["sha"][:12], "date": last[0]["commit"]["committer"]["date"],
                 "subject": pull.title, "pr_number": None,
             }
+            if pull.files[path] == "removed":
+                return b"", commit
+            data = self._get(f"contents/{name}?ref={pull.head}")
+            # GitHub sends no text above 1 MB
+            return (base64.b64decode(data["content"]) if data.get("encoding") == "base64" else None), commit
 
         with ThreadPoolExecutor(max_workers=_READERS) as pool:
             for path, value in zip(paths, pool.map(read, paths), strict=True):
-                self._commits[pull.head, path] = value
+                contents[pull.head, path] = value
 
     # ---- Our own files ----
 
@@ -235,7 +248,7 @@ class Live:
     def _is_here(self, sha: str) -> bool:
         return self._git("merge-base", "--is-ancestor", sha, "HEAD").returncode == 0
 
-    def _marks(self, page: str, head: str) -> tuple[Any, ...]:
+    def _marks(self, page: str, head: str, github: _GitHub) -> tuple[Any, ...]:
         """What moves when the task store, a review, a message, the page's record, our files or GitHub change."""
         # A read can create the log of the message store, empty, and moves its index file. Neither is a change.
         roots = self._ctx.roots
@@ -256,14 +269,18 @@ class Live:
                 marks.append((path.name, info.st_mtime_ns, info.st_size))
             except OSError:
                 marks.append((path.name, 0, 0))
-        pulls = tuple((pull.number, pull.head, pull.title, pull.draft, pull.merged_at, len(self._unread(pull, page)))
-                      for pull in self._github.pulls if self._touches(pull, page))
+        pulls = tuple((pull.number, pull.head, pull.title, pull.draft, pull.merged_at,
+                       all((pull.head, path) in github.contents for path in self._needed(pull, page)))
+                      for pull in github.pulls if self._touches(pull, page))
         return head, tuple(marks), pulls
 
-    def _collect(self, page: str, head: str, now: datetime) -> dict[str, Any]:
+    def _collect(self, page: str, head: str, github: _GitHub, now: datetime) -> dict[str, Any]:
         kind, _, slug = page.partition("/")
         if self._history is None or self._history[0] != head:
-            self._history = (head, page_life.file_history(self._ctx))
+            found = page_life.file_history(self._ctx)
+            if not found[1][0]:
+                raise OSError("no file history")  # not kept: the next look reads it again
+            self._history = (head, found)
         root, history = self._history[1]
         look = page_life.Look(kind=kind, slug=slug, head=page_life._clean_head(root), history=history, since=now - _RECENT)
         snapshot = page_life.collect_page_life_snapshot(self._ctx, repo_root=root, now=now, look=look)
@@ -272,38 +289,47 @@ class Live:
         detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug, age_s=0.0)
         if detail is None:
             raise PageNotFound(page)
-        work = [self._version(pull, page, root, look, now) for pull in self._github.pulls if self._touches(pull, page)]
+        work = [self._version(pull, page, root, look, github, now) for pull in github.pulls if self._touches(pull, page)]
+        history = detail["page"].get("history") or {}
+        whole = look.head is not None and not history.get("messages_reason") and history.get("state") != "fault"
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
         revision = hashlib.sha256(json.dumps([said, work], sort_keys=True, default=str).encode()).hexdigest()[:16]
-        return {"detail": detail, "work": work, "revision": revision}
+        return {"detail": detail, "work": work, "revision": revision, "whole": whole}
 
-    def _version(self, pull: Pull, page: str, root: Path, look: page_life.Look, now: datetime) -> dict[str, Any]:
+    def _version(self, pull: Pull, page: str, root: Path, look: page_life.Look, github: _GitHub,
+                 now: datetime) -> dict[str, Any]:
         row: dict[str, Any] = {
             "number": pull.number, "title": page_life._safe_text(pull.title), "url": pull.url, "head": pull.head,
             "draft": pull.draft, "merged_at": pull.merged_at, "changed_at": None,
             "steps": None, "done_count": None, "total_steps": None, "reason": None,
         }
-        files = {path: value for (head, path), value in list(self._commits.items()) if head == pull.head}
+        needed = self._needed(pull, page)
+        files = {path: github.contents[pull.head, path] for path in needed if (pull.head, path) in github.contents}
         # A count from half of the files would be wrong, so there is none until all are here.
-        if self._unread(pull, page):
+        if len(files) < len(needed):
             return {**row, "reason": "version_not_read_yet"}
         if any(body is None for body, _ in files.values()):
             return {**row, "reason": "version_unreadable"}
         row["changed_at"] = max((commit["date"] for _, commit in files.values()), default=None)
+        removed = frozenset(path for path, status in pull.files.items() if status == "removed")
         with tempfile.TemporaryDirectory(prefix="page-live-") as folder:
             for path, (body, _) in files.items():
                 target = Path(folder, path)
-                if body is None or page_life._safe_rel_path(path) is None:
+                if body is None or path in removed or page_life._safe_rel_path(path) is None:
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(body)
             proposal = page_life.Proposal(
                 number=pull.number, root=Path(folder),
-                removed=frozenset(path for path, status in pull.files.items() if status == "removed"),
+                removed=removed,
                 commits={path: commit for path, (_, commit) in files.items()},
             )
             token = page_life._PROPOSAL.set(proposal)
             try:
+                # The version can bring its own list of steps, and that list can name files that were not read.
+                exact, _ = page_life.page_paths(root, look.kind, look.slug) or (set(), set())
+                if any(path in pull.files and path not in files for path in exact):
+                    return {**row, "reason": "version_unreadable"}
                 snapshot = page_life.collect_page_life_snapshot(
                     self._ctx, repo_root=root, now=now, look=replace(look, proposal=proposal))
             finally:
@@ -341,17 +367,20 @@ class Live:
             entry.asked_at = now
             for old in sorted(self._pages, key=lambda name: self._pages[name].asked_at)[:-_MAX_LOOKS]:
                 del self._pages[old]
-            github = replace(self._github)
         self._wake()
         fault = None
         with entry.lock:
+            with self._lock:  # one reading for the rows and for the state of the source
+                github = replace(self._github)
             try:
                 head = self._content_head = self._head()
-                marks = self._marks(page, head)
+                marks = self._marks(page, head, github)
                 if entry.answer is None or (marks != entry.marks and now - entry.collected_at >= _COLLECT_EVERY_S):
-                    entry.answer = self._collect(page, head, datetime.fromtimestamp(now, UTC))
-                    entry.marks, entry.collected_at = marks, now
-                if marks == entry.marks:
+                    entry.answer = self._collect(page, head, github, datetime.fromtimestamp(now, UTC))
+                    # What could not be read whole is read again at the next look, also when nothing moves.
+                    entry.marks, entry.collected_at = marks if entry.answer["whole"] else None, now
+                    entry.checked_at = now
+                elif marks == entry.marks:
                     entry.checked_at = now
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 _log.warning("page live: %s not collected", page, exc_info=True)

@@ -1017,18 +1017,24 @@ def load_workflows(
         base = None
     if base is None or not base.is_dir():
         return [], [], "workflow_dir_missing"
+    proposal = _PROPOSAL.get() if workflow_dir is None else None
     try:
-        candidates = sorted(
-            p for p in base.iterdir()
+        found = {p.name: p for p in base.iterdir()}
+        if proposal is not None:
+            changed = proposal.root / WORKFLOW_DIR_REL
+            found = {name: p for name, p in found.items() if f"{WORKFLOW_DIR_REL}/{name}" not in proposal.removed}
+            found |= {p.name: p for p in changed.iterdir()} if changed.is_dir() else {}
+        candidates = [
+            p for _, p in sorted(found.items())
             if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".json", ".yaml", ".yml"}
-        )[:_MAX_WORKFLOW_FILES]
+        ][:_MAX_WORKFLOW_FILES]
     except OSError:
         return [], [], "workflow_dir_unreadable"
     workflows: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     seen_kinds: set[str] = set()
     for candidate in candidates:
-        override = f"{WORKFLOW_DIR_REL}/{candidate.name}" if workflow_dir is not None else None
+        override = f"{WORKFLOW_DIR_REL}/{candidate.name}" if workflow_dir is not None or proposal is not None else None
         wf, err = _load_workflow_file(candidate, repo_root, rel_override=override)
         if err is not None or wf is None:
             errors.append({"file": candidate.name, "error": err or "invalid"})
@@ -1334,6 +1340,8 @@ def collect_task_and_verdict_index(
             )
         )
     except OSError:
+        if since is not None:
+            raise
         events = []
 
     task_models: dict[str, str] = {}
@@ -1426,16 +1434,21 @@ def collect_task_and_verdict_index(
         # Keep the same newest-first bound as a standalone refresh.
         files = batch.directories()[tasks_dir].files if batch is not None else None
         try:
-            candidates = files.keys() if files is not None else tasks_dir.iterdir()
-            task_files = sorted(
-                (p for p in candidates if p.name.endswith(".json") and not p.name.startswith(".")
-                 and not p.name.endswith(".archived.json")
-                 and (since is None or p.lstat().st_mtime >= since.timestamp())),
-                key=lambda p: files[p].info.st_mtime if files is not None else (
-                    p.stat().st_mtime if not p.is_symlink() else 0.0),
-                reverse=True,
-            )[:_MAX_TASK_FILES]
+            dated = []
+            for path in files.keys() if files is not None else tasks_dir.iterdir():
+                if not path.name.endswith(".json") or path.name.startswith(".") or path.name.endswith(".archived.json"):
+                    continue
+                try:
+                    info = files[path].info if files is not None else path.lstat()
+                except FileNotFoundError:
+                    continue  # the dispatcher archived it after the listing; that says nothing about the others
+                if not stat.S_ISLNK(info.st_mode) and (since is None or info.st_mtime >= since.timestamp()):
+                    dated.append((info.st_mtime, path))
+            dated.sort(key=lambda item: item[0], reverse=True)
+            task_files = [path for _, path in dated[:_MAX_TASK_FILES]]
         except OSError:
+            if since is not None:
+                raise  # a look keeps its last answer and names the silent source
             task_files = []
 
         seen_live_tids: set[str] = set()

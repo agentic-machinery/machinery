@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
-from lu_machinery.api import page_live
+from lu_machinery.api import page_life, page_live
 from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.common import github_client
 from lu_machinery.fleet_comms.authority import AuthorityService
@@ -63,14 +63,17 @@ class GitHub:
                      "head": {"sha": head, "repo": {"id": 2} if n in self.foreign else {"id": 1}}, "base": {"repo": {"id": 1}}}
                     for n, head in self.open.items()]
         if parts[0] == "pulls" and parts[-1] == "files":
-            names = {"A": "added", "M": "modified", "D": "removed"}
-            rows = [line.split("\t") for line in self.git("diff", "--name-status", f"main...{self.open[int(parts[1])]}").splitlines()]
-            return [{"filename": path, "status": names[kind]} for kind, path in rows]
+            names = {"A": "added", "M": "modified", "D": "removed", "R": "renamed"}
+            rows = [line.split("\t") for line in self.git("diff", "-M", "--name-status", f"main...{self.open[int(parts[1])]}").splitlines()]
+            return [{"filename": paths[-1], "status": names[kind[0]], **({"previous_filename": paths[0]} if kind[0] == "R" else {})}
+                    for kind, *paths in rows]
         if parts[0] == "pulls":
             return {"merged_at": "2026-12-26T12:00:00Z" if int(parts[1]) in self.merged else None,
                     "merge_commit_sha": self.merged.get(int(parts[1]))}
         if parts[0] == "contents":
             body = self.git("show", f"{query['ref']}:{unquote('/'.join(parts[1:]))}")
+            if len(body) > 1_000_000:
+                return {"encoding": "none", "content": ""}
             return {"encoding": "base64", "content": base64.b64encode(body.encode()).decode()}
         sha, date = self.git("log", "-1", "--format=%H %cI", query["sha"], "--", query["path"]).split()
         return [{"sha": sha, "commit": {"committer": {"date": date}}}]
@@ -121,6 +124,10 @@ def _states(row: dict[str, Any]) -> dict[str, str]:
     return {step["id"]: step["status"] for step in row["steps"]}
 
 
+def _raise(fault: Exception) -> Any:
+    raise fault
+
+
 def _source(answer: dict[str, Any], name: str) -> dict[str, Any]:
     return next(source for source in answer["live"]["sources"] if source["id"] == name)
 
@@ -150,7 +157,59 @@ def test_a_version_in_work_is_counted_from_its_own_files_and_never_changes_the_p
     # A removed file is no proof, although the public version still has it.
     watch.github.propose(7, (repo / DRAFT).unlink)
     [row] = watch.after_github()["work"]
-    assert _states(row)["draft"] != "done" and _states(row)["source_check"] != "done"
+    assert _states(row)["draft"] != "done"
+    assert row["changed_at"] is not None  # a removal is a change too
+
+
+@pytest.mark.parametrize("target", ["plans/bio-drafts/oleksa-dovbush/other.md", "docs/elsewhere.md"])
+def test_a_renamed_proof_is_gone_from_the_new_version(watch: Watch, target: str) -> None:
+    """Defect class: a proof that the branch moved away still counts, or the version is not in the list at all."""
+    repo = watch.github.repo
+
+    def move() -> None:
+        (repo / target).parent.mkdir(parents=True, exist_ok=True)
+        (repo / DRAFT).rename(repo / target)
+
+    watch.look()
+    watch.github.propose(7, move)
+    answer = watch.after_github()
+    assert _states(answer["work"][0])["draft"] != "done" and _states(answer["page"])["draft"] == "done"
+
+
+def test_a_version_is_counted_by_its_own_plan_and_from_every_kind_of_file(watch: Watch) -> None:
+    """Defect class: a file with another ending keeps the public proof, or the version is counted by the public list of steps."""
+    repo = watch.github.repo
+    plan_path, proof = repo / "plans/workflow/bio.json", repo / "plans/bio-drafts/oleksa-dovbush/draft.yaml"
+    plan = json.loads(plan_path.read_text())
+    plan["steps"][1]["proof"]["path"] = "plans/bio-drafts/{slug}/draft.yaml"
+    _write_json(plan_path, plan)
+    proof.write_text("text: old")
+    watch.github.main = _git_commit_all(repo, "Draft in another format")
+
+    def change() -> None:
+        proof.write_text("")
+        _write_json(plan_path, {**plan, "steps": plan["steps"][:-1]})
+
+    watch.look()
+    watch.github.propose(7, change)
+    answer = watch.after_github()
+    assert _states(answer["page"])["draft"] == "done" and _states(answer["work"][0])["draft"] != "done"
+    assert (answer["page"]["total_steps"], answer["work"][0]["total_steps"]) == (7, 6)
+
+
+def test_a_file_that_cannot_be_read_hides_only_the_count_of_its_own_page(watch: Watch) -> None:
+    """Defect class: one oversized file of another page takes the count away from every page of the pull request."""
+    repo, other = watch.github.repo, "bio/early-person"
+
+    def change() -> None:
+        (repo / DRAFT).write_text("# New text\n")
+        (repo / "plans/bio-drafts/early-person-sources/sources.md").write_text("a" * 1_000_001)
+
+    watch.live.look(PAGE), watch.live.look(other)
+    watch.github.propose(7, change)
+    assert watch.after_github()["work"][0]["done_count"] is not None
+    [row] = watch.live.look(other)["work"]
+    assert (row["done_count"], row["reason"]) == (None, "version_unreadable")
 
 
 def test_a_version_never_counts_as_published_or_looked_at_before_it_is_merged(watch: Watch) -> None:
@@ -173,7 +232,7 @@ def test_a_version_whose_files_are_not_here_yet_shows_no_count(watch: Watch, mon
     draft = watch.github.repo / DRAFT
     watch.github.propose(7, lambda: draft.write_text("# New text\n"))
     with monkeypatch.context() as patch:
-        patch.setattr(watch.live, "_load", lambda pull, page: None)
+        patch.setattr(watch.live, "_load", lambda *_: None)
         watch.live.look(PAGE)
         [row] = watch.after_github()["work"]
         assert (row["steps"], row["done_count"], row["reason"]) == (None, None, "version_not_read_yet")
@@ -201,7 +260,7 @@ def test_a_merged_version_stays_in_view_until_its_files_are_here(watch: Watch) -
 
 
 def test_a_change_in_our_own_records_shows_at_the_next_look_and_a_quiet_look_sends_no_page(
-    ctx: MonitorContext, watch: Watch,
+    ctx: MonitorContext, watch: Watch, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: the view waits for the next collection of all pages, or sends the whole page at every look."""
     first = watch.look()
@@ -219,6 +278,12 @@ def test_a_change_in_our_own_records_shows_at_the_next_look_and_a_quiet_look_sen
     running = watch.look(known)
     assert [(task["task_id"], task["status"]) for task in running["page"]["tasks"]][:1] == [("read-dovbush", "running")]
     assert running["live"]["changed_at"] == record["started_at"]
+    # A record that is archived while the list is read says nothing about the other tasks.
+    ghost, lstat = ctx.roots.resolved_tasks_dir / "ghost.json", Path.lstat
+    _write_json(ghost, {})
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", lambda self: _raise(FileNotFoundError()) if self == ghost else lstat(self))
+        assert watch.look()["page"]["tasks"][0]["status"] == "running"
     # The collector owns the permanent record: a look only reads it, also when a task has ended.
     _write_json(path, {**record, "status": "done", "finished_at": page_live._utc(watch.now)})
     path.replace(path.with_suffix(".tmp")).replace(path)
@@ -248,7 +313,20 @@ def test_a_silent_source_keeps_its_last_answer_and_its_age(
     before = watch.look()
     assert _source(before, "github")["state"] == "late"
 
-    monkeypatch.setattr(watch.live, "_head", lambda: (_ for _ in ()).throw(OSError("gone")))
+    # A failed read of the history, or of the list of tasks, is not kept as an answer.
+    _write_json(ctx.roots.resolved_tasks_dir / "note.json", {})
+    for module, name in ((page_life, "collect_git_file_index"), (page_life, "_read_json_file")):
+        broken = {"collect_git_file_index": lambda *_, **__: (False, {}, {})}.get(name) or (lambda *_, **__: _raise(OSError("busy")))
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, broken)
+            watch.live._history = None
+            watch.live._pages[PAGE].marks = None
+            silent = watch.look()
+            assert _source(silent, "files")["state"] == "unreachable" and silent["page"] == before["page"]
+        assert _source(watch.look(), "files")["state"] == "ok"
+    before = watch.look()
+
+    monkeypatch.setattr(watch.live, "_head", lambda: _raise(OSError("gone")))
     watch.now += 100
     blind = watch.look()
     for name, state in (("files", "unreachable"), ("tasks", "ok"), ("messages", "ok")):

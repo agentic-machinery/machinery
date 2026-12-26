@@ -883,7 +883,9 @@ function sourceText(source, now) {
   const read = toDate(source.read_at);
   const from = read ? `What you see from there is from ${clockUtc(read)} (${plainAge((now - read) / 1000) || "age not known"}).` : "Nothing from there is shown.";
   if (source.id === "files" && source.state === "late") {
-    return `Our copy of the merged files is behind GitHub. The change of ${day(source.since) || "a time that is not known"} is not here yet.`;
+    const since = toDate(source.since);
+    return `Our copy of the merged files is behind GitHub. The change of ${day(source.since) || "a time that is not known"}`
+      + ` (${(since && plainAge((now - since) / 1000)) || "age not known"}) is not here yet.${read ? ` Our copy was read at ${clockUtc(read)}.` : ""}`;
   }
   if (Object.hasOwn(OWN_SOURCES, source.id)) return `${OWN_SOURCES[source.id]} cannot be read at the moment. ${from}`;
   if (source.state === "reading") return "GitHub is being read. A new version in work can be missing here.";
@@ -1110,9 +1112,13 @@ function boot() {
   let looking = false;
   async function lookAgain() {
     const shown = object(last?.data.live);
-    if (looking || !shown || document.visibilityState === "hidden") return;
+    if (looking || stored || document.visibilityState === "hidden") return;
     looking = true;
     try {
+      if (!shown) {   // the first live answer failed: ask again now, and not at the next refresh of the panel
+        await runner.loadPanel(runner.panels[0]);
+        return;
+      }
       const reading = await Machinery.fetchJson(`${sourceUrl(address, LIVE_URL)}?known=${encodeURIComponent(shown.revision)}`);
       if (last.data.live !== shown) return;   // the page was painted again in the meantime
       if (reading.data.unchanged === true && !failure) {
