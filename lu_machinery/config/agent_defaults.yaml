@@ -44,6 +44,7 @@ agents:
   codex:
     default_model: gpt-6.2-sol
     default_effort: high
+    probe_effort: low
   codex-desktop:
     default_model: gpt-6.2-sol
   claude:
@@ -58,6 +59,7 @@ agents:
   gemini:
     default_model: gemini-4-hydrogen-medium
   grok:
+    supported_efforts: [low, medium, high]
     default_model: grok-4.7
     default_effort: high
     allowed_models:
@@ -71,6 +73,9 @@ agents:
     wire_models:
       deepseek-v4.1-flash: deepseek/deepseek-flash
   glm:
+    wire_models:
+      glm-5.3-flash: zai/glm-5.3-flash
+      glm-5.3: zai-coding-plan/glm-5.3
     default_model: glm-5.3-flash
     default_effort: high
   cursor:
@@ -84,7 +89,42 @@ agents:
   opencode:
     default_model: google-ais/gemma-4-31b-it
 
+acpx:
+  # Direct-only ACP seats. Null means the registry advertises no model.
+  # The adapter's own pin and fixed effort still constrain execution.
+  acpx-codex-shadow:
+    default_model: null
+    adapter_default_model: gpt-6.2-sol
+  acpx-claude-shadow:
+    default_model: null
+    adapter_default_model: claude-opus-5-6
+    fixed_effort: high
+  acpx-grok-shadow:
+    default_model: null
+    adapter_default_model: grok-4.7
+    fixed_effort: high
+  acpx-cursor-shadow:
+    default_model: null
+    adapter_default_model: grok-4.7-high
+    argv_model: grok-4.7
+  acpx-pool-shadow:
+    default_model: poolside/laguna-s-2.1
+  acpx-agy-shadow:
+    default_model: gemini-4-neon-high
+    fixed_effort: high
+  acpx-glm-shadow:
+    default_model: glm-5.3
+    fixed_effort: high
+  acpx-deepseek-shadow:
+    default_model: deepseek-v4.1-flash
+    fixed_effort: high
+  acpx-gemma-shadow:
+    default_model: google-ais/gemma-4-31b-it
+
+efforts: [low, medium, high, xhigh, max]
+
 opencode:
+  effort_variants: {low: minimal, medium: high, high: high, xhigh: max, max: max}
   default_endpoint: deepseek
   models:
     deepseek: deepseek/deepseek-flash

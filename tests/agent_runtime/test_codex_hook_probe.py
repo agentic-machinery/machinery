@@ -109,3 +109,14 @@ def test_cto_rejects_ignored_or_changed_effective_settings(tmp_path, monkeypatch
         pytest.raises(probe.CtoCodexRefused, match=f"cto-codex-config-{refusal}"),
     ):
         probe.verify_cto_codex("codex", tmp_path, probe.cto_codex_args())
+
+
+def test_probe_effort_override_reaches_codex_argv(tmp_path, monkeypatch, probe_catalog):
+    """The diagnostic command must not silently send a fixed effort after a settings change."""
+    overrides = tmp_path / "overrides"
+    overrides.mkdir()
+    (overrides / "agent_defaults.yaml").write_text("agents: {codex: {probe_effort: medium}}\n")
+    monkeypatch.setenv("LU_CONFIG_DIR", str(overrides))
+    with patch.object(probe, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+        probe._run_case(tmp_path, probe.PROBE_CASES[0], None, 1)
+    assert 'model_reasoning_effort="medium"' in run.call_args.args[0]

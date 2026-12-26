@@ -15,21 +15,22 @@ import shutil
 import subprocess
 import unicodedata
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
+from lu_machinery.config_layer import agent_defaults
 from lu_machinery.guardrails.worktree_containment import _require_real_directories, classify_repo_path
+from lu_machinery.review.model_catalog import load_model_catalog
 
 from ..env_sanitize import _is_provider_safe_name, build_probe_env
 from ..read_only_tmp import validate_read_only_tmp_root
 from ..result import ParseResult
 from .base import InvocationPlan
 
-MUSE_MODELS = frozenset({"muse-wonder-full-1.0", "muse-spark-1.3"})
-_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _MAX_JSONL_BYTES = 16 * 1024 * 1024
 _TOOLS = {
     "read-only": ("read_file",),
@@ -160,7 +161,7 @@ def sandbox_main(args: list[str]) -> int:
 
 def resolve_muse_model(model: str | None) -> str:
     requested = model or MuseAdapter.default_model
-    if requested not in MUSE_MODELS:
+    if requested not in load_model_catalog()["muse_models"]:
         raise ValueError("muse_worker_model_refused")
     return requested
 
@@ -269,8 +270,8 @@ class MuseAdapter:
     """File-tool workers with native profiles, no shell or subordinate agents."""
 
     name = "muse"
-    default_model = "muse-wonder-full-1.0"
-    default_effort = "high"
+    default_model = agent_defaults.LiveDefault(partial(agent_defaults.agent_default_model, "muse"))
+    default_effort = agent_defaults.LiveDefault(partial(agent_defaults.agent_default_effort, "muse"))
     supported_modes = frozenset(_TOOLS)
 
     def build_invocation(
@@ -289,7 +290,7 @@ class MuseAdapter:
         config = tool_config or {}
         if mode not in self.supported_modes:
             raise ValueError("muse_worker_mode_refused")
-        if effort is not None and effort not in _EFFORTS:
+        if effort is not None and effort not in agent_defaults.load_agent_defaults()["efforts"]:
             raise ValueError("muse_worker_effort_refused")
         if session_id or config.get("muse_worker") is not True or not task_id:
             raise ValueError("muse_delegate_worker_required")
@@ -365,7 +366,7 @@ class MuseAdapter:
     ) -> InvocationPlan:
         if mode not in self.supported_modes:
             raise ValueError("muse_worker_mode_refused")
-        if effort is not None and effort not in _EFFORTS:
+        if effort is not None and effort not in agent_defaults.load_agent_defaults()["efforts"]:
             raise ValueError("muse_worker_effort_refused")
         if not task_id:
             raise ValueError("muse_delegate_worker_required")

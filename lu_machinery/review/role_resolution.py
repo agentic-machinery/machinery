@@ -216,9 +216,11 @@ def expanded_legacy_view(catalog: dict[str, Any] | None = None) -> dict[str, Any
             if "legacy_name" in route:
                 candidates[route["legacy_name"]] = _expanded_route(seat, route, catalog["models"])
     result["review_candidates"] = candidates
+    # Adapter identity metadata is outside the v1 routing contract.
     for model in result["models"].values():
         model.pop("routing_wire_ids", None)
-    for key in ("seats", "roles", "routing_schema_version"):
+        model.pop("agy_selector", None)
+    for key in ("seats", "roles", "routing_schema_version", "agy", "muse_models"):
         result.pop(key, None)
     result["schema_version"] = CATALOG_SCHEMA_VERSIONS["legacy"]
     return result

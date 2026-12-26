@@ -222,7 +222,7 @@ def test_anthropic_agy_fixture_candidate_cannot_review_anthropic_author(author):
 
 
 @pytest.mark.parametrize("shape", ["nested", "top-level"])
-@pytest.mark.parametrize("slug", (*SLUGS, *agy._AGY_HYDROGEN_SLUGS, *agy._AGY_CARBON_SLUGS, "gemini-4-argon-high"))
+@pytest.mark.parametrize("slug", (*SLUGS, *agy._selector_slugs(agy.load_model_catalog(), "google")))
 @pytest.mark.parametrize("observed", ["matching", "mismatching", "absent", "no-init", "tool-only"])
 def test_provider_init_identity_on_existing_parse_result(tmp_path, monkeypatch, slug, observed, shape):
     plan = InvocationPlan(
@@ -238,11 +238,12 @@ def test_provider_init_identity_on_existing_parse_result(tmp_path, monkeypatch, 
     monkeypatch.setattr(agy, "_bound_conversation", lambda *args: ("fixture", tmp_path))
     monkeypatch.setattr(agy, "_invocation_transcript", lambda *args: None)
     monkeypatch.setattr(agy, "_completion_gap", lambda *args: (None, None))
+    mismatch = "gemini-4-neon-high" if slug in SLUGS else SLUGS[0]
     events = []
     if observed not in {"no-init", "tool-only"}:
         init = {"event": "init"}
         if observed != "absent":
-            value = slug if observed == "matching" else "gemini-4-neon-high"
+            value = slug if observed == "matching" else mismatch
             init.update({"init": {"model": value}} if shape == "nested" else {"model": value})
         events.append(init)
     events.extend(
@@ -282,7 +283,7 @@ def test_provider_init_identity_on_existing_parse_result(tmp_path, monkeypatch, 
         return
     assert identity is not None
     assert identity["actual_model"] == (
-        slug if observed == "matching" else "gemini-4-neon-high" if observed == "mismatching" else None
+        slug if observed == "matching" else mismatch if observed == "mismatching" else None
     )
     assert identity["actual_model_known"] is (observed in {"matching", "mismatching"})
     assert identity["substituted"] is (observed == "mismatching")

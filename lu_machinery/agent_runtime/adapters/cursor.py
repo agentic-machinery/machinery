@@ -137,7 +137,7 @@ def resolve_cursor_agent_binary() -> str:
 
 
 def _cursor_default_model() -> str:
-    return str(_agent_default_model("cursor", field="adapter_default_model", fallback="grok-4.7-high"))
+    return _agent_default_model("cursor", field="adapter_default_model")
 
 
 class CursorAdapter:

@@ -464,3 +464,60 @@ def test_routing_defaults_fallbacks_and_failover_load_through_config_layer(
     assert routing_policy.resolve_job("implement")["handoff"] == ["cursor", "codex"]
     assert target_admission._load_fallbacks(machinery_path("config/agent_fallback_substitutions.yaml"))["claude"] == "codex"
     assert failover.load_failover_chain("codex", effective_model="gpt-6.2-sol") is None
+
+
+def test_missing_registered_agent_cannot_fall_back_to_registry_literals(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lu_machinery.config_layer import agent_defaults
+
+    config = agent_defaults.load_agent_defaults()
+    agents = dict(config["agents"])
+    del agents["muse"]
+    monkeypatch.setattr(agent_defaults, "load_agent_defaults", lambda: {**config, "agents": agents})
+    with pytest.raises(KeyError, match="muse"):
+        registry.get_agent_entry("muse")
+
+
+def test_warm_adapters_and_acp_routes_do_not_keep_packaged_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lu_machinery.agent_runtime.adapters import acpx, glm, muse
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    previous = glm.GlmAdapter.default_model
+    path = _write_override(directory, "agent_defaults.yaml", """
+agents:
+  glm: {default_model: vendor-widget, default_effort: medium}
+  muse: {default_effort: low}
+  deepseek: {default_effort: medium}
+acpx:
+  acpx-agy-shadow: {default_model: vendor-selector, fixed_effort: medium}
+""")
+    assert glm.GlmAdapter.default_model == registry.get_agent_entry("glm")["default_model"] == "vendor-widget"
+    assert glm.GlmAdapter().default_effort == DeepSeekAdapter.default_effort == "medium"
+    assert muse.MuseAdapter.default_effort == "low"
+    assert acpx.ACPX_SUPPORTED_PARTICIPANTS["agy"]["model"] == acpx.AcpxAgyShadowAdapter.fixed_model == "vendor-selector"
+    assert acpx.ACPX_PARTICIPANT_EFFORTS["agy"] == acpx.AcpxAgyShadowAdapter.fixed_effort == "medium"
+    # Admission only takes plain dictionary rows from the live registry.
+    assert "vendor-selector" in target_admission._gate_names(["agy"], [])[1]
+    path.unlink()
+    assert glm.GlmAdapter.default_model == previous
+
+
+def test_agy_display_alias_refreshes_without_reimport_and_cannot_unretire_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    target = AgyAdapter.default_model
+    label = "Example Selector (Demo)"
+    assert AgyAdapter.resolve_model_slug(label) is None
+    catalog = load_model_catalog()
+    retired = next(name for name, row in catalog["models"].items() if row["lifecycle"] == "retired")
+    path = _write_override(directory, "model_catalog.yaml", yaml.safe_dump({
+        "agy": {"legacy_aliases": {label: target, "Old Selector": retired}},
+    }))
+    assert AgyAdapter.resolve_model_slug(label) == target
+    assert AgyAdapter.is_legacy_model_alias(label)
+    with pytest.raises(ValueError, match="retired"):
+        AgyAdapter.resolve_model_slug("Old Selector")
+    path.unlink()
+    assert AgyAdapter.resolve_model_slug(label) is None

@@ -56,7 +56,6 @@ PACKAGED_SOURCE = "packaged"
 # These are supported package artifacts, but no runtime setting can supersede
 # a reviewed blob, a repository-specific policy, or an explicit input.
 NON_LIVE_CONFIGS = {
-    "agents.yaml": "legacy watcher registry has no production reader",
     "backup-allowlist.json": "backup facts are verified against the Git index",
     "code_owners.yaml": "review ownership is pinned to the merge base or trusted package",
     "health_round.yaml": "the daily report follows the reviewed settings in the installed package",

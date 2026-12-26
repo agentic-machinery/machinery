@@ -97,11 +97,12 @@ import sys
 import tarfile
 import threading
 import time
+from collections import ChainMap
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib.metadata import version as distribution_version
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -112,6 +113,11 @@ from lu_machinery.common.repo_root import (
     machinery_root,
     project_interpreter,
 )
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault,
+    LiveMapping,
+    load_agent_defaults,
+)
 from lu_machinery.guardrails import worktree_containment as _worktree_containment
 
 from ..binary_resolve import resolve_agent_binary
@@ -120,7 +126,6 @@ from ..result import ParseResult
 from ..routes import deepseek_first_party_error, is_deepseek_first_party_forbidden_in_ci
 from .base import InvocationPlan
 from .cursor import _load_cursor_api_key_from_env_file
-from .deepseek import DEEPSEEK_OPENCODE_MODEL_ROUTES
 from .glm import assert_glm_egress_allowed
 
 _logger = logging.getLogger(__name__)
@@ -178,40 +183,64 @@ _AGY_REQUIRED_FLAGS: tuple[str, ...] = (
     "--log-file",
 )
 _OPENCODE_REQUIRED_ACP_FLAGS: tuple[str, ...] = ("--pure",)
-AGY_ACP_MODEL = "gemini-4-neon-high"
-CLAUDE_ACP_MODEL = "claude-opus-5-6"
-# Opus 5.6 is the Claude authority pin for advice and review; Fable holds no
-# advisory or review role (operator decision 2026-10-03, #9583).
-CLAUDE_ACP_OPUS_MODEL = "claude-opus-5-6"
-CLAUDE_ACP_MODELS = frozenset({CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL})
+
+
+_INVOCATION_DEFAULTS: ContextVar[dict[str, Any] | None] = ContextVar("acp_defaults", default=None)
+
+
+def _settings() -> dict[str, Any]:
+    return _INVOCATION_DEFAULTS.get() or load_agent_defaults()
+
+
+@contextmanager
+def _pin_settings() -> Iterator[None]:
+    """Use one revision for admission, CLI probes, argv, environment and telemetry."""
+    with _INVOCATION_DEFAULTS.set(_settings()):
+        yield
+
+
+def _acp_model(agent: str) -> str:
+    row = _settings()["acpx"][f"acpx-{agent}-shadow"]
+    model: str = row["adapter_default_model"] if "adapter_default_model" in row else row["default_model"]
+    return model
+
+
+def _acp_effort(agent: str) -> str:
+    effort: str = _settings()["acpx"][f"acpx-{agent}-shadow"]["fixed_effort"]
+    return effort
+
+
+def _acp_wire_model(agent: str) -> str:
+    routes: dict[str, str] = _settings()["agents"][agent]["wire_models"]
+    return routes[_acp_model(agent)]
+
+
+def _acp_allowed_models(agent: str) -> frozenset[str]:
+    return frozenset({_acp_model(agent)})
+
+
+def _claude_cli_floors() -> dict[str, tuple[int, int, int]]:
+    return {_acp_model("claude"): (2, 1, 328)}
+
+
+def _cursor_argv_models() -> dict[str, str]:
+    row = _settings()["acpx"]["acpx-cursor-shadow"]
+    return {_acp_model("cursor"): row["argv_model"]}
+
+
+# Compatibility exports for tools that import a pin. Adapters resolve live.
+CLAUDE_ACP_MODEL = CLAUDE_ACP_OPUS_MODEL = _acp_model("claude")
+CURSOR_ACP_MODEL = _acp_model("cursor")
+CURSOR_ACP_MODELS = frozenset({CURSOR_ACP_MODEL})
 # The ACP Claude seat launches the host Claude Code executable (#10500). This is
 # the single per-model floor table: a pinned executable below its model's floor
 # is refused before prompt delivery. Models without an entry use the global
 # CLAUDE_MIN_SUPPORTED_CLI_VERSION. Opus 5.6 needs Claude Code 2.1.280+, and
 # claude-agent-acp 0.117.1 needs 2.1.328+: it sends MCP servers and settings
 # over stdin, and an older executable fails the session at startup.
-CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS: dict[str, tuple[int, int, int]] = {CLAUDE_ACP_OPUS_MODEL: (2, 1, 328)}
-# Cursor ACP asks never run Auto (operator decision 2026-09-30, #9274).
-# An omitted model uses this exact Cursor CLI pin. The bare catalog id is
-# not on the allowlist and is refused before spawn (C-5307).
-CURSOR_ACP_MODEL = "grok-4.7-high"
-CURSOR_ACP_MODELS = frozenset({CURSOR_ACP_MODEL})
-# The ACP agent advertises grok-4.7 with fast=true and rejects the CLI slug.
-# Argv and recorded metadata use that executed id and flag. The allowlist
-# above still admits only the CLI pin.
-CURSOR_ACP_ARGV_MODELS = {CURSOR_ACP_MODEL: "grok-4.7"}
-GLM_ACP_MODEL = "glm-5.3"
-GLM_ACP_INVOCATION_MODEL = "zai-coding-plan/glm-5.3"
-# DeepSeek ACP seat (#6805): the bare catalog id remains fleet identity.
-# OpenCode's currently advertised first-party provider/model is the invocation
-# detail; the retired deepseek-direct provider alias is not advertised by ACP.
-DEEPSEEK_ACP_MODEL = "deepseek-v4.1-flash"
-DEEPSEEK_ACP_INVOCATION_MODEL = DEEPSEEK_OPENCODE_MODEL_ROUTES[DEEPSEEK_ACP_MODEL]
-# $0 toolless Gemma seat (#6805): the canonical catalog id doubles as the
-# opencode invocation id on the Google AI Studio direct provider. Gemma has no
-# paid SKU on the Gemini API (pricing verified 2026-07-07) and runs toolless —
-# the deny-all OpenCode config below keeps the ACP participant chat-only.
-GEMMA_ACP_MODEL = "google-ais/gemma-4-31b-it"
+CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS = LiveMapping(_claude_cli_floors)
+# Cursor accepts only the CLI selector at admission but executes a bare ID.
+CURSOR_ACP_ARGV_MODELS = LiveMapping(_cursor_argv_models)
 # OpenCode advertises its existing local login as ACP auth method
 # ``opencode-login``. ACPX maps that method ID deterministically to this
 # non-secret selector; the value is never a credential.
@@ -297,8 +326,8 @@ _GROK_REQUIRED_AGENT_FLAGS: tuple[str, ...] = (
     "--agent-profile",
     "--no-leader",
 )
-GROK_SHADOW_MODEL = "grok-4.7"  # operator order 2026-09-22 (#8464)
-GROK_SHADOW_EFFORT = "high"
+GROK_SHADOW_MODEL = _acp_model("grok")
+GROK_SHADOW_EFFORT = _acp_effort("grok")
 _GROK_PROFILE_PATH = machinery_path("agent_runtime/profiles/acpx-grok-read-only.md")
 _GROK_PROFILE_SHA256 = "5831398f7204be279e908371b5f0990d5e5e725a323091232e184083649d7158"
 _GROK_SEALED_REVIEW_PROFILE_PATH = machinery_path("agent_runtime/profiles/acpx-grok-sealed-review.md")
@@ -635,31 +664,6 @@ def _claude_inline_chunk_count(
     return count
 
 
-# Fixed ACPX built-ins available only through the runner-owned inter-agent
-# transport boundary (or its bounded discussion controller).  This is
-# deliberately a small declarative registry, rather than a caller-selectable
-# adapter: consumers can enumerate the proven participants without duplicating
-# seat names, while each adapter below still hard-codes its one target.
-ACPX_SUPPORTED_PARTICIPANTS: dict[str, dict[str, str | None]] = {
-    "codex": {"seat": "acpx-codex-shadow", "agent": "codex", "model": None},
-    "grok": {"seat": "acpx-grok-shadow", "agent": "grok", "model": GROK_SHADOW_MODEL},
-    "claude": {
-        "seat": "acpx-claude-shadow",
-        "agent": "claude",
-        "model": None,
-    },
-    "cursor": {"seat": "acpx-cursor-shadow", "agent": "cursor", "model": None},
-    "pool": {"seat": "acpx-pool-shadow", "agent": "pool", "model": None},
-    "agy": {"seat": "acpx-agy-shadow", "agent": "agy", "model": AGY_ACP_MODEL},
-    "glm": {"seat": "acpx-glm-shadow", "agent": "glm", "model": GLM_ACP_MODEL},
-    "gemma": {"seat": "acpx-gemma-shadow", "agent": "gemma", "model": GEMMA_ACP_MODEL},
-    "deepseek": {
-        "seat": "acpx-deepseek-shadow",
-        "agent": "deepseek",
-        "model": DEEPSEEK_ACP_MODEL,
-    },
-}
-
 # The adapter registry is the only source of ACP provider/model selection.
 # These values describe routes that are already implemented above; they do
 # not advertise an ACP route for a provider merely because it appears in the
@@ -685,13 +689,41 @@ ACPX_TEXT_ONLY_REFUSALS: dict[str, str] = {
     "cursor": "no way to start the Cursor CLI without its tools is proven",
     "pool": "no way to start the Pool CLI without its tools is proven",
 }
-ACPX_PARTICIPANT_EFFORTS: dict[str, str] = {
-    "claude": "high",
-    "grok": GROK_SHADOW_EFFORT,
-    "agy": "high",
-    "glm": "high",
-    "deepseek": "high",
-}
+
+
+def _participants() -> dict[str, dict[str, str | None]]:
+    # Admission and serialization require plain dictionary rows. The runner
+    # advertises a model only for participants that reject all other pins.
+    agents = _settings()["acpx"]
+    routes = {}
+    for agent in ACPX_PARTICIPANT_CATALOG_TRANSPORTS:
+        seat = f"acpx-{agent}-shadow"
+        row = agents[seat]
+        model = None
+        if agent == "grok":
+            model = row["adapter_default_model"]
+        elif agent in {"agy", "glm", "gemma", "deepseek"}:
+            model = row["default_model"]
+        routes[agent] = {"seat": seat, "agent": agent, "model": model}
+    return routes
+
+
+# Keep the existing mutable registry interface. ChainMap writes only to the
+# first dictionary, so the lower mapping can be a read-only live view.
+ACPX_SUPPORTED_PARTICIPANTS: ChainMap[str, dict[str, str | None]] = ChainMap(
+    {}, LiveMapping(_participants),  # type: ignore[arg-type]
+)
+
+
+def _participant_efforts() -> dict[str, str]:
+    agents = _settings()["acpx"]
+    return {
+        name: agents[f"acpx-{name}-shadow"]["fixed_effort"]
+        for name in ("claude", "grok", "agy", "glm", "deepseek")
+    }
+
+
+ACPX_PARTICIPANT_EFFORTS = LiveMapping(_participant_efforts)
 
 # Raw ACPX JSON-RPC traffic has a separate, larger bound in runner.py because
 # provider protocol envelopes can be much larger than their final answer.
@@ -3081,9 +3113,9 @@ def _build_grok_agent_command(abs_grok: str, profile_path: str) -> str:
             abs_grok,
             "agent",
             "--model",
-            GROK_SHADOW_MODEL,
+            _acp_model("grok"),
             "--reasoning-effort",
-            GROK_SHADOW_EFFORT,
+            _acp_effort("grok"),
             "--agent-profile",
             profile_path,
             "--no-leader",
@@ -3341,9 +3373,10 @@ class AcpxAdapter:
 
     name: str = "acpx-codex-shadow"
     # Pin omitted requests too: the participant default is not routing policy.
-    default_model: str = "gpt-6.2-sol"
+    default_model = LiveDefault(partial(_acp_model, "codex"))
     supported_modes: frozenset[str] = frozenset({"read-only"})
 
+    @_pin_settings()
     def build_invocation(
         self,
         *,
@@ -3880,6 +3913,7 @@ class _AcpxDiscussionAdapter:
         _ = sealed_review_mcp_config
         return None
 
+    @_pin_settings()
     def build_invocation(
         self,
         *,
@@ -4047,9 +4081,9 @@ class _AcpxDiscussionAdapter:
 class AcpxClaudeShadowAdapter(_AcpxDiscussionAdapter):
     name = "acpx-claude-shadow"
     target_agent = "claude"
-    allowed_models = CLAUDE_ACP_MODELS
-    default_model = CLAUDE_ACP_MODEL
-    fixed_effort = "high"
+    allowed_models = LiveDefault(partial(_acp_allowed_models, "claude"))
+    default_model = LiveDefault(partial(_acp_model, "claude"))
+    fixed_effort = LiveDefault(partial(_acp_effort, "claude"))
     # Manual: every tool needs an ACP permission request, which --deny-all
     # refuses. Since 0.101.0 the adapter starts in Auto when settings name no
     # defaultMode, and Auto approves tools without asking.
@@ -4072,6 +4106,7 @@ class AcpxClaudeShadowAdapter(_AcpxDiscussionAdapter):
             adapter_label=type(self).__name__,
         )
 
+    @_pin_settings()
     def build_invocation(
         self,
         *,
@@ -4168,8 +4203,8 @@ class AcpxClaudeShadowAdapter(_AcpxDiscussionAdapter):
 class AcpxCursorShadowAdapter(_AcpxDiscussionAdapter):
     name = "acpx-cursor-shadow"
     target_agent = "cursor"
-    allowed_models = CURSOR_ACP_MODELS
-    default_model = CURSOR_ACP_MODEL
+    allowed_models = LiveDefault(partial(_acp_allowed_models, "cursor"))
+    default_model = LiveDefault(partial(_acp_model, "cursor"))
     # Cursor's ACP authenticate(cursor_login) can wait indefinitely on an
     # interactive login. The child receives the existing API key instead.
     auth_policy = "skip"
@@ -4197,9 +4232,9 @@ class AcpxAgyShadowAdapter(_AcpxDiscussionAdapter):
 
     name = "acpx-agy-shadow"
     target_agent = "agy"
-    fixed_model = AGY_ACP_MODEL
+    fixed_model = LiveDefault(partial(_acp_model, "agy"))
     default_model = fixed_model
-    fixed_effort = "high"
+    fixed_effort = LiveDefault(partial(_acp_effort, "agy"))
     forward_model_to_acpx = False
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
@@ -4212,7 +4247,7 @@ class AcpxAgyShadowAdapter(_AcpxDiscussionAdapter):
         command, _binary, version = _build_text_agent_command(
             adapter_label=type(self).__name__,
             provider="agy",
-            model=AGY_ACP_MODEL,
+            model=self.fixed_model,
             executable="agy",
         )
         return command, {
@@ -4228,11 +4263,11 @@ class AcpxGlmShadowAdapter(_AcpxDiscussionAdapter):
 
     name = "acpx-glm-shadow"
     target_agent = "glm"
-    fixed_model = GLM_ACP_MODEL
-    acpx_model = GLM_ACP_INVOCATION_MODEL
+    fixed_model = LiveDefault(partial(_acp_model, "glm"))
+    acpx_model = LiveDefault(partial(_acp_wire_model, "glm"))
     default_model = fixed_model
     prompt_head = _OPENCODE_PROMPT_HEAD
-    fixed_effort = "high"
+    fixed_effort = LiveDefault(partial(_acp_effort, "glm"))
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
         _ = cwd
@@ -4245,7 +4280,7 @@ class AcpxGlmShadowAdapter(_AcpxDiscussionAdapter):
             "provider_cli": "opencode",
             "provider_cli_version": version,
             "provider_cli_compatibility": OPENCODE_CLI_COMPATIBILITY_CONTRACT,
-            "provider_route": GLM_ACP_INVOCATION_MODEL,
+            "provider_route": self.acpx_model,
             "tool_policy": "deny-all",
         }
 
@@ -4279,7 +4314,7 @@ class AcpxGemmaShadowAdapter(_AcpxDiscussionAdapter):
 
     name = "acpx-gemma-shadow"
     target_agent = "gemma"
-    fixed_model = GEMMA_ACP_MODEL
+    fixed_model = LiveDefault(partial(_acp_model, "gemma"))
     default_model = fixed_model
     prompt_head = _OPENCODE_PROMPT_HEAD
 
@@ -4293,7 +4328,7 @@ class AcpxGemmaShadowAdapter(_AcpxDiscussionAdapter):
             "provider_cli": "opencode",
             "provider_cli_version": version,
             "provider_cli_compatibility": OPENCODE_CLI_COMPATIBILITY_CONTRACT,
-            "provider_route": GEMMA_ACP_MODEL,
+            "provider_route": self.fixed_model,
             "tool_policy": "deny-all",
         }
 
@@ -4324,19 +4359,19 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
 
     name = "acpx-deepseek-shadow"
     target_agent = "deepseek"
-    fixed_model = DEEPSEEK_ACP_MODEL
-    acpx_model = DEEPSEEK_ACP_INVOCATION_MODEL
+    fixed_model = LiveDefault(partial(_acp_model, "deepseek"))
+    acpx_model = LiveDefault(partial(_acp_wire_model, "deepseek"))
     default_model = fixed_model
     prompt_head = _OPENCODE_PROMPT_HEAD
-    fixed_effort = "high"
+    fixed_effort = LiveDefault(partial(_acp_effort, "deepseek"))
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
         _ = cwd
-        if is_deepseek_first_party_forbidden_in_ci("deepseek", DEEPSEEK_ACP_INVOCATION_MODEL):
+        if is_deepseek_first_party_forbidden_in_ci("deepseek", self.acpx_model):
             raise AcpxShadowRefusalError(
                 deepseek_first_party_error(
                     provider="deepseek",
-                    model=DEEPSEEK_ACP_INVOCATION_MODEL,
+                    model=self.acpx_model,
                     source=type(self).__name__,
                 )
             )
@@ -4348,7 +4383,7 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
             "provider_cli": "opencode",
             "provider_cli_version": version,
             "provider_cli_compatibility": OPENCODE_CLI_COMPATIBILITY_CONTRACT,
-            "provider_route": DEEPSEEK_ACP_INVOCATION_MODEL,
+            "provider_route": self.acpx_model,
             "tool_policy": "deny-all",
         }
 
@@ -4393,9 +4428,10 @@ class AcpxGrokShadowAdapter:
     name: str = "acpx-grok-shadow"
     # Fixed effective model baked into the --agent command. Telemetry must
     # report this value; callers may only pass None or the same string.
-    default_model: str = GROK_SHADOW_MODEL
+    default_model = LiveDefault(partial(_acp_model, "grok"))
     supported_modes: frozenset[str] = frozenset({"read-only"})
 
+    @_pin_settings()
     def build_invocation(
         self,
         *,
@@ -4444,15 +4480,17 @@ class AcpxGrokShadowAdapter:
             adapter_label="AcpxGrokShadowAdapter",
         )
 
-        if model is not None and model != GROK_SHADOW_MODEL:
+        pinned_model = self.default_model
+        pinned_effort = _acp_effort("grok")
+        if model is not None and model != pinned_model:
             raise AcpxShadowRefusalError(
                 f"AcpxGrokShadowAdapter: model={model!r} rejected; caller may only pass "
-                f"None or {GROK_SHADOW_MODEL!r} (effective model is always {GROK_SHADOW_MODEL!r})"
+                f"None or {pinned_model!r} (effective model is always {pinned_model!r})"
             )
-        if effort is not None and effort != GROK_SHADOW_EFFORT:
+        if effort is not None and effort != pinned_effort:
             raise AcpxShadowRefusalError(
                 f"AcpxGrokShadowAdapter: effort={effort!r} rejected; caller may only pass "
-                f"None or {GROK_SHADOW_EFFORT!r} (effective effort is always {GROK_SHADOW_EFFORT!r})"
+                f"None or {pinned_effort!r} (effective effort is always {pinned_effort!r})"
             )
 
         validated_task_id = _require_local_metadata_field("task_id", task_id, adapter_label="AcpxGrokShadowAdapter")
@@ -4514,8 +4552,8 @@ class AcpxGrokShadowAdapter:
             "target_agent": "grok",
             # Effective values are fixed; never fabricate caller-supplied
             # alternatives in telemetry.
-            "model": GROK_SHADOW_MODEL,
-            "effort": GROK_SHADOW_EFFORT,
+            "model": pinned_model,
+            "effort": pinned_effort,
             "task_id": validated_task_id,
             "correlation_id": correlation_id,
             "idempotency_key": idempotency_key,

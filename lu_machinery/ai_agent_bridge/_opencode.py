@@ -22,6 +22,7 @@ from pathlib import Path
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines as split_jsonl_lines
 from lu_machinery.common.repo_root import project_interpreter, state_root
+from lu_machinery.config_layer.agent_defaults import agent_default_model
 from lu_machinery.contracts import new_id
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
@@ -44,7 +45,7 @@ from ._review_safety import (
 )
 
 # Compatibility defaults; callers may select an explicit supported model.
-OPENCODE_DEFAULT_MODEL = "google-ais/gemma-4-31b-it"
+OPENCODE_DEFAULT_MODEL = agent_default_model("opencode")
 OPENCODE_DEFAULT_TIMEOUT_S = 900
 
 # Historical named helpers remain subject to catalog admission.
@@ -539,13 +540,12 @@ def ask_opencode(
 ) -> str:
     """Queue an explicit OpenCode provider/model request through Fleet Comms."""
     require_core_or_exit("ask-opencode")
-    from lu_machinery.config_layer.agent_defaults import agent_default_model
 
     effective_model = resolve_model_selection(
         lane="ask-opencode",
         to_model=to_model,
         model=model,
-        default=str(agent_default_model("opencode", fallback=OPENCODE_DEFAULT_MODEL)),
+        default=agent_default_model("opencode"),
     )
     effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-opencode", effort=effort)
     return _enqueue_opencode_ask(
