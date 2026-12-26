@@ -6,7 +6,7 @@ The hunt went through startup, rendering, network, database, memory and backgrou
 
 ## Rank of the wins
 
-This is the rank of 2026-12-26, 07:20 UTC. The ticket has the current state of each one.
+This is the rank of 2026-12-26, 07:40 UTC. The ticket has the current state of each one.
 
 Best first, by size of win, then by risk. "Confirmed" means that the helper who built it measured it again on unchanged and changed code. The other numbers are a hunter's, on synthetic data.
 
@@ -21,21 +21,21 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 | 7 | Git ref changes no longer start Python for events the audit hook discards | machinery | 36.3 s (60 loose refs) | 1.4 s | 27x (36x with 600) | yes | high | medium | [#3685](https://github.com/agentic-machinery/machinery/pull/3685) |
 | 8 | Diagrams load and draw when they come near the screen (worst page, slow phone) | kube-dojo | 5,655 ms blocked | 424 ms | 13x | yes | high | medium | [#5021](https://github.com/kube-dojo/kube-dojo.github.io/pull/5021) |
 | 9 | Bug found on the way: practice answers stored twice after a reload | learn-ukrainian | 4 events for 2 answers | 2 | bug | yes | high | medium | [#14696](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14696) |
-| 10 | Keeper, roster and scorecard use the task index | machinery-infra | 0.56-0.68 s of processor time per run (5,012 records) | 0.02-0.04 s | 15-26x (no gain without an index) | yes | high | medium | none yet |
-| 11 | A finished placed worker is settled at once, not at the next 15 s check | machinery | 12.9 s | 0.84 s | 15x (with a shared connection) | no | high | medium | [#3712](https://github.com/agentic-machinery/machinery/pull/3712) |
-| 12 | Starting a review: the budget check looks up each repository name once, not once per record | machinery | 39.0 s (32,700 records; real median 29 s) | 9.1 s | 4.3x | no | high | medium | none yet |
-| 13 | A review start and a path request read the few task records they need | machinery | 8.2-8.8 s per review start; 7.9 s per path request, under a lock | 0.35 s; 0.25 s | 24x; 31x | no | high | medium | none yet |
+| 10 | Keeper, roster and scorecard use the task index | machinery-infra | 0.56-0.68 s of processor time per run (5,012 records), 3.3-3.5 s (27,012) | 0.02-0.04 s, 0.14-0.21 s | 15-26x at both sizes (no gain without an index) | yes | high | medium | none yet |
+| 11 | Starting a review: the budget check looks up each repository name once, not once per record | machinery | 39.0 s (32,700 records; real median 29 s) | 9.1 s | 4.3x | no | high | medium | none yet |
+| 12 | A review start and a path request read the few task records they need | machinery | 8.2-8.8 s per review start; 7.9 s per path request, under a lock | 0.35 s; 0.25 s | 24x; 31x | no | high | medium | none yet |
+| 13 | A finished placed worker is noticed by a waiting connection, not at the next 15 s check | machinery | 13.2 s | 1.4 s | 9.3x (4.6x at 300 ms delay) | yes | high | high | [#3712](https://github.com/agentic-machinery/machinery/pull/3712) |
 | 14 | Alarm for unanswered worker questions looks at running workers only | machinery | 3,135 ms | 42 ms | 75x (over 172x with ten times the mail) | yes | medium | low | [#3687](https://github.com/agentic-machinery/machinery/pull/3687) |
-| 15 | Receiving mail reads open deliveries only | machinery | 46 ms (506 with ten times the mail) | 4.8 ms (4.0) | 10x (128x) | yes | medium | low | [#3689](https://github.com/agentic-machinery/machinery/pull/3689) |
+| 15 | Claiming mail from an empty inbox reads open deliveries only (database step; the whole command with its start: 1.33 -> 0.60 s, 2.2x) | machinery | 46 ms (506 with ten times the mail) | 4.8 ms (4.0) | 10x (128x) | yes | medium | low | [#3689](https://github.com/agentic-machinery/machinery/pull/3689) |
 | 16 | Last report of a coordinator turn uses an index | machinery | 39 ms per turn (469 with ten times the mail) | 3.6 ms (9.2) | 11x (51x) | yes | medium | low | [#3698](https://github.com/agentic-machinery/machinery/pull/3698) |
 | 17 | Check for repeated incidents | kube-dojo | 123.4 s | 7.6 s | 16x (16x with ten times the content, one run) | yes | medium | low | [#5030](https://github.com/kube-dojo/kube-dojo.github.io/pull/5030) |
-| 18 | Dictionary lookup of many words uses the index | learn-ukrainian | 2,905 ms (400 words) | 5.7 ms | 511x (single word 31-41x; wildcards no gain) | yes | medium | low | [#14700](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14700) |
+| 18 | Dictionary lookup of 400 words that are not in the dictionary, half of them only the start of an entry (67,274 entries), uses the index | learn-ukrainian | 2,905 ms (400 words) | 5.7 ms | 511x (one word 31-41x; 400 words that are all found, and wildcards: no gain) | yes | medium | low | [#14700](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14700) |
 | 19 | Status of a session stream reads the live session only | machinery | 147 ms | 1.8 ms | 82x | no | medium | low | none yet |
 | 20 | Account watch reads the end of the quota history (365 days: 177x) | machinery | 2.7 s | 0.09 s | 30x | no | medium | low | none yet |
 | 21 | Browsing the dictionary by letter adds rows only (longest letter, slow phone) | learn-ukrainian | 28.7 s blocked | 5.8 s | 4.9x | no | medium | low | none yet |
 | 22 | Stress exercise in lesson 1 no longer loads the whole practice engine (slow phone) | learn-ukrainian | 1,312 ms | 357 ms | 3.7x | no | medium | low | none yet |
 | 23 | Lesson pages no longer jump on a phone while they load (layout shift, not time) | learn-ukrainian | 0.53-0.61 | 0.02 | quality | no | medium | low | none yet |
-| 24 | Waiting for a queued start checks its own ticket, not the whole line | machinery | 38.4 ms of processor time per second waited (line of 60) | 3.2 ms | 12x | no | medium | low | [#3715](https://github.com/agentic-machinery/machinery/pull/3715) |
+| 24 | Waiting for a queued start checks its own ticket, not the whole line | machinery | 38.4 ms of processor time per second waited (line of 60) | 3.2 ms | 12x | no | medium | low | none yet |
 | 25 | Reconcile sweep and stalled-work check read the records they need | machinery | 0.63 s and 2.9 s | 0.03 s and 0.15 s | 20x and 19x (7-8x with ten times the records) | yes | medium | medium | [#3694](https://github.com/agentic-machinery/machinery/pull/3694) |
 | 26 | Data steps before a site build | learn-ukrainian | 96 s of processor time | 34 s | 3x | no | medium | medium | none yet |
 | 27 | Audit of the issue streams reads GitHub ten at a time | machinery | 29.6 s | 2.9 s | 10x | no | medium | medium | none yet |
@@ -44,9 +44,10 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 | 30 | Deploys render only the lessons that changed, a full build each night compares | kube-dojo | 213-337 s | 66-90 s | 3.5x | no | medium | medium | none yet |
 | 31 | Checks of the lesson site compile only the lessons that changed | learn-ukrainian | 67 s | 24 s | 2.8x | no | medium | medium | none yet |
 | 32 | The wait of a coordinator seat looks at what changed, not at every record each second | machinery | 494-518 ms of processor time per tick | 68-74 ms | 7x (quiet store: from 390 to 0.1 ms) | no | medium | medium | none yet |
-| 33 | Recording a review checks its schema once, not 35 times | machinery | 19 ms per check | 0.6 ms | 30x | no | low | low | none yet |
-| 34 | A practice answer no longer rewrites the whole history (slow phone, 3,000 cards) | learn-ukrainian | 360 ms | 196 ms | 1.8x | yes | low | medium | [#14694](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14694) |
-| 35 | Hourly branch clean-up asks Git a few times | machinery | 58 s with 1,465 branches, about 4 s with today's 110 | 5.2 s | 11x | no | low | medium | none yet |
+| 33 | Fault: the stop of a coordinator calls its worker count unknown, because reading the store takes longer than the limit | machinery | "unknown" after 6.3-7.5 s, 4 of 4 tries | about 0.2 s with the index | about 35x | no | medium | medium | none yet |
+| 34 | Recording a review checks its schema once, not 35 times | machinery | 19 ms per check | 0.6 ms | 30x | no | low | low | none yet |
+| 35 | A practice answer reuses the saved progress it already read, if it is unchanged (slow phone, 3,000 cards) | learn-ukrainian | 360 ms | 196 ms | 1.8x | yes | low | medium | [#14694](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14694) |
+| 36 | Hourly branch clean-up asks Git a few times | machinery | 58 s with 1,465 branches, about 4 s with today's 110 | 5.2 s | 11x | no | low | medium | none yet |
 
 ## How it was measured
 
@@ -71,7 +72,7 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 
 | Area | Measured today | Best found |
 |---|---|---|
-| Startup | Monitor import 1.4 s (at restart only). `--help` 64 to 495 ms. `dispatch status` 940 ms, `list` 178 ms, `fleet_comms backlog` 282 ms | `dispatch status` 7x, built in #3673 |
+| Startup | Monitor import 1.4 s (at restart only). `--help` 64 to 495 ms. `dispatch status` 940 ms, `list` 178 ms, `fleet_comms backlog` 282 ms | `dispatch status` 1.7x (881 to 522 ms), landed with #3673 of another search |
 | Monitor routes | 95 addresses: most answer in 2 to 6 ms from stored snapshots. Page click 134 ms, epic health 2.3 s, telemetry trace 0.7 s warm and 8.8 s after a restart | Page click 32x. Epic health 2.7x and trace 4.3x are measured, not built |
 | Monitor pages in the browser | Poll 5 to 45 ms of processor time each 30 s. No leak in 200 polls. At most 6 requests open while the server hangs | Telemetry page 36x when one source hangs |
 | Fleet Comms database | With 30,000 messages: publish 11 ms, ack 1.6 ms, pending 4.5 ms, wait tick 5 ms, all flat as the store grows. Empty receive 47 ms | Queries that read the whole history: 10x to 140x |
@@ -85,6 +86,7 @@ Best first, by size of win, then by risk. "Confirmed" means that the helper who 
 | Monitor after a restart | With the last store data is back after 1.6 s. After a change of the store format the home page has none for 70 s | 2.4x by a better order of the first collection, 44x with a version per row. Rare, not built |
 | Telemetry log | Writing an event 0.4 to 0.7 ms. Search for recorded CI results 3.3 s each minute | 12.6x |
 | Start of a review | Budget check 39 s with 32,700 task records (the median of 637 real checks was 29 s). Note for the reviewer 8.5 s | 4.3x and 24x |
+| Fixed time limits | A review start through the relay between servers may take 120 s. With three starts ahead in the same repository it needed 156 to 182 s: the caller saw a failure while the start went on. The count of running workers at a coordinator's stop gives up after 6 s and needs 6 to 8 s with 32,740 records | Both end with a faster read of the records. With the faster budget check the same review start took 37 s |
 | Waiting processes | Seat wait 0.5 s of processor time per tick. Wait on a queued start 38 ms per second in a line of 60. `deliveries wait` 7 ms, wait on a running task 1.1 ms | 7x and 12x |
 | Other readers of the whole task store | With 27,000 records: claims of a worktree 13 s, driver stop 7.6 s, hourly clean-up 14 s, two checks before a red-team review 7 to 8 s each | 45x for the driver stop, not built. The others run seldom |
 | Memory | Monitor 120 MB at start, 182 MB after 1,000 and after 5,693 requests: no growth. Waiting process 27 MB per seat. Parent of a placed worker 44 MB, needs 8 | 5x per parent process, handed to #3653 |
