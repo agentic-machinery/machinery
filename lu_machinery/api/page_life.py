@@ -5034,7 +5034,8 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
         if index == len(states):
             states.append(state)
         pages.append({"kind": page["kind"], "slug": page["slug"], "title": page["title"], "row_state": index,
-                      "published_at": page["published_at"], "versions": page["versions"], "release": page["release"]})
+                      "url": page["url"], "published_at": page["published_at"],
+                      "versions": page["versions"], "release": page["release"]})
     result.update(pages=pages, row_states=states)
     result["kinds"] = [
         {**{key: kind.get(key) for key in ("kind", "title", "steps", "missing_by_step")},
