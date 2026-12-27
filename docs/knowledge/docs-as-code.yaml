@@ -9,5 +9,8 @@ mappings:
   lu_machinery/lib/launcher_core.sh: [docs/runbooks/driver-seat-cli-move.md]
   lu_machinery/lib/driver_scope.sh: [docs/runbooks/driver-seat-cli-move.md]
   lu_machinery/fleet_comms/cli.py: [docs/runbooks/driver-seat-cli-move.md]
+  lu_machinery/config/model_catalog.yaml: [docs/runbooks/agent-seat-onboarding.md]
+  lu_machinery/dispatcher/checks.py: [docs/runbooks/agent-seat-onboarding.md]
+  lu_machinery/agent_runtime/bounded_advisory.py: [docs/runbooks/agent-seat-onboarding.md]
 tables: {}
 exclusions: []

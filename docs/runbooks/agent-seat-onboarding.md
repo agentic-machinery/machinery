@@ -28,11 +28,9 @@ caps or live modes.
    [`agents_extensions/shared/rules/fleet-comms-coordination.md`](../../agents_extensions/shared/rules/fleet-comms-coordination.md).
 4. Epic seat routing (operator launch reminder only):
    [`epic-orchestrator-roster.md`](epic-orchestrator-roster.md).
-5. Runtime entrypoints:
-   [`docs/agent-runtime-guide.md`](../agent-runtime-guide.md) and
-   [`docs/SCRIPTS.md`](../SCRIPTS.md).
-6. Cooperation detail (deliberation, Green Team, V2):
-   [`docs/best-practices/agent-cooperation.md`](../best-practices/agent-cooperation.md).
+5. For headless execution, see [the runtime runner](../../lu_machinery/agent_runtime/runner.py).
+   For interactive startup, see [the launchers](../../lu_machinery/launchers/).
+6. For independent review, follow the [review policy](../../agents_extensions/shared/skills/review-loop/references/policy.md).
 
 ---
 
@@ -289,35 +287,34 @@ either `curriculum/l2-uk-en/curriculum.yaml` or a Learn Ukrainian `origin` URL i
 
 ### GPT-6 Codex role routing
 
-For bounded implementation or investigation, read the machine-readable
-`execution_routing.sol_advised_bounded` route in
-[`lu_machinery/config/model_catalog.yaml`](../../scripts/config/model_catalog.yaml)
-before dispatching:
+Check the [model catalog](../../lu_machinery/config/model_catalog.yaml) for the
+worker's capabilities and the `execution_routing.sol_advised_bounded` route.
+For Luna, check which of the following contracts applies before dispatch.
 
-1. Use `gpt-6.2-sol` at `high` for Codex coding and code review.
-2. Use `gpt-6-luna` at `high` for routine bounded implementation, scouting, and
-   recon, always under a complete Sol advisory envelope (operator decision 2026-09-30, #9275). There is no direct bounded dispatch
-   for Luna. Gemini on AGY (`gemini-4-hydrogen-medium` as a fallback) is a general read-only and workspace-write worker and does not take an advisory task (#12291).
-3. `gpt-6.2-sol` at `high` issues that envelope in a read-only dispatch. Put the
-   worker's `--print-advisory-binding` digest and envelope request in the brief,
-   and dispatch with `--advisory-role bounded_advisory_envelope --advisory-binding
-   <digest>` (a catalog `advisory_roles` decision). The envelope
-   holds the task contract, exact owned paths, maximum changed-file and
-   non-test-LOC ceilings, constraints, risk boundaries, acceptance evidence, and
-   escalation triggers. In this role Sol advises; it is not the bounded task's
-   implementer or reviewer.
-4. The worker is dispatched with `--advisory-task <advisor task id>` and an
-   `--owned-path` set equal to the envelope's. `dispatch.py` refuses a bounded
-   dispatch without a complete bound envelope and fails the worker at finalize when
-   its diff exceeds the ceilings. Luna escalates any ceiling overrun,
-   consequential architecture, security, release, high-risk go/no-go, unresolved
-   consequential ambiguity, broader integration, and final disposition. A
-   Sol advisory envelope is same-family context and never replaces required independent
-   cross-family review.
+**Driver brief.** The [dispatcher](../../lu_machinery/dispatcher/checks.py)
+can admit an eligible model without an advisory task. Match the task family,
+role and mode in [validate_driver_brief](../../lu_machinery/agent_runtime/bounded_advisory.py).
 
-Record the envelope and Luna's acceptance evidence with the task handoff. If an
-escalation trigger fires, stop bounded execution and return the unresolved point
-to Sol at `high` or the accountable orchestrator before making a consequential decision.
+| Task family | Role | Mode |
+| --- | --- | --- |
+| `bounded_implementation` | `implementation` | `workspace-write` |
+| `readonly_recon` | `recon` | `read-only` |
+| `mechanical_classification` | `classification` or `triage` | `read-only` |
+
+Supply a nonempty brief, explicit `--owned-path` values and a
+`--verify-command`. The dispatcher binds the brief by digest and checks the
+scope. A matching row alone does not establish eligibility.
+
+**Sol envelope.** For other eligible bounded Luna work, obtain a read-only
+Sol advisory task at high effort. Include the worker's
+`--print-advisory-binding` digest and request the catalog's envelope fields.
+Use `--advisory-role bounded_advisory_envelope --advisory-binding <digest>`.
+Dispatch the worker with `--advisory-task <advisor task id>` and the same
+owned paths. Finalization checks the diff against the envelope's ceilings.
+
+Preserve the applicable contract and acceptance evidence at handoff.
+Escalate overruns, consequential ambiguity and integration decisions to
+the accountable driver. Independent review still applies.
 
 ### Fleet-comms authority and legacy projections
 
@@ -732,7 +729,7 @@ Kimi models are retired (OO-58, #11327). Do not dispatch a Kimi id and do not
 select KimiCC. Short names still resolve so the catalog refusal can name them.
 Historical effort splits are not a current route.
 
-See also: [`docs/SCRIPTS.md`](../SCRIPTS.md) (launcher flags).
+See the [shared launcher argument handling](../../lu_machinery/lib/launcher_core.sh).
 
 ---
 
@@ -901,7 +898,7 @@ quotes the same substitutions):
 | --- | --- |
 | [`fleet-comms-coordination.md`](../../agents_extensions/shared/rules/fleet-comms-coordination.md) | Binding durable-authority musts on `/api/rules` |
 | [`epic-orchestrator-roster.md`](epic-orchestrator-roster.md) | Which seat drives which epic (operator) |
-| [`agent-cooperation.md`](../best-practices/agent-cooperation.md) | Deliberation, V2, review discipline |
-| [`agent-runtime-guide.md`](../agent-runtime-guide.md) | `runner.invoke`, headless execution, session policy |
-| [`SCRIPTS.md`](../SCRIPTS.md) | Launcher and bridge command index |
-| [`agent-activity-matrix.md`](../best-practices/agent-activity-matrix.md) | Fleet roster and capacity routing |
+| [Review policy](../../agents_extensions/shared/skills/review-loop/references/policy.md) | Review requirements and independence |
+| [Runtime runner](../../lu_machinery/agent_runtime/runner.py) | Headless invocation and session handling |
+| [Launchers](../../lu_machinery/launchers/) | Seat startup scripts |
+| [Fleet routing](../../agents_extensions/shared/rules/fleet-driver-routing.md) | Capacity and seat selection |
