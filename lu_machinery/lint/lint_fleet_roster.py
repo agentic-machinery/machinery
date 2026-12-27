@@ -422,9 +422,16 @@ def format_eligible_table(eligible: dict[str, bool]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     root = machinery_root().parent
+    entry = f"-m {__spec__.name}" if __spec__ else __file__
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").format(catalog=CATALOG_PATH.relative_to(root), comms=COMMS_PATH.relative_to(root)),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""Example:
+  .venv/bin/python {entry} --json
+Outputs: summary or JSON on stdout, text diagnostics on stderr.
+Exit codes: 0 matching projections, 1 lint failure, 2 invalid arguments.
+Related: #5642.
+""",
     )
     parser.add_argument(
         "--catalog",
@@ -443,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         action="append",
         default=None,
-        help="projection markdown path (repeatable; default: three SSOT docs)",
+        help=f"projection Markdown path (repeatable, default: {len(DEFAULT_PROJECTION_PATHS)} source documents)",
     )
     parser.add_argument(
         "--json",
