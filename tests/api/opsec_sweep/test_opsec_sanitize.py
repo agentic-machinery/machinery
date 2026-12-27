@@ -28,16 +28,18 @@ PLANTED_ROOT = "/tmp/opsec-canary-root"
 PLANTED_PATH = f"{PLANTED_ROOT}/repo"
 
 
-def test_monitor_text_file_uses_whole_response_redaction(tmp_path: Path) -> None:
+@pytest.mark.parametrize("filename", ["report.txt", "diagram.svg"])
+def test_monitor_text_file_uses_whole_response_redaction(tmp_path: Path, filename: str) -> None:
+    """Defect class: inconsistent path redaction across served text formats and range reads."""
     from lu_machinery.api.main import create_app
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.api.product_contribution import EMPTY
 
     ctx = fixture_context(tmp_path)
     ctx.roots.dashboards_dir.mkdir(exist_ok=True)
-    (ctx.roots.dashboards_dir / "report.txt").write_text(f"Report {PLANTED_PATH}\n", encoding="utf-8")
+    (ctx.roots.dashboards_dir / filename).write_text(f"Report {PLANTED_PATH}\n", encoding="utf-8")
     client = TestClient(create_app(ctx, product=EMPTY), base_url="http://127.0.0.1:8765")
-    response = client.get("/report.txt", headers={"Range": "bytes=0-4"})
+    response = client.get(f"/{filename}", headers={"Range": "bytes=0-4"})
     assert response.status_code == 200
     assert response.text == f"Report {REDACTED_ABSOLUTE_PATH}\n"
     assert int(response.headers["content-length"]) == len(response.content)
@@ -46,6 +48,7 @@ def test_monitor_text_file_uses_whole_response_redaction(tmp_path: Path) -> None
 
 @pytest.mark.parametrize("path", ["/docs", "/metrics"])
 def test_monitor_requires_loopback_listener_and_accepted_host(tmp_path: Path, path: str) -> None:
+    """Defect class: inconsistent listener and Host enforcement across Monitor handlers."""
     from lu_machinery.api.main import create_app
     from lu_machinery.api.monitor_context import fixture_context
     from lu_machinery.api.product_contribution import EMPTY

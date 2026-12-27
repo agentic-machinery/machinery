@@ -164,7 +164,13 @@ async def opsec_path_sanitizer_middleware(
     response = await call_next(request)
     content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     json_content = content_type == "application/json" or content_type.endswith("+json")
-    inspect_body = json_content or content_type.startswith("text/")
+    inspect_body = (
+        json_content
+        or content_type.startswith("text/")
+        or content_type.endswith("+xml")
+        or content_type in {"application/xml", "application/javascript", "application/ecmascript",
+                            "application/yaml", "application/x-yaml"}
+    )
     if content_type == "multipart/byteranges" or (response.status_code == 206 and inspect_body):
         return JSONResponse({"detail": "unsupported representation for response sanitization"}, status_code=502)
     if not inspect_body or request.method == "HEAD" or response.status_code in (204, 304):
