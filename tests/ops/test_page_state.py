@@ -3,6 +3,8 @@
 The values come from the records of lessons corrected in December 2026.
 """
 
+import json
+
 import pytest
 
 from lu_machinery.ops import page_state
@@ -16,6 +18,30 @@ MUST = {
     "place": "24", "issue": "The term has no explanation.", "status": "repaired",
     "proof": "The lesson now explains the term.", "excerpt_counts": [[1, 1], [1, 1]],
 }
+
+
+def test_dictionary_ignores_initial_spacing_marks_and_unread_fields():
+    """Defect class: a reader sees the same words but the check expires on typography or metadata."""
+    prior = {"html": "М.І. час, «слово»", "en": "час", "published": False}
+    current = {"html": "М. І. час! «інше»", "en": "інше", "published": True}
+    assert page_state.same_words(json.dumps(prior).encode(), json.dumps(current).encode(), max_depth=10)
+
+
+@pytest.mark.parametrize("edited", [
+    "певний час час", "певний", "певнийчас", "пев ний час", "певний рік", "час певний",
+])
+def test_dictionary_rejects_changes_to_ordered_words(edited):
+    """Defect class: comparing a set or concatenating tokens hides duplicate, reordered or resegmented words."""
+    prior = json.dumps({"html": "певний час"}).encode()
+    current = json.dumps({"html": edited}).encode()
+    assert not page_state.same_words(prior, current, max_depth=10)
+
+
+def test_dictionary_rejects_moved_stress_on_a_word_card():
+    """Defect class: stripping accents from card words reuses a check for a different stress."""
+    prior = json.dumps({"word": "ігу́мен", "meaning": "час"}).encode()
+    current = json.dumps({"word": "і́гумен", "meaning": "час"}).encode()
+    assert not page_state.same_words(prior, current, max_depth=10)
 
 
 def source(**change):

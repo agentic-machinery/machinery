@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import csv
 import hashlib
+import html
 import io
 import json
 import re
 import subprocess
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -353,15 +355,87 @@ def accepted_words(data: Any) -> set[str]:
     return set(nested if isinstance(nested, dict) else data)
 
 
-def same_words(prior: bytes, current: bytes, *, max_depth: int) -> bool:
-    def text(raw: bytes) -> Any:
-        data = decode(raw, max_depth=max_depth)
-        if not isinstance(data, dict):
-            raise Invalid("invalid story")
-        # No learner text is read from the references or publication switches.
-        return {k: v for k, v in data.items() if k not in {"published", "updated", "evidenceRefs", "citation_note"}}
+# Match scripts/story_checks/page.py and scripts/a1_course/ukrainian.py in the lesson repository.
+_NOT_READ = {
+    "file", "id", "to", "era", "approved", "published", "updated", "type", "kind", "layer", "mark",
+    "swatch", "stop", "en", "en_title", "evidenceRefs",
+}
+_INNERMOST = re.compile(r'<(\w+)\b[^<>]*>([^<]*)</\1>')
+_QUOTED_TAG = re.compile(
+    r'<(?:q|blockquote)\b|<\w+\b[^<>]*\bclass="(?:[^"]* )?(?:say|old|src-w|src-raw)(?: [^"]*)?"'
+)
+_BREAK = re.compile(
+    r"</?(?:p|li|ul|ol|h\d|div|summary|details|tr|td|th|figcaption|text|title|desc|br|small|button|span|footer)\b[^>]*>"
+)
+_OLD_LETTER = re.compile("[ѣѢъЪыЫэЭёЁѧѦѫѪѩѨѭѬѱѰѯѮѳѲѵѴѡѠꙋꙊꙗꙖꙑꙐ]")
+_WORD = re.compile("[А-Яа-яЄєІіЇїҐґЁё\u0301'-]+")
 
-    return bool(text(prior) == text(current))
+
+def _own_lines(text: str) -> Iterable[str]:
+    """Keep the author's prose, removing nested quotations from the inside out."""
+    text = re.sub(r"<br\b[^<>]*>", "\n", text)
+    text = re.sub(r"<(?:img|hr|wbr)\b[^<>]*>|<[^<>]*/>", "", text)
+
+    def untag(match: re.Match[str]) -> str:
+        if _QUOTED_TAG.match(match[0]):
+            return " ◦ "
+        return f"\n{match[2]}\n" if _BREAK.match(match[0]) else match[2]
+
+    while (shorter := _INNERMOST.sub(untag, text)) != text:
+        text = shorter
+    text = html.unescape(re.sub(r"<[^>]*>", "", _BREAK.sub("\n", text)))
+    while (shorter := re.sub(r"«[^«»]*»|„[^„“”]*[“”]|“[^“”]*”", " ◦ ", text)) != text:
+        text = shorter
+    for line in text.split("\n"):
+        old = [word for word in line.split() if _OLD_LETTER.search(word)]
+        if len(old) <= 1:
+            yield " ".join(word for word in re.sub(r"\S*[A-Za-z\d]\S*", " ", line).split() if word not in old)
+
+
+def _words(text: str) -> Iterable[str]:
+    for token in _WORD.findall(re.sub("[’ʼ]", "'", text)):
+        word = token.strip("'-")
+        if len(word.replace("\u0301", "")) > 1:
+            yield word
+
+
+def _story_words(data: Any) -> tuple[list[str], list[str]]:
+    if not isinstance(data, dict):
+        raise Invalid("invalid story")
+    prose: list[str] = []
+    cards: list[str] = []
+
+    def walk(value: Any, key: str = "") -> None:
+        if isinstance(value, dict):
+            if isinstance(value.get("word"), str) and "meaning" in value:
+                cards.extend(_words(unicodedata.normalize("NFC", value["word"])))
+            for name, item in value.items():
+                if name not in _NOT_READ:
+                    walk(item, name)
+        elif isinstance(value, list):
+            if key in {"text", "sentence"}:
+                # A link can divide a word between adjacent pieces.
+                parts: list[str] = []
+                for part in value:
+                    label = part.get("label") if isinstance(part, dict) else part
+                    if not isinstance(label, str):
+                        raise Invalid("invalid story text")
+                    parts.append(label)
+                walk("".join(parts))
+            else:
+                for item in value:
+                    walk(item)
+        elif isinstance(value, str):
+            for line in _own_lines(unicodedata.normalize("NFC", value)):
+                prose.extend(_words(line))
+
+    walk(data)
+    return prose, cards
+
+
+def same_words(prior: bytes, current: bytes, *, max_depth: int) -> bool:
+    """Compare the ordered words, including repetitions and the stress printed on cards."""
+    return _story_words(decode(prior, max_depth=max_depth)) == _story_words(decode(current, max_depth=max_depth))
 
 
 def unchanged_words(

@@ -1473,6 +1473,27 @@ def test_a_head_verdict_binds_authors_audio_and_owner_time_even_without_local_te
     assert result["history_release"]["ready"] == (fault == "valid"), result["history_release"]
 
 
+def test_trypillia_space_after_check_keeps_publication_and_history_current(tmp_path, monkeypatch):
+    """Defect class: the space changed in #14757 invalidates a receipt for the same words."""
+    from tests.ops import test_page_truth as truth
+
+    env = truth._make_base_env(tmp_path, "space", "hist_release")
+    story = env.repo / f"site/src/data/history/lessons/{env.slug}/lesson.json"
+    receipt = env.repo / f"site/src/data/language-checks/{env.page}.json"
+    write(story, {"published": True, "body": [{"html": "на певний час.\u00a0Тоді вогнів"}]})
+    write(receipt, {"sha256": sha("на певний час. Тоді вогнів")})
+    truth._git_commit(env.repo, "Dictionary check", when=stamp(12))
+    write(story, {"published": True, "body": [{"html": "на певний час. Тоді вогнів"}]})
+    index = env.repo / f"site/page-versions/{env.page}/index.json"
+    edition = json.loads(index.read_bytes())
+    edition["selected"]["sha256"] = truth._version_fingerprint(env.repo, env.page)
+    write(index, edition)
+    env.head_sha = truth._git_commit(env.repo, "Review (#42)", when=stamp(14))
+    result = truth._evaluate_env(env, monkeypatch)
+    assert result["proof_steps"]["language_check"] == "proved", result["proof_failures"]
+    assert result["pre_history_step_statuses"]["language_check"] == "done"
+
+
 @pytest.mark.parametrize("fault, step", [
     ("earlier repair", "teacher_repairs"), ("about_plan", "teacher_read"), ("answer", "teacher_read"),
     ("sentences", "source_check"), ("new title", "language_check"), ("flat dictionary", "language_check"),
@@ -1496,7 +1517,7 @@ def test_unusable_records_and_a_stale_dictionary_check_never_count_as_current(tm
         write(path, dict(json.loads(path.read_bytes()), sentences=[]))
     elif fault == "new title":
         path = env.repo / f"site/src/data/bio/entries/{env.slug}/entry.json"
-        write(path, dict(json.loads(path.read_bytes()), title="Changed title"))
+        write(path, dict(json.loads(path.read_bytes()), title="певний час"))
         index = env.repo / f"site/page-versions/{env.page}/index.json"
         edition = json.loads(index.read_bytes())
         edition["selected"]["sha256"] = truth._version_fingerprint(env.repo, env.page)
