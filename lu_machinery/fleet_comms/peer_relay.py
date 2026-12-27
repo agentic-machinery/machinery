@@ -15,6 +15,7 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
   A retry after the recipient ends is refused even if the original send was already stored.
 - ``helper-dispatch``: a bounded read-only helper on this writer's peer, with the brief on stdin.
   ``helper-status`` and ``helper-cancel`` follow this run's own helper. Wait shares the review wait transport.
+- ``usage``: this launch's weekly remaining percentage only.
 - ``receive``: the run nonce for a placed child;
 - ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
 - ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and its own
@@ -191,6 +192,7 @@ _FIELDS = {
     "ack": frozenset({"verb", "task", "nonce", "delivery_id", "fence_token"}),
     "helper-dispatch": frozenset({"verb", "task", "nonce", "fields"}),
     "scope": frozenset({"verb", "task"}),
+    "usage": frozenset({"verb", "task", "nonce"}),
     "request-paths": frozenset({"verb", "task", "nonce", "paths", "reason"}),
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _REVIEW_FIELDS.items()},
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _COORDINATOR_FIELDS.items()},
@@ -263,6 +265,8 @@ def parse_request(raw: str | None) -> dict[str, Any]:
         fence = request.get("fence_token")
         if type(fence) is not int or not 0 < fence < 2**53:
             raise Refused("relay_request_invalid")
+    elif verb == "usage":
+        _token(request.get("nonce"), _NONCE)
     elif verb == "helper-dispatch":
         _token(request.get("nonce"), _NONCE)
         if not isinstance(request.get("fields"), dict):
@@ -2614,6 +2618,17 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
 
                 print(json.dumps(_scope_reply(record, unread_stop(request["task"]))))
                 code = 0
+            elif request["verb"] == "usage":
+                from lu_machinery.dispatcher import worker
+
+                if request["nonce"] != record.get("run_nonce") or record.get("task_id") != request["task"]:
+                    code = _refusal("relay_task_run_mismatch")
+                else:
+                    reading = worker._allowance(record, "finish")["finish"]
+                    if isinstance(reading, dict):
+                        code = _emit_json_bounded({"remaining_pct": reading["remaining_pct"]})
+                    else:
+                        code = _refusal("relay_usage_unavailable")
             elif request["verb"] == "request-paths":
                 try:
                     code = _request_paths(request, record)
@@ -2844,7 +2859,8 @@ def review_call(verb: str, fields: Mapping[str, Any], body: str | None = None, *
         task = os.environ.get(TASK_ID_ENV, "")
         if not _ALIAS.fullmatch(alias) or not _TASK.fullmatch(task):
             raise ValueError("relay_review_identity_unavailable")
-        nonce = task_scope(alias, task).get("run_nonce")
+        nonce = (extract_coordinator_worker_nonce(task, os.environ.get("LU_INBOX_WORKER", ""))
+                 if verb == "usage" and placed_coordinator() else task_scope(alias, task).get("run_nonce"))
         if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
             raise ValueError("relay_review_identity_unavailable")
         request.update(verb=verb, task=task, nonce=nonce)
