@@ -3,8 +3,8 @@
 Environment variables:
 - ``LU_MONITOR_ALLOWED_HOSTS``: optional comma-separated HTTP ``Host`` authorities
   (``host`` or ``host:port``) accepted in addition to the loopback aliases of the
-  bound port (``localhost``, ``127.0.0.1``, ``[::1]``) by
-  :func:`local_body_read_access_refusal`. Unset or empty admits only the bound
+  bound port (``localhost``, ``127.0.0.1``, ``[::1]``) for every HTTP request.
+  Unset or empty admits only the bound
   port's loopback aliases; any malformed entry fails closed with
   ``invalid_allowed_hosts_config``.
 """
@@ -1933,17 +1933,12 @@ def _monitor_host_access_refusal(hosts: list[str], listener: tuple[str, int]) ->
 
 
 def browser_request_access_refusal(request: Request) -> str | None:
-    """Check browser headers against the Monitor's accepted authorities."""
-    headers = request.headers
-    if "origin" not in headers and not any(name.startswith("sec-fetch-") for name in headers):
-        return None
-    hosts = headers.getlist("host")
-    if refusal := _browser_header_access_refusal(request, hosts):
-        return refusal
+    """Require a local listener and accepted Host, checking browser headers when present."""
     listener = _bound_acp_listener(request)
     if listener is None:
         return "invalid_listener"
-    return _monitor_host_access_refusal(hosts, listener)
+    hosts = request.headers.getlist("host")
+    return _monitor_host_access_refusal(hosts, listener) or _browser_header_access_refusal(request, hosts)
 
 
 def local_body_read_access_refusal(request: Request) -> str | None:
