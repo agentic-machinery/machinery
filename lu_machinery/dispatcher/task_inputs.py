@@ -597,7 +597,7 @@ def _check_live_quota(inputs_fd: int, available: int, spec: Path) -> None:
             for name in temps:
                 info = os.stat(name, dir_fd=inputs_fd, follow_symlinks=False)
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o400):
+                        or stat.S_IMODE(info.st_mode) != stat.S_IRUSR):
                     raise _refuse("unsafe_target_inputs_dir")
                 if info.st_nlink == 1 or (info.st_nlink == 2 and any(
                     other.endswith(".result") and os.path.samestat(
