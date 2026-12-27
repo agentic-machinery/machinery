@@ -226,27 +226,33 @@ def prepare(work, files):
 
 
 def evaluate(data, work, spec, record):
-    parsed = parse(data.decode(), "", 0, None)
+    parsed = parse(data.decode(), "", record["exit"], None)
     stream = [object_from(line) for line in data.splitlines()]
     (init,) = [e for e in stream if e.get("subtype") == "init"]
     (end,) = [e for e in stream if e["type"] == "result"]
     record.update(version=init["claude_code_version"], usage=end.get("usage"), cost_usd=end.get("total_cost_usd"))
+    # A turn cap ends the action sequence without a final text reply. Only that typed
+    # result can be graded after a nonzero CLI exit. Keep all the provenance checks.
+    capped = end["subtype"] == "error_max_turns"
     if (
-        init["model"] != MODEL
+        not isinstance(record["version"], str)
+        or not record["version"].strip()
+        or init["model"] != MODEL
         or init["tools"] != [TOOL]
         or init["permissionMode"] != "dontAsk"
         or init["apiKeySource"] != "none"
         or any(p["path"] != "builtin" for p in init.get("plugins", []))
         or end is not stream[-1]
-        or end["is_error"] is not False
-        or end["subtype"] != "success"
-        or parsed.error
+        or type(end["is_error"]) is not bool
+        or any(event["type"] == "error" for event in stream)
+        or (capped and (record["exit"] not in (0, 1) or end.get("api_error_status") is not None))
+        or (not capped and (end["subtype"] != "success" or end["is_error"] or parsed.error))
         or parsed.resolved_model != MODEL
         or not end["usage"]
     ):
         raise ValueError("invalid run")
     events = [object_from(line) for line in (work / "events.jsonl").read_text().splitlines()]
-    record.update(events=events, outcome=grade(spec, events))
+    record.update(events=events, outcome=grade(spec, events), subtype=end["subtype"])
 
 
 def validate_launch(requested, actual):
@@ -304,7 +310,6 @@ def run(item):
                 cwd=work,
             )
             record["exit"] = result.returncode
-            result.check_returncode()
             evaluate(result.stdout, work, spec, record)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         record["error"] = type(error).__name__
@@ -405,7 +410,8 @@ Related: evals/agents/README.md, #3656.""",
         prior = baseline.get(case, rows)
         old, _, _, reproduced = summarize(prior, spec)
         new, total, errors, _ = summarize(rows, spec)
-        if {r.get("version") for r in prior + rows} != {prior[0].get("version")}:
+        # A failed launch may have no version. Its invalid outcome already counts it.
+        if len({r["version"] for r in prior + rows if r["outcome"] != "invalid"}) > 1:
             errors = total
         print(case.name, old, new, total, errors, reproduced)
         invalid += errors
