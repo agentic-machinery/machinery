@@ -536,7 +536,7 @@ def test_queued_helper_must_still_belong_to_a_live_writer_at_admission(placed, m
         assert cli._parent_linkage("queued-helper")["parent_run_nonce"] == NONCE
     for change in ({"run_nonce": "f" * 32}, {"placement": {"server": "another"}}, {"status": "done"}):
         placed.path.write_text(json.dumps(parent | change))
-        with pytest.raises(ValueError), job.writer_held():
+        with pytest.raises(ValueError, match=r"^queued_(review_writer_ended|helper_not_owned):"), job.writer_held():
             pytest.fail("the queue started an orphan helper")
 
 
