@@ -792,7 +792,7 @@ def _apply_mutation(env: CaseEnv, mutation: dict[str, Any]) -> None:
     elif op == "edit_page_after_source_check":
         page_path = repo / f"site/src/data/bio/entries/{env.slug}/entry.json"
         data = json.loads(page_path.read_text(encoding="utf-8"))
-        data["title"] = "Edited after source check"
+        data["title"] = "певний час"
         _write_json(page_path, data)
         sc_path = repo / f"site/src/data/source-checks/{env.page}.json"
         sc = json.loads(sc_path.read_text(encoding="utf-8"))
