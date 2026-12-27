@@ -292,6 +292,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
         post_ack_escalated = False
         reopen_cycle_id = 0
         action_attempts = 0
+        admission_holds = 0
         failed_verifications = 0
         last_acted_at: datetime | None = None
         last_attempt_at: datetime | None = None
@@ -352,9 +353,12 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                 last_attempt_at = ts
                 pending_intent_key = None
             elif ev == "refused":
-                # F8: a confirmed refusal consumes a bounded attempt and enforces cooldown,
-                # enabling bounded retry with a fresh operation_key on a later tick.
-                action_attempts += 1
+                # A confirmed admission hold did not start a repair. Keep its cooldown and
+                # operation number, but reserve the attempt budget for actual work or failures.
+                if first["signal_id"] == "green-checks" and row.get("reason_code") == "admission_held":
+                    admission_holds += 1
+                else:
+                    action_attempts += 1
                 last_attempt_at = ts
                 pending_intent_key = None
             elif ev == "ambiguous":
@@ -407,6 +411,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             post_ack_escalated=post_ack_escalated,
             reopen_cycle_id=reopen_cycle_id,
             action_attempts=action_attempts,
+            admission_holds=admission_holds,
             failed_verifications=failed_verifications,
             last_acted_at=last_acted_at,
             last_attempt_at=last_attempt_at,

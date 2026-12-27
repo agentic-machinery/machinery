@@ -17,6 +17,8 @@ from lu_machinery.common.repo_root import MachineryConfigError, configured_prima
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.signals.types import (
     ALLOWED_ACT_HANDLERS,
+    CHECK_DETECTOR,
+    CHECK_HANDLER,
     EGRESS_OWNERS,
     OPAQUE_CATEGORIES,
     REGISTRY_SCHEMA_VERSION,
@@ -220,15 +222,18 @@ _HANDLER_MODULE_PREFIX = "lu_machinery.signals.handlers."
 def _registered_callables() -> dict[str, Any]:
     """Static allowlist of slice-1 detector and handler callables (zero dynamic imports)."""
     from lu_machinery.signals.detectors import alerts as alerts_detectors
-    from lu_machinery.signals.detectors import monitor_pages
+    from lu_machinery.signals.detectors import green_checks, monitor_pages
     from lu_machinery.signals.detectors import regular_prompts as prompt_detectors
     from lu_machinery.signals.detectors import retro as retro_detectors
     from lu_machinery.signals.detectors import stalls as stall_detectors
     from lu_machinery.signals.detectors import telemetry as telemetry_detectors
     from lu_machinery.signals.detectors.monitor_reports import detect_monitor_reports
     from lu_machinery.signals.handlers import propose as propose_handlers
+    from lu_machinery.signals.handlers.green_checks import repair
 
     return {
+        CHECK_DETECTOR: green_checks.detect_green_checks,
+        CHECK_HANDLER: repair,
         "lu_machinery.signals.detectors.alerts:detect_monitor_health": alerts_detectors.detect_monitor_health,
         "lu_machinery.signals.detectors.monitor_pages:detect_monitor_pages": monitor_pages.detect_monitor_pages,
         "lu_machinery.signals.detectors.alerts:detect_operator_cli_signed_out": (
@@ -375,6 +380,10 @@ def _validate_signal_entry(
     mode = raw["mode"]
     if not isinstance(mode, str) or mode not in SIGNAL_MODES:
         raise RegistryValidationError(f"{prefix}.mode: must be one of {sorted(SIGNAL_MODES)}")
+    if handler == CHECK_HANDLER and (
+        sig_id != "green-checks" or detector != CHECK_DETECTOR or mode != "act" or level != "record-only"
+    ):
+        raise RegistryValidationError(f"{prefix}.handler: repair requires the green-checks detector in act mode")
     if handler == "manual" and mode == "act":
         raise RegistryValidationError(f"{prefix}.mode: manual handler cannot use mode 'act'")
     if mode == "act":

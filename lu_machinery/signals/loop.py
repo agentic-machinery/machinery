@@ -67,6 +67,7 @@ from lu_machinery.signals.notify import (
 from lu_machinery.signals.registry import resolve_callable
 from lu_machinery.signals.types import (
     ALLOWED_ACT_HANDLERS,
+    CHECK_HANDLER,
     SLICE1_FORBIDDEN_ACT_PREFIXES,
     SLICE1_FORBIDDEN_ACT_SIGNALS,
     CaseState,
@@ -668,9 +669,30 @@ def run_tick(
                 prefix = f"{spec.id}::"
                 ladder = registry.stall_ladder if spec.level == "stalled" else None
                 due_stalls: list[_DueStall] = []
-                if ladder is not None and output.source_unknown:
+                if spec.handler == CHECK_HANDLER:
+                    for reading in output.readings:
+                        if cover := reading.detail.get("cover"):
+                            primary, worker = cover
+                            run = [reading.detail["run"], reading.detail["attempt"]]
+                            append_action(
+                                conn, case_id=primary.case_id, case_ref=primary.case_ref, signal_id=spec.id,
+                                subject=primary.subject, occurrence_id=primary.occurrence_id, event="verified",
+                                actor="signal-loop", registry_version=registry.version_sha256,
+                                reason_code="workflow_covered", evidence_ref=reading.evidence_ref,
+                                metadata={"worker": worker, "workflows": {reading.subject: run}}, occurred_at=now,
+                            )
+                    conn.commit()
+                if (ladder is not None or spec.handler == CHECK_HANDLER) and output.source_unknown:
                     unknown_sources += 1
                     output = _with_unreadable_source(output, open_cases)
+
+                elif spec.handler == CHECK_HANDLER and any(
+                    r.reason_code == "check_unavailable" and r.subject.count(":") == 1 for r in output.readings
+                ):
+                    # Keep healthy sources actionable when only part of the forge cannot be read.
+                    unknown_sources += 1
+                    blind = SignalReading("_source", ReadingStatus.BREACHED, "source_unreadable", observed_at=now)
+                    output = replace(output, readings=(*output.readings, blind))
 
                 # UNKNOWN is NEVER CLEAR: keep all open cases open, take no action,
                 # and (F11) reset pre-opening hysteresis streaks so non-consecutive breaches cannot open a case.
@@ -789,7 +811,10 @@ def run_tick(
 
                     case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
                     if case is None:
-                        if streak < spec.hysteresis.min_consecutive_ticks:
+                        minimum = spec.hysteresis.min_consecutive_ticks
+                        if spec.handler == CHECK_HANDLER and subject == "_source":
+                            minimum = 3  # not-a-parameter: #3791 three consecutive unreadable ticks
+                        if streak < minimum:
                             continue
                         occ_id = new_occurrence_id()
                         case_id = new_case_id(spec.id, occ_id)
@@ -907,10 +932,16 @@ def run_tick(
 
                     if (
                         eff_mode in {"propose", "act"}
+                        and reading.actionable
+                        and not (spec.handler == CHECK_HANDLER and subject == "_source" and case.last_acted_at)
+                        and (spec.mode != "act" or eff_mode == "act")
                         and case.status == "open"
                         and spec.egress_owner == "signal-loop"
                         and actions_executed < registry.max_actions_per_tick
-                        and case.action_attempts < spec.limits.attempts
+                        and (case.action_attempts < spec.limits.attempts or (
+                            spec.handler == CHECK_HANDLER and case.action_attempts == spec.limits.attempts
+                            and reading.detail.get("handoff_due") is True
+                        ))
                         and count_actions_in_last_hour(conn, signal_id=spec.id, now=now)
                         < spec.limits.max_actions_per_hour
                         and (last_attempt is None or (now - last_attempt).total_seconds() >= spec.limits.cooldown_s)
@@ -920,7 +951,8 @@ def run_tick(
                             deadline_hit = True
                             notes.append(f"tick_deadline_exceeded_before_handler:{spec.id}:{subject}")
                             break
-                        op_key = f"{spec.id}:{case.occurrence_id}:{eff_mode}:a{case.action_attempts + 1}"
+                        operation = case.action_attempts + case.admission_holds + 1
+                        op_key = f"{spec.id}:{case.occurrence_id}:{eff_mode}:a{operation}"
                         intent_id = claim_operation_intent(
                             conn,
                             case_id=case.case_id,
@@ -933,7 +965,7 @@ def run_tick(
                             reason_code=f"intent_{eff_mode}",
                             operation_key=op_key,
                             evidence_ref=reading.evidence_ref,
-                            metadata={"mode": eff_mode, "attempt": case.action_attempts + 1},
+                            metadata={"mode": eff_mode, "attempt": operation},
                             occurred_at=now,
                         )
                         # Commit intent BEFORE running handler (write-before-act + F7 short transaction).
@@ -1040,6 +1072,16 @@ def run_tick(
                                     metadata=outcome.metadata,
                                     occurred_at=now,
                                 )
+                                # The action assigns a repair. Its receipt verifies that handoff, while
+                                # only a later clear observation can resolve the underlying incident.
+                                if spec.handler == CHECK_HANDLER and event_name == "acted" and outcome.evidence_ref:
+                                    append_action(
+                                        conn, case_id=case.case_id, case_ref=case.case_ref, signal_id=spec.id,
+                                        subject=subject, occurrence_id=case.occurrence_id, event="verified",
+                                        actor="signal-loop", registry_version=registry.version_sha256,
+                                        reason_code=outcome.reason_code, evidence_ref=outcome.evidence_ref,
+                                        metadata={"verified_ok": True}, occurred_at=now,
+                                    )
                                 if outcome.destination_receipt:
                                     append_action(
                                         conn,

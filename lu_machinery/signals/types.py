@@ -41,9 +41,10 @@ SLICE1_FORBIDDEN_ACT_PREFIXES = (
     "lu_machinery.dispatch",
 )
 
-# Allowlist of handler callables permitted to run in `act` mode (empty in slice 1:
-# adding a new automated command requires security-tier review per design §5).
-ALLOWED_ACT_HANDLERS: frozenset[str] = frozenset()
+# Only this detector/handler pair can request a repair. Raw dispatcher entry points stay forbidden.
+CHECK_HANDLER = "lu_machinery.signals.handlers.green_checks:repair"
+CHECK_DETECTOR = "lu_machinery.signals.detectors.green_checks:detect_green_checks"
+ALLOWED_ACT_HANDLERS = frozenset({CHECK_HANDLER})
 
 LEDGER_EVENTS = frozenset({
     "observed",
@@ -239,6 +240,7 @@ class SignalReading:
     metric_value: float | None = None
     metric_name: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
+    actionable: bool = True
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,7 @@ class CaseState:
     last_reason_code: str | None = None
     pending_intent_key: str | None = None
     observed_metric_name: str | None = None
+    admission_holds: int = 0
 
     def failed_attempts_for_stage(self, stage: int, *, since: datetime | None = None) -> int:
         if since is not None:
