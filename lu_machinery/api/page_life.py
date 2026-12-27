@@ -3872,7 +3872,7 @@ def _lesson_footer(page: str, deployment: str) -> bytes:
     body = subprocess.check_output(
         ["curl", "--disable", "--silent", "--fail", "--max-time", "3", "--max-filesize", str(_MAX_JSON_BYTES),
          f"https://{SITE.split('/')[1]}/{page}/"],
-        timeout=4, stderr=subprocess.DEVNULL,
+        timeout=float(_PAGES_SCHEDULE["timeout_s"]), stderr=subprocess.DEVNULL,
     )
     start = body.index(b"<small data-page-version")
     return body[start:body.index(b"</small>", start) + len(b"</small>")]

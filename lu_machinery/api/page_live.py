@@ -526,7 +526,8 @@ class Live:
                     pulls.setdefault(key, []).append(pull.number)
         running = set()
         for task in tasks:
-            if task.get("status") not in page_life._ACTIVE_TASK_STATUSES or task.get("repo") != "public":
+            status = task.get("status")
+            if not isinstance(status, str) or status not in page_life._ACTIVE_TASK_STATUSES or task.get("repo") != "public":
                 continue
             if label := task.get("page"):
                 running.add(label)
