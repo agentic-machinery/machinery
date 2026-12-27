@@ -402,7 +402,8 @@ def replay_accounts(
         else:
             continue
 
-        assert cands is not None and snap_dt is not None
+        if cands is None or snap_dt is None:
+            continue
         states, budget = _candidate_states(agent, cands, snap_dt, is_review=is_review)
 
         if rule == "live":
