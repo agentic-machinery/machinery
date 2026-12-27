@@ -11,7 +11,7 @@ reports what it kept and why. Read that reason before you remove anything by han
 | Place | Cleaned by | When it goes | What keeps it |
 | --- | --- | --- | --- |
 | Task worktrees, `.worktrees/dispatch/<agent>/<task>/` of every fleet repository | The dispatcher at settlement, then hourly `learn-ukrainian-worktree-gc.timer` | The task has finished and its work is published, or salvaged by the hourly run | The disposition reasons under [Safety contract](#safety-contract). `opsec_refused` and `retention_hold` are never retried: the owner publishes the work or gives it up. `large_ignored_output` is retried, and ends once the ignored output that counts is 100 MiB or less |
-| Task records and logs, `batch_state/tasks/` | `learn-ukrainian-tmp-sweep.timer`, `lu_machinery.maintenance.task_log_retention` | Past the age floors, when no keep source names the task (opt-in lossless `.gz` compression of unheld settled logs after 1 day once `LU_TASK_LOG_COMPRESS=1` is enabled after reader rollout) | `held_by_reason` in its journal line. All holds keep logs raw. The full pass can be limited to one hour a day by host configuration |
+| Task records and logs, `batch_state/tasks/` | `learn-ukrainian-tmp-sweep.timer`, `lu_machinery.maintenance.task_log_retention` | Past the age floors, when no keep source names the task. [Log compression](tmp-retention.md#lossless-compression-of-settled-logs-3169) can happen at settlement, before the sweep | Check `held_by_reason` for expiry holds and the task’s `log_compression` for settlement outcomes |
 | Task scratch, `/var/tmp/<task-id>` | The dispatcher at settlement, retried by hourly `learn-ukrainian-worktree-gc.timer` | At once when the task has finished | A live holder, a bound socket, a FIFO, or collected audio, PDFs and e-books ([Dispatched task scratch](tmp-retention.md#dispatched-task-scratch)) |
 | Task scratch that settlement kept | `learn-ukrainian-tmp-sweep.timer`, `lu_machinery.hygiene.tmp_sweep` | Into quarantine after 12 hours without a change, deleted by the next hourly run. Folders without a recorded scratch wait 7 days in quarantine | `by_reason` in its summary; `collected_files` there names the tasks whose files need a decision. Quarantined bytes stay on the disk until the purge: `tmp_sweep quarantine` lists them with their dates |
 | Claude session scratch, `/tmp/claude-<uid>/` | `learn-ukrainian-worktree-gc.timer` | Numbered folders after 7 days without a write; named sessions when proven ended | `kept_by_reason` in its summary ([rules](#claude-session-scratch-and-one-off-reporting-8783)) |
@@ -19,6 +19,16 @@ reports what it kept and why. Read that reason before you remove anything by han
 
 Reading a candidate can make it young again: `git status` in a clone rewrites
 its index. Use `git --no-optional-locks` to look without a write.
+
+### Logs at settlement
+
+Look for either a raw log or its `.gz` sibling as soon as the task ends.
+The dispatcher attempts compression at settlement after checking liveness
+and retention holds. It uses `compression.min_bytes` in
+[`task_log_retention.yaml`](../../lu_machinery/config/task_log_retention.yaml).
+Check the task record's `log_compression` for each stream. The worktree
+settler retries `deferred` and `compress_refused` outcomes. A missing outcome
+does not establish which file exists.
 
 ## Shared Python environment
 

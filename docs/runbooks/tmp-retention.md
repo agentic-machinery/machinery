@@ -17,32 +17,28 @@ pytest scratch is deleted directly, without quarantine.
 
 ## What runs
 
-`learn-ukrainian-tmp-sweep.timer` runs every hour at 30 minutes past, UTC,
-with up to 10 minutes of random delay. Missed runs catch up. It starts
-`learn-ukrainian-tmp-sweep.service`, which runs five passes in order:
+Read the packaged timer and service from the revision you are checking.
+The timer supplies the schedule. The service lists every command in execution order.
 
-1. `lu_machinery.hygiene.batch_state_retention`: the read-only staleness report.
-2. `lu_machinery.hygiene.tmp_sweep --unattributed-scratch --apply --summary`: the
-   sweep. It purges expired quarantine entries, quarantines newly proven
-   ones and deletes inactive, unheld pytest run folders. It logs counts and
-   byte totals only, never entry names; the ledger holds the quarantined
-   names.
-3. `lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --apply --summary`:
-   quarantines and purges only settled-task scratch in `/var/tmp` and skips
-   the pytest pass (see Dispatched task scratch below). `collected_files` in
-   its summary names each task whose folder waits for a decision. A second run with
-   `--unattributed-scratch --scratch-age-hours 168 --scratch-quiet-hours 168`
-   and no `--apply` only counts what no task owns and was quiet for seven days.
-   Nothing proves that such output was published, so a person removes it.
-4. `lu_machinery.maintenance.task_log_retention --apply --summary`: expires
-   settled task families (records, sidecars and their stdout and stderr logs)
-   past their age floors, unless something still needs them (see Dispatch
-   stdout and stderr log expiry below). A `<task-id>.artifacts/` folder that
-   holds anything stays at any age (`task_deliverable`), with or without its
-   task record: the job cannot tell whether its files were published. Receipts
-   list each one with its size, so a person can publish or remove it.
-5. `lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary`: explicit
-   batch_state scratch expiry (see below).
+```sh
+git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.timer
+git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service | grep '^ExecStart='
+```
+
+- The [task retention pass](#dispatch-stdout-and-stderr-log-expiry-1206) checks
+  its own schedule. For a nonempty `<task-id>.artifacts/` directory, expiry
+  also needs proof that every file is published or reproducible. One unique
+  file or a failed check keeps the directory. Inspect the dry-run reasons
+  before deciding what still needs publication.
+- The batch state report measures staleness. Only the separate
+  `--batch-state` sweep expires explicitly covered scratch.
+- The system temp sweep purges expired quarantine entries, quarantines newly
+  proven candidates and removes inactive, unheld pytest run folders. Look in
+  the ledger for the names of quarantined entries.
+- The `--settled-task-only` pass skips pytest scratch. Look for
+  `collected_files` in its summary to find tasks awaiting a decision.
+  The separate unattributed scratch report for the same root counts quiet
+  output. It does not establish publication or remove that output.
 
 Every pass except the last is prefixed `-`, so a pass that exits with a
 failure is logged and the later passes still run. The `-` prefix covers only
@@ -264,8 +260,8 @@ worker hard-codes, such as `/tmp/<name>`, is outside this scratch.
 
 For a workspace-write task this scratch (`dispatcher/scratch.py`) is the place
 for a worker's disposable output: scratch files, logs and saved command output. A task's
-`batch_state/tasks/<task-id>.artifacts/` directory is kept by settlement for
-good, so it holds only what someone reads after the task settles.
+`batch_state/tasks/<task-id>.artifacts/` directory survives settlement for later readers.
+The [retention pass](#what-runs) can reclaim it once the proof and age checks pass.
 
 Settlement removes exactly the recorded directory, directly and without
 quarantine, whatever the task's terminal status and even when the worktree is
@@ -800,8 +796,10 @@ hold is never ignored without notice.
 
 ### Dispatch stdout and stderr log expiry (#1206)
 
-The hourly service runs `lu_machinery.maintenance.task_log_retention --apply
---summary`. Preview eligible files under `batch_state/tasks/logs` with:
+The [service](#what-runs) invokes task retention with `--scheduled`. Outside
+the configured UTC hour the command exits without sweeping. During that hour
+it reports only unless `LU_TASK_RETENTION_APPLY=1`. Preview the counts
+and reasons without deleting anything.
 
 ```bash
 .venv/bin/python -m lu_machinery.maintenance.task_log_retention
@@ -839,18 +837,14 @@ scheduled sweep. The normal apply switch still controls deletion.
 
 #### Lossless compression of settled logs (#3169)
 
-Settled, unheld raw `<task-id>.stdout.log` and `<task-id>.stderr.log` files
-larger than 4,096 bytes whose newest matching `finished_at` and file `mtime`
-are both strictly older than `--compress-age-days` (default 1 day, between 1
-and `--min-age-days`) can be losslessly compressed to `.gz` under the existing
-expiry rules and holds. Every hold (`open_pr`, `driver_state`,
-`open_issue_lifecycle`, `release_pause`, `review_receipt_missing`,
-`model_stats_missing`, `retention_hold`, `batch_state_hold`, unsettled or
-unproven-liveness runs, busy locks, damaged records) keeps its logs raw.
-`.sources.jsonl`, other sidecars, task records, archives, and `.artifacts/`
-are never compressed.
+[Check the settlement result](worktree-cleanup.md#logs-at-settlement) first.
+A task can already have compressed logs before the maintenance pass.
 
-Compression is **off by default** in both manual runs (opt in with
+The maintenance command separately handles older raw logs. It checks expiry
+holds, settlement time and file modification time before compression. See
+`.venv/bin/python -m lu_machinery.maintenance.task_log_retention --help` for the age
+options. These switches control only the maintenance pass. Compression there
+is **off by default** in manual runs (opt in with
 `--apply --compress-logs`) and `--scheduled` runs (`LU_TASK_LOG_COMPRESS=0` by
 default; requires both `LU_TASK_RETENTION_APPLY=1` and
 `LU_TASK_LOG_COMPRESS=1`). Do not enable `LU_TASK_LOG_COMPRESS=1` in
@@ -886,9 +880,11 @@ Every matching run must be settled, free of retention holds, and proven to have
 no live supervisor or provider. A batch-state evidence hold under `tasks/`
 also keeps the logs. Missing or unreadable records, uncertain liveness, and
 held tasks are counted by reason. Launched tasks without a scope lack proof
-that their detached descendants exited. The command defaults to a dry run and
-shows only eligible basenames. `--summary` shows counts alone. `--apply`
-unlinks eligible files directly.
+that their detached descendants exited. The default dry run and `--summary` both print a public
+summary. For individual paths, use `--receipt` with a new private file and
+`--code-sha` with the full commit of the running code. The receipt is available
+only on an unscheduled dry run. Keep it private. An apply run unlinks eligible
+files directly.
 
 Each run first reads every keep source: open pull requests, the driver-state
 tracker, open-issue lifecycle ledgers, release pauses, review receipts, the
