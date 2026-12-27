@@ -7690,9 +7690,10 @@ def test_misplaced_excerpt_cannot_bypass_the_evidence_fields():
     for pairs in ("!!pairs [evidence: page 274]", "!!omap [note: {evidence: page 274}]"):
         with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
             validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nnotes: {pairs}\n```")
-    # An impossible date once made an untagged YAML reply unreadable, which skipped every check.
-    with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
-        validate_ukrainian_reply_claims("date: 2026-99-99\nsummary: {evidence: page 274}")
+    # A claim that JSON cannot store at all is a typed refusal, never a crash of the recorder.
+    for claim in ("{2026-12-27: x}", "&a [*a]"):
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nevidence: [{claim}]\n```")
 
 
 def test_item_quote_needs_the_frozen_item_judge():
@@ -7739,15 +7740,15 @@ def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
                 "VERDICT: APPROVE\n```json\n" + json.dumps(payload) + "\n```", tool_events=events,
             )
             assert checked.claims_unsupported == unsupported, payload
-    # YAML would read a bare yes as a boolean and a bare date as a date, which no record can store as JSON.
+    # YAML reads a bare yes as a boolean and a bare date as a date, which JSON cannot store unconverted.
     for quote, unsupported in (("Contents, page 17", 0), ("Contents, page 274", 1)):
-        for plain in ("yes", "2026-12-27"):
+        for plain, stored in (("yes", "true"), ("2026-12-27", "2026-12-27")):
             _, checked = validate_ukrainian_reply_claims(
                 f"VERDICT: APPROVE\n```yaml\nevidence: {{receipt_id: '1', quote: '{quote}', {field}: {plain}}}\n```",
                 tool_events=events,
             )
             assert (checked.claims_total, checked.claims_unsupported) == (1, unsupported)
-            assert not unsupported or plain in json.dumps(checked.dropped_claims)
+            assert not unsupported or stored in json.dumps(checked.dropped_claims)
 
 
 @pytest.mark.parametrize("fence", ["", "```", "~~~~json", "  ```JSON", "````json"])

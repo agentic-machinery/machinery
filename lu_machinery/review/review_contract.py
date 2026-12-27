@@ -2552,6 +2552,10 @@ def captured_sources_events(
     return tuple(captured)
 
 
+# Only a container can hide an excerpt; a plain value of another type (YAML reads ``yes`` as true) cannot.
+_CONTAINERS = (dict, list, tuple, set)
+
+
 def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
     """Never let an unhandled container present an excerpt that no receipt or frozen item will check."""
     reserved = {"claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
@@ -2569,6 +2573,8 @@ def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
+        elif isinstance(value, tuple):  # YAML !!omap and !!pairs carry field names as plain values
+            raise ContractError("CLAIM_PAYLOAD_MALFORMED: ordered pairs are not review fields")
 
 
 def validate_ukrainian_reply_claims(
@@ -2599,8 +2605,7 @@ def validate_ukrainian_reply_claims(
     tag, body, span = tagged[0] if tagged else (None, reply, None)
     json_body = tag in {"ukrainian-item-judgments", "json"} or (not tag and body.lstrip().startswith("{"))
     try:
-        # Plain text only: no dates or booleans from bare words, and ordered pairs stay ordinary mappings.
-        payload = load_findings_json(body) if json_body else yaml.load(body, Loader=yaml.BaseLoader)
+        payload = load_findings_json(body) if json_body else yaml.safe_load(body)
     except Exception as exc:
         # Legacy unstructured replies have a verdict line followed by ordinary Markdown.
         if tag or json_body:
@@ -2856,7 +2861,7 @@ def validate_item_claims(
         receipt = claim.get("receipt") or claim.get("receipt_id")
         quote = claim.get("quote")
         metadata = {"category", "outcome"}
-        if any(isinstance(claim.get(key), (dict, list)) for key in metadata):
+        if any(isinstance(claim.get(key), _CONTAINERS) for key in metadata):
             return False, "malformed_claim"
         claim_keys = set(claim) - metadata
 
@@ -3054,11 +3059,15 @@ def validate_item_claims(
     if updated_findings is not None:
         updated_payload["findings"] = updated_findings
 
+    try:  # The task record and the recorder's refusal store these as JSON; YAML also yields dates and cycles.
+        stored = json_depth.loads(json.dumps(dropped, default=str), max_depth=_JSON_MAX_DEPTH)
+    except (TypeError, ValueError, RecursionError):
+        raise ContractError("CLAIM_PAYLOAD_MALFORMED: an unsupported claim cannot be stored as JSON") from None
     return updated_payload, ClaimsValidationResult(
         claims_total=claims_total,
         claims_unsupported=claims_unsupported,
         unknown_items=unknown_items,
-        dropped_claims=tuple(dropped),
+        dropped_claims=tuple(stored),
     )
 
 
