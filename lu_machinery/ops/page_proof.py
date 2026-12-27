@@ -30,7 +30,7 @@ from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.review import closeout_cli
-from lu_machinery.review.model_catalog import canonical_model_id
+from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
 from lu_machinery.review.second_seat import concrete_family
 from lu_machinery.state_paths import batch_state_dir
 from lu_machinery.telemetry import emit
@@ -464,22 +464,48 @@ def review(page, step, rec, runs, get):
     body = comment["body"].replace("\r\n", "\n")
     stamp = page_life._parse_utc_ts(comment["created_at"])
     fps = [rec["fingerprint"]]
-    if step == "ukrainian_check" and rec.get("before_fingerprint"):
+    repaired = page_life._parse_utc_ts(rec.get("step_timestamps", {}).get("teacher_repairs"))
+    if (step == "ukrainian_check" and rec.get("before_fingerprint") and stamp
+            and (not repaired or stamp < repaired) and any(p["status"] == "repaired" for p in rec.get("must", []))):
         fps.append(rec["before_fingerprint"])
-    fp = next((f for f in fps if mentions(body, f)), None)
+    reviewer = rec.get("reviewer")
+    # Older, unsigned answers are bound to the recorded reviewer. Only the structured
+    # verdict header can name another checker, and it may approve several pages.
+    header = re.match(
+        r"([\w.-]+) in [A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?, (Ukrainian check|final reading)\n"
+        r"Step: (\S+)[ \t]*\n((?:Page: \S+[ \t]*\nFingerprint: \S+[ \t]*\n)+)"
+        r"(?:Sound run: ([^\n]*\S)[ \t]*\n)?VERDICT: APPROVED[ \t]*(?:\n|$)", body)
+    if header:
+        model = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", header[1])
+        title = "Ukrainian check" if step == "ukrainian_check" else "final reading"
+        if (header[2] != title or header[3] != step or model not in load_model_catalog()["models"]
+                or (step == "final_read" and model != canonical_model_id(reviewer))):
+            return Step(page, step, 1, "wrong verdict header")
+        reviewer = model
+        texts = re.findall(r"Page: (\S+)[ \t]*\nFingerprint: (\S+)", header[4])
+        approved = [value for name, value in texts if name == page]
+        fp = approved[0] if len(approved) == 1 and approved[0] in fps and (repaired or approved[0] == fps[0]) else None
+    elif step == "final_read" and body.startswith(f"Step: final_read\nPage: {page}\nFingerprint: {fps[0]}\n"):
+        # page_work writes these three lines without a byline. The named reviewer still owns the run.
+        fp = fps[0]
+    elif re.search(r"(?m)^(?:Step:|Page:|Fingerprint:|\S+ in \S+,)", body):
+        return Step(page, step, 1, "malformed verdict header")
+    else:
+        fp = next((f for f in fps if mentions(body, f)), None)
     if (not fp or not all(mentions(body, t) for t in (page, step))
             or not stamp or stamp != page_life._parse_utc_ts(rec.get("step_timestamps", {}).get(step))
             or re.findall(r"(?im)^VERDICT:[ \t]*(\S+)[ \t]*$", body) != ["APPROVED"]):
         return Step(page, step, 1, "verdict does not approve this version at this time")
     sound = rec.get("sound_check_run")
-    if step == "final_read" and sound and f"Sound run: {sound['run_id']} {rec['sound_sha256']}" not in body.splitlines():
-        return Step(page, step, 1, "sound run unconfirmed")
-    reviewer = rec.get("reviewer")
-    authors = re.findall(r"(?im)^Authored by:?[ \t]+(\S+)", body)
+    if step == "final_read" and sound:
+        expected = f"{sound['run_id']} {rec['sound_sha256']}"
+        if (header and header[5] != expected) or (not header and f"Sound run: {expected}" not in body.splitlines()):
+            return Step(page, step, 1, "sound run unconfirmed")
+    authors = re.findall(r"(?im)^(?:Authored by|Reviewer model):?[ \t]+(\S+)", body)
     if any(canonical_model_id(author) != canonical_model_id(reviewer) for author in authors):
         return Step(page, step, 1, "comment names a different reviewer")
     if not all(rec.get(k) for k in ("writer", "editor", "reviewer")) or concrete_family(reviewer, what="reviewer") in {
-        concrete_family(rec[k], what=k) for k in ("writer", "editor")
+        concrete_family(rec[k], what=k) for k in (("writer",) if step == "ukrainian_check" else ("writer", "editor"))
     }:
         return Step(page, step, 1, "independent reviewer")
     row = runs.find(step, None, model=reviewer, fp=fp, answer=body.rstrip("\n").encode())
@@ -488,7 +514,7 @@ def review(page, step, rec, runs, get):
     return row
 
 
-def sound_check(page, rec, runs, receipt):
+def sound_check(page, rec, runs, receipt, spec):
     page_state.record("a1_sound", receipt, page, {})
     meta = (receipt or {}).get("sound_check_run", {})
     run = rec.get("sound_check_run", {})
@@ -496,6 +522,9 @@ def sound_check(page, rec, runs, receipt):
     raw = json.dumps(section, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     at = page_life._parse_utc_ts(meta.get("recorded_at"))
     if (not section or not at or not run.get("run_id") or not run.get("runner")
+            or ("sound_recorded_at" in receipt and page_state.timestamp(receipt["sound_recorded_at"]) != at)
+            or (spec.get("required_fields") and not all(
+                page_life._valid_sound(clip, spec["required_fields"]) for clip in section.values()))
             or any(meta.get(k) != run[k] for k in ("run_id", "runner"))
             or meta.get("sound_sha256") != rec.get("sound_sha256")
             or page_life._normalize_digest(rec.get("sound_sha256")) != digest(raw)):
@@ -513,7 +542,7 @@ def at_checkout(target_sha):
     ).stdout.strip() == target_sha
 
 
-def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, final_record=None):
+def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, record=None, final_on_head=False):
     step = "ukrainian_review"
     if pr is None:
         # A local path's last change belongs to HEAD. Resolve it at the actual target if the clone lags.
@@ -529,7 +558,7 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, fina
                 raise OSError
             sha = commits[path]["sha"]
         pull = next((p for p in get(f"commits/{sha}/pulls")
-                     if p["merge_commit_sha"] == sha and (not final_record or p.get("merged_at"))), None)
+                     if p["merge_commit_sha"] == sha and (not final_on_head or p.get("merged_at"))), None)
         if not pull:
             return [Step(page, step, 1, "no matching publication PR")]
         if remote:
@@ -551,8 +580,8 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, fina
         return [Step(page, step, 2 if reason in integration_sweep.UNKNOWN_REASONS else 1, "no final approval")]
     rows = []
     for seat in approval["seats"]:
-        if final_record and seat["family"] in {
-            concrete_family(final_record.get(role), what=role) for role in ("writer", "editor")
+        if record and seat["family"] in {
+            concrete_family(record.get(role), what=role) for role in ("writer", "editor")
         }:
             return [Step(page, step, 1, "final reviewer wrote or edited the page")]
         for chunk in seat["chunks"]:
@@ -560,14 +589,14 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, fina
             if row.run and (row.run.get("worktree_base_sha") != head or
                             page_life._parse_utc_ts(row.run["started_at"]) != page_life._parse_utc_ts(chunk["started"])):
                 row = Step(page, step, 1, "wrong reviewed head")
-            if final_record and row.run:
+            if final_on_head and row.run:
                 comment = next(c for c in comments if isinstance(c, dict)
                                and integration_sweep._comment_page_url(c) == chunk["comment_url"])
                 at = comment.get("created_at") or comment.get("createdAt")
                 if page_state.timestamp(at) < page_life._parse_utc_ts(chunk["started"]).replace(microsecond=0):
                     return [Step(page, step, 1, "approval predates the review")]
-                sound = final_record.get("sound_check_run")
-                if sound and f"Sound run: {sound['run_id']} {final_record['sound_sha256']}" not in comment["body"].splitlines():
+                sound = record.get("sound_check_run")
+                if sound and f"Sound run: {sound['run_id']} {record['sound_sha256']}" not in comment["body"].splitlines():
                     return [Step(page, step, 1, "sound run unconfirmed")]
                 row.approved_at = at
             rows.append(row)
@@ -828,7 +857,8 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         times = {key: page_state.timestamp(value) for key, value in rec.get("step_timestamps", {}).items()}
         if "recorded_at" in rec:
             times.setdefault("teacher_read", page_state.timestamp(rec["recorded_at"]))
-        unchanged = page_state.unchanged_reading(rec, max_depth=page_life._MAX_JSON_DEPTH)
+        change = page_state.reading_change(rec, max_depth=page_life._MAX_JSON_DEPTH)
+        a1 = kind == "a1" and slug != "index"
         runs = Runs(batch_state_dir(), page)
         yield from readings(page, rec, runs, required)
         # Linking a review of this very head would change the head. Only an unclaimed final
@@ -843,7 +873,10 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
         sound_path = path("sound", "plans/a1-course/lessons/{slug}/receipt.json")
         if "sound" in required or "sound_check_run" in rec:
             step = "sound"
-            yield sound_check(page, rec, runs, read(sound_path))
+            receipt = read(sound_path)
+            yield sound_check(page, rec, runs, receipt, required.get("sound", {}))
+            if a1:
+                times["sound"] = page_state.timestamp(receipt["sound_check_run"]["recorded_at"])
         if "source_check" in required:
             step = "source_check"
             spec = required[step]
@@ -855,14 +888,14 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public_sources)
         step = "final_read" if final_on_head else "ukrainian_review"
         reviews = head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data,
-                              final_record=rec if final_on_head else None)
+                              record=rec if kind in NEW_WORKFLOWS else None, final_on_head=final_on_head)
         head_time = max((row.approved_at for row in reviews if row.approved_at), default=None)
         if head_time:
             times["final_read"] = page_state.timestamp(head_time)
         for sid, spec in steps.items():
             if sid not in required or sid not in times or sid == "owner_read":
                 continue
-            for dep in page_state.predecessors(sid, spec.get("needs", []), unchanged):
+            for dep in page_state.predecessors(sid, spec.get("needs", []), change, steps, a1=a1):
                 if (dep in times and times[sid] <= times[dep]
                         and not page_state.repeated_after_repair(list(steps.values()), sid, dep, times)):
                     yield Step(page, sid, 1, f"does not follow {dep}")

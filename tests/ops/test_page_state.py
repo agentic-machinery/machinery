@@ -89,3 +89,22 @@ def test_finding_with_malformed_counts_or_an_unknown_field_is_refused(change):
     """Fault: counts that the lesson repository cannot have written, or an unknown field, count as evidence."""
     with pytest.raises(page_state.Invalid):
         finding(**change)
+
+
+def test_new_acoustic_measurements_do_not_invalidate_or_replace_clip_evidence():
+    """A new numeric measurement such as fall_ms must not require a publisher release."""
+    clip = {"word": "intro", "fall_ms": 40, "peak_db": -1.5}
+    for kind in ("a1_receipt", "a1_sound"):
+        page_state.record(kind, {"sound": {"intro.mp3": clip}}, "a1/lesson-02", {})
+        for bad in ({"fall_ms": True}, {"fall_ms": "40"}, {"peak_db": float("inf")}, {"wrod": "intro"}):
+            with pytest.raises(page_state.Invalid):
+                page_state.record(kind, {"sound": {"intro.mp3": clip | bad}}, "a1/lesson-02", {})
+
+
+def test_added_gloss_requires_new_words_absent_from_both_original_texts():
+    """Keeping a quotation and adding an explanation is a repair only when both prior counts are zero."""
+    finding(added="new gloss", added_before=[0, 0])
+    for change in ({"added": "..."}, {"added": 1}, {"added_before": [0, 1]}, {"added_before": [False, 0]},
+                   {"added_before": None}, {"status": "declined"}):
+        with pytest.raises(page_state.Invalid):
+            finding(**({"added": "new gloss", "added_before": [0, 0]} | change))

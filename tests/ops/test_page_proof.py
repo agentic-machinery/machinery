@@ -1761,3 +1761,113 @@ def test_malformed_restore_still_records_refusal_instead_of_aborting_the_batch(s
     assert publish({}, [index, LIFE])
     result = page_history.read(root, PERSON)["publication"]
     assert result["steps"]["version"] == ("unknown" if fault == "unavailable" else "missing")
+
+
+def _move_sound(root, minute):
+    receipt = json.loads((root / SOUND).read_text())
+    receipt["sound_recorded_at"] = receipt["sound_check_run"]["recorded_at"] = stamp(minute)
+    write(root / SOUND, receipt)
+    path = root / "tasks/sound.json"
+    write(path, dict(json.loads(path.read_text()), started_at=stamp(minute), finished_at=stamp(minute + 1)))
+
+
+def _language_verdict(site, model, fp, minute, *, signed_by=None):
+    root, record, api = site
+    body = (f"{signed_by or model} in Codex, Ukrainian check\nStep: ukrainian_check\n"
+            f"Page: {PAGE}\nFingerprint: {fp}\nVERDICT: APPROVED")
+    api["issues/comments/4"].update(body=body, created_at=stamp(minute))
+    record["step_timestamps"]["ukrainian_check"] = stamp(minute)
+    write(root / RECORD, record)
+    path = root / "tasks/ukrainian_check.json"
+    prompt = f"Read {PAGE} {fp}"
+    path.with_suffix(".prompt").write_text(prompt)
+    path.with_suffix(".result").write_text(body)
+    write(path, dict(json.loads(path.read_text()), model=model, started_at=stamp(minute),
+                     finished_at=stamp(minute + 1), result_sha256=sha(body), prompt_sha256=sha(prompt)))
+
+
+def test_sound_can_follow_text_readings_but_replacement_must_precede_final_read(site, capsys):
+    """Only the current receipt dates sound. Its timestamp in the teacher record can be stale in either direction."""
+    root, record, _ = site
+    path = root / "plans/workflow/a1.json"
+    workflow = json.loads(path.read_text())
+    for step in workflow["steps"]:
+        if step["id"] == "sound":
+            step["redo"] = {"invalidates": ["teacher_read", "teacher_repairs", "teacher_reread", "final_read"]}
+            step["needs"] = ["auto_checks"]
+        if step["id"] == "teacher_read":
+            step["needs"] = ["sound"]
+    write(path, workflow)
+    times = record["step_timestamps"]
+    times.update(teacher_read=stamp(3), teacher_repairs=stamp(5), teacher_reread=stamp(7), sound=stamp(7))
+    _move_sound(root, 7)
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 0, capsys.readouterr().out
+    times["sound"] = stamp(1)
+    write(root / RECORD, record)
+    for minute in (8, 9):
+        _move_sound(root, minute)
+        assert proof.main(["--page", PAGE]) == 1
+        assert "final_read  missing" in capsys.readouterr().out
+
+
+def test_repeated_automatic_checks_can_follow_final_read_but_must_precede_publication(site, capsys):
+    """#14816 permits the build to check again after a reading, even with printed-only words."""
+    root, record, _ = site
+    path = root / "plans/workflow/a1.json"
+    workflow = json.loads(path.read_text())
+    workflow["steps"][0]["needs"] = ["auto_checks"]
+    workflow["steps"].extend([
+        dict(id="auto_checks", needs=["edit"], required_for_publish=True, proof={"kind": "file", "path": SOUND}),
+        dict(id="publish", needs=["final_read"], required_for_publish=True, proof={"kind": "file", "path": PATH}),
+    ])
+    write(path, workflow)
+    (root / SOUND).with_name("voices.tsv").write_text("text\tspeaker\toriginal\nterm\tno recording\tno usable take\n")
+    times = record["step_timestamps"]
+    times.update(sound=stamp(1), auto_checks=stamp(9), edit=stamp(3), publish=stamp(10))
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 0, capsys.readouterr().out
+    times["publish"] = stamp(9)
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "publish  missing" in capsys.readouterr().out
+
+
+def test_late_language_check_must_approve_repaired_text_before_final_read(site, capsys):
+    """A repair can precede Ukrainian approval only when the check is of the repaired text."""
+    root, record, _ = site
+    path = root / "plans/workflow/a1.json"
+    workflow = json.loads(path.read_text())
+    workflow["steps"][3]["needs"] = ["ukrainian_check"]
+    write(path, workflow)
+    record["step_timestamps"].update(teacher_read=stamp(3), teacher_repairs=stamp(5), teacher_reread=stamp(7))
+    _language_verdict(site, MODEL, NEW, 6)
+    assert proof.main(["--page", PAGE]) == 0, capsys.readouterr().out
+    for fp, minute, step in [(OLD, 6, "ukrainian_check"), (NEW, 9, "final_read")]:
+        _language_verdict(site, MODEL, fp, minute)
+        assert proof.main(["--page", PAGE]) == 1
+        assert f"{step}  missing" in capsys.readouterr().out
+
+
+def test_ukrainian_check_can_differ_from_final_reviewer_but_must_match_run_and_exclude_writer(site, capsys):
+    """The editor's family can check Ukrainian. A forged attribution or writer-family check cannot pass."""
+    _, record, _ = site
+    _language_verdict(site, SOL, NEW, 4)
+    assert proof.main(["--page", PAGE]) == 0, capsys.readouterr().out
+    for model, signature in [(MODEL, SOL), (record["writer"], None), (MODEL, "gpt-unknown")]:
+        _language_verdict(site, model, NEW, 4, signed_by=signature)
+        assert proof.main(["--page", PAGE]) == 1
+        assert "ukrainian_check  missing" in capsys.readouterr().out
+
+
+def test_linked_final_read_cannot_excuse_writer_family_review_of_record(site, capsys):
+    """The recorded final reader may be independent even when the head reviewer wrote the page."""
+    root, record, _ = site
+    record["writer"] = MODEL
+    record["reviewer"] = "claude-opus-5-6"
+    for name in ("ukrainian_check", "final_read"):
+        path = root / f"tasks/{name}.json"
+        write(path, dict(json.loads(path.read_text()), model=record["reviewer"]))
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "ukrainian_review  missing" in capsys.readouterr().out

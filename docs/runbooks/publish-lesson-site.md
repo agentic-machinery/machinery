@@ -88,3 +88,165 @@ If main moved, repeat the publication checks on the new commit. An older workflo
 be used with this publisher.
 A code-only difference needs no page records. A changed record alone does not stop a publication, because readers see
 no record and the late record of a public page would close the whole site. `--pr` does check it. Verify the live site separately.
+
+## Comparing the two record checks
+
+On an A1 lesson the text readings and sound run may overlap. The receipt dates the sound run. The final
+reading must follow it and name the run and full measurement digest. An extra numeric measurement such
+as `fall_ms` stays in that digest. A word listed as `no recording` in `voices.tsv` has no clip to attest.
+The lesson site's built-page check still enforces the reasons, count and absence of playback for such words.
+It also checks that a repair recorded as `added` is visible to the reader. Both counts in `added_before` must be zero.
+
+The model in the Ukrainian check's verdict header must match its run and be outside the writer's family.
+After a repair the check must approve the repaired text. The final reader and the reviewer of record must
+each be outside both the writer's and the editor's families. Before publication the last automatic checks
+must have passed, even when the build ran after the final reading.
+
+<details>
+<summary>Reproduce the record comparison for learn-ukrainian/learn-ukrainian.github.io#14753</summary>
+
+Run in a machinery checkout. Set `LESSONS` to a lesson clone containing the commits below, `PY` to the project
+interpreter with the lesson dependencies, and `LU_TASK_SCRATCH` to disposable storage. The checks come from
+the pinned revision of #14816. Only data comes from the candidate branches. The command needs read access to
+the linked public verdicts. It prints each side's refusals, including missing records, for every page.
+
+This comparison covers record validation, story inputs, receipt provenance and order. The empty task store and
+empty review list make missing runs and head reviews explicit. Owner comments and rendered HTML are outside
+this comparison. Run the site's build checks and the publisher with its own evidence before release.
+
+```bash
+set -euo pipefail
+checks=$(mktemp -d "$LU_TASK_SCRATCH/checks.XXXXXXXX")
+git -C "$LESSONS" archive 4a21ab88570ab3808386c0fd9cf75861de1aad89 scripts | tar -x -C "$checks"
+PYTHONPATH="$PWD:$checks:${PYTHONPATH:-}" "$PY" - "$LESSONS" <<'PY'
+"""Run from machinery, with the lesson checkout and trusted check scripts on the local disk."""
+import base64
+from datetime import UTC, datetime
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from functools import cache
+from pathlib import Path
+from unittest.mock import patch
+
+from lu_machinery.ops import page_proof as proof
+from scripts.a1_course import check
+from scripts.review import teacher_read as teacher
+
+repo = Path(sys.argv[1]).resolve()
+main = "c382ab91e88"
+cases = {"c382ab91e88": 1, "c20133bca02": 2, "215fcb3c6f7": 3, "0343197e79e": 4, "0beaf68bd27": 6,
+         "d0fa64f6": 14809, "77812ba7": 14781, "24f49041": 14780, "b313d542": 14756, "b51f3dc9": 14757}
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", repo, *args])
+
+
+def blob(ref, path):
+    return subprocess.run(["git", "-C", repo, "show", f"{ref}:{path}"], capture_output=True, check=False).stdout or None
+
+
+@cache
+def comment(url):
+    match = re.fullmatch(r"https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/\d+#issuecomment-(\d+)", url)
+    if not match:
+        raise ValueError("unexpected verdict URL")
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{proof.SITE}/issues/comments/{match[1]}"]))
+
+
+def lesson(page, root, read):
+    kind, slug = page.split("/")
+    rec = read(f"plans/teacher-reads/{page}.json")
+    content = teacher.extract_page_content(page, root=root) if kind != "a1" else None
+    if rec is None:
+        baseline = read(proof.BEFORE_CHECK).get(page)
+        if content and baseline:
+            previous = base(proof.SWITCH[kind].format(slug))
+            if content.fingerprint == baseline or teacher._matches_story_baseline(content, baseline, previous):
+                return ["before-check baseline (no teacher record)"]
+        return ["missing teacher record"]
+    wf = read(teacher.workflow_path_for_page(page, root).relative_to(root).as_posix())
+    faults = teacher.validate_record_data(page, rec) + teacher._check_answers(page, rec, root, content)
+    if content:
+        if teacher.normalize_fingerprint(rec["fingerprint"]) != teacher.normalize_fingerprint(content.fingerprint):
+            faults.append("changed story")
+        wf, err = teacher._due_workflow(page, wf, root=root, base_ref=main, now=datetime.now(UTC))
+        if err:
+            faults.append(err)
+        if not wf:
+            return faults
+    times = dict(rec.get("step_timestamps", {}))
+    times.setdefault("teacher_read", rec.get("recorded_at"))
+    owner = read(f"plans/teacher-reads/owner-reads/{page}.json")
+    if owner:
+        times["owner_read"] = owner["recorded_at"]
+    if kind == "a1":
+        receipt = read(f"plans/a1-course/lessons/{slug}/receipt.json") or {}
+        times["sound"] = receipt.get("sound_recorded_at") or receipt.get("recorded_at")
+        faults += teacher.validate_a1_sound_section(receipt, label=page, require_new_format=True)
+        faults += [str(f) for f in check._sound_check_run_faults(int(slug[-2:]), receipt, "", ignore_waiting=True)]
+        if (rec.get("sound_sha256") != check.sound_section_sha256(receipt.get("sound"))
+                or rec.get("sound_check_run") != {k: receipt["sound_check_run"][k] for k in ("runner", "run_id")}):
+            faults.append("sound receipt does not match")
+    faults += teacher._check_verdicts(page, rec, wf, comment)
+    faults += teacher.validate_step_order(
+        wf, times, page=page, root=root, needs_owner=teacher._page_requires_owner_read(page, wf, rec),
+        text_repaired=teacher._changed_after_reading(rec), nothing_repaired=teacher._nothing_repaired(page, rec),
+        approval_counts=teacher._approval_still_counts(page, owner, rec, root=root, base_ref=main))
+    return faults
+
+
+def compare(ref, number, root):
+    head = git("rev-parse", ref).decode().strip()
+    if number < 100:
+        pages = [f"a1/lesson-{number:02}"]
+        inputs = ["plans/a1-course", "site/src/data/a1/lessons", "site/public/audio/a1"]
+    else:
+        kind, folder, drafts = ("bio", "bio/entries", "bio-drafts") if number >= 14780 else ("hist", "history/lessons", "history-drafts")
+        paths = git("diff", "--name-only", f"{main}...{ref}", "--", f"site/src/data/{folder}").decode()
+        pages = sorted({f"{kind}/{slug}" for slug in re.findall(r"/([^/]+)/(?:entry|lesson)\.json$", paths, re.M)})
+        inputs = [f"site/src/data/{folder}", f"plans/{drafts}", "site/src/data/language-checks", "site/src/data/source-checks"]
+    assert pages, ref
+    raw = git("archive", "--format=zip", "-0", head, "plans/workflow", "plans/teacher-reads", "site/page-versions",
+              "docs/workflow/tutor.sha256", *inputs)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        archive.extractall(root)
+    read = proof.Reader(lambda p: (root / p).read_bytes() if (root / p).is_file() else None)
+
+    def get(endpoint):
+        if endpoint.startswith("commits?"):
+            path = endpoint.split("&path=")[1].split("&")[0]
+            return [{"sha": git("log", "-1", "--format=%H", head, "--", path).decode().strip()}]
+        if endpoint.startswith("contents/"):
+            path, sha = endpoint[9:].split("?ref=")
+            return {"content": base64.b64encode(blob(sha, path)).decode()}
+        return comments.get(endpoint)
+
+    for page in pages:
+        faults = lesson(page, root, read)
+        rec = read(f"plans/teacher-reads/{page}.json") or {}
+        comments = {f"issues/comments/{url.split('-')[-1]}": comment(url) for url in rec.get("verdicts", {}).values()}
+        rows = list(proof.prove(page, read, get, pr=(number, head), target_sha=head, public=base, review_data=([], "")))
+        print(ref, page, "lesson", faults, "publisher", sorted({(s.step, s.reason) for s in rows if s.code}), flush=True)
+
+
+base = proof.Reader(lambda p: blob(main, p))
+with tempfile.TemporaryDirectory(dir=os.environ["LU_TASK_SCRATCH"]) as scratch:
+    state = Path(scratch)
+    (state / "tasks").mkdir()
+    git_json = teacher._git_json_at_ref
+    with (patch.object(proof, "batch_state_dir", return_value=state),
+          patch.object(proof, "product_root", return_value=repo),
+          patch.object(teacher, "_git_json_at_ref", lambda _, ref, p: git_json(repo, ref, p))):
+        for ref, number in cases.items():
+            compare(ref, number, state / ref)
+PY
+```
+
+</details>
