@@ -2,7 +2,8 @@
 
 Expired local report-only branches are archived from this same command: one thin
 bundle (history already on origin/main stays out), a receipt line that is re-read
-before use, then one compare-and-delete of those local refs. Remote refs stay.
+before use, then one compare-and-delete of those local refs. Expired remote
+salvage heads share a self-contained bundle and use individual exact leases.
 
 Bundles at least 30 days old can then be aged out with ``--age-out-bundles``: copied
 to ``<bulk root>/branch-archive/``, checked by sha256 and ``git bundle verify``, recorded
@@ -39,10 +40,18 @@ from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import UnsafeBranchNameError, sanitized_git_env, validate_plain_branch_name
 from lu_machinery.common.jsonl import jsonl_lines, physical_lines
 from lu_machinery.common.scratch import ensure_scratch_root
+from lu_machinery.config_layer import load_config
+from lu_machinery.hygiene.remote_branch_cleanup import KEEP_PATH
 from lu_machinery.orchestration import worktree_git as reaper
 from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
-from lu_machinery.orchestration.task_family.git_safety import remote_protected_branches
-from lu_machinery.orchestration.task_record_store import parse_task_record, read_task_record_bytes, task_archive_lock
+from lu_machinery.orchestration.task_family.git_safety import remote_protected_branches, run_gh
+from lu_machinery.orchestration.task_record_store import (
+    candidate_task_record_names,
+    iter_task_records,
+    parse_task_record,
+    read_task_record_bytes,
+    task_archive_lock,
+)
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.storage import topology as storage_topology
 
@@ -344,11 +353,21 @@ def _valid(name: str, repo: Path) -> bool:
         return False
 
 
-def _task_records(repo: Path) -> list[tuple[Path, dict[str, object]]]:
+def _task_records(repo: Path, *, salvage: set[str] | None = None) -> list[tuple[Path, dict[str, object]]]:
+    def refuse(_path: Path, error: OSError) -> None:
+        raise error
+
     task_dir = state_paths.tasks_dir(reaper.control_plane_root(repo))
     records: list[tuple[Path, dict[str, object]]] = []
     with task_archive_lock(task_dir):
-        for path in task_dir.glob("*.json"):
+        paths = task_dir.glob("*.json") if salvage is None else iter_task_records(
+            task_dir, include_archive=True, on_error=refuse, report_non_regular=True
+        )
+        for path in paths:
+            if salvage and path.parent != task_dir and not any(
+                candidate_task_record_names(task, [path.name]) for task in salvage
+            ):
+                continue
             try:
                 path, raw = read_task_record_bytes(path, tasks_dir=task_dir)
                 state = parse_task_record(path, raw)
@@ -1135,6 +1154,98 @@ def _classify(
     )
 
 
+def _remote_holds(repo: Path) -> set[str]:
+    """Fetch both ends of open PRs and the default branch's keep list together."""
+    slug = reaper._github_owner_repo(repo)
+    if not slug:
+        raise RuntimeError("unknown origin")
+    query = (
+        f"query{{repository(owner:{json.dumps(slug[0])},name:{json.dumps(slug[1])}){{"
+        f'defaultBranchRef{{name}} keep:object(expression:"HEAD:{KEEP_PATH}"){{... on Blob{{text isTruncated}}}}'
+        " pullRequests(states:OPEN,first:100){nodes{headRefName baseRefName} pageInfo{hasNextPage}}}}"
+    )
+    result = run_gh(["api", "graphql", "-f", f"query={query}"], cwd=repo)
+    if result.returncode:
+        raise RuntimeError("remote guard query failed")
+    data = github_client.parse_graphql_envelope(result.stdout)["data"]["repository"]
+    keep, prs = data["keep"], data["pullRequests"]
+    if keep["isTruncated"] is not False or prs["pageInfo"]["hasNextPage"] is not False:
+        raise RuntimeError("incomplete remote guards")
+    if not isinstance(keep["text"], str) or not isinstance(prs["nodes"], list):
+        raise RuntimeError("invalid remote guards")
+    names = {data["defaultBranchRef"]["name"]}
+    names.update(line for line in keep["text"].splitlines() if line and not line.startswith("#"))
+    names.update(pr[key] for pr in prs["nodes"] for key in ("headRefName", "baseRefName"))
+    if not all(isinstance(name, str) and _valid(name, repo) for name in names):
+        raise RuntimeError("invalid remote guard name")
+    return names
+
+
+def _remote_archive_blocks(repo: Path, names: set[str], protected: set[str]) -> tuple[set[str], set[str]]:
+    blocked = protected | _remote_holds(repo)
+    for path, state in _task_records(repo, salvage={name.removeprefix("salvage/") for name in names}):
+        status = state.get("status")
+        held = state.get("worktree_retention_hold", False) is not False
+        if held or not isinstance(status, str) or status not in RELEASED_TASK_STATUSES:
+            blocked.update(_task_branch_names(state))
+            blocked.add(f"salvage/{state.get('task_id', path.stem)}")
+            for key in ("publish_branch", "review_branch", "worktree_base_ref"):
+                if isinstance(ref := state.get(key), str):
+                    blocked.add(ref.removeprefix("refs/remotes/").removeprefix("origin/"))
+    trees = _occupied_worktrees(repo)
+    blocked.update(tree.branch for tree in trees if tree.branch)
+    return blocked, {tree.head for tree in trees if tree.detached and tree.head}
+
+
+def _sweep_salvage(
+    repo: Path, decisions: list[Decision], branches: list[Branch], apply: bool,
+    protected: set[str], protected_lookup: Callable[[Path], set[str]],
+) -> None:
+    candidates = {b.name: b for b in branches if b.name.startswith("salvage/") and b.remote_sha}
+    if not candidates:
+        return
+    indexes = {d.branch: i for i, d in enumerate(decisions)}
+    selected: list[tuple[Decision, Branch]] = []
+    try:
+        days = load_config("branch_sweep.yaml").data["salvage_after_days"]
+        blocked, detached = _remote_archive_blocks(repo, set(candidates), protected)
+        for name, branch in candidates.items():
+            index = indexes[name]
+            remote = replace(branch, local_sha=None, local_date=None)
+            verdict = replace(decisions[index], age_days=_age(remote))
+            if not _valid(name, repo) or name in blocked or branch.remote_sha in detached:
+                decisions[index] = _retain_archive(verdict, "remote archive guard")
+            elif branch.remote_date is None or datetime.now(UTC).timestamp() - branch.remote_date <= days * 86400:
+                decisions[index] = _retain_archive(verdict, "salvage age not proven")
+            elif _origin_head(repo, name) != branch.remote_sha:
+                decisions[index] = _retain_archive(verdict, "origin head changed")
+            else:
+                decisions[index] = replace(
+                    verdict, classification="archive-salvage", reason=f"salvage older than {days} days"
+                )
+                selected.append((decisions[index], remote))
+        if not apply or not selected:
+            return
+        with _archive_lock(repo):
+            if _checked(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
+                raise RuntimeError("offline restore requires full history")
+            bundle, relative = _write_verified_bundle(repo, selected, remote=True)
+            checksum = _bundle_sha256(bundle)
+            _write_archive_receipts(repo, selected, bundle_path=bundle, relative=relative, remote=True)
+            for verdict, remote in selected:
+                def veto(branch: Branch = remote) -> bool:
+                    held, tips = _remote_archive_blocks(repo, {branch.name}, protected_lookup(repo))
+                    return (branch.name in held or branch.remote_sha in tips or _bundle_sha256(bundle) != checksum
+                            or load_config("branch_sweep.yaml").data["salvage_after_days"] != days)
+
+                decisions[indexes[remote.name]] = _apply(repo, remote, verdict, veto=veto)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        for name in candidates:
+            index = indexes[name]
+            if not decisions[index].remote_deleted:
+                decisions[index] = _retain_archive(decisions[index], f"remote archive refused: {exc}")
+
+
 def sweep(
     repo: Path,
     *,
@@ -1228,6 +1339,8 @@ def sweep(
                 archive_after_days=days,
                 classification_snapshot=archive_snapshot,
             )
+        if not archive_only and protection_error is None:
+            _sweep_salvage(repo, decisions, branches, apply, set(protected), protected_lookup)
         decisions.extend(_review_bundle_decisions(repo))
         if apply and not archive_only:
             _checked(repo, "fetch", "--prune", "origin")
@@ -1383,7 +1496,7 @@ def _append_outcome(
     )
 
 
-def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
+def _apply(repo: Path, branch: Branch, verdict: Decision, *, veto: Callable[[], bool] | None = None) -> Decision:
     from dataclasses import replace
 
     name = branch.name
@@ -1432,6 +1545,9 @@ def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
 
     if branch.remote_sha and live is not None:
         try:
+            if veto and veto():
+                reason = "remote archive guard changed"
+                return finish(_retain_archive(verdict, reason), reason)
             result = _git(
                 repo,
                 "push",
@@ -1441,7 +1557,7 @@ def _apply(repo: Path, branch: Branch, verdict: Decision) -> Decision:
                 f":refs/heads/{name}",
                 timeout=60,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             reason = f"remote verification failed: {exc}"
             return finish(replace(verdict, classification="report-only", reason=reason), reason)
         if result.returncode:
@@ -1551,9 +1667,9 @@ def _verify_bundle_heads(repo: Path, bundle: Path, expected: dict[str, str]) -> 
     found: dict[str, str] = {}
     for line in listed.stdout.splitlines():
         parts = line.split()
-        if len(parts) != 2 or not parts[1].startswith("refs/heads/"):
+        if len(parts) != 2:
             continue
-        name = parts[1].removeprefix("refs/heads/")
+        name = parts[1]
         if not SHA_RE.fullmatch(parts[0]):
             raise RuntimeError("bundle listed an invalid SHA")
         found[name] = parts[0]
@@ -1562,7 +1678,9 @@ def _verify_bundle_heads(repo: Path, bundle: Path, expected: dict[str, str]) -> 
         raise RuntimeError("bundle is missing a head: " + ", ".join(missing))
 
 
-def _write_verified_bundle(repo: Path, confirmed: list[tuple[Decision, Branch]]) -> tuple[Path, str]:
+def _write_verified_bundle(
+    repo: Path, confirmed: list[tuple[Decision, Branch]], *, remote: bool = False
+) -> tuple[Path, str]:
     """Verify a private bundle, then publish without replacing any existing name."""
     directory = _controlled_file(repo, ARCHIVE_DIR, refusal="archive path contains a symlink")
     try:
@@ -1572,14 +1690,13 @@ def _write_verified_bundle(repo: Path, confirmed: list[tuple[Decision, Branch]])
             raise
         raise RuntimeError(f"bundle path unwritable: {exc}") from exc
     expected: dict[str, str] = {}
-    refs: list[str] = []
     for _verdict, branch in confirmed:
-        if not _valid(branch.name, repo) or branch.local_sha is None:
+        sha = branch.remote_sha if remote else branch.local_sha
+        if not _valid(branch.name, repo) or sha is None:
             raise RuntimeError(f"archive retained: unsafe branch name {branch.name}")
-        refs.append(f"refs/heads/{branch.name}")
-        expected[branch.name] = branch.local_sha
+        expected[("refs/remotes/origin/" if remote else "refs/heads/") + branch.name] = sha
     main_ref = "refs/remotes/origin/main"
-    if _git(repo, "rev-parse", "--verify", "--quiet", main_ref).returncode != 0:
+    if not remote and _git(repo, "rev-parse", "--verify", "--quiet", main_ref).returncode != 0:
         raise RuntimeError("archive retained: origin/main is unavailable")
     prefix = f".stale-local-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
     TMPDIR = os.environ.get("TMPDIR") or ensure_scratch_root()
@@ -1590,7 +1707,8 @@ def _write_verified_bundle(repo: Path, confirmed: list[tuple[Decision, Branch]])
     bundle_path = directory / filename
     relative = state_paths.branch_archive_rel(filename).as_posix()
     try:
-        _checked(repo, "bundle", "create", str(temporary), *refs, "--not", main_ref)
+        exclusions = [] if remote else ["--not", main_ref]
+        _checked(repo, "bundle", "create", str(temporary), *expected, *exclusions)
         _seal_regular_file(temporary)
         _verify_bundle_heads(repo, temporary, expected)
         # link() is atomic and refuses an existing destination, even a symlink.
@@ -1613,6 +1731,7 @@ def _write_archive_receipts(
     *,
     bundle_path: Path,
     relative: str,
+    remote: bool = False,
 ) -> None:
     """Append one receipt per branch, then re-read those lines before any delete."""
     checksum = _bundle_sha256(bundle_path)
@@ -1630,17 +1749,18 @@ def _write_archive_receipts(
     _parse_archive_receipts(_read_from(path, 0) if offset else b"")
     payloads: list[dict[str, object]] = []
     for _verdict, branch in confirmed:
-        sha = branch.local_sha
+        sha = branch.remote_sha if remote else branch.local_sha
         if sha is None:
-            raise RuntimeError("archive receipt requires a local SHA")
-        refspec = f"refs/heads/{branch.name}:refs/heads/{branch.name}"
+            raise RuntimeError("archive receipt requires a SHA")
+        source = "refs/remotes/origin" if remote else "refs/heads"
+        refspec = f"{source}/{branch.name}:refs/heads/{branch.name}"
         payload: dict[str, object] = {
             "at": stamped,
             "branch": branch.name,
             "bundle": relative,
             "remote_copy": branch.remote_sha is not None,
             "restore": f"git fetch {shlex.quote(str(bundle_path))} {shlex.quote(refspec)}",
-            "restore_prerequisites": (
+            "restore_prerequisites": "None" if remote else (
                 "This thin bundle needs its prerequisite commits present. Fetch them from origin "
                 "or run the restore command in a clone of this repository."
             ),
@@ -2373,7 +2493,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "List stale agent and scratch branches, including landed work proven by patch-id or a merged pull request.\n"
             "Use after dispatch cleanup. Dry run is the default; --apply deletes proved-safe branches and archives\n"
-            "expired local report-only branches. Do not use it to delete remote branches. Bundles leave the local\n"
+            "expired local report-only branches and remote salvage/* (default age over 14 days). Bundles leave the local\n"
             "archive only through --age-out-bundles, after a verified copy on the bulk mirror."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
