@@ -23,7 +23,7 @@ from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.common import github_client
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry import emit as telemetry_emit
-from tests.api.test_page_life import _edition_digest, _git_commit_all, _populate_sample_repo, _write_json
+from tests.api.test_page_life import _a1_workflow, _edition_digest, _git_commit_all, _populate_sample_repo, _write_json
 
 PAGE = "bio/oleksa-dovbush"
 URL = f"/api/state/page-live/v1/{PAGE}"
@@ -731,3 +731,73 @@ def test_a_large_edition_input_uses_the_blob_instead_of_an_empty_picture(ctx: Mo
     pull = page_live.Pull(7, "New picture", "", sha, False, {path: "modified"})
     page_live.Live(ctx, get=get)._load(pull, PAGE, contents)
     assert contents[sha, path][0] == raw
+
+
+def test_local_pull_head_reads_exact_binary_audio_without_a_github_call_per_file(watch: Watch) -> None:
+    """A lesson with dozens of recordings exhausted the read budget before its steps reached the view."""
+    path = "site/public/audio/a1/lesson-08/voice.mp3"
+    audio = watch.github.repo / path
+    _write_json(watch.github.repo / "plans/workflow/a1.json", _a1_workflow())
+    watch.github.main = _git_commit_all(watch.github.repo, "Add the A1 plan")
+    audio.parent.mkdir(parents=True)
+    raw = b"\xff\x00\x80\n"
+
+    def add_audio() -> None:
+        audio.write_bytes(raw)
+
+    head = watch.github.propose(8, add_audio)
+    pull = page_live.Pull(8, "Recording", "", head, False, {path: "added"})
+    contents: dict[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = {}
+    watch.live._load(pull, "a1/lesson-08", contents)
+    assert contents[head, path][0] == raw
+    assert not watch.github.asked
+
+
+def test_overview_tracks_worker_start_end_and_pull_without_fetching_one_history_per_page(
+    ctx: MonitorContext, watch: Watch, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stored list cannot report a start, settlement, merge or deployment between snapshot collections."""
+    monkeypatch.setattr(page_live, "live", lambda _: watch.live)
+    app = api_main.create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    url = "/api/state/page-live/v1"
+    assert client.get(url, headers={"X-Forwarded-For": "203.0.113.5"}).status_code == 403
+    run = _task(ctx, "worker", started_at=page_live._utc(watch.now))
+    head = watch.github.propose(7, lambda: _write_json(watch.github.repo / CHECK, {}))
+    watch.live.read_github()
+    first = client.get(url).json()
+    assert PAGE in first["running"] and first["pulls"][PAGE] == [7]
+    assert "worker" not in json.dumps(first)
+    _settle(ctx, run, datetime.fromtimestamp(watch.now, UTC), status="done")
+    watch.github.git("merge", "--ff-only", head)
+    watch.github.open.clear()
+    watch.github.main = watch.github.merged[7] = head
+    watch.github.deployments = [{"id": 1, "sha": head, "states": [{"state": "success", "created_at": page_live._utc(watch.now)}]}]
+    watch.live.read_github()
+    last = client.get(url).json()
+    assert PAGE not in last["running"] and not last["pulls"]
+    assert last["head"] == last["deployed"] == head != first["head"]
+    assert not watch.live._pages
+
+
+def test_unpublished_merge_cannot_replace_the_version_shown_on_the_public_page(watch: Watch) -> None:
+    """An unrelated main commit must not hide a deployment, or a later edition claim it before it goes live."""
+    repo = watch.github.repo
+    entry = "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    index = repo / f"site/page-versions/{PAGE}/index.json"
+
+    def select(version: str) -> str:
+        _write_json(index, {"schema": "page-versions.v1", "page": PAGE, "kept": [], "selected": {
+            "version": version, "date": "2026-12-26", "sha256": _edition_digest(repo, PAGE, entry), "change": "Edition."}})
+        return _git_commit_all(repo, "Select edition")
+
+    deployed = select("0.9")
+    watch.github.deployments = [{"id": 1, "sha": deployed, "states": [{"state": "success", "created_at": page_live._utc(watch.now)}]}]
+    (repo / "unrelated.md").write_text("Another change")
+    watch.github.main = _git_commit_all(repo, "Other merge")
+    watch.look()
+    assert watch.after_github()["page"]["places"]["public_site"]["public"]
+    watch.github.main = select("1.0")
+    pending = watch.after_github()["page"]
+    assert pending["versions"]["selected"]["version"] == "0.9"
+    assert pending["places"]["merged_not_public"]

@@ -2092,3 +2092,20 @@ def test_linked_final_read_cannot_excuse_writer_family_review_of_record(site, ca
     write(root / RECORD, record)
     assert proof.main(["--page", PAGE]) == 1
     assert "ukrainian_review  missing" in capsys.readouterr().out
+
+
+def test_publication_refreshes_a_verified_source_correction_without_publishing_a_failed_check(life, publish, capsys):
+    """A proof-only history edit left the old head in the release binding even after the correction was checked."""
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    old = page_history.publication_result(BASE, [("teacher_read", "proved"), ("source_check", "proved")])
+    page_history.add(root, PERSON, {}, publication=old)
+    files = {path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json", "plans/workflow/life.json")}
+    assert publish({**files, SOURCES: "{}"}, [SOURCES]) is None
+    assert page_history.read(root, PERSON)["publication"] == old
+    assert publish(files, [SOURCES]) is None
+    updated = page_history.read(root, PERSON)["publication"]
+    assert updated["head"] == HEAD
+    assert updated["verdict"] == updated["steps"]["final_read"] == updated["steps"]["source_check"] == "proved"

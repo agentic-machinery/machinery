@@ -329,7 +329,7 @@ def needs_owner(spec: Mapping[str, Any], slug: str, question: bool) -> bool:
 
 
 def combine(step: Mapping[str, Any], ev: dict[str, Any], checked: Mapping[str, Any], *, candidate: bool) -> None:
-    """Combine external evidence before ordering. A receipt can supply a GitHub verdict, never repair local evidence."""
+    """Use the publisher’s decision for a checked step. Local records supply its supporting detail."""
     sid = step["id"]
     kind = step["proof"]["kind"]
     gate = checked["steps"].get(sid)
@@ -341,22 +341,39 @@ def combine(step: Mapping[str, Any], ev: dict[str, Any], checked: Mapping[str, A
     elif gate in ("missing", "unknown"):
         ev.update(proved=False, has_record=True, unknown=gate == "unknown", reason=f"publication_{gate}",
                   explanation=f"Publication check: {gate}.")
-    elif candidate and gate is None and ev.get("proved") and kind in {
+    elif candidate and gate is None and step["required_for_publish"] and ev.get("proved") and kind in {
         "teacher_read", "github_verdict", "owner_read", "source_check", "a1_sound",
     }:
         ev.update(proved=False, has_record=True, unknown=True, reason="publication_pending",
                   explanation="Run not confirmed for this revision.")
 
 
+def public_edition(edition: dict[str, Any], footer: bytes) -> dict[str, Any] | None:
+    """Read PageVersion.astro's output. A cached footer from a different edition is not evidence."""
+    rows = re.findall(rb"<small data-page-version\b[^>]*>\s*<span[^>]*>Version ([0-9]+\.[0-9]+) [^<]*"
+                      rb'<time datetime="([0-9-]+)"[^>]*>[^<]+</time></span> [^ ]+ ([^<]+)</small>', footer)
+    if len(rows) != 1:
+        return None
+    version, date, change = rows[0]
+    selected = edition["selected"]
+    if date.decode() != selected["date"] or html.unescape(change.decode().strip()) != selected["change"]:
+        return None
+    return {**edition, "selected": {**selected, "version": version.decode()}}
+
+
 def release(edition: dict[str, Any] | None, checked: Mapping[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
-    required = [s for s in steps if s["required_for_publish"]]
+    required = [s for s in steps if s["required_for_publish"] and s["id"] != "owner_read"]
     missing = [step["id"] for step in required if step["status"] != "done"]
-    optional = {s["id"] for s in steps if not s["required_for_publish"]}
+    optional = {"owner_read", *(s["id"] for s in steps if not s["required_for_publish"])}
     missing.extend(sid for sid, state in checked["steps"].items()
                    if state != "proved" and sid not in missing and sid not in optional)
+    verdict = checked["verdict"]
+    if checked["steps"].get("owner_read") in ("missing", "unknown"):
+        remaining = [state for sid, state in checked["steps"].items() if sid != "owner_read"]
+        verdict = max(remaining, key=("proved", "missing", "unknown").index, default="unknown")
     return {
-        "verdict": checked["verdict"], "missing": missing,
-        "ready": bool(required and not missing and checked["verdict"] == "proved"
+        "verdict": verdict, "missing": missing,
+        "ready": bool(required and not missing and verdict == "proved"
                       and edition and not edition["selected"]["version"].startswith(("0.9", "draft of "))),
     }
 

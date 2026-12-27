@@ -3571,3 +3571,71 @@ def test_monitor_does_not_expire_text_readings_when_sound_or_automatic_checks_fi
 
     assert bind(7) == set()
     assert bind(8) == bind(10) == {"final_read"}
+
+
+@pytest.mark.parametrize("slug", ["lesson-01", "lesson-04"])
+def test_published_lesson_keeps_publisher_steps_after_unrelated_merges_but_not_new_audio(
+    tmp_path: Path, slug: str,
+) -> None:
+    """27 Dec: a later merge lost the first reading or both approvals and left the first edition at 0.9."""
+    from lu_machinery.api import page_history
+    from lu_machinery.ops import page_proof
+
+    ctx = fixture_context(tmp_path)
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    page = f"a1/{slug}"
+    workflow = _a1_workflow()
+    steps = {step["id"]: step for step in workflow["steps"]}
+    review = steps.pop("review_of_record")
+    steps["owner_read"].update(required_for_publish=False, needs=["publish"])
+    steps["publish"]["needs"] = ["final_read"]
+    workflow["steps"] = [
+        *(steps[key] for key in ("plan", "write", "auto_checks", "sound", "teacher_read")),
+        dict(review, id="ukrainian_check", needs=["teacher_read"]),
+        steps["teacher_repairs"], steps["teacher_reread"], dict(review, id="final_read"),
+        steps["publish"], steps["owner_read"], steps["live_check"],
+    ]
+    _write_json(repo / "plans/workflow/a1.json", workflow)
+    source = f"site/src/data/a1/lessons/{slug}/lesson.ts"
+    (repo / source).parent.mkdir(parents=True)
+    (repo / source).write_text("export const lesson = { title: 'Lesson' };")
+    plan = repo / f"plans/a1-course/lessons/{slug}/plan.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("# Plan")
+    _write_json(plan.with_name("receipt.json"), {"ukrainian": {"sha256": "a" * 64}})
+    selected = {"version": "1.0" if slug == "lesson-01" else "0.9", "date": "2026-12-27",
+                "sha256": _edition_digest(repo, page, source), "change": "First lesson."}
+    _write_json(repo / f"site/page-versions/{page}/index.json", {
+        "schema": "page-versions.v1", "page": page, "selected": selected, "kept": [],
+    })
+    head = _git_commit_all(repo, "Checked edition")
+    names = "teacher_read teacher_reread teacher_repairs ukrainian_check final_read sound ukrainian_review version"
+    names += " owner_read" if slug == "lesson-01" else " plan write auto_checks publish"
+    checks = [page_proof.Step(page, name, 0, "") for name in names.split()]
+    publication = page_history.publication_result(head, ((row.step, row.outcome) for row in checks))
+    page_history.add(ctx.roots.batch_state_dir, page, {}, publication=publication)
+    _write_json(repo / "plans/teacher-reads/before-check.json", {page: "a" * 64})
+    _git_commit_all(repo, "Record public baseline after publishing")
+
+    def footer(address: str, _head: str) -> bytes:
+        assert address == page
+        return ('<small data-page-version lang="en"><span>Version 1.0 · <time datetime="2026-12-27">'
+                '2026-12-27</time></span> · First lesson.</small>').encode()
+
+    def collect() -> dict[str, Any]:
+        row: dict[str, Any] = page_life.collect_page_life_snapshot(ctx, repo_root=repo, lesson_footer=footer)["pages"][page]
+        return row
+
+    row = collect()
+    statuses = {s["id"]: s["status"] for s in row["steps"]}
+    assert row["publication"] == publication
+    assert {key: statuses[key] for key in statuses.keys() & publication["steps"].keys()} == {
+        key: "done" for key in statuses.keys() & publication["steps"].keys()}
+    assert row["versions"]["selected"]["version"] == "1.0"
+    assert row["release"]["ready"], row["release"]
+    audio = repo / f"site/public/audio/{page}/voice.mp3"
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"new")
+    _git_commit_all(repo, "Replace the recording")
+    assert collect()["release"]["verdict"] == "unknown"

@@ -188,6 +188,18 @@ async def get_page_v1(
     return JSONResponse(content=payload, headers=headers)
 
 
+@router.get("/page-live/v1")
+async def get_page_activity(request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Activity since the stored list, using the same background GitHub reader as a single page."""
+    if refusal := local_body_read_refusal_response(request):
+        return refusal
+    try:
+        data = await asyncio.to_thread(page_live.live(ctx).overview)
+    except (OSError, RuntimeError, ValueError):
+        return JSONResponse({"detail": "activity unavailable"}, status_code=503, headers=_NO_STORE)
+    return JSONResponse(data, headers=_NO_STORE)
+
+
 @router.get("/page-live/v1/{kind}/{slug}")
 async def get_page_live(
     kind: str,
