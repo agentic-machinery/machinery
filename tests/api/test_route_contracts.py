@@ -1401,12 +1401,15 @@ const markup = renderOwners({registry_available: true, coordinators: [
   {id: 'epic:3', name: 'Missing stream', owner_state: 'ended_without_successor', state: 'missing',
    attention: true, attention_reason: 'ended_without_successor', report_state: 'none'},
 ]});
-const [visible, resting] = markup.split('<details');
+// Worker and PR disclosures are inside the active table. The resting group follows it.
+const visible = markup.slice(0, markup.indexOf('</table>'));
+const resting = markup.slice(markup.indexOf('</table>'));
 assert.ok(visible.indexOf('Missing stream') < visible.indexOf('Active stream'));
 assert.match(visible, /Needs attention/);
 assert.match(visible, /class="owner-state is-ended_without_successor bad".*Ended without a successor/);
 assert.match(visible, /&lt;img src=x&gt;/);
 assert.match(visible, /href="https:\/\/github\.com\/example\/project\/issues\/1"/);
+assert.doesNotMatch(visible, /Resting stream/);
 assert.match(resting, /Resting stream/);
 assert.doesNotMatch(markup, /<img|javascript:/);
 assert.match(renderOwners({registry_available: false, coordinators: []}), /unavailable/i);

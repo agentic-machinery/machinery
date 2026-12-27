@@ -692,8 +692,9 @@ const payload = {
       id: "epic:7994", name: "A1 lessons", answers_for: "Build A1", owner_state: "works", state: "running",
       roster_state: "assigned", owner_label: "claude", coordinator: "claude", model: "claude-opus-5-6",
       since_at: "2026-12-27T08:00:00Z", until_at: "2026-12-27T18:00:00Z",
-      workers: [{agent: "agy", model: "gemini-4-neon-high", state: "running"}],
-      results_24h: {status: "ok", merged_prs_count: 3, merged_prs: [{name: "PR #9", url: "https://github.com/o/r/pull/9"}]},
+      workers: [{agent: "agy", model: "gemini-4-neon-high", job: "Review drills", state: "running"}],
+      results_24h: {status: "ok", merged_prs_count: 4, merged_prs: [{name: "Yesterday", url: "https://github.com/o/r/pull/8"}]},
+      results_today: {status: "ok", merged_prs_count: 3, merged_prs: [{name: "PR #9", url: "https://github.com/o/r/pull/9"}]},
       landed: "3 today", need: "Check <img src=x> gate", next: "turn-a1-lead2",
       goal: {title: "Build A1", ticket: "o/r#7994", url: "https://github.com/o/r/issues/7994"},
     },
@@ -706,7 +707,8 @@ const payload = {
     {
       id: "epic:5703", name: "Disk hygiene", owner_state: "silent", state: "running",
       roster_state: "assigned", owner_label: "codex", attention: true, attention_reason: "report_overdue",
-      report_state: "overdue", need: "Need disk approval",
+      report_state: "overdue", need: "Need disk approval", since_at: "2026-12-27T11:33:00Z",
+      results_today: {status: "unknown", reason: "History unavailable"},
     },
     {
       id: "epic:11254", name: "Machinery", owner_state: "ended_without_successor", state: "missing",
@@ -745,7 +747,12 @@ process.stdout.write(JSON.stringify({ownersHtml, unavailHtml, chipsHtml, ledgerH
         cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
     ).stdout
     data = json.loads(out)
-    visible, _, resting = data["ownersHtml"].partition("<details")
+    visible, _, resting = data["ownersHtml"].partition("</table>")
+    assert "Yesterday" not in visible and "History unavailable" in visible
+    assert "11:33" in visible and "No report" in visible
+    worker_detail = visible.split("Review drills")[0].rsplit("<details", 1)
+    assert len(worker_detail) == 2 and "<summary" in worker_detail[1] and ">1</summary>" in worker_detail[1]
+    assert "</details>" not in worker_detail[1]
     assert "Needs attention" in visible and "Disk hygiene" in visible and "Machinery" in visible
     assert "Silent" in visible and "Ended without a successor" in visible
     assert "A1 lessons" in visible and "turn-a1-lead2" in visible and "3 today" in visible
