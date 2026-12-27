@@ -682,6 +682,20 @@ def edition_path(path):
                             "site/src/data/bio/entries/", "site/src/data/history/lessons/"))
 
 
+def deleted_pages(files):
+    """Only a paired removal retires a page. An absent asset or index still needs a check."""
+    removed = {f["filename"] if f["status"] == "removed" else f.get("previous_filename") for f in files}
+    removed.difference_update(f["filename"] for f in files if f["status"] != "removed")
+    deleted = set()
+    for path in removed:
+        if path and (match := re.fullmatch(r"site/page-versions/([^/]+)/([^/]+)/index\.json", path)):
+            kind, slug = match.groups()
+            source = SWITCH.get(kind, "site/src/data/a1/lessons/{}/lesson.ts").format(slug)
+            if kind in NEW_WORKFLOWS and source in removed:
+                deleted.add(f"{kind}/{slug}")
+    return deleted
+
+
 def changed(files, metadata=None):
     return changed_paths((
         path for f in files for path in (f["filename"], f.get("previous_filename"))
@@ -802,10 +816,6 @@ def target(get, head, pages, pr=None, public=None, metadata=()):
             yield Step(page, HIDDEN, 0, "")
             continue
         if page in metadata and page_state.VERSIONED.fullmatch(page):
-            kind, slug = page.split("/")
-            source = SWITCH.get(kind, "site/src/data/a1/lessons/{}/lesson.ts").format(slug)
-            if read.raw(source) is None and read.raw(f"site/page-versions/{page}/index.json") is None:
-                continue  # page deleted or renamed together with its index
             try:
                 row = version(page, read, get, head)
             except page_state.Invalid as exc:
@@ -826,17 +836,22 @@ def comparison(get, base, head, metadata=None):
     if metadata is None:
         metadata = set()
     # GitHub truncates the file list at 300.
-    return changed_paths(local_changes(base, head), metadata) if len(diff["files"]) >= 300 else changed(diff["files"], metadata)
+    files = local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
+    return sorted(set(changed(files, metadata)) - deleted_pages(files))
 
 
-def local_changes(base, head):
+def local_files(base, head):
     changes = subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-status", "-z", base, *([head] if head else []), "--"],
         cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
     ).decode().rstrip("\0")
     fields = iter(changes.split("\0") if changes else ())
-    return [path for status, path in zip(fields, fields, strict=True)
-            if status != "D" or edition_path(path)]
+    return [dict(filename=path, status="removed" if status == "D" else "modified")
+            for status, path in zip(fields, fields, strict=True)]
+
+
+def local_changes(base, head):
+    return [f["filename"] for f in local_files(base, head) if f["status"] != "removed" or edition_path(f["filename"])]
 
 
 def deployment(get):
@@ -925,7 +940,7 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 raise ValueError
             metadata = set()
             records = recorded(files)
-            pages = sorted({*changed(files, metadata), *records})
+            pages = sorted({*changed(files, metadata), *records} - deleted_pages(files))
             rows = list(target(get, head, pages, (args.pr, head), metadata=metadata - records))
         for row in rows:
             print(row)

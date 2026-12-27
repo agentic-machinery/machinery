@@ -242,18 +242,6 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
 }
 
-# Defects present today in learn-ukrainian's scripts/review/page_versions.py (first PR of cto-pageversions2),
-# which hardcodes version == "0.9" and kept == [] until release calculation & kept editions land (#14750).
-KNOWN_PRODUCT_PAGE_VERSIONS_FAILURES: dict[str, str] = {
-    "good-a1-release-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-bio-release-1-0-with-live-check": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-bio-release-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-hist-release-1-0-with-live-check": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-hist-release-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-bio-correction-1-1": "#14750: scripts/review/page_versions.py refuses 1.1 and kept editions",
-    "good-hist-new-text-2-0": "#14750: scripts/review/page_versions.py refuses 2.0 and kept editions",
-    "good-bio-rollback-to-formerly-public-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 rollback and kept editions",
-}
 
 _OLD_FP = "a" * 64
 _NEW_FP = "b" * 64
@@ -1656,7 +1644,7 @@ def test_broken_page_truth(
     _assert_truth_errors(case["id"], wrong, KNOWN_MACHINERY_FAILURES)
 
 
-@pytest.mark.parametrize("case", [_param(c, KNOWN_PRODUCT_PAGE_VERSIONS_FAILURES) for c in _GOOD_DATA["cases"]])
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _GOOD_DATA["cases"]])
 def test_product_page_versions_good_cases(case: dict[str, Any], tmp_path: Path) -> None:
     """Reject false-positive refusals by scripts/review/page_versions.py on valid 0.9/1.0/1.1/2.0/rollback pages."""
     product = _has_product_page_versions()

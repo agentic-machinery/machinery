@@ -1122,3 +1122,19 @@ def test_removed_recording_invalidates_the_page_even_when_the_index_also_changes
     monkeypatch.setattr(proof, "product_root", lambda: tmp_path)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"D\0{audio}\0".encode())
     assert audio in proof.local_changes(BASE, HEAD)
+
+
+def test_deleting_a_page_with_its_index_leaves_no_page_to_publish(site):
+    """A removed page must not block publication, even when its recordings and reading record also disappear."""
+    _, _, api = site
+    index = f"site/page-versions/{PAGE}/index.json"
+    files = [PATH, index, "site/public/audio/a1/lesson-05/word.wav", RECORD]
+    for path in files:
+        api.pop(f"contents/{path}?ref={HEAD}", None)
+    changes = [dict(filename=path, status="removed") for path in files]
+    api["pulls/42"]["changed_files"] = len(files)
+    api["pulls/42/files?per_page=100&page=1"] = changes
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
+    assert proof.publication(None, None, None) is None
+    assert proof.main(["--pr", "42"]) == 0
