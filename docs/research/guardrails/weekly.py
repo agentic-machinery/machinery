@@ -5,12 +5,13 @@ import hashlib
 import json
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from lu_machinery.common import json_depth
+from lu_machinery.lint import lint_test_dates, lint_test_waits
 from lu_machinery.lint.guardrails import scan
-from lu_machinery.lint.lint_test_waits import _scan_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -23,18 +24,33 @@ def touched(commit: str) -> set[str]:
     return set(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit, "--", "tests", "lu_machinery").split("\0"))
 
 
+@cache
+def date_exceptions() -> set[lint_test_dates.DateFinding]:
+    return set(lint_test_dates.load_entries(HERE.parents[2] / lint_test_dates.BASELINE_PATH))
+
+
 def markers(commit: str, path: str) -> set[tuple[str, str]]:
     text = git("show", f"{commit}:{path}")
     if path.startswith("lu_machinery/"):
         return {(kind, path) for _, kind in scan(text)}
-    if not any(all(token in text for token in tokens) for tokens in (
+    hits = set()
+    if any(all(token in text for token in tokens) for tokens in (
         ("write_text", "argv", "exists"), ("installed_hook_env", "--agy-hook"), ("trap ", "send_signal"),
+        ("timeout_s", "approx"),
     )):
-        return set()
-    rows, error = _scan_source(text, path)
-    if error:
-        raise ValueError(error)
-    return {(row.kind, row.scope) for row in rows if row.kind in {"partial-json", "hook-environment", "signal-window"}}
+        waits, error = lint_test_waits._scan_source(text, path)
+        if error:
+            raise ValueError(error)
+        for wait in waits:
+            if wait.kind in {"partial-json", "hook-environment", "signal-window", "timeout-budget"}:
+                hits.add((wait.kind, wait.scope))
+    if "20" in text and "=" in text:
+        dates, error = lint_test_dates._scan_source(text, path)
+        if error:
+            raise ValueError(error)
+        fixed = date_exceptions()
+        hits.update((date.kind, date.scope) for date in dates if date.kind == "query-param" and date not in fixed)
+    return hits
 
 
 def caught(case: dict) -> bool:
@@ -50,7 +66,10 @@ def caught(case: dict) -> bool:
         if not failures:
             continue
         before = markers(bad + "^", path) if has_parent and git("ls-tree", bad + "^", "--", path) else set()
-        if (failures - before) & (markers(fix + "^", path) - markers(fix, path)):
+        # Moving a violation to another helper in this file is not a repair.
+        remaining = {kind for kind, _ in markers(fix, path)}
+        candidates = (failures - before) & markers(fix + "^", path)
+        if any(kind not in remaining for kind, _ in candidates):
             return True
     return False
 
