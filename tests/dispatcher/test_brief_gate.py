@@ -477,6 +477,9 @@ def test_shadow_cannot_change_launch_bytes_admission_or_write_scope(admission_di
     trace = emit.mint_trace()
     monkeypatch.setattr(emit, "mint_trace", trace.copy)
     reading = {"generated_at": datetime.now(UTC).isoformat(), "pools": {
+        "claude:a": {"route": {"agent": "claude", "account": "a"}, "target_model": "rolling",
+                     "status": "cool", "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.9,
+                     "pace_deficit_pct_per_hour": 0.1},
         "agy:gemini:b": {"route": {"agent": "agy", "account": "b"}, "target_model": "rolling",
                          "status": "cool", "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.3,
                          "pace_deficit_pct_per_hour": 0.7},

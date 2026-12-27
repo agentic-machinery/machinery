@@ -88,6 +88,16 @@ def _account(
 
     agent = table["routes"][model]["agent"]
     rows = pool_pace.subscription_rows(agent, budget, now)
+    if not pool_pace.is_current(budget, now) or not rows:
+        return {
+            "pool": None,
+            "pools": {},
+            "excluded": "budget_unavailable",
+            "account_reason": "budget_unavailable",
+            "deficit_pct_per_hour": None,
+            "starts_at": None,
+            "verdict": None,
+        }
     try:
         default = default_account(agent)[0]
     except (OSError, ValueError):
@@ -118,11 +128,14 @@ def _account(
         pool = _pool(agent, model, label)
         if pool is None:
             continue
+        verdict = candidate.get("verdict")
+        if verdict is None and (row := rows.get(label)) is not None:
+            verdict = pool_pace.account_verdict(row, now, pool=pool).get("verdict")
         accounts[pool] = {
             "excluded": candidate["excluded"],
             "deficit_pct_per_hour": pool_pace.measured_deficit(rows.get(label)),
             "starts_at": None if for_review else candidate.get("starts_at"),
-            "verdict": candidate.get("verdict"),
+            "verdict": verdict,
         }
     eligible = [pool for pool, item in accounts.items() if item["excluded"] in (None, "pace_unknown")]
     chosen = _pool(agent, model, paced.get("chosen", default))
@@ -164,7 +177,7 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
     if for_review and not author:
         return dict(result, reason="author_family_unknown")
     for number, tier in enumerate(job["tiers"], start=1):
-        ranked = []
+        eligible_candidates = []
         for order, model in enumerate(tier):
             excluded = None
             if model in table["never"] or model not in table["routes"] or catalog["models"][model]["lifecycle"] != "active":
@@ -181,16 +194,33 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
             if account["pool"] is not None:
                 deficit = account["deficit_pct_per_hour"]
                 over_line = (not for_review) and account.get("starts_at") is not None
-                ranked.append((
-                    1 if over_line else 0,
-                    -deficit if deficit is not None else float("inf"),
+                eligible_candidates.append((
+                    over_line,
+                    account.get("verdict"),
+                    deficit,
                     order,
                     model,
                     account["pool"],
                     account.get("starts_at"),
                 ))
-        if ranked:
-            held_line, score, _, model, pool, starts_at = min(ranked)
+        if eligible_candidates:
+            has_measured_peer = any(
+                (not over_line) and verdict in ("ok", "too_slow")
+                for over_line, verdict, _deficit, _order, _model, _pool, _starts_at in eligible_candidates
+            )
+            ranked = [
+                (
+                    1 if over_line else 0,
+                    1 if (has_measured_peer and not over_line and verdict == "too_fast") else 0,
+                    -deficit if deficit is not None else float("inf"),
+                    order,
+                    model,
+                    pool,
+                    starts_at,
+                )
+                for over_line, verdict, deficit, order, model, pool, starts_at in eligible_candidates
+            ]
+            held_line, _yield_fast, score, _, model, pool, starts_at = min(ranked)
             if held_line:
                 return dict(result, model=model, pool=pool, reason="wait_over_line", wait_until=starts_at, tier=number)
             reason = ("named_member" if job.get("pick") == "named" else "only_eligible" if len(ranked) == 1

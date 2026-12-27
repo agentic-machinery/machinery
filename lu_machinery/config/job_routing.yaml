@@ -38,7 +38,7 @@ jobs:
     tiers: [[claude-haiku-5-5, gpt-6-luna]]
     modes: [read-only]
   mechanical:
-    tiers: [[claude-haiku-5-5, gpt-6.2-sol]]
+    tiers: [[claude-haiku-5-5], [gpt-6.2-sol]]
     modes: [workspace-write, read-only]
   ukrainian_writing:
     tiers: [[gemini-4-neon, gpt-6.3-astra, gpt-6.2-sol], [claude-opus-5-6]]

@@ -15,7 +15,7 @@ ROUTES = {"claude:a": ("claude", "a"), "claude:b": ("claude", "b"), "codex:a": (
           "codex:b": ("codex", "b-sub"), "agy:gemini": ("agy", "a"), "agy:gemini:b": ("agy", "b")}
 
 
-def pool(name, deficit, *, reset_hours=100.0, used=50.0, **row):
+def pool(name, deficit, *, reset_hours=50.0, used=50.0, **row):
     """One fresh pool row whose measured burn misses the required burn by ``deficit`` %/h."""
     agent, account = ROUTES[name]
     return {"route": {"agent": agent, "account": account}, "status": "cool", "target_model": "rolling",
@@ -143,31 +143,30 @@ NEON, HELIUM = "gemini-4-neon", "gemini-helium"
 def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_choice():
     """Exercise all 18 rows and each equal model, including fallback tiers and externally chosen seats."""
     rows = {
-        "coordinator": [SOL, OPUS, NEON], "hard_code": [ASTRA, OPUS, NEON],
-        "machinery_security_code": [ASTRA], "security_code": [ASTRA, OPUS, SOL, NEON],
-        "everyday_code": [SOL, ASTRA, OPUS, NEON], "bounded_code": [LUNA, "claude-sonnet-5-6", SOL, HAIKU],
-        "fact_gathering": [HAIKU, LUNA], "mechanical": [HAIKU, SOL],
-        "ukrainian_writing": [NEON, ASTRA, SOL, OPUS], "ukrainian_review": [NEON, SOL, OPUS],
-        "advice": [OPUS, ASTRA, SOL], "council": [ASTRA, OPUS, NEON], "code_review": [],
-        "kubedojo_coordinator": [OPUS], "kubedojo_writing": [OPUS, NEON],
-        "kubedojo_hard_writing": [ASTRA, OPUS, NEON], "kubedojo_review": [SOL, NEON, OPUS],
-        "kubedojo_research": [OPUS, SOL],
+        "coordinator": [[SOL, OPUS, NEON]], "hard_code": [[ASTRA, OPUS, NEON]],
+        "machinery_security_code": [[ASTRA]], "security_code": [[ASTRA, OPUS, SOL, NEON]],
+        "everyday_code": [[SOL, ASTRA, OPUS, NEON]], "bounded_code": [[LUNA, "claude-sonnet-5-6", SOL, HAIKU]],
+        "fact_gathering": [[HAIKU, LUNA]], "mechanical": [[HAIKU], [SOL]],
+        "ukrainian_writing": [[NEON, ASTRA, SOL], [OPUS]], "ukrainian_review": [[NEON, SOL, OPUS]],
+        "advice": [[OPUS, ASTRA], [SOL]], "council": [[ASTRA, OPUS, NEON]], "code_review": [],
+        "kubedojo_coordinator": [[OPUS]], "kubedojo_writing": [[OPUS, NEON]],
+        "kubedojo_hard_writing": [[ASTRA], [OPUS, NEON]], "kubedojo_review": [[SOL, NEON, OPUS]],
+        "kubedojo_research": [[OPUS, SOL]],
     }
     table = job_routing.load_table()
     assert set(table["jobs"]) == set(rows)
-    assert set(table["routes"]) == {model for models in rows.values() for model in models}
+    assert set(table["routes"]) == {model for tiers in rows.values() for tier in tiers for model in tier}
     for non_neon in ("advice", "fact_gathering", "mechanical", "bounded_code", "kubedojo_research"):
-        assert NEON not in rows[non_neon]
-    for kind, models in rows.items():
+        assert all(NEON not in tier for tier in table["jobs"][non_neon]["tiers"])
+    for kind, tiers in rows.items():
         result = choose(kind, budget(codex_a=pool("codex:a", 0.1)), named_model=ASTRA, author_model=NEON)
         if kind == "code_review":
+            assert table["jobs"][kind] == {"via": "reviewer_resolver"}
             assert result["reason"] == "reviewer_resolver" and result["model"] is None
-        elif kind in ("kubedojo_hard_writing", "ukrainian_writing", "advice"):
-            assert result["tier"] == 1 and result["model"] in models
-            assert result["pool"] in ROUTES
         else:
-            assert list(result["candidates"]) == models
-            assert result["model"] in models and result["pool"] in ROUTES
+            assert table["jobs"][kind]["tiers"] == tiers
+            assert list(result["candidates"]) == tiers[0]
+            assert result["tier"] == 1 and result["model"] in tiers[0] and result["pool"] in ROUTES
 
 
 @pytest.mark.parametrize("banned", ["grok-4.7", "claude-sonnet-5-5", "gemini-4-hydrogen"])
@@ -175,7 +174,7 @@ def test_never_list_wins_even_if_a_bad_row_and_route_both_include_the_model(bann
     table = job_routing.load_table()
     table["jobs"]["everyday_code"]["tiers"][0].insert(0, banned)
     table["routes"][banned] = table["routes"][OPUS]
-    result = job_routing.choose("everyday_code", table, load_model_catalog(), None)
+    result = job_routing.choose("everyday_code", table, load_model_catalog(), budget(), now=NOW)
     assert result["candidates"][banned]["excluded"] == "not_routable"
     assert result["model"] == SOL
 
@@ -192,14 +191,51 @@ def test_funded_account_wins_even_when_sibling_resets_first_but_exhaustion_relea
 
 
 def test_unknown_pace_cannot_admit_astra_or_invent_a_security_fallback():
-    table = job_routing.load_table()
-    table["pool_limits"] = [{"model": ASTRA, "while": "over_pace", "only": ["ukrainian_writing", "council"]}]
+    """Defect class (#3584 R1-F2): missing, stale, malformed, or provider-missing subscription budgets
+    synthesize a default account and emit an eligible Astra recommendation instead of failing closed."""
     stale = budget(codex_a=pool("codex:a", 5.0, spend_down=True, credit_balance=1))
     stale["generated_at"] = (NOW - timedelta(hours=1)).isoformat()
+    missing_codex = {"generated_at": NOW.isoformat(), "pools": {"claude:a": pool("claude:a", 0.2)}}
+    for snapshot in (None, stale, {"generated_at": NOW.isoformat(), "pools": "damaged"}, missing_codex):
+        sec = choose("machinery_security_code", snapshot)
+        assert (sec["model"], sec["pool"], sec["reason"]) == (None, None, "no_eligible_model")
     for snapshot in (None, stale, {"generated_at": NOW.isoformat(), "pools": "damaged"}):
-        record = job_routing.choose("hard_code", table, load_model_catalog(), snapshot, now=NOW)
-        assert (record["model"], record["reason"]) == (OPUS, "row_order_pace_unknown")
-        assert job_routing.choose("machinery_security_code", table, load_model_catalog(), snapshot, now=NOW)["reason"] == "no_eligible_model"
+        hard = choose("hard_code", snapshot)
+        assert (hard["model"], hard["pool"], hard["reason"]) == (None, None, "no_eligible_model")
+
+
+def test_mechanical_keeps_haiku_in_tier_1_and_falls_back_to_sol_only_when_haiku_is_unavailable():
+    """Defect class (#3584 R1-F3): a larger Codex deficit displaces eligible Haiku on mechanical jobs."""
+    snap = budget(
+        claude_a=pool("claude:a", 0.0, used=50.0, reset_hours=100.0, required_burn_pct_per_hour=0.5, burn_pct_per_hour=0.5),
+        codex_a=pool("codex:a", 0.4, used=10.0, reset_hours=100.0, required_burn_pct_per_hour=0.9, burn_pct_per_hour=0.5),
+    )
+    first = choose("mechanical", snap)
+    assert (first["model"], first["tier"]) == (HAIKU, 1)
+    snap["pools"]["claude:a"]["status"] = "near_cap"
+    snap["pools"]["claude:b"]["status"] = "near_cap"
+    fallback = choose("mechanical", snap)
+    assert (fallback["model"], fallback["tier"]) == (SOL, 2)
+
+
+def test_measured_ok_peer_outranks_too_fast_model_across_reset_horizons():
+    """Defect class (#3584 R1-F4): a too_fast model with a smaller negative hourly deficit beats an ok peer
+    on a shorter reset horizon even though both are within their even lines."""
+    claude_fast = pool("claude:a", -0.01, used=40.0, reset_hours=100.0,
+                       required_burn_pct_per_hour=0.60, burn_pct_per_hour=0.61)
+    gemini_ok = pool("agy:gemini", -0.10, used=80.0, reset_hours=10.0,
+                     required_burn_pct_per_hour=2.00, burn_pct_per_hour=2.10)
+    def near(name):
+        return pool(name, 0.0, status="near_cap")
+    snap = budget(
+        codex_a=near("codex:a"), codex_b=near("codex:b"),
+        claude_a=claude_fast, claude_b=near("claude:b"),
+        agy_gemini=gemini_ok, agy_gemini_b=near("agy:gemini:b"),
+    )
+    pick = choose("everyday_code", snap)
+    assert (pick["model"], pick["pool"]) == (NEON, "agy:gemini")
+    assert pick["candidates"][OPUS]["verdict"] == "too_fast"
+    assert pick["candidates"][NEON]["verdict"] == "ok"
 
 
 def test_review_compares_both_accounts_of_a_seat_and_never_reviews_its_own_family():
@@ -253,9 +289,12 @@ def test_unlabelled_dispatch_maps_metadata_without_using_the_actual_model(mode, 
 
 
 def test_match_uses_canonical_model_and_pool_and_retains_the_original_wire_id():
+    now_iso = datetime.now(UTC).isoformat()
+    snap = budget(claude_a=pool("claude:a", 0.5))
+    snap["generated_at"] = now_iso
     for label in ("a", "b"):
         task = dict(agent="claude", model="opus", claude_account=label, mode="read-only")
-        record = job_routing.shadow(task, "advice", None)
+        record = job_routing.shadow(task, "advice", snap)
         assert record["actual_model"] == "opus" and record["actual_pool"] == f"claude:{label}"
         assert record["model"] == OPUS and record["match"] is (label == "a")
 
