@@ -2174,7 +2174,11 @@ def _validate_branch_sweep(data: Any, file_path: Path) -> None:
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "compression", "task_storage"})
-    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    _check_keys(root, file_path, "", required=keys, allowed=keys | {"retire_refusals", "refused_age_days"})
+    if "retire_refusals" in root:
+        _require_bool(root["retire_refusals"], file_path, "retire_refusals")
+    if "refused_age_days" in root:
+        _require_number(root["refused_age_days"], file_path, "refused_age_days", min_val=1)
     if root["schema_version"] != "task-log-retention.v1":
         _fail(file_path, "schema_version", "expected task-log-retention.v1")
     compression = _require_dict(root["compression"], file_path, "compression")

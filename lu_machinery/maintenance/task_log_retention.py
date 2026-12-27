@@ -36,9 +36,10 @@ from lu_machinery.common.task_log_io import (
 )
 from lu_machinery.common.task_scratch import ContainmentError, _rmdir_held, _rmtree_fd, fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.config_layer import ConfigLayerError, load_config_data
+from lu_machinery.config_layer import ConfigLayerError, load_config, load_config_data
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import store, worker
+from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet import regenerable_output
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
 from lu_machinery.hygiene.batch_state_retention import RETENTION_LIST, load_holds
@@ -82,9 +83,11 @@ _LOCK_BATCH_SIZE = 64
 _MAX_RECORD_BYTES = 32 * 1024 * 1024
 
 
-def compression_settings() -> Mapping[str, Any]:
-    """Live lossless-compression defaults from ``task_log_retention.yaml``."""
-    data: Mapping[str, Any] = load_config_data("task_log_retention.yaml")["compression"]
+def compression_settings(settings: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+    """Use the same validated snapshot as the rest of the sweep when supplied."""
+    if settings is None:
+        settings = load_config_data("task_log_retention.yaml")
+    data: Mapping[str, Any] = settings["compression"]
     return data
 
 
@@ -111,6 +114,8 @@ def _lock_task(parent_fd: int, task_id: str, *, apply: bool, stack: ExitStack) -
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return "task_lock_unknown"
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), os.stat(f"{task_id}.json.lock", dir_fd=parent_fd, follow_symlinks=False)):
+            return "task_lock_unknown"
         locked = True
     except BlockingIOError:
         return "task_lock_busy"
@@ -681,6 +686,53 @@ def _history(
     return None, records, newest
 
 
+def _anonymous_refusal(record: dict) -> bool:
+    # store.record_admission_refusal allocates a fresh ID even for named requests.
+    # Only an explicit null distinguishes an unnamed request from a legacy record.
+    reason = record.get("never_started_reason")
+    return (
+        record.get("schema_version") == 2 and record.get("status") == "failed"
+        and _RUN_NONCE.fullmatch(record["task_id"]) is not None
+        and "requested_task_id" in record and record["requested_task_id"] is None
+        and isinstance(reason, str) and reason in StartRefusal
+        and all(record.get(key) is None for key in (
+            "process_start", "returncode", "usage", "result_file", "result_sha256", "worktree_path",
+            "prompt_file", "review_attempt", "task_inputs", "launch_unit", "launch_cgroup",
+        ))
+    )
+
+
+def _retire(
+    task_id: str, family: list[Entry], parents: list[tuple[str, int, list[str]]], keep: KeepSet,
+    records: dict[tuple[str, str], tuple[dict, str]], newest: datetime | None, floor: float,
+) -> None:
+    """Only retire isolated families, including after a crash between record and lock unlink."""
+    if newest is not None:
+        if len(records) != 1 or newest.timestamp() > floor or _recorded_hold(task_id, records, keep, too_recent=False):
+            return
+        record, _ = next(iter(records.values()))
+        if not _anonymous_refusal(record) or any(entry.kind not in {_LOCK, _RECORD} for entry in family):
+            return
+        # Cover unrecognized sidecars and files published between inventory and lock acquisition.
+        for parent, _, names in parents:
+            for name in names[bisect_left(names, task_id + "."):bisect_left(names, task_id + "/")]:
+                if (parent, name) not in records and (parent, name) != ("", task_id + _LOCK):
+                    return
+    elif any(entry.state == "unknown" for entry in family):
+        return
+    for entry in family:
+        info = entry.info
+        if entry.kind in {_RECORD, _LOCK} and (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+        ):
+            return
+    for entry in family:
+        if entry.kind == _RECORD or (entry.kind == _LOCK and not entry.parent
+                                    and not entry.info.st_size and entry.info.st_mtime < floor):
+            entry.state = "eligible"
+            entry.reason = "refused_start" if records else "orphan_lock"
+
+
 def _recorded_hold(
     task_id: str, records: dict[tuple[str, str], tuple[dict, str]], keep: KeepSet, *, too_recent: bool,
     inputs_only: bool = False,
@@ -696,7 +748,7 @@ def _recorded_hold(
 def _orphan_entry_reason(
     entry: Entry, fds: dict[str, int], task_root: Path, mounts: frozenset[str], cutoff: float,
 ) -> str | None:
-    if entry.task_id is None or entry.kind not in _ORPHAN_SIDECARS:
+    if entry.task_id is None or (entry.kind not in _ORPHAN_SIDECARS and entry.kind != _LOCK):
         return "task_record_missing"
     fd = fds[entry.parent]
     path = task_root / entry.path
@@ -870,22 +922,29 @@ def sweep(
     inputs_cutoff: float | None = None, compress_cutoff: float | None = None,
     compress: bool = False, compress_min_bytes: int | None = None,
     published_roots: regenerable_output.PublishedArtifactRoots | None = None,
+    as_of: float | None = None,
+    settings: Mapping[str, Any] | None = None,
 ) -> SweepResult:
     """Use one plan for preview and apply, checking the complete collision history."""
     if not task_root.is_absolute():
         raise ValueError("task root must be absolute")
+    if settings is None:
+        settings = load_config("task_log_retention.yaml").data
+    now = cutoff + DEFAULT_MIN_AGE_DAYS * 86400 if as_of is None else as_of
+    refusal_floor = now - settings.get("refused_age_days", 1) * 86400
+    retire = not apply or settings.get("retire_refusals", False)
     if record_cutoff is None:
         record_cutoff = cutoff - (DEFAULT_RECORD_AGE_DAYS - DEFAULT_MIN_AGE_DAYS) * 86400
     input_floor = (cutoff + (DEFAULT_MIN_AGE_DAYS - DEFAULT_INPUTS_AGE_DAYS) * 86400
                    if inputs_cutoff is None else inputs_cutoff)
     if compress_cutoff is None or compress_min_bytes is None:
-        comp_cfg = compression_settings()
+        comp_cfg = compression_settings(settings)
         if compress_cutoff is None:
             compress_cutoff = cutoff + (DEFAULT_MIN_AGE_DAYS - comp_cfg["min_age_days"]) * 86400
         if compress_min_bytes is None:
             compress_min_bytes = comp_cfg["min_bytes"]
     compress_floor = compress_cutoff
-    if (not all(map(math.isfinite, (cutoff, record_cutoff, input_floor, compress_floor)))
+    if (not all(map(math.isfinite, (cutoff, record_cutoff, input_floor, compress_floor, refusal_floor)))
             or record_cutoff > cutoff or compress_floor < cutoff):
         raise ValueError(
             "cutoffs must be finite, with the record floor at least the payload floor "
@@ -907,7 +966,7 @@ def sweep(
                 fds[parent] = child
 
         def check_orphan(entry: Entry) -> str | None:
-            floor = input_floor if entry.kind == ".inputs" else cutoff
+            floor = {_LOCK: refusal_floor, ".inputs": input_floor}.get(entry.kind, cutoff)
             return _orphan_entry_reason(entry, fds, task_root, mounts, floor)
 
         def check_orphan_compress(entry: Entry) -> str | None:
@@ -926,7 +985,9 @@ def sweep(
             result.errors = 1
             return result
         ids = sorted(task_id for task_id, entries in families.items()
-                     if any(entry.kind != _LOCK and entry.state == "held" for entry in entries))
+                     if any(entry.state == "held" and (entry.kind != _LOCK or (
+                         retire and not entry.parent and entry.info.st_mtime <= refusal_floor
+                     )) for entry in entries))
         for offset in range(0, len(ids), _LOCK_BATCH_SIZE):
             with ExitStack() as locks:
                 batch = ids[offset:offset + _LOCK_BATCH_SIZE]
@@ -938,6 +999,9 @@ def sweep(
                     result.withheld, result.errors = "task_inventory_changed", result.errors + 1
                     return result
                 parents = [(parent, fd, sorted(os.listdir(fd))) for parent, fd in fds.items() if parent != "logs"]
+                names = parents.copy()
+                if retire and "logs" in fds and any(len(families[tid]) <= 2 for tid in batch):
+                    names.append(("logs", fds["logs"], sorted(os.listdir(fds["logs"]))))
                 for task_id in batch:
                     family = families[task_id]
                     reason = blocked.get(task_id)
@@ -950,6 +1014,7 @@ def sweep(
                     if reason is None:
                         latest_cutoff = max(
                             cutoff,
+                            refusal_floor if retire and len(family) <= 2 else cutoff,
                             input_floor if has_inputs else cutoff,
                             compress_floor if has_raw_logs else cutoff,
                         )
@@ -1021,9 +1086,11 @@ def sweep(
                                 entry.compress_reason = "past_compress_floor"
                             else:
                                 entry.compress_reason = c_hold
+                    if retire and reason is None and (not records or len(family) <= 2):
+                        _retire(task_id, family, names, keep, records, newest, refusal_floor)
                     if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.
-                        family.sort(key=lambda e: (e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
+                        family.sort(key=lambda e: (e.kind == _LOCK, e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
                         deleted, unlinked = _apply_family(family, records, fds, check_orphan=None if records else check_orphan)
                         result.deleted += deleted
                         result.unlinked += unlinked
@@ -1146,11 +1213,14 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         if entry.compress_eligible:
             compressible_entries += 1
             compressible_allocated += entry.allocated
+    retirement = Counter(entry.reason for entry in result.entries if entry.state == "eligible")
     print(
         f"task-retention mode={'apply' if apply else 'report'} "
         f"status={'withheld' if result.withheld != 'none' else 'partial' if result.errors else 'complete'} "
         f"policy={_POLICY} scanned={len(result.entries)} allocated_bytes={sum(allocated.values())} "
         f"eligible_entries={counts['eligible'] if result.withheld == 'none' else 'unknown'} "
+        f"refused_entries={retirement['refused_start'] if result.withheld == 'none' else 'unknown'} "
+        f"orphan_locks={retirement['orphan_lock'] if result.withheld == 'none' else 'unknown'} "
         f"eligible_allocated_bytes={allocated['eligible'] if result.withheld == 'none' else 'unknown'} "
         f"compressible_entries={compressible_entries if result.withheld == 'none' else 'unknown'} "
         f"compressible_allocated_bytes={compressible_allocated if result.withheld == 'none' else 'unknown'} "
@@ -1206,7 +1276,8 @@ def main(argv: list[str] | None = None) -> int:
     as_of = datetime.now(UTC)
     started = time.monotonic()
     try:
-        comp_cfg = compression_settings()
+        settings = load_config("task_log_retention.yaml").data
+        comp_cfg = compression_settings(settings)
     except ConfigLayerError:
         _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
         return 1
@@ -1246,6 +1317,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = sweep(
             tasks_dir(),
+            as_of=as_of.timestamp(),
+            settings=settings,
             cutoff=as_of.timestamp() - args.min_age_days * 86400,
             record_cutoff=as_of.timestamp() - args.record_age_days * 86400,
             inputs_cutoff=as_of.timestamp() - args.inputs_age_days * 86400,
@@ -1260,12 +1333,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             fd = os.open(args.receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                settings = {
+                receipt_settings = {
                     "policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
+                    "refused_age_days": settings.get("refused_age_days", 1),
+                    "retire_refusals": settings.get("retire_refusals", False),
                     "inputs_days": args.inputs_age_days, "compress_days": compress_age_days,
                     "compress_min_bytes": compress_min_bytes, "compress_logs": compress, "apply": apply,
                 }
-                json.dump(_receipt(result, as_of, args.code_sha, settings), stream, sort_keys=True)
+                json.dump(_receipt(result, as_of, args.code_sha, receipt_settings), stream, sort_keys=True)
                 stream.write("\n")
         except OSError:
             result.errors += 1

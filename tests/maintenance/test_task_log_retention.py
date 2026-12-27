@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -512,6 +514,106 @@ def test_inputs_age_setting_and_strict_boundary(
         tasks, cutoff=(now - timedelta(days=7)).timestamp(), inputs_cutoff=finished.timestamp(), apply=False,
     )
     assert next(entry.reason for entry in result.entries if entry.name == inputs.name) == "task_too_recent"
+
+
+def test_refusal_expires_only_without_a_requested_name_or_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: anonymous refusals accumulate or named, recent, referenced or launched runs expire early."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    paths = {}
+    for label in ("expired", "named", "fresh", "referenced", "result", "log", "artifacts", "launched", "fresh_lock"):
+        when = now - timedelta(hours=12 if label == "fresh" else 25)
+        monkeypatch.setattr(store, "now", when.isoformat)
+        before = set(tasks.glob("*.json"))
+        store.record_admission_refusal("caller" if label == "named" else None, "agy", {}, StartRefusal.CAPACITY)
+        path, = set(tasks.glob("*.json")) - before
+        paths[label] = path
+        if label != "fresh_lock":
+            os.utime(path.with_suffix(".json.lock"), (when.timestamp(),) * 2)
+    (logs / f"{paths['log'].stem}.stderr.log").touch()
+    paths["result"].with_suffix(".result").touch()
+    paths["artifacts"].with_suffix(".artifacts").mkdir()
+    launched = paths["launched"]
+    launched.write_text(json.dumps(dict(json.loads(launched.read_text()), pid=101)))
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {paths["referenced"].stem})
+    _seed_stats(tasks)
+    assert task_log_retention.main([]) == 0
+    assert _summary(capsys)["refused_entries"] == "3"
+    assert all(path.exists() for path in paths.values())
+    assert task_log_retention.main(["--apply"]) == 0
+    assert _summary(capsys)["deleted_entries"] == "0"
+    config = tmp_path / "overrides"
+    config.mkdir()
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    override = config / "task_log_retention.yaml"
+    override.write_text("retire_refusals: true\nrefused_age_days: 2\n")
+    assert task_log_retention.main(["--apply"]) == 0
+    assert _summary(capsys)["deleted_entries"] == "0"
+    override.write_text("refused_age_days: 0\n")
+    assert task_log_retention.main(["--apply"]) == 1
+    assert _summary(capsys)["withheld_source"] == "settings"
+    override.write_text("retire_refusals: true\n")
+    assert task_log_retention.main(["--apply"]) == 0
+    for label, path in paths.items():
+        assert path.exists() == (label not in {"expired", "fresh_lock"})
+        assert path.with_suffix(".json.lock").exists() == (label != "expired")
+
+
+def test_orphan_lock_expires_only_after_other_process_releases_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: an idle orphan lock leaks or a fresh or held inode is unlinked."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+
+    tasks, _, _, _, _, old = _setup_store(tmp_path, monkeypatch)
+    config = tmp_path / "overrides"
+    config.mkdir()
+    (config / "task_log_retention.yaml").write_text("retire_refusals: true\n")
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    idle = _write_log(tasks, "idle.json.lock", 0, mtime=old)
+    (tasks / "idle.prompt").touch()
+    busy = _write_log(tasks, "busy.json.lock", 0, mtime=old)
+    fresh = tasks / "fresh.json.lock"
+    fresh.touch()
+    script = """import fcntl, sys
+with open(sys.argv[1], "rb") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+    with subprocess.Popen([sys.executable, "-c", script, str(busy)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as child:
+        assert child.stdout is not None and child.stdout.readline() == b"locked\n"
+        assert task_log_retention.main([]) == 0
+        assert _summary(capsys)["orphan_locks"] == "1"
+        assert idle.exists()
+        assert task_log_retention.main(["--apply"]) == 0
+        assert not idle.exists() and busy.exists() and fresh.exists()
+    assert task_log_retention.main(["--apply"]) == 0
+    assert not busy.exists() and fresh.exists()
+
+
+def test_waiting_writer_rechecks_retired_lock_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a writer with a pre-opened descriptor enters on a retired inode."""
+    import fcntl
+
+    record = tmp_path / "run.json"
+    lock = record.with_suffix(".json.lock")
+    acquire = fcntl.flock
+
+    def retire_before_acquire(fd: int, operation: int) -> None:
+        if operation == fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), lock.stat()):
+            monkeypatch.setattr(fcntl, "flock", acquire)
+            lock.unlink()
+        acquire(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", retire_before_acquire)
+    with task_state_lock(record), lock.open("rb") as contender, pytest.raises(BlockingIOError):
+        acquire(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_orphan_expiry_uses_tree_age_and_keeps_stable_lock(

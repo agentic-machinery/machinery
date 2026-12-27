@@ -1285,31 +1285,39 @@ def relocated_result_file(record_path: Path, result_file: str | None) -> str | N
 def task_state_lock(path: Path) -> Iterator[None]:
     """Use a stable adjacent lock file; locking the replaced JSON inode is unsafe.
 
-    Lock files (<task>.json.lock) are permanent stable anchors: deleting or moving
-    a lock file while a writer holds or waits on its descriptor breaks mutual exclusion
-    by letting subsequent callers open a new, distinct inode (#8659).
+    Retention can retire an idle lock after open but before flock. A waiter must
+    acquire the current inode before touching the record (#8659, #3198).
 
     The lock is reentrant within one thread: dispatcher settlement holds it while
     worktree removal preserves artifacts into the same record, and a second flock on
     a new descriptor would wait on its own holder forever. Other threads still wait.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path.with_suffix(path.suffix + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    lock = path.with_suffix(path.suffix + ".lock")
     held = _HELD_TASK_LOCKS.__dict__.setdefault("inodes", set())
-    status = os.fstat(descriptor)
-    key = (status.st_dev, status.st_ino)
-    if key in held:
-        os.close(descriptor)
-        yield
-        return
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        held.add(key)
-        yield
-    finally:
-        held.discard(key)
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
+    while True:
+        descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            status = os.fstat(descriptor)
+            key = (status.st_dev, status.st_ino)
+            if key in held:
+                yield
+                return
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                if not os.path.samestat(status, lock.stat()):
+                    continue
+            except FileNotFoundError:
+                continue
+            held.add(key)
+            try:
+                yield
+                return
+            finally:
+                held.remove(key)
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
 
 
 class NonFiniteRecordValue(ValueError):
