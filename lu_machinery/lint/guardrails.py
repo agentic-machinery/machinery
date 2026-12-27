@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 RULES = {
+    "settlement-scan": "a per-task lookup loads all task records. Apply a store filter or a proven run cutoff.",
+    "catalog-rescan": "per-row catalog checks repeat file stats. Read the batch pin before checking the stat key.",
     "branch-reading": "a branch or language hint alone triggers review. Keep routing hints out of review flags.",
     "release-liveness": "a dead owner can block new starts. Record owner_identity and release on proven death.",
     "scratch-retention": "a name prefix cannot prove a socket or FIFO exists. Check the entry mode with stat.",
@@ -81,18 +83,62 @@ def _unfenced_refusals(node: ast.FunctionDef) -> Iterator[int]:
             yield stmt.lineno
 
 
+def _unbounded_task_queries(node: ast.FunctionDef) -> Iterator[int]:
+    """A per-task reader must narrow the store query before building a list."""
+    params = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+    queries = []
+    per_task = False
+    for part in ast.walk(node):
+        if (isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
+                and isinstance(part.func.value, ast.Name) and part.func.value.id == "store"
+                and part.func.attr == "list_tasks" and not part.args
+                and all(kw.arg in {"strict", "include_archive"} for kw in part.keywords)):
+            queries.append(part.lineno)
+        if isinstance(part, ast.Subscript):
+            owner, key = part.value, part.slice
+        elif (isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
+              and part.func.attr == "get" and part.args):
+            owner, key = part.func.value, part.args[0]
+        else:
+            continue
+        if (isinstance(owner, ast.Name) and owner.id in params
+                and isinstance(key, ast.Constant) and key.value == "task_id"):
+            per_task = True
+    if per_task:
+        yield from queries
+
+
+def _catalog_rescans(node: ast.FunctionDef) -> Iterator[int]:
+    """Hot cache accessors should check the batch pin before touching disk."""
+    if node.name not in {"__call__", "current_epoch"}:
+        return
+    for stmt in node.body:
+        if isinstance(stmt, ast.Assign) and _call_name(stmt.value) == "_pinned":
+            return
+        if isinstance(stmt, ast.Assign) and _call_name(stmt.value) == "_model_catalog_stat_key":
+            yield stmt.lineno
+
+
 def scan(source: str) -> Iterator[tuple[int, str]]:
     """Yield the line and rule of each finding without executing the input."""
     roots = "_ROOT_DERIVED" in source
     endpoints = "startswith" in source and ("S_ISSOCK" in source or "S_ISFIFO" in source)
     reviews = "check_branch_author_families" in source
     holds = "RELEASE_HOLD_SCHEMA" in source or "RELEASE_HOLD_ACTIVE" in source
-    if not (roots or endpoints or reviews or holds):
+    tasks = "list_tasks" in source and "task_id" in source
+    catalog = "_model_catalog_stat_key" in source
+    if not (roots or endpoints or reviews or holds or tasks or catalog):
         return
     tree = ast.parse(source)
     markers = {target.id for node in tree.body if isinstance(node, ast.Assign) and _marker(node.value)
                for target in node.targets if isinstance(target, ast.Name)}
     for node in ast.walk(tree):
+        if tasks and isinstance(node, ast.FunctionDef):
+            for line in _unbounded_task_queries(node):
+                yield line, "settlement-scan"
+        if catalog and isinstance(node, ast.FunctionDef):
+            for line in _catalog_rescans(node):
+                yield line, "catalog-rescan"
         if reviews and isinstance(node, ast.If) and _routing_is_review(node):
             yield node.lineno, "branch-reading"
         if holds and isinstance(node, ast.Dict) and _missing_identity(node):
