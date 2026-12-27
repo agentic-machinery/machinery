@@ -178,6 +178,85 @@ def test_backward_checks_run_once_and_publication_never_starts(timer):
     assert runner.estimate(["publish"], [run]) == {"seconds": None, "weekly_points": None}
 
 
+def meter(start, finish, *, pool="example", begin="10:00", end="10:10"):
+    return {"pool": pool, "start": {"remaining_pct": start, "at": f"2026-12-26T{begin}:00Z"},
+            "finish": {"remaining_pct": finish, "at": f"2026-12-26T{end}:00Z"}}
+
+
+def part(name, seconds, allowance, step="teacher_read"):
+    return {"step": step, "part": name, "state": "done", "duration_s": seconds, "allowance": allowance}
+
+
+def test_parts_that_ran_together_count_their_time_and_allowance_once():
+    """Defect class: a meter that several parts share is counted once for each of them, or only the last part is."""
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", 420, meter(49, 48, begin="10:01", end="10:08")),
+                        part("4", 420, meter(50, 47, begin="10:01", end="10:10")), part("3", 60, meter(90, 89, pool="other"))]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": 600, "weekly_points": {"example": 3, "other": 1}}
+
+
+@pytest.mark.parametrize("later", [(40, 38), (95, 93)], ids=["others worked in between", "reset in between"])
+def test_what_others_used_between_two_parts_does_not_count(later):
+    """Defect class: a part that was read again after a repair, hours later, and everything in between counts for the page."""
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", 420, meter(*later, begin="15:00", end="15:10"))]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": 600, "weekly_points": {"example": 5}}
+
+
+@pytest.mark.parametrize("second", [
+    meter(95, 40, begin="10:05", end="10:30"), meter(46, 47, begin="10:20", end="10:30"), {}, None,
+    {"pool": "example", "start": {"remaining_pct": 47}, "finish": "unknown"},
+    {"pool": "example", "start": {"remaining_pct": 47}, "finish": {"remaining_pct": 46}},
+], ids=["reset between the parts", "reset in the part", "no meter", "null", "no last reading", "no time of the reading"])
+def test_one_part_without_a_usable_meter_makes_the_allowance_unknown(second):
+    """Defect class: a missing or impossible figure that counts as zero, or breaks the whole preview off."""
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", 420, second)]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": 600, "weekly_points": None}
+
+
+def test_one_part_without_a_time_makes_the_time_unknown():
+    """Defect class: a duration that is only that of the parts which have one."""
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("2", None, meter(47, 46, begin="10:10", end="10:20"))]}
+    assert runner.estimate(["teacher_read"], [run]) == {"seconds": None, "weekly_points": {"example": 4}}
+
+
+@pytest.mark.parametrize("state, seconds, points", [("done", 220, 5), ("running", 930, 11), ("stopped", 930, 11)])
+def test_only_the_last_complete_run_of_a_step_is_counted(state, seconds, points):
+    """Defect class: a run with a part that still runs or failed hides the last whole one, so parts and pools are missing."""
+    before = {"attempts": [part("1", 600, meter(50, 40)), part("2", 900, meter(50, 40)), part(None, 30, meter(40, 39), "final_read")]}
+    latest = {"attempts": [part("1", 100, meter(30, 29)), {**part("2", 190, meter(29, 26, begin="10:10", end="10:20")), "state": state}]}
+    assert runner.estimate(["teacher_read", "final_read"], [before, latest]) == {"seconds": seconds, "weekly_points": {"example": points}}
+    latest["attempts"] += [part("2", 190, meter(29, 26, begin="10:10", end="10:20")), {**part("2", 1, None), "state": "stopped"}]
+    assert runner.estimate(["teacher_read"], [before, latest])["seconds"] == 190
+
+
+def test_the_preview_names_the_steps_that_really_start_and_where_the_run_stops(timer):
+    """Defect class: the page promises steps that the run never starts, or hides where it stops."""
+    page = timer.pages[PAGE]
+    timer.order()
+    timer.tick()
+    while timer.runs()[-1]["state"] != "stopped":
+        timer.finish()
+        timer.tick()
+    page["steps"][0]["requestable"] = False
+    told = runner.preview(page, timer.batch, timer.runs())
+    assert told["redo"]["source_check"] == {
+        "steps": [key for _, key in timer.starts], "stops_at": "publish", "reason": timer.runs()[-1]["reason"],
+        "seconds": 32, "weekly_points": {"example": 4}}
+    assert page["steps"][0]["id"] not in told["redo"]
+    assert told["repair"]["stops_at"] == timer.runs()[-1]["steps"][0]
+
+
+def test_the_preview_of_a_step_whose_earlier_step_lacks_proof_promises_nothing(timer):
+    """Defect class: steps and their price shown for a button after which the run stops at once."""
+    page = timer.pages[PAGE]
+    page["steps"][0].update(status="outdated", proof=None)
+    told = runner.preview(page, timer.batch, [])["redo"]["source_check"]
+    timer.order()
+    timer.tick()
+    assert not timer.starts and (told["steps"], told["stops_at"], told["reason"]) == ([], "source_check", timer.runs()[-1]["reason"])
+    page["steps"][0]["requestable"] = True
+    assert runner.preview(page, timer.batch, [])["redo"]["language_check"]["steps"][:2] == ["language_check", "source_check"]
+
+
 def test_two_presses_and_crash_after_admission_do_not_duplicate_a_task(timer, monkeypatch):
     timer.order()
     timer.order()
