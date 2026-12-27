@@ -225,7 +225,20 @@ run directory. The task record says where the files are, under `placement.artifa
 | --- | --- |
 | `promoted` | The files are on main. After a successful read-only run they are directly in `<task-id>.artifacts/`. After any other run they are in the directory that `path` names, `<task-id>.artifacts/placed-<run nonce>/`. |
 | `none` | The worker left no file. |
-| `kept` | The copy was incomplete, and `error` says why. The peer keeps the whole run directory as `trash/<run>` in its state root, and `claude-cto` gets one message. |
+| `kept` | The copy was incomplete at settlement. The peer retains the files under `trash/<run>` and main notifies `claude-cto`. See the placement record for the latest copy outcome. |
+
+Before retention, the peer checks the final launch's recovery export even for successful and
+read-only runs. The peer drops the checkout only with a clean recovery manifest or a verified
+bundle covering all unfinished work. Unbundled files keep the checkout. The identity, seal and
+outputs stay until main confirms the copy.
+
+Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
+It survives removal of the charge without occupying a worker slot. Reconcile retries after
+`retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
+a digest mismatch keeps the original. Main retries a lost release reply after recording success.
+The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
+notifies the active hygiene owner once per run older than a day, waiting for an active owner
+if necessary. It never expires results.
 
 Artifacts allow 2,048 regular single-link files and 1,024 directories, with depth 32 and
 the same 512 MiB import budget. Staged inputs still allow 128 files and 256 directories.
@@ -248,8 +261,9 @@ copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run 
 
 ### Recover retained artifacts after upgrading
 
-Only an operator with access to the retained files can recover them. Hands `get` answers
-`released` for a retained run. Do not retry `release`, move the run or edit the record.
+For older runs without a retry record or retained tombstone, Hands `get` answers `released`.
+Only an operator with access to those files can recover them. Do not manually retry `release`,
+move the run or edit the record.
 Use the upgraded peer's bound Python as the file owner. Set `TRASH` to the retention directory,
 `RUNS` to a private file with one authorized `run-hash launch-number` pair per line from the
 placement records, and `BATCH` to a new private destination outside the runs. Keep diagnostics

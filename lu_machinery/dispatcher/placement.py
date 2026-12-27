@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import math
@@ -1973,9 +1974,13 @@ class PlacementRun:
         assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
 
+    def _retained(self, record: Mapping[str, Any]) -> bool:
+        charge = ChargeIndex(self.path.parent)._path(record["server"], record["task_id"], record["nonce"])
+        return charge.with_suffix(".kept").is_file() and not charge.exists()
+
     def collect_artifacts(self) -> dict[str, Any]:
         """Copy the worker's artifact files off the quiet server before its run directory goes, however the run
-        ended (#3362), and record the outcome once.
+        ended (#3362). Only an uncharged, journalled retention retries a failed copy.
 
         ``promoted``: every file is on main under the digest the server listed. ``none``: there was no file.
         ``kept``: the copy failed, so the server must keep the run directory. An unanswered call, or a launch that
@@ -1986,7 +1991,7 @@ class PlacementRun:
         with task_state_lock(staged):
             record = self.read()
             outcome: dict[str, Any] | None = record.get("artifacts")
-            if outcome is None:
+            if outcome is None or (outcome["state"] == "kept" and self._retained(record)):
                 n = record.get("current_launch")
                 try:
                     outcome = {"state": "none"} if n is None else self._collect(record, n, staged)
@@ -2000,26 +2005,28 @@ class PlacementRun:
             return outcome
 
     def collect_recovery(self) -> dict[str, Any]:
-        """Copy uncommitted/committed work of a non-done placed write run before the peer removes it (#3492).
+        """Recover unsuccessful writes and check any checkout before trimming a retained run.
 
         Always checks the peer's ``recovery-manifest`` once per non-done write run (even if ``_retain_recovery_bundle``
         already linked a commits-only bundle from ``out/commits``), upgrading the bundle when unfinished files exist.
         Returns ``{"state": "promoted", ...}`` when every changed non-ignored file is safely on main,
-        ``{"state": "none"}`` when nothing needed recovery (or for read-only / done runs), or
+        ``{"state": "none"}`` when nothing needed recovery, or
         ``{"state": "kept", "error": ..., "server": ..., "run": ...}`` when recovery failed, exceeded bounds,
         or had unbundled files (private/secret/nested/hidden) so the peer keeps ``trash/<h>``.
         """
         staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".recover")
         with task_state_lock(staged):
             record = self.read()
-            if record.get("mode") != "workspace-write" or record.get("status") == "done":
+            retrying = self._retained(record)
+            if not retrying and (record.get("mode") != "workspace-write" or (
+                    record.get("status") == "done" and record.get("artifacts", {}).get("state") != "kept")):
                 return {"state": "none"}
             existing = record.get("recovery_bundle")
             retained = existing if isinstance(existing, dict) and existing.get("path") else {}
-            if isinstance(existing, dict) and existing.get("error"):
+            if isinstance(existing, dict) and existing.get("error") and not retrying:
                 return {**retained, "state": "kept", "error": existing["error"],
                         "server": record["server"], "run": record["h"]}
-            if record.get("recovery_checked"):
+            if record.get("recovery_checked") and not (retrying and existing and existing.get("error")):
                 if isinstance(existing, dict) and existing.get("state") in ("promoted", "kept", "none"):
                     return existing
                 return {"state": "none"}
@@ -2040,7 +2047,7 @@ class PlacementRun:
                 record["recovery_checked"] = True
                 if tree_state is not None:
                     record["recovery_tree"] = tree_state
-                if outcome.get("state") in ("promoted", "kept"):
+                if outcome.get("state") in ("promoted", "kept") or retrying:
                     record["recovery_bundle"] = outcome
             return outcome
 
@@ -2060,6 +2067,8 @@ class PlacementRun:
                                 staged=staged, settled=True)
         except PlacementImportRefused as exc:
             reason = exc.code.rpartition(":")[2]
+            if self._retained(record) or record.get("artifacts", {}).get("state") == "kept":
+                raise
             if reason == "get_released":
                 return {"state": "none"}, None
             if reason == "get_not_listed":
@@ -2167,6 +2176,8 @@ class PlacementRun:
                                 staged=staged, settled=True)
         except PlacementImportRefused as exc:
             reason = exc.code.rpartition(":")[2]
+            if record.get("artifacts", {}).get("state") == "kept":
+                raise  # a missing retained manifest never proves an empty run
             if reason in {"get_not_listed", "get_released"}:  # the launch left no file, or never existed there
                 return {"state": "none"}
             if reason == "get_not_collected":
@@ -2197,18 +2208,22 @@ class PlacementRun:
         self._link_artifacts(tree, staged, paths, files)
         task = self.result_root / f"{record['task_id']}.json"
         with _record_artifact_directory(task, create=True) as target:
+            compare = self._retained(record)
             try:
                 os.rename(tree, name, dst_dir_fd=target)
             except OSError as exc:
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
                     raise
+                compare = True
+            if compare:
                 # A collector may have died after rename. Verify the tree we keep, not just the new staging copy.
+                shutil.rmtree(staged)  # drop staging links before the single-link check
                 installed = _staged_files(task.with_suffix(".artifacts") / name, total, artifacts=True)
                 if installed.keys() != set(paths) or any(
                     len(installed[path]) != entry["size"] or _sha256(installed[path]) != entry["sha256"]
                     for path, entry in zip(paths, entries, strict=True)
                 ):
-                    raise PlacementError("placement_artifact_tree_changed") from exc
+                    raise PlacementError("placement_artifact_tree_changed")
             os.fsync(target)
         outcome["path"] = f"{task.with_suffix('.artifacts').name}/{name}"
         return outcome
@@ -2871,6 +2886,80 @@ def _quiesce(hands: Hands, h: str) -> bool:
     return all(state.quiet for state in reply.launches.values())
 
 
+def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
+    """Journal before the rename. A lost reply leaves the charge, so only retain can repeat."""
+    server, task, nonce = charge.server, charge.task_id, charge.nonce
+    path = index._path(server, task, nonce).with_suffix(".kept")
+    with task_state_lock(path):
+        if not index.lookup(server, task, nonce):
+            return
+        if not path.exists():
+            record = _read_json(PlacementRun.record_path(index.durable_root, task, nonce))
+            reason = record.get("artifacts", {}).get("error") or record.get("recovery_bundle", {}).get("error")
+            settings = PlacementConfiguration.load().settings
+            delay = settings.retry_interval_s
+            now = time.time()
+            _write_json(path, dict(task=task, nonce=nonce, h=charge.h, reason=reason, since=now,
+                                   launch=record["current_launch"], artifacts=record["artifacts"]["state"],
+                                   due=now + delay, delay=delay, budget=settings.import_seconds), root=index.durable_root)
+    hands.release(charge.h, keep=True)
+    _measure_kept(index, hands, path, charge.h)
+
+
+def _measure_kept(index: ChargeIndex, hands: Hands, path: Path, h: str) -> None:
+    with suppress(HandsRefused, HandsReplyLost, HandsUnreachable, FileNotFoundError):
+        size = hands.get(h, 1, "kept-size", 0, 32, timeout=_read_json(path)["budget"])
+        if size.isdigit() and len(size) < 32:
+            with task_state_lock(path):
+                _write_json(path, {**_read_json(path), "bytes": int(size)}, root=index.durable_root)
+
+
+def _recovery_saved(tasks: Path, task: str, nonce: str, bundle: dict[str, Any] | None) -> bool:
+    if bundle is None or bundle.get("state") == "none":
+        return True
+    if bundle.get("state") != "promoted":
+        return False
+    with _record_artifact_directory(tasks / f"{task}.json", create=False) as target:
+        fd = safe_open_below(target, f"placed-{nonce}.bundle", os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            return bool(os.fstat(fd).st_size == bundle["size"]
+                        and hashlib.file_digest(stream, "sha256").hexdigest() == bundle["sha256"])
+
+
+def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bool]) -> None:
+    for path in (index.root / hands.server).glob("*.kept"):
+        try:
+            with task_state_lock(path):
+                row = _read_json(path)
+                task, nonce, h = row["task"], row["nonce"], row["h"]
+                if (time.time() < row["due"] or index.lookup(hands.server, task, nonce)
+                        or path != index._path(hands.server, task, nonce).with_suffix(".kept")
+                        or h != run_hash(task, nonce)):
+                    continue
+                delay = min(row["delay"] * 2, row["budget"])
+                _write_json(path, dict(row, due=time.time() + delay, delay=delay), root=index.durable_root)
+            if "bytes" not in row:
+                _measure_kept(index, hands, path, h)
+            sidecar = PlacementRun.record_path(index.durable_root, task, nonce)
+            record = _read_json(sidecar)
+            if ((record["server"], record["task_id"], record["nonce"], record["h"]) != (hands.server, task, nonce, h)
+                    or not row["launch"] or record["current_launch"] != row["launch"] or not record.get("artifacts")):
+                continue
+            if not collect(Charge(hands.server, task, nonce, h, 0, "")):
+                continue
+            # The ordinary collector treats a missing sidecar as never started. Require positive proof here.
+            proof = _read_json(sidecar)
+            expected = "none" if row["artifacts"] == "none" else "promoted"
+            if (proof["artifacts"]["state"] != expected or not proof.get("recovery_checked")
+                    or not _recovery_saved(index.durable_root.parent, task, nonce, proof.get("recovery_bundle"))):
+                continue
+            hands.release(h)
+            with task_state_lock(path):
+                _unlink_durable(path)
+        except (HandsRefused, HandsReplyLost, HandsUnreachable, OSError, ValueError, KeyError, TypeError):
+            continue  # never let a failed retry block ordinary charge reconciliation
+
+
 def _reconcile_charge(
     index: ChargeIndex,
     hands: Hands,
@@ -2897,7 +2986,11 @@ def _reconcile_charge(
         inventory = _inventory(hands).get(charge.h)
         if inventory is not None and not inventory.empty and not _quiesce(hands, charge.h):
             return "kept"
-        hands.release(charge.h, keep=not collect(charge))
+        pending = index._path(charge.server, charge.task_id, charge.nonce).with_suffix(".kept")
+        if not pending.exists() and collect(charge):
+            hands.release(charge.h)
+        else:
+            _retain(index, hands, charge)
         released = charge.h not in _inventory(hands)
     except HandsReplyLost:
         return "incomplete"  # the next cycle asks again; "gone" counts as released
@@ -2947,6 +3040,7 @@ def reconcile(
         complete = True
         pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
+            _retry_kept(index, hands, collect)
             for charge in scanned:
                 outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
                                             collect)

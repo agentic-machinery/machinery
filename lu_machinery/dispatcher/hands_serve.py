@@ -899,12 +899,32 @@ class Host:
 
     def get(self, h: str, n: int, name: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
         with self.locked():
-            if self._tombstoned(h) or not self.run_dir(h).is_dir():
-                raise Refusal("released")
+            kept = self.root / "trash" / h
+            released = self._tombstoned(h) or not self.run_dir(h).is_dir()
             launch = self.launch_dir(h, n)
+            if released:
+                if not kept.is_dir() or (_read_doc(self.tombstone(h)) or {}).get("kept") is not True:
+                    raise Refusal("released")
+                identity = _read_doc(kept / "run.json") or {}
+                task, nonce = identity.get("task_id"), identity.get("nonce")
+                if not isinstance(task, str) or not isinstance(nonce, str) or placement_base.run_hash(task, nonce) != h:
+                    raise Refusal("identity_mismatch")
+                if name == "kept-size":
+                    from lu_machinery.dispatcher import scratch
+
+                    census = scratch._StorageCensus(scratch.task_scratch.mount_points())
+                    census.measure(kept, "artifacts", expect_dir=True)
+                    if census.incomplete:
+                        raise Refusal("size_unknown")
+                    size = str(census.totals()["total_bytes"]).encode()
+                    data = size[offset:offset + min(limit, self.settings.chunk_bytes)]
+                    return {"len": len(data)}, data
+                if not re.fullmatch(r"artifact-(manifest|[0-9]+)|recovery-(manifest|bundle)", name):
+                    raise Refusal("released")
+                launch = kept / "launches" / str(n)
             if not launch.is_dir():
                 raise Refusal("not_listed")
-            if self._launch_busy(h, n):
+            if not released and self._launch_busy(h, n):
                 raise Refusal("not_collected")
             seal_path = launch / "seal"
             if name == "seal":
@@ -940,7 +960,7 @@ class Host:
 
         exported, staged = launch / "artifacts", launch / "artifacts.partial"
         if not _synced(exported):
-            identity = _read_doc(self.run_dir(h) / "run.json") or {}
+            identity = _read_doc(launch.parents[1] / "run.json") or {}
             task_id, nonce = identity.get("task_id"), identity.get("nonce")
             if (not isinstance(task_id, str) or not placement_base._ID.fullmatch(task_id)
                     or not isinstance(nonce, str) or placement_base.run_hash(task_id, nonce) != h):
@@ -975,7 +995,7 @@ class Host:
 
         exported, staged = launch / "recovery", launch / "recovery.partial"
         if not _synced(exported):
-            checkout = self.run_dir(h) / "checkout"
+            checkout = launch.parents[1] / "checkout"
             audit_before = launch / "audit-before"
             task_record = launch / "out" / ".task" / "task.json"
             if not os.path.lexists(audit_before) and not os.path.lexists(task_record):
@@ -1056,20 +1076,37 @@ class Host:
         sees a half-deleted run, whatever a crash interrupts. The answer covers this run only: no git call (``prepare``
         prunes the checkouts git still lists) and no other run's state. An interrupted release leaves its own
         ``trash/<h>``, which main's next release of the same run deletes; ``list`` expires tombstones.
-        With ``keep`` (main could not copy the run's artifact files) the run stays in ``trash/<h>`` for a person.
+        With ``keep`` only a checkout covered by the final launch's durable recovery export may go.
         """
         with self.locked():
             run = self.run_dir(h)
             if run.is_dir():
-                for n in self.launches(h):
+                launches_before_release = self.launches(h)
+                for n in launches_before_release:
                     if self._launch_busy(h, n):
                         raise Refusal("not_collected")
-            placement_base._write_json(self.tombstone(h), {"released": True}, root=self.root)
+                if keep and launches_before_release:
+                    # Read-only settlement does not fetch recovery. A failed export keeps the checkout.
+                    with suppress(Refusal, OSError):
+                        self._exported_recovery(h, self.launch_dir(h, launches_before_release[-1]))
+            placement_base._write_json(self.tombstone(h), {"released": True, "kept": keep}, root=self.root)
             trash = self.root / "trash" / h
             if run.is_dir():
                 _remove_durable(trash)  # this run's own leftover from an interrupted release: the target is free
                 self._move_durable(run, trash)
-            if not keep:
+            if keep and (trash / "checkout").is_dir():
+                launches = trash / "launches"
+                last = max((int(n) for n in _names(launches) if n.isdigit()), default=0)
+                recovery = launches / str(last) / "recovery"
+                meta = _read_doc(recovery / "recovery-manifest") or {}
+                if meta.get("unbundled_count") == 0 and (recovery.parent / "audit-before").is_file():
+                    saved = meta.get("dirty") is False and meta.get("has_commits") is False
+                    if meta.get("bundle") and (not meta.get("dirty") or meta.get("has_unfinished")):
+                        with os.fdopen(_open_regular(recovery, "recovery-bundle"), "rb") as bundle:
+                            saved = _fd_digest(bundle.fileno()) == meta["bundle"]
+                    if saved:
+                        _remove_durable(trash / "checkout")
+            elif not keep:
                 _remove_durable(trash)
             for area in (run.parent, trash.parent):
                 if area.is_dir():
