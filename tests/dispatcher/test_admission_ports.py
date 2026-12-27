@@ -855,9 +855,9 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
     deficits = {label: candidate["deficit_pct_per_hour"] for label, candidate in record["candidates"].items()}
     assert deficits["a"] < 0 < deficits["b"]
     assert budget["pools"]["claude:b"]["extra_workers"] >= 1 and budget["pools"]["claude:a"]["extra_workers"] == 0
-    # The week is used within 84 hours of its start: the target is 36 hours away, not the reset.
+    # Without deplete_within_hours, the target is the weekly reset (120 hours after now).
     target = datetime.fromisoformat(budget["pools"]["claude:b"]["target_at"].replace("Z", "+00:00"))
-    assert target == now + timedelta(hours=36)
+    assert target == now + timedelta(hours=120)
 
     pinned = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-6",
                                             "--prompt", "x", "--claude-account", "a", "--account-reason", "owner order"])

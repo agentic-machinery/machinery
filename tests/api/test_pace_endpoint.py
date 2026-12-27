@@ -726,6 +726,7 @@ def test_pace_view_and_routing_budget_use_the_same_configured_deadline(
         monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(plan_file))
 
     config = subscriptions.read_pace_config()
+    config["subscription_pools"]["claude:a"]["deplete_within_hours"] = 84
     snap = subscriptions.subscriptions_snapshot(now=_NOW)
     budget = subscriptions.pool_statuses(snap, config=config, now=_NOW, readings=even_use())["claude:a"]
     pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snap, config=config, pool_states={"claude:a": budget})
@@ -2301,7 +2302,9 @@ def test_cross_page_parity_under_84h_claude_target_held_5h_and_free_resets(monke
         ],
     }
     monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: False)
-    config = subscriptions.read_pace_config()  # shipped pool_pace.yaml with deplete_within_hours: 84 for Claude
+    config = subscriptions.read_pace_config()
+    config["subscription_pools"]["claude:a"]["deplete_within_hours"] = 84
+    config["subscription_pools"]["claude:b"]["deplete_within_hours"] = 84
     states = subscriptions.pool_statuses(subs_snap, plans={}, config=config, now=now, readings=readings)
     in_flight = {"claude:a": 1, "claude:b": 0, "codex:a": 2}
     pace = state_router.build_pace_snapshot(
