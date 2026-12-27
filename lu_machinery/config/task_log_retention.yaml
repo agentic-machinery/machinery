@@ -1,6 +1,9 @@
-# Lossless compression and live task storage limit defaults (#3169, #3198).
+# Compression, refused starts and live task storage defaults (#3169, #3198).
 # Scheduled compression stays off by default (LU_TASK_LOG_COMPRESS=0) until all consumers are deployed.
 schema_version: task-log-retention.v1
+# Preview only until every host has the inode recheck and older writers have exited (#3198).
+retire_refusals: false
+refused_age_days: 1
 compression:
   min_age_days: 1
   min_bytes: 4096

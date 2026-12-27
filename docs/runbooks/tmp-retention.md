@@ -803,6 +803,27 @@ The command counts every entry in `logs`. It expires regular files named
 and `<task-id>.<run-nonce>.sources.jsonl` once the task family is past its
 seven-day payload floor (`--min-age-days`, minimum 7) and unheld.
 
+#### Refused starts and idle locks (#3198)
+
+The report previews the rollout. `refused_entries` counts records and locks
+for unnamed refusals. `orphan_locks` counts idle locks with no record in
+either store. Both counts are included in `eligible_entries`. The setting
+`refused_age_days` in `task_log_retention.yaml` defaults to one day from
+`finished_at` for records and from modification time for locks.
+
+The dispatcher generates a random ID even for named requests. Early expiry
+requires an explicit null `requested_task_id`, a typed pre-start refusal,
+proof of settlement and a model-stats row. A named request, a missing field,
+other runs, sidecars or an open reference keep the usual rules. The sweep
+checks the locked history, removes the record first and keeps fresh, busy,
+nonempty or linked locks. A later pass can finish an interrupted unlink.
+
+Keep `retire_refusals: false` until every host runs the writer that rechecks
+the lock inode after acquiring it and all older writers have exited. A writer
+waiting on a retired inode could otherwise race a writer on its replacement.
+After both checks, the hygiene lead sets `retire_refusals: true` for the
+scheduled sweep. The normal apply switch still controls deletion.
+
 #### Lossless compression of settled logs (#3169)
 
 Settled, unheld raw `<task-id>.stdout.log` and `<task-id>.stderr.log` files
