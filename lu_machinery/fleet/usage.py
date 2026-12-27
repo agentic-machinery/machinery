@@ -585,9 +585,10 @@ def parse_placed_usage(code: int, output: str) -> float:
     """Only a successful, single-number reply can cross the broker or reach the display."""
     if code:
         raise ValueError("relay_usage_unavailable")
-    data = json_depth.loads(output, max_depth=2)
+    data = json_depth.loads(output, max_depth=2)  # not-a-parameter: the reply is one flat JSON object
     if (not isinstance(data, dict) or set(data) != {"remaining_pct"}
-            or type(data["remaining_pct"]) not in (int, float) or not 0 <= data["remaining_pct"] <= 100):
+            or type(data["remaining_pct"]) not in (int, float)
+            or not 0 <= data["remaining_pct"] <= 100):  # not-a-parameter: the bounds of a percentage
         raise ValueError("relay_usage_invalid")
     return float(data["remaining_pct"])
 
