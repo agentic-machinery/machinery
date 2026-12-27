@@ -273,6 +273,36 @@ def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, c
             assert "I checked" not in repr(history)
 
 
+@pytest.mark.parametrize("fault", ["prompt", "result", "changed", "broken"])
+def test_unrelated_page_runs_cannot_mask_first_answer_failure(site, publish, capsys, fault):
+    """Earlier sound or verdict replies can erase a line-one fault or turn unavailable evidence into a refusal."""
+    root, record, _ = site
+    del record["task"]
+    write(root / RECORD, record)
+    task = root / "tasks/first"
+    if fault in {"prompt", "result"}:
+        task.with_suffix(f".{fault}").unlink()
+    else:
+        reply = '{"must":' if fault == "broken" else record["response"].splitlines()[0].replace("wrong", "wronG")
+        task.with_suffix(".result").write_text(reply)
+        run = json.loads(task.with_suffix(".json").read_text())
+        run["result_sha256"] = sha(reply)
+        write(task.with_suffix(".json"), run)
+        page_history.record_settled(run, root)
+
+    code = proof.main(["--page", PAGE])
+    output = capsys.readouterr().out
+    if fault in {"prompt", "result"}:
+        assert code == 2 and "teacher_read  unknown" in output
+        texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+        assert publish(texts, [PATH])
+        steps = page_history.read(root, PAGE)["publication"]["steps"]
+        assert steps["teacher_read"] == "unknown" and steps.get("teacher_repairs") != "missing"
+    else:
+        assert code == 1 and "teacher_read  missing" in output and "reply line 1" in output
+        assert ("unreadable JSON" if fault == "broken" else sha(reply)) in output
+
+
 def test_two_answers_from_one_run_cannot_supply_a_reread(site):
     """Counting answers instead of runs lets the first reading prove its own reread."""
     root, record, _ = site

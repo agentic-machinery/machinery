@@ -149,8 +149,6 @@ def teacher_reply(result: bytes, expected: list[bytes]) -> tuple[int, str, str |
         if count == len(expected) or raw != expected[count]:
             return count, "", f"reply line {number} ({digest(raw)}) missing or changed in record"
         count += 1
-    if not count:
-        return 0, "", "no JSON answer"
     return count, "\n".join(notes), None
 
 
@@ -318,6 +316,10 @@ class Runs:
                     if count > longest_prefix:
                         reply_fault, longest_prefix = fault, count
                     continue
+                if not count:
+                    # A sound or verdict reply is not evidence of a damaged teacher answer.
+                    reason = "no JSON answer"
+                    continue
                 if text:
                     cleaned = page_history.clean_text(text)[0] if emit.record_visibility(run) == emit.PUBLIC else None
                     note = cleaned or "[withheld]"
@@ -389,7 +391,7 @@ def readings(page, rec, runs, required):
         row = runs.find(step, name, model=rec["model"], fp=version, answer=raw[index:end])
         if not row.run:
             yield row
-            yield Step(page, "teacher_repairs", 1, "unproved readings")
+            yield Step(page, "teacher_repairs", row.code, "unproved readings")
             return
         if size and row.answer_count != size:
             yield Step(page, step, 1, f"no answer for record line {index + row.answer_count + 1}")
