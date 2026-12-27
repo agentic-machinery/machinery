@@ -3092,7 +3092,7 @@ def _listed_tasks(args):
 
     # A spawn or running task can become crashed during observation.
     statuses = (frozenset({args.status}) | store.ACTIVE) if args.status is not None else None
-    cutoff = datetime.now(UTC) - timedelta(hours=24)
+    cutoff = datetime.now(UTC) - timedelta(hours=24)  # not-a-parameter: fixed 24-hour window in list --help
     records = store.iter_tasks(include_archive=args.all, statuses=statuses, list_since=None if args.full else cutoff)
     for record in records:
         if isinstance(record, ListedTask):
