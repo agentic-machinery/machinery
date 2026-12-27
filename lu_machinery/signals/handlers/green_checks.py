@@ -104,9 +104,9 @@ def repair(*, spec: SignalSpec, case: CaseState, reading: SignalReading, operati
                      f"{case.case_ref} {case.subject} remains red since {case.first_observed_at.isoformat()}. "
                      f"Repair limit reached ({outcome.reason_code}). Reconcile custody and take over.",
                      "repair_handoff")
-    if outcome.reason_code == "repair_started" and "run" in reading.detail:
-        return replace(outcome, metadata={**outcome.metadata, "run": reading.detail["run"],
-                                          "attempt": reading.detail["attempt"]})
+    if outcome.reason_code == "repair_started":
+        evidence: dict[str, Any] = {k: reading.detail[k] for k in ("run", "attempt", "workflows") if k in reading.detail}
+        return replace(outcome, metadata={**outcome.metadata, **evidence})
     return outcome
 
 
@@ -123,7 +123,8 @@ def decision(case: CaseState | None, reading: SignalReading, active: set[str],
         return "wait", None
     if case and case.last_acted_at:
         report = diagnosis(case)
-        if report.need in ACTIONS:
+        newer = _new_failure(reading)
+        if report.need in ACTIONS and not newer:
             return ("wait" if "person_needed" in sent else "person_needed"), report.need
         if _assigned(case):
             if case.owner in active:
@@ -131,7 +132,12 @@ def decision(case: CaseState | None, reading: SignalReading, active: set[str],
                         and reading.observed_at - case.first_observed_at >= REVERT_AFTER):
                     return "revert_due", case.owner
                 return "wait", None
-            if not _successor_due(case, reading):
+            settlement = _settlement(str(case.owner))
+            if settlement == "unknown":
+                return "wait", None
+            if settlement == "clean" and not newer:
+                if kind in {"main", "pr"} and "repair_handoff" not in sent:
+                    return "handoff", None
                 return "wait", None
     if kind == "pr":
         pr = reading.detail["pr"]
@@ -152,7 +158,7 @@ def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifie
         return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1], message, action)
     if action == "handoff":
         return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1],
-                     f"{case.case_ref} {case.subject} is still red. Repair limit reached. "
+                     f"{case.case_ref} {case.subject} is still red with no active repair. "
                      "Reconcile custody and take over.", "repair_handoff")
     if action in {"author_contacted", "revert_due"} and value:
         return _send(fleet_notifier, case, value, instructions(case, reading), action)
@@ -174,15 +180,18 @@ def _assigned(case: CaseState) -> bool:
     return bool(case.owner and case.owner.startswith(f"green-{case.occurrence_id}"))
 
 
-def _successor_due(case: CaseState, reading: SignalReading) -> bool:
-    record = page_runner._found(batch_state_dir(), str(case.owner))
+def _settlement(owner: str) -> str:
+    record = page_runner._found(batch_state_dir(), owner)
     if not record or "status" not in record or not page_runner._settled(record):
-        return False
-    clean = record["status"] == "done" or (
+        return "unknown"
+    if record["status"] == "done" or (
         record["status"] == "no_deliverable" and record.get("no_deliverable_reason") == "no_commits_no_changes"
-    )
-    if not clean:
-        return True
+    ):
+        return "clean"
+    return "failed"
+
+
+def _new_failure(reading: SignalReading) -> bool:
     if "run" in reading.detail:
         current = (reading.detail["run"], reading.detail["attempt"])
         assigned: tuple[int, int] = reading.detail.get("assigned_run", current)
@@ -200,7 +209,7 @@ def task_name(case: CaseState) -> str:
 
 
 def ready(readings: list[SignalReading], previous: list[CaseState],
-          attempts: int | None = None, claims: dict[tuple[str, str], str] | None = None) -> list[SignalReading]:
+          attempts: int | None = None, claims: dict[tuple[str, str], tuple[str, dict[str, list[int]]]] | None = None) -> list[SignalReading]:
     """Reserve places in the order the loop processes cases. Waiting does not consume an attempt."""
     if not any(r.status == ReadingStatus.BREACHED for r in readings):
         return readings
@@ -226,9 +235,23 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
             continue
         kind, repo, *_ = reading.subject.split(":")
         head = (repo, str(reading.evidence_ref))
-        if kind in {"nightly", "publication"} and (head in red_main or (claims or {}).get(head) in active):
-            result.append(replace(reading, actionable=False))
-            continue
+        if kind in {"nightly", "publication"}:
+            covered = head in red_main
+            claim = (claims or {}).get(head)
+            if claim:
+                owner, workflows = claim
+                try:
+                    settlement = "unknown" if owner in active else _settlement(owner)
+                except _UNAVAILABLE:
+                    settlement = "unknown"
+                if settlement == "unknown":
+                    covered = True
+                elif settlement == "clean":
+                    prior = workflows.get(reading.subject)
+                    covered = prior is not None and [reading.detail["run"], reading.detail["attempt"]] <= prior
+            if covered:
+                result.append(replace(reading, actionable=False))
+                continue
         case = cases.get(reading.subject)
         try:
             action, _ = decision(case, reading, active, attempts)

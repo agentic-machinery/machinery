@@ -812,13 +812,19 @@ The old failed run stays visible until fresh evidence shows recovery.
 
 ### Repair decisions
 
-| Worker state | Same red check | Pending or unreadable | Green | New failed run or attempt |
-| --- | --- | --- | --- | --- |
-| Waiting for room | Assign when admitted | Wait | Resolve | Assign when admitted |
-| Running or queued | Wait | Wait | Resolve | Wait |
-| Settled with a fix or no changes needed | Wait | Wait | Resolve | Assign |
-| Settled unsuccessfully | Assign a successor | Wait | Resolve | Assign a successor |
-| Attempts spent and no live worker | Hand off once | Wait | Resolve | Hand off once |
+| Worker state | Same failed run | Pending or unreadable | Green | New failed run or attempt | Same red branch head | New red branch head |
+| --- | --- | --- | --- | --- | --- | --- |
+| Waiting for room | Assign when admitted | Wait | Resolve | Assign when admitted | Assign when admitted | Assign when admitted |
+| Running or queued | Wait | Wait | Resolve | Wait | Wait | Wait |
+| Settled with a fix or no changes needed | Wait | Wait | Resolve | Assign | Hand off once | Assign |
+| Settled unsuccessfully | Assign | Wait | Resolve | Assign | Assign | Assign |
+| Asked a person and settled | Wait | Wait | Resolve | Assign | Wait | Assign |
+| Attempts spent and no live worker | Hand off once | Wait | Resolve | Hand off once | Hand off once | Hand off once |
+
+A main assignment records the scheduled and publication failures it covers. After
+clean settlement the same failed runs stay covered, even when main moves. A new
+attempt, run or commit gets a fresh decision. A request to a person covers only
+the failure that prompted it.
 
 For scheduled runs and publication, compare the run ID and attempt. For a branch,
 compare the checked commit. A clean no-change result requires the dispatcher's

@@ -157,7 +157,7 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
     previous = [c for c in ledger.reconstruct_cases_from_rows(rows).values() if c.status != "resolved"]
     # A worker can outlive the main case. Bind the assignment to its committed start intent.
     intents: dict[str, str] = {}
-    claims: dict[tuple[str, str], str] = {}
+    claims: dict[tuple[str, str], tuple[str, dict[str, list[int]]]] = {}
     history: dict[str, dict[str, Any]] = {}
     open_ids = {c.case_id: c for c in previous}
     for row in rows:
@@ -169,15 +169,23 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
         meta = row["metadata"] or {}
         started = row["reason_code"] == "repair_started"
         if started and row["subject"].startswith("main:") and key in intents:
-            claims[row["subject"].split(":")[1], intents[key]] = meta["owner"]
+            claims[row["subject"].split(":")[1], intents[key]] = (meta["owner"], meta.get("workflows", {}))
         case = open_ids.get(key)
         if case and meta.get("owner") == case.owner:
             detail = history.setdefault(case.subject, {"sent": set()})
             detail["sent"].add(row["reason_code"])
-            if started and key in intents:
+            if (started or row["reason_code"] == "author_contacted") and key in intents:
                 detail["assigned_head"] = intents[key]
                 if "run" in meta:
                     detail["assigned_run"] = (meta["run"], meta["attempt"])
     readings = scan(now, _collect, (case.subject for case in previous))
     readings = [replace(r, detail={**r.detail, **history.get(r.subject, {})}) for r in readings]
+    for main in readings:
+        if main.subject.startswith("main:") and main.status == ReadingStatus.BREACHED:
+            repo = main.subject.split(":")[1]
+            main.detail["workflows"] = {
+                r.subject: [r.detail["run"], r.detail["attempt"]] for r in readings
+                if r.subject.startswith((f"nightly:{repo}:", f"publication:{repo}:"))
+                and r.status == ReadingStatus.BREACHED and r.evidence_ref == main.evidence_ref and "run" in r.detail
+            }
     return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts, claims)))
