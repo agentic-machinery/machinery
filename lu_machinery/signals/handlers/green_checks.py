@@ -10,12 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import github_client
+from lu_machinery.fleet_comms.bottleneck_alerts import ALERT_CHANNEL
 from lu_machinery.github_check_rollup import actions_run_id, bind_workflow_runs
 from lu_machinery.ops.green_checks import ACTIONS, SIGNAL, diagnosis
 from lu_machinery.orchestration import pr_ownership
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos, resolve_active_fleet_repo
 from lu_machinery.signals.detectors.green_checks import _RED, _UNAVAILABLE
-from lu_machinery.signals.notify import FleetNotifier
+from lu_machinery.signals.detectors.telemetry import DEFAULT_HTTP_TIMEOUT_S
+from lu_machinery.signals.notify import FleetNotifier, resolve_lane_recipient
 from lu_machinery.signals.types import CaseState, HandlerOutcome, ReadingStatus, SignalReading, SignalSpec
 
 MAX_REPAIRS = 3  # not-a-parameter: #3791 concurrent repair limit
@@ -67,7 +69,8 @@ def instructions(case: CaseState, reading: SignalReading) -> str:
 
 
 def _send(fleet: FleetNotifier, case: CaseState, recipient: str, body: str, event: str) -> HandlerOutcome:
-    receipt = fleet.send(channel="cto" if recipient == "claude-cto" else "fleet-comms", recipient=recipient,
+    channel, coordinator = resolve_lane_recipient("cto")
+    receipt = fleet.send(channel=channel if recipient == coordinator else ALERT_CHANNEL, recipient=recipient,
                          body=body, idempotency_key=f"{case.case_id}:{event}:{recipient}",
                          correlation_id=case.case_id)
     if not receipt.ok:
@@ -96,7 +99,7 @@ def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifie
         if report.need in ACTIONS:
             message = (f"{case.subject} is red ({case.case_ref}).\nSince {case.first_observed_at.isoformat()}\n"
                        f"{ACTIONS[report.need]} See the private checks page.")
-            return _send(fleet_notifier, case, "claude-cto", message, "person_needed")
+            return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1], message, "person_needed")
         if kind == "main" and reading.observed_at and reading.observed_at - case.first_observed_at >= REVERT_AFTER:
             return _send(fleet_notifier, case, str(case.owner), instructions(case, reading), "revert_due")
         if kind != "pr" or case.owner == task_name(case):
@@ -179,10 +182,10 @@ def repair_paths(repo: str, reading: SignalReading) -> list[str]:
     root = f"repos/{slug}"
 
     def get(path: str) -> Any:
-        return client.request("GET", f"{root}/{path}", fresh=True, timeout=4).require_fresh()
+        return client.request("GET", f"{root}/{path}", fresh=True).require_fresh()
 
     checks = github_client.counted_collection(client, f"{root}/commits/{head}/check-runs?filter=latest&per_page=100",
-                                              "check_runs", timeout=4)
+                                              "check_runs")
     failed = [c for c in checks if (c.get("conclusion") or "").upper() in _RED and actions_run_id(c, slug)]
     runs: dict[int, dict[str, Any]] = {}
 
@@ -209,7 +212,7 @@ def repair_paths(repo: str, reading: SignalReading) -> list[str]:
         if re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", run["path"], re.ASCII):
             paths.add(run["path"])
         if check["output"]["annotations_count"]:
-            for note in github_client.check_run_annotations(client, slug, check["id"], timeout=4):
+            for note in github_client.check_run_annotations(client, slug, check["id"]):
                 path = note["path"]
                 if (note["annotation_level"] == "failure" and re.fullmatch(r"[a-zA-Z0-9_][\w./-]*", path, re.ASCII)
                         and not any(part.startswith(".") or not part for part in path.split("/"))):
@@ -250,9 +253,9 @@ def launch(case: CaseState, reading: SignalReading) -> HandlerOutcome:
             return HandlerOutcome("refused", "unsupported_branch")
         extra += ["--branch", branch, "--expected-head", str(reading.evidence_ref), "--pr-scope", str(pr["number"])]
     started = time.monotonic()
-    with github_client.time_limit(8):
+    with github_client.time_limit(DEFAULT_HTTP_TIMEOUT_S):
         paths = repair_paths(repo, reading)
-    if time.monotonic() - started > 8:
+    if time.monotonic() - started > DEFAULT_HTTP_TIMEOUT_S:
         return HandlerOutcome("refused", "repair_evidence_timeout")
     if not paths:
         return HandlerOutcome("refused", "no_verified_files")
@@ -265,7 +268,7 @@ def launch(case: CaseState, reading: SignalReading) -> HandlerOutcome:
     with TemporaryDirectory(dir=batch) as temp:
         brief = Path(temp) / "repair.md"
         brief.write_text(text, encoding="utf-8")
-        result = run_command([*args, "--brief", str(brief), "--", *extra], cwd=batch, timeout_s=15)
+        result = run_command([*args, "--brief", str(brief), "--", *extra], cwd=batch)
     if result.returncode == 0:
         return HandlerOutcome("acted", "repair_started", metadata={"owner": task})
     if result.returncode == 3:

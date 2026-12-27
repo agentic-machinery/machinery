@@ -49,7 +49,7 @@ def diagnosis(case: CaseState) -> Diagnosis:
 
 def weekly(cases: Iterable[CaseState], until: datetime, read: Callable[[CaseState], Diagnosis]) -> str:
     """Count overlapping incidents and add only repository time inside the half-open UTC week."""
-    start = until - timedelta(days=7)
+    start = until - timedelta(weeks=1)  # not-a-parameter: one calendar week ending on Monday
     duration = timedelta()
     causes: Counter[str] = Counter()
     count = 0

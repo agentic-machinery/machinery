@@ -10,10 +10,11 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from lu_machinery.common.github_client import GitHubClient
+from lu_machinery.common.github_client import GitHubClient, time_limit
 from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
 from lu_machinery.signals import ledger
 from lu_machinery.signals.detectors.stalls import GraphQL, _graphql
+from lu_machinery.signals.detectors.telemetry import DEFAULT_HTTP_TIMEOUT_S
 from lu_machinery.signals.types import DetectorOutput, ReadingStatus, SignalReading, SignalSpec
 
 # A publication can still be broken after main moves. Follow each workflow independently.
@@ -109,6 +110,7 @@ def workflows(repo: str, kind: str, runs: list[dict[str, Any]]) -> list[SignalRe
     return list(latest.values())
 
 
+@time_limit(DEFAULT_HTTP_TIMEOUT_S)
 def _collect(repo: str) -> list[SignalReading]:
     slug = resolve_active_fleet_repo(repo).active_github
     client = GitHubClient()
@@ -121,7 +123,7 @@ def _collect(repo: str) -> list[SignalReading]:
         ("publication", f"workflows/{name}/runs?branch=main") for name in PUBLICATIONS[repo])]
     for kind, path in sources:
         try:
-            result = client.request("GET", f"repos/{slug}/actions/{path}&per_page=100", fresh=True, timeout=5)
+            result = client.request("GET", f"repos/{slug}/actions/{path}&per_page=100", fresh=True)
             rows.extend(workflows(repo, kind, result.require_fresh()["workflow_runs"]))
         except _UNAVAILABLE:
             rows.append(_unknown(f"{kind}:{repo}"))
