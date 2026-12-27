@@ -1,281 +1,87 @@
 # Move a driver seat to another CLI
 
-Use this procedure for an already-authorized move of one driver stream. Keep
-one accountable driver and preserve the existing shell and tmux session.
-This guide does not authorize a move, a route change, or a lease takeover.
-
-The launcher owns the stream lease lifecycle. The agent must never open,
-claim, renew, release, or recover that lease. A delivery claim below leases a
-message, not the stream. Source: [agents_extensions/shared/rules/core.md:157](../../agents_extensions/shared/rules/core.md#L157).
-The ownership boundaries follow the existing
-[cooperation best practice](../best-practices/agent-cooperation.md#cooperation-surfaces-ownership--do-not-conflate).
-
-The six required elements, in their original order, are:
-
-1. Durable handoff, native quit, and attributed fenced exit (steps 1–2).
-2. Keep the existing shell pane for the successor launcher (step 4).
-3. Verify the successor launcher's dry run (step 3).
-4. Reconcile open orders and their exact authority recipients (step 5).
-5. Use the quoted Grok model-table key as syntax only (step 6).
-6. Stop on failed or unknown prerequisites (step 7).
-
-This is the requirements checklist. Execute the steps below in numerical order:
-the successor dry run must pass before typing any real launcher command.
+Use this guide for an authorized change of CLI on the same stream. Start with
+the approved successor command, expected stream and inbox slot, and the
+predecessor's shell pane. Check the [current work rules](../../agents_extensions/shared/rules/core.md)
+for routing, continuity and lease ownership. The launcher owns the stream
+lease. A delivery fence covers one message.
 
 ## 1. Save the predecessor's durable handoff
 
-Drain the current driver's own authority deliveries. Record applied orders,
-unfinished orders and their message IDs, in-flight workers and armed waits,
-review and CI state, blockers, housekeeping, and the next action in the durable
-lane handoff. Preserve the existing stream and order identities.
-
-Use the current [thread-rollover skill](../../agents_extensions/shared/skills/thread-rollover/SKILL.md)
-for handoff preparation and the required dual-write. Keep session handoff files
-as continuity evidence. Fleet Comms owns durable messages and jobs; legacy
-stores remain read-only. ACP carries ordinary communication, not durable
-orders, lease authority, or formal review. Source:
-[agents_extensions/shared/rules/core.md:158](../../agents_extensions/shared/rules/core.md#L158).
-
-Preserve the current seat's health protocol. Grok and Gemini mint and
-score their canaries only within `thread-rollover`; stop on FAIL-HANDOFF below
-8/10. Claude uses SessionStart/PostCompact and thread-handoff, with
-no model-specific canary lane. Do not run a canary merely to validate this
-guide. Source: [agents_extensions/shared/rules/core.md:126](../../agents_extensions/shared/rules/core.md#L126).
-
-Stop if the handoff is missing, incomplete, or failed, or if the stream's
-ownership or outstanding work cannot be reconciled. Do not quit a seat that
-still owns unrecorded work.
+Drain the driver's own inbox. Follow the [handoff procedure](../../agents_extensions/shared/skills/thread-rollover/SKILL.md)
+for the current seat. Verify the durable lane note before quitting. Record
+what was applied, each unfinished order's original ID, the workers and their
+waits, review and CI state, blockers and the next action. Keep the handoff
+receipts with the stream identity. If the handoff is incomplete, keep the
+seat open until the missing work is recorded.
 
 ## 2. Quit natively and wait for the predecessor's fenced exit
 
-In the predecessor's TUI, enter `/quit`. Grok documents `/quit` as an alias
-for `/exit` in its [native command reference](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/README.md#slash-commands).
-Cursor lists `/quit` as Exit in its
-[CLI reference](https://cursor.com/docs/cli/reference/slash-commands).
-For another CLI, use that CLI's supported native quit command.
-
-Wait for the predecessor's launcher to finish. It stops its watcher and renewal
-and closes its exact exported fenced lease before returning the exit status.
-A close failure changes an otherwise successful provider exit into a failure.
-Source: [scripts/lib/launcher_core.sh:1351](../../scripts/lib/launcher_core.sh#L1351).
-
-Require the predecessor's attributed `DRIVER_SCOPE_EXIT` with `rc=0`, plus
-the existing shell prompt. The following is a synthetic shape, not a captured
-exit from this documentation task:
-
-```text
-DRIVER_SCOPE_EXIT epic=<lane> rc=0 signal=none ts=<UTC-timestamp>
-```
-
-The scope waiter emits the lane, status, signal, and timestamp after waiting
-for its child. Source: [scripts/lib/driver_scope.sh:329](../../scripts/lib/driver_scope.sh#L329).
-Attribute the marker to the predecessor's launcher and exact fenced lease
-using its existing local receipts. The text alone contains no lease ID,
-generation, or fencing token. An old marker or another seat's marker is not
-proof of release.
-
-Stop on a missing or unattributed marker, nonzero status, `DRIVER_SCOPE_REFUSED`,
-`close_failure_reason=`, unknown authority, or an occupied lease. Do not kill
-a process or session, use `--force`, run a lease-close command, or recover a
-remote lease from local PID observations. The launcher owns release; unresolved
-release or expiry needs the existing authorized supervisor flow. Follow the
-[current lease boundary](../../agents_extensions/shared/rules/core.md#unconditional-invariants)
-and the corrected [Grok canary protocol](grok-session-canary.md#lifecycle).
+Use the current CLI's native quit command. Wait for the shell prompt and
+`DRIVER_SCOPE_EXIT` with `rc=0`. Match the exit to the predecessor's launcher
+and exact lease using its receipts. The marker identifies the lane and exit
+status but carries no lease identity. Confirm release through the stream
+authority before continuing.
 
 ## 3. Verify the successor dry run before a real launch
 
-From the repository checkout in an existing shell pane, dry-run the
-already-authorized successor launcher. Do not replace the shell with a launcher
-and do not invoke a real launcher yet. A dry run does not authorize moving
-between streams.
-
-Set `LAUNCHER_DRY_RUN=1` for that launcher and require exit status 0. Verify
-its selected stream, native harness, registered slot, and would-execute
-arguments against the intended route. Rerun the dry run if the lane or
-arguments differ. Stop if the dry run fails or selects the wrong route.
-Inspect current source before using dry-run after a launcher change.
-
-The shared dry-run path skips scope entry, deployment, and rollover import.
-Its lease branch prints and returns before calling the supervisor. Sources:
-[scripts/lib/launcher_core.sh:1581](../../scripts/lib/launcher_core.sh#L1581),
-[scripts/lib/launcher_core.sh:965](../../scripts/lib/launcher_core.sh#L965).
-
-A successful dry run proves local argument construction, not authentication,
-provider health, quota, model runtime compatibility, or a lease claim. Unknown
-health remains unknown and current routing gates still apply.
+Check the approved driver launcher's `--help`. In the same shell, prefix the
+approved command with `LAUNCHER_DRY_RUN=1` for this invocation only. Require
+exit status zero. Compare the reported stream, harness, slot and proposed
+arguments with the authorized move. A dry run previews the route without
+claiming a lease. Check health and authorization separately.
 
 ## 4. Type the real launcher into the existing shell pane
 
-Only after the durable handoff, attributed fenced exit, and a successful dry
-run, type the already-authorized launcher command at the existing shell prompt.
-Use the exact lane and arguments that passed the intended route's dry run.
-
-Run the command as a foreground shell command. Never use `exec`,
-`tmux respawn-pane`, or a launcher as the pane's initial command. Keep the
-shell as the pane process so it remains when the launcher exits. The driver
-waiter preserves the terminal, stdin, and process group and returns its child's
-status. Source: [scripts/lib/driver_scope.sh:283](../../scripts/lib/driver_scope.sh#L283).
-
-Let the launcher acquire the successor's lease and supply its own session
-identity. Do not copy the predecessor's `SESSION_STREAM_*` envelope or use
-another session's transcript. Stop on launch, hydration, fencing, or health
-failure. Do not start a second supervisor or retry an ambiguous launch.
+Run the same command without the dry-run prefix, in the foreground. Keep the
+shell alive for the next handoff. Let the launcher establish the new session
+and lease. Use only its identity and transcript. Stop if startup or handoff
+loading fails.
 
 ## 5. Restore open orders to the new authority inbox slot
 
-On successor startup, read the durable lane handoff before acting. Confirm the
-launcher-provided slot against the registered slots and selector mapping.
-The current examples map to `grok-infra` and `cursor-devops`; arbitrary
-`grok-<lane>` or `cursor-<lane>` strings are not registration. Sources:
-[scripts/lib/handoff_identity.sh:493](../../scripts/lib/handoff_identity.sh#L493),
-[scripts/lib/handoff_identity.sh:503](../../scripts/lib/handoff_identity.sh#L503),
-[scripts/config/area_assignments.yaml:21](../../scripts/config/area_assignments.yaml#L21),
-[scripts/config/area_assignments.yaml:37](../../scripts/config/area_assignments.yaml#L37).
-Publication admits explicit recipients through `_admit_recipients`; it normalizes
-whitespace and applies bridge admission. It does not certify an arbitrary name
-as a registered driver slot. Verify registration separately as above. Sources:
-[`_admit_recipients`](../../lu_machinery/fleet_comms/authority.py#L175),
-[`publish_message`](../../lu_machinery/fleet_comms/authority.py#L882).
+Read the lane note first. Match the launcher's registered slot to the dry run
+and confirm the new holder. The authorized sender checks each unfinished
+order against its recorded outcome before sending it again.
 
-Have the authorized sender reconcile unfinished orders against their durable
-outcomes before any re-publication. Preserve each original kind, body, reference,
-correlation ID, reply reference, and remaining acceptance criteria in the handoff
-and delivery record. Do not repeat completed side effects or rewrite an order as
-a new kind. Use a fresh idempotency key for each new delivery; reuse that key
-only for the identical publication. This task publishes no orders.
-
-For an ordinary message, this authorized-sender template uses `cto`, a channel
-named by the existing supervisor publication path. Verify that the channel already exists;
-do not create a channel to make this example work. Source:
-[scripts/lib/session_supervisor.sh:332](../../scripts/lib/session_supervisor.sh#L332).
-Replace every placeholder and use the project interpreter prescribed for the
-seat. In a dispatch worktree, use the primary interpreter, not a worktree `.venv`.
+Use the bound project interpreter for the current command syntax and
+delivery examples.
 
 ```bash
-"$PROJECT_PYTHON" -I -m lu_machinery.fleet_comms channel publish cto - \
-  --sender "<authorized-sender>" --recipient "<new-registered-slot>" \
-  --kind "<original-non-supervisory-kind>" \
-  --conversation-id "<original-conversation-id>" \
-  --correlation-id "<original-correlation-id>" \
-  --in-reply-to "<original-reply-message-id>" \
-  --deadline-at "<original-deadline-at>" \
-  --idempotency-key "<fresh-delivery-key>" \
-  < "<private-order-body-file>"
+"$LU_PYTHON" -I -m lu_machinery.fleet_comms channel publish --help
+"$LU_PYTHON" -I -m lu_machinery.fleet_comms deliveries --help
 ```
 
-Omit an optional reference or deadline flag only if that field was absent originally.
-Use the unchanged original body from the private body file. Preserve the original
-order reference and remaining criteria in durable continuity records even when
-the body only refers to them. Record the original message ID alongside the new
-message and delivery IDs. An `--in-reply-to` parent must exist in the same
-authority store; stop on a missing parent instead of dropping the reference.
-Source: [reply reference validation](../../lu_machinery/fleet_comms/authority.py#L2465).
+For ordinary orders, publish to the exact new slot on the original channel.
+Preserve the kind, body, references, conversation, correlation and deadline.
+Use a fresh idempotency key for each new delivery. If the receipt is lost,
+retry only the identical publication with that key. Confirm the receipt and
+record the returned message and delivery IDs beside the original ID and
+remaining criteria before acknowledging the source.
 
-`channel publish` passes the explicit recipient, original kind, conversation,
-correlation, reply reference, and idempotency key to
-`AuthorityService.publish_message`, which creates the message and deliveries
-in one transaction. Sources: [`cmd_channel_publish`](../../lu_machinery/fleet_comms/cli.py#L959),
-[`publish_message`](../../lu_machinery/fleet_comms/authority.py#L882).
+Follow the [supervisory procedure](session-supervisor.md#supervisory-event-integration)
+for wake or restart requests. Keep their original recipient and generation.
+Leave consumption to the supervisor. Stop if the supported path would drop
+a reference.
 
-For `supervisory-request`, retain the canonical supervisory path instead of
-using the ordinary-message template. The existing
-[supervisory integration](session-supervisor.md#supervisory-event-integration)
-uses `AuthorityService.enqueue_supervisory_request(sender=..., recipient=...,
-body=..., correlation_id=..., idempotency_key=..., deadline_at=...)`. Preserve the
-original body, correlation ID, and optional deadline and use a fresh delivery key. Its recipient remains
-`supervisor:epic:<number>`, not the new driver inbox slot. Source:
-[`enqueue_supervisory_request`](../../lu_machinery/fleet_comms/authority.py#L928).
-The supervisor accepts only the existing bounded `supervisory-wake.v1` wake/restart contract;
-do not convert arbitrary driver orders to wake/restart events. Reconcile the
-body's predecessor generation with the existing supervisor lifecycle. A stale
-event does not authorize a new restart or a changed body. The helper has no
-`in_reply_to` parameter; if an original request has an unsupported reference,
-stop and retain it for the sender rather than dropping that reference.
-
-The successor claims ordinary messages only from its own new slot with its own
-worker identity:
-
-```bash
-"$PROJECT_PYTHON" -I -m lu_machinery.fleet_comms deliveries claim \
-  --recipient "<new-registered-slot>" --worker-id "<successor-worker-id>"
-```
-
-With nothing to claim, the command exits 0 and prints
-`{"delivery": null, "content_included": false}`. Check the output for `delivery_id`
-before the next step; exit 0 alone does not mean a delivery was claimed.
-
-Read the original body with the delivery ID and fence token returned by the claim.
-
-```bash
-"$PROJECT_PYTHON" -I -m lu_machinery.fleet_comms deliveries read "<delivery-id>" \
-  --worker-id "<successor-worker-id>" --fence-token "<returned-fence-token>"
-```
-
-Reconcile prior effects and remaining criteria, apply only the
-remaining authorized work, record its verified outcome, and acknowledge the
-exact claimed delivery with that worker identity and its returned fence token:
-
-```bash
-"$PROJECT_PYTHON" -I -m lu_machinery.fleet_comms deliveries ack "<delivery-id>" \
-  --worker-id "<successor-worker-id>" --fence-token "<returned-fence-token>"
-```
-
-For a `supervisory-request` only, the existing supervisor claims its canonical
-recipient and reads the original body. It records generation-bound consumption
-before any authorized effect, reconciles the outcome, then acknowledges with
-the same worker identity and current delivery fence. Its supported consumption
-command shape is shown below for reference. The launcher/watcher owns this
-sequence; do not execute supervisory consumption from the agent seat.
-
-```bash
-"$PROJECT_PYTHON" -I -m lu_machinery.fleet_comms deliveries consume "<supervisor-delivery-id>" \
-  --worker-id "<supervisor-worker-id>" --fence-token "<current-delivery-fence>" \
-  --driver-generation "<launcher-driver-generation>"
-```
-
-The ordinary-message ack example above is not a substitute for this supervisory
-sequence. Do not use `consume` for ordinary messages; it refuses them.
-The CLI exposes claim, consume, and ack with explicit identities and fences.
-Sources: [`cmd_deliveries`](../../lu_machinery/fleet_comms/cli.py#L678),
-[`record_supervisory_consumption`](../../lu_machinery/fleet_comms/authority.py#L1655).
-Recipient mismatch, worker mismatch, stale fences, and missing supervisory
-consumption have existing counterexamples in
-[delivery CLI tests](../../tests/fleet_comms/test_delivery_cli.py#L91).
-
-Never claim or acknowledge the old slot's deliveries as the new identity.
-Use the publication and fenced delivery commands above for new-slot orders.
-Stop if the slot, plane, body artifact, current fence, or order outcome
-is unknown. Keep unresolved orders durable with their owner and next action;
-a new prompt or successful launch alone does not prove continuity.
+The successor uses its own launcher worker identity to receive from the new
+slot. Check the returned delivery before acting. An empty inbox needs no
+acknowledgment. For each delivery, check prior effects, apply only the
+remaining authorized work and record the verified outcome. Acknowledge that
+delivery with its returned fence. Follow the
+[delivery rules](../../agents_extensions/shared/rules/fleet-comms-coordination.md)
+for batch handling.
 
 ## 6. Check the Grok model-table syntax
 
-For Grok, recognize the quoted model-table key as TOML syntax:
-
-```toml
-[model."grok-4.7"]
-```
-
-The [official Grok model configuration reference](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/README.md#model-configuration)
-defines the `model.<name>` table. The [TOML key specification](https://toml.io/en/v1.0.0#keys)
-requires quotes to keep a dot inside one key. Thus `model."grok-4.7"` has one
-model key, while bare `model.grok-4.7` creates nested `grok-4` and `7` keys.
-This is syntax evidence only; runtime acceptance by the installed Grok CLI is
-unverified. Do not edit live configuration or authentication to follow this
-guide. Stop if the intended route needs an unapproved configuration change or
-unproven runtime behavior. Verify the intended model against current routing
-before proceeding.
+In a [Grok model table](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/README.md#model-configuration),
+[TOML quoting](https://toml.io/en/v1.0.0#keys) keeps a dotted name in one key.
+`[model."grok-4.7"]` illustrates syntax only. Leave settings untouched.
 
 ## 7. Stop conditions
 
-Stop before a real launch if the handoff or health protocol failed, the
-predecessor's fenced exit is missing or unattributed, the dry run failed,
-the intended route differs, or authority, lease expiry, or health is unknown.
-Keep the shell pane and durable continuity evidence intact. The launcher owns
-fenced lease close; an agent never claims, renews, releases, or recovers it.
-
-Stop on an unregistered successor slot, missing body or reference, stale delivery
-fence, unknown prior effect, or unsupported supervisory body or generation.
-Keep each unresolved order's original identity, remaining criteria, owner, and
-next action in the handoff. Never replace missing proof with a new prompt,
-plain acknowledgment, forced lease operation, or a second supervisor.
+Stop at the first missing or conflicting check. A failed handoff, unknown
+health, unconfirmed release, occupied lease or mismatched preview blocks
+launch. A missing body or reference, unknown prior effect, stale fence or
+unsupported supervisory request blocks delivery. Keep unresolved work in the
+handoff with its owner and next action.
