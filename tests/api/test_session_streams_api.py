@@ -160,7 +160,7 @@ def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
              "holder_harness": "dispatch-turn", "holder_task_id": "turn"}
     legacy = {"stream_id": "epic:2", "state": "active", "expires_at": (now + timedelta(minutes=20)).isoformat(),
               "holder_harness": "native", "holder_agent": "claude"}
-    attention = attention and (policy or state == "missing")  # only a policy makes a report late
+    attention = (attention and (policy or state == "missing")) or (policy and status in (coordinators.RELEASED_TASK_STATUSES - {"dry_run"}))
     roster = {"epic:1": {"name": "Expected", "stream_ids": ["epic:1"], **({"silence_minutes": 60} if policy else {})},
               "epic:2": {"name": "Legacy", "stream_ids": ["epic:2"], "silence_minutes": 60}}
     monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: roster)
@@ -1089,3 +1089,143 @@ def test_open_pr_same_branch_retry_verifies_canonical_run_and_preserves_current_
     finally:
         collector.close()
         state_helpers.cache_invalidate()
+
+
+def test_free_text_report_extracts_labelled_fields_without_guessing_or_leaking(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: free-text reports to claude-cto lose Landed/Needs/Next, guess unlabelled prose, or leak paths."""
+    ctx = fixture_context(tmp_path)
+    plane = tmp_path / "comms"
+    monkeypatch.setattr(coordinators, "_plane_root", lambda _c: plane)
+    read_connection = coordinators._read_connection
+    monkeypatch.setattr(coordinators, "_read_connection", lambda c: read_connection(c, plane_root=plane))
+    now = datetime.now(UTC).replace(microsecond=0)
+    with AuthorityService(root=plane) as service:
+        service.publish_message(
+            sender="turn-a1-lead1", recipients=["claude-cto"], kind="status",
+            body=json.dumps({"schema": "coordinator-report.v1", "landed": "PR #101 merged.", "moving": "Running checks.", "stuck": "", "need": ""}),
+            created_at=(now - timedelta(seconds=60)).isoformat(),
+        )
+        service.publish_message(
+            sender="turn-a1-lead1", recipients=["claude-cto"], kind="report",
+            body="Needs: CTO decision on A1 retry cap.\nNext: Hand over to next A1 lead.\n",
+            created_at=(now - timedelta(seconds=30)).isoformat(),
+        )
+        service.publish_message(
+            sender="turn-a1-lead1", recipients=["claude-cto"], kind="status",
+            body="Just checking in without any labels.",
+            created_at=(now - timedelta(seconds=20)).isoformat(),
+        )
+        service.publish_message(
+            sender="turn-a1-lead1", recipients=["claude-cto"], kind="report",
+            body="Landed: /home/ops/secret leaked path",
+            created_at=(now - timedelta(seconds=10)).isoformat(),
+        )
+    turn = {"task_id": "turn-a1-lead1", "started_at": (now - timedelta(minutes=5)).isoformat()}
+    at, payload = coordinators._last_report(ctx, turn, now)
+    assert at == (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    assert payload == {
+        "landed": "PR #101 merged.", "moving": "Running checks.", "stuck": "",
+        "need": "CTO decision on A1 retry cap.", "next": "Hand over to next A1 lead.",
+    }
+    # Unlabelled prose alone is never guessed as landed or needs.
+    assert coordinators._last_report(ctx, {**turn, "started_at": (now - timedelta(seconds=25)).isoformat()}, now) == (None, None)
+
+
+def test_owners_roster_streamless_areas_attention_and_ledger_without_invention(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: streamless CTO areas, >3h silent/ended-without-successor attention, or area ledgers drop or invent records."""
+    from lu_machinery.session_streams.model import LeaseHolder
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    t_old_start = (now - timedelta(hours=8)).isoformat().replace("+00:00", "Z")
+    t_old_end = (now - timedelta(hours=5)).isoformat().replace("+00:00", "Z")
+    t_curr_start = (now - timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    pub_repo, mach_repo = "learn-ukrainian/learn-ukrainian", "agentic-machinery/machinery"
+    ctx = fixture_context(tmp_path)
+    store = ctx.stores.session_streams_store
+    # Seed a legacy native session on epic:7994 so the ledger combines lease sessions + task records without leaking IDs.
+    holder = LeaseHolder("claude", "claude-cli", "inst-secret", process_id=9911, task_id="legacy-hidden")
+    lease_rec, _ = store.claim_remote_session(
+        stream_id="epic:7994", holder=holder, lineage_id="lin-1", ttl_seconds=900,
+        session_id="sess-secret-7994", lease_id="lease-secret-7994",
+    )
+    store.release_remote_session(lease_rec)
+
+    specs = {
+        "epic:7994": {"name": "A1 lessons", "milestone": "Rebuild A1", "answers_for": "A1 builds", "repository": "public", "stream_ids": ["epic:7994"], "silence_minutes": 180},
+        "epic:5703": {"name": "Disk, Git and GitHub hygiene", "milestone": "Hygiene", "answers_for": "Disk and Git hygiene", "repository": "public", "stream_ids": ["epic:5703"], "silence_minutes": 180},
+        "epic:4431": {"name": "History and lives", "milestone": "BIO", "answers_for": "History and lives", "repository": "public", "stream_ids": ["epic:4431"], "silence_minutes": 180, "configured_owner": "none"},
+        "epic:2836": {"name": "Folk stories", "milestone": "Folk", "answers_for": "Folk stories", "repository": "public", "stream_ids": ["epic:2836"], "silence_minutes": 180, "resting": True},
+        "area:routing": {"name": "Model, account and server routing", "milestone": "Routing", "answers_for": "Model, account and server placement", "repository": "machinery", "ticket_number": 3584, "stream_ids": [], "streamless": True, "configured_owner": "cto", "silence_minutes": 180},
+        "area:regular-prompts": {"name": "Regular prompts", "milestone": "Prompts", "answers_for": "Scheduled prompts", "repository": "machinery", "ticket_number": 3729, "stream_ids": [], "streamless": True, "configured_owner": "cto", "silence_minutes": 180},
+    }
+    prev_a1 = {"task_id": "turn-a1-lead0", "run_nonce": "na0", "orchestrator": {"stream": "epic:7994"}, "status": "done", "agent": "agy", "model": "gemini-4-neon-high", "started_at": t_old_start, "finished_at": t_old_end, "orchestrator_handoff_receipt": {"outcome": "handoff", "successor": "turn-a1-lead1"}, "repository": pub_repo}
+    curr_a1 = {"task_id": "turn-a1-lead1", "run_nonce": "na1", "orchestrator": {"stream": "epic:7994"}, "status": "running", "agent": "codex", "model": "gpt-6.2-sol", "started_at": t_curr_start, "hard_timeout": 21600, "orchestrator_handoff_receipt": {"successor": "turn-a1-lead2"}, "repository": pub_repo, "liveness": "alive"}
+    ended_hyg = {"task_id": "turn-hygiene1", "run_nonce": "nh1", "orchestrator": {"stream": "epic:5703"}, "status": "done", "agent": "codex", "model": "gpt-6.2-sol", "started_at": t_old_start, "finished_at": t_old_end, "repository": pub_repo}
+    prev_a1_pr = {"task_id": "w-a1-old", "run_nonce": "wa0", "status": "done", "mode": "workspace-write", "delivery_pr": f"{pub_repo}#501", "delivery_merge_sha": "a" * 40, "delivery_merged_at": t_old_end, "started_at": t_old_start, "finished_at": t_old_end, "parent_task_id": "turn-a1-lead0", "parent_run_nonce": "na0", "parent_stream": "epic:7994", "repository": pub_repo}
+    route_worker = {"task_id": "cto-neonroute1", "run_nonce": "nr1", "agent": "agy", "model": "gemini-4-neon-high", "mode": "workspace-write", "status": "running", "started_at": t_curr_start, "ticket": f"{mach_repo}#3584", "repository": mach_repo, "liveness": "alive"}
+    route_landed = {"task_id": "cto-neonroute0", "run_nonce": "nr0", "agent": "codex", "model": "gpt-6.2-sol", "mode": "workspace-write", "status": "done", "started_at": t_old_start, "finished_at": t_old_end, "ticket": f"{mach_repo}#3584", "delivery_pr": f"{mach_repo}#3810", "delivery_merge_sha": "b" * 40, "delivery_merged_at": t_old_end, "repository": mach_repo}
+    disk_full = {("turn-a1-lead0", "na0"): prev_a1, ("turn-a1-lead1", "na1"): curr_a1, ("turn-hygiene1", "nh1"): ended_hyg}
+    leases = [
+        {"stream_id": "epic:99", "holder_harness": "native", "holder_agent": "claude", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:7994", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-a1-lead1", "holder_instance_id": "na1", "expires_at": expires, "state": "active"},
+        {"stream_id": "epic:5703", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "turn-hygiene1", "holder_instance_id": "nh1", "expires_at": t_old_end, "state": "released"},
+    ]
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(store, "list_remote_projections", lambda: leases)
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {pub_repo: 1, mach_repo: 1}, "tasks": [], "coordinator_active": [curr_a1, route_worker], "coordinator_incomplete": False, "coordinator_unreadable": 0}, 2.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [prev_a1, curr_a1, ended_hyg, prev_a1_pr, route_worker, route_landed], "incomplete": False, "unreadable": 0}}, 2.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"public": pub_repo, "machinery": mach_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, t, _n: (t_old_end, {"landed": "Shipped A1 batch.", "moving": "Done.", "stuck": "", "need": ""}) if t["task_id"] == "turn-a1-lead0" else (None, None))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: disk_full.get((tid, nonce)))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": [
+        {"lane": "machinery", "since": t_curr_start, "what": "Approve routing rule", "blocks": {"public": [{"repo": "machinery", "number": 3584}]}},
+    ]})
+
+    app = _client(ctx).app
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    rows = {r["id"]: r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+
+    # A1 lessons: silent > 3h (started 4h ago, no report), has until_at from hard_timeout and next successor.
+    a1 = rows["epic:7994"]
+    assert a1["owner_state"] == "silent" and a1["attention"] is True and a1["since_at"] == t_curr_start
+    assert a1["until_at"] == (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    assert a1["next"] == "turn-a1-lead2"
+    # Hygiene: expected area whose turn ended without a successor -> attention=True, ended_without_successor.
+    hyg = rows["epic:5703"]
+    assert hyg["owner_state"] == "ended_without_successor" and hyg["attention"] is True and hyg["attention_reason"] == "ended_without_successor"
+    # History and lives: unowned (not folded as resting). Folk stories: resting (folded).
+    assert rows["epic:4431"]["owner_state"] == "unowned" and rows["epic:4431"]["resting"] is False
+    assert rows["epic:2836"]["owner_state"] == "resting" and rows["epic:2836"]["resting"] is True
+    # Streamless CTO areas: inherit CTO live state, match workers & 24h deliveries by ticket #3584.
+    routing = rows["area:routing"]
+    assert routing["owner_label"] == "CTO" and routing["owner_state"] == "works" and routing["goal"]["ticket"] == f"{mach_repo}#3584"
+    assert len(routing["workers"]) == 1 and routing["workers"][0]["model"] == "gemini-4-neon"
+    assert routing["results_24h"]["merged_prs_count"] == 1
+    assert rows["area:regular-prompts"]["owner_label"] == "CTO" and rows["area:regular-prompts"]["goal"]["ticket"] == f"{mach_repo}#3729"
+
+    # Detail ledger for stream-backed epic:7994 combines task records + non-turn lease sessions without leaking secret IDs.
+    d_a1 = local.get("/api/session-streams/v1/coordinators/epic:7994")
+    assert d_a1.status_code == 200
+    assert not any(secret in d_a1.text for secret in ("sess-secret-7994", "lease-secret-7994", "inst-secret", "na0", "na1"))
+    a1_ledger = d_a1.json()["ledger"]
+    assert a1_ledger["sources"] == {"leases": "ok", "task_records": "ok", "reports": "ok", "tracker": "ok"}
+    prev_entry = next(e for e in a1_ledger["entries"] if e["started_at"] == t_old_start)
+    assert prev_entry["handover"] == "Handoff recorded" and prev_entry["landed_summary"] == "Shipped A1 batch."
+    assert [p["name"] for p in prev_entry["landed"]] == ["PR #501"]
+    assert any(e["source"] == "lease" and e["owner"] == "claude" for e in a1_ledger["entries"])
+
+    # Detail ledger for streamless area:routing exposes ticket tasks + tracker open points, and 403s untrusted callers.
+    d_route = local.get("/api/session-streams/v1/coordinators/area:routing")
+    assert d_route.status_code == 200
+    r_ledger = d_route.json()["ledger"]
+    assert r_ledger["sources"]["leases"] == "not_applicable"
+    assert any(e["ended_at"] == t_old_end and [p["name"] for p in e["landed"]] == ["PR #3810"] for e in r_ledger["entries"])
+    assert [p["summary"] for p in r_ledger["open_points"]] == ["Approve routing rule"]
+    assert TestClient(app).get("/api/session-streams/v1/coordinators/area:routing").status_code == 403
+    # Public list stays strictly 2-field and includes live streamless CTO areas.
+    pub = TestClient(app).get("/api/session-streams/v1/coordinators").json()["coordinators"]
+    assert all(set(r) == {"name", "state"} for r in pub)
+    assert {"name": "Model, account and server routing", "state": "live"} in pub

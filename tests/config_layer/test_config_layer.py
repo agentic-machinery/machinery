@@ -116,6 +116,28 @@ def test_replace_mode_replaces_entire_document_and_validates(tmp_path: Path) -> 
     assert res.sources["repositories.example/repo.review_rounds"] == "override:review_budget_policy.yaml"
 
 
+def test_coordinator_reporting_areas_validate_and_reject_invalid_fields(tmp_path: Path) -> None:
+    """Defect class: malformed streamless area config (bad slug, owner or resting flag) slips past config_layer."""
+    override_dir = _make_override_dir(tmp_path)
+    _write_override(
+        override_dir,
+        "coordinator_reporting.yaml",
+        "areas:\n  - id: sample-area\n    name: Sample area\n    answers_for: Sample scope\n"
+        "    repository: machinery\n    ticket: 3584\n    owner: cto\n    resting: false\n",
+    )
+    loaded = load_config("coordinator_reporting.yaml", override_dir=override_dir)
+    assert loaded.data["areas"][0]["id"] == "sample-area"
+    for bad, field in (
+        ("areas:\n  - id: Bad_Slug\n    name: X\n    answers_for: Y\n    repository: machinery\n    ticket: 1\n", "areas[0].id"),
+        ("areas:\n  - id: x\n    name: X\n    answers_for: Y\n    repository: machinery\n    ticket: 1\n    owner: other\n", "areas[0].owner"),
+        ("streams:\n  - epic: 7994\n    name: X\n    milestone: Y\n    resting: 'yes'\n", "streams[0].resting"),
+    ):
+        _write_override(override_dir, "coordinator_reporting.yaml", bad)
+        with pytest.raises(ConfigOverrideError) as exc_info:
+            load_config("coordinator_reporting.yaml", override_dir=override_dir)
+        assert field in str(exc_info.value)
+
+
 def test_tsv_override_replaces_text_and_rejects_malformed_rows(tmp_path: Path) -> None:
     """Defect class: TSV override silently accepted with malformed columns or ignored."""
     override_dir = _make_override_dir(tmp_path)
@@ -622,7 +644,7 @@ def _operating_readers():
         return chain.cooldown_ttl_s if chain else None
 
     def reporting():
-        roster = {str(n): {"stream_ids": [f"epic:{n}"]} for n in (11254, 7994, 2836)}
+        roster = {str(n): {"stream_ids": [f"epic:{n}"]} for n in (11254, 7994, 5703, 2836, 4431)}
         assert _expected_coordinators(roster)
         return roster["7994"]["name"]
 
