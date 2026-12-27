@@ -334,13 +334,15 @@ primary checkout's Fleet plane. By default, the command creates a managed work
 directory under `task-scratch/` in the configured machinery state root. On
 success, it removes that directory after copying `cut.log` to
 `${XDG_STATE_HOME:-~/.local/state}/lu-release-cut/<version-or-head>-<UTC>.log`.
-This includes successful dry runs and post-release runs. Use `--work` to keep
-the work directory and its outputs; a successful cut still removes its named
-rebuildable scratch entries there. Failed and interrupted default runs keep
-their work directory for diagnosis. Scheduled scratch recovery can remove it
-after it verifies the lease owner has exited and the most recent write is at
-least two hours old, or 30 minutes old under disk pressure. If archiving or
-removal fails, the command reports the work path and returns 1. The command adds
+This includes successful dry runs and post-release runs. With `--work`, success
+keeps the caller's outputs after removing named rebuildable scratch. On failure
+or test-slot deferral, the cut keeps only the log, markers, product test reports
+and receipts in `lu-release-cut/evidence/<invocation>/` under the machinery state
+root, or in `<work>/evidence/` with `--work`. It preserves a caller's existing
+`home` directory. A capacity refusal exits 4 before the build and removes work.
+The [advance runbook](runbooks/release-advance.md) covers capacity checks and
+recovery of old preserved cuts. If archiving or removal fails, the command
+reports the work path and returns 1. The command adds
 022 to the caller's umask for the whole run, so nothing it creates is group- or
 other-writable and Node admission accepts the prefix it provisions. `cut` and
 `post-release` require `--x-agent <agent>/<task-or-seat>`. The value is the

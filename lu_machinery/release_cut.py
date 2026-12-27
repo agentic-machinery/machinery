@@ -74,7 +74,7 @@ _X_AGENT_EXAMPLE = "claude/claude-opus-5-6"
 _CANARY_ALLOWANCE_S = 2400
 # The 3.3 GB failed cut on 27 December still had consumer checks to run. Allow
 # for the clones, wheelhouse, parallel Node copies and disposable consumer venv.
-_CUT_SCRATCH_BYTES = 4 * 2**30
+_CUT_SCRATCH_BYTES = 4 * 2**30  # not-a-parameter: estimated footprint of the cut's fixed build and acceptance steps
 _CUT_TASK_ID = "lu-release-cut"
 # Product affected-test execution timeout is kept strictly separate from test-slot queue wait (#2915).
 PRODUCT_TESTS_EXEC_TIMEOUT_S = 1800
@@ -6657,7 +6657,13 @@ def _discard_caller_work(work: Path, *, keep_home: bool) -> None:
 
 def _run(args: argparse.Namespace) -> int:
     from lu_machinery.common.git_credentials import SelectorError, active_slug
-    from lu_machinery.common.repo_root import MachineryConfigError, primary_root, project_interpreter, state_root
+    from lu_machinery.common.repo_root import (
+        MachineryConfigError,
+        configured_state_root,
+        primary_root,
+        project_interpreter,
+        state_root,
+    )
     from lu_machinery.dispatcher.git import resolve_repo
 
     dry_run = getattr(args, "dry_run", False)
@@ -6701,8 +6707,10 @@ def _run(args: argparse.Namespace) -> int:
         return 1
     with ExitStack() as cleanup:
         try:
-            root = state_root().resolve()
-            if args.command in ("cut", "pre-cut"):
+            root = state_root() if args.work is None else configured_state_root()
+            if root is not None:
+                root = root.resolve()
+            if root is not None and args.command in ("cut", "pre-cut"):
                 _recover_old_cuts(root)
             scratch = None if args.work is not None else task_scratch.allocate(_CUT_TASK_ID, root=root)
         except (MachineryConfigError, OSError, task_scratch.TaskScratchError) as exc:
@@ -6825,6 +6833,9 @@ def _finish_cut(
             print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
         try:
             cut._append_cut_log(f"{status} at {cause}")
+        except OSError as log_exc:
+            print(f"cannot append the final cut log line: {log_exc}", file=sys.stderr)
+        try:
             if scratch is not None:
                 scratch.verify_identity()
                 _archive_managed_failure(work)

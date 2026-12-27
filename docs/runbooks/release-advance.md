@@ -48,7 +48,9 @@ The runner budgets 4 GiB for the cut's clones, build and acceptance checks. A li
 own checkout, image and environment estimate. When home and work share a filesystem the runner
 checks their combined peak against the dispatch refusal threshold. On separate filesystems it
 checks each where the bytes will land. It also checks the canary routes' shared memory and load
-admission before cloning. Preflight checks the candidate's actual route plan before building.
+admission before cloning. The early check reserves for a live canary before the candidate head is
+known, so it can defer a cut that would later reuse verified receipts. Preflight checks the
+candidate's actual route plan before building.
 
 **A preflight refused for a passing reason waits.** If the projected disk use reaches the refusal
 threshold, or dispatch admission defers the canary for load, memory pressure, shared pool capacity

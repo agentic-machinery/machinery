@@ -2130,7 +2130,8 @@ def test_cut_defers_before_cloning_when_only_the_canary_would_fit(monkeypatch, t
     assert not list(task_scratch.task_scratch_namespace(tmp_path / "state").iterdir())
 
 
-def test_failed_cut_keeps_only_evidence_and_removes_its_build(monkeypatch, tmp_path):
+@pytest.mark.parametrize("final_log_full", [False, True])
+def test_failed_cut_keeps_only_evidence_and_removes_its_build(monkeypatch, tmp_path, final_log_full):
     """A failed cut must retain its receipts and log without retaining sealed builds or following links."""
     _host(monkeypatch, tmp_path, Path(sys.executable))
     home = tmp_path / "home"
@@ -2142,6 +2143,12 @@ def test_failed_cut_keeps_only_evidence_and_removes_its_build(monkeypatch, tmp_p
 
     def fail(cut):
         workdirs.append(cut.work)
+        cut._append_cut_log("last completed command")
+        if final_log_full:
+            def no_space(line):
+                raise OSError("disk full")
+
+            monkeypatch.setattr(cut, "_append_cut_log", no_space)
         (cut.work / "markers.log").write_text("marker")
         receipt = cut.work / "github-proof-receipt-7/release-proof-receipt.json"
         receipt.parent.mkdir()
@@ -2161,7 +2168,9 @@ def test_failed_cut_keeps_only_evidence_and_removes_its_build(monkeypatch, tmp_p
     assert not list(home.glob(".lu-release-cut-*"))
     assert failed_work.is_relative_to(state)
     evidence = state / "lu-release-cut/evidence" / failed_work.parent.name
-    assert "fixture failure" in (evidence / "cut.log").read_text()
+    log = (evidence / "cut.log").read_text()
+    assert "last completed command" in log
+    assert ("fixture failure" in log) is not final_log_full
     assert (evidence / "markers.log").read_text() == "marker"
     assert (evidence / "github-proof-receipt-7/release-proof-receipt.json").read_text() == "proof"
     assert {p.name for p in evidence.iterdir()} == {"cut.log", "markers.log", "github-proof-receipt-7"}
@@ -2213,8 +2222,9 @@ def test_next_cut_reclaims_only_old_preserved_cuts_with_dead_owners(monkeypatch,
 
 
 def test_failed_explicit_work_preserves_caller_home_and_never_follows_a_receipt_link(monkeypatch, tmp_path):
-    """Caller-managed cuts can leave huge outputs or follow a receipt link into a different directory."""
+    """A caller-managed cut without managed state must still clean up without following receipt links."""
     _host(monkeypatch, tmp_path, Path(sys.executable))
+    monkeypatch.setattr(repo_root, "configured_state_root", lambda *args, **kwargs: None)
     work = tmp_path / "work"
     (work / "home").mkdir(parents=True)
     sentinel = work / "home/keep"
