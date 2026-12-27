@@ -16,8 +16,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -40,11 +41,16 @@ type Row = dict[str, Any]
 LIST = "cto/page-runner.json"
 MAX_RUNS = 2  # not-a-parameter: #2805 AC-09, one run for a text and one more after a repair
 STARTS = 3  # not-a-parameter: the starter takes one lane at a time, more would only wait for each other
-FINISHED = "Every reading of this text has its answer, no point is open and the last reader approved it"
+FINISHED = "Every reading of this text has its answer, no point is open, the last reader approved it and the records hold it"
 REPAIR = "teacher_repairs"
 FINAL = "final_read"
 TEACHER = "gemini-4-neon"  # not-a-parameter: the one model that the site accepts as its teacher
+RECORDED = "records"
+TEACHERS = "plans/teacher-reads/{}.json"
+SOURCES = "site/src/data/source-checks/{}.json"
+RECORDS = (TEACHERS, SOURCES, "plans/teacher-reads/before-check.json")  # The last one lists the pages that still wait for a reading.
 _PAUSE_S = 20.0  # not-a-parameter: how often other pages are looked at while one is being prepared
+_COPIED = 8  # not-a-parameter: this many words in a row are a passage of the private text, not chance
 _BUILD_S = 600  # not-a-parameter: guard of one build step, a page takes about 20 seconds
 _KINDS = {"bio": "life", "life": "life", "hist": "history", "history": "history"}
 _TEXTS = {"bio": "site/src/data/bio/entries/{}", "hist": "site/src/data/history/lessons/{}"}
@@ -55,7 +61,6 @@ _BESIDE = {
 }
 _BUILDS = {"bio": "src/trail-post/bio/build-fixture.mjs", "hist": "src/trail-post/history/build-fixture.ts"}
 _FAMILIES = {"openai": "gpt", "anthropic": "claude", "google": "gemini"}
-_HARNESS = {"codex": "gpt", "claude": "claude"}  # The others run models of several companies.
 # What a page's pull request may change. The build runs the scripts of its branch, so nothing else is built here.
 _DATA = re.compile(r"(plans|docs|tests|site/(public|page-versions|tests|e2e))/.+|site/src/data/.+\.(json|webp|png|jpg|mp3|ogg)")
 # The reader sees none of these, so a commit that changes nothing else keeps the text.
@@ -63,8 +68,14 @@ _RECORDS = re.compile(r"plans/teacher-reads/.+|site/src/data/(source|language)-c
 _AGENT = re.compile(r"(?m)^X-Agent:[ \t]*([a-z][a-z0-9-]*/[\w.-]+)[ \t]*$")
 _FAULTS = {"wrong", "stronger", "reference", "uncheckable"}  # The words of the site's source check.
 _VERDICTS = {"ok", "none", *_FAULTS}
+# How many companies the site still wants to read the whole text. Without a record it wants two.
+_LACKING = """import {problems, loadPage, loadRecord} from './scripts/source-check.mjs';
+const [page, record] = [loadPage(process.argv[1]), loadRecord(process.argv[1])];
+const said = problems(process.argv[1], page, record).join('\\n');
+console.log(!record || said.includes('two models from different companies must read') ? 2 : said.includes('a model must read the whole page') ? 1 : 0);"""
 _REF = re.compile(r"[A-Za-z0-9][\w./-]*")
 _NAMES = re.compile(r"(?im)^(Authored by|Reviewer model)\b")  # The publication check takes such a line for the reviewer's name.
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"(\s*:)?')  # A string of JSON, with the colon when it names a field.
 _ITEM = re.compile(r"(?m)^(?=- \[[0-9a-f]{8}\] )")
 
 
@@ -96,7 +107,7 @@ def listed(batch: Path) -> dict[str, Row]:
         kind, slug = str(row["page"]).split("/")
         if (kind not in _KINDS or not life.valid_slug(slug) or row.keys() - {"page", "order", "runs", "writers"}
                 or type(row.setdefault("order", False)) is not bool or type(row.setdefault("runs", MAX_RUNS)) is not int
-                or not set(row.setdefault("writers", [])) <= set(_FAMILIES.values())):
+                or not all(canonical_model_id(name) for name in row.setdefault("writers", []))):
             raise ValueError("The page list holds an entry that is not understood")
         pages[f"{_KINDS[kind]}/{slug}"] = row
     return pages
@@ -147,16 +158,16 @@ def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
 def _run(args: Sequence[str | Path], cwd: Path, env: Mapping[str, str]) -> str:
     done = run_command([str(a) for a in args], cwd=cwd, env=env, timeout_s=_BUILD_S)
     if done.returncode:
-        raise BuildError(f"{Path(args[0]).name} {Path(args[1]).name} ended with {done.returncode}", done.stdout + done.stderr)
+        raise BuildError(f"{' '.join(Path(a).name for a in args[:4])} ended with {done.returncode}", done.stdout + done.stderr)
     return done.stdout
 
 
 def _writers(root: Path, page: str, head: str, git: Mapping[str, str]) -> list[str]:
-    """Who changed the text of this page on the branch. Its sources, other pages and merges of main do not count."""
+    """Who changed the text of this page on the branch, the first one first. Sources, other pages and merges of main do not count."""
     kind, slug = page.split("/")
     log = _run(["git", "log", "--no-merges", "--format=%x01%h%n%B", f"origin/main..{head}", "--", _TEXTS[kind].format(slug)], root, git)
-    return sorted({agent for commit in log.split("\x01")[1:]
-                   for agent in _AGENT.findall(commit) or [f"unknown/{commit.split(maxsplit=1)[0]}"]})
+    return list(dict.fromkeys(agent for commit in log.split("\x01")[:0:-1]
+                              for agent in _AGENT.findall(commit) or [f"unknown/{commit.split(maxsplit=1)[0]}"]))
 
 
 def _spans(text: str, headings: Sequence[Sequence[str]]) -> list[list[str]]:
@@ -180,12 +191,9 @@ def _spans(text: str, headings: Sequence[Sequence[str]]) -> list[list[str]]:
     return units
 
 
-def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Path) -> None:
-    """Build the page as it is at this head and write its reading orders to ``out``. The folder appears when complete."""
-    kind, _ = page.split("/")
-    made = out.with_name(out.name + ".new")
-    shutil.rmtree(made, ignore_errors=True)
-    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+@contextmanager
+def built(root: Path, page: str, number: int, head: str) -> Iterator[tuple[Path, Path, dict[str, str]]]:
+    """The files of this head with the page built from them: the checkout, the built site and a bare environment."""
     with tempfile.TemporaryDirectory(prefix="page-work-") as name:
         work = Path(name)
         tree, home, tar = work / "tree", work / "home", work / "tree.tar"
@@ -194,7 +202,6 @@ def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Pat
         git = sanitized_git_env()
         _run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", f"refs/pull/{number}/head"], root, git)
         _run(["git", "archive", f"--output={tar}", head], root, git)
-        agents = _writers(root, page, head, git)
         _run(["tar", "-xf", tar, "-C", tree], work, git)
         site = tree / "site"
         (site / "node_modules").symlink_to(root / "site/node_modules")
@@ -202,28 +209,115 @@ def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Pat
         browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache/ms-playwright")
         env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(work), "LANG": "C.UTF-8",
                "PLAYWRIGHT_BROWSERS_PATH": browsers}
-        dist = _run(["node", _BUILDS[kind]], site, env).split()[-1]
+        dist = _run(["node", _BUILDS[page.split("/")[0]]], site, env).split()[-1]
+        yield tree, Path(dist), env
+
+
+def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Path) -> None:
+    """Build the page as it is at this head and write its reading orders to ``out``. The folder appears when complete."""
+    made = _fresh(out)
+    with built(root, page, number, head) as (tree, dist, env):
+        site, agents = tree / "site", _writers(root, page, head, sanitized_git_env())
         printed = _run([root / ".venv/bin/python", "-m", "scripts.review.teacher_read", "prepare", page, "--parts",
                         "--out-dir", made, "--tutor", tutor, "--dist", dist, "--task", "page"], tree, env)
         manifest = _json(printed[printed.index("{"):])
         order = ["node", "scripts/source-check.mjs", "order", page]
         still_open, whole_text = _run(order, site, env), _run([*order, "--all"], site, env)
-        record = site / "src/data/source-checks" / f"{page}.json"
-        checks = _json(record.read_bytes())["checks"] if record.exists() else []
+        # The site knows best which earlier readings still count for this text.
+        said = _run(["node", "--input-type=module", "-e", _LACKING, page], site, env)
+        checks = (_kept(tree, SOURCES, page) or {}).get("checks", [])
     units = _spans((made / "page.txt").read_text(encoding="utf-8"), [part["headings"] for part in manifest["parts"]])
     parts = [{**part, "part": str(part["index"]), "units": spans} for part, spans in zip(manifest["parts"], units, strict=True)]
     if whole := manifest.get("whole"):
         parts.append({**whole, "part": "all", "units": ["whole"]})
+    sentences = proof.ORDER_SENTENCE.findall(whole_text)
+    now = sha256(" ".join(sentences).encode()).hexdigest()[:8]  # As the site names a text in its record.
     (made / "sentences.md").write_text(whole_text, encoding="utf-8")
     (made / "packet.json").write_text(json.dumps({
         "head": head, "agents": agents, "fingerprint": manifest["fingerprint"], "plan_sha256": manifest["plan_sha256"],
         "tutor_sha256": manifest["tutor_sha256"],
         "parts": [{"part": p["part"], "units": p["units"], "task_id": p["task_id"], "brief": Path(p["brief"]).name,
                    "inputs": [Path(i).name for i in p["inputs"]]} for p in parts],
-        "sentences": proof.ORDER_SENTENCE.findall(whole_text), "open": proof.ORDER_SENTENCE.findall(still_open),
-        "whole": sorted({_family(c["checker"]) for c in checks if c.get("of") and c.get("read") == c["of"]}),
+        "sentences": sentences, "lacking": int(said), "open": proof.ORDER_SENTENCE.findall(still_open),
+        "whole": sorted({_family(c["checker"]) for c in checks if c.get("of") and c.get("read") == c["of"] and c.get("text") == now}),
         "writers": sorted({_family(name) for c in checks for name in c.get("wrote") or [] if name != "person"}),
+        "wrote": sorted({name for c in checks for name in c.get("wrote") or []}),
     }), encoding="utf-8")
+    os.replace(made, out)
+
+
+def _fresh(out: Path) -> Path:
+    """The name beside ``out`` for a folder that is not complete yet."""
+    made = out.with_name(out.name + ".new")
+    shutil.rmtree(made, ignore_errors=True)
+    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return made
+
+
+def _kept(tree: Path, path: str, page: str) -> Row | None:
+    """A record of the page as it stands in this checkout."""
+    file = tree / path.format(page)
+    return _json(file.read_bytes()) if file.exists() else None
+
+
+def make_records(root: Path, page: str, number: int, head: str, tutor: Path, out: Path, said: Row) -> None:
+    """Put the answers of the readers into the two records of the page, with the site's own commands.
+
+    ``said`` holds the comparisons, the readings and what became of each point. A command that finds a fault ends this,
+    and so does a record that the site would still refuse.
+    """
+    made, python = _fresh(out), root / ".venv/bin/python"
+    with built(root, page, number, head) as (tree, dist, env):
+        work, record = tree.parent, ["node", "scripts/source-check.mjs", "record", page]
+        before = {path: (tree / path.format(page)).read_bytes() if (tree / path.format(page)).exists() else None for path in RECORDS}
+        # The comparisons were made on earlier commits, and only the repository has those.
+        git = {**env, "GIT_DIR": _run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], root, sanitized_git_env()).strip()}
+
+        def option(name: str, values: Sequence[Any]) -> list[str]:
+            return [arg for value in values for arg in (name, str(value))]
+
+        def file(name: str, text: str) -> Path:
+            (work / name).write_text(text, encoding="utf-8")
+            return work / name
+
+        for n, one in enumerate(said["comparisons"]):
+            answers = file(f"compared-{n}.jsonl", one["answer"])
+            _run([*record, "--answer", answers, "--checker", one["checker"], "--at", one["head"], *option("--wrote", one["wrote"])],
+                 tree / "site", git)
+        if said["comparisons"] and (sources := _kept(tree, SOURCES, page)):
+            keep = []
+            for number_, (check, one) in enumerate(zip(sources["checks"][::-1], said["comparisons"][::-1], strict=False)):
+                check["date"] = one["day"]  # The command writes today's date. The publication check looks for the run on that day.
+                if [(f["kind"], f["why"]) for f in check["faults"]] != [(f["kind"], f["why"]) for f in one["faults"]]:
+                    raise BuildError("The record lists other faults than the checker named", "")
+                for place, (fault, found) in enumerate(zip(check["faults"], one["faults"], strict=True), 1):
+                    if "settled" not in fault:  # The words still stand, so the record needs the reason that the repair gave.
+                        keep.append(f"{len(sources['checks']) - number_}.{place}={found['proof']}")
+            file(f"tree/{SOURCES.format(page)}", json.dumps(sources, ensure_ascii=False, indent=2) + "\n")
+            # The command writes a record also when something is still open, and says so.
+            verdict = _run([*record, *option("--keep", keep)], tree / "site", git)
+            if verdict.strip() != f"{page}: may be public":
+                raise BuildError("The site still finds something open in the record of the comparisons", verdict)
+
+        teacher, old = said["teacher"], _kept(tree, TEACHERS, page) or {}
+        times = {**old.get("step_timestamps", {}), **teacher["times"]}
+        people = {role: teacher.get(role) or old.get(role) for role in ("writer", "editor", "reviewer")}
+        _run([python, "-m", "scripts.review.teacher_read", "record", page, "--model", TEACHER, "--tutor", tutor, "--dist", dist,
+              "--read-fingerprint", teacher["fingerprint"], "--response-file", file("answers.jsonl", teacher["answers"]),
+              "--must-file", file("must.json", json.dumps(teacher["must"], ensure_ascii=False)), "--could", str(teacher["could"]),
+              "--recorded-at", times["teacher_read"], "--final-read-url", teacher["comment"],
+              *option("--before-fingerprint", teacher["before"]), *option("--before-text", teacher["texts"]),
+              *option("--about-plan", teacher["about_plan"]), *option("--step-ts", [f"{k}={v}" for k, v in sorted(times.items())]),
+              *[arg for role, name in people.items() if name for arg in option(f"--{role}", [name])]], tree, env)
+        made.mkdir()
+        changed: dict[str, Row] = {}
+        for path, was in before.items():
+            now = tree / path.format(page)
+            if now.exists() and now.read_bytes() != was:
+                name = path.format(page).replace("/", "-")
+                shutil.copyfile(now, made / name)
+                changed[name] = {"path": path.format(page), "blob": _run(["git", "hash-object", "--no-filters", now], root, sanitized_git_env()).strip()}
+    (made / "files.json").write_text(json.dumps(changed), encoding="utf-8")
     os.replace(made, out)
 
 
@@ -246,7 +340,21 @@ def _said(row: Row, *keys: str) -> bool:
 
 
 def _ids(row: Row) -> list[str]:
-    return re.split(r"[\s,]+", str(row.get("id")))
+    return re.findall(r"[^\s,]+", str(row.get("id")))
+
+
+def _plain(raw: str) -> str:
+    """An answer as a person reads it in the record: every character stays in its place, only the escapes of JSON are resolved.
+
+    A decoder would drop the first of two equal keys and change the order, and the record holds the answer as it came.
+    """
+    def letters(found: re.Match[str]) -> str:
+        try:
+            return str(_json(f'"{found[0]}"'))
+        except ValueError:
+            return found[0]
+
+    return re.sub(r"(?:\\u[0-9a-fA-F]{4})+|\\.", letters, raw)
 
 
 def repair_order(page: str, pull: Row, points: Sequence[Row], task_id: str) -> tuple[str, list[str]]:
@@ -281,6 +389,34 @@ Owned paths: {', '.join(paths)}. Follow-up cap: 0.
 
 {listed_points}
 """, paths
+
+
+def record_order(page: str, pull: Row, files: Mapping[str, Row], task_id: str) -> str:
+    """The brief of the small task that commits the records. Afterwards the program compares every byte."""
+    places = "\n".join(f"- `$LU_TASKS_DIR/{task_id}.inputs/{name}` to `{file['path']}`, `git hash-object` {file['blob']}"
+                       for name, file in files.items())
+    return f"""Card: {load_fleet_repos()['machinery'].github}#2805
+Delivery: full-stop
+Task-ID: {task_id}
+X-Agent: AGENT/{task_id}
+Page: {page}
+
+# Commit the records of {page}
+
+Pull request #{pull['number']}, branch {pull['ref']}, commit {pull['head']}. A program wrote these files from the answers of the readers. Copy each one to its place, byte for byte:
+
+{places}
+
+1. Is {pull['head']} still the newest commit of the branch? If not, stop and say so.
+2. Copy the files. Do not format, correct or translate them. `git hash-object <place>` must print the number above.
+3. Make one commit with only these files, `docs: record the readings of {page} (#{pull['number']})`, with the X-Agent line, and push it once to the branch. Leave the checks of the repository on.
+
+If a check refuses the commit, stop and give its words. No other change, no other branch, no merge, no review.
+
+Reply with the commit, one line.
+
+Owned paths: {', '.join(file['path'] for file in files.values())}. Follow-up cap: 0.
+"""
 
 
 def final_order(page: str, pull: Row, text: str, lines: Sequence[str], task_id: str) -> str:
@@ -325,8 +461,8 @@ class Work(runner.Runner):
         super().__init__(ctx, tutor=tutor)
         self.get, self.root, self.private = get, root, tutor
         self.folder = self.batch / history.DIR_NAME
-        self.builds: dict[str, Future[None]] = {}
-        self.ended: dict[str, Future[None]] = {}
+        self.builds: dict[str, tuple[Path, Future[None]]] = {}
+        self.ended: dict[str, tuple[Path, Future[None]]] = {}
 
     def run(self) -> None:
         with runner.turn(self.folder / "packets") as alone:  # A second run would build into the same folders.
@@ -340,11 +476,11 @@ class Work(runner.Runner):
                     self._pass(pool)
                 if not self.builds:
                     return
-                wait(self.builds.values(), timeout=_PAUSE_S, return_when=FIRST_COMPLETED)
+                wait([build for _, build in self.builds.values()], timeout=_PAUSE_S, return_when=FIRST_COMPLETED)
 
     def _pass(self, pool: ThreadPoolExecutor) -> None:
         # Taken out here, whatever becomes of the page meanwhile, or the loop above would never wait again.
-        self.ended = {page: self.builds.pop(page) for page, build in list(self.builds.items()) if build.done()}
+        self.ended = {page: self.builds.pop(page) for page, build in list(self.builds.items()) if build[1].done()}
         wanted = listed(self.batch)
         working = runner.working(self.batch)
         if not wanted and not working:
@@ -419,16 +555,23 @@ class Work(runner.Runner):
                 return f"Task {name} still works on this pull request"
         if entry.get("lost", 0) >= runner.MAX_TRIES:
             raise NeedsDecision("The starter left no task twice")
-        packet = self._packet(page, pull, entry, pool)
+        packet = self._packet(page, pull, entry, runs, pool)
         if isinstance(packet, str):
             return packet
-        writers = self._authors(packet["agents"], item["writers"])
+        writers = {_family(model) for model in self._authors(packet["agents"], item["writers"])}
+        if not writers.union(packet["writers"]):  # Every choice below asks who wrote the text.
+            raise NeedsDecision("Neither the branch nor the records say who wrote this page. Name the writers in the list")
         needs = self._needs(packet, entry, writers)
         if not needs and not any(a["state"] == "running" for a in entry["attempts"]):
             needs = self._repairs(pull, entry, writers.union(packet["writers"]))
-            if needs and (other := self._repaired_now(pull)):
-                return f"The repair of {other} on the same branch is still running"
+            if needs and (other := self._writing(pull)):
+                return other
             needs = needs or self._final(pull, packet, entry, writers.union(packet["writers"]))
+            if not needs:
+                made = self._records(page, item, pull, packet, entry, runs, writers.union(packet["writers"]), pool)
+                if isinstance(made, str):
+                    return made
+                needs = made
         entry["steps"] = sorted({need["step"] for need in needs} | {a["step"] for a in entry["attempts"] if a["state"] == "running"})
         for need in needs:
             count = sum((a["step"], a["part"]) == (need["step"], need["part"]) for a in entry["attempts"])
@@ -442,57 +585,65 @@ class Work(runner.Runner):
                 return "Waiting for a page slot"
             self._start(page, item, pull, packet, entry, runs, needs)
         if any(a["state"] == "running" for a in entry["attempts"]):
-            return {REPAIR: "The repair is running", FINAL: "The last reading is running"}.get("".join(entry["steps"]), "Readings are running")
+            return {REPAIR: "The repair is running", FINAL: "The last reading is running", RECORDED: "The records are being committed"}.get("".join(entry["steps"]), "Readings are running")
         return "Waiting for account pace or capacity" if needs else FINISHED
 
-    def _authors(self, agents: Sequence[str], told: Sequence[str]) -> set[str]:
-        """The companies that wrote this text, by the model in the task record. Who is not known may not be passed over."""
-        families = set(told)
-        for agent in agents:
-            harness, name = agent.split("/")
-            task = (runner._task(self.batch, name) if proof.TASK.fullmatch(name) else None) or {}
-            model = next(filter(None, (canonical_model_id(task.get(key)) for key in ("resolved_model", "model"))), None)
-            if model == TEACHER and not told:
-                raise NeedsDecision(f"{name} wrote on this page as Gemini Neon, and the site takes no teacher's reading by an author")
-            try:
-                families.add(_family(str(model)))
-            except (runner.IdentityError, KeyError):
-                if harness in _HARNESS:
-                    families.add(_HARNESS[harness])
-                elif not told:
-                    raise NeedsDecision(f"It is not known which company wrote as {agent}. Name the writers in the list") from None
-        return families
+    def _model(self, name: str) -> str | None:
+        """The exact model of a task, from its record."""
+        task = (runner._task(self.batch, name) if proof.TASK.fullmatch(name) else None) or {}
+        return next(filter(None, (canonical_model_id(task.get(key)) for key in ("resolved_model", "model"))), None)
 
-    def _packet(self, page: str, pull: Row, entry: Row, pool: ThreadPoolExecutor) -> Row | str:
+    def _authors(self, agents: Sequence[str], told: Sequence[str]) -> list[str]:
+        """The models that wrote this text, the first one first. Who is not known may not be passed over."""
+        models = []
+        for agent in agents:
+            model = self._model(agent.split("/")[1])
+            if not told and model is None:
+                raise NeedsDecision(f"It is not known which model wrote as {agent}. Name the writers in the list")
+            if not told and model == TEACHER:
+                raise NeedsDecision(f"{agent} wrote on this page as Gemini Neon, and the site takes no teacher's reading by an author")
+            models += [model] if model else []
+        return list(dict.fromkeys([*models, *told]))
+
+    def _packet(self, page: str, pull: Row, entry: Row, runs: list[Row], pool: ThreadPoolExecutor) -> Row | str:
         folder = self.folder / "packets" / page.replace("/", "-")
-        if page in self.builds:
-            return "Preparing the reading orders"
-        done = self.ended.get(page) if entry.get("head") == pull["head"] else None  # A fault of an older text is over.
-        if fault := done and done.exception():
-            self._fault(page, fault if isinstance(fault, Exception) else RuntimeError())
-            if isinstance(fault, BuildError):  # The reason names the command, its own words stand beside the orders.
-                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                history.replace_file(folder, "last-failure.log", fault.said.encode())
-            tries = entry["failed"]["tries"] if entry.get("failed", {}).get("head") == pull["head"] else 0
-            entry["failed"] = {"head": pull["head"], "tries": tries + 1,
-                               "why": str(fault) if isinstance(fault, BuildError) else type(fault).__name__}
         head = entry.get("head")
-        if head != pull["head"]:
+        if page not in self.builds and head != pull["head"]:
             if head and (folder / head).exists() and not (folder / pull["head"]).exists() and self._same_text(head, pull["head"]):
                 os.symlink(os.path.realpath(folder / head), folder / pull["head"])
             entry["head"] = pull["head"]
         ready = folder / pull["head"]
+        if not self._made(page, entry, runs, ready, lambda: pool.submit(
+                prepare, self.root, runner._public(page), pull["number"], pull["head"], self.private, ready)):
+            return "Waiting for a page slot" if page not in self.builds else "Preparing the reading orders"
+        packet: Row = _json((ready / "packet.json").read_bytes())
+        return {**packet, "folder": ready}
+
+    def _made(self, page: str, entry: Row, runs: list[Row], ready: Path, build: Callable[[], Future[None]]) -> bool:
+        """Whether this folder is there. If not, it is being built when a place is free, and a failed build is tried once more."""
+        if page in self.builds:
+            return False
+        done, failed = self.ended.get(page), entry.get("failed", {})
+        if done and done[0] == ready and (fault := done[1].exception()):  # A fault of an older text is over.
+            del self.ended[page]
+            self._fault(page, fault if isinstance(fault, Exception) else RuntimeError())
+            if isinstance(fault, BuildError):  # The reason names the command, its own words stand beside the orders.
+                ready.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                history.replace_file(ready.parent, "last-failure.log", fault.said.encode())
+            failed["why"] = str(fault) if isinstance(fault, BuildError) else type(fault).__name__
         if ready.exists():
-            entry.pop("failed", None)
-            packet: Row = _json((ready / "packet.json").read_bytes())
-            return {**packet, "folder": ready}
-        failed = entry.get("failed", {})
-        if failed.get("head") == pull["head"] and failed["tries"] >= runner.MAX_TRIES:
-            raise NeedsDecision(f"The reading orders could not be made ({failed['why']})")
-        if page not in (busy := runner.working(self.batch) | self.builds.keys()) and len(busy) >= runner.MAX_PAGES:
-            return "Waiting for a page slot"
-        self.builds[page] = pool.submit(prepare, self.root, runner._public(page), pull["number"], pull["head"], self.private, ready)
-        return "Preparing the reading orders"
+            if failed.get("what") == ready.name:
+                del entry["failed"]
+            return True
+        if failed.get("what") == ready.name and failed["tries"] >= runner.MAX_TRIES:
+            raise NeedsDecision(f"The {'records' if ready.name.startswith('records') else 'reading orders'} could not be made ({failed['why']})")
+        if page in (busy := runner.working(self.batch) | self.builds.keys()) or len(busy) < runner.MAX_PAGES:
+            # Counted and saved before it begins, so a run that breaks off cannot lose a refusal.
+            entry["failed"] = {"what": ready.name, "tries": (failed["tries"] if failed.get("what") == ready.name else 0) + 1,
+                               "why": "it did not end"}
+            runner._save(self.batch, page, runs)
+            self.builds[page] = ready, build()
+        return False
 
     def _same_text(self, old: str, new: str) -> bool:
         diff = self.get(f"compare/{old}...{new}?per_page=100")
@@ -504,6 +655,8 @@ class Work(runner.Runner):
         needs, live = [], [a for a in entry["attempts"] if a["state"] in ("running", "done")]
         teacher = [a for a in live if a["step"] == "teacher_read"]
         for attempt in teacher:
+            if attempt["state"] == "done" and self._private(attempt):
+                raise NeedsDecision(f"The answer of {attempt['task_id']} holds words of the private text, so nothing may be made of it")
             if attempt["state"] == "done" and not self._teacher_form(attempt):
                 raise NeedsDecision(f"The answer of {attempt['task_id']} is not in the form of a reading, the tool needs a repair")
         read = {unit for a in teacher for unit in a["units"]}
@@ -521,21 +674,28 @@ class Work(runner.Runner):
         outside = [f for f in ("gpt", "gemini", "claude") if f not in authors.union(packet["writers"])]
         rests: dict[str, list[str]] = {}  # What a checker who stopped early has not answered.
         whole = {a["family"]: a for a in compared if a["part"] != "changed"}
-        for family in whole:
-            own = [a for a in compared if a["part"] == family]
+        texts: dict[str, list[str]] = {}
+        for family, latest in whole.items():
+            own = [a for a in compared if a["part"] == family and a["head"] == latest["head"]]
+            texts[family] = own[0]["ids"]
             asked = [i for a in own for i in a["ids"]]
             if rest := [i for i in dict.fromkeys(asked) if not any(i in done[a["task_id"]] for a in own)]:
                 rests[family] = rest
         # Who wrote on the page meanwhile can no longer finish a comparison, so it does not count.
-        readers = [family for family in whole if family not in rests or family in outside]
-        lacking = 2 - len({*packet["whole"], *readers})
-        added = [f for f in outside if f not in packet["whole"] and f not in readers][:max(lacking, 0)]
+        # Nor does a reading of a text of which not even half still stands.
+        readers = [family for family in whole if (family not in rests or family in outside)
+                   and 2 * len(set(texts[family]).intersection(text)) > len(set(text))]
+        # Two readings count together only when both were of one text.
+        same = {family for family in readers if texts[family] == text}.union(packet["whole"])
+        older = [{f for f in readers if texts[f] == asked} for asked in texts.values()]
+        lacking = 0 if any(len(group) >= packet["lacking"] for group in older) else packet["lacking"] - len(same)
+        added = [f for f in outside if f not in same][:max(lacking, 0)]
         if len(added) < lacking:
             raise NeedsDecision("No second company is left that did not write this page, so nobody may compare it whole")
         # One order for the whole page: the publication check knows a whole reading by its unbroken list of sentences.
         needs += [{"step": "source_check", "part": family, "family": family, "ids": text} for family in added]
         needs += [{"step": "source_check", "part": family, "family": family, "ids": rests[family], "head": whole[family]["head"]}
-                  for family in readers if family in rests]  # From the order it had, or its reading would never be a whole one.
+                  for family in readers if family in rests and family not in added]  # From the order it had, or its reading would never be a whole one.
         planned = {i for ids in done.values() for i in ids} | {i for n in needs for i in n.get("ids", ())}
         if left := [i for i in packet["open"] if i not in planned]:
             if not outside:
@@ -556,6 +716,16 @@ class Work(runner.Runner):
             except ValueError:
                 rows.append(None)
         return rows
+
+    def _private(self, attempt: Row) -> bool:
+        """Whether an answer repeats the private text, from which nothing may reach a brief, a command or a record."""
+        raw = self._answer(attempt)
+        # Once as it stands and once without the names of the fields, which would cut a passage that goes on in the next field.
+        texts = [_plain(raw), _plain(_STRING.sub(lambda found: " " if found[1] else found[0], raw))]
+        private = f" {' '.join(re.findall(r'\w+', self.private.read_text(encoding='utf-8').casefold()))} "
+        return history.looks_private(raw) or any(history.looks_private(text) for text in texts) or any(
+            f" {' '.join(words[n:n + _COPIED])} " in private
+            for words in (re.findall(r"\w+", text.casefold()) for text in texts) for n in range(len(words) - _COPIED + 1))
 
     def _teacher_form(self, attempt: Row) -> bool:
         """The publication check takes one line for each reading, with the text it read and a list of points."""
@@ -609,8 +779,105 @@ class Work(runner.Runner):
         if self._verdict(last) != "APPROVED":
             raise NeedsDecision(f"The last reader ({last['task_id']}) objects, but the repair found nothing to change")
         if "comment" not in last:
-            last["comment"] = self._post(pull["number"], last["task_id"], self._answer(last))
+            comment = self._post(pull["number"], last["task_id"], self._answer(last))
+            last.update(comment=comment["html_url"], posted_at=comment["created_at"])
         return []
+
+    def _records(self, page: str, item: Row, pull: Row, packet: Row, entry: Row, runs: list[Row], writers: set[str], pool: ThreadPoolExecutor) -> str | list[Row]:
+        """What the readers said, in the page's own records: made here, committed by a small task, then compared byte for byte."""
+        done = [a for a in entry["attempts"] if a["state"] == "done"]
+        final = [a for a in done if a["step"] == FINAL and a["fingerprint"] == packet["fingerprint"]][-1]
+        if commit := next((a for a in done if a["step"] == RECORDED and a["part_of"] == final["task_id"]), None):
+            if commit.get("checked") != pull["head"]:
+                for file in commit["files"].values():
+                    if "checked" in commit and file["path"] == RECORDS[2]:
+                        continue  # Every page takes itself off this list, so another page's records change it later.
+                    if (self.get(f"contents/{file['path']}?ref={pull['head']}") or {}).get("sha") != file["blob"]:
+                        raise NeedsDecision(f"{file['path']} is not on the branch as it was made for {commit['task_id']}")
+                commit["checked"] = pull["head"]
+            return []
+        if other := self._writing(pull):
+            return other
+        # The files belong to one commit, because another page's records may change the list that they share.
+        ready = self.folder / "packets" / page.replace("/", "-") / f"records-{final['task_id']}-{pull['head'][:12]}"
+        taken = {task for a in done if a["step"] == RECORDED and "checked" in a for task in a["answers"]}
+        compared = [a for a in done if a["step"] == "source_check" and a["task_id"] not in taken]
+        if not self._made(page, entry, runs, ready, lambda: pool.submit(
+                make_records, self.root, runner._public(page), pull["number"], pull["head"], self.private, ready,
+                self._said(item["writers"], packet, done, compared, final))):
+            return "Making the records" if page in self.builds else "Waiting for a page slot"
+        files: dict[str, Row] = _json((ready / "files.json").read_bytes())
+        return [{"step": RECORDED, "part": "records", "family": next(f for f in ("claude", "gpt", "gemini") if f in writers),
+                 "files": files, "part_of": final["task_id"], "answers": [a["task_id"] for a in compared], "made": ready}] if files else []
+
+    def _said(self, told: Sequence[str], packet: Row, done: Sequence[Row], compared: Sequence[Row], final: Row) -> Row:
+        """Everything that the records take from the readings, the repairs and the last reading of this text."""
+        settled = {r["point"]: r for a in done if a["step"] == REPAIR for r in self._reply(a) if isinstance(r, dict) and "point" in r}
+        folder, authors = packet["folder"].parent, self._authors(packet["agents"], told)
+
+        def when(attempt: Row) -> str:
+            return str(attempt["finished_at"])[:19] + "Z"
+
+        def last(rows: Sequence[Row]) -> str:
+            return max(map(when, rows))
+
+        def comparison(rows: Sequence[Row]) -> Row:
+            """One check of the record, with its faults in the order in which the site lists them."""
+            # Who wrote what this checker read. A repair that came later does not make its company an author of that text.
+            then = _json((folder / rows[0]["head"] / "packet.json").read_bytes())
+            lines: list[Row] = []
+            faults: dict[str, Row] = {}
+            for attempt in rows:
+                points = iter(self._points(attempt))
+                for row in self._verdicts(attempt):
+                    proof_ = settled[next(points)["point"]]["proof"] if row["verdict"] in _FAULTS else None
+                    # The site takes no answer to a number that this text does not have.
+                    ids = [i for i in _ids(row) if i in then["sentences"]]
+                    lines += [{**row, "id": " ".join(ids)}] if ids else []
+                    rest = {key: value for key, value in row.items() if key != "id"}
+                    for one in ids if proof_ else ():
+                        # The site keeps one of several equal lines, which then has the reason of each.
+                        fault = faults.setdefault(json.dumps([rest, one]), {
+                            "kind": row["verdict"], "why": row.get("why"), "proof": proof_})
+                        if proof_ not in fault["proof"]:
+                            fault["proof"] += f" / {proof_}"
+            return {"answer": "\n".join(json.dumps(line, ensure_ascii=False) for line in lines), "faults": list(faults.values()),
+                    "checker": self._model(rows[0]["task_id"]), "head": rows[0]["head"], "day": last(rows)[:10],
+                    "wrote": list(dict.fromkeys([*self._authors(then["agents"], told), *then["wrote"]]))}
+
+        # A whole reading is one check, also when its checker answered in two runs. Whole ones come first, because the
+        # site takes an answer to a part only of a page that was read whole.
+        whole: dict[tuple[str, str], list[Row]] = {}
+        for attempt in compared:
+            if attempt["part"] != "changed":
+                whole.setdefault((attempt["family"], attempt["head"]), []).append(attempt)
+        groups = sorted(whole.values(), key=lambda rows: bool(set(rows[0]["ids"]).difference(*map(self._compared, rows))))
+        comparisons = [comparison(rows) for rows in [*groups, *([a] for a in compared if a["part"] == "changed")]]
+        read = sorted((a for a in done if a["step"] == "teacher_read"), key=lambda a: str(a["finished_at"]))
+        answers = [self._reply(a)[0] for a in read]
+        older = {a["head"]: a for a in read if a["fingerprint"] != packet["fingerprint"]}
+        repairs, times = [a for a in done if a["step"] == REPAIR], {"teacher_read": when(read[0]), "final_read": final["posted_at"]}
+        if len(read) > 1:
+            times["teacher_reread"] = last(read)
+        if repairs:
+            times["teacher_repairs"] = last(repairs)
+        if compared:
+            times["source_check"] = last(compared)
+        return {
+            "comparisons": comparisons,
+            "teacher": {
+                "fingerprint": packet["fingerprint"], "before": [read[0]["fingerprint"]] if older else [],
+                "texts": sorted({str(text) for head in older for text in (folder / head).glob("read-*.json")}),
+                "answers": "".join(self._answer(a).removesuffix("\n") + "\n" for a in read),
+                "must": [{"place": p["place"], "issue": p["issue"], **{k: settled[p["point"]][k] for k in ("status", "proof")}}
+                         for a in read for p in self._points(a)],
+                "could": sum(len(answer.get("could") or []) for answer in answers),
+                "about_plan": [note if isinstance(note, str) else json.dumps(note, ensure_ascii=False)
+                               for answer in answers for note in answer.get("about_plan") or []],
+                "times": times, "comment": final["comment"], "reviewer": self._model(final["task_id"]),
+                **({"writer": authors[0], "editor": authors[-1]} if authors else {}),
+            },
+        }
 
     def _verdict(self, attempt: Row) -> str:
         """The word of the last reader. The publication check looks for these lines in the comment."""
@@ -623,12 +890,12 @@ class Work(runner.Runner):
             raise NeedsDecision(f"The answer of {attempt['task_id']} is not in the form of a last reading, the tool needs a repair")
         return words[0]
 
-    def _post(self, number: int, task_id: str, answer: str) -> str:
-        """The address of the comment with exactly this answer. One that is there already is used, so nothing is posted twice."""
+    def _post(self, number: int, task_id: str, answer: str) -> Row:
+        """The comment with exactly this answer. One that is there already is used, so nothing is posted twice."""
         for publish in (True, False):
             for comment in _pages(self.get, f"issues/{number}/comments"):
                 if comment["body"].replace("\r\n", "\n").rstrip("\n") == answer.rstrip("\n"):
-                    return str(comment["html_url"])
+                    return comment
             if publish:
                 history.replace_file(self.folder / "briefs", f"{task_id}.answer.md", answer.encode())
                 self.publish(["pr-comment", "--number", str(number), "--body-file", str(self.folder / "briefs" / f"{task_id}.answer.md")])
@@ -641,13 +908,16 @@ class Work(runner.Runner):
         if done.returncode:
             raise NeedsDecision(f"{args[0]} was refused: {(done.stderr or done.stdout).splitlines()[-1:]}")
 
-    def _repaired_now(self, pull: Row) -> str | None:
-        """Another page of this pull request whose repair is running. Two of them would push to one branch."""
+    def _writing(self, pull: Row) -> str | None:
+        """What another page of this pull request pushes now. Two tasks may not write on one branch at the same time."""
         for name in pull["pages"]:
             kind, slug = name.split("/")
-            if any(run.get("pr") == pull["number"] and any(a["step"] == REPAIR and a["state"] == "running" for a in run["attempts"])
-                   for run in runner.page_runs(self.batch, f"{_KINDS.get(kind, kind)}/{slug}")):
-                return str(name)
+            for run in runner.page_runs(self.batch, f"{_KINDS.get(kind, kind)}/{slug}"):
+                for a in run["attempts"] if run.get("pr") == pull["number"] else ():
+                    # A commit that GitHub does not show yet would be missing in what is made from this head.
+                    if (a["step"] in (REPAIR, RECORDED) and a["state"] == "running") or (
+                            a["step"] == RECORDED and a["state"] == "done" and a["head"] == pull["head"]):
+                        return f"Another task writes on the same branch, for {name}"
         return None
 
     def _points(self, attempt: Row) -> list[Row]:
@@ -672,7 +942,7 @@ class Work(runner.Runner):
             attempt: Row = {"step": need["step"], "part": need["part"], "try": need["try"], "family": need["family"], "task_id": task_id,
                        "state": "running", "handed_at": datetime.now(UTC).isoformat(),
                        **{key: packet[key] for key in ("fingerprint", "plan_sha256", "tutor_sha256")},
-                       **{key: need[key] for key in ("units", "ids", "answers", "points") if key in need}, "head": need.get("head", pull["head"])}
+                       **{key: need[key] for key in ("units", "ids", "answers", "points", "files", "part_of") if key in need}, "head": need.get("head", pull["head"])}
             if need["step"] == FINAL:
                 attempt["lines"] = ["Step: final_read", f"Page: {runner._public(page)}", f"Fingerprint: {packet['fingerprint']}"]
             starts.append((attempt, self._order(page, item, pull, packet, {**need, "lines": attempt.get("lines")}, task_id)))
@@ -691,7 +961,9 @@ class Work(runner.Runner):
         """The brief of one step and the starter's arguments for it."""
         extra = ["--page", runner._public(page)]
         args = [str(project_interpreter()), "-I", str(self.batch / "cto/start-task.py"), "--task", task_id, "--repo", "public",
-                "--family", need["family"], "--ukrainian"]
+                "--family", need["family"]]
+        # The small models of Claude and GPT may not commit files with Ukrainian text, so their usual ones do it with less effort.
+        args += ["--ukrainian"] if need["step"] != RECORDED else ["--mechanical"] if need["family"] == "gemini" else ["--effort", "medium"]
         if need["step"] == "teacher_read":
             part = need["packet"]
             text = (packet["folder"] / part["brief"]).read_text(encoding="utf-8").replace(part["task_id"], task_id)
@@ -702,6 +974,13 @@ class Work(runner.Runner):
             text, paths = repair_order(runner._public(page), pull, need["found"], task_id)
             for path in paths:
                 args += ["--path", path]
+            extra += ["--branch", pull["ref"], "--pr-scope", str(pull["number"])]
+        elif need["step"] == RECORDED:
+            text, inputs = record_order(runner._public(page), pull, need["files"], task_id), self.batch / "tasks" / f"{task_id}.inputs"
+            inputs.mkdir(mode=0o700, exist_ok=True)
+            for name, file in need["files"].items():
+                history.replace_file(inputs, name, (need["made"] / name).read_bytes())
+                args += ["--path", file["path"]]
             extra += ["--branch", pull["ref"], "--pr-scope", str(pull["number"])]
         elif need["step"] == FINAL:
             text = final_order(runner._public(page), {**pull, "head": packet["head"]}, (packet["folder"] / "page.txt").read_text(encoding="utf-8"), need["lines"], task_id)
@@ -732,7 +1011,8 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example: .venv/bin/python -m lu_machinery.ops.page_work --once --tutor /private/tutor.md
 Outputs: page history, reading orders and dispatch requests. The pages stand in cto/page-runner.json,
-{"pages": ["bio/ivan-bohun", {"page": "hist/kruty-1918", "order": true, "runs": 3}]}. Without it nothing starts.
+{"pages": ["bio/ivan-bohun", {"page": "hist/kruty-1918", "order": true, "runs": 3, "writers": ["<model>"]}]}.
+Without it nothing starts.
 Exit codes: 0 after a run, 1 for unavailable evidence, 2 for invalid arguments.
 Related: docs/design/page-history.md, #2805.""",
     )
