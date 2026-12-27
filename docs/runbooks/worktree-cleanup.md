@@ -332,8 +332,8 @@ under the same proofs: a tree that is still dirty or unpublished stays for its
 owner. The hourly hygiene run (`scheduled_worktree_cleanup.py --apply`) runs
 the same retry with salvage: after the provider, borrower and worktree-claim
 checks, it pushes a kept tree's commits and uncommitted work to a new
-`salvage/<task-id>` branch (never over an existing one; only the operator
-deletes these), then removes the tree as `removed`/`salvaged`. A failed or
+`salvage/<task-id>` branch without replacing an existing one, then removes
+the tree as `removed`/`salvaged`. A failed or
 unproven salvage keeps it (`salvage_failed`, `salvage_unverified`), and so do
 a nested repository with unpushed or uncommitted work
 (`nested_repository_unpushed`) and more than 100 MiB of meaningful ignored
@@ -487,6 +487,18 @@ records the branch, tip SHA, evidence kind, evidence detail, and UTC time. It
 does not by itself claim that the deletion succeeded. While GitHub still has
 the object, `git fetch origin <tip-sha>` recovers it.
 
+For remote `salvage/*`, refresh tracking refs and run `branch_sweep --json`.
+Count `archive-salvage` decisions. The remote tip's committer date must be
+older than `salvage_after_days` in `branch_sweep.yaml` (14 days by default).
+Runtime overrides may extend this window. A shorter window refuses the sweep of salvage refs.
+The sweep checks both ends of open PRs, the default branch's
+`.github/branch-cleanup-keep.txt`, protection, worktrees, active tasks and
+task retention holds again before each leased deletion. Unknown evidence
+keeps the branch. Apply first verifies one self-contained bundle and reads
+back each receipt in `stale-local-receipts.jsonl`. Run its `restore` command
+in an empty Git repository to recover the branch offline. The sweep leaves
+same-named local branches alone. The scheduled local archive skips this rule.
+
 `branch_sweep --archive-after-days N` also classifies expired local report-only
 branches as `archive-expired` after seven days by default. Apply writes one thin
 bundle under `batch_state/branch-archive/`, verifies every selected head, and
@@ -510,7 +522,7 @@ A bundle leaves the local archive only through the age-out below.
 
 ### Archive purpose, readers and age-out (OO-RETENTION-1102, #12531)
 
-`batch_state/branch-archive/` is the rescue copy of local branches the sweep deleted. It is
+`batch_state/branch-archive/` holds local and remote salvage bundles. It is
 not backed up (`docs/runbooks/data-backup.md`). Writers: `_write_verified_bundle` and
 `_write_archive_receipts` (`lu_machinery/hygiene/branch_sweep.py`) for bundles and
 `stale-local-receipts.jsonl`; `_append_receipt` for `evidence.jsonl`. Readers:
