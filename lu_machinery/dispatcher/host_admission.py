@@ -33,7 +33,12 @@ from lu_machinery.orchestration.dead_worker_state import (
     mark_orphaned_worktree_prep_crashed,
     worker_liveness,
 )
-from lu_machinery.orchestration.task_record_store import NonFiniteRecordValue, task_state_lock
+from lu_machinery.orchestration.task_record_store import (
+    NonFiniteRecordValue,
+    _is_dispatcher_sidecar,
+    read_regular_bytes,
+    task_state_lock,
+)
 
 
 class Refused(ValueError):
@@ -353,28 +358,29 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
 
 
 _RECENT_START_JSON_MAX_DEPTH = 8  # not-a-parameter: task/charge JSON depth bound (#3584)
+_ACTIVE_START_STATUSES = frozenset({"spawning", "running", "starting"})
 
 
 def _recent_starts_by_server(
     tasks: Path, index: placement.ChargeIndex, *, now_epoch: float, window_s: float = placement.RECENT_START_WINDOW_S,
 ) -> dict[str, int]:
-    """Count non-terminal starts launched within ``window_s`` per server so bursts spread before loadavg rises."""
+    """Count active starts launched within ``window_s`` per server so bursts spread before loadavg rises."""
     cutoff = now_epoch - window_s
     seen: dict[str, set[str]] = {}
     try:
         for path in tasks.iterdir():
-            if path.suffix != ".json" or path.name.startswith("."):
+            if path.suffix != ".json" or path.name.startswith(".") or _is_dispatcher_sidecar(path):
                 continue
             try:
-                if path.stat().st_mtime < cutoff:
+                if path.lstat().st_mtime < cutoff:
                     continue
-                record = json_depth.loads(path.read_bytes(), max_depth=_RECENT_START_JSON_MAX_DEPTH)
+                record = json_depth.loads(read_regular_bytes(path), max_depth=_RECENT_START_JSON_MAX_DEPTH)
             except (OSError, ValueError, RecursionError):
                 continue
             if not isinstance(record, dict):
                 continue
             status = record.get("status")
-            if not isinstance(status, str) or status in store.TERMINAL:
+            if not isinstance(status, str) or status not in _ACTIVE_START_STATUSES:
                 continue
             started_raw = record.get("started_at") or record.get("created_at")
             if isinstance(started_raw, str):
@@ -396,9 +402,9 @@ def _recent_starts_by_server(
                 if path.suffix != ".json" or path.name.startswith("."):
                     continue
                 try:
-                    if path.stat().st_mtime < cutoff:
+                    if path.lstat().st_mtime < cutoff:
                         continue
-                    charge = json_depth.loads(path.read_bytes(), max_depth=_RECENT_START_JSON_MAX_DEPTH)
+                    charge = json_depth.loads(read_regular_bytes(path), max_depth=_RECENT_START_JSON_MAX_DEPTH)
                 except (OSError, ValueError, RecursionError):
                     continue
                 if isinstance(charge, dict) and isinstance(charge.get("task_id"), str):
@@ -506,10 +512,18 @@ def plan_placement(
         if snapshot.hello_ok and not dry_run:
             worker.reconcile_placement(tasks, hands, config.settings)
         snapshots[name] = replace(snapshot, recent_starts=recent_starts.get(name, 0))
+    limits = legacy.load_thresholds()
     now_mono = time.monotonic()
+    main_refusal: str | None = None
     if server is None and (main_snap := _main_snapshot(recent_starts.get(placement.MAIN, 0), taken_at=now_mono)) is not None:
         snapshots[placement.MAIN] = main_snap
-    limits = legacy.load_thresholds()
+        mode = job_class.partition(":")[2] or "read-only"
+        try:
+            local = evaluate(mode, sweep=False, thresholds=limits, disk_guard=(mode in legacy.WRITE_CAPABLE_MODES), record_shadow=False)
+            if not allows(local, "forced" if forced else None):
+                main_refusal = next(iter(local.limits_hit), "local_capacity")
+        except (OSError, ValueError, Refused):
+            main_refusal = "local_capacity_unknown"
     floor_bytes = int(limits.min_mem_available_gib * 1024**3)
     model, account = _runs_on(job_class.partition(":")[0], model, account)
     decision = placement.place(
@@ -520,7 +534,7 @@ def plan_placement(
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
         min_mem_available_bytes=floor_bytes, max_load_per_cpu=None if forced else limits.max_load_per_cpu,
-        max_disk_used_pct=limits.disk_refuse_used_percent,
+        max_disk_used_pct=limits.disk_refuse_used_percent, main_refusal=main_refusal,
     )
     chosen = snapshots.get(decision.server)
     if chosen is None:

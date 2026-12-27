@@ -907,6 +907,7 @@ def place(
     min_mem_available_bytes: int = 0,
     max_load_per_cpu: float | None = None,
     max_disk_used_pct: float | None = None,
+    main_refusal: str | None = None,
     awaited: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
@@ -1006,11 +1007,14 @@ def place(
     eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
     if eligible_peers:
         main_why: str | None = None
-        if main_snap is not None and (main_snap.load_per_cpu is not None or main_snap.disk_used_pct is not None):
-            if main_snap.memory_psi_some_avg10 is not None:
-                main_why = _snapshot_pressure_refusal(
-                    main_snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
-                )
+        if MAIN in awaited:
+            main_why = "queue_order"
+        elif main_refusal is not None:
+            main_why = main_refusal
+        elif main_snap is not None and (main_snap.load_per_cpu is not None or main_snap.disk_used_pct is not None):
+            main_why = _snapshot_pressure_refusal(
+                main_snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
+            )
             if main_why is None and floor_bytes > 0 and main_snap.free_memory < floor_bytes:
                 main_why = "below_memory_floor"
             elif main_why is None and fit(main_snap) < 1.0:

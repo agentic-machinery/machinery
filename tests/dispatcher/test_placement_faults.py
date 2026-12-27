@@ -3084,13 +3084,15 @@ def test_ten_rapid_starts_in_one_minute_spread_evenly_and_count_on_disk(
     assert counts == {"main": 5, SERVER: 5}
     assert picks[:4] == [SERVER, "main", SERVER, "main"]
 
-    # Verify host_admission._recent_starts_by_server counts fresh live task files and dedupes charges.
+    # Verify host_admission._recent_starts_by_server counts only active tasks, skips boundary receipts & FIFOs, and dedupes charges.
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     now_epoch = time_mod.time()
     iso_now = datetime.fromtimestamp(now_epoch, tz=UTC).isoformat()
     (tasks / "t-main.json").write_text(json.dumps({"task_id": "t-main", "status": "running", "server": "main", "created_at": iso_now}))
     (tasks / "t-done.json").write_text(json.dumps({"task_id": "t-done", "status": "done", "server": "main", "created_at": iso_now}))
+    (tasks / "t-done.write-boundary.json").write_text(json.dumps({"status": "ran", "created_at": iso_now}))
+    os.mkfifo(tasks / "t-fifo.json")
     (tasks / "t-peer.json").write_text(json.dumps({"task_id": "t-peer", "status": "running", "server": SERVER, "created_at": iso_now}))
     state_dir = pl.state_directory(tasks)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -3098,3 +3100,19 @@ def test_ten_rapid_starts_in_one_minute_spread_evenly_and_count_on_disk(
     index.open(pl.Charge(SERVER, "t-peer", "a" * 32, "b" * 24, 1, "boot"))
     index.open(pl.Charge(SERVER, "t-peer2", "c" * 32, "d" * 24, 1, "boot"))
     assert host_admission._recent_starts_by_server(tasks, index, now_epoch=now_epoch) == {"main": 1, SERVER: 2}
+
+    # Verify main-queue-order, main-psi-unknown, and main_refusal (pool full) all pick the eligible peer.
+    peer_busy = pl.Snapshot(SERVER, 100.0, True, 16, classes=frozenset({"review"}),
+                            memory_psi_some_avg10=0.0, memory_psi_some_avg60=0.0, memory_psi_age_s=0.0, load_per_cpu=0.8)
+    main_ok = pl.Snapshot("main", 100.0, True, 16, classes=frozenset({"review"}),
+                          memory_psi_some_avg10=0.0, memory_psi_some_avg60=0.0, memory_psi_age_s=0.0, load_per_cpu=0.0)
+    main_no_psi = pl.Snapshot("main", 100.0, True, 16, classes=frozenset({"review"}), load_per_cpu=0.0)
+    d_q = pl.place(settings, task_class=cls, snapshots=lambda: {"main": main_ok, SERVER: peer_busy}, quarantined=lambda _: False,
+                   now=100.0, min_mem_available_bytes=2, max_load_per_cpu=1.0, awaited=frozenset({"main"}))
+    assert (d_q.server, d_q.refused.get("main")) == (SERVER, "queue_order")
+    d_psi = pl.place(settings, task_class=cls, snapshots=lambda: {"main": main_no_psi, SERVER: peer_busy}, quarantined=lambda _: False,
+                     now=100.0, min_mem_available_bytes=2, max_load_per_cpu=1.0)
+    assert (d_psi.server, d_psi.refused.get("main")) == (SERVER, "pressure_unknown")
+    d_pool = pl.place(settings, task_class=cls, snapshots=lambda: {"main": main_ok, SERVER: peer_busy}, quarantined=lambda _: False,
+                      now=100.0, min_mem_available_bytes=2, max_load_per_cpu=1.0, main_refusal="worker_memory_pool")
+    assert (d_pool.server, d_pool.refused.get("main")) == (SERVER, "worker_memory_pool")
