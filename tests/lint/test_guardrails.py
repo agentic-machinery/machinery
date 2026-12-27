@@ -80,3 +80,33 @@ class Catalog:
     assert not list(scan(source.replace("key =", pin + "\n        key =")))
     assert list(scan(source.replace("return self.lookup(key)", pin))) == [(4, "catalog-rescan")]
     assert not list(scan(source.replace("__call__", "refresh")))
+
+
+def test_caller_exit_can_kill_a_queued_start_during_inline_setup():
+    source = """
+def run(args, words):
+    attempt = queue.submission(words) if primary else None
+    with attempt.trying():
+        return _dispatch(args, attempt)
+"""
+    assert list(scan(source)) == [(5, "caller-lifetime")]
+    assert not list(scan(source.replace("    attempt =", "    if primary:\n        return queue.first_attempt(words)\n    attempt =")))
+    assert not list(scan(source.replace("_dispatch(args, attempt)", "describe(args, attempt)")))
+    assert not list(scan(source.replace("queue.submission", "jobs.submission")))
+
+
+def test_one_tool_timeout_must_not_terminate_a_healthy_sources_session():
+    source = """
+def relay(self, request):
+    reply, error, retries = _placed_post(request)
+    if error and method == "tools/call":
+        self.placed_failure = f"failed: {error}"
+"""
+    assert list(scan(source)) == [(5, "read-timeout")]
+    recovery = """
+    if error == "timeout" and placed_sources_probe(self.readers) is None:
+        reply, error = local_error(), ""
+"""
+    assert not list(scan(source.replace("    if error and", recovery + "    if error and")))
+    assert list(scan(source + recovery)) == [(5, "read-timeout")]
+    assert not list(scan(source.replace("self.placed_failure", "request_error")))
