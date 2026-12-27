@@ -20,6 +20,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -225,6 +226,30 @@ class KeeperError(RuntimeError):
     """A GitHub response or mutation was incomplete or failed."""
 
 
+class LandingRefused(KeeperError):
+    """The publisher found an unmet requirement on this PR and knows it did not land."""
+
+
+def _pr_refusal(reason: str) -> bool:
+    # PublishBlocked also covers unreadable evidence, configuration and failed writes.
+    # Only the publisher's positive decisions count. Every page condition must be known.
+    if reason.startswith("ENQUEUE_REFUSED:"):
+        return "disarm FAILED" not in reason
+    if reason.startswith("PR_ON_HOLD:"):
+        return True
+    if reason.startswith("OPSEC: merge refused: "):
+        return reason.removeprefix("OPSEC: merge refused: ").startswith((
+            "merge state BLOCKED", "merge state DIRTY", "merge state BEHIND", "merge state UNSTABLE",
+            "PR is a DRAFT", "reviewed head changed", "FAILING checks", "checks still running", "NO_CHECKS:",
+            "a Ukrainian review seat", "all three eligible", "recorded review verdict", "no cross-family",
+            "no non-author", "this head's review status",
+        ))
+    return bool(reason) and all(
+        line.endswith(" — correct the record or repeat this step") or "  teacher conditions  resolve " in line
+        for line in reason.splitlines()
+    )
+
+
 @dataclass(frozen=True)
 class DirectLandingConfig:
     """Opt-in configuration for keeper direct landing and/or infrastructure re-enqueue.
@@ -281,6 +306,10 @@ class GitHub:
                 timeout=60,
                 check=False,
             )
+        except PublishBlocked as exc:
+            if isinstance(args[0], Request) and args[0].verb == "pr-merge" and _pr_refusal(str(exc)):
+                raise LandingRefused(f"publish_blocked: {exc}") from exc
+            raise
         except subprocess.TimeoutExpired as exc:
             raise KeeperError("GitHub request timed out") from exc
         observation = getattr(result, "github_result", None)
@@ -1522,8 +1551,8 @@ def _load(path: Path) -> dict[str, Any]:
             for k, v in data.get("hold_alerts", {}).items()
         )
         or not isinstance(data.get("base_ci_alerts", {}), dict)
-        or not all(isinstance(data.get(name, {}), dict) for name in ("slow", "ci_results"))
-        or not all(isinstance(v, str) for name in ("slow", "ci_results") for v in (*data.get(name, {}).values(), data.get("slow_turn_at", "")))
+        or not all(isinstance(data.get(name, {}), dict) for name in ("slow", "ci_results", "priority_read"))
+        or not all(isinstance(v, str) for name in ("slow", "ci_results", "priority_read") for v in (*data.get(name, {}).values(), data.get("slow_turn_at", "")))
         or not all(re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{40}", item) for item in data.get("ci_results", {}))
         or not isinstance(data.get("report_heads", {}), dict)
         or not all(
@@ -3062,6 +3091,8 @@ def _repeat_kind(line: str) -> str:
     number, _, rest = line.partition(" ")
     if not (number.startswith("#") and parse_ascii_positive_int(number[1:]) is not None and rest):
         return "once"
+    if rest.startswith("held: publish_blocked:"):
+        return "once"
     if rest.startswith("FAILED:") or rest == "squash text unverified":
         return "error"
     if (
@@ -3218,6 +3249,15 @@ def run(
     queued_now: dict[str, str] = {
         number: head for number, head in previous["queued"].items() if number in open_numbers
     }
+
+    def note_refusal(exc: LandingRefused, number: int, head: str, comments: list[dict[str, Any]]) -> None:
+        nonlocal failed
+        lines.append(f"#{number} held: {exc}")
+        try:
+            _comment_once(gh, number, head, str(exc), comments, login)
+        except KeeperError as error:
+            failed = True
+            lines.append(f"#{number} FAILED: {error}")
 
     def cached_base_ci(base_name: str) -> tuple[str, str | None, list[int]]:
         if base_name not in base_ci_cache:
@@ -3412,17 +3452,46 @@ def run(
     due, expired = ((now - timedelta(seconds=age)).isoformat() for age in (SLOW_ENQUEUE_SECONDS, CI_RESULT_KEEP_SECONDS))
     if slow and apply and previous.get("round_done", True) is True and previous.get("slow_turn_at", "") <= due:
         turn = min(slow, key=lambda number: slow[number])
-        del slow[turn]  # put back when it is still slow
+
+    # Give a head one promotion per rotation. Otherwise even a few queued PRs
+    # with slow reads, or a publisher refusal on every pass, can consume every pass.
+    served = {n: stamp for n, stamp in previous.get("priority_read", {}).items() if n in open_numbers}
+    rotation = _reading_order(snap["prs"], previous.get("resume_at"))
+    round_complete = True
+
+    def priority(row: dict[str, Any]) -> int:
+        n, sha = row.get("number"), row.get("headRefOid")
+        if not isinstance(n, int) or not isinstance(sha, str):
+            return 3
+        k = str(n)
+        if row.get("isInMergeQueue") is False and k in previous["queued"]:
+            return 0  # an exit is always due, even after this head's queue read
+        if row.get("isInMergeQueue") is True or _exit_unreported(previous, n, sha):
+            return 4 if served.get(k) == "queue:" + sha else 0
+        if k == turn:
+            return 1
+        # CLEAN and HAS_HOOKS are the publisher's acceptable snapshot states.
+        # Neither the hint nor an earlier approval substitutes for the live reads.
+        if (
+            k not in slow and previous.get("approved", {}).get(k) == sha
+            and row.get("mergeStateStatus") in ("CLEAN", "HAS_HOOKS")
+            and served.get(k) not in ("clean:" + sha, "queue:" + sha)
+        ):
+            return 2
+        return 4 if served.get(k) in (sha, "clean:" + sha, "queue:" + sha) else 3
 
     def timed(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """Each row, and a line that names the pull request when it held the run for long."""
         for row in rows:
-            began = clock()
+            began, before = clock(), read
             yield row
+            k = str(row.get("number"))
+            if read > before and k in queued_now:
+                served[k] = "queue:" + queued_now[k]  # includes the enqueue just confirmed
             if clock() - began >= SLOW_SECONDS:
                 lines.append(f"#{row.get('number')} slow: held the run for more than {SLOW_SECONDS} s")
 
-    for pr in timed(sorted(_reading_order(snap["prs"], previous.get("resume_at")), key=lambda row: str(row.get("number")) != turn)):
+    for pr in timed(sorted(rotation, key=priority)):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3451,6 +3520,8 @@ def run(
         ):
             # No evidence could let this PR in, so none is read (#3379). A recorded approval stays on
             # record for the pass that reads the PR again.
+            served.pop(key, None)
+            slow.pop(key, None)  # a blocked PR must yield its retry slot
             if key in previous.get("approved", {}):
                 approved_now[key] = previous["approved"][key]
             lines.append(
@@ -3459,12 +3530,21 @@ def run(
             continue
         if apply and resume_at is None and read and clock() - started >= READ_SECONDS:
             resume_at = number
+            round_complete = priority(pr) == 4  # only previously read rows left
         if resume_at is not None and not (queued is False and key in previous["queued"]):
             # Put off to the next pass. A pull request that just left the queue never is: its exit is owed now.
             if key in previous.get("approved", {}):
                 approved_now[key] = previous["approved"][key]
             continue
         read += 1
+        if key == turn:
+            del slow[key]  # put back when it is still slow
+        if queued is True or _exit_unreported(previous, number, head):
+            served[key] = "queue:" + head
+        elif pr.get("mergeStateStatus") in ("CLEAN", "HAS_HOOKS"):
+            served[key] = "clean:" + head
+        else:
+            served[key] = head
         comment_safe = True
         # Whether the PR changes learner content, which takes the Ukrainian seats; None when unread.
         learner_content: bool | None = None
@@ -3787,7 +3867,11 @@ def run(
                 lines.append(f"#{number} direct-merged head={head[:12]}")
                 estimated_remaining -= 30
             except KeeperError as exc:
-                failed = True
+                if isinstance(exc, LandingRefused):
+                    note_refusal(exc, number, head, fresh_comments)
+                else:
+                    failed = True
+                    lines.append(f"#{number} FAILED: {exc}")
                 if key in previous.get("tracked", {}) and previous["tracked"][key].get("status") == "merging":
                     previous["tracked"][key]["status"] = "merge-failed"
                 err_text = str(exc)
@@ -3799,7 +3883,6 @@ def run(
                         current_head=head,
                         run_ids=(),
                     )
-                lines.append(f"#{number} FAILED: {exc}")
             budget = estimated_remaining - 30 >= FLOOR
             continue
         drop_key = f"{number}:{head}"
@@ -4213,6 +4296,11 @@ def run(
                         )
                         estimated_remaining -= 30
                     except (PublishBlocked, KeeperError) as exc:
+                        if isinstance(exc, LandingRefused):
+                            note_refusal(exc, number, head, comments)
+                        elif isinstance(exc, KeeperError):
+                            failed = True
+                            lines.append(f"#{number} FAILED: {exc}")
                         hold_in_repair(
                             number,
                             reason=f"infra-recovery-refused:{exc}",
@@ -4456,6 +4544,8 @@ def run(
                         # Untrusted log or annotation text. Published only through code_span.
                         record["setup_error"] = setup_errors[job]
                     previous.setdefault("failures", []).append(record)
+        except LandingRefused as exc:
+            note_refusal(exc, number, head, comments)
         except KeeperError as exc:
             failed = True
             lines.append(f"#{number} FAILED: {exc}")
@@ -4476,9 +4566,11 @@ def run(
         previous["approved"] = approved_now
         previous["observed"] = observed
         previous["slow"] = slow
-        began_at = previous.pop("resume_at", None)
-        if resume_at is None or (isinstance(began_at, int) and resume_at > began_at):
-            previous["round_done"] = True  # the pass came to the last pull request, and perhaps on from the first
+        previous.pop("resume_at", None)
+        if round_complete:
+            previous["round_done"] = True
+            served.clear()
+        previous["priority_read"] = served
         if resume_at is not None:
             previous["resume_at"] = resume_at
             lines.append(f"{PARTIAL_PASS}, read {read} pull requests; the next run starts at #{resume_at}")
@@ -4612,7 +4704,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that held a run for more than {SLOW_SECONDS} s is printed as slow. In one round of all PRs one\nenqueue may take longer; any other is stopped, and tried again only at the start of a run, one every {SLOW_ENQUEUE_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nEach round reads queue work first, then approved heads that look green, then the rest in rotation. After {READ_SECONDS} s --apply defers further reads except queue exits. No GitHub request outlives {RUN_SECONDS} s.\nA PR that held a run for more than {SLOW_SECONDS} s is printed as slow. In one round of all PRs one\nenqueue may take longer; any other is stopped, and tried again only at the start of a run, one every {SLOW_ENQUEUE_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. Every failed run ends with its reason. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success (including a PR refusal), lock overlap or slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
@@ -4731,7 +4823,33 @@ def default_keeper_paths(repo_root: Path, repo: str | None = None) -> tuple[Path
     return state_paths.merge_queue_keeper_paths(resolved_state, slug=slug)
 
 
+def _print_failure(lines: list[str]) -> None:
+    # Use the full pass, before journal suppression, even for an identical failure.
+    reason = next(
+        (line for line in lines if line.startswith(("merge queue keeper failed:", "CTO alert delivery FAILED:",
+                                                   "pr ownership reconciliation FAILED:"))
+         or re.match(r"#\d+ (?:FAILED:|reconciled: (?:lookup failed|state unknown|closeout failed))", line)),
+        lines[-1] if lines else "the pass returned an error without details",
+    )
+    print("merge queue keeper failed: " + " ".join(reason.removeprefix("merge queue keeper failed: ").splitlines()))
+
+
+def _report_local_errors(command: Callable[..., int]) -> Callable[..., int]:
+    @wraps(command)
+    def checked(*args: Any, **kwargs: Any) -> int:
+        try:
+            return command(*args, **kwargs)
+        except OSError as exc:
+            print(f"merge queue keeper failed: local file operation failed ({exc.strerror or type(exc).__name__})")
+        except MachineryConfigError:
+            print("merge queue keeper failed: cannot read the keeper configuration")
+        return 1
+
+    return checked
+
+
 @publication_cli(KeeperError)
+@_report_local_errors
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = args.repo_root.resolve()
@@ -4785,6 +4903,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lines, failed = [*lines, *alert_lines], failed or bool(alert_lines)
             for line in lines:
                 print(line)
+            if failed:
+                _print_failure(lines)
             return _end_run(state_path, int(failed)) if direct_config is not None else int(failed)
         stack.enter_context(time_limit(RUN_SECONDS))
         interval = _min_interval(os.environ)
@@ -4824,6 +4944,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ownership_lines, ownership_failed = [f"pr ownership: FAILED ({type(exc).__name__})"], True
         for line in [*quiet_for_journal(state_path, lines, full_pass=full_pass), *ownership_lines]:
             print(line)
+        if failed or ownership_failed:
+            _print_failure(lines if failed else ownership_lines)
         return _end_run(state_path, int(failed or ownership_failed))
 
 
