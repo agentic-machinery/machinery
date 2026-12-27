@@ -10,6 +10,7 @@ import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -45,9 +46,12 @@ class Site:
         self.without = set()  # Heads on which the commit of the records is missing.
         self.clock = datetime.now(UTC) - timedelta(hours=1)
         self.checks = [{"id": 1, "status": "completed", "conclusion": "success"}]
+        self.proved, self.standing = [], SimpleNamespace(state="unknown", ukrainian_seats=())  # What GitHub holds without our own reviews.
+        monkeypatch.setattr(work.closeout_cli, "load_pull_request_comments", lambda *_: ([], "owner"))
+        monkeypatch.setattr(work.integration_sweep, "lookup_verdict", lambda *_, **__: self.standing)
         self.rows, self.questions, self.recorded, self.label, self.settled = [], [], "recorded", None, []
         monkeypatch.setattr(work.Work, "settle", lambda _, name, _nonce: self.settled.append(self.part(name)))
-        monkeypatch.setattr(proof, "target", lambda _get, _head, pages, _pr: self.rows or [proof.Step(p, proof.HIDDEN, 0, "") for p in pages])
+        monkeypatch.setattr(proof, "target", lambda _get, _head, pages, _pr: self.proved.append(pages) or self.rows or [proof.Step(p, proof.HIDDEN, 0, "") for p in pages])
         monkeypatch.setattr(work, "run_command", self.command)
         self.diff = {"status": "ahead", "files": [{"filename": "site/src/data/bio/entries/example/entry.json"}]}
         monkeypatch.setattr(work, "prepare", self.prepare)
@@ -71,8 +75,8 @@ class Site:
              ref="codex/branch-7", **text):
         """A new head. ``text`` says what its orders look like."""
         self.pulls[number] = {"head": head * 40, "files": [
-            f if "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base, "ref": ref}
-        for harness, name in (agent.split("/") for agent in agents):
+            f if isinstance(f, dict) or "/" in f else f"site/src/data/bio/entries/{slug}/{f}" for f in files], "agents": agents, "fork": fork, "base": base, "ref": ref}
+        for harness, name in (agent.split("/") for agent in agents if "/" in agent):
             if harness in HARNESS and not (self.tasks / f"{name}.json").exists():
                 self.write(name, status="done", run_nonce="n", model={"agy": "gemini-4-hydrogen-medium"}.get(harness, MODELS[HARNESS[harness]]))
         self.texts[head * 40] = {"parts": {"1": ["one"], "2": ["two"]}, "ids": IDS, "open": IDS, "whole": [], "writers": [], **text}
@@ -96,9 +100,10 @@ class Site:
                      "created_at": self.born.setdefault(n, (self.clock + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")), "author_association": "OWNER"} for n, body in enumerate(self.comments, 1)]
         pull = self.pulls[int(name.split("/")[1])]
         if name.endswith("/files"):
-            return [{"filename": f, "status": "modified"} for f in pull["files"]]
+            return [f if isinstance(f, dict) else {"filename": f, "status": "modified"} for f in pull["files"]]
         if name.endswith("/commits"):
-            return [{"commit": {"message": f"Change\n\nX-Agent: {a}\n"}} for a in pull["agents"]]
+            return [{"sha": f"{n:040}", "parents": [{}] * (1 + (a == "merge")), "commit": {"message": f"Change\n\nX-Agent: {a}\n" if "/" in a else "Change"}}
+                    for n, a in enumerate(pull["agents"])]
         return {"head": {"sha": pull["head"]}, "changed_files": len(pull["files"]), "commits": len(pull["agents"]), **pull.get("now", {})}
 
     def prepare(self, root, page, number, head, tutor, out):
@@ -821,6 +826,28 @@ def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
     assert site.entry("life/other")["reason"] == "Ready. The last steps of the pull request stand at bio/example"
 
 
+@pytest.mark.parametrize("state, seats, asked, reason", [
+    ("APPROVED", ("openai",), [], work.FINISHED), ("needs-seat", ("openai",), ["review-gemini-1"], work.FINISHED),
+    ("needs-seat", (), ["review-gemini-1", "review-gpt-1"], work.FINISHED), ("CHANGES_REQUESTED", (), [], "A review on GitHub does not approve this commit")])
+def test_approval_that_somebody_else_ordered_is_not_paid_for_again(site, state, seats, asked, reason):
+    """Defect class: a second review of one commit by the same company, or one next to a standing objection."""
+    site.standing = SimpleNamespace(state=state, ukrainian_seats=seats)
+    site.push(agents=["claude/one"], whole=["gemini", "claude"], open=[])
+    site.complete()
+    assert sorted(reviews(site)) == asked and site.entry()["reason"] == reason
+
+
+def test_approval_that_a_person_recorded_later_frees_the_page(site):
+    """Defect class: a page that stays stopped after its question was answered."""
+    site.recorded = "refused"
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    assert site.entry()["state"] == "stopped"
+    site.standing = SimpleNamespace(state="APPROVED", ukrainian_seats=("openai",))
+    site.run()
+    assert site.entry()["state"] == "done" and len(reviews(site)) == 1
+
+
 def test_approval_whose_process_died_is_settled_and_frees_the_page(site):
     """Defect class: a review without a page label that keeps one of the two places for ever."""
     site.push(whole=["gpt", "claude"], open=[])
@@ -859,12 +886,58 @@ def test_the_same_question_about_a_newer_commit_is_asked_again(site):
     assert len(site.questions) == 2 and site.questions[0] == site.questions[1]
 
 
-def test_branch_without_an_author_asks_and_the_other_pages_go_on(site):
-    """Defect class: one pull request without names that breaks the run off for all pages."""
-    site.push(agents=[], by=["codex/one"], whole=["gpt", "claude"], open=[])
-    site.write("one", status="done", run_nonce="n", model=MODELS["gpt"])
+@pytest.mark.parametrize("agents, asked", [(["codex/one", "nobody"], []), (["codex/one", "merge"], ["review-gemini-1"])])
+def test_commit_without_an_author_asks_and_a_merge_of_main_does_not(site, agents, asked):
+    """Defect class: an approval ordered for a branch of which the merge queue does not know who wrote it, whatever the list says."""
+    site.list({"page": "bio/example", "writers": ["gpt-6.2-sol"]})
+    site.push(agents=agents, by=["codex/one"], whole=["gemini", "claude"], open=[])
     site.complete()
-    assert not reviews(site) and "No commit of the branch names its author" in site.entry()["reason"]
+    assert reviews(site) == asked and (bool(asked) or "not known which model committed as unknown/0000000" in site.entry()["reason"])
+
+
+def test_writer_of_the_older_text_does_not_lower_the_number_of_approvals(site):
+    """Defect class: a page called finished while the merge queue still waits for a second approval."""
+    site.list({"page": "bio/example", "writers": ["gpt-6.2-sol"]})
+    site.push(agents=["claude/one"], by=["claude/one"], whole=["gemini", "claude"], open=[])
+    site.complete()
+    assert sorted(reviews(site)) == ["review-gemini-1", "review-gpt-1"]
+
+
+def test_page_that_loses_a_file_to_this_one_is_proven_too(site):
+    """Defect class: an approval of a pull request that changes a public page which nobody checked."""
+    moved = {"filename": "site/src/data/bio/entries/example/a.webp", "previous_filename": "site/src/data/bio/entries/public/a.webp", "status": "renamed"}
+    gone = {"filename": "site/src/data/bio/entries/third/b.webp", "status": "removed"}
+    site.push(files=("entry.json", moved, gone), whole=["gpt", "claude"], open=[])
+    site.complete()
+    assert site.proved == [["bio/example", "bio/public", "bio/third"]] and site.entry()["state"] == "done"
+    site.push(head="2", files=({**moved, "previous_filename": "site/src/pages/x.ts"},))
+    site.run()
+    assert "also changes site/src/pages/x.ts" in site.entry()["reason"]
+
+
+def test_reviewer_who_could_not_judge_an_older_commit_does_not_stop_a_new_one(site):
+    """Defect class: a page that waits for ever for an answer about a commit that is gone."""
+    site.push(whole=["gpt", "claude"], open=[])
+    while not reviews(site):
+        site.run()
+        site.finish(*[p for p in map(site.part, site.starts) if not p.startswith("review")] or ["none"])
+    site.finish(reply="VERDICT: BLOCKED\n")
+    site.run()
+    assert "holds no verdict" in site.entry()["reason"]
+    site.push(head="2", whole=["gpt", "claude"], open=[])
+    site.complete()
+    assert site.entry()["state"] == "done" and len(reviews(site)) == 2
+
+
+def test_two_pull_requests_for_one_page_ask_again_when_one_of_them_changes(site):
+    """Defect class: a question that is not sent, because it was asked in the same words about other commits."""
+    site.push(8, "8", ref="codex/branch-8")
+    site.run()
+    site.run()
+    assert len(site.questions) == 1
+    site.push(8, "9", ref="codex/branch-8")
+    site.run()
+    assert len(site.questions) == 2
 
 
 def test_question_that_could_not_be_sent_is_sent_by_the_next_run(site, monkeypatch):

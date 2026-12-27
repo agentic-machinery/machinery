@@ -34,8 +34,10 @@ from lu_machinery.dispatcher import verdict_record
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.ops import page_runner as runner
+from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.process_identity import run_command
+from lu_machinery.review import closeout_cli
 from lu_machinery.review.model_catalog import canonical_model_id
 from lu_machinery.review.second_seat import concrete_family
 from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES, ukrainian_quorum
@@ -141,19 +143,21 @@ def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
             continue  # A foreign branch is never built here.
         if pull["base"]["ref"] != "main":
             continue  # Its files are compared with a branch that nobody has reviewed.
-        if (row := known.get(number)) is None or row["head"] != head:
+        if (row := known.get(number)) is None or row["head"] != head or "touched" not in row:
             files = _pages(get, f"pulls/{number}/files")
             pages = sorted({*proof.changed(files), *proof.recorded(files)})
             commits = _pages(get, f"pulls/{number}/commits") if pages else []
             now = get(f"pulls/{number}")
             if now["head"]["sha"] != head:
                 continue  # A push came in between, so the files may be those of another commit. The next run reads again.
-            whole = len(files) == now["changed_files"] and (not pages or len(commits) == now["commits"])
+            whole = len(files) == now["changed_files"] < integration_sweep.PR_FILES_LIMIT and (not pages or len(commits) == now["commits"])
             row = {
                 "number": number, "head": head, "ref": pull["head"]["ref"], "pages": pages,
-                "foreign": next((f["filename"] for f in files if not _DATA.fullmatch(f["filename"])),
-                                None if whole else "more files or commits than GitHub lists"),
-                "agents": sorted({agent for c in commits for agent in _AGENT.findall(c["commit"]["message"])}),
+                "touched": sorted({*pages, *proof.pr_paths(files)}) if whole else pages,  # Also what a removed or moved file belonged to.
+                "foreign": next((path for path in integration_sweep.pr_file_paths(files) if not _DATA.fullmatch(path)), None)
+                if whole else "more files or commits than GitHub lists",
+                "agents": sorted({agent for c in commits if len(c["parents"]) < 2  # A merge of main writes nothing.
+                                  for agent in _AGENT.findall(c["commit"]["message"]) or [f"unknown/{c['sha'][:7]}"]}),
             }
         rows.append({**row, "ref": pull["head"]["ref"]})  # A branch can get another name without a new commit.
     if rows != list(known.values()):
@@ -430,7 +434,7 @@ def prove(get: Callable[[str], Any], pull: Row, out: Path) -> None:
 
     The approval of the pull request is the only step that may be missing: it is ordered when all others are proven.
     """
-    rows = [row for row in proof.target(get, pull["head"], pull["pages"], (pull["number"], pull["head"])) if row.step != REVIEW]
+    rows = [row for row in proof.target(get, pull["head"], pull["touched"], (pull["number"], pull["head"])) if row.step != REVIEW]
     if refused := [str(row) for row in rows if row.code]:
         raise BuildError(refused[0], "\n".join(refused) + "\n")
     made = _fresh(out)
@@ -579,14 +583,15 @@ class Work(runner.Runner):
             why = self._next(page, item, mine, entry, runs, pool) if item else "No longer on the list"
         except NeedsDecision as exc:
             why, entry["decision"] = str(exc), True
-            self._ask(page, entry, why)
+            self._ask(page, entry, why, mine)
         else:
             entry.pop("decision", None)
         _show(entry, why)
 
-    def _ask(self, page: str, entry: Row, why: str) -> None:
+    def _ask(self, page: str, entry: Row, why: str, mine: Sequence[Row] = ()) -> None:
         """One message to the coordinator for each question. When it cannot be sent, the next run tries again."""
-        question = f"{entry.get('head')} {why}"  # The same words about a newer commit are a new question.
+        # The same words about a newer commit are a new question.
+        question = f"{' '.join(sorted(pull['head'] for pull in mine)) or entry.get('head')} {why}"
         if entry.get("asked") == question:
             return
         key = sha256(f"{page} {entry['pr']} {question}".encode()).hexdigest()[:16]
@@ -656,14 +661,14 @@ class Work(runner.Runner):
         task = (runner._task(self.batch, name) if proof.TASK.fullmatch(name) else None) or {}
         return next(filter(None, (canonical_model_id(task.get(key)) for key in ("resolved_model", "model"))), None)
 
-    def _authors(self, agents: Sequence[str], told: Sequence[str], *, text: bool = True) -> list[str]:
-        """The models that wrote this text, or anything on the branch, the first one first. Who is not known may not be passed over."""
+    def _authors(self, agents: Sequence[str], told: Sequence[str]) -> list[str]:
+        """The models that wrote this text, the first one first. Who is not known may not be passed over."""
         models = []
         for agent in agents:
             model = self._model(agent.split("/")[1])
             if not told and model is None:
                 raise NeedsDecision(f"It is not known which model wrote as {agent}. Name the writers in the list")
-            if text and not told and model == TEACHER:
+            if not told and model == TEACHER:
                 raise NeedsDecision(f"{agent} wrote on this page as Gemini Neon, and the site takes no teacher's reading by an author")
             models += [model] if model else []
         return list(dict.fromkeys([*models, *told]))
@@ -825,7 +830,9 @@ class Work(runner.Runner):
             if attempt["head"] == pull["head"] and any(r["status"] == "repaired" for r in said):
                 raise NeedsDecision(f"{attempt['task_id']} reports a repair, but the pull request has no new commit")
         settled = {task for a in done for task in a["answers"]}
-        read = [a for a in entry["attempts"] if a["step"] != REPAIR and a["state"] == "done" and a["task_id"] not in settled]
+        read = [a for a in entry["attempts"] if a["step"] != REPAIR and a["state"] == "done" and a["task_id"] not in settled
+                # A reviewer who could not judge an older commit says nothing about this one.
+                and (a["step"] != REVIEW or a["head"] == pull["head"] or self._answer(a).lstrip().startswith("VERDICT: REQUEST_CHANGES"))]
         points = [point for a in read for point in self._points(a)]
         if not points:
             return []
@@ -899,8 +906,11 @@ class Work(runner.Runner):
             return "Asking the publication check" if page in self.builds else "Waiting for a page slot"
         if public := _json((ready / "proof.json").read_bytes())["public"]:
             raise NeedsDecision(f"Every step of {', '.join(public)} is proven. The approval would let it become public, so it waits for you")
-        if not (authors := self._authors(pull["agents"], item["writers"], text=False)):
-            raise NeedsDecision("No commit of the branch names its author. Name the writers in the list")
+        # The merge queue counts from the commits, so the writers in the list do not help here.
+        models = {agent: self._model(agent.split("/")[1]) for agent in pull["agents"]}
+        if unnamed := [agent for agent, model in models.items() if model is None]:
+            raise NeedsDecision(f"It is not known which model committed as {', '.join(unnamed)}, so nobody can say who may approve the pull request")
+        authors = [model for model in models.values() if model]
         seats, lacking = ukrainian_quorum({concrete_family(model, what="author") for model in authors}, UKRAINIAN_SEAT_FAMILIES)
         if lacking:
             raise NeedsDecision("Every company has a commit on this branch, so nobody may approve the pull request")
@@ -908,11 +918,18 @@ class Work(runner.Runner):
         for attempt in said.values():
             if self._word(attempt) != "APPROVE":
                 raise NeedsDecision(f"{attempt['task_id']} does not approve the pull request, and the repair found nothing to change")
-            record = (runner._task(self.batch, attempt["task_id"]) or {}).get(verdict_record.KEY) or {}
-            if record.get("state") != verdict_record.RECORDED:  # The merge queue reads GitHub, not this answer.
-                raise NeedsDecision(f"{attempt['task_id']} approves the pull request, but its approval is not on GitHub")
-        return [{"step": REVIEW, "part": f"review-{family}", "family": family, "author": authors[-1]}
-                for family in map(_FAMILIES.__getitem__, seats) if f"review-{family}" not in said]
+        known = {part for part, attempt in said.items() if (
+            (runner._task(self.batch, attempt["task_id"]) or {}).get(verdict_record.KEY) or {}).get("state") == verdict_record.RECORDED}
+        needed = [f"review-{_FAMILIES[seat]}" for seat in seats]
+        if not known.issuperset(needed):  # The merge queue reads GitHub, so an approval that somebody else ordered counts there too.
+            comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), proof.SITE, pull["number"])
+            standing = integration_sweep.lookup_verdict(comments, head, login, learner_content=True)
+            if standing.state in integration_sweep.REJECTED:
+                raise NeedsDecision("A review on GitHub does not approve this commit")
+            known |= set(needed) if standing.state == "APPROVED" else {f"review-{_FAMILIES[seat]}" for seat in standing.ukrainian_seats}
+        if lost := [attempt["task_id"] for part, attempt in said.items() if part not in known]:
+            raise NeedsDecision(f"{lost[0]} approves the pull request, but its approval is not on GitHub")
+        return [{"step": REVIEW, "part": part, "family": part.removeprefix("review-"), "author": authors[-1]} for part in needed if part not in known]
 
     def _word(self, attempt: Row) -> str:
         """The verdict of a review of record, its first line."""
