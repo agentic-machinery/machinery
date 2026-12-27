@@ -41,6 +41,7 @@ type Row = dict[str, Any]
 MAX_PAGES = 2  # not-a-parameter: #2805 AC-03
 MAX_TRIES = 2  # not-a-parameter: #2805 AC-03
 _BOUNDARY = {"owner_read", "publish", "published", "live_check"}
+_REPORTS = {"final_read", "ukrainian_check"}  # These change no file.
 _FINISHED = ("done", "stopped")
 _GONE = {"expired", "failed", "dead_lettered"}
 # The starter is ended after one refresh. A start that has no record and no place in the queue after two never happened.
@@ -130,22 +131,41 @@ def _halt(steps: Mapping[str, Row], key: str, proven: set[str]) -> str | None:
 def preview(page: Mapping[str, Any], root: Path, runs: Sequence[Row]) -> Row:
     """What each button starts, where and why it stops, and what the same steps took before.
 
-    A step that cannot be repeated has no entry. ValueError says that the plan changed while it was read.
+    A step that cannot be repeated has no entry. ``may_repeat`` names the steps that a later one can open again, their second
+    run is not in the figures. ValueError says that the plan changed while it was read.
     """
     page = with_plan(page, root)
     steps = {s["id"]: s for s in page["steps"]}
 
     def told(step: str | None) -> Row:
         work: list[str] = []
-        proven = {key for key, s in steps.items() if _proof(s)}
-        for key in plan(page, step):
-            if reason := _halt(steps, key, proven):
-                return {"steps": work, "stops_at": key, "reason": reason, **estimate(work, runs)}
+        again: set[str] = set()
+        todo, proven = plan(page, step), {key for key, s in steps.items() if _proof(s)}
+        stop = reason = None
+        for number, key in enumerate(todo):
+            if reason := _halt(steps, key, proven) or _unready(page, steps[key]):
+                stop = key
+                break
             work.append(key)
             proven.add(key)
-        return {"steps": work, "stops_at": None, "reason": None, **estimate(work, runs)}
+            again.update((steps.keys() & steps[key]["invalidates"]) - _BOUNDARY - {*todo[number + 1:]})
+        return {"steps": work, "stops_at": stop, "reason": reason, "may_repeat": [key for key in steps if key in again], **estimate(work, runs)}
 
     return {"repair": told(None), "redo": {key: told(key) for key, s in steps.items() if s["requestable"]}}
+
+
+def _unready(page: Row, step: Row) -> str | None:
+    """Why no worker can get this step as the workflow file describes it."""
+    key = step["id"]
+    if (step["planned"]["who"] not in _FAMILIES or not life.valid_step_id(key) or not life.valid_slug(page["slug"])
+            or page["kind"] not in _KINDS or key in _BOUNDARY or step["needs_decision"]):
+        return "No independent worker is configured for this role"
+    prompt = step["planned"]["prompt"]
+    if not prompt or not _DIGEST.fullmatch(prompt.get("sha256") or ""):
+        return "The planned prompt is unavailable"
+    if prompt.get("private") and step["planned"]["who"] != "teacher-reader":
+        return "The private reading input is unavailable or changed"
+    return None if key in _REPORTS or _outputs(page, step) else "No page-specific output was found in the plan"
 
 
 def _spent(parts: Sequence[Row]) -> dict[str, float] | None:
@@ -186,27 +206,24 @@ def _spent(parts: Sequence[Row]) -> dict[str, float] | None:
 def estimate(steps: Sequence[str], runs: Sequence[Row]) -> Row:
     """The last run of each step in which every part ended with a proof. A reset or a missing meter is not a zero.
 
-    The parts of one step start together, so the longest of them is the time of the step.
+    The parts of one step start together, so the longest of them is the time of the step. Orders of one part follow each other.
     """
-    last: dict[str, dict[str | None, Row]] = {}
+    last: dict[str, list[list[Row]]] = {}
     for run in runs:
-        begun: dict[str, dict[str | None, Row | None]] = {}
+        if "pr" in run and "ready" not in run:
+            continue  # Nobody has checked these answers yet.
+        begun: dict[str, dict[str | None, list[Row]]] = {}
         for attempt in run["attempts"]:
-            parts = begun.setdefault(attempt["step"], {})
-            name = attempt.get("part")
-            parts[name] = attempt if attempt.get("state") == "done" else parts.get(name)
-        last |= {step: {part: row for part, row in parts.items() if row} for step, parts in begun.items() if all(parts.values())}
-    seconds: float | None = 0
-    points: dict[str, float] | None = {}
-    for key in steps:
-        proved = list(last.get(key, {}).values())
-        times = [part.get("duration_s") for part in proved]
-        known = [time for time in times if isinstance(time, (int, float)) and time >= 0]
-        seconds = seconds + max(known) if seconds is not None and known and len(known) == len(times) else None
-        spent = _spent(proved) if proved else None
-        points = None if points is None or spent is None else {
-            pool: round(points.get(pool, 0) + spent.get(pool, 0), 3) for pool in points | spent}
-    return {"seconds": seconds, "weekly_points": points}
+            done = begun.setdefault(attempt["step"], {}).setdefault(attempt.get("part"), [])
+            if attempt.get("state") == "done":
+                done.append(attempt)
+        last |= {step: [*parts.values()] for step, parts in begun.items() if all(parts.values())}
+    proved = [last.get(key, []) for key in steps]
+    times: list[list[list[Any]]] = [[[row.get("duration_s") for row in part] for part in parts] for parts in proved]
+    known = all(proved) and all(isinstance(t, (int, float)) and t >= 0 for parts in times for part in parts for t in part)
+    spent = _spent([row for parts in proved for part in parts for row in part]) if all(proved) else None
+    return {"seconds": sum(max(sum(part) for part in parts) for parts in times) if known else None,
+            "weekly_points": None if spent is None else {pool: round(points, 3) for pool, points in spent.items()}}
 
 
 def _proof(step: Row) -> str | None:
@@ -762,30 +779,24 @@ class Runner:
         """The starter's arguments, or why there are none. Only checked-in workflow data enters them."""
         starter = self.batch / "cto" / "start-task.py"
         key, kind, slug = step["id"], page["kind"], page["slug"]
-        role = step["planned"]["who"]
-        family = _FAMILIES.get(role)
-        if (not family or not life.valid_step_id(key) or not life.valid_slug(slug) or kind not in _KINDS
-                or key in _BOUNDARY or step["needs_decision"]):
-            return "No independent worker is configured for this role"
-        prompt = step["planned"]["prompt"]
-        if not prompt or not _DIGEST.fullmatch(prompt.get("sha256") or ""):
-            return "The planned prompt is unavailable"
+        if fault := _unready(page, step):
+            return fault
+        role, prompt = step["planned"]["who"], step["planned"]["prompt"]
+        family = _FAMILIES[role]
         label = f"{kind}/{slug}"
         public = _public(label)
         args = [str(project_interpreter()), "-I", str(starter), "--task", task_id, "--repo", "public",
                 "--family", family, "--ukrainian"]
         extra = ["--page", public]
         if prompt.get("private"):
-            if role != "teacher-reader" or not self.tutor or sha256(self.tutor.read_bytes()).hexdigest() != prompt["sha256"]:
+            if not self.tutor or sha256(self.tutor.read_bytes()).hexdigest() != prompt["sha256"]:
                 return "The private reading input is unavailable or changed"
             args.append("--private")
             extra.extend(["--input", str(self.tutor)])
         paths = _outputs(page, step)
-        review = key in {"final_read", "ukrainian_check"}
+        review = key in _REPORTS
         if review:
             args.append("--review")
-        elif not paths:
-            return "No page-specific output was found in the plan"
         for path in paths:
             args.extend(["--path", path])
         # Do not pass --order. A page request is not a pace override.
@@ -834,7 +845,7 @@ _FAMILIES = {
 def _outputs(page: Row, step: Row) -> list[str]:
     """Never turn an input, shared file, URL or unbounded directory into a write grant."""
     key, slug = step["id"], page["slug"]
-    if key in {"final_read", "ukrainian_check"}:
+    if key in _REPORTS:
         return []
     paths = [step["output"]]
     if key in {"edit", "source_check", "teacher_repairs"}:

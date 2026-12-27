@@ -314,6 +314,36 @@ assert.notEqual(sent[2].request_id, sent[0].request_id);
 """)
 
 
+def test_the_window_names_the_steps_that_follow_and_never_an_unknown_figure_as_zero(tmp_path: Path) -> None:
+    """Defect class: a button pressed without its price, or a missing figure shown as nothing."""
+    _run(tmp_path, r"""
+const line = {}, asked = [];
+const item = page('lesson-01');
+const told = {steps: ['write', 'sound'], stops_at: 'publish', reason: 'Waiting for a decision at publish', may_repeat: ['write'],
+  seconds: 1500, weekly_points: {'claude-b': 3.2, 'codex-a': 1}};
+const answer = preview => { Machinery.fetchJson = async url => { asked.push(url); return {data: {orders: [], preview}}; }; };
+answer({repair: {...told, steps: []}, redo: {write: told}});
+await tellSteps(item, 'redo', 'write', line);
+assert.match(asked[0], /page-requests\/v1\/a1\/lesson-01\?preview=true$/);
+const [one, two] = item.steps.map(stepName);
+assert.ok(line.textContent.includes(`${one} → ${two}.`) && line.textContent.includes('Waiting for a decision at publish'));
+assert.match(line.textContent, /25 min\..*3\.2% of the weekly allowance of claude-b and 1% .*codex-a/);
+assert.match(line.textContent, new RegExp(`can also repeat ${one}`));
+await tellSteps(item, 'repair', undefined, line);
+assert.match(line.textContent, /No step starts by itself/);
+assert.doesNotMatch(line.textContent, /min|allowance/);
+answer({redo: {write: {...told, seconds: null, weekly_points: null}}});
+await tellSteps(item, 'redo', 'write', line);
+assert.match(line.textContent, /How long they take is unknown.*allowance they use is unknown/);
+assert.doesNotMatch(line.textContent, /0 min|0%/);
+for (const broken of [() => answer(null), () => { Machinery.fetchJson = async () => { throw new Error(); }; }]) {
+  broken();
+  await tellSteps(item, 'redo', 'write', line);
+  assert.match(line.textContent, /not known/);
+}
+""")
+
+
 def test_public_date_and_unrecorded_reading_points_do_not_look_like_missing_work(tmp_path: Path) -> None:
     """An old task must not be presented as an unread page, a settled reading, or an automatic start."""
     _run(tmp_path, r"""

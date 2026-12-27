@@ -27,6 +27,7 @@ from lu_machinery.api.state_helpers import (
     ctx_scoped_ttl_key,
     schedule_cache_refresh,
 )
+from lu_machinery.ops import page_runner
 
 router = APIRouter(tags=["state"])
 
@@ -239,8 +240,17 @@ def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
     return data
 
 
+def _told(ctx: MonitorContext, page: str) -> dict[str, Any] | None:
+    """What the buttons of this page start and what it took before, or None when that cannot be told now."""
+    try:
+        return page_runner.preview(
+            _request_page(ctx, page), page_life._resolve_content_root(ctx), page_runner.page_runs(ctx.roots.batch_state_dir, page))
+    except (page_life.RequestRefused, OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return None  # The window still opens and says that it is unknown.
+
+
 async def _requests(
-    request: Request, ctx: MonitorContext, kind: str, slug: str, command: page_life.PageRequest | None,
+    request: Request, ctx: MonitorContext, kind: str, slug: str, command: page_life.PageRequest | None, *, preview: bool = False,
 ) -> JSONResponse:
     refusal = local_body_read_refusal_response(request)
     if refusal is not None:
@@ -261,15 +271,16 @@ async def _requests(
         return JSONResponse({"detail": exc.reason_code}, exc.status, headers=_NO_STORE)
     except (OSError, RuntimeError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
         return JSONResponse({"detail": "requests_unavailable"}, 503, headers=_NO_STORE)
-    return JSONResponse({"schema_version": "page-requests.v1", "orders": orders}, headers=_NO_STORE)
+    told = {"preview": await asyncio.to_thread(_told, ctx, page)} if preview else {}
+    return JSONResponse({"schema_version": "page-requests.v1", "orders": orders, **told}, headers=_NO_STORE)
 
 
 @router.get("/page-requests/v1/{kind}/{slug}")
 async def get_page_requests(
-    kind: str, slug: str, request: Request, ctx: MonitorContext = Depends(get_ctx),
+    kind: str, slug: str, request: Request, preview: bool = False, ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """Read live Fleet receipts for one page, without message bodies."""
-    return await _requests(request, ctx, kind, slug, None)
+    """Read live Fleet receipts for one page, without message bodies, and on request what its buttons start."""
+    return await _requests(request, ctx, kind, slug, None, preview=preview)
 
 
 @router.post("/page-requests/v1/{kind}/{slug}")
