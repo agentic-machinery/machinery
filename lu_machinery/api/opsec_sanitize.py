@@ -148,8 +148,12 @@ async def opsec_path_sanitizer_middleware(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    """Bound and sanitize JSON and textual API responses before they are sent."""
+    """Bound and sanitize JSON and text, including files, before sending them."""
     api = request.url.path.startswith("/api/")
+    # FileResponse must send the bytes through this middleware for inspection.
+    if "http.response.pathsend" in request.scope.get("extensions", {}):
+        request.scope["extensions"] = dict(request.scope["extensions"])
+        del request.scope["extensions"]["http.response.pathsend"]
     if not api and request.method == "GET":
         # A slice can omit the part of a path that identifies it as sensitive.
         # Serve whole files so the sanitizer can inspect the complete body.
@@ -160,10 +164,16 @@ async def opsec_path_sanitizer_middleware(
     response = await call_next(request)
     content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     json_content = content_type == "application/json" or content_type.endswith("+json")
-    api_text = api and content_type.startswith("text/")
-    if content_type == "multipart/byteranges" or (response.status_code == 206 and (json_content or api_text)):
+    inspect_body = (
+        json_content
+        or content_type.startswith("text/")
+        or content_type.endswith("+xml")
+        or content_type in {"application/xml", "application/javascript", "application/ecmascript",
+                            "application/yaml", "application/x-yaml"}
+    )
+    if content_type == "multipart/byteranges" or (response.status_code == 206 and inspect_body):
         return JSONResponse({"detail": "unsupported representation for response sanitization"}, status_code=502)
-    if not (json_content or api_text) or request.method == "HEAD" or response.status_code in (204, 304):
+    if not inspect_body or request.method == "HEAD" or response.status_code in (204, 304):
         return response
 
     if response.headers.get("content-encoding", "identity").lower() != "identity":

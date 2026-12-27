@@ -2668,7 +2668,7 @@ class PrometheusMetricsMiddleware:
 
 
 class MonitorBrowserRequestMiddleware:
-    """Apply the browser request guard before any Monitor HTTP route runs."""
+    """Check the listener, authority and browser headers before any Monitor HTTP route runs."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -2845,10 +2845,11 @@ def create_app(
             cap_lean_orient=_cap_lean_orient,
         )
     factory_app.add_middleware(MonitorRequestBodyLimitMiddleware)
-    factory_app.add_middleware(MonitorBrowserRequestMiddleware)
     factory_app.middleware("http")(resilience_middleware)
     factory_app.middleware("http")(opsec_path_sanitizer_middleware)
     factory_app.add_middleware(metrics.wrap)
+    # Metrics can answer directly, so the authority check must wrap it too.
+    factory_app.add_middleware(MonitorBrowserRequestMiddleware)
     # Outermost, so refusals from the inner layers (body bound, browser guard,
     # saturation) carry the headers too.
     factory_app.add_middleware(MonitorResponseHeadersMiddleware)

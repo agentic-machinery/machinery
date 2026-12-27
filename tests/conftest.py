@@ -3263,6 +3263,17 @@ def pytest_configure(config: pytest.Config) -> None:
     config._fleet_comms_primary = primary
     fleet_env = pytest.MonkeyPatch()
     config.add_cleanup(fleet_env.undo)
+    # TestClient derives the ASGI listener from base_url. Some Monitor clients
+    # are constructed at collection time, before session fixtures can run.
+    from fastapi import testclient
+
+    class MonitorTestClient(testclient.TestClient):
+        def __init__(self, app: Any, *args: Any, **kwargs: Any) -> None:
+            if not args and hasattr(getattr(app, "state", None), "metrics_snapshot"):
+                kwargs.setdefault("base_url", "http://127.0.0.1:8765")
+            super().__init__(app, *args, **kwargs)
+
+    fleet_env.setattr(testclient, "TestClient", MonitorTestClient)
     # The host binding file (host_context.DEFAULT_PATH) exists only on bound
     # hosts, where it must agree with the LU_STATE_ROOT set below or every
     # loader refuses with legacy_conflict; CI has no such file. Point the
