@@ -17,7 +17,17 @@ The queue keeper and recovery enqueue use this check too. No page history is wri
 To withdraw a life or history lesson, keep its record and set `"published": false` for `hidden, not checked`.
 Resolve each reported point, restore any unreadable evidence marked `unknown`, and retry with the reviewed head.
 
-Keep one answer per line with the matching task ID or ordered list. Older records use answer hashes.
+Keep every JSON answer from a teacher reply on its own line, unchanged and in order.
+Keep consecutive answers from one run together and on one page version. Name the run
+once in `task`, or list run IDs in order. Older lists can repeat an ID for each answer.
+Several answers from one run cannot supply a required rereading. If the check names
+missing answer digests, match each against the original reply and restore the missing
+lines. Keep prose notes separate from JSON answers.
+
+For a sentence in the teacher’s `must` list, copy the sentence exactly into the
+corresponding repair’s `issue`. For a structured finding, match both `place` and
+`issue`.
+
 Include page, step and fingerprint in review briefs. Post the exact reply and keep the link and time.
 For sound, use the dispatch task ID as runner and its nonce as run ID. Include `Sound run: <run_id> <sound_sha256>` on a line
 in the sound answer and final verdict. Record independent Ukrainian approval on the final PR head.

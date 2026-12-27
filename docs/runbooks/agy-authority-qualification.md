@@ -100,9 +100,9 @@ blocker. Do not discover prerequisites by spending the held-out benchmark.
 | Enforced actual effort | Adapter argv/config demonstrates requested effort reaching the CLI; provider/runtime-owned evidence demonstrates the actual effective effort on that invocation | Change the effort in a controlled probe and verify the attested change; unsupported or contradictory values refuse before work. A high-suffixed model, CLI help, TUI default or request metadata alone is insufficient |
 
 Devops owns unresolved candidate availability, full prerequisite evidence and
-actual qualification. Infra owns #9302 role migration. The installed CLI has an
-effort flag but the inspected adapter does not wire it; actual identity proof
-has not been established here. Content-review tooling is not a substitute for
+actual qualification. Infra owns #9302 role migration. The adapter behavior above
+establishes which arguments reach the CLI. Actual identity and effective
+effort still require evidence from the invocation. Content-review tooling is not a substitute for
 the missing native authority-review proof. The 2026-10-08 approval lifts the
 driver exclusion and admits low-risk and medium-risk code review; operator orders
 GEMINI-TIERS-1119 (2026-11-19) and NEON-SOLTIER-1120 (2026-11-20) admit Gemini 4
