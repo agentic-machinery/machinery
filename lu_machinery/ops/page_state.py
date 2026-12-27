@@ -8,6 +8,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import re
 import subprocess
 import unicodedata
@@ -246,7 +247,13 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
         fields(data.get("verdicts", {}), "ukrainian_check final_read")
         fields(data.get("sound_check_run", {}), "runner run_id")
         for item in data.get("must", []):
-            fields(item, "place issue quote proof status before_count correct_before excerpt_counts")
+            fields(item, "place issue quote proof status before_count correct_before excerpt_counts added added_before")
+            if "added" in item or "added_before" in item:
+                counts = item.get("added_before")
+                if (item.get("status") != "repaired" or not isinstance(item.get("added"), str)
+                        or not re.search(r"\w", item["added"]) or counts != [0, 0]
+                        or not all(type(n) is int for n in counts)):
+                    raise Invalid("invalid added words or original counts")
             if "excerpt_counts" in item and not excerpt_counts(item["excerpt_counts"]):
                 raise Invalid("invalid excerpt counts")
     elif kind == "source_check":
@@ -284,8 +291,13 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
         if not isinstance(data.get("sound", {}), dict):
             raise Invalid("invalid recording list")
         for clip in data.get("sound", {}).values():
-            fields(clip, "away by edge heard instead listened listened_by listener listener_mode loudness "
-                         "said seconds sha256 stress text vowels wait word")
+            # Acoustic measurements evolve independently. They still enter the signed digest.
+            if not isinstance(clip, dict):
+                raise Invalid("invalid recording")
+            fields({k: v for k, v in clip.items() if not (
+                type(v) is int or (type(v) is float and math.isfinite(v))
+            )}, "away by edge heard instead listened listened_by listener listener_mode loudness "
+                "said seconds sha256 stress text vowels wait word")
         if "sound_recorded_at" in data:
             timestamp(data["sound_recorded_at"])
         if "sound_check_run" in data:
@@ -474,30 +486,58 @@ def parse_units(raw: bytes | None) -> dict[str, str | None]:
     return units
 
 
-def unchanged_reading(data: Mapping[str, Any], *, max_depth: int) -> bool:
-    """Only complete answers for one unchanged text excuse repeating a step out of sequence."""
+def reading_change(data: Mapping[str, Any], *, max_depth: int) -> str | None:
+    """Only the reader's answers can establish which ordering exceptions apply."""
     response = data.get("response")
-    if data.get("must") or "before_fingerprint" in data or not isinstance(response, str) or not response.strip():
-        return False
+    if not isinstance(response, str) or not response.strip():
+        return None
     try:
         replies = [decode(line, max_depth=max_depth) for line in response.splitlines() if line.strip()]
     except Invalid:
-        return False
-    return all(isinstance(a, dict) and a.get("fingerprint") == data.get("fingerprint") and a.get("must") == []
-               for a in replies)
+        return None
+    if not all(isinstance(a, dict) and isinstance(a.get("must"), list) for a in replies):
+        return None
+    current = data.get("fingerprint")
+    if not current or replies[-1].get("fingerprint") != current:
+        return None
+    if data.get("before_fingerprint") and replies[0].get("fingerprint") == data["before_fingerprint"] != current:
+        return "repaired"
+    if not data.get("must") and "before_fingerprint" not in data and all(
+        a.get("fingerprint") == current and not a["must"] for a in replies
+    ):
+        return "unchanged"
+    return None
 
 
-def predecessors(sid: str, needs: list[str], unchanged: bool) -> set[str]:
+def predecessors(
+    sid: str, needs: list[str], change: str | None, steps: Mapping[str, Mapping[str, Any]], *, a1: bool,
+) -> set[str]:
+    """Match teacher_read.validate_step_order, including the dependencies of parallel A1 work."""
     result = set(needs)
-    if unchanged:
+    if change:
         if sid == "teacher_repairs":
             result.discard("ukrainian_check")
             result.add("teacher_read")
-        elif sid == "teacher_reread":
+        elif sid == "teacher_reread" and change == "unchanged":
             result.discard("teacher_repairs")
             result.add("teacher_read")
         elif sid == "final_read":
-            result.update(("ukrainian_check", "teacher_repairs"))
+            result.add("ukrainian_check")
+            if change == "unchanged":
+                result.add("teacher_repairs")
+    if a1:
+        redo = steps.get("sound", {}).get("redo") or {}
+        if sid == "final_read" or sid in redo.get("invalidates", []):
+            result.add("sound")
+        if sid in {"teacher_read", "ukrainian_check", "teacher_repairs", "teacher_reread"} and "sound" in result:
+            result.remove("sound")
+            prior = "edit" if sid in {"teacher_read", "ukrainian_check"} else "auto_checks"
+            result.update(steps.get(prior, {}).get("needs", []))
+        elif sid == "sound":
+            result.discard("auto_checks")
+            result.update(steps.get("edit", {}).get("needs", []))
+        elif sid == "publish":
+            result.add("auto_checks")
     return result
 
 

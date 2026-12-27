@@ -1966,7 +1966,7 @@ def _evaluate_teacher_read(
         "recorded_at": data.get("recorded_at"),
         "step_timestamps": data.get("step_timestamps", {}),
         "verdict_links": data.get("verdicts"),
-        "unchanged": page_state.unchanged_reading(data, max_depth=_MAX_JSON_DEPTH),
+        "reading_change": page_state.reading_change(data, max_depth=_MAX_JSON_DEPTH),
         "page_fingerprint": _fingerprint(fp) if data.get("page") == public_page else None,
         "owner_question": data.get("owner_question") is True or (
             isinstance(data.get("about_plan"), list) and any(isinstance(v, str) and v.strip() for v in data["about_plan"])
@@ -2983,7 +2983,11 @@ def _bind_receipts(
         ev for step, ev in zip(steps, evaluations, strict=True)
         if step["proof"]["kind"] == "teacher_read" and ev.get("proved")
     ]
-    unchanged_text = bool(teachers) and all(ev.get("unchanged") for ev in teachers)
+    changes = {ev.get("reading_change") for ev in teachers}
+    change = changes.pop() if len(changes) == 1 else None
+    by_id = {s["id"]: s for s in steps}
+    # Older courses with a review_of_record step have no final listening to replace the sound dependency.
+    a1 = bool(re.fullmatch(r"lesson-\d+", slug) and "sound" in by_id and "final_read" in by_id)
     fingerprints = {ev.get("page_fingerprint") for ev in teachers}
     timestamps = {
         key: value for ev in teachers if isinstance(ev.get("step_timestamps"), dict)
@@ -3067,11 +3071,13 @@ def _bind_receipts(
             # repeated for them leaves it valid. The publication still follows both.
             approval_needs[sid] = needs
             continue
+        prior_steps = page_state.predecessors(
+            sid, before[sid] if pkind == "teacher_read" else needs, change, by_id, a1=a1,
+        )
         if moment is not None and any(
-            (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
+            (prior := times.get(n)) is not None and (moment < prior or (moment == prior and (a1 or pkind == "live_check")))
             and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
-            for n in [*page_state.predecessors(sid, before[sid] if pkind == "teacher_read" else needs, unchanged_text),
-                      *(dep for name in needs for dep in approval_needs.get(name, ()))]
+            for n in [*prior_steps, *(dep for name in needs for dep in approval_needs.get(name, ()))]
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
                       explanation="The check did not follow its required earlier step.")

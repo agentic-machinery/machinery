@@ -3550,3 +3550,24 @@ def test_page_of_the_old_courses_never_comes_back_into_the_page_history(tmp_path
     client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     assert client.get("/api/state/page/v1/a1/lesson-01").status_code == 200
     assert [client.get(f"/api/state/page/v1/{key}").status_code for key in old] == [404] * len(old)
+
+
+def test_monitor_does_not_expire_text_readings_when_sound_or_automatic_checks_finish_later() -> None:
+    """A renewed sound receipt outdates the final listening, while the text readings remain current."""
+    steps = _a1_workflow()["steps"]
+    sound = next(step for step in steps if step["id"] == "sound")
+    sound["redo"] = {"role": "sound-worker", "invalidates": ["teacher_read", "teacher_reread", "final_read"]}
+    steps = [s for s in steps if s["id"] in {"sound", "teacher_read", "auto_checks", "final_read"}]
+    steps.append({"id": "final_read", "needs": ["teacher_read"], "proof": {"kind": "github_verdict"}})
+
+    def bind(sound_minute: int) -> set[str]:
+        times = {"auto_checks": 9, "sound": sound_minute, "teacher_read": 3, "final_read": 8}
+        events = []
+        for step in steps:
+            when = f"2026-12-25T10:{times[step['id']]:02d}:00Z"
+            events.append({"proved": True, "page_fingerprint": "a" * 64, "when": when, "recorded_at": when})
+        _, results = page_life._bind_receipts(steps, events, slug="lesson-02")
+        return {s["id"] for s, ev in zip(steps, results, strict=True) if not ev["proved"]}
+
+    assert bind(7) == set()
+    assert bind(8) == bind(10) == {"final_read"}
