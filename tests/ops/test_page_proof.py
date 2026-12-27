@@ -1138,3 +1138,21 @@ def test_deleting_a_page_with_its_index_leaves_no_page_to_publish(site):
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
     assert proof.publication(None, None, None) is None
     assert proof.main(["--pr", "42"]) == 0
+
+
+@pytest.mark.parametrize("course", [True, False])
+def test_removing_a_story_cannot_hide_a_surviving_course_or_block_a_retired_unversioned_story(site, course):
+    """Routes can have two sources. Removing the numbered one must still check a surviving course page."""
+    api = site[2]
+    changes = [dict(filename=LIFE, status="removed")]
+    if course:
+        path = f"site/src/content/docs/{PERSON}.mdx"
+        changes += [dict(filename=f"site/page-versions/{PERSON}/index.json", status="removed"),
+                    dict(filename=path, status="added")]
+        api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode(b"Course").decode()}
+    api["pulls/42"]["changed_files"] = len(changes)
+    api["pulls/42/files?per_page=100&page=1"] = changes
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
+    assert bool(proof.publication(None, None, None)) == course
+    assert proof.main(["--pr", "42"]) == int(course)

@@ -682,17 +682,20 @@ def edition_path(path):
                             "site/src/data/bio/entries/", "site/src/data/history/lessons/"))
 
 
-def deleted_pages(files):
-    """Only a paired removal retires a page. An absent asset or index still needs a check."""
+def deleted_pages(files, get, head):
+    """Retire a removed source only when the target has neither an edition nor another page at that address."""
     removed = {f["filename"] if f["status"] == "removed" else f.get("previous_filename") for f in files}
-    removed.difference_update(f["filename"] for f in files if f["status"] != "removed")
     deleted = set()
-    for path in removed:
-        if path and (match := re.fullmatch(r"site/page-versions/([^/]+)/([^/]+)/index\.json", path)):
-            kind, slug = match.groups()
-            source = SWITCH.get(kind, "site/src/data/a1/lessons/{}/lesson.ts").format(slug)
-            if kind in NEW_WORKFLOWS and source in removed:
-                deleted.add(f"{kind}/{slug}")
+    read = contents(get, head)
+    for page in changed_paths(path for path in removed if path and edition_path(path)):
+        if not page_state.VERSIONED.fullmatch(page):
+            continue
+        kind, slug = page.split("/")
+        source = SWITCH.get(kind, "site/src/data/a1/lessons/{}/lesson.ts").format(slug)
+        if source in removed and all(read.raw(p) is None for p in (
+            source, f"site/page-versions/{page}/index.json", f"site/src/content/docs/{page}.md", f"site/src/content/docs/{page}.mdx",
+        )):
+            deleted.add(page)
     return deleted
 
 
@@ -837,7 +840,7 @@ def comparison(get, base, head, metadata=None):
         metadata = set()
     # GitHub truncates the file list at 300.
     files = local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
-    return sorted(set(changed(files, metadata)) - deleted_pages(files))
+    return sorted(set(changed(files, metadata)) - deleted_pages(files, get, head))
 
 
 def local_files(base, head):
@@ -940,7 +943,7 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 raise ValueError
             metadata = set()
             records = recorded(files)
-            pages = sorted({*changed(files, metadata), *records} - deleted_pages(files))
+            pages = sorted({*changed(files, metadata), *records} - deleted_pages(files, get, head))
             rows = list(target(get, head, pages, (args.pr, head), metadata=metadata - records))
         for row in rows:
             print(row)
