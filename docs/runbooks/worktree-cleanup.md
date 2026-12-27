@@ -66,7 +66,7 @@ delivery; it does not authorize another enqueue. Post-merge common closeout
 remains mandatory.
 A repair starts in a fresh managed worktree from the pushed branch.
 Local branch removal uses supported safe cleanup only after its tree is gone
-and publication is proven. Remote branches remain until `MERGED`.
+and publication is proven. For a PR being landed, keep its remote branch until `MERGED`.
 
 ## Safety contract
 
@@ -496,6 +496,12 @@ keep the branch. Both the recorded head and `refs/pull/<number>/head` must match
 the live remote tip. The same guards and full offline bundle procedure below apply.
 The receipt includes `pr_number`. All checks run again before the exact leased
 remote deletion. A local branch stays.
+
+Without an exact merged head, a closed PR with a mismatched tip keeps the branch
+even when ancestry or patch equivalence would otherwise allow deletion. This
+also protects local-only branches. A task may hold a branch under an unrelated
+task ID, so a batch containing closed PR candidates checks every archived task.
+An unreadable record keeps the whole remote batch, including salvage branches.
 
 Refresh tracking refs and count `archive-salvage` decisions in `branch_sweep --json`.
 Remote `salvage/*` tips must exceed `branch_sweep.yaml`'s `salvage_after_days` by

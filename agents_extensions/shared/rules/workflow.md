@@ -331,7 +331,7 @@ delivery; it does not authorize another enqueue. Post-merge common closeout
 remains mandatory.
 A repair starts in a fresh managed worktree from the pushed branch.
 Local branch removal uses supported safe cleanup only after its tree is gone
-and publication is proven. Remote branches remain until `MERGED`.
+and publication is proven. For a PR being landed, keep its remote branch until `MERGED`.
 
 ### Post-merge cleanup — the single landing and cleanup recipe
 
@@ -348,8 +348,8 @@ PR and that its temporary residue and local and remote branches are gone before
 the next large dispatch. `merge_closeout` keeps the branch-gone proof and removes
 no worktree; a worktree still registered is a residual it reports. A non-zero
 exit or a residual blocks closeout: record its evidence and owner and resolve
-safely, never retry with `--force`. Remote branches may be deleted only after
-`MERGED`; queued is not merged.
+safely, never retry with `--force`. Only `MERGED` authorizes `merge_closeout`
+to delete the PR’s remote branch. A queued PR still needs its head.
 
 At settlement the dispatcher removes each task's own worktree, review trees
 included (read-only trees always; write trees when clean and published on the
