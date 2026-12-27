@@ -1542,7 +1542,7 @@ def test_consumer_collection_names_the_candidate_interpreter(monkeypatch, tmp_pa
 
 
 def test_product_sandbox_runs_pytest_and_npm_children_with_private_writable_temp(monkeypatch, tmp_path):
-    """Defect class: missing sandbox resources prevent the product checks from running."""
+    """Defect class: product pytest tries to create its host binding on the read-only host."""
     if shutil.which("bwrap") is None:
         pytest.skip("bubblewrap is not installed")
 
@@ -1569,8 +1569,13 @@ from pathlib import Path
 import subprocess
 import sys
 
+from lu_machinery.common.scratch import ensure_scratch_root
+
 
 def test_boundary(capfd):
+    scratch = ensure_scratch_root()
+    assert scratch.is_relative_to("/tmp")
+    (scratch / "host.v1.json").touch()
     subprocess.run([sys.executable, "-c", "print('captured child')"], check=True, timeout=30)
     assert capfd.readouterr().out == "captured child\\n"
     with open("/dev/null", "rb+") as device:

@@ -4137,6 +4137,7 @@ class Cut:
     ) -> None:
         """Run the installed-wheel CI test selection and the product's deployment entry point."""
         from lu_machinery.ci import junit_results
+        from lu_machinery.ci.data_tier import CHILD_SCRATCH_ROOT
 
         self.step = "product key tests"
         pin = self.work / "src/.github/workflows/product-consumer.pin"
@@ -4145,6 +4146,8 @@ class Cut:
         # Product CI starts without a state binding. The collection binding would
         # hide a candidate that needs a state root before the test fixtures set one.
         env = self.scratch_env(
+            # Pytest creates its own host binding under scratch before fixtures run.
+            LU_SCRATCH_ROOT=str(CHILD_SCRATCH_ROOT),
             LU_PRODUCT_ROOT=str(product),
             LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=str(product),
             LEARN_UKRAINIAN_PYTHON=str(python),
