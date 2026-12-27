@@ -1516,7 +1516,7 @@ def release_ci_wait(
     bound: dict[str, Any], get_json: Callable[[str], object], repository: str, pr_number: int,
     head_sha: str, step_prefix: str, version: str, *, before_review: bool = False,
 ) -> AdvanceReport | None:
-    """Raise on failed or unverifiable CI. A returned wait blocks enqueue and red-CI recovery, but permits review."""
+    """Raise on failed or unverifiable CI. A wait blocks release PR dispatch, recovery and enqueue."""
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
     from lu_machinery.orchestration.integration_sweep import REQUIRED_CHECKS
     from lu_machinery.publish.merge_guard import bound_rollup_judgment
@@ -1862,14 +1862,13 @@ def _advance_pr_review(
                 f"{step_prefix}_review",
                 f"review was already dispatched for {repository}#{pr_number}@{head_sha[:12]} but no task record exists",
             )
-        # A failed check or an unverifiable head raises before we reserve a review.
-        # Pending checks run alongside review. _advance_pr waits for them before enqueue.
+        # Settlement can publish a verdict immediately. Wait before reserving either attempt.
         waiting = release_ci_wait(
             *ports.pr_checks_rollup(repository, pr_number), repository, pr_number, head_sha, step_prefix, version,
             before_review=True,
         )
-        if waiting and marker == "review_retry_head":
-            return waiting  # Preserve the one retry until the reviewer has complete evidence.
+        if waiting:
+            return waiting
         pr_state[marker] = head_sha
         _save_state(state_dir, state)
         try:
@@ -1878,7 +1877,7 @@ def _advance_pr_review(
             pr_state.pop(marker)  # no review started, so the next run may dispatch it
             raise
         if not dispatched:
-            # An older dispatcher or a retry during a rerun can return waiting_ci.
+            # CI can restart between our probe and the dispatcher's check.
             pr_state.pop(marker)
             _save_state(state_dir, state)
             return AdvanceReport(
@@ -1916,7 +1915,7 @@ def _advance_pr_review(
 
     active = [run for run in exact_runs if run.record.get("status") in _ACTIVE_REVIEW_STATUSES]
     if active:
-        # Remember a CI failure even if the parallel review has not returned yet.
+        # Remember a CI failure even if an active review has not returned yet.
         release_ci_wait(
             *ports.pr_checks_rollup(repository, pr_number), repository, pr_number, head_sha, step_prefix, version,
             before_review=True,
@@ -1952,7 +1951,11 @@ def _advance_pr_review(
         # from the original attempt and never retry over another failed execution.
         if len(exact_runs) == 1:
             return dispatch("review_retry_head")
-        raise AdvanceStopError(f"{step_prefix}_review", "no complete review after multiple attempts")
+        raise AdvanceStopError(
+            f"{step_prefix}_review",
+            f"No complete review for {repository}#{pr_number}@{head_sha[:12]} after {len(exact_runs)} attempts"
+            f" ({len(done_runs)} incomplete without findings). Automatic retry exhausted.",
+        )
 
     # If any settled run at this head rejected, record it first so GitHub holds the rejection, then stop.
     selected_run, model, _family, _verdict_label = next(
@@ -2708,7 +2711,7 @@ class LiveAdvancePorts:
             "--expected-head", head_sha,
         )
         proc = self._run(argv, cwd=self.primary, env=env, timeout=300)
-        if proc.returncode != 0:
+        if proc.returncode not in (0, release_cut.EXIT_WAITING_CI):
             raise _refused(
                 f"{kind.replace('-', '_')}_dispatch_review",
                 f"dispatch-review refused: {_single_line(proc.stderr or proc.stdout)}",
@@ -2720,7 +2723,9 @@ class LiveAdvancePorts:
             raise AdvanceStopError("dispatch_review", "missing or mismatched release review receipt")
         status = receipt.get("review_status")
         if status == "waiting_ci":
-            return False
+            return False  # Older commands returned this receipt with exit 0.
+        if proc.returncode == release_cut.EXIT_WAITING_CI:
+            raise AdvanceStopError("dispatch_review", "CI wait exit without a waiting_ci receipt")
         if status not in ("dispatched", "already_in_flight", "already_completed", "already_approved", "trivial_skipped"):
             raise AdvanceStopError("dispatch_review", "unexpected release review status")
         return True

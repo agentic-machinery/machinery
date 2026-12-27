@@ -4034,7 +4034,7 @@ def _wheel_release(version):
     }]}
 
 
-@pytest.mark.parametrize("pending", [True, False])
+@pytest.mark.parametrize("pending", ["adopt", "post-release"])
 def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, monkeypatch, capsys, pending):
     """Defect class: a release PR (adopt, post-release, or rehearsal-pin) is created or readied without an automatic
     resolver-picked review dispatch and owner custody, or duplicates/misses reviews across unchanged and moved heads."""
@@ -4151,6 +4151,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     dispatched_commands: list[list[str]] = []
     resolver_calls: list[list[str]] = []
     real_run = cut.run
+    running = {"name": "CI Gate", "status": "IN_PROGRESS"}
 
     def fake_publisher(*args):
         verb = args[0]
@@ -4164,7 +4165,8 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
                 "state": "OPEN",
                 "isDraft": "--draft" in args,
                 "headRefName": args[args.index("--head") + 1],
-                "headRefOid": head_sha, "statusCheckRollup": [_GREEN_GATE],
+                "headRefOid": head_sha,
+                "statusCheckRollup": [running if number == 2145 and pending == "post-release" else _GREEN_GATE],
                 "baseRefName": "main",
                 "baseRefOid": repo_base,
                 "title": args[args.index("--title") + 1],
@@ -4278,26 +4280,23 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert adopt_handoff["decision_owner"] == "claude-cto"
     assert adopt_handoff["head"] == cut.adopt_head
 
-    # 2. Dispatch on readiness, binding the actual CI evidence to the exact head.
+    # 2. Readiness alone must not spend a review while CI is pending.
     adopt_pr = pr_table[(public_repo, 13702)]
-    adopt_pr["statusCheckRollup"] = [
-        {"name": "CI Gate", "status": "IN_PROGRESS"} if pending else
-        {**_GREEN_GATE, "detailsUrl": f"https://github.com/{public_repo}/actions/runs/1208/job/42"},
-        {"context": "fleet/cross-family-review", "state": "PENDING"},
-    ]
+    green = {**_GREEN_GATE, "detailsUrl": f"https://github.com/{public_repo}/actions/runs/1208/job/42"}
+    review_pending = {"context": "fleet/cross-family-review", "state": "PENDING"}
+    adopt_pr["statusCheckRollup"] = [running if pending == "adopt" else green, review_pending]
     cut.promote("release notes\n")
+    if pending == "adopt":
+        assert not dispatched_commands and not resolver_calls
+        waiting = cut.review_outcomes["adopt"]
+        assert isinstance(waiting, release_cut.ReleasePrReviewOutcome) and waiting.review_status == "waiting_ci"
+        adopt_pr["statusCheckRollup"] = [green, review_pending]
+        cut._dispatch_cut_pr_review(repo_spec="public", pr_number=13702, kind="adopt")
     assert len(dispatched_commands) == 1
     adopt_cmd = dispatched_commands[0]
     brief = Path(adopt_cmd[adopt_cmd.index("--prompt-file") + 1]).read_text()
-    if pending:
-        assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" not in brief
-        assert "CI Gate: pending" in brief
-        # The recorder treats omitted review_complete as a terminal BLOCKED verdict.
-        assert '`overall.correctness: "uncertain"`' in brief
-        assert "`overall.review_complete: false`" in brief and "`findings: []`" in brief
-    else:
-        assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" in brief
-        assert "1208" in brief and "may still be running" not in brief
+    assert f"CI Gate: SUCCESS at `{cut.adopt_head}`" in brief
+    assert "1208" in brief and "may still be running" not in brief
     assert "sha256:" + "d" * 64 in brief and "lu_machinery-0.1.98-py3-none-any.whl" in brief
     assert "--agent" in adopt_cmd and adopt_cmd[adopt_cmd.index("--agent") + 1] == "codex"
     assert "--codex-account" in adopt_cmd and adopt_cmd[adopt_cmd.index("--codex-account") + 1] == "b-sub"
@@ -4314,9 +4313,15 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert adopt_outcome.custody_status == "already_recorded"
     assert adopt_outcome.reviewer_model == "gpt-6.2-sol"
 
-    # 3. A green post-release PR can dispatch with the gate result inline.
+    # 3. Post-release must also wait for the gate and supply its result inline.
     post_num = cut.post_release("### Changed\n\n- Speed up releases\n")
     assert post_num == 2145
+    if pending == "post-release":
+        assert len(dispatched_commands) == len(resolver_calls) == 1
+        waiting = cut.review_outcomes["post-release"]
+        assert isinstance(waiting, release_cut.ReleasePrReviewOutcome) and waiting.review_status == "waiting_ci"
+        pr_table[(machinery_repo, 2145)]["statusCheckRollup"] = [_GREEN_GATE]
+        cut._dispatch_cut_pr_review(repo_spec="machinery", pr_number=2145, kind="post-release")
     assert len(dispatched_commands) == 2
     post_cmd = dispatched_commands[1]
     post_brief = Path(post_cmd[post_cmd.index("--prompt-file") + 1]).read_text()
@@ -4330,7 +4335,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     post_outcome = cut.review_outcomes["post-release"]
     assert isinstance(post_outcome, release_cut.ReleasePrReviewOutcome)
     assert post_outcome.review_status == "dispatched"
-    assert post_outcome.custody_status == "recorded"
+    assert post_outcome.custody_status == ("already_recorded" if pending == "post-release" else "recorded")
 
     # 4. Rehearsal-pin PR (machinery-infra) via CLI `release_cut dispatch-review`:
     #    - refuses draft first
@@ -4339,7 +4344,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     #    - dispatches a fresh review when head moves to H2 and updates custody head
     pr_table[(infra_repo, 42)] = {
         "number": 42, "state": "OPEN", "isDraft": True,
-        "headRefName": "release/rehearsal-pin-0.1.98", "headRefOid": infra_head_1, "statusCheckRollup": [_GREEN_GATE],
+        "headRefName": "release/rehearsal-pin-0.1.98", "headRefOid": infra_head_1, "statusCheckRollup": [running],
         "baseRefName": "main", "baseRefOid": infra_base_sha,
         "title": "chore(rehearsal): pin lu-machinery 0.1.98",
         "url": f"https://github.com/{infra_repo}/pull/42", "isCrossRepository": False,
@@ -4349,6 +4354,20 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     monkeypatch.setattr(Cut, "run", lambda self, argv, **kwargs: fake_run(argv, **kwargs))
     monkeypatch.setattr(Cut, "_pr_head_approved", lambda self, *_a, **_k: False)
 
+    # A green gate with Analyze still running must not give a manual retry a successful exit.
+    repo, number, key, cmd = (
+        (public_repo, 13702, "public", adopt_cmd) if pending == "adopt"
+        else (machinery_repo, 2145, "machinery", post_cmd)
+    )
+    prior = tasks / f"{cmd[cmd.index('--task-id') + 1]}.json"
+    prior.write_text(json.dumps({**json.loads(prior.read_text()), "status": "failed"}))
+    pr_table[(repo, number)]["statusCheckRollup"] = [_GREEN_GATE, {"name": "Analyze", "status": "IN_PROGRESS"}]
+    capsys.readouterr()
+    assert main(["dispatch-review", "--repo", key, "--pr", str(number)]) == 3
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["review_status"] == "waiting_ci" and receipt["task_id"] is None
+    assert receipt["head"] == pr_table[(repo, number)]["headRefOid"]
+
     # Draft rehearsal-pin PR is refused fail-closed.
     assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 1
     assert "RELEASE_REVIEW_DRAFT_REFUSED" in capsys.readouterr().err
@@ -4356,7 +4375,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
 
     # Ready rehearsal-pin PR at H1 dispatches once and prints JSON receipt.
     pr_table[(infra_repo, 42)]["isDraft"] = False
-    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42", "--work", str(work)]) == 0
     first_receipt = json.loads(capsys.readouterr().out)
     assert first_receipt["kind"] == "rehearsal-pin"
     assert first_receipt["review_status"] == "dispatched"
@@ -4364,6 +4383,11 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     assert first_receipt["head"] == infra_head_1
     assert first_receipt["reviewer_model"] == "gpt-6.2-sol"
     assert len(dispatched_commands) == 3
+    rehearsal_cmd = dispatched_commands[-1]
+    brief = Path(rehearsal_cmd[rehearsal_cmd.index("--prompt-file") + 1]).read_text()
+    assert "CI Gate: pending" in brief and "CI Gate: SUCCESS" not in brief
+    assert '`overall.correctness: "uncertain"`' in brief
+    assert "`overall.review_complete: false`" in brief and "`findings: []`" in brief
 
     # Duplicate invocation on unchanged head H1 produces ZERO extra review dispatches.
     assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
@@ -4395,7 +4419,7 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
     record["status"] = "failed"
     record_path.write_text(json.dumps(record))
     pr_table[(infra_repo, 42)]["statusCheckRollup"] = [{"name": "CI Gate", "status": "IN_PROGRESS"}]
-    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 3
     assert json.loads(capsys.readouterr().out)["review_status"] == "waiting_ci"
     assert len(dispatched_commands) == 4
 

@@ -82,7 +82,10 @@ may authorize and run a manual cut directly (`release_cut cut --x-agent <trailer
 ## What one run does
 
 `release_cut cut` releases `release-cut.lock` as soon as the release is promoted, the adoption PR
-is marked ready, and its adoption review is dispatched alongside CI. It exits without waiting for
+is marked ready, and its review is handed off. A `waiting_ci` receipt leaves the first dispatch
+to `advance` without holding the cut lock. Standalone `dispatch-review` exits 3 on
+`waiting_ci`. The next `advance` run checks again, including when a previous version
+returned that receipt with exit 0. The cut exits without waiting for
 `complete_adoption_review()`, without opening a premature post-release PR before adoption merges,
 and without sending a duplicate happy-path `claude-cto` notice.
 
@@ -96,16 +99,17 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
 `release_cut` holds its own lock, and performs at most one due step on the newest promoted release:
 
 1. **Product adoption PR (`release/lu-machinery-<version>`):**
-   - Review starts while CI runs on the same head. A failed check, a changed head or an
-     unverifiable rollup stops dispatch. The brief identifies pending CI and supplies the
-     published wheel URL and digest. An incomplete first review can retry only once
-     CI is green. Enqueue still requires a successful CI Gate.
+   - A missing or pending CI Gate defers dispatch until it succeeds on the current head.
+     The review's own pending status does not block dispatch. A failed check, a changed
+     head or an unverifiable rollup stops dispatch. The brief supplies the CI result
+     and published wheel URL and digest. Enqueue checks the full rollup again.
    - After a CI failure, a green replacement commit on the same PR gets its own
      review. The previous approval cannot authorize enqueue. The saved `red_ci_head`
      identifies the superseded run across retries. A recorded rejection still stops the release.
    - Waits while an exact-head review task is spawning or running. A finding-free reply
-     with `overall.review_complete: false` publishes no verdict. One retry can run on the
-     same green head. A second incomplete attempt stops advancement.
+     with `overall.review_complete: false` publishes no verdict. The next run on the same
+     green head starts one automatic retry. A second incomplete attempt stops advancement
+     and sends one notice identifying the PR and head.
    - Records a settled, attested review of the exact present head through
      `lu_machinery.review.record_cf_verdict` from a real Git checkout (anchoring to the target
      repository checkout even if `primary_root` is a non-repo working directory).
