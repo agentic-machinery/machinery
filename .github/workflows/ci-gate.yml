@@ -691,6 +691,9 @@ jobs:
           fi
           python -m lu_machinery.lint.lint_test_waits
 
+      - name: Check machinery guardrails
+        run: python -m lu_machinery.lint.guardrails
+
       - name: Run test date-bomb lint
         run: python -m lu_machinery.lint.lint_test_dates
 
