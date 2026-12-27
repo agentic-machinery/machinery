@@ -13,7 +13,9 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
   ``correlation_id``; the body comes on stdin. Beyond ``claude-cto`` and the task's dispatcher, a writer
   needs its run nonce and a live or queued worker recipient. Both releases must support worker mail.
   A retry after the recipient ends is refused even if the original send was already stored.
-- ``receive``: nothing more;
+- ``helper-dispatch``: a bounded read-only helper on this writer's peer, with the brief on stdin.
+  ``helper-status`` and ``helper-cancel`` follow this run's own helper. Wait shares the review wait transport.
+- ``receive``: the run nonce for a placed child;
 - ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
 - ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and its own
   author provenance (repository, agent, model), which the peer's pre-push owned-path check
@@ -98,6 +100,8 @@ _REVIEW_FIELDS = {
         "silence_timeout", *_ACCOUNT_FLAGS, "provider",
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
+    "helper-status": frozenset({"review_task", "review_nonce"}),
+    "helper-cancel": frozenset({"review_task", "review_nonce"}),
     "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
     "review-record": frozenset({"review_task", "pr"}),
     "review-finding": frozenset({"review_task", "pr", "finding", "label", "finding_class"}),
@@ -178,13 +182,14 @@ _FOLLOW_UP_CAP = re.compile(
 # ``order_docs.deliver`` appends repository pages to the order under this heading. They state no cap for it.
 _DELIVERED_DOCS = "\n---\n## Delivered Onboarding and Runbooks (from `"
 _BODY_VERBS = frozenset({
-    "publish", "review-dispatch", "review-finding", "turn-dispatch",
+    "publish", "helper-dispatch", "review-dispatch", "review-finding", "turn-dispatch",
     "driver-state-note", "driver-state-handoff", "turn-review-finding",
 })
 _FIELDS = {
     "publish": frozenset({"verb", "task", "nonce", "channel", "recipients", "idempotency_key", *_OPTIONAL}),
     "receive": frozenset({"verb", "task", "nonce"}),
     "ack": frozenset({"verb", "task", "nonce", "delivery_id", "fence_token"}),
+    "helper-dispatch": frozenset({"verb", "task", "nonce", "fields"}),
     "scope": frozenset({"verb", "task"}),
     "request-paths": frozenset({"verb", "task", "nonce", "paths", "reason"}),
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _REVIEW_FIELDS.items()},
@@ -257,6 +262,10 @@ def parse_request(raw: str | None) -> dict[str, Any]:
         _token(request.get("delivery_id"))
         fence = request.get("fence_token")
         if type(fence) is not int or not 0 < fence < 2**53:
+            raise Refused("relay_request_invalid")
+    elif verb == "helper-dispatch":
+        _token(request.get("nonce"), _NONCE)
+        if not isinstance(request.get("fields"), dict):
             raise Refused("relay_request_invalid")
     elif verb == "request-paths":
         _token(request.get("nonce"), _NONCE)
@@ -555,7 +564,7 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
         for key in ("repo", "branch", "pr", "agent", "model", "effort", "profile", "risk"):
             if key not in request:
                 raise Refused("relay_request_invalid")
-    if verb in {"review-wait", "review-record", "review-finding"}:
+    if verb in {"review-wait", "review-record", "review-finding", "helper-status", "helper-cancel"}:
         _token(request.get("review_task"), _TASK)
     if "review_nonce" in request:  # without one, a wait answers for the task ID's current run (#3320)
         _token(request["review_nonce"], _NONCE)
@@ -663,6 +672,12 @@ def _authorize(request: dict[str, Any], record: Mapping[str, Any]) -> None:
     # disclose the turn nonce to callers that only know its task id.
     if "orchestrator" in record and (request["verb"] in ("scope", "request-paths") or request["verb"] in _REVIEW_FIELDS):
         raise Refused("relay_turn_writer_refused")
+    if (record.get("mode") == "read-only" and record.get("parent_run_nonce")
+            and request["verb"] in {"publish", "receive", "ack"}):
+        if request.get("nonce") != record.get("run_nonce") or task != record.get("task_id"):
+            raise Refused("relay_task_run_mismatch")
+        if request["verb"] == "publish" and request["recipients"] != [_dispatcher(record)]:
+            raise Refused("relay_recipient_refused")
     if request["verb"] == "publish":
         if record.get("task_id") != task:
             raise Refused("relay_task_not_placed_here")
@@ -865,8 +880,15 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tupl
 _REFUSAL_LEAD = re.compile(r"(?:[a-z_]+: )?(?:dispatcher: )?([a-z]+_[a-z0-9_]+): ")
 
 
+def _owns_helper_ticket(parent: Mapping[str, Any], ticket: Mapping[str, Any]) -> bool:
+    return (ticket.get("review") is False and ticket.get("mode") == "read-only"
+            and ticket.get("submitter") == parent["task_id"] and ticket.get("writer_run") == parent["run_nonce"]
+            and bool(ticket.get("server")) and ticket["server"] == (parent.get("placement") or {}).get("server")
+            and ticket.get("repo") == parent.get("repo"))
+
+
 def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
-    """This task's own review while it waits for capacity, or once it ended without a worker. None after it started.
+    """This writer's own review or helper while it waits for capacity, or once it ended without a worker. None after it started.
 
     The queue keeps the writer's run, and so does the hold of a start that failed before its worker. The reply holds
     only the start's own state. ``_review_child`` checks everything else once the review runs.
@@ -876,13 +898,20 @@ def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dic
 
     task, nonce = request["review_task"], request.get("review_nonce")
     try:
-        found = queue.find(task, nonce)
-        if found is None:
+        ticket = queue.waiting(task, nonce)
+        if ticket is not None:
+            if not ticket.get("review") and not _owns_helper_ticket(parent, ticket):
+                return None
+            found = queue.view(ticket)
+        else:
             found = store.read_for_wait(task, nonce) or {}  # also after the same ID was used again
             found = {**found, **(found.get("admission_queue") or {})}
     except (OSError, ValueError):
         return None
-    own = found.get("writer_run") == parent["run_nonce"] or (
+    # Older, already settled review tickets kept only the writer nonce. Helpers always have both fields.
+    legacy_review = "admission_queue" in found and "submitter" not in found and bool(found.get("pr"))
+    own = (found.get("writer_run") == parent["run_nonce"]
+           and (found.get("submitter") == parent["task_id"] or legacy_review)) or (
         is_unspawned_terminal_record(found) and found.get("parent_task_id") == parent["task_id"]
         and found.get("parent_run_nonce") == parent["run_nonce"])
     if not own:
@@ -919,14 +948,14 @@ def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, An
             record = authorized()
             if request["nonce"] != record.get("run_nonce"):
                 return request
-            review = _queued_review(request, record) or _review_child(request, record)[0]
+            review = _queued_review(request, record) or _own_helper(request, record) or _review_child(request, record)[0]
         if review["status"] == "queued" or review["status"] in store.ACTIVE or verdict_record.unfinished(review):
             worker.wait(review["task_id"], review["run_nonce"], timeout)  # follows it from the queue to its recorded verdict
     return {key: value for key, value in request.items() if key != "timeout"}
 
 
 def queued_writer(ticket: Mapping[str, Any]) -> dict[str, Any]:
-    """The record of the run that asked for this review. Refuses once that run has ended."""
+    """The record of the run that asked for this start. Refuses once that run has ended."""
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
@@ -941,13 +970,17 @@ def queued_writer(ticket: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def check_queued_writer(ticket: Mapping[str, Any]) -> None:
-    """Main checked the writer when it took this review. Refuse the start if a new request would now be refused.
+    """Main checked the writer at submission. Refuse the start if a new request would now be refused.
 
     The dispatch checks the PR's state and head again itself.
     """
     from lu_machinery.orchestration.fleet_repos import ascii_repo_slug
 
     record = queued_writer(ticket)
+    if ticket.get("review") is False:
+        if record.get("mode") != "workspace-write" or "orchestrator" in record or not _owns_helper_ticket(record, ticket):
+            raise ValueError("queued_helper_not_owned: the writer no longer owns this start")
+        return
     repository = ascii_repo_slug(record.get("repository"), strip=False)
     branch, number, head = ticket["branch"], ticket["pr"], ticket["pinned_head"]
     try:
@@ -1044,6 +1077,16 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         print(json.dumps({key: queued.get(key) for key in (
             "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}))
         return 124 if queued["status"] == "queued" else 1
+    if verb == "review-wait" and (helper := _own_helper(request, record)) is not None:
+        from lu_machinery.dispatcher import worker
+
+        # The wait was outside the lock. Read the result only after rechecking both runs.
+        summary = _child_summary(helper)
+        summary.pop("result", None)
+        if request.get("reply", True) and helper["status"] == "done":
+            summary.update(worker._own_child_reply(helper, request.get("review_nonce")))
+        code = 124 if helper["status"] in store.ACTIVE else int(helper["status"] != "done")
+        return _emit_json_bounded(summary, code=code)
     if verb in {"review-wait", "review-record", "review-finding"}:
         child, own = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
@@ -1330,8 +1373,8 @@ def _print_started(args: argparse.Namespace, code: int, output: str) -> int:
     return 0
 
 
-def helper_dispatch(args: argparse.Namespace, defaults: Mapping[str, Any], broker: str) -> int:
-    """Ask the host to start a read-only helper of this AGY writer. The host decides on every option (#3170).
+def helper_dispatch(args: argparse.Namespace, defaults: Mapping[str, Any], broker: str | None) -> int:
+    """Ask the authority to start a read-only helper of this writer. The host decides on every option (#3170).
 
     ``defaults`` are the parser's own values, so only what the caller set is sent and nothing is dropped silently.
     """
@@ -1340,9 +1383,14 @@ def helper_dispatch(args: argparse.Namespace, defaults: Mapping[str, Any], broke
     if (args.prompt is None) == (args.prompt_file is None):
         raise ValueError("provide exactly one of --prompt or --prompt-file")
     given = {key: value for key, value in vars(args).items()
-             if key not in {"command", "prompt", "prompt_file", "no_queue"}  # the host never queues a helper
+             if key not in {"command", "prompt", "prompt_file", "no_queue"}  # the local AGY broker never queues
              and (key in {"agent", "model", "mode"} or value != defaults.get(key))
              and not (key == "worktree" and value == "")}
+    if broker is None:
+        if getattr(args, "no_queue", False):
+            given["no_queue"] = True
+        code, output = review_call("helper-dispatch", {"fields": given}, _caller_brief(args))
+        return _print_started(args, code, output)
     result = write_boundary.broker_call("helper-dispatch", {"fields": given, "body": _caller_brief(args)}, path=broker)
     sys.stderr.write(result["stderr"])
     return _print_started(args, int(result["returncode"]), result["stdout"])
@@ -1389,8 +1437,8 @@ def local_review_main(argv: Sequence[str]) -> int:
         request = parse_request(json.dumps({**payload, "task": task, "nonce": nonce, "verb": verb}))
         if verb == "turn-cancel":
             return _coordinator_turn_cancel(None, _local_agy_turn(task, nonce), request)
-        if verb == "review-wait" and _is_own_helper(request):
-            return _coordinator_turn_wait(_helper_parent(task, nonce), {
+        if verb == "review-wait" and _own_helper(request, parent := _helper_parent(task, nonce)) is not None:
+            return _coordinator_turn_wait(parent, {
                 "child_task": request["review_task"], "child_nonce": request.get("review_nonce"),
                 "timeout": min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S), "reply": request.get("reply", True),
             })
@@ -1731,6 +1779,7 @@ def _coordinator_turn_dispatch(server: str | None, request: Mapping[str, Any], b
 def _start_relayed_child(
     task: str, nonce: str, key: str, fingerprint: str, requested_task_id: str | None, *,
     owner: Callable[[], dict[str, Any]], cap_and_count: Callable[[dict[str, Any]], tuple[int, int]],
+    writer_run: str | None = None,
     argv_for: Callable[[str | None], list[str]], dry_run: bool, is_review: bool, cap_code: str, refused_code: str,
 ) -> int:
     """Start one child of ``task``'s exact run, at most once for ``key`` and never beyond the cap.
@@ -1813,7 +1862,10 @@ def _start_relayed_child(
             redirect_stdout(out),
             redirect_stderr(err),
         ):
-            code = dispatcher_cli.main(argv, initialize_process=True, refusal_out=refusals)
+            if writer_run:
+                code = dispatcher_cli.main(argv, initialize_process=True, refusal_out=refusals, writer_run=writer_run)
+            else:
+                code = dispatcher_cli.main(argv, initialize_process=True, refusal_out=refusals)
     except BaseException:
         recovered = store.abort_relayed_dispatch(task, nonce, key, child_task_id)
         if recovered is not None:
@@ -1838,12 +1890,12 @@ def _start_relayed_child(
     return _emit_json_bounded({**committed, "replayed": False})
 
 
-def _helper_parent(task: str, nonce: str) -> dict[str, Any]:
-    """The live local AGY writer that this broker was launched for, read again from the host's task store."""
+def _helper_parent(task: str, nonce: str, server: str | None = None) -> dict[str, Any]:
+    """The exact live writer on the authenticated peer, or the local AGY broker's writer."""
     from lu_machinery.dispatcher import placement, store
     from lu_machinery.telemetry import emit
 
-    record = store.read(task, missing_ok=True)
+    record = _placed_record(task, server) if server else store.read(task, missing_ok=True)
     if record is None or record.get("task_id") != task:
         raise Refused("relay_helper_parent_unknown")
     if record.get("run_nonce") != nonce:
@@ -1851,10 +1903,11 @@ def _helper_parent(task: str, nonce: str) -> dict[str, Any]:
     status = record.get("status")
     if not isinstance(status, str) or status not in store.ACTIVE or record.get("settling_at"):
         raise Refused("relay_helper_parent_ended")
-    if (record.get("agent") != "agy" or record.get("mode") != "workspace-write" or "orchestrator" in record
-            or not placement.is_local_task(record)):
+    if (record.get("mode") != "workspace-write" or "orchestrator" in record
+            or (not server and (record.get("agent") != "agy" or not placement.is_local_task(record)))):
         raise Refused("relay_helper_parent_unsupported")
-    emit.check_traceparent(os.environ, record)
+    if not server:
+        emit.check_traceparent(os.environ, record)
     return record
 
 
@@ -1893,7 +1946,14 @@ def _helper_cap_and_count(parent: Mapping[str, Any]) -> tuple[int, int]:
                                     not_before=store.run_cutoff(dict(parent)))
     except (OSError, ValueError):
         raise Refused("relay_helper_count_unknown") from None
-    return caps.pop(), len({(child["task_id"], child.get("run_nonce")) for child in children})
+    runs = {(child["task_id"], child.get("run_nonce")) for child in children}
+    if parent.get("placement"):
+        from lu_machinery.dispatcher import queue
+
+        # A queued start uses a slot before it has a record. During admission the two can overlap.
+        runs.update((ticket["task_id"], ticket["run_nonce"]) for ticket in queue.tickets()
+                    if ticket.get("writer_run") == nonce and ticket.get("submitter") == task and not ticket.get("review"))
+    return caps.pop(), len(runs)
 
 
 def _helper_request(task: str, fields: object) -> dict[str, Any]:
@@ -1923,17 +1983,25 @@ def _helper_request(task: str, fields: object) -> dict[str, Any]:
     return dict(fields)
 
 
-def _helper_dispatch(task: str, nonce: str, fields: object, body: str) -> int:
-    """Start a read-only helper of this exact local AGY writer run, in the writer's own repository (#3170)."""
+def _helper_dispatch(task: str, nonce: str, fields: object, body: str, *, server: str | None = None) -> int:
+    """Start a read-only helper of this exact writer run, in the writer's own repository (#3170)."""
     from lu_machinery.dispatcher import git
     from lu_machinery.orchestration.fleet_repos import same_repository
 
+    no_queue = False
+    if server and isinstance(fields, dict) and "no_queue" in fields:
+        fields = fields.copy()
+        no_queue = fields.pop("no_queue")
+        if type(no_queue) is not bool:
+            raise Refused("relay_request_invalid")
     request = _helper_request(task, fields)
     if not body.strip() or body == "-":
         raise Refused("relay_dispatch_prompt_missing")
     if "\x00" in body:
         raise Refused("relay_body_invalid")
-    parent = _helper_parent(task, nonce)
+    parent = _helper_parent(task, nonce, server)
+    if server:
+        _configure_authority_host_context("relay_helper_host_context_unavailable")
     repo = parent.get("repo")
     if not isinstance(repo, str) or not repo:
         raise Refused("relay_helper_parent_unbound")
@@ -1944,6 +2012,7 @@ def _helper_dispatch(task: str, nonce: str, fields: object, body: str) -> int:
     def argv_for(child: str | None) -> list[str]:
         named = {key: value for key, value in request.items() if key not in {"dry_run", "repo", "task_id"}}
         return ["dispatch", "--worktree", f"--repo={repo}", f"--prompt={body}",
+                *([f"--server={server}"] if server else []), *(["--no-queue"] if no_queue else []),
                 *(f"--{key.replace('_', '-')}={value}" for key, value in named.items()),
                 *([f"--task-id={child}"] if child is not None else []), *(["--dry-run"] if request.get("dry_run") else [])]
 
@@ -1952,24 +2021,54 @@ def _helper_dispatch(task: str, nonce: str, fields: object, body: str) -> int:
         return _start_relayed_child(
             # Without a task ID the request itself is the key: sent again, it answers with the child it started.
             task, nonce, request.get("task_id") or f"helper-{fingerprint}", fingerprint, request.get("task_id"),
-            owner=lambda: _helper_parent(task, nonce), cap_and_count=_helper_cap_and_count, argv_for=argv_for,
+            owner=lambda: _helper_parent(task, nonce, server), writer_run=nonce if server else None,
+            cap_and_count=_helper_cap_and_count, argv_for=argv_for,
             dry_run=bool(request.get("dry_run")), is_review=False,
             cap_code="relay_helper_cap_reached", refused_code="relay_helper_dispatch_refused",
         )
 
 
-def _is_own_helper(request: Mapping[str, Any]) -> bool:
-    """Whether a ``review-wait`` names a read-only child of this run that is no review. Reviews keep their own checks."""
-    from lu_machinery.dispatcher import store
+def _own_helper(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
+    """An ordinary read-only child of this run. Reviews always keep their separate authorization."""
     from lu_machinery.orchestration import dispatch_admission
+    from lu_machinery.orchestration.fleet_repos import same_repository
 
     try:
-        child = store.read_for_wait(request["review_task"], request.get("review_nonce"))
-    except (OSError, ValueError):
-        return False
-    return (child is not None and child.get("mode") == "read-only"
-            and child.get("parent_task_id") == request["task"] and child.get("parent_run_nonce") == request["nonce"]
-            and not dispatch_admission.is_read_only_review(child))
+        child = _coordinator_child(request["review_task"], request.get("review_nonce"), parent, allow_history=True)
+    except Refused:
+        return None
+    server = (parent.get("placement") or {}).get("server")
+    if (child.get("mode") != "read-only" or dispatch_admission.is_read_only_review(child)
+            or (server and server != "main" and (child.get("placement") or {}).get("server") != server)
+            or not same_repository(child.get("repository"), parent.get("repository"))):
+        return None
+    return child
+
+
+def _helper_control(server: str, request: Mapping[str, Any]) -> int:
+    """Check the ticket or record under the writer lock. Never follow a replacement during cancellation."""
+    from lu_machinery.dispatcher import queue, store, worker
+
+    task, nonce = request["review_task"], request.get("review_nonce")
+    with store.task_state_lock(store.record_path(request["task"])):
+        parent = _helper_parent(request["task"], request["nonce"], server)
+        ticket = queue.waiting(task, nonce)
+        if ticket is not None:
+            if not _owns_helper_ticket(parent, ticket):
+                raise Refused("relay_child_not_owned")
+            child = queue.view(ticket)
+        else:
+            helper = _own_helper(request, parent)
+            if helper is None:
+                raise Refused("relay_child_not_owned")
+            child = helper
+        run = _token(child.get("run_nonce"), _NONCE)
+    if request["verb"] == "helper-cancel":
+        child = queue.cancel(task, run) or worker.cancel(task, run)
+    elif ticket is None:
+        child = worker._observe(child)
+    return _emit_json_bounded({key: child[key] for key in ("task_id", "run_nonce", "status", "position", "cancelling")
+                               if key in child})
 
 
 def _coordinator_turn_wait(record: Mapping[str, Any], request: Mapping[str, Any]) -> int:
@@ -2444,8 +2543,8 @@ def _check_coordinator_inbox_auth(request: Mapping[str, Any], record: Mapping[st
             raise Refused("relay_coordinator_not_authorized")
         coord_record, _ = _placed_coordinator_record(request["task"], nonce, server)
         return coord_record
-    if "nonce" in request:
-        raise Refused("relay_request_invalid")
+    if "nonce" in request and request["nonce"] != record.get("run_nonce"):
+        raise Refused("relay_task_run_mismatch")
     return dict(record)
 
 
@@ -2469,15 +2568,21 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
         return _refusal(exc.code, **exc.details)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
     caller = sys.stdout  # the response channel before the operation's output is captured
-    if request["verb"] in _COORDINATOR_FIELDS:
+    if request["verb"] in _COORDINATOR_FIELDS or request["verb"].startswith("helper-"):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                code = _serve_coordinator(server, request, body, caller)
+                if request["verb"] == "helper-dispatch":
+                    code = _helper_dispatch(request["task"], request["nonce"], request["fields"], body, server=server)
+                elif request["verb"] in {"helper-status", "helper-cancel"}:
+                    code = _helper_control(server, request)
+                else:
+                    code = _serve_coordinator(server, request, body, caller)
             except Refused as exc:
                 code = _refusal(exc.code, **exc.details)
             except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
-                code = _refusal("relay_coordinator_operation_unavailable")
+                code = _refusal("relay_helper_operation_unavailable" if request["verb"].startswith("helper-")
+                                else "relay_coordinator_operation_unavailable")
         sys.stdout.write(out.getvalue())
         sys.stderr.write(err.getvalue())
         return code
@@ -2616,6 +2721,13 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
 
     legacy_mail = False
     try:
+        # The read-only broker inherits the launch marker, never the writer worktree marker.
+        if (os.environ.get("LU_PLACED_LAUNCH") and not placed_coordinator()
+                and (request["verb"] in {"receive", "ack"} or (request["verb"] == "publish" and not placed_review()))):
+            task = os.environ.get(TASK_ID_ENV, "")
+            if not task or request["task"] != task:
+                return _refusal("relay_sender_mismatch")
+            request = {**request, "nonce": task_scope(alias, task)["run_nonce"]}
         # Status already carries a coordinator nonce and uses the authority's turn check.
         if (request["verb"] == "publish" and request.get("kind") != "status"
                 and placed_review() and not placed_coordinator()):

@@ -2823,7 +2823,7 @@ def main(
 ) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
 
-    ``writer_run``: the relay names the run of the writer that asked for this review, which may wait for capacity.
+    ``writer_run``: the relay names the run of the writer whose child may wait for capacity.
     """
     parser = build_parser()
     words = sys.argv[1:] if argv is None else list(argv)
@@ -2902,6 +2902,10 @@ def main(
                 return peer_relay.coordinator_forward("handoff-receipt", {
                     "stream": args.stream, "handoff_ref": args.handoff_ref, "outcome": args.outcome,
                 })
+        if placed and not turn_nonce and (args.command == "cancel" or (args.command == "status" and args.task_id != task)):
+            return peer_relay.print_review_call(
+                f"helper-{args.command}", {"review_task": args.task_id, "review_nonce": args.run_nonce},
+            )
         if placed and args.command == "status" and not turn_nonce:
             from lu_machinery.dispatcher import ownership
 
@@ -2929,12 +2933,7 @@ def main(
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
-            if placed and os.environ.get("LU_AGY_REVIEW_BROKER"):
-                # Its launcher's broker only answers for test slots, and main's relay starts nothing but reviews for a
-                # writer: a start from here would need a new right for every worker on that server.
-                raise ValueError("relay_helper_placed_unsupported: a worker in Google's app on a second server cannot "
-                                 "start a helper; ask your coordinator to start it")
-            if agy_broker and not args.print_advisory_binding:
+            if placed or (agy_broker and not args.print_advisory_binding):
                 return peer_relay.helper_dispatch(
                     args, vars(parser.parse_args(["dispatch", "--agent", args.agent, "--model", args.model])), agy_broker)
             # Only the executable owns the caller's streams. A queued retry already runs under

@@ -39,7 +39,7 @@ def placed(tmp_path, monkeypatch):
     path = tasks / f"{TASK}.json"
     path.write_text(json.dumps({
         "schema_version": 2, "task_id": TASK, "run_nonce": NONCE, "status": "running",
-        "placement": {"server": "peer"}, "mode": "workspace-write", "repo": "machinery", "repository": REPO,
+        "placement": {"server": "peer"}, "mode": "workspace-write", "repo": "machinery", "repository": REPO, "repository_id": REPO,
         "worktree_path": str(root), "publish_branch": BRANCH, "worktree_branch": "codex/successor",
         "agent": "codex", "model": "gpt-6.3-astra", "owned_paths": ["original.py"],
     }))
@@ -57,7 +57,7 @@ def placed(tmp_path, monkeypatch):
     def ssh(alias, request, body):
         assert alias == "test-authority"
         with monkeypatch.context() as host, redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
-            host.delenv(ownership.PLACED_WORKTREE_ENV)
+            host.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
             host.delenv(ownership.TASK_ID_ENV)
             host.delenv(peer_relay.RELAY_ENV)
             host.setenv("LU_TASKS_DIR", str(tasks))
@@ -431,3 +431,160 @@ def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, mon
     assert json.loads(capsys.readouterr().out)["result"] == "VERDICT: APPROVE\n"
     assert recorder.main(["--task-id", task, "--pr", "17"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "posted"
+
+
+def test_placed_helper_registers_on_authority_and_uses_its_own_inbox(placed, monkeypatch, capsys, tmp_path):
+    """A peer-local start leaves the helper unknown to the authority, unable to ask or collect a reply."""
+    from lu_machinery.fleet_comms import cli as mail
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    child, run = "placed-helper", "e" * 32
+    order = b"Follow-up cap: 1.\n"
+    placed.path.with_suffix(".prompt").write_bytes(order)
+    placed.path.write_text(json.dumps({**json.loads(placed.path.read_text()), "prompt_sha256": store.digest(order)}))
+    plane = tmp_path / "plane"
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane))
+    monkeypatch.setenv("AB_DB_PATH", str(tmp_path / "unused.db"))
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    starts = []
+
+    def admit(args, submission=None):
+        assert store.tasks_dir() == placed.tasks
+        assert args.server == "peer" and args.mode == "read-only" and args.repo == "machinery"
+        submission.bind(args, args.agent, args.repo, child, args.prompt.encode())
+        with submission.writer_held():
+            assert submission.request["writer_run"] == NONCE and submission.request["submitter"] == TASK
+            starts.append(args.task_id)
+        store.record_path(child).write_text(json.dumps({
+            "schema_version": 2, "task_id": child, "run_nonce": run, "mode": args.mode, "status": "running",
+            "repository": REPO, "repo": args.repo, "placement": {"server": args.server}, **cli._parent_linkage(child),
+        }))
+        print(child, run, sep="\n")
+        return 0
+
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    command = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--worktree",
+               "--prompt", "Read the documentation", "--task-id"]
+    assert cli.main([*command, child]) == 0
+    assert capsys.readouterr().out.splitlines() == [child, run]
+    assert cli.main([*command, "over-cap"]) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_helper_cap_reached"
+    assert starts == [child]
+    with monkeypatch.context() as host, AuthorityService(root=plane) as service:
+        host.setenv("LU_TASKS_DIR", str(placed.tasks))
+        service.create_channel("cto")
+        service.publish_message(sender=TASK, body="instructions", channel="cto", recipients=(child,),
+                                idempotency_key="to-helper")
+    # The read-only launch broker runs Fleet on the host with the child's identity.
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV)
+    monkeypatch.setenv(ownership.TASK_ID_ENV, child)
+    monkeypatch.setenv("LU_PLACED_LAUNCH", f"{child}:{placement.run_hash(child, run)}:1")
+    assert mail.main(["deliveries", "receive", "--recipient", child, "--worker-id", child]) == 0
+    delivery = json.loads(capsys.readouterr().out)["delivery"]
+    assert delivery["body"] == "instructions"
+    assert mail.main(["deliveries", "ack", delivery["delivery_id"], "--worker-id", child,
+                      "--fence-token", str(delivery["fence_token"])]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "acknowledged"
+    assert mail.main(["channel", "publish", "cto", "question: details?", "--sender", child, "--recipient", TASK,
+                      "--source", "read-only-worker", "--kind", "question", "--idempotency-key", "ask-helper"]) == 0
+    assert json.loads(capsys.readouterr().out)["sender"] == child
+    assert mail.main(["deliveries", "receive", "--recipient", TASK, "--worker-id", TASK]) != 0
+    monkeypatch.setenv("LU_PLACED_LAUNCH", f"{child}:{placement.run_hash(child, 'f' * 32)}:1")
+    assert mail.main(["deliveries", "receive", "--recipient", child, "--worker-id", child]) != 0
+
+
+@pytest.mark.parametrize("operation", ["status", "wait", "cancel"])
+def test_placed_parent_follows_only_its_queued_helper(placed, monkeypatch, capsys, operation):
+    """A queued helper has a ticket but no task record. Its owner must be checked before following or signalling."""
+    from lu_machinery.dispatcher import queue, worker
+
+    child, run = "helper", "e" * 32
+    with monkeypatch.context() as host:
+        host.setenv("LU_TASKS_DIR", str(placed.tasks))
+        queue.directory().mkdir()
+        path = queue.directory() / "queued.json"
+    ticket = {"task_id": child, "run_nonce": run, "mode": "read-only", "review": False, "pr": None, "pinned_head": None,
+              "agent": "codex", "model": "gpt-6.2-sol", "repo": "machinery", "server": "peer", "servers": ["peer"],
+              "submitter": TASK, "writer_run": NONCE, "brief_sha256": "b" * 64, "limits": ["load"], "tries": 1,
+              "queued_at": "2026-12-01T10:00:00Z", "cancelling": False, "file": path.name,
+              "pid": os.getpid(), "process_start": worker._identity(os.getpid())}
+    args = [operation, child, "--run-nonce", run]
+    if operation == "wait":
+        args += ["--timeout", "1"]
+    for change in ({"writer_run": "f" * 32}, {"submitter": "foreign"}, {"server": "another"}, {"repo": "other"}):
+        path.write_text(json.dumps(ticket | change))
+        assert cli.main(args) != 0
+        assert "queued" not in capsys.readouterr().out and path.exists()
+    path.write_text(json.dumps(ticket))
+    assert cli.main(args) == (124 if operation == "wait" else 0)
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["status"] == ("cancelled" if operation == "cancel" else "queued")
+    assert answer["run_nonce"] == run and "brief_sha256" not in answer
+    assert path.exists() == (operation != "cancel")
+
+
+def test_queued_helper_must_still_belong_to_a_live_writer_at_admission(placed, monkeypatch):
+    """The queue must refuse to start a helper after a parent replacement, move or settlement."""
+    from lu_machinery.dispatcher import queue
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(placed.tasks))
+    parent = json.loads(placed.path.read_text())
+    job = queue.Submission([])
+    job.ticket = {"writer_run": NONCE, "submitter": TASK, "mode": "read-only", "review": False,
+                  "repo": "machinery", "server": "peer", "branch": None, "pr": None, "pinned_head": None}
+    with job.writer_held():
+        assert cli._parent_linkage("queued-helper")["parent_run_nonce"] == NONCE
+    for change in ({"run_nonce": "f" * 32}, {"placement": {"server": "another"}}, {"status": "done"}):
+        placed.path.write_text(json.dumps(parent | change))
+        with pytest.raises(ValueError), job.writer_held():
+            pytest.fail("the queue started an orphan helper")
+
+
+def test_placed_helper_wait_returns_only_exact_runs_sealed_result(placed, capsys):
+    """A registered ordinary helper must be readable by its parent without granting review access."""
+    child, run = "helper", "e" * 32
+    answer = b"sealed answer"
+    record = {"schema_version": 2, "task_id": child, "run_nonce": run, "status": "done", "mode": "read-only",
+              "repo": "machinery", "repository": REPO, "repository_id": REPO, "parent_task_id": TASK, "parent_run_nonce": NONCE,
+              "placement": {"server": "peer"}, "result_sha256": store.digest(answer)}
+    (placed.tasks / f"{child}.result").write_bytes(answer)
+    path = placed.tasks / f"{child}.json"
+    command = ["wait", child, "--run-nonce", run, "--reply"]
+    path.write_text(json.dumps(record | {"parent_run_nonce": "f" * 32}))
+    assert cli.main(command) == 3
+    assert "sealed answer" not in capsys.readouterr().out
+    path.write_text(json.dumps(record))
+    assert cli.main(command) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == answer.decode()
+    (placed.tasks / f"{child}.result").write_bytes(b"tampered")
+    assert cli.main(command) == 0
+    assert "result_unavailable" in json.loads(capsys.readouterr().out)
+
+
+def test_running_helper_control_never_signals_a_foreign_parent_or_replacement(placed, monkeypatch, capsys):
+    """Cancellation by name must freeze the authorized run before signalling, even if the ID is reused."""
+    from lu_machinery.dispatcher import worker
+
+    child, run = "running-helper", "e" * 32
+    record = {"schema_version": 2, "task_id": child, "run_nonce": run, "status": "running", "mode": "read-only",
+              "repo": "machinery", "repository": REPO, "parent_task_id": TASK, "parent_run_nonce": NONCE,
+              "placement": {"server": "peer"}}
+    path = placed.tasks / f"{child}.json"
+    cancelled = []
+
+    def cancel(task, nonce):
+        cancelled.append((task, nonce))
+        return {**record, "status": "cancelled"}
+
+    monkeypatch.setattr(worker, "cancel", cancel)
+    path.write_text(json.dumps(record))
+    assert cli.main(["status", child]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "running"
+    for change in ({"parent_task_id": "foreign"}, {"parent_run_nonce": "a1" * 16},
+                   {"mode": "workspace-write"}, {"require_review_verdict": True}, {"placement": {"server": "another"}}):
+        path.write_text(json.dumps(record | change))
+        assert cli.main(["cancel", child]) != 0
+    path.write_text(json.dumps(record))
+    assert cli.main(["cancel", child, "--run-nonce", "f" * 32]) != 0
+    assert cli.main(["cancel", child]) == 0
+    assert cancelled == [(child, run)]
