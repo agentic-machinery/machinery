@@ -2836,6 +2836,8 @@ def test_preview_of_the_buttons_comes_only_on_request_and_never_breaks_the_recei
     answer = request_client.get(_REQUESTS, params={"preview": "true"}).json()
     assert answer["orders"] == [] and {"steps", "stops_at", "seconds", "weekly_points"} <= answer["preview"]["repair"].keys()
     assert "sources" in answer["preview"]["redo"]
+    stored = page_life_router._request_page(request_client.app.state.ctx, "bio/oleksa-dovbush")
+    assert any(step["planned"]["prompt"] for step in stored["steps"]) and page_life._SHARED_REF not in json.dumps(stored)
     for fault in (ValueError(), page_history.HistoryError("runner_record_damaged")):
         monkeypatch.setattr(page_runner, "page_runs", Mock(side_effect=fault))
         broken = request_client.get(_REQUESTS, params={"preview": "true"})

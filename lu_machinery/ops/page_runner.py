@@ -132,7 +132,8 @@ def preview(page: Mapping[str, Any], root: Path, runs: Sequence[Row]) -> Row:
     """What each button starts, where and why it stops, and what the same steps took before.
 
     A step that cannot be repeated has no entry. ``may_repeat`` names the steps that a later one can open again, their second
-    run is not in the figures. ValueError says that the plan changed while it was read.
+    run is not in the figures. ``private`` names the steps that also need the private text of the runner's server, which only
+    the runner can see. ValueError says that the plan changed while it was read.
     """
     page = with_plan(page, root)
     steps = {s["id"]: s for s in page["steps"]}
@@ -149,7 +150,8 @@ def preview(page: Mapping[str, Any], root: Path, runs: Sequence[Row]) -> Row:
             work.append(key)
             proven.add(key)
             again.update((steps.keys() & steps[key]["invalidates"]) - _BOUNDARY - {*todo[number + 1:]})
-        return {"steps": work, "stops_at": stop, "reason": reason, "may_repeat": [key for key in steps if key in again], **estimate(work, runs)}
+        return {"steps": work, "stops_at": stop, "reason": reason, "may_repeat": [key for key in steps if key in again],
+                "private": [key for key in work if steps[key]["planned"]["prompt"].get("private")], **estimate(work, runs)}
 
     return {"repair": told(None), "redo": {key: told(key) for key, s in steps.items() if s["requestable"]}}
 
