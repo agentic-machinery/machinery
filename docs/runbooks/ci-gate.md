@@ -810,6 +810,24 @@ A final refusal at the attempt limit goes to the coordinator for takeover. A com
 nightly or publication repair waits for a newer run or attempt before another start.
 The old failed run stays visible until fresh evidence shows recovery.
 
+### Repair decisions
+
+| Worker state | Same red check | Pending or unreadable | Green | New failed run or attempt |
+| --- | --- | --- | --- | --- |
+| Waiting for room | Assign when admitted | Wait | Resolve | Assign when admitted |
+| Running or queued | Wait | Wait | Resolve | Wait |
+| Settled with a fix or no changes needed | Wait | Wait | Resolve | Assign |
+| Settled unsuccessfully | Assign a successor | Wait | Resolve | Assign a successor |
+| Attempts spent and no live worker | Hand off once | Wait | Resolve | Hand off once |
+
+For scheduled runs and publication, compare the run ID and attempt. For a branch,
+compare the checked commit. A clean no-change result requires the dispatcher's
+`no_commits_no_changes` reason. It never proves a check passed. Missing settlement
+evidence prevents a successor. A live PR author receives the assignment first.
+At 30 minutes a live main worker gets one revert reminder per assignment. A pending
+reading preserves that receipt. The coordinator receives one notice after three
+consecutive unreadable ticks. The first red check still opens its case immediately.
+
 For a repair, identify the first bad change from the log or JUnit. Preserve all checks.
 A failed node or incomplete evidence rules out a retry. Only proven runner loss or a
 download failure before tests permits one documented retry on the same head. Count

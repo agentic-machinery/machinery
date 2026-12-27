@@ -95,7 +95,7 @@ def repair(*, spec: SignalSpec, case: CaseState, reading: SignalReading, operati
                          "Restore observation and verify the next tick.", "observer_unavailable")
         if not re.fullmatch("[0-9a-f]{40}", reading.evidence_ref or ""):
             return HandlerOutcome("refused", "invalid_repair_intent")
-        outcome = _route(case, reading, fleet_notifier)
+        outcome = _route(case, reading, fleet_notifier, spec.limits.attempts)
     except _UNAVAILABLE:
         outcome = HandlerOutcome("refused", "repair_evidence_unavailable")
     if (outcome.status == "refused" and outcome.reason_code != "admission_held"
@@ -110,31 +110,55 @@ def repair(*, spec: SignalSpec, case: CaseState, reading: SignalReading, operati
     return outcome
 
 
-def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifier) -> HandlerOutcome:
+def decision(case: CaseState | None, reading: SignalReading, active: set[str],
+             attempts: int | None) -> tuple[str, str | None]:
+    """The repair table in ci-gate.md. Recheck it under the operation fence before acting."""
+    if reading.status != ReadingStatus.BREACHED:
+        return ("resolve" if reading.status == ReadingStatus.CLEAR else "wait"), None
     kind, repo, *_ = reading.subject.split(":")
-    if case.last_acted_at:
+    sent = reading.detail.get("sent", ())
+    if case and attempts is not None and case.action_attempts >= attempts:
+        if case.last_acted_at and case.owner not in active and "repair_handoff" not in sent:
+            return "handoff", None
+        return "wait", None
+    if case and case.last_acted_at:
         report = diagnosis(case)
         if report.need in ACTIONS:
-            message = (f"{case.subject} is red ({case.case_ref}).\nSince {case.first_observed_at.isoformat()}\n"
-                       f"{ACTIONS[report.need]} See the private checks page.")
-            return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1], message, "person_needed")
-        if _assigned(case) and case.owner not in active_repairs(set()):
-            if not _ended(case, reading):
-                return HandlerOutcome("refused", "settlement_unknown")
-            if kind != "pr":
-                return launch(case, reading)
-        elif kind == "main" and reading.observed_at and reading.observed_at - case.first_observed_at >= REVERT_AFTER:
-            return _send(fleet_notifier, case, str(case.owner), instructions(case, reading), "revert_due")
-        elif kind != "pr" or _assigned(case):
-            return HandlerOutcome("refused", "already_assigned")
+            return ("wait" if "person_needed" in sent else "person_needed"), report.need
+        if _assigned(case):
+            if case.owner in active:
+                if (kind == "main" and reading.observed_at and "revert_due" not in sent
+                        and reading.observed_at - case.first_observed_at >= REVERT_AFTER):
+                    return "revert_due", case.owner
+                return "wait", None
+            if not _successor_due(case, reading):
+                return "wait", None
     if kind == "pr":
         pr = reading.detail["pr"]
         owner = author(repo, pr)
         if owner:
-            return _send(fleet_notifier, case, owner, instructions(case, reading), "author_contacted")
+            return ("wait" if case and case.owner == owner else "author_contacted"), owner
         if pr["isCrossRepository"] is not False:
-            return HandlerOutcome("refused", "fork_requires_custody")
-    return launch(case, reading)
+            return "wait", None
+    return "launch", None
+
+
+def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifier,
+           attempts: int | None = None) -> HandlerOutcome:
+    action, value = decision(case, reading, active_repairs({case.owner} if case.owner else set()), attempts)
+    if action == "person_needed":
+        message = (f"{case.subject} is red ({case.case_ref}).\nSince {case.first_observed_at.isoformat()}\n"
+                   f"{ACTIONS[str(value)]} See the private checks page.")
+        return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1], message, action)
+    if action == "handoff":
+        return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1],
+                     f"{case.case_ref} {case.subject} is still red. Repair limit reached. "
+                     "Reconcile custody and take over.", "repair_handoff")
+    if action in {"author_contacted", "revert_due"} and value:
+        return _send(fleet_notifier, case, value, instructions(case, reading), action)
+    if action == "launch":
+        return launch(case, reading)
+    return HandlerOutcome("refused", "assignment_changed")
 
 
 def active_repairs(owners: set[str]) -> set[str]:
@@ -150,15 +174,20 @@ def _assigned(case: CaseState) -> bool:
     return bool(case.owner and case.owner.startswith(f"green-{case.occurrence_id}"))
 
 
-def _ended(case: CaseState, reading: SignalReading) -> bool:
+def _successor_due(case: CaseState, reading: SignalReading) -> bool:
     record = page_runner._found(batch_state_dir(), str(case.owner))
     if not record or "status" not in record or not page_runner._settled(record):
         return False
-    if record["status"] == "done" and "run" in reading.detail:
+    clean = record["status"] == "done" or (
+        record["status"] == "no_deliverable" and record.get("no_deliverable_reason") == "no_commits_no_changes"
+    )
+    if not clean:
+        return True
+    if "run" in reading.detail:
         current = (reading.detail["run"], reading.detail["attempt"])
         assigned: tuple[int, int] = reading.detail.get("assigned_run", current)
         return current > assigned
-    return True
+    return reading.detail.get("assigned_head", reading.evidence_ref) != reading.evidence_ref
 
 
 def task_name(case: CaseState) -> str:
@@ -201,39 +230,17 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
             result.append(replace(reading, actionable=False))
             continue
         case = cases.get(reading.subject)
-        if case and attempts is not None and case.action_attempts >= attempts:
-            result.append(replace(reading, actionable=False))
-            continue
-        needs_slot = not case or not case.last_acted_at
-        if case and case.last_acted_at:
-            if diagnosis(case).need in ACTIONS:
-                allowed = case.last_reason_code != "person_needed"
-            elif _assigned(case) and case.owner not in active:
-                try:
-                    allowed = needs_slot = _ended(case, reading)
-                except _UNAVAILABLE:
-                    allowed = False
-            elif reading.subject.startswith("main:"):
-                allowed = bool(reading.observed_at and reading.observed_at - case.first_observed_at >= REVERT_AFTER
-                               and case.last_reason_code != "revert_due")
-            elif kind == "pr" and not _assigned(case):
-                try:
-                    allowed = needs_slot = author(repo, reading.detail["pr"]) != case.owner
-                except _UNAVAILABLE:
-                    allowed = False
+        try:
+            action, _ = decision(case, reading, active, attempts)
+        except _UNAVAILABLE:
+            action = "wait"
+        if action in {"launch", "author_contacted"}:
+            if remaining <= 0:
+                action = "wait"
             else:
-                allowed = False
-        else:
-            allowed = True
-        if allowed and needs_slot and kind == "pr" and reading.detail["pr"].get("isCrossRepository"):
-            try:
-                allowed = author(repo, reading.detail["pr"]) is not None
-            except _UNAVAILABLE:
-                allowed = False
-        if allowed and needs_slot:
-            allowed = remaining > 0
-            remaining -= 1
-        result.append(replace(reading, actionable=allowed))
+                remaining -= 1
+        detail = {**reading.detail, "handoff_due": action == "handoff"}
+        result.append(replace(reading, actionable=action != "wait", detail=detail))
     return result
 
 

@@ -3,6 +3,8 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from lu_machinery.ops.green_checks import SIGNAL, Diagnosis
 from lu_machinery.signals import ledger
 from lu_machinery.signals.detectors import green_checks as checks
@@ -135,8 +137,6 @@ def test_starter_gets_only_bound_failure_files_and_cannot_rerun_checks(tmp_path,
 
 
 def test_unknown_author_is_not_a_takeover_and_ended_author_releases_pr(monkeypatch):
-    import pytest
-
     from lu_machinery.orchestration import pr_ownership
 
     pr = {"number": 43, "headRefName": "writer/bug", "headRefOid": HEAD, "isCrossRepository": False}
@@ -313,11 +313,12 @@ def test_blind_detector_alerts_coordinator_once_without_start_or_false_recovery(
         raise TimeoutError
 
     monkeypatch.setattr(checks, "_collect", offline)
-    for minute in (0, 5):
+    for minute in (0, 5, 10, 15):
         result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
                           now_fn=lambda minute=minute: now + timedelta(minutes=minute), fleet_notifier=fleet,
                           owner_notifier=owner, heartbeat_fn=lambda: (True, "ok"))
         assert result.unknown_sources == 1 and not result.circuits_tripped
+        assert len(fleet.sent) == int(minute >= 10)
     assert [row["recipient"] for row in fleet.sent] == ["claude-cto"] and not owner.sent
 
 
@@ -399,3 +400,67 @@ def test_admission_holds_keep_cooldown_but_do_not_exhaust_the_only_repair(
     with connect() as conn:
         case, = ledger.list_open_cases(conn, signal_id=SIGNAL)
         assert case.action_attempts == 1 and case.last_acted_at == now + timedelta(hours=1)
+
+
+@pytest.mark.parametrize(("status", "reason", "spent", "expected"), [
+    ("waiting", None, False, ("launch", "wait", "resolve", "launch", "launch")),
+    ("running", None, False, ("wait", "wait", "resolve", "wait", "wait")),
+    ("done", None, False, ("wait", "wait", "resolve", "launch", "launch")),
+    ("no_deliverable", "no_commits_no_changes", False, ("wait", "wait", "resolve", "launch", "launch")),
+    ("no_deliverable", "no_commits", False, ("launch", "wait", "resolve", "launch", "launch")),
+    ("crashed", None, False, ("launch", "wait", "resolve", "launch", "launch")),
+    ("failed", None, True, ("handoff", "wait", "resolve", "handoff", "handoff")),
+])
+def test_repair_table_prevents_duplicate_workers_and_silent_exhaustion(status, reason, spent, expected, monkeypatch):
+    from lu_machinery.ops import page_runner
+    from tests.ops.test_green_checks import NOW, incident
+
+    limit = _slice1_registry(SIGNAL).signals[0].limits.attempts
+    case = replace(incident("nightly:public:23"), owner="green-occ-1",
+                   last_acted_at=None if status == "waiting" else NOW, action_attempts=limit if spent else 1)
+    active = {"green-occ-1"} if status == "running" else set()
+    record = {"status": status, "no_deliverable_reason": reason, "task_id": case.owner}
+    monkeypatch.setattr(page_runner, "_found", lambda batch, name: record)
+    monkeypatch.setattr(repairs, "diagnosis", lambda case: Diagnosis())
+    row = SignalReading(case.subject, ReadingStatus.BREACHED, "check_failed", HEAD,
+                        detail={"run": 41, "attempt": 1, "assigned_run": (41, 1)})
+    events = (row, replace(row, status=ReadingStatus.UNKNOWN), replace(row, status=ReadingStatus.CLEAR),
+              replace(row, detail={**row.detail, "run": 42}), replace(row, detail={**row.detail, "attempt": 2}))
+    assert tuple(repairs.decision(case, event, active, limit)[0] for event in events) == expected
+
+
+def test_pending_preserves_revert_receipt_and_exhausted_worker_death_hands_off_once(
+        signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    registry = _slice1_registry(SIGNAL)
+    spec, = registry.signals
+    registry = replace(registry, signals=(replace(spec, limits=replace(spec.limits, attempts=3)),))
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    live = set()
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: live)
+    main = SignalReading("main:public", ReadingStatus.BREACHED, "check_failed", HEAD)
+    opened = [main]
+    monkeypatch.setattr(checks, "_collect", lambda key: opened if key == "public" else [])
+    from lu_machinery.ops import page_runner
+    monkeypatch.setattr(page_runner, "_found", lambda batch, name: {"task_id": name, "status": "failed"})
+    monkeypatch.setattr(repairs, "diagnosis", lambda case: Diagnosis())
+    fleet = _FakeFleetNotifier()
+    starts = []
+
+    def launch(case, reading):
+        name = repairs.task_name(case)
+        starts.append(name)
+        live.add(name)
+        return HandlerOutcome("acted", "repair_started", evidence_ref=name, metadata={"owner": name})
+
+    monkeypatch.setattr(repairs, "launch", launch)
+    now = datetime.now(UTC)
+    for minute in (0, 30, 35, 40, 45, 50, 55):
+        opened[0] = replace(main, status=ReadingStatus.UNKNOWN) if minute == 35 else main
+        if minute in (45, 50):
+            live.clear()
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda minute=minute: now + timedelta(minutes=minute), fleet_notifier=fleet,
+                          owner_notifier=_FakeOwnerNotifier(), heartbeat_fn=lambda: (True, "ok"))
+        assert not result.circuits_tripped
+    assert len(starts) == 2 and [row["recipient"] for row in fleet.sent] == [starts[0], "claude-cto"]

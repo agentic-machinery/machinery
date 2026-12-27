@@ -798,7 +798,10 @@ def run_tick(
 
                     case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
                     if case is None:
-                        if streak < spec.hysteresis.min_consecutive_ticks:
+                        minimum = spec.hysteresis.min_consecutive_ticks
+                        if spec.handler == CHECK_HANDLER and subject == "_source":
+                            minimum = 3  # not-a-parameter: #3791 three consecutive unreadable ticks
+                        if streak < minimum:
                             continue
                         occ_id = new_occurrence_id()
                         case_id = new_case_id(spec.id, occ_id)
@@ -922,7 +925,10 @@ def run_tick(
                         and case.status == "open"
                         and spec.egress_owner == "signal-loop"
                         and actions_executed < registry.max_actions_per_tick
-                        and case.action_attempts < spec.limits.attempts
+                        and (case.action_attempts < spec.limits.attempts or (
+                            spec.handler == CHECK_HANDLER and case.action_attempts == spec.limits.attempts
+                            and reading.detail.get("handoff_due") is True
+                        ))
                         and count_actions_in_last_hour(conn, signal_id=spec.id, now=now)
                         < spec.limits.max_actions_per_hour
                         and (last_attempt is None or (now - last_attempt).total_seconds() >= spec.limits.cooldown_s)

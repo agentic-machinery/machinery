@@ -158,21 +158,26 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
     # A worker can outlive the main case. Bind the assignment to its committed start intent.
     intents: dict[str, str] = {}
     claims: dict[tuple[str, str], str] = {}
-    runs: dict[str, tuple[int, int]] = {}
+    history: dict[str, dict[str, Any]] = {}
+    open_ids = {c.case_id: c for c in previous}
     for row in rows:
-        meta = row["metadata"] or {}
-        if row["event"] == "acted" and row["reason_code"] == "repair_started" and "run" in meta:
-            runs[row["case_id"]] = (meta["run"], meta["attempt"])
-        if not row["subject"].startswith("main:"):
-            continue
         key = row["case_id"]
         if row["event"] == "intent":
             intents[key] = row["evidence_ref"]
-        elif row["event"] == "acted" and row["reason_code"] == "repair_started" and key in intents:
-            claims[row["subject"].split(":")[1], intents[key]] = row["metadata"]["owner"]
+        if row["event"] != "acted":
+            continue
+        meta = row["metadata"] or {}
+        started = row["reason_code"] == "repair_started"
+        if started and row["subject"].startswith("main:") and key in intents:
+            claims[row["subject"].split(":")[1], intents[key]] = meta["owner"]
+        case = open_ids.get(key)
+        if case and meta.get("owner") == case.owner:
+            detail = history.setdefault(case.subject, {"sent": set()})
+            detail["sent"].add(row["reason_code"])
+            if started and key in intents:
+                detail["assigned_head"] = intents[key]
+                if "run" in meta:
+                    detail["assigned_run"] = (meta["run"], meta["attempt"])
     readings = scan(now, _collect, (case.subject for case in previous))
-    assigned = {c.subject: runs[c.case_id] for c in previous if c.case_id in runs}
-    for reading in readings:
-        if reading.subject in assigned:
-            reading.detail["assigned_run"] = assigned[reading.subject]
+    readings = [replace(r, detail={**r.detail, **history.get(r.subject, {})}) for r in readings]
     return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts, claims)))
