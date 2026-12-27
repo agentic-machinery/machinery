@@ -416,6 +416,9 @@ def test_escaped_space_before_hash_does_not_hide_a_runner_or_heredoc(tmp_path: P
     ("prepare && (cd x; pytest -q)", 1, 0),
     ("prepare && { cd x; pytest -q; }", 1, 0),
     ("prepare && { { build; }; pytest -q; }", 1, 0),
+    ("prepare && { { build; } }; pytest -q", 1, 1),
+    ("prepare && { { { build; } } }>log; pytest -q", 1, 1),
+    ("prepare && { { { build; } }; pytest -q; }", 1, 0),
     ("prepare && { build; } 2>&1; pytest -q", 1, 1),
     ("prepare && (cd x; build); pytest -q", 1, 1),
     ("prepare && pytest -q", 0, 1),
@@ -424,6 +427,7 @@ def test_escaped_space_before_hash_does_not_hide_a_runner_or_heredoc(tmp_path: P
 ])
 def test_short_circuit_does_not_invent_test_execution(
         tmp_path: Path, command: str, exit_code: int | None, runs: int) -> None:
+    """A missing or extra group boundary can hide an unconditional test or claim a skipped one ran."""
     usage = tool_usage.summarize_log(_log(tmp_path, [{"type": "item.completed", "item": {
         "type": "command_execution", "command": command, "aggregated_output": "", "exit_code": exit_code}}]))
     assert usage is not None

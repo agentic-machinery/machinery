@@ -281,6 +281,31 @@ def test_new_undocumented_package_is_not_hidden_by_balanced_count_or_waiver(repo
     assert "src/new/" in str(result["errors"])
 
 
+def test_legacy_warning_cannot_hide_a_new_part_or_an_exact_tie(repo, capsys):
+    """Only existing coverage gaps may warn, even when a single PR mixes all three cases."""
+    configure(repo, code_roots=["src/"])
+    write(repo, "src/old/file.py", "pass")
+    write(repo, "src/gone.py", "pass")
+    baseline(repo)
+    write(repo, "src/old/file.py", "run()")
+    (repo / "src/gone.py").unlink()
+    commit(repo)
+    args = ["--repo", str(repo), "--base", "prepared", "--warn-legacy", "--json"]
+    assert policy.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert all(any(path in w for w in result["warnings"]) for path in ("src/old/", "src/gone.py"))
+    assert result["undocumented"] == {"base": 2, "head": 1}
+
+    write(repo, "src/new/file.py", "run()")
+    write(repo, "app.py", "run()")
+    commit(repo)
+    assert policy.main(args) == 1
+    errors = json.loads(capsys.readouterr().out)["errors"]
+    assert any("src/new/" in e for e in errors)
+    assert any("manual.md" in e for e in errors)
+    assert not any("src/old/" in e or "src/gone.py" in e for e in errors)
+
+
 def test_only_touched_legacy_package_needs_a_document(repo, capsys):
     configure(repo, code_roots=["src/"])
     for package in ("old", "other"):

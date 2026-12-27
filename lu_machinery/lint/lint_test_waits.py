@@ -9,8 +9,9 @@ Once origin/main contains the baseline, the committed rows may only shrink.
 Before that first landing there is no predecessor; the baseline must still
 equal the census, so a row the census does not report fails.
 
-String literals are not calls. A subprocess script that sleeps, and code built
-with exec, are outside this structural scan. ``tests.wait_helpers`` is the
+For Python -c children, check direct JSON writes to paths the test waits
+on by existence. Child sleeps and code built with exec stay outside this
+structural scan. ``tests.wait_helpers`` is the
 bounded wait new tests should call; its own sleeps stay only as baseline rows.
 
 Examples:
@@ -61,6 +62,8 @@ _WAIT_FIX = (
     "or an Event or subprocess wait with a bounded timeout"
 )
 _HINTS = {
+    "partial-json": "a child creates the JSON file before finishing its write. "
+                    "Write a sibling temporary file and replace the watched path atomically.",
     "sleep": f"time.sleep or asyncio.sleep hides a wait; {_WAIT_FIX}",
     "timer-poll": f"a while or for loop sleeps on a timer; {_WAIT_FIX}",
     "xfail": "xfail without strict=True conceals a failure; pass strict=True",
@@ -129,12 +132,53 @@ def _mark_exprs(node: ast.expr) -> Iterator[ast.expr]:
     yield node
 
 
+def _json_outputs(command: ast.expr, scripts: dict[str, str]) -> Iterator[str]:
+    """Map Path(sys.argv[n]).write_text(json.dumps(...)) back to the parent's argument."""
+    if not isinstance(command, (ast.List, ast.Tuple)) or len(command.elts) < 4:
+        return
+    _, flag, program, *args = command.elts
+    if not isinstance(flag, ast.Constant) or flag.value != "-c":
+        return
+    if isinstance(program, ast.Name):
+        source = scripts.get(program.id)
+    elif isinstance(program, ast.Constant) and isinstance(program.value, str):
+        source = program.value
+    else:
+        return
+    if not source or "write_text" not in source or any(isinstance(arg, ast.Starred) for arg in args):
+        return
+    try:
+        child = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return  # A non-Python command can also take -c.
+    for call in ast.walk(child):
+        if not isinstance(call, ast.Call) or not call.args or not isinstance(call.func, ast.Attribute):
+            continue
+        path, data = call.func.value, call.args[0]
+        if call.func.attr != "write_text" or not isinstance(path, ast.Call) or len(path.args) != 1:
+            continue
+        if not isinstance(data, ast.Call) or ast.unparse(data.func) != "json.dumps":
+            continue
+        slot = path.args[0]
+        if (ast.unparse(path.func) not in {"Path", "pathlib.Path"} or not isinstance(slot, ast.Subscript)
+                or ast.unparse(slot.value) != "sys.argv" or not isinstance(slot.slice, ast.Constant)):
+            continue
+        index = slot.slice.value
+        if type(index) is int and 1 <= index <= len(args):
+            arg = args[index - 1]
+            if isinstance(arg, ast.Call) and ast.unparse(arg.func) == "str" and len(arg.args) == 1:
+                arg = arg.args[0]
+            yield ast.unparse(arg)
+
+
 class _Scanner(ast.NodeVisitor):
     """Collect sleep calls, flaky marks, loose xfails, and rerun options in one module."""
 
     def __init__(self) -> None:
         self._stack = ["<module>"]
         self._bindings: list[dict[str, str]] = [{}]
+        self._scripts: list[dict[str, str]] = [{}]
+        self._outputs: list[set[str]] = [set()]
         self._loop_depth = 0
         self._raw: list[tuple[str, str, ast.expr]] = []
 
@@ -162,10 +206,14 @@ class _Scanner(ast.NodeVisitor):
     def _push(self, scope: str) -> None:
         self._stack.append(scope)
         self._bindings.append({})
+        self._scripts.append({})
+        self._outputs.append(set())
 
     def _pop(self) -> None:
         self._stack.pop()
         self._bindings.pop()
+        self._scripts.pop()
+        self._outputs.pop()
 
     def resolve(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
@@ -198,6 +246,10 @@ class _Scanner(ast.NodeVisitor):
         resolved = self.resolve(value) if isinstance(target, ast.Name) and len(names) == 1 else None
         for name in names:
             self._bindings[-1][name] = resolved or ""
+            self._scripts[-1].pop(name, None)
+            self._outputs[-1].discard(name)
+            if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str):
+                self._scripts[-1][name] = value.value
 
     def _add(self, kind: str, scope: str, node: ast.expr) -> None:
         self._raw.append((kind, scope, node))
@@ -308,14 +360,17 @@ class _Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        if self.resolve(node.func) in _SLEEP_FUNCS:
+        resolved = self.resolve(node.func)
+        if node.args and resolved == "subprocess.Popen":
+            self._outputs[-1].update(_json_outputs(node.args[0], self._scripts[-1]))
+        if resolved in _SLEEP_FUNCS:
             self._add("timer-poll" if self._loop_depth else "sleep", self._scope(), node)
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr == "add_marker":
             mark = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "marker"), None)
             if mark is not None:
                 self._record_mark(mark, self._scope())
-        if self.resolve(func) == "pytest.param":
+        if resolved == "pytest.param":
             for keyword in node.keywords:
                 if keyword.arg == "marks":
                     self._record_mark(keyword.value, self._scope())
@@ -335,6 +390,11 @@ class _Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_While(self, node: ast.While) -> None:
+        if self._outputs[-1]:
+            for test in ast.walk(node.test):
+                if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                        and test.func.attr == "exists" and ast.unparse(test.func.value) in self._outputs[-1]):
+                    self._add("partial-json", self._scope(), test)
         self._visit_loop(node)
 
     def visit_For(self, node: ast.For) -> None:
@@ -565,6 +625,8 @@ def load_entries(path: Path) -> list[WaitFinding]:
 
 
 def write_baseline(path: Path, entries: Sequence[WaitFinding]) -> None:
+    if any(entry.kind == "partial-json" for entry in entries):
+        raise ValueError(_HINTS["partial-json"])
     payload = {
         "schema": SCHEMA,
         "entries": [
@@ -686,7 +748,7 @@ def _default_root() -> Path:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Fail when a Python test sleeps, polls on a timer, reruns itself, or uses a non-strict xfail.\n"
+            "Fail on sleeps, timer polls, partial JSON waits, reruns, or non-strict xfails in Python tests.\n"
             "Run it from a machinery checkout in CI and before landing test changes. "
             "Do not use it to delete existing sleeps; burn-down is a later change."
         ),

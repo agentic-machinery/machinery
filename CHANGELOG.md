@@ -9,6 +9,39 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.161"></a>
+## [0.1.161] - 2026-12-27
+
+### Added
+
+- Say in the account table what happens to each account ([#3775](https://github.com/agentic-machinery/machinery/pull/3775))
+- Show one page as it is now, with its new version in work ([#3773](https://github.com/agentic-machinery/machinery/pull/3773))
+- Start every reading a page in a pull request is ready for, once ([#3776](https://github.com/agentic-machinery/machinery/pull/3776))
+- Name what runs now and what changed on a page ([#3777](https://github.com/agentic-machinery/machinery/pull/3777))
+- Repair what the readers found and read the page for the last time ([#3781](https://github.com/agentic-machinery/machinery/pull/3781))
+
+### Changed
+
+- Add independent truth test set for page versions, page history and publication check ([#3768](https://github.com/agentic-machinery/machinery/pull/3768))
+- Measure the sound check with planted faults ([#3771](https://github.com/agentic-machinery/machinery/pull/3771))
+- Advise dropping the merge check for documents, with measurements ([#3772](https://github.com/agentic-machinery/machinery/pull/3772))
+
+<a id="v0.1.160"></a>
+## [0.1.160] - 2026-12-26
+
+### Added
+
+- Show older courses and KubeDojo checks in Page history ([#3764](https://github.com/agentic-machinery/machinery/pull/3764))
+- Prepare wider path grants and name the next step ([#3769](https://github.com/agentic-machinery/machinery/pull/3769))
+- Run page requests one proved step at a time, safe through lost starts and failed stops ([#3765](https://github.com/agentic-machinery/machinery/pull/3765))
+
+### Fixed
+
+- Keep the first approval of a page and accept the owner's sound digest ([#3763](https://github.com/agentic-machinery/machinery/pull/3763))
+- Let the owner's approval stand when the final reading is repeated ([#3766](https://github.com/agentic-machinery/machinery/pull/3766))
+- The temp sweep looks at the processes once per batch, not once per file ([#3767](https://github.com/agentic-machinery/machinery/pull/3767))
+- Show only the new courses in Page history ([#3774](https://github.com/agentic-machinery/machinery/pull/3774))
+
 <a id="v0.1.159"></a>
 ## [0.1.159] - 2026-12-26
 
@@ -3991,7 +4024,9 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.159...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.161...HEAD
+[0.1.161]: https://github.com/agentic-machinery/machinery/compare/v0.1.160...v0.1.161
+[0.1.160]: https://github.com/agentic-machinery/machinery/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/agentic-machinery/machinery/compare/v0.1.158...v0.1.159
 [0.1.158]: https://github.com/agentic-machinery/machinery/compare/v0.1.157...v0.1.158
 [0.1.157]: https://github.com/agentic-machinery/machinery/compare/v0.1.156...v0.1.157

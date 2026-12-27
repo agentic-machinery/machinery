@@ -22,6 +22,7 @@
 # [run]
 tests/docs/test_docs_policy.py
 tests/docs/test_incident_replay.py
+tests/evals/test_agent_replay.py
 tests/guards/test_no_hardcoded_parameters.py
 tests/host_context/test_host_context.py
 tests/host_context/test_state_paths.py
@@ -299,8 +300,10 @@ tests/api/test_orient_runtime_cards.py
 tests/api/test_ops_incidents_route.py
 tests/api/test_tool_readiness_route.py
 tests/ops/test_page_browser.py
+tests/ops/test_page_conditions.py
 tests/ops/test_page_proof.py
 tests/ops/test_page_runner.py
+tests/ops/test_page_work.py
 tests/ops/test_page_truth.py
 tests/ops/test_health_round.py
 tests/ops/test_tool_readiness.py

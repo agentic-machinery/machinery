@@ -417,6 +417,8 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         "provider_pgid": None, "usage": None, "error": error,
         "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run")},
     }
+    if ticket.get("writer_run"):
+        record["admission_queue"]["submitter"] = ticket["submitter"]
     if _priority(ticket) == OWNER_PRIORITY:
         record["priority"] = OWNER_PRIORITY
         record["priority_reason"] = ticket.get("priority_reason")
@@ -579,10 +581,12 @@ def _setting() -> bool | None:
 
 
 def submission(argv: Sequence[str], writer_run: str | None = None) -> Submission | None:
-    """The queue's part in one dispatch command, or None when nothing can wait and nothing does."""
+    """Keep the request for queuing, or for a relayed review's one immediate fallback."""
     from lu_machinery.dispatcher import prepared_work
 
-    if TICKET_ENV in os.environ or enabled() or (directory().is_dir() and (tickets() or prepared_work.has_prepared())):
+    # A relayed review also needs its writer binding for the immediate retry when queuing is off.
+    if (writer_run is not None or TICKET_ENV in os.environ or enabled()
+            or (directory().is_dir() and (tickets() or prepared_work.has_prepared()))):
         return Submission(argv, writer_run)
     return None
 
@@ -615,7 +619,7 @@ class Submission:
 
     def __init__(self, argv: Sequence[str], writer_run: str | None = None) -> None:
         self.argv = list(argv)
-        self.writer_run = writer_run  # the run of the writer whose review the relay asks for
+        self.writer_run = writer_run  # the run of the writer requesting the relayed start
         self.request: Ticket | None = None  # None: this dispatch never waits
         self.brief = b""
         self.at_once = False  # refused instead of queued
@@ -725,6 +729,12 @@ class Submission:
         if held is None or held["cancelling"] or _own_record(held) is not None:
             raise ValueError(_GONE)
 
+    def review_on_main(self, account: str | None) -> None:
+        """A relayed review lost its slot before launch. Keep its original job key for joins."""
+        if self.request is None or not self.request.get("writer_run"):
+            raise ValueError("queued_review_writer_missing")
+        self.request.update(server=placement.MAIN, servers=[placement.MAIN], review_main_account=account)
+
     def awaited(self) -> frozenset[str]:
         """The peers an earlier start waits for: automatic placement passes them over."""
         if self.request is None or self.passes_line:
@@ -757,13 +767,15 @@ class Submission:
         The relay holds the writer's record lock around the first try. So does this, first of all locks as there: the
         writer cannot begin to settle between the check and the start.
         """
-        if self.ticket is None or self.ticket.get("writer_run") is None:
+        # Unlike a review, a helper reserves its cap and releases the parent lock before dispatch.
+        start = self.ticket or self.request
+        if not start or not start.get("writer_run") or (self.ticket is None and start.get("review")):
             yield
             return
         from lu_machinery.fleet_comms import peer_relay
 
-        with store.task_state_lock(store.record_path(self.ticket["submitter"])):
-            peer_relay.check_queued_writer(self.ticket)
+        with store.task_state_lock(store.record_path(start["submitter"])):
+            peer_relay.check_queued_writer(start)
             yield
 
     @property
@@ -892,7 +904,10 @@ class Submission:
             raise Queued(ticket) from None
         with _locked():
             if (held := _held(self.ticket)) is not None:
-                _save({**held, "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
+                fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
+                            if "review_main_account" in self.ticket else {})
+                _save({**held, **fallback,
+                       "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
                        "holds_turn": holds_turn, "meter": meter, "line": line,
                        "keeps_line": before.get("keeps_line", True), "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),

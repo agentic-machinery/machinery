@@ -14,7 +14,8 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -40,6 +41,7 @@ type Row = dict[str, Any]
 MAX_PAGES = 2  # not-a-parameter: #2805 AC-03
 MAX_TRIES = 2  # not-a-parameter: #2805 AC-03
 _BOUNDARY = {"owner_read", "publish", "published", "live_check"}
+_REPORTS = {"final_read", "ukrainian_check"}  # These change no file.
 _FINISHED = ("done", "stopped")
 _GONE = {"expired", "failed", "dead_lettered"}
 # The starter is ended after one refresh. A start that has no record and no place in the queue after two never happened.
@@ -118,28 +120,112 @@ def plan(page: Mapping[str, Any], step: str | None) -> list[str]:
     return ([step] if step else []) + ordered
 
 
+def _halt(steps: Mapping[str, Row], key: str, proven: set[str]) -> str | None:
+    """Why a run does not start this step, or None when it does."""
+    step = steps[key]
+    if key in _BOUNDARY or step["needs_decision"] or step["status"] in {"unknown", "accepted_without_step"}:
+        return f"Waiting for a decision at {key}"
+    return None if proven.issuperset(step["needs"]) else f"An earlier step lacks proof for {key}"
+
+
+def preview(page: Mapping[str, Any], root: Path, runs: Sequence[Row]) -> Row:
+    """What each button starts, where and why it stops, and what the same steps took before.
+
+    A step that cannot be repeated has no entry. ``may_repeat`` names the steps that a later one can open again, their second
+    run is not in the figures. ``private`` names the steps that also need the private text of the runner's server, which only
+    the runner can see. ValueError says that the plan changed while it was read.
+    """
+    page = with_plan(page, root)
+    steps = {s["id"]: s for s in page["steps"]}
+
+    def told(step: str | None) -> Row:
+        work: list[str] = []
+        again: set[str] = set()
+        todo, proven = plan(page, step), {key for key, s in steps.items() if _proof(s)}
+        stop = reason = None
+        for number, key in enumerate(todo):
+            if reason := _halt(steps, key, proven) or _unready(page, steps[key]):
+                stop = key
+                break
+            work.append(key)
+            proven.add(key)
+            again.update((steps.keys() & steps[key]["invalidates"]) - _BOUNDARY - {*todo[number + 1:]})
+        return {"steps": work, "stops_at": stop, "reason": reason, "may_repeat": [key for key in steps if key in again],
+                "private": [key for key in work if steps[key]["planned"]["prompt"].get("private")], **estimate(work, runs)}
+
+    return {"repair": told(None), "redo": {key: told(key) for key, s in steps.items() if s["requestable"]}}
+
+
+def _unready(page: Row, step: Row) -> str | None:
+    """Why no worker can get this step as the workflow file describes it."""
+    key = step["id"]
+    if (step["planned"]["who"] not in _FAMILIES or not life.valid_step_id(key) or not life.valid_slug(page["slug"])
+            or page["kind"] not in _KINDS or key in _BOUNDARY or step["needs_decision"]):
+        return "No independent worker is configured for this role"
+    prompt = step["planned"]["prompt"]
+    if not prompt or not _DIGEST.fullmatch(prompt.get("sha256") or ""):
+        return "The planned prompt is unavailable"
+    if prompt.get("private") and step["planned"]["who"] != "teacher-reader":
+        return "The private reading input is unavailable or changed"
+    return None if key in _REPORTS or _outputs(page, step) else "No page-specific output was found in the plan"
+
+
+def _spent(parts: Sequence[Row]) -> dict[str, float] | None:
+    """Allowance by pool. Parts that ran at the same time share a meter, so each fall counts once.
+
+    What others used between two parts does not count. A reset while a part ran makes the answer unknown.
+    """
+    readings: dict[str, list[list[tuple[str, float]]]] = {}
+    for part in parts:
+        meter = part.get("allowance")
+        if not isinstance(meter, dict) or not meter.get("pool"):
+            return None
+        ends = []
+        for end in (meter.get("start"), meter.get("finish")):
+            if not isinstance(end, dict) or not isinstance(end.get("remaining_pct"), (int, float)):
+                return None  # The record says "unknown" for a reading that it does not have.
+            ends.append((str(end.get("at") or ""), end["remaining_pct"]))
+        readings.setdefault(meter["pool"], []).append(ends)
+    spent: dict[str, float] = {}
+    for pool, pairs in readings.items():
+        if len(pairs) > 1 and not all(at for pair in pairs for at, _ in pair):
+            return None
+        together: list[list[tuple[str, float]]] = []
+        for pair in sorted(pairs, key=lambda pair: pair[0][0]):
+            if together and pair[0][0] <= max(at for at, _ in together[-1]):
+                together[-1] += pair
+            else:
+                together.append([*pair])
+        for seen in together:
+            # Two readings of one second have no order, so the higher one counts as the first.
+            left = [value for _, value in sorted(seen, key=lambda reading: (reading[0], -reading[1]))]
+            if not 0 <= left[-1] <= left[0] <= 100 or left != sorted(left, reverse=True):
+                return None
+            spent[pool] = spent.get(pool, 0) + left[0] - left[-1]
+    return spent
+
+
 def estimate(steps: Sequence[str], runs: Sequence[Row]) -> Row:
-    """Last proved run per step. A reset or a missing meter is not a zero."""
-    last = {a["step"]: a for run in runs for a in run["attempts"] if a.get("state") == "done"}
-    seconds: float | None = 0
-    points: dict[str, float] | None = {}
-    for key in steps:
-        item = last.get(key, {})
-        duration = item.get("duration_s")
-        if seconds is not None and isinstance(duration, (int, float)) and duration >= 0:
-            seconds += duration
-        else:
-            seconds = None
-        meter = item.get("allowance") or {}
-        pool = meter.get("pool")
-        start = meter.get("start", {}).get("remaining_pct")
-        end = meter.get("finish", {}).get("remaining_pct")
-        if (points is not None and pool and isinstance(start, (int, float)) and isinstance(end, (int, float))
-                and 0 <= end <= start <= 100):
-            points[pool] = round(points.get(pool, 0) + start - end, 3)
-        else:
-            points = None
-    return {"seconds": seconds, "weekly_points": points}
+    """The last run of each step in which every part ended with a proof. A reset or a missing meter is not a zero.
+
+    The parts of one step start together, so the longest of them is the time of the step. Orders of one part follow each other.
+    """
+    last: dict[str, list[list[Row]]] = {}
+    for run in runs:
+        if "pr" in run and "ready" not in run:
+            continue  # Nobody has checked these answers yet.
+        begun: dict[str, dict[str | None, list[Row]]] = {}
+        for attempt in run["attempts"]:
+            done = begun.setdefault(attempt["step"], {}).setdefault(attempt.get("part"), [])
+            if attempt.get("state") == "done":
+                done.append(attempt)
+        last |= {step: [*parts.values()] for step, parts in begun.items() if all(parts.values())}
+    proved = [last.get(key, []) for key in steps]
+    times: list[list[list[Any]]] = [[[row.get("duration_s") for row in part] for part in parts] for parts in proved]
+    known = all(proved) and all(isinstance(t, (int, float)) and t >= 0 for parts in times for part in parts for t in part)
+    spent = _spent([row for parts in proved for part in parts for row in part]) if all(proved) else None
+    return {"seconds": sum(max(sum(part) for part in parts) for parts in times) if known else None,
+            "weekly_points": None if spent is None else {pool: round(points, 3) for pool, points in spent.items()}}
 
 
 def _proof(step: Row) -> str | None:
@@ -253,6 +339,35 @@ def page_runs(batch: Path, page: str) -> list[Row]:
     return runs
 
 
+def working(batch: Path) -> set[str]:
+    """The pages with a task of ours in progress, whether an order or a pull request asked for it."""
+    pages = set()
+    for path in (batch / history.DIR_NAME).glob("*/*.json"):
+        page = f"{path.parent.name}/{path.stem}"
+        try:
+            if any(run["state"] == "running" for run in page_runs(batch, page)):
+                pages.add(page)
+        except history.HistoryError:
+            continue  # Whoever works on that page reports it.
+    return pages
+
+
+@contextmanager
+def turn(root: Path, *, wait: bool = False) -> Iterator[bool]:
+    """Only one program at a time works under this folder. False when another one does."""
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
 def _save(batch: Path, page: str, runs: list[Row]) -> None:
     root = batch / history.DIR_NAME
     with history.locked(root, history.LOCK_WAIT_S):
@@ -361,17 +476,9 @@ class Runner:
         self.head = ""  # The content commit that the collected evidence contains at least.
 
     def tick(self) -> None:
-        root = self.batch / history.DIR_NAME
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            self._tick()
-        finally:
-            os.close(fd)
+        with turn(self.batch / history.DIR_NAME) as mine:
+            if mine:
+                self._tick()
 
     def _fault(self, page: str, exc: Exception) -> None:
         if (line := f"{page}: {type(exc).__name__}") not in self.faults:
@@ -404,7 +511,9 @@ class Runner:
                 self._each(order["Page"], run, logs, self._withdraw, order["Page"], run)
         # A withdrawn run that is still ending keeps its page, also against a newer order.
         visited = {o["Page"] for o, r in pending if o["stop"] and r["state"] == "running"}
-        active = damaged | {page for page, runs in logs.items() if any(r["state"] == "running" for r in runs)}
+        # So does a page whose pull request is being read.
+        visited |= {page for page, runs in logs.items() if any("pr" in r and r["state"] == "running" for r in runs)}
+        active = damaged | working(self.batch)
         pending = [(o, r) for o, r in pending if not o["stop"] and o["Page"] not in unreadable]
         if not pending:
             return
@@ -452,7 +561,7 @@ class Runner:
                     "ordered": order["revision"], "action": order["action"], "step": order["step"],
                     "reason": "Waiting for a page slot"}
         for other in runs:
-            if other["state"] in _FINISHED or other["request_id"] in withdrawn:
+            if other["state"] in _FINISHED or other["request_id"] in withdrawn or "pr" in other:
                 continue
             if other.get("ordered") == order["revision"]:
                 if (other.get("action"), other.get("step")) == (order["action"], order["step"]):
@@ -582,6 +691,7 @@ class Runner:
             else:
                 attempt["state"] = "stopped"
                 why = "No fresh proof" if task["status"] == "done" else f"Task {task['status']}"
+                attempt["reason"] = why  # the reason of the run changes with the next try
                 if attempt["try"] >= MAX_TRIES:
                     _stop(run, f"{why} after two tries at {step['id']}")
                     return
@@ -602,11 +712,8 @@ class Runner:
             return
         key = run["steps"][0]
         step = steps[key]
-        if key in _BOUNDARY or step["needs_decision"] or step["status"] in {"unknown", "accepted_without_step"}:
-            _stop(run, f"Waiting for a decision at {key}")
-            return
-        if any(not _proof(steps[dep]) for dep in step["needs"]):
-            _stop(run, f"An earlier step lacks proof for {key}")
+        if reason := _halt(steps, key, {name for name, s in steps.items() if _proof(s)}):
+            _stop(run, reason)
             return
         number = 1 + sum(a["step"] == key for a in run["attempts"])
         if number > MAX_TRIES:  # A later repair can reopen a step that was already done.
@@ -674,30 +781,24 @@ class Runner:
         """The starter's arguments, or why there are none. Only checked-in workflow data enters them."""
         starter = self.batch / "cto" / "start-task.py"
         key, kind, slug = step["id"], page["kind"], page["slug"]
-        role = step["planned"]["who"]
-        family = _FAMILIES.get(role)
-        if (not family or not life.valid_step_id(key) or not life.valid_slug(slug) or kind not in _KINDS
-                or key in _BOUNDARY or step["needs_decision"]):
-            return "No independent worker is configured for this role"
-        prompt = step["planned"]["prompt"]
-        if not prompt or not _DIGEST.fullmatch(prompt.get("sha256") or ""):
-            return "The planned prompt is unavailable"
+        if fault := _unready(page, step):
+            return fault
+        role, prompt = step["planned"]["who"], step["planned"]["prompt"]
+        family = _FAMILIES[role]
         label = f"{kind}/{slug}"
         public = _public(label)
         args = [str(project_interpreter()), "-I", str(starter), "--task", task_id, "--repo", "public",
                 "--family", family, "--ukrainian"]
         extra = ["--page", public]
         if prompt.get("private"):
-            if role != "teacher-reader" or not self.tutor or sha256(self.tutor.read_bytes()).hexdigest() != prompt["sha256"]:
+            if not self.tutor or sha256(self.tutor.read_bytes()).hexdigest() != prompt["sha256"]:
                 return "The private reading input is unavailable or changed"
             args.append("--private")
             extra.extend(["--input", str(self.tutor)])
         paths = _outputs(page, step)
-        review = key in {"final_read", "ukrainian_check"}
+        review = key in _REPORTS
         if review:
             args.append("--review")
-        elif not paths:
-            return "No page-specific output was found in the plan"
         for path in paths:
             args.extend(["--path", path])
         # Do not pass --order. A page request is not a pace override.
@@ -746,7 +847,7 @@ _FAMILIES = {
 def _outputs(page: Row, step: Row) -> list[str]:
     """Never turn an input, shared file, URL or unbounded directory into a write grant."""
     key, slug = step["id"], page["slug"]
-    if key in {"final_read", "ukrainian_check"}:
+    if key in _REPORTS:
         return []
     paths = [step["output"]]
     if key in {"edit", "source_check", "teacher_repairs"}:

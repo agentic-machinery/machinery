@@ -1328,7 +1328,15 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
 
         prompt_text += path_grants.review_note(os.environ.get(ownership.TASK_ID_ENV), args.branch, args.repo)
     prompt = prompt_text.encode()
+    # A queued retry still has the original argv. Only the writer's ticket can carry a late fallback.
+    ticket = submission.ticket if submission is not None else None
+    waiting_review = ticket if ticket and ticket.get("writer_run") else None
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
+        if waiting_review and (account := waiting_review.get("review_main_account")) is not None:
+            if agent not in {"claude", "codex", "agy"} or waiting_review["agent"] != agent:
+                raise ValueError("queued_review_account_mismatch")
+            if getattr(args, f"{agent}_account") is None:
+                setattr(args, f"{agent}_account", account)
         account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
         account_fields = admission.claude_account(agent, args.claude_account)
         if agent != "claude" and args.claude_account is not None:
@@ -1561,6 +1569,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         github: str = active_slug(info)[0] if info.get("alternate_github") is not None else info.get("github", "")
         server = getattr(args, "server", None)
+        if server is None and waiting_review and waiting_review.get("server") == placement.MAIN:
+            server = placement.MAIN
         public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
         public = public and not info.get("private")
         if server not in (None, placement.MAIN) and has_private_task_input:
@@ -1904,7 +1914,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             spec_env = child_env(spec)
         return spec_env
 
-    if args.mode == "read-only" and not placed:
+    def check_local_reader() -> None:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.READ_ONLY_BOUNDARY):
             current_env = _spec_env()
             if prefetched_claude_ro is not None and prefetched_claude_ro[0] == current_env:
@@ -1913,16 +1923,19 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 refusal = providers.read_only_refusal(agent, current_env)
             if refusal:
                 raise RefusalError(RefusalReason.READ_ONLY_BOUNDARY, refusal)
+        if not binding and agent not in {"agy", "muse"}:
+            with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.NATIVE_BOUNDARY):
+                from lu_machinery.dispatcher import agy_sandbox
+
+                if refusal := agy_sandbox.native_unavailable():
+                    raise RefusalError(RefusalReason.NATIVE_BOUNDARY, f"read_only_unenforceable: {refusal}")
+
+    if args.mode == "read-only" and not placed:
+        check_local_reader()
     if args.mode == "workspace-write":
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.WORKSPACE_SOURCES_BOUNDARY):
             if refusal := providers.workspace_sources_refusal(spec, _spec_env()):
                 raise RefusalError(RefusalReason.WORKSPACE_SOURCES_BOUNDARY, refusal)
-    if args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}:
-        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.NATIVE_BOUNDARY):
-            from lu_machinery.dispatcher import agy_sandbox
-
-            if refusal := agy_sandbox.native_unavailable():
-                raise RefusalError(RefusalReason.NATIVE_BOUNDARY, f"read_only_unenforceable: {refusal}")
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
     # with these ids, its tools are granted and its pins are the commit's bytes (#12114).
     if binding:
@@ -2001,16 +2014,21 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         if takeover_grant is not None
         else contextlib.nullcontext()
     )
-    if submission is not None:
-        submission.confirmed(placement_decision, sha, keeps_line=bool(keeps_line))
-    with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
-        decision = host_admission.check(
-            args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
-            force_reason=force_reason,
-            spec=spec, orchestrator=orchestrator, **keeps_line,
-            **({"intake": True} if intake else {}),
-            **({"placed": True} if placed else {}),
-        )
+
+    def check_capacity():
+        if submission is not None:
+            submission.confirmed(placement_decision, sha, keeps_line=bool(keeps_line))
+        with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
+            return host_admission.check(
+                args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
+                force_reason=force_reason,
+                spec=spec, orchestrator=orchestrator, **keeps_line,
+                **({"intake": True} if intake else {}),
+                **({"placed": True} if placed else {}),
+            )
+
+    with takeover_ctx:
+        decision = check_capacity()
     if orchestrator is not None:
         # A turn never falls back to a plain process (its run is bounded only by its scope), so a host that
         # cannot isolate it refuses before its stream's lease is claimed. reserve() claims that lease; a dry run
@@ -2144,7 +2162,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if previous is not None:
         with record_refusal(args, agent, StartRefusal.SETUP):
             queue.retire(previous)
-    with contextlib.ExitStack() as stack:
+
+    def lock_start(stack: contextlib.ExitStack) -> None:
         if takeover_grant is not None:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
         if submission is not None:
@@ -2161,26 +2180,30 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
+
+    with contextlib.ExitStack() as stack:
+        lock_start(stack)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         owner_cap = priority == queue.OWNER_PRIORITY and not priority_inherited
-        gate = (queue.unclaimed(task_id, owner_cap=owner_cap) if submission is None or submission.request is None
-                else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
-                                           None if decision is None or decision.meter is None
-                                           or (args.mode == "read-only" and not placed) else decision.meter.meter,
-                                           None if decision is None or decision.meter is None or decision.meter.line is None
-                                           else {"meter": decision.meter.meter, **decision.meter.line}))
-        queued: dict[str, object] = {} if gate is None else {"gate": gate}
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
-            queued["run_nonce"] = submission.run_nonce
             # Read before anything is reserved: malformed limits then end this try, and after it they end the start.
             launch_limits["memory_limits"] = admission.worker_scope_memory_limits(args.mode)
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
-        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id,
-                            refusal_reason=RefusalReason.SLOT_RESERVATION):
-            hold = stack.enter_context(host_admission.reserve(
+
+        def reserve():
+            gate = (queue.unclaimed(task_id, owner_cap=owner_cap) if submission is None or submission.request is None
+                    else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
+                                               None if decision is None or decision.meter is None
+                                               or (args.mode == "read-only" and not placed) else decision.meter.meter,
+                                               None if decision is None or decision.meter is None or decision.meter.line is None
+                                               else {"meter": decision.meter.meter, **decision.meter.line}))
+            queued: dict[str, object] = {} if gate is None else {"gate": gate}
+            if submission is not None and submission.run_nonce is not None:
+                queued["run_nonce"] = submission.run_nonce
+            return stack.enter_context(host_admission.reserve(
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
@@ -2192,6 +2215,38 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
+
+        retry_on_main = None
+        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id,
+                            refusal_reason=RefusalReason.SLOT_RESERVATION):
+            try:
+                hold = reserve()
+            except placement.PeerSlotLost:
+                if not (placed and placement_decision is not None and server is None and read_only_review
+                        and submission is not None
+                        and submission.request and submission.request.get("writer_run")):
+                    raise
+                # reserve_slot has not published anything. Never retry a generic refusal or lost start.
+                placement_decision = placement.Decision(
+                    placement.MAIN, "main fallback",
+                    refused={**placement_decision.refused, placement_decision.server: "does_not_fit"})
+                placed = False
+                gate_fields.update(server=placement.MAIN, placement=placement_decision.to_record())
+                submission.review_on_main(getattr(spec, f"{agent}_account", None))
+                retry_on_main = submission
+        if retry_on_main is not None:
+            # The main scan can lock other task records. Drop this attempt's locks first,
+            # then validate the writer and round again before publishing a hold.
+            stack.close()
+            with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
+                retry_on_main.arrive(args, agent, placement_decision)
+                host_admission.precheck(args.mode, force_reason=force_reason, placed=False, orchestrator=False)
+            check_local_reader()
+            decision = check_capacity()
+            lock_start(stack)
+            with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id,
+                                refusal_reason=RefusalReason.SLOT_RESERVATION):
+                hold = reserve()
         if detached and orchestrator is None and not args.cwd and hold is not None:
             # The caller may have only the two announced lines. Keep a setup refusal findable
             # if creation failed before the tree existed. A refused attachment to somebody
@@ -2768,7 +2823,7 @@ def main(
 ) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
 
-    ``writer_run``: the relay names the run of the writer that asked for this review, which may wait for capacity.
+    ``writer_run``: the relay names the run of the writer whose child may wait for capacity.
     """
     parser = build_parser()
     words = sys.argv[1:] if argv is None else list(argv)
@@ -2847,6 +2902,10 @@ def main(
                 return peer_relay.coordinator_forward("handoff-receipt", {
                     "stream": args.stream, "handoff_ref": args.handoff_ref, "outcome": args.outcome,
                 })
+        if placed and not turn_nonce and (args.command == "cancel" or (args.command == "status" and args.task_id != task)):
+            return peer_relay.print_review_call(
+                f"helper-{args.command}", {"review_task": args.task_id, "review_nonce": args.run_nonce},
+            )
         if placed and args.command == "status" and not turn_nonce:
             from lu_machinery.dispatcher import ownership
 
@@ -2874,12 +2933,7 @@ def main(
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
-            if placed and os.environ.get("LU_AGY_REVIEW_BROKER"):
-                # Its launcher's broker only answers for test slots, and main's relay starts nothing but reviews for a
-                # writer: a start from here would need a new right for every worker on that server.
-                raise ValueError("relay_helper_placed_unsupported: a worker in Google's app on a second server cannot "
-                                 "start a helper; ask your coordinator to start it")
-            if agy_broker and not args.print_advisory_binding:
+            if placed or (agy_broker and not args.print_advisory_binding):
                 return peer_relay.helper_dispatch(
                     args, vars(parser.parse_args(["dispatch", "--agent", args.agent, "--model", args.model])), agy_broker)
             # Only the executable owns the caller's streams. A queued retry already runs under

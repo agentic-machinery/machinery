@@ -9,6 +9,12 @@ Before publication, run page proof on the main server with the product checkout 
 
 Exit 0 proves all steps. Exit 1 names missing work. Exit 2 means unknown. Neither command publishes.
 
+Before enqueue, `pr-merge` checks changed A1 lessons, lives, history lessons and their records at the reviewed head.
+It runs the site's teacher conditions on the PR, linked tickets, comments and reviews and requires the same proof as `--pr`.
+The queue keeper and recovery enqueue use this check too. No page history is written.
+To withdraw a life or history lesson, keep its record and set `"published": false` for `hidden, not checked`.
+Resolve each reported point, restore any unreadable evidence marked `unknown`, and retry with the reviewed head.
+
 Keep one answer per line with the matching task ID or ordered list. Older records use answer hashes.
 Include page, step and fingerprint in review briefs. Post the exact reply and keep the link and time.
 For sound, use the dispatch task ID as runner and its nonce as run ID. Include `Sound run: <run_id> <sound_sha256>` on a line

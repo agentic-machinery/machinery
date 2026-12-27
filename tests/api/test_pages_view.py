@@ -299,8 +299,20 @@ Object.defineProperty(globalThis, 'sessionStorage', {value: {
   getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)
 }});
 globalThis.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); throw new Error('answer lost'); };
-const open = orders => confirmRequest(page('lesson-01', {orders}), {dataset: {action:'redo', key:'write'}}, () => {});
-open([]);
+let answered;
+Machinery.fetchJson = () => new Promise(done => { answered = () => done({data: {preview: null}}); });
+const open = async orders => {
+  confirmRequest(page('lesson-01', {orders}), {dataset: {action:'redo', key:'write'}}, () => {});
+  // Defect class: an order sent before the reader could see what it starts.
+  assert.equal(send.disabled, true);
+  await send.onclick({});
+  assert.equal(sent.length, before);
+  answered();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(send.disabled, false);
+};
+let before = 0;
+await open([]);
 assert.equal(sent.length, 0);
 await send.onclick({});
 await send.onclick({});
@@ -308,9 +320,47 @@ assert.equal(sent.length, 2);
 assert.equal(sent[0].request_id, sent[1].request_id);
 cancel.onclick();
 // After reloading, the receipt confirms that the first order was withdrawn.
-open([{...sent[0], stop: 'withdrawn'}]);
+before = 2;
+await open([{...sent[0], stop: 'withdrawn'}]);
 await send.onclick({});
 assert.notEqual(sent[2].request_id, sent[0].request_id);
+""")
+
+
+def test_the_window_names_the_steps_that_follow_and_never_an_unknown_figure_as_zero(tmp_path: Path) -> None:
+    """Defect class: a button pressed without its price, or a missing figure shown as nothing."""
+    _run(tmp_path, r"""
+const line = {}, asked = [];
+const item = page('lesson-01');
+const told = {steps: ['write', 'sound'], private: ['sound'], stops_at: 'publish', reason: 'Waiting for a decision at publish', may_repeat: ['write'],
+  seconds: 1500, weekly_points: {'claude-b': 3.2, 'codex-a': 1}};
+const answer = preview => { Machinery.fetchJson = async url => { asked.push(url); return {data: {orders: [], preview}}; }; };
+answer({repair: {...told, steps: []}, redo: {write: told}});
+await tellSteps(item, 'redo', 'write', line);
+assert.match(asked[0], /page-requests\/v1\/a1\/lesson-01\?preview=true$/);
+const [one, two] = item.steps.map(stepName);
+assert.ok(line.textContent.includes(`${one} → ${two}.`) && line.textContent.includes('Waiting for a decision at publish'));
+assert.match(line.textContent, /25 min\..*3\.2% of the weekly allowance of claude-b and 1% .*codex-a/);
+assert.match(line.textContent, new RegExp(`can also repeat ${one}`));
+assert.ok(line.textContent.includes(`${two} starts only when its private text is in place.`));
+answer({redo: {write: {...told, weekly_points: {'claude-b': 0}}}});
+await tellSteps(item, 'redo', 'write', line);
+assert.match(line.textContent, /no measurable part of the weekly allowance of claude-b/);
+assert.doesNotMatch(line.textContent, /0%/);
+answer({repair: {...told, steps: []}, redo: {write: told}});
+await tellSteps(item, 'repair', undefined, line);
+assert.match(line.textContent, /No step starts by itself/);
+assert.doesNotMatch(line.textContent, /min|allowance/);
+answer({redo: {write: {...told, seconds: null, weekly_points: null}}});
+await tellSteps(item, 'redo', 'write', line);
+assert.match(line.textContent, /How long they take is unknown.*allowance they use is unknown/);
+assert.doesNotMatch(line.textContent, /0 min|0%/);
+for (const broken of [() => answer(null), () => { Machinery.fetchJson = async () => { throw new Error(); }; },
+  () => { Machinery.fetchJson = () => new Promise(() => {}); }]) {
+  broken();
+  await tellSteps(item, 'redo', 'write', line, 20);
+  assert.match(line.textContent, /not known/);
+}
 """)
 
 
@@ -537,4 +587,68 @@ document.visibilityState = 'hidden';
 count = asked.length;
 await tick(LIVE_EVERY_MS);
 assert.equal(asked.length, count);
+""")
+
+
+def test_the_page_says_in_plain_words_what_runs_what_holds_it_and_what_changed(tmp_path: Path) -> None:
+    """Defect class: silence about a running step reads as "nothing runs", a cause stays a code, or old tries disappear."""
+    _run(tmp_path, r"""
+const at = '2026-12-26T21:14:00Z', plain = html => visible(html).replace(/\s+/g, ' ');
+const data = {page: page('lesson-01', {next_action: act({needs_decision: true, decision_reason: 'owner_approval'})}), running: [], changes: []};
+assert.match(plain(renderRunning(data)), /What runs now Nothing runs now\. It waits for a person\. The owner has to read it/);
+assert.equal(renderRunning({...data, running: undefined}), '');   // the stored records do not know it, so they say nothing
+
+data.page = page('lesson-01');
+data.running = [
+  {what: 'task', step: 'final_read', who: 'gemini-4-neon-high', mode: 'read-only', state: 'running', since: at, pr: 7},
+  {what: 'runner', step: 'sound', state: 'waiting', try: 2, reason: 'no_capacity', since: null},
+  {what: 'queue', position: 2, since: at, pr: 7},
+  {what: 'check', name: 'Links <b>', state: 'running', since: at, pr: 7},
+  {what: 'check', name: 'Frontend', state: 'failure', since: at, pr: 7},
+];
+assert.equal(runningText({what: 'task', who: 'gpt-6.2-sol', mode: 'read-only', state: 'running', pr: 7}), 'A review of the new version: GPT 6.2 Sol reads and checks it');
+const [runs, held] = plain(renderRunning(data)).split('The new version cannot go on:');
+assert.match(runs, /Final reading: Gemini 4 Neon reads and checks it, since 26 Dec 2026, 21:14 UTC · pull request 7/);
+assert.match(runs, /Sound: the page runner waits, try 2\. Reason: no capacity/);
+assert.match(runs, /merge queue, place 2, since/);
+const asks = {what: 'runner', state: 'decision', reason: 'May it run again?', since: at, pr: 7};
+assert.match(plain(renderRunning({...data, running: [asks]})), /Nothing runs now\. The new version cannot go on: The page runner needs a decision: May it run again\?, since/);
+// A question of the runner is no work: the page must not say both.
+assert.doesNotMatch(plain(renderPage({...data, running: [asks], page: page('lesson-01')})), /Somebody is working|Work is going on/);
+assert.match(runningText({what: 'publication', state: 'deploy'}), /^It is in our files and waits to reach the public site$/);
+assert.equal(changeText({what: 'published', at}), 'This version reached the public site.');
+const deployed = (since, site = {}) => plain(renderPage({changes: [], page: page('lesson-01', {places: {repository: {state: 'merged_published'},
+  public_site: {state: 'deployed', public: true, since, ...site}, merged_not_public: false}})}));
+assert.match(deployed(at), /This version is public since 26 Dec 2026, 21:14 UTC[\s\S]*Yes, its publication succeeded/);
+assert.match(deployed(null), /This version is public /);
+assert.match(deployed(at), /Nobody has recorded a look/);
+const looked = deployed(at, {checked_at: at});  // a look at the version before
+assert.match(looked, /The last recorded look was at an older version \(recorded 26 Dec 2026/);
+assert.doesNotMatch(looked, /Nobody has recorded a look/);
+assert.match(deployed(at, {state: 'public', checked_at: at}), /This version is public since 26 Dec 2026, 21:14 UTC/);
+assert.match(runningText({what: 'runner', step: 'source_check', part: 'gemini', state: 'running', try: 1}), /, part gemini: the page runner runs/);
+assert.match(runs, /“Links &lt;b&gt;” runs/);
+assert.match(held, /“Frontend” failed, since 26 Dec/);
+assert.doesNotMatch(runs + held, /Nothing runs/);
+// "No task is active" stood on a page while an agent and a reviewer worked on its new version.
+assert.match(plain(renderPage({...data, page: page('lesson-01')})), /Somebody is working on this page now/);
+assert.doesNotMatch(plain(renderPage({...data, page: page('lesson-01')})), /No task is active|Nobody has started/);
+
+const failed = {what: 'task', at, who: 'claude-opus-5-6', mode: 'workspace-write', state: 'timeout', reason: 'process_deadline_timeout'};
+data.changes = [
+  {what: 'review', at, who: 'gpt-6.2-sol', state: 'CHANGES_REQUESTED', pr: 7},
+  {what: 'step', at, who: 'gemini-4-neon, gpt-6.2-sol', step: 'sound', state: 'does not count', reason: 'too_early'},
+  {what: 'attempt', at, step: 'sound', try: 1, state: 'failed', reason: null}, {what: 'merged', at, pr: 7},
+  {what: 'files', at, pr: 7}, {what: 'queue', at, pr: 7}, failed,
+];
+const html = renderChanges(data);
+assert.match(plain(html), /21:14 UTC GPT 6\.2 Sol asked for changes\. · pull request 7/);
+assert.match(plain(html), /Sound: does not count, by Gemini 4 Neon and GPT 6\.2 Sol\. It was done before an earlier step was finished/);
+assert.match(plain(html), /Sound, try 1: failed\./);
+assert.equal(changeText({what: 'closed', at, pr: 7}), 'The new version was given up: its pull request was closed.');
+assert.equal(changeText({what: 'check', at, name: 'Links', state: 'success'}), 'The check “Links” passed.');
+assert.equal(changeText({what: 'queue', at, state: 'queued', reason: null}), 'The new version entered the merge queue.');
+assert.equal(changeText({what: 'queue', at, state: 'removed', reason: 'failed_checks'}), 'The new version left the merge queue. Reason: failed checks.');
+assert.match(html, /1 earlier change<\/summary>[\s\S]*Claude Opus 5\.6 \(writing\) ran out of time\. Reason: process deadline timeout/);
+assert.match(plain(renderChanges({changes: []})), /No change is recorded/);
 """)

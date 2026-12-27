@@ -21,8 +21,10 @@ import yaml
 
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
-from lu_machinery.common import json_depth
+from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import product_root
+from lu_machinery.ops import page_state
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
@@ -444,7 +446,7 @@ def sound_check(page, rec, runs, receipt):
     return runs.find("sound", run["runner"], nonce=run["run_id"], at=at, sound=rec["sound_sha256"])
 
 
-def head_review(page, runs, get, path, pr, target_sha):
+def head_review(page, runs, get, path, pr, target_sha, review_data=None):
     step = "ukrainian_review"
     if pr is None:
         ok, commits, _ = page_life.collect_git_file_index(product_root(), [path])
@@ -459,7 +461,7 @@ def head_review(page, runs, get, path, pr, target_sha):
             return [Step(page, step, 1, "changed since review")]
         pr = pull["number"], pull["head"]["sha"]
     number, head = pr
-    comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), SITE, number)
+    comments, login = review_data or closeout_cli.load_pull_request_comments(Path.cwd(), SITE, number)
     approval = integration_sweep.contributing_ukrainian_chunks(comments, head, login)
     if reason := approval["refused"]:
         return [Step(page, step, 2 if reason in integration_sweep.UNKNOWN_REASONS else 1, "no final approval")]
@@ -546,7 +548,60 @@ def form_only_repair(page, alias, read, base):
     return mdx_published(before) and exercise_form(before) == exercise_form(after)
 
 
-def prove(page, read, get, pr=None, target_sha=None, public=None):
+def commit_inputs(page, head, get):
+    """List regular inputs at exactly this commit, even if it is only on GitHub."""
+    if not SHA.fullmatch(head):
+        raise page_state.Invalid("invalid target commit")
+    folders = page_state.directories(page)
+    tree = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", head, "--", *folders], cwd=product_root(),
+        env=sanitized_git_env(), timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=False,
+    )
+    if tree.returncode == 0:
+        for record in tree.stdout.split(b"\0"):
+            if record:
+                info, name = record.split(b"\t", 1)
+                if info.split()[0] not in (b"100644", b"100755"):
+                    raise page_state.Invalid("linked page input")
+                yield name.decode()
+        return
+
+    def entries(ref):
+        listing = get(f"git/trees/{ref}")
+        if not listing or listing.get("truncated") is not False:
+            raise OSError("incomplete page tree")
+        return listing["tree"]
+
+    for folder in folders:
+        ref = head
+        for part in folder.split("/"):
+            entry = next((e for e in entries(ref) if e["path"] == part), None)
+            if entry is None:
+                break  # optional recordings directory
+            if entry["type"] != "tree" or not SHA.fullmatch(entry["sha"]):
+                raise page_state.Invalid("linked page directory")
+            ref = entry["sha"]
+        else:
+            for item in entries(f"{ref}?recursive=1"):
+                if item["type"] == "tree":
+                    continue
+                if item["type"] != "blob" or item["mode"] not in ("100644", "100755"):
+                    raise page_state.Invalid("linked page input")
+                yield f"{folder}/{item['path']}"
+
+
+def version(page, read, get, head):
+    raw = read.raw(f"site/page-versions/{page}/index.json")
+    if head:
+        edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw),
+                                      max_depth=page_life._MAX_JSON_DEPTH)
+    else:
+        edition = page_state.local_versions(product_root(), page, raw, timeout=page_life._GIT_TIMEOUT_S,
+                                            max_depth=page_life._MAX_JSON_DEPTH)
+    return Step(page, "version", 0, edition["selected"]["version"])
+
+
+def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
@@ -612,13 +667,45 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
             if owner := read(path(step, "plans/teacher-reads/owner-reads/{kind}/{slug}.json")):
                 yield owner_read(page, owner, get)
         step = "ukrainian_review"
-        yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
+        yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data)
+        if page_state.VERSIONED.fullmatch(page):
+            step = "version"
+            yield version(page, read, get, target_sha)
+    except page_state.Invalid as exc:
+        yield Step(page, step, 1, str(exc))
+    except github_client.GitHubRateLimited:
+        raise
     except UNKNOWN:
         yield Step(page, step, 2, "cannot read evidence")
 
 
-def changed(files):
-    return changed_paths(f["filename"] for f in files if f["status"] != "removed")
+def edition_path(path):
+    return path.startswith(("site/page-versions/", "site/src/data/a1/lessons/", "site/public/audio/a1/",
+                            "site/src/data/bio/entries/", "site/src/data/history/lessons/"))
+
+
+def deleted_pages(files, get, head):
+    """Retire a removed source only when the target has neither an edition nor another page at that address."""
+    removed = {f["filename"] if f["status"] == "removed" else f.get("previous_filename") for f in files}
+    deleted = set()
+    read = contents(get, head)
+    for page in changed_paths(path for path in removed if path and edition_path(path)):
+        if not page_state.VERSIONED.fullmatch(page):
+            continue
+        kind, slug = page.split("/")
+        source = SWITCH.get(kind, "site/src/data/a1/lessons/{}/lesson.ts").format(slug)
+        if source in removed and all(read.raw(p) is None for p in (
+            source, f"site/page-versions/{page}/index.json", f"site/src/content/docs/{page}.md", f"site/src/content/docs/{page}.mdx",
+        )):
+            deleted.add(page)
+    return deleted
+
+
+def changed(files, metadata=None):
+    return changed_paths((
+        path for f in files for path in (f["filename"], f.get("previous_filename"))
+        if path and ((metadata is not None and edition_path(path)) or (path == f["filename"] and f["status"] != "removed"))
+    ), metadata)
 
 
 def recorded(files):
@@ -628,10 +715,47 @@ def recorded(files):
     return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
 
 
-def changed_paths(paths):
-    pages = set()
+def pr_paths(files, *, include_notes=False):
+    """Group the PR's changes by page, including evidence-only edits that deploy ignores."""
+    pages = {}
+    # CI diffs without rename detection. Removing a recording or a record also changes its page.
+    for path in integration_sweep.pr_file_paths(files):
+        refs = [*changed_paths([path], set()), *recorded([{"filename": path}])]
+        if match := re.fullmatch(r"plans/a1-course/lessons/(lesson-\d+)/receipt\.json", path):
+            refs.append(f"a1/{match[1]}")
+        # CI checks open conditions on editorial notes and post-publication records.
+        # These alone do not change the text or the evidence used by publication.
+        if not refs and not include_notes:
+            continue
+        for pattern, replacement in (
+            (r"plans/a1-course/lessons/(lesson-\d+)/edit-notes\.md", r"a1/\1"),
+            (r"plans/bio-drafts/([^/]+)/(?:changes|additions)\.md", r"bio/\1"),
+            (r"plans/history-drafts/([^/]+)/(?:changes|additions)\.md", r"hist/\1"),
+            (r"(?:plans/teacher-reads/live-checks|site/src/data/language-checks)/((?:bio|hist|a1)/[^/]+)\.json", r"\1"),
+        ):
+            if match := re.fullmatch(pattern, path):
+                refs.append(match.expand(replacement))
+        for page in refs:
+            if not page_life.parse_page_ref(page):
+                raise ValueError
+            pages.setdefault(page, []).append(path)
+    return pages
+
+
+def pr_targets(files, get, head):
+    """Use the same edition exceptions in the PR command and at enqueue."""
+    paths = pr_paths(files)
+    retired = deleted_pages(files, get, head)
+    targets = paths.keys() - retired
+    metadata = {page for page in targets if all(path.startswith("site/page-versions/") for path in paths[page])}
+    return targets, metadata, retired
+
+
+def changed_paths(paths, metadata=None):
+    pages, indexes = set(), set()
     for path in paths:
         for pattern, replacement in (
+            (r"site/page-versions/([^/]+/[^/]+)/index\.json", r"\1"),
             (r"site/src/data/a1/lessons/([^/]+)/.+", r"a1/\1"),
             (r"site/src/pages/a1/index\.astro", "a1/index"),
             (r"site/public/audio/a1/(lesson-\d+)/.+", r"a1/\1"),
@@ -643,7 +767,10 @@ def changed_paths(paths):
                 page = match.expand(replacement)
                 if not page_life.parse_page_ref(page):
                     raise ValueError
-                pages.add(page)
+                (indexes if path.startswith("site/page-versions/") else pages).add(page)
+    if metadata is not None:
+        metadata.update(indexes - pages)
+        pages.update(indexes)
     return sorted(pages)
 
 
@@ -657,19 +784,24 @@ def github(reader, cwd, env):
             if is_not_found_result(result):
                 return None
             raise OSError
-        return json_depth.loads(result.stdout, max_depth=page_life._MAX_JSON_DEPTH)
+        value = json_depth.loads(result.stdout, max_depth=page_life._MAX_JSON_DEPTH)
+        if value is None:  # Only an actual 404 establishes absence (including for hidden pages).
+            raise ValueError
+        return value
 
     return get
 
 
-def hidden(page, read):
+def hidden(page, read, *, strict=False):
     """Only a readable false hides a page. Anything else counts as public."""
     kind, slug = page.split("/")
     try:
         # A course page at the same address stays readable, whatever the switch says.
-        return kind in SWITCH and read(SWITCH[kind].format(slug))["published"] is False and all(
+        return kind in SWITCH and (read(SWITCH[kind].format(slug)) or {}).get("published") is False and all(
             read.raw(f"site/src/content/docs/{page}{suffix}") is None for suffix in (".md", ".mdx"))
     except UNKNOWN:
+        if strict:
+            raise
         return False
 
 
@@ -687,7 +819,7 @@ class Reader:
 
     def __call__(self, path):
         data = self.raw(path)
-        return None if data is None else json_depth.loads(data, max_depth=page_life._MAX_JSON_DEPTH)
+        return None if data is None else page_state.decode(data, max_depth=page_life._MAX_JSON_DEPTH)
 
 
 def contents(get, commit):
@@ -698,9 +830,14 @@ def contents(get, commit):
         data = get(f"contents/{path}?ref={commit}")
         if data is None:
             return None
+        if isinstance(data, dict) and data.get("encoding") == "none" and SHA.fullmatch(data.get("sha", "")):
+            data = get(f"git/blobs/{data['sha']}")
         if not isinstance(data, dict) or data.get("encoding") not in (None, "base64"):
             raise ValueError
-        return base64.b64decode(data["content"])
+        raw = base64.b64decode(data["content"].replace("\n", ""), validate=True)
+        if data.get("size", len(raw)) != len(raw):
+            raise OSError("incomplete page input")
+        return raw
 
     return Reader(fetch)
 
@@ -717,31 +854,50 @@ def public_reader(get):
     return Reader(fetch)
 
 
-def target(get, head, pages, pr=None, public=None):
-    read = contents(get, head)
+def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):
+    read = read or contents(get, head)
     base = public if public is not None else public_reader(get)
     for page in pages:
-        if hidden(page, read):
+        if hidden(page, read, strict=pr is not None):
             yield Step(page, HIDDEN, 0, "")
-        else:
-            yield from prove(page, read, get, pr, head, base)
+            continue
+        if page in metadata and page_state.VERSIONED.fullmatch(page):
+            try:
+                row = version(page, read, get, head)
+            except page_state.Invalid as exc:
+                yield Step(page, "version", 1, str(exc))
+                continue
+            if row.reason == "0.9":
+                yield row
+                continue
+        yield from prove(page, read, get, pr, head, base, review_data)
 
 
-def comparison(get, base, head):
+def comparison(get, base, head, metadata=None):
     if not SHA.fullmatch(base) or not SHA.fullmatch(head):
         raise ValueError
     diff = get(f"compare/{base}...{head}?per_page=1")
     if diff["status"] not in ("ahead", "identical") or not isinstance(diff["files"], list):
         raise ValueError
+    if metadata is None:
+        metadata = set()
     # GitHub truncates the file list at 300.
-    return changed_paths(local_changes(base, head)) if len(diff["files"]) >= 300 else changed(diff["files"])
+    files = local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
+    return sorted(set(changed(files, metadata)) - deleted_pages(files, get, head))
+
+
+def local_files(base, head):
+    changes = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-status", "-z", base, *([head] if head else []), "--"],
+        cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
+    ).decode().rstrip("\0")
+    fields = iter(changes.split("\0") if changes else ())
+    return [dict(filename=path, status="removed" if status == "D" else "modified")
+            for status, path in zip(fields, fields, strict=True)]
 
 
 def local_changes(base, head):
-    return subprocess.check_output(
-        ["git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", base, *([head] if head else []), "--"],
-        cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
-    ).decode().split("\0")
+    return [f["filename"] for f in local_files(base, head) if f["status"] != "removed" or edition_path(f["filename"])]
 
 
 def deployment(get):
@@ -760,8 +916,11 @@ def publication(reader, cwd, env):
         head = get("commits/main")["sha"]
         base_sha = deployment(get)
         public = contents(get, base_sha)
-        for page in comparison(get, base_sha, head):
-            rows = list(target(get, head, [page], public=public))
+        metadata = set()
+        for page in comparison(get, base_sha, head, metadata):
+            rows = list(target(get, head, [page], public=public, metadata=metadata))
+            if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
+                continue  # metadata alone cannot create a publication receipt
             if rows[0].step == HIDDEN:
                 print(rows[0], file=sys.stderr)
                 continue
@@ -825,7 +984,8 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
             if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
                 raise ValueError
-            rows = list(target(get, head, sorted({*changed(files), *recorded(files)}), (args.pr, head)))
+            pages, metadata, _ = pr_targets(files, get, head)
+            rows = list(target(get, head, sorted(pages), (args.pr, head), metadata=metadata))
         for row in rows:
             print(row)
         return max((row.code for row in rows), default=0)

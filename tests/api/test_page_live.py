@@ -8,6 +8,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -17,10 +18,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
-from lu_machinery.api import page_life, page_live
+from lu_machinery.api import page_history, page_life, page_live
 from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.common import github_client
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.telemetry import emit as telemetry_emit
 from tests.api.test_page_life import _git_commit_all, _populate_sample_repo, _write_json
 
 PAGE = "bio/oleksa-dovbush"
@@ -35,7 +37,13 @@ class GitHub:
     def __init__(self, repo: Path) -> None:
         self.repo, self.main, self.open, self.merged = repo, "", {}, {}
         self.foreign: set[int] = set()
+        self.runs: list[dict[str, Any]] = []
+        self.places: dict[int, dict[str, Any]] = {}
         self.fault: Exception | None = None
+        self.deployments: list[dict[str, Any]] = []  # the newest first, each with its ``states``
+        self.asked: list[str] = []
+        self.last: str | None = None  # the question that uses up the limit
+        self.ended = page_live._utc(datetime.now(UTC).timestamp() - 60)  # when a pull request was merged or closed
         self.main = self.git("rev-parse", "HEAD")
 
     def git(self, *args: str) -> str:
@@ -53,7 +61,10 @@ class GitHub:
     def __call__(self, endpoint: str) -> Any:
         if self.fault:
             raise self.fault
+        self.asked.append(endpoint)
         url = urlsplit(endpoint)
+        if url.path == self.last:
+            self.fault = RuntimeError("github_rate_limited")
         query = {key: value[0] for key, value in parse_qs(url.query).items()}
         parts = url.path.split("/")
         if url.path == "commits/main":
@@ -68,8 +79,14 @@ class GitHub:
             return [{"filename": paths[-1], "status": names[kind[0]], **({"previous_filename": paths[0]} if kind[0] == "R" else {})}
                     for kind, *paths in rows]
         if parts[0] == "pulls":
-            return {"merged_at": "2026-12-26T12:00:00Z" if int(parts[1]) in self.merged else None,
-                    "merge_commit_sha": self.merged.get(int(parts[1]))}
+            return {"merged_at": self.ended if int(parts[1]) in self.merged else None,
+                    "closed_at": self.ended, "merge_commit_sha": self.merged.get(int(parts[1]))}
+        if url.path == "deployments":
+            return self.deployments
+        if parts[0] == "deployments":
+            return next(row["states"] for row in self.deployments if row["id"] == int(parts[1]))
+        if parts[-1] == "check-runs":
+            return {"check_runs": self.runs}
         if parts[0] == "contents":
             body = self.git("show", f"{query['ref']}:{unquote('/'.join(parts[1:]))}")
             if len(body) > 1_000_000:
@@ -103,8 +120,11 @@ class Watch:
 
         self.now = time.time()
         self.github = GitHub(ctx.roots.project_root)
-        self.live = page_live.Live(ctx, get=self.github, clock=lambda: self.now)
+        self.live = page_live.Live(ctx, get=self.github, queue=self._queue, clock=lambda: self.now)
         monkeypatch.setattr(self.live, "_wake", lambda: None)
+
+    def _queue(self, numbers: list[int]) -> dict[int, dict[str, Any]]:
+        return {n: page_live._queue_of(row) for n, row in self.github.places.items() if n in numbers}
 
     def look(self, known: str | None = None) -> dict[str, Any]:
         self.now += 5
@@ -126,6 +146,30 @@ def _states(row: dict[str, Any]) -> dict[str, str]:
 
 def _raise(fault: Exception) -> Any:
     raise fault
+
+
+def _task(ctx: MonitorContext, name: str, **fields: Any) -> dict[str, Any]:
+    """One task record, written as the dispatcher writes it."""
+    record = {"task_id": name, "run_nonce": f"{len(name):032x}", "agent": "agy", "model": "gemini-4-neon-high", "status": "running",
+              "mode": "read-only", "repo": "public", "page": PAGE, **fields}
+    path = ctx.roots.resolved_tasks_dir / f"{name}.json"
+    _write_json(path.with_suffix(".tmp"), record)
+    path.with_suffix(".tmp").replace(path)
+    return record
+
+
+def _settle(ctx: MonitorContext, record: dict[str, Any], at: datetime, **fields: Any) -> dict[str, Any]:
+    ended = {**record, "finished_at": page_live._utc(at.timestamp()), **fields}
+    _task(ctx, ended["task_id"], **{key: value for key, value in ended.items() if key != "task_id"})
+    _publish(ctx, at, telemetry_emit.settlement_event(ended, now=at))
+    return ended
+
+
+def _publish(ctx: MonitorContext, at: datetime, event: dict[str, Any]) -> None:
+    log = ctx.roots.batch_state_dir / f"telemetry/events/public/{at:%Y-%m-%d}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(event) + "\n")
 
 
 def _source(answer: dict[str, Any], name: str) -> dict[str, Any]:
@@ -250,7 +294,7 @@ def test_a_merged_version_stays_in_view_until_its_files_are_here(watch: Watch) -
     del github.open[7], github.open[8]
     github.main = github.merged[7] = head
     answer = watch.after_github()
-    assert [(row["number"], row["merged_at"]) for row in answer["work"]] == [(7, "2026-12-26T12:00:00Z")]
+    assert [(row["number"], row["merged_at"]) for row in answer["work"]] == [(7, github.ended)]
     source = _source(answer, "files")
     assert (source["state"], source["reason"]) == ("late", "files_behind_github") and source["since"]
     github.git("merge", "-q", "--ff-only", head)
@@ -390,3 +434,253 @@ def test_the_call_never_waits_for_github_and_a_click_uses_the_page_that_is_shown
         answer_now.set()
     later = page_live.Live(ctx, get=slow).look(PAGE)
     assert later["page"]["history"]["messages_total"] == 1
+
+
+def test_the_page_names_what_runs_and_what_each_version_waits_for(ctx: MonitorContext, watch: Watch) -> None:
+    """Defect class: a running reader, check, queue place or publication is hidden, or a finished one still "runs"."""
+    github, draft = watch.github, watch.github.repo / DRAFT
+    assert watch.look()["running"] == []
+    since = page_live._utc(watch.now)
+    # Neither names the page: the reviewer has the pull request, the writer the file.
+    reader = _task(ctx, "read-new", page=None, running_at=since, pr=7)
+    writer = _task(ctx, "write-draft", page=None, mode="workspace-write", model="claude-opus-5-6", running_at=since,
+                   owned_paths=[DRAFT])
+    head = github.propose(7, lambda: draft.write_text("# New text\n"))
+    run = {"id": 1, "name": "Checks", "conclusion": "failure", "started_at": since, "completed_at": since}
+    github.runs = [run, {**run, "id": 3, "conclusion": None, "completed_at": None}, {**run, "id": 2, "conclusion": "cancelled"},
+                   {**run, "id": 4, "name": "Links", "conclusion": "success"}, {**run, "id": 5, "name": "Size"},
+                   {**run, "id": 6, "name": "Nightly", "conclusion": "skipped"}]
+    watch.look()
+    rows = watch.after_github()["running"]
+    tasks = {row["task_id"]: row for row in rows if row["what"] == "task"}
+    assert (tasks["read-new"]["who"], tasks["read-new"]["since"], tasks["read-new"]["pr"]) == ("gemini-4-neon-high", since, 7)
+    assert (tasks["write-draft"]["step"], tasks["write-draft"]["mode"]) == ("draft", "workspace-write")
+    assert [(row["name"], row["state"]) for row in rows if row["what"] == "check"] == [("Checks", "running"), ("Size", "failure")]
+
+    for record in (reader, writer):
+        _settle(ctx, record, datetime.fromtimestamp(watch.now, UTC), status="done")
+    entered = {"createdAt": since}
+    github.runs, github.places = [], {7: {"mergeQueueEntry": {"position": 2, "enqueuedAt": since},
+                                          "timelineItems": {"nodes": [entered]}}}
+    assert watch.after_github()["running"] == [{"what": "queue", "pr": 7, "position": 2, "since": since}]
+    # GitHub took it out again: nothing runs, and the failed try stays in the list with its reason.
+    out = {"createdAt": page_live._utc(watch.now), "reason": "failed_checks"}
+    github.places = {7: {"mergeQueueEntry": None, "timelineItems": {"nodes": [entered, out]}}}
+    thrown = watch.after_github()
+    assert thrown["running"] == []
+    assert [(row["at"], row["state"], row["reason"]) for row in thrown["changes"] if row["what"] == "queue"] == [
+        (out["createdAt"], "removed", "failed_checks"), (since, "queued", None)]
+    assert thrown["live"]["changed_at"] == out["createdAt"]
+    # A rerun that passed ends the wait and stays visible as a repeated try. The rows keep their order.
+    github.open = {9: github.propose(9, lambda: draft.write_text("# Other text\n")), 7: head}
+    github.runs = [run, {**run, "id": 7, "conclusion": "success"}, {**run, "id": 4, "name": "Links", "conclusion": "success"}]
+    again = watch.after_github()
+    assert [row["number"] for row in again["work"]] == [7, 9]
+    assert again["running"] == []
+    assert sorted((row["name"], row["state"]) for row in again["changes"] if row["what"] == "check" and row["pr"] == 7) == [
+        ("Checks", "cancelled"), ("Checks", "failure"), ("Checks", "success"), ("Size", "failure")]
+    # A version that was given up leaves the rows, and what happened to it stays in the list.
+    del github.open[9]
+    closed = watch.after_github()
+    assert [row["number"] for row in closed["work"]] == [7]
+    assert {row["what"] for row in closed["changes"] if row.get("pr") == 9} == {"check", "closed"}
+    del github.open[7]
+    github.main = github.merged[7] = head
+    merged = watch.after_github()
+    assert {("queue", "failed_checks"), ("merged", None)} <= {(row["what"], row.get("reason")) for row in merged["changes"]}
+    assert merged["running"] == [{"what": "publication", "since": github.ended, "pr": 7}]
+
+
+def test_a_silent_merge_queue_does_not_hold_back_the_new_version(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one refused question to GitHub throws away the versions and checks it did answer."""
+    github = watch.github
+    watch.look()
+    github.propose(7, lambda: (github.repo / DRAFT).write_text("# New text\n"))
+    monkeypatch.setattr(watch.live, "_queue", lambda numbers: _raise(RuntimeError("refused")))
+    answer = watch.after_github()
+    assert [row["number"] for row in answer["work"]] == [7]
+    source = answer["live"]["sources"][-1]
+    assert (source["state"], source["reason"]) == ("unreachable", "github_unavailable")
+
+    # Nor does the question about the publications, when it uses up the limit or its answer is malformed.
+    monkeypatch.setattr(watch.live, "_queue", lambda numbers: {})
+    ended = [{"state": "success", "created_at": page_live._utc(watch.now)}]
+    github.deployments, github.last = [{"id": 1, "sha": github.main, "states": ended}], "deployments"
+    github.propose(8, lambda: (github.repo / DRAFT).write_text("# Newer text\n"))
+    answer = watch.after_github()
+    assert [row["number"] for row in answer["work"]] == [7, 8]
+    assert _source(answer, "github")["state"] == "unreachable"
+    github.fault = github.last = None
+    for broken in ({"id": 1, "sha": {}, "states": ended}, {"id": 1, "sha": "--all", "states": ended},
+                   {"id": 1, "sha": github.main, "states": [{"state": "success", "created_at": {"a": 1}}]}):
+        github.deployments = [broken]
+        assert _source(watch.after_github(), "github")["state"] == "unreachable"
+    github.deployments = []
+
+    # The last known place stays, with the age of the reading that saw it.
+    since = page_live._utc(watch.now)
+    row = {"mergeQueueEntry": {"position": 1, "enqueuedAt": since}, "timelineItems": {"nodes": [{"createdAt": since}]}}
+    monkeypatch.setattr(watch.live, "_queue", lambda numbers: {7: page_live._queue_of(row)})
+    seen = _source(watch.after_github(), "github")["read_at"]
+    monkeypatch.setattr(watch.live, "_queue", lambda numbers: _raise(RuntimeError("refused")))
+    answer = watch.after_github()
+    assert [row["what"] for row in answer["running"]] == ["queue"]
+    assert _source(answer, "github")["read_at"] == seen
+
+
+def test_a_failed_try_stays_in_the_list_of_changes_with_its_cause(ctx: MonitorContext, watch: Watch) -> None:
+    """Defect class: the second try hides the failed one, a cause is lost, or a review stands there twice."""
+    start = datetime.fromtimestamp(watch.now, UTC) - timedelta(hours=1)
+    first = _task(ctx, "write-draft", mode="workspace-write", owned_paths=[DRAFT], running_at=page_live._utc(start.timestamp()))
+    _settle(ctx, first, start + timedelta(minutes=5), status="timeout", kill_reason="hard_timeout")
+    _settle(ctx, {**first, "run_nonce": "b" * 32}, start + timedelta(minutes=20), status="done")
+    review = _settle(ctx, _task(ctx, "read-1", pr=14558), start + timedelta(minutes=30), status="done")
+    _publish(ctx, start + timedelta(minutes=31), telemetry_emit.review_round_event(
+        review, pr=14558, reviewed_sha="c" * 40, review_round=1, verdict="CHANGES_REQUESTED", now=start + timedelta(minutes=31)))
+    changes = [row for row in watch.look()["changes"] if row["what"] in ("task", "review")]
+    assert [(row["what"], row["state"], row.get("reason")) for row in changes] == [
+        ("review", "CHANGES_REQUESTED", None), ("task", "done", None), ("task", "timeout", "process_deadline_timeout")]
+    assert {row["who"] for row in changes} == {"gemini-4-neon-high"}
+    # A run whose event is missing: its own record still says why it ended.
+    _task(ctx, "write-late", owned_paths=[DRAFT], status="timeout", timeout_code="silence_timeout",
+          finished_at=page_live._utc(watch.now))
+    assert [row["reason"] for row in watch.look()["changes"] if row.get("task_id") == "write-late"] == ["silence_timeout"]
+
+    # The page runner writes its tries into the page's record.
+    page_history.add(ctx.roots.batch_state_dir, PAGE, {})
+    path = ctx.roots.batch_state_dir / "page-history" / f"{PAGE}.json"
+    record = {"schema_version": page_history.SCHEMA_VERSION, "page": PAGE, "kind": "bio", "slug": "oleksa-dovbush", "updated_at": None,
+              "tasks": [], "verdicts": [], "fleet_messages": [], "runner": [{
+                  "request_id": "a", "state": "stopped", "reason": "No fresh proof after two tries at draft", "steps": ["draft"], "attempts": [
+                      {"step": "draft", "try": n, "task_id": f"run-{n}", "state": "stopped",
+                       **({"reason": "Task timeout"} if n == 1 else {}),
+                       "finished_at": page_live._utc((start + timedelta(minutes=40 + n)).timestamp())} for n in (1, 2)]}]}
+    _write_json(path, record)
+    answer = watch.look()
+    tries = [row for row in answer["changes"] if row["what"] == "attempt"]
+    assert [(row["try"], row["state"], row["reason"]) for row in tries] == [
+        (2, "stopped", "No fresh proof after two tries at draft"), (1, "stopped", "Task timeout")]
+    assert "run-1" not in json.dumps(answer) and "run-2" not in json.dumps(answer)  # the tasks of a page can be private
+
+
+def test_the_page_says_since_when_the_public_site_has_this_version(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the page doubts that a published version is public, or calls one public before its publication."""
+    github, entry = watch.github, watch.github.repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    times = [page_live._utc(watch.now - 60 * n) for n in range(4)]
+
+    def deployment(number: int, sha: str, *states: tuple[str, str]) -> dict[str, Any]:
+        return {"id": number, "sha": sha, "states": [{"state": state, "created_at": at} for state, at in states]}
+
+    def site(answer: dict[str, Any]) -> tuple[Any, ...]:
+        found = answer["page"]["places"]["public_site"]
+        return found["state"], found["public"], found.get("since")
+
+    before = github.main
+    (github.repo / "plans/teacher-reads/before-check.json").unlink()  # the old list says "public" without a date
+    _write_json(entry, {**json.loads(entry.read_text()), "published": True, "edition": 2})
+    # The list of public pages counts from its first commit. The version is as old, whatever the clock does between them.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", github.git("show", "-s", "--format=%aI", before))
+    github.main = _git_commit_all(github.repo, "Publish the life")
+    watch.look()
+    old = deployment(1, before, ("queued", times[3]), ("success", times[2]), ("inactive", times[1]))
+    # Nobody read a publication, or the last one is of a commit that is not here: nothing is claimed.
+    for rows in ([], [deployment(9, "f" * 40, ("success", times[0]))]):
+        github.deployments = rows
+        answer = watch.after_github()
+        assert (site(answer)[:2], answer["running"]) == (("not_confirmed", False), [])
+    # The site has only the version before. The new publication runs, and one that failed counts for nothing.
+    github.deployments = [deployment(3, github.main, ("in_progress", times[1])), deployment(2, github.main, ("failure", times[1])), old]
+    answer = watch.after_github()
+    assert site(answer)[:2] == ("not_confirmed", False)
+    assert [(row["what"], row["state"]) for row in answer["running"]] == [("publication", "deploy")]
+    steps_done = answer["page"]["done_count"]
+    github.asked.clear()
+    github.deployments[0]["states"].append({"state": "success", "created_at": times[0]})
+    answer = watch.after_github()
+    assert site(answer) == ("deployed", True, times[0])
+    assert answer["running"] == [] and not answer["page"]["places"]["merged_not_public"]
+    assert {"what": "published", "at": times[0], "pr": None} in answer["changes"]
+    assert answer["page"]["done_count"] == steps_done  # the publication proves no step
+    assert [path for path in github.asked if "statuses" in path] == ["deployments/3/statuses?per_page=100"]  # an ended one is settled
+    # Somebody recorded it as public: that word stays, and so does the time.
+    _write_json(github.repo / "plans/teacher-reads/before-check.json", {"bio/oleksa-dovbush": "b" * 64})
+    github.main = _git_commit_all(github.repo, "Record the public page")
+    answer = watch.after_github()
+    assert site(answer) == ("public", True, times[0])
+    assert {"what": "published", "at": times[0], "pr": None} in answer["changes"]
+    # Every known publication has it: public, and nobody knows since when.
+    github.deployments = github.deployments[:1]
+    assert site(watch.after_github()) == ("public", True, None)
+
+
+def test_the_page_runner_is_named_while_it_waits(ctx: MonitorContext, watch: Watch) -> None:
+    """Defect class: the page says "Nothing runs now" while the runner waits for a merge, a place or the next step."""
+    page_history.add(ctx.roots.batch_state_dir, PAGE, {})
+    path = ctx.roots.batch_state_dir / "page-history" / f"{PAGE}.json"
+    since = page_live._utc(watch.now)
+    task = _task(ctx, "order-1", page=None, running_at=since, pr=7)
+    watch.github.propose(7, lambda: (watch.github.repo / DRAFT).write_text("# New text\n"))
+    watch.look()
+
+    def runner(**fields: Any) -> list[tuple[Any, ...]]:
+        run = {"request_id": "a", "steps": ["draft", "review"], "attempts": [
+            {"step": "draft", "try": 1, "task_id": "order-1", "state": "running", "handed_at": since}], **fields}
+        _write_json(path, {"schema_version": page_history.SCHEMA_VERSION, "page": PAGE, "kind": "bio", "slug": "oleksa-dovbush",
+                           "updated_at": None, "tasks": [], "verdicts": [], "fleet_messages": [], "runner": [run]})
+        return [(row["what"], row["step"], row.get("reason")) for row in watch.after_github()["running"]]
+
+    # The task names only the pull request. The runner knows which step it does, and the task stands there once.
+    assert runner(state="running", reason="Task in progress") == [("task", "draft", None)]
+    _settle(ctx, task, datetime.fromtimestamp(watch.now, UTC), status="done")
+    wait = "Waiting for the merged change to reach the checkout"
+    assert runner(state="running", reason=wait) == [("runner", "draft", wait)]
+    done = {"step": "draft", "try": 1, "task_id": "order-1", "state": "done", "handed_at": since}
+    assert runner(state="waiting", steps=["review"], attempts=[done], reason="Waiting for account pace or capacity") == [
+        ("runner", "review", "Waiting for account pace or capacity")]
+    assert runner(state="done", steps=[], attempts=[done], reason="Every requested step has proof") == []
+
+    # Several readings of one pull request run at once. Their tasks are private: no answer names them.
+    readings = [{"step": "review", "part": part, "try": 1, "task_id": f"page-7-{part}", "state": state, "handed_at": since,
+                 "why": why} for part, state, why in (("a", "running", None), ("b", "running", None), ("c", "stopped", "Task failed"))]
+    both = [("runner", "review", "Readings are running")] * 2
+    assert runner(state="running", pr=7, steps=["review"], attempts=readings, reason="Readings are running") == both
+    answer = watch.look()
+    assert [(row["part"], row["pr"]) for row in answer["running"]] == [("a", 7), ("b", 7)]
+    assert ("c", "Task failed") in [(row.get("part"), row["reason"]) for row in answer["changes"] if row["what"] == "attempt"]
+    ended = [{**row, "state": "done", "why": "Task done"} for row in readings]
+    asks = {"state": "stopped", "pr": 7, "decision": True, "attempts": ended, "reason": "The answer of page-7-a is not in the form of a reading"}
+    assert runner(**asks) == [("runner", None, "The answer of a reading is not in the form of a reading")]
+    assert {row["reason"] for row in watch.look()["changes"] if row["what"] == "attempt"} == {None}
+    assert "page-7-" not in json.dumps(watch.look())
+    del watch.github.open[7]
+    assert runner(state="waiting", pr=7, attempts=ended, reason="Its pull request is closed") == []
+
+
+def test_a_merge_is_told_also_on_a_page_that_was_just_opened(watch: Watch) -> None:
+    """Defect class: a pull request known from another page ends before the first reading for this page, and nobody says so."""
+    head = watch.github.propose(7, lambda: (watch.github.repo / DRAFT).write_text("# New text\n"))
+    watch.live._refresh()  # nobody looked at this page, so nothing is kept for its pull request
+    watch.look()
+    del watch.github.open[7]
+    watch.github.merged[7] = head
+    changes = watch.after_github()["changes"]
+    assert [row["at"] for row in changes if row["what"] == "merged"] == [watch.github.ended]
+    # The list of a page that stays open does not grow for ever.
+    watch.now += page_live._RECENT.total_seconds()
+    assert not [row for row in watch.after_github()["changes"] if row["what"] == "merged"]
+
+
+def test_the_new_version_shows_its_own_number_and_not_the_public_one(watch: Watch) -> None:
+    """Defect class: the row of the new version repeats the number of the public version."""
+    repo = watch.github.repo
+    path = repo / f"site/page-versions/{PAGE}/index.json"
+    first = {"version": "0.9", "date": "2026-12-26", "change": "First public text", "sha256": "a" * 64}
+    index = {"schema": "page-versions.v1", "page": PAGE, "selected": first, "kept": []}
+    _write_json(path, index)
+    watch.github.main = _git_commit_all(repo, "Version 0.9")
+    second = {**first, "version": "1.0", "change": "All steps proven"}
+    watch.github.propose(7, lambda: _write_json(path, {**index, "selected": second, "kept": [{**first, "state": "former"}]}))
+    watch.look()
+    answer = watch.after_github()
+    assert answer["page"]["versions"]["selected"]["version"] == "0.9"
+    assert answer["work"][0]["versions"]["selected"]["version"] == "1.0"

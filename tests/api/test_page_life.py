@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1645,7 +1646,8 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     events = []
     for number, clock in enumerate(("18:55:12", "18:58:02", "20:03:09"), 1):
         task = {"task_id": f"read-{number}", "run_nonce": f"{number:032x}", "agent": "codex", "status": "done",
-                "model": "gpt-6.2-sol", "mode": "read-only", "repo": "public", "pr": 14741, "review_profile": "ukrainian"}
+                "model": ("gpt-6.2-sol", "gemini-4-neon", "gemini-4-hydrogen")[number - 1], "mode": "read-only", "repo": "public",
+                "pr": 14741, "review_profile": "ukrainian"}
         _write_json(ctx.roots.resolved_tasks_dir / f"read-{number}.json", task)
         events.append(json.dumps(telemetry_emit.review_round_event(
             task, pr=14741, reviewed_sha=("a" if number < 3 else "b") * 40, review_round=number, verdict="APPROVED",
@@ -1682,7 +1684,7 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     _git_commit_all(repo, "Lesson 1 (#14741)")
 
     def steps() -> dict[str, Any]:
-        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=datetime(2026, 12, 26, 21, tzinfo=UTC))
+        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=datetime(2026, 12, 27, tzinfo=UTC))
         assert not snap["workflow_errors"]
         return {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
 
@@ -1690,6 +1692,20 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     assert {sid: s["reason"] for sid, s in found.items() if s["status"] != "done"} == {"live_check": "proof_file_missing"}
     assert found["ukrainian_check"]["when"] == at("18:55:34")
     assert found["final_read"]["when"] == at("19:02:33")
+    # The model that approved the step then, not the one of the newest repeat.
+    assert (found["ukrainian_check"]["who"], found["final_read"]["who"]) == (["gpt-6.2-sol"], ["gemini-4-neon"])
+    # The recorder writes the event a second after the comment, and a review with another profile does not approve this step.
+    code = {"task_id": "read-code", "run_nonce": "c" * 32, "agent": "codex", "status": "done", "model": "gpt-6.3-astra",
+            "mode": "read-only", "repo": "public", "pr": 14741, "review_profile": "code"}
+    _write_json(ctx.roots.resolved_tasks_dir / "read-code.json", code)
+    reading = json.loads((ctx.roots.resolved_tasks_dir / "read-2.json").read_text())
+    late = [json.dumps(telemetry_emit.review_round_event(
+        record, pr=14741, reviewed_sha=sha * 40, review_round=2, verdict="APPROVED", now=datetime.fromisoformat(at(clock))))
+        for record, sha, clock in ((reading, "a", "19:02:34"), (code, "c", "19:02:40"))]
+    log.write_text("\n".join([events[0], events[2], *late]) + "\n")
+    shutil.rmtree(ctx.roots.batch_state_dir / "page-history")  # it keeps the first times
+    assert steps()["final_read"]["who"] == ["gemini-4-neon"]
+    log.write_text("\n".join(events) + "\n")
 
     for fault in ({"sound_sha256": "f" * 64}, {"sound_sha256": "yes"}, {"sound_sha256": None}, {"approved_sound": "yes"}):
         _write_json(owner_path, {**owner, **fault})
@@ -1717,6 +1733,58 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
     assert steps()["publish"]["status"] == "outdated"  # the page went public before its final reading
     _write_json(teacher_path, {**teacher, "step_timestamps": {**teacher["step_timestamps"], "teacher_reread": at("18:00:00")}})
     assert steps()["teacher_reread"]["status"] == "outdated"  # every other step keeps the order of the plan
+
+    # The text stays and its proofs are renewed. These are the times and reviews of 93c5505f06, 4b08eeba54 and fdccc540d2.
+    def merged(clock: str, subject: str) -> set[str]:
+        monkeypatch.setenv("GIT_AUTHOR_DATE", at(clock))
+        monkeypatch.setenv("GIT_COMMITTER_DATE", at(clock))
+        _git_commit_all(repo, subject)
+        return {sid for sid, s in steps().items() if s["status"] != "done"}
+
+    for number, clock in enumerate(("22:30:09", "22:30:55", "22:51:52", "22:52:24"), 4):
+        task = {**task, "task_id": f"read-{number}", "run_nonce": f"{number:032x}", "pr": 14762,
+                "model": ("gpt-6.2-sol", "gemini-4-neon")[number % 2]}
+        _write_json(ctx.roots.resolved_tasks_dir / f"read-{number}.json", task)
+        events.append(json.dumps(telemetry_emit.review_round_event(
+            task, pr=14762, reviewed_sha=("c" if number < 6 else "d") * 40, review_round=number, verdict="APPROVED",
+            now=datetime.fromisoformat(at(clock)))))
+    log.write_text("\n".join(events) + "\n")
+    link = link.replace("14741", "14762")
+    renewed = {**teacher, "recorded_at": at("20:58:14"),
+               "verdicts": {"ukrainian_check": link + "8105300302", "final_read": link + "8105301930"},
+               "step_timestamps": {"ukrainian_check": at("22:45:53"), "teacher_repairs": at("20:59:00"),
+                                   "teacher_reread": at("20:58:28"), "final_read": at("22:45:57"), "publish": at("22:45:59")}}
+    _write_json(teacher_path, renewed)
+    _write_json(folder / "receipt.json", {**receipt, "recorded_at": at("19:20:50"), "sound_recorded_at": at("20:56:08")})
+    assert merged("22:57:57", "Lesson 1, the proofs of the final text (#14762)") == {"live_check"}
+    found = steps()
+    assert [(found[sid]["when"], found[sid]["proof"]["pr"], found[sid]["who"]) for sid in ("ukrainian_check", "final_read")] == [
+        (at("22:45:53"), 14762, ["gemini-4-neon"]), (at("22:45:57"), 14762, ["gemini-4-neon"])]
+    # The record of the edition is newer than the look at the page, and it outdates neither that look nor a step before it.
+    version = {"id": "version", "title": "Version", "needs": ["publish"], "required_for_publish": False,
+               "proof": {"kind": "file", "path": "site/page-versions/a1/{slug}/index.json"}}
+    wf["steps"].insert(-1, version)
+    wf["steps"][-1]["needs"] = ["publish", "version"]
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    _write_json(repo / "plans/teacher-reads/live-checks/a1/lesson-01.json", {
+        "page": teacher["page"], "url": "https://example.org/a1/lesson-01/", "checked_at": at("23:25:20"),
+        "fingerprint": teacher["fingerprint"]})
+    assert merged("23:43:00", "Look at the public page (#14775)") == {"version"}
+    _write_json(repo / "site/page-versions/a1/lesson-01/index.json", {"schema": "page-versions.v1"})
+    assert merged("23:49:40", "Keep the edition (#14765)") == set()
+
+    # Proofs that are renewed once more for the same text do not outdate its edition.
+    _write_json(teacher_path, {**renewed, "step_timestamps": {**renewed["step_timestamps"], "publish": at("23:55:00")}})
+    assert steps()["version"]["status"] == "done"
+    # Repairs that the reading asked for come before the repeated reading.
+    point = {"place": "One", "issue": "Two", "status": "repaired", "proof": "Repaired in the text."}
+    _write_json(teacher_path, {**renewed, "must": [point]})
+    assert steps()["teacher_reread"]["status"] == "outdated"
+    # The linked approval was never recorded: no approval of another pull request, or of a later time, takes its place.
+    _write_json(teacher_path, renewed)
+    log.write_text("\n".join([*events[:3], *events[5:]]) + "\n")
+    shutil.rmtree(ctx.roots.batch_state_dir / "page-history")
+    assert steps()["final_read"]["reason"] == "no_recorded_approval"
 
 
 def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> None:
@@ -2753,6 +2821,27 @@ def _request_body(client: TestClient, action: str, **fields: Any) -> dict[str, A
 
     page = client.get("/api/state/page/v1/bio/oleksa-dovbush").json()["page"]
     return {"action": action, "request_id": uuid4().hex, "revision": page["request_revision"], **fields}
+
+
+def test_preview_of_the_buttons_comes_only_on_request_and_never_breaks_the_receipts(
+    request_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a page whose requests cannot be read because its plan or its runs are unreadable."""
+    from unittest.mock import Mock
+
+    from lu_machinery.api import page_history
+    from lu_machinery.ops import page_runner
+
+    assert "preview" not in request_client.get(_REQUESTS).json()
+    answer = request_client.get(_REQUESTS, params={"preview": "true"}).json()
+    assert answer["orders"] == [] and {"steps", "stops_at", "seconds", "weekly_points"} <= answer["preview"]["repair"].keys()
+    assert "sources" in answer["preview"]["redo"]
+    stored = page_life_router._request_page(request_client.app.state.ctx, "bio/oleksa-dovbush")
+    assert any(step["planned"]["prompt"] for step in stored["steps"]) and page_life._SHARED_REF not in json.dumps(stored)
+    for fault in (ValueError(), page_history.HistoryError("runner_record_damaged")):
+        monkeypatch.setattr(page_runner, "page_runs", Mock(side_effect=fault))
+        broken = request_client.get(_REQUESTS, params={"preview": "true"})
+        assert broken.status_code == 200 and broken.json() == {**request_client.get(_REQUESTS).json(), "preview": None}
 
 
 def test_page_request_retry_cannot_duplicate_or_rewrite_a_quoted_order(
