@@ -135,6 +135,23 @@ jobs:
           PYTHONPATH="$base_tree" "$RUNNER_TEMP/test-venv/bin/python" -P -m lu_machinery.ci.pr_size_warning \
             --repo "$GITHUB_WORKSPACE" --enforce
 
+      # The size check above extracted lu_machinery from BASE_SHA. Keep the
+      # checkout off the import path and escape legacy runner commands in
+      # contributor-controlled paths and trailers without masking the exit.
+      - name: Check tied documents
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Main may have advanced since the event. Exclude its changes and Doc-Impact trailers.
+          read -r -a parents <<< "$(git show -s --format=%P "$GITHUB_SHA")"
+          if [[ ${#parents[@]} != 2 || ${parents[1]} != "$PR_HEAD" ]]; then
+            echo "::error::Expected a test merge of the event head"
+            exit 1
+          fi
+          PYTHONPATH="$RUNNER_TEMP/base-size-check" "$RUNNER_TEMP/test-venv/bin/python" -P -m lu_machinery.docs.policy \
+            --repo "$GITHUB_WORKSPACE" --base "${parents[0]}" --head "$GITHUB_SHA" --warn-legacy --json | sed 's/#/\\u0023/g'
+
       - name: Select pull request tests
         id: plan
         env:

@@ -1836,8 +1836,6 @@
       shouldBeLeftPct: null,
       resetsAt: entry.expiresAt,
       resetPassed: Boolean(entry.expiresAt && accountReportedDate(entry.expiresAt)?.getTime() <= Date.now()),
-      runsOutBeforeResetS: null,
-      projectedExpirePct: null,
       burnPpPerH: null,
       needPpPerH: null,
       inFlight: null,
@@ -1881,8 +1879,6 @@
       shouldBeLeftPct: null,
       resetsAt: null,
       resetPassed: false,
-      runsOutBeforeResetS: null,
-      projectedExpirePct: null,
       burnPpPerH: null,
       needPpPerH: null,
       inFlight: null,
@@ -1921,19 +1917,6 @@
     return {kind: "oauth", state: "ok", servers: [main, ...peers]};
   }
 
-  function signInSeverity(signIn, now = Date.now()) {
-    if (!signIn || signIn.kind === "api_key" || signIn.state !== "ok") return 0;
-    let worst = 0;
-    for (const s of signIn.servers || []) {
-      const exp = accountReportedDate(s.expiresAt);
-      if (s.loggedIn === false || (exp && exp.getTime() <= now)) return 3;
-      if (s.loggedIn !== true) worst = Math.max(worst, 2);
-      else if (exp && (exp.getTime() - now) < 3 * 86400000) worst = Math.max(worst, 2);
-      else if (exp && (exp.getTime() - now) < 7 * 86400000) worst = Math.max(worst, 1);
-    }
-    return worst;
-  }
-
   function deriveCentralVerdict(rawVerdict, rawStatus, exhausted, readingFresh, rawPaceReason = null) {
     if (!readingFresh) return "unknown";
     if (rawVerdict && accountVerdictMeta(rawVerdict)) return rawVerdict;
@@ -1951,36 +1934,6 @@
     if (row.verdict === "ok") return row.fullSpeed ? "full speed" : "";
     if (row.verdict !== "unknown") return "";
     return accountPlainReason(row.unknownReason) || "cannot be judged";
-  }
-
-  function accountRowSortKey(row, now = Date.now()) {
-    const fresh = row.reading.status === "fresh";
-    const fhBlocked = fresh && row.fiveHour?.status === "ok"
-      && validPct(row.fiveHour.usedPct) && row.fiveHour.usedPct >= 99 && !row.fiveHour.resetPassed
-      && (!accountReportedDate(row.fiveHour.resetsAt) || accountReportedDate(row.fiveHour.resetsAt).getTime() > now);
-    const signInSev = row.watchOnly ? 0 : signInSeverity(row.signIn, now);
-    const creditZero = (row.credits || []).some(c => !c.stale && c.balance === 0);
-    let tier;
-    let sub = 0;
-    if (row.verdict === "used_up") { tier = 0; sub = 0; }
-    else if (signInSev >= 3) { tier = 0; sub = 1; }
-    else if (fhBlocked) { tier = 0; sub = 2; }
-    else if (creditZero) { tier = 0; sub = 3; }
-    else if (row.verdict === "too_fast") { tier = 1; sub = -(row.runsOutBeforeResetS || 0); }
-    else if (row.verdict === "too_slow") { tier = 2; sub = -(row.projectedExpirePct || 0); }
-    else if (!fresh || row.verdict === "unknown") { tier = 3; sub = row.kind === "credit_only" ? 2 : (row.reading.status === "stale" ? 0 : 1); }
-    else { tier = 4; sub = row.kind === "credit_only" ? 1 : 0; }
-    const resetMs = accountReportedDate(row.resetsAt)?.getTime() ?? Number.POSITIVE_INFINITY;
-    return [tier, sub, resetMs, poolDisplayLabel(row.account) || ""];
-  }
-
-  function compareAccountRows(a, b, now = Date.now()) {
-    const ka = accountRowSortKey(a, now);
-    const kb = accountRowSortKey(b, now);
-    for (let i = 0; i < 3; i += 1) {
-      if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
-    }
-    return String(ka[3]).localeCompare(String(kb[3]));
   }
 
   function accountRowsFromBriefPace(section, reading = null, now = Date.now(), elapsedS = 0, creditElapsedS = elapsedS) {
@@ -2077,10 +2030,6 @@
         announcedResetAt: fresh && !resetPassed ? (acct.announced_reset_at || null) : null,
         resetPassed: Boolean(fresh && resetPassed),
         resetCredits: normalizeResetCredits(acct.reset_credits, fresh && !resetPassed, now),
-        runsOutBeforeResetS: fresh && typeof acct.runs_out_before_reset_s === "number" ? acct.runs_out_before_reset_s : null,
-        projectedExpirePct: fresh
-          ? (typeof acct.projected_expire_pct === "number" ? acct.projected_expire_pct : acct.projected_unused_pct)
-          : null,
         burnPpPerH,
         needPpPerH,
         inFlight: fresh && typeof acct.in_flight === "number" && Number.isFinite(acct.in_flight) ? acct.in_flight : null,
@@ -2101,7 +2050,7 @@
         : buildSignInServersFromPace(item.sign_in);
       rows.push(signInOnlyAccountRow(item.account, si, boundS));
     }
-    rows.sort((a, b) => compareAccountRows(a, b, now));
+    rows.sort((a, b) => String(poolDisplayLabel(a.account)).localeCompare(String(poolDisplayLabel(b.account))));
     // ageS already includes elapsedS up to now, so the one-second tick anchors at now (not reading.receivedAt).
     return {rows, boundS, snapshotStale: sectionStale, receivedAt: now};
   }

@@ -2433,6 +2433,7 @@ def test_home_usage_unsafe_labels_are_escaped():
 
 
 def test_home_usage_ended_subscription_disappears_and_cancelled_is_marked():
+    """Ended accounts must leave active rows and appear by display name in the notice, even for aliases."""
     ended = {'status': 'ok', 'name': 'Plan', 'cancelled': True, 'ends_on': '2029-12-31', 'days_to_end': -1, 'ended': True}
     open_end = {'status': 'ok', 'name': 'Plan', 'cancelled': True, 'ends_on': None, 'ended': False}
     rendered = _render_home_usage(_home_subs(
@@ -2445,7 +2446,10 @@ def test_home_usage_ended_subscription_disappears_and_cancelled_is_marked():
     gone = _render_home_usage(_home_subs({'provider': 'agy', 'label': 'AGY', 'accounts': agy}))
     assert '<strong>Gemini account a (Gemini)</strong>' not in gone and '<strong>Gemini account a (Claude/GPT)</strong>' not in gone
     assert 'AGY Gemini' not in gone and 'AGY Claude/GPT' not in gone
-    assert 'Hidden, subscription ended: Gemini account a (Gemini) (ended 2029-12-31)' in gone
+    assert (
+        'Hidden, subscription ended: Gemini account a (Claude/GPT) (ended 2029-12-31), '
+        'Gemini account a (Gemini) (ended 2029-12-31)'
+    ) in gone
     agy = [_home_account('AGY Gemini', plan=open_end), _home_account('AGY Claude/GPT', plan=open_end)]
     cancelled = _render_home_usage(_home_subs({'provider': 'agy', 'label': 'AGY', 'accounts': agy}))
     assert cancelled.count('cancelled, end unknown') == 2

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import csv
 import hashlib
+import io
 import json
 import re
 import subprocess
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -33,9 +36,14 @@ def _nonfinite(_: str) -> None:
     raise Invalid("invalid number")
 
 
+def strict_json(raw: bytes | str, *, max_depth: int) -> Any:
+    """An unreadable file raises ValueError. An ambiguous JSON object raises Invalid."""
+    return json_depth.loads(raw, max_depth=max_depth, object_pairs_hook=_unique, parse_constant=_nonfinite)
+
+
 def decode(raw: bytes | str, *, max_depth: int) -> Any:
     try:
-        return json_depth.loads(raw, max_depth=max_depth, object_pairs_hook=_unique, parse_constant=_nonfinite)
+        return strict_json(raw, max_depth=max_depth)
     except Invalid:
         raise
     except (ValueError, RecursionError) as exc:
@@ -105,22 +113,33 @@ def versions(page: str, raw: bytes | None, current_digest: Callable[[], str], *,
         fields = {"version", "date", "change", "sha256"}
         if i:
             fields.add("state")
+            if isinstance(row, dict) and row.get("state") == "former" and "bundle_sha256" in row:
+                if not isinstance(row["bundle_sha256"], str) or not DIGEST.fullmatch(row["bundle_sha256"]):
+                    raise Invalid("invalid archived edition")
+                fields.add("bundle_sha256")
         if not isinstance(row, dict) or set(row) - {"proof"} != fields or not all(isinstance(row[k], str) for k in fields):
             raise Invalid("unknown, missing or invalid edition fields")
         if i and row["state"] not in ("waiting", "former"):
             raise Invalid("invalid kept state")
-        if not re.fullmatch(r"0\.9|[1-9][0-9]*\.(?:0|[1-9][0-9]*)", row["version"]):
+        if (not re.fullmatch(r"0\.9|(?:draft of )?[1-9][0-9]*\.(?:0|[1-9][0-9]*)", row["version"])
+                or (i and row["version"].startswith("draft of "))):
             raise Invalid("invalid version number")
         day(row["date"])
         note = row["change"].replace("\u00a0", " ").replace("\u202f", " ")
-        if not note.isprintable() or not re.fullmatch(r"[^!?<>]{1,199}[.!?]", note) or note != note.strip():
+        if (
+            not note.isprintable()
+            or not re.fullmatch(r"[^!?<>]{1,199}[.!?]", note)
+            or note != note.strip()
+            or not any(c.isalnum() for c in note)
+            or re.search(r"(?<!\b[A-Z])(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bProf)\. +[A-ZА-ЯІЇЄҐ]", note)
+        ):
             raise Invalid("invalid change description")
         if not DIGEST.fullmatch(row["sha256"]) or row["sha256"] in seen:
             raise Invalid("invalid or duplicate edition digest")
         seen.add(row["sha256"])
         if "proof" in row:
             proof = row["proof"]
-            if (row["version"] == "0.9" or not isinstance(proof, dict) or set(proof) != {"head", "sha256", "inputs_sha256"}
+            if (row["version"].startswith(("0.9", "draft of ")) or not isinstance(proof, dict) or set(proof) != {"head", "sha256", "inputs_sha256"}
                     or not all(isinstance(v, str) and re.fullmatch("[a-f0-9]{40}" if k == "head" else DIGEST, v)
                                for k, v in proof.items())):
                 raise Invalid("invalid publication reference")
@@ -132,3 +151,276 @@ def versions(page: str, raw: bytes | None, current_digest: Callable[[], str], *,
 def local_versions(root: Path, page: str, raw: bytes | None, *, timeout: float, max_depth: int) -> dict[str, Any]:
     paths = local_inputs(root, page, timeout=timeout)
     return versions(page, raw, lambda: fingerprint(page, paths, lambda p: (root / p).read_bytes()), max_depth=max_depth)
+
+
+PLAN_FIELDS = {"workflow_sha256", "workflow_version", "prompt_sha256", "inputs_sha256", "plan_fingerprints", "plan_version"}
+OWNERS = {"owner", "site-owner", "operator"}
+
+
+def normalize_digest(value: object) -> str | None:
+    """Normalize a 64-char hex or ``sha256-b64:...`` digest to 64-char lowercase hex."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if DIGEST.fullmatch(text):
+        return text
+    if re.fullmatch(r"sha256-b64:[A-Za-z0-9_-]{43}", text):
+        try:
+            raw = base64.urlsafe_b64decode(text.removeprefix("sha256-b64:") + "=")
+        except ValueError:
+            return None
+        if len(raw) == 32:
+            return raw.hex()
+    return None
+
+
+def fields(record: Any, allowed: str) -> None:
+    if not isinstance(record, dict) or record.keys() - set(allowed.split()):
+        raise Invalid("unknown field or malformed record")
+
+
+def timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)", value):
+        raise Invalid("expected UTC timestamp")
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise Invalid("impossible timestamp") from exc
+    if when > datetime.now(UTC):
+        raise Invalid("future timestamp")
+    return when
+
+
+def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
+    """Reject malformed evidence before any receipt or history can count it."""
+    if not isinstance(data, dict):
+        raise Invalid("missing or malformed record")
+    body = {k: v for k, v in data.items() if k not in PLAN_FIELDS}
+    if "page" in data and data["page"] != page:
+        raise Invalid("record for another page")
+    if kind == "owner_read":
+        fields(body, "page fingerprint approved_by recorded_at source note sound_sha256")
+        if data.get("page") != page:
+            raise Invalid("missing owner page")
+        permitted = {name.strip().lower() for name in spec.get("allowed_identities", OWNERS)}
+        if str(data.get("approved_by")).strip().lower() not in permitted & OWNERS:
+            raise Invalid("approval is not from the owner")
+        if (not isinstance(data.get("note", ""), str) or not isinstance(data.get("source"), str)
+                or not re.search(r"https://\S+|#\d+", data["source"])
+                or ("sound_sha256" in data and not normalize_digest(data["sound_sha256"]))):
+            raise Invalid("invalid approval source or note")
+        timestamp(data.get("recorded_at"))
+    elif kind == "teacher_read":
+        fields(body, "page fingerprint tutor_sha256 model date could_count must task plan_sha256 sound_sha256 "
+                     "sound_check_run response response_sha256 verdicts must_count before_fingerprint before_plan writer editor "
+                     "reviewer recordings_checked about_plan recorded_at step_timestamps owner_question")
+        if "before_plan" in data:
+            packet = data["before_plan"]
+            old = data.get("before_fingerprint")
+            current = data.get("fingerprint")
+            if (not isinstance(packet, str) or not packet.strip() or not isinstance(old, str)
+                    or not (normalize_digest(old) or re.fullmatch("sha256-v2-b64:[A-Za-z0-9_-]{43}", old))
+                    or (normalize_digest(old) or old) == (normalize_digest(current) or current)):
+                raise Invalid("original plan requires a different original fingerprint")
+        if "date" in data:
+            day(data["date"])
+        questions = data.get("about_plan", [])
+        if not isinstance(questions, list) or not all(isinstance(item, str) for item in questions):
+            raise Invalid("invalid plan questions")
+        times = data.get("step_timestamps", {})
+        if not isinstance(times, dict) or not isinstance(data.get("must", []), list):
+            raise Invalid("invalid step times or findings")
+        for value in times.values():
+            timestamp(value)
+        fields(data.get("verdicts", {}), "ukrainian_check final_read")
+        fields(data.get("sound_check_run", {}), "runner run_id")
+        for item in data.get("must", []):
+            fields(item, "place issue quote proof status before_count correct_before")
+    elif kind == "source_check":
+        fields(body, "page sentences checks")
+        sentences = data.get("sentences", {})
+        if not isinstance(sentences, dict) or not all(isinstance(v, str) for v in sentences.values()):
+            raise Invalid("invalid source sentences")
+        if not isinstance(data.get("checks"), list):
+            raise Invalid("missing source checks")
+        for check in data["checks"]:
+            fields(check, "checker date wrote read of text faults named settled_in statements")
+            day(check.get("date"))
+            if not isinstance(check.get("faults", []), list) or not isinstance(check.get("wrote", []), list):
+                raise Invalid("invalid source faults or authors")
+            for fault in check.get("faults", []):
+                fields(fault, "id words kind said why settled")
+    elif kind == "language_check":
+        if body.keys() - {"sha256", "not in VESUM", "stress"}:
+            raise Invalid("unknown language field")
+        if not isinstance(data.get("sha256"), str) or not DIGEST.fullmatch(data["sha256"]):
+            raise Invalid("invalid language digest")
+        for name in ("not in VESUM", "stress"):
+            if not isinstance(data.get(name, {}), dict):
+                raise Invalid("invalid language findings")
+        for info in data.get("not in VESUM", {}).values():
+            if not isinstance(info, dict) or info.keys() - {"ULIF", "marked wrong"}:
+                raise Invalid("invalid dictionary finding")
+    elif kind in {"a1_receipt", "a1_sound"}:
+        fields(body, "ukrainian sound links recorded_at sound_recorded_at sound_check_run")
+        fields(data.get("ukrainian", {}), "phrases right russianisms sha256 words")
+        if not isinstance(data.get("sound", {}), dict):
+            raise Invalid("invalid recording list")
+        for clip in data.get("sound", {}).values():
+            fields(clip, "away by edge heard instead listened listened_by listener listener_mode loudness "
+                         "said seconds sha256 stress text vowels wait word")
+        if "sound_recorded_at" in data:
+            timestamp(data["sound_recorded_at"])
+        if "sound_check_run" in data:
+            meta = data["sound_check_run"]
+            fields(meta, "host models recorded_at run_id runner sound_sha256")
+            timestamp(meta.get("recorded_at"))
+    if "recorded_at" in data:
+        timestamp(data["recorded_at"])
+
+
+def settled(fault: Mapping[str, Any]) -> bool:
+    value = fault.get("settled")
+    return bool(value == "corrected") or bool(isinstance(value, str) and value.startswith("kept:") and value[5:].strip())
+
+
+def needs_owner(spec: Mapping[str, Any], slug: str, question: bool) -> bool:
+    applies = spec.get("applies_to")
+    if not isinstance(applies, dict):
+        return True
+    lesson = re.fullmatch(r"lesson-(\d+)", slug)
+    return bool((lesson and int(lesson[1]) in applies.get("lessons", []))
+                or (applies.get("when_open_question") is True and question))
+
+
+def combine(step: Mapping[str, Any], ev: dict[str, Any], checked: Mapping[str, Any], *, candidate: bool) -> None:
+    """Combine external evidence before ordering. A receipt can supply a GitHub verdict, never repair local evidence."""
+    sid = step["id"]
+    kind = step["proof"]["kind"]
+    gate = checked["steps"].get(sid)
+    if kind == "owner_read" and gate == "proved" and checked["steps"].get("final_read") == "proved":
+        # The publisher compared the two comments at this exact head, including unlinked final readings.
+        ev["final_order_checked"] = True
+    if gate == "proved" and kind == "github_verdict":
+        ev.update(proved=True, has_record=True, unknown=False, reason=None, explanation="Confirmed at this revision.")
+    elif gate in ("missing", "unknown"):
+        ev.update(proved=False, has_record=True, unknown=gate == "unknown", reason=f"publication_{gate}",
+                  explanation=f"Publication check: {gate}.")
+    elif candidate and gate is None and ev.get("proved") and kind in {
+        "teacher_read", "github_verdict", "owner_read", "source_check", "a1_sound",
+    }:
+        ev.update(proved=False, has_record=True, unknown=True, reason="publication_pending",
+                  explanation="Run not confirmed for this revision.")
+
+
+def release(edition: dict[str, Any] | None, checked: Mapping[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    required = [s for s in steps if s["required_for_publish"]]
+    missing = [step["id"] for step in required if step["status"] != "done"]
+    optional = {s["id"] for s in steps if not s["required_for_publish"]}
+    missing.extend(sid for sid, state in checked["steps"].items()
+                   if state != "proved" and sid not in missing and sid not in optional)
+    return {
+        "verdict": checked["verdict"], "missing": missing,
+        "ready": bool(required and not missing and checked["verdict"] == "proved"
+                      and edition and not edition["selected"]["version"].startswith(("0.9", "draft of "))),
+    }
+
+
+def complete(check: Mapping[str, Any]) -> bool:
+    return bool(type(check.get("of")) is int and check["of"] > 0 and type(check.get("read")) is int
+                and check["read"] == check["of"] and check.get("checker") not in check.get("wrote", ()))
+
+
+def accepted_words(data: Any) -> set[str]:
+    if not isinstance(data, dict):
+        return set()
+    nested = data.get("words")
+    return set(nested if isinstance(nested, dict) else data)
+
+
+def same_words(prior: bytes, current: bytes, *, max_depth: int) -> bool:
+    def text(raw: bytes) -> Any:
+        data = decode(raw, max_depth=max_depth)
+        if not isinstance(data, dict):
+            raise Invalid("invalid story")
+        # No learner text is read from the references or publication switches.
+        return {k: v for k, v in data.items() if k not in {"published", "updated", "evidenceRefs", "citation_note"}}
+
+    return bool(text(prior) == text(current))
+
+
+def unchanged_words(
+    root: Path, rel: str, commit: str, current: Path | bytes | None, *, timeout: float, max_depth: int,
+) -> bool:
+    """A later metadata edit need not invalidate an earlier dictionary check."""
+    if current is None or not re.fullmatch("[a-f0-9]{40}", commit):
+        return False
+
+    try:
+        prior = subprocess.check_output(
+            ["git", "show", f"{commit}:{rel}"], cwd=root, env=sanitized_git_env(), timeout=timeout, stderr=subprocess.DEVNULL,
+        )
+        return same_words(prior, current.read_bytes() if isinstance(current, Path) else current, max_depth=max_depth)
+    except (OSError, Invalid, subprocess.SubprocessError):
+        return False
+
+
+def parse_units(raw: bytes | None) -> dict[str, str | None]:
+    if not raw:
+        return {}
+    units: dict[str, str | None] = {}
+    try:
+        rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t", strict=True)
+        if not rows.fieldnames or any(rows.fieldnames.count(key) != 1 for key in ("lesson", "unit")):
+            return {}
+        for row in rows:
+            lesson, unit = row["lesson"] or "", row["unit"] or ""
+            if not re.fullmatch(r"[0-9]{1,4}", lesson) or not int(lesson):
+                continue
+            slug = f"lesson-{int(lesson):02d}"
+            valid = slug not in units and re.fullmatch(r"[0-9]{1,2}", unit) and int(unit)
+            units[slug] = f"{int(unit):02d}" if valid else None
+    except (UnicodeDecodeError, csv.Error):
+        return {}
+    return units
+
+
+def unchanged_reading(data: Mapping[str, Any], *, max_depth: int) -> bool:
+    """Only complete answers for one unchanged text excuse repeating a step out of sequence."""
+    response = data.get("response")
+    if data.get("must") or "before_fingerprint" in data or not isinstance(response, str) or not response.strip():
+        return False
+    try:
+        replies = [decode(line, max_depth=max_depth) for line in response.splitlines() if line.strip()]
+    except Invalid:
+        return False
+    return all(isinstance(a, dict) and a.get("fingerprint") == data.get("fingerprint") and a.get("must") == []
+               for a in replies)
+
+
+def predecessors(sid: str, needs: list[str], unchanged: bool) -> set[str]:
+    result = set(needs)
+    if unchanged:
+        if sid == "teacher_repairs":
+            result.discard("ukrainian_check")
+            result.add("teacher_read")
+        elif sid == "teacher_reread":
+            result.discard("teacher_repairs")
+            result.add("teacher_read")
+        elif sid == "final_read":
+            result.update(("ukrainian_check", "teacher_repairs"))
+    return result
+
+
+def repeated_after_repair(
+    steps: Sequence[Mapping[str, Any]], sid: str, dep: str, times: Mapping[str, datetime | None],
+) -> bool:
+    """A text repair repeats earlier checks. The first reading keeps its time if a later one needs both."""
+    read, repeated = times.get(sid), times.get(dep)
+    if read is None or repeated is None:
+        return False
+    repairs = {step["id"] for step in steps if sid in step.get("needs", [])}
+    return any(
+        (repaired := times.get(repair)) is not None and read < repaired <= repeated
+        for later in steps if dep in later.get("needs", []) for repair in repairs.intersection(later.get("needs", []))
+    )

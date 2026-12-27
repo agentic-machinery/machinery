@@ -6,5 +6,8 @@ mappings:
   lu_machinery/docs/order_docs.py: [docs/knowledge/docs-as-code.md]
   lu_machinery/docs/: [docs/knowledge/docs-as-code.md]
   lu_machinery/lint/: [docs/runbooks/review-to-lint.md]
+  lu_machinery/lib/launcher_core.sh: [docs/runbooks/driver-seat-cli-move.md]
+  lu_machinery/lib/driver_scope.sh: [docs/runbooks/driver-seat-cli-move.md]
+  lu_machinery/fleet_comms/cli.py: [docs/runbooks/driver-seat-cli-move.md]
 tables: {}
 exclusions: []
