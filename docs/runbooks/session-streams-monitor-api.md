@@ -39,7 +39,7 @@ Parent: #5512 · stream #4707.
 `GET /api/epics/graph/v1` serves the read-only relationship map of issue-stream
 areas, epic lease and status nodes, and cached issue membership. Missing,
 incomplete or unknown membership is reported as such, never as a zero count.
-For design context, see [monitor-epics-graph-map.md](../design/monitor-epics-graph-map.md).
+For design context, see [monitor-epics-graph-map.md](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/design/monitor-epics-graph-map.md).
 
 ## Milestones and issue progress
 

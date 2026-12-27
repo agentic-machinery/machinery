@@ -3,7 +3,7 @@
 This runbook inventories the per-user macOS LaunchAgents the project owns,
 their delete authority, and the log/receipt locations that must survive a
 checkout loss. It is the reference for the post-incident reinstall step in
-[Recovery after a local checkout or data loss](recovery.md) and for incident
+[Recovery after a local checkout or data loss](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/runbooks/recovery.md) and for incident
 forensics of the kind recorded in
 [#6013](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/6013).
 
@@ -35,7 +35,7 @@ dispatch worktree.
   inside the checkout (gitignored runtime state, recreated on loss); the
   durable crash record is `.pids/api-last-crash.json`.
 - Manage: `./services.sh supervise api install|status|uninstall`.
-- Reference: [Local API server](../best-practices/local-api-server.md).
+- Reference: [Local API server](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/best-practices/local-api-server.md).
 
 ### `com.learn-ukrainian.backup`
 
@@ -50,7 +50,7 @@ dispatch worktree.
   `scheduled.err.log` — outside the repository.
 - Manage: installed host-side (plist plus wrapper); verify readiness with
   `./scripts/backup-data.sh doctor`.
-- Reference: [Data backup and recovery](data-backup.md).
+- Reference: [Data backup and recovery](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/runbooks/data-backup.md).
 
 ### `com.learn-ukrainian.worktree-cleanup`
 

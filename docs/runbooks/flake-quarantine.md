@@ -90,7 +90,7 @@ uses offline lint and exact-node selection, with no GitHub dependency.
 
 The registry starts empty. This change admits no existing flake. The existing
 nightly expiry announcements, seven-day grace and escalation ledger remain in
-effect. See [the CI speed program](../epics/ci-speed-program.md) for D2 behavior.
+effect. See [the CI speed program](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/epics/ci-speed-program.md) for D2 behavior.
 
 ## Import evidence limits
 

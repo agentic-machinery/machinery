@@ -540,7 +540,7 @@ margin for incident response. It counts each workflow's jobs once, as if one
 run of each were in flight. It does not model overlapping runs, such as
 several merge-queue builds next to PR CI and other workflows. A passing
 inventory is therefore not proof of capacity for a build-concurrency change;
-see D3 in [`ci-speed-program.md`](../epics/ci-speed-program.md).
+see D3 in [`ci-speed-program.md`](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/epics/ci-speed-program.md).
 
 ### Full-history checkouts are blobless (FR-58)
 
