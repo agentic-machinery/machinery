@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import is_commit_id
 
 # Native AGY admits code and infra review at every risk tier through the reviewer resolver.
 # ACP bridge reviews remain restricted to Ukrainian content.
@@ -192,8 +193,7 @@ def resolve_same_repo_pr_head(pr_number: int, *, repo_root: str) -> tuple[str, s
     if payload.get("isCrossRepository") is not False:
         raise GeminiChangedPathListError("cross-repository PR")
     branch = payload.get("headRefName")
-    sha = _full_git_sha(str(payload.get("headRefOid") or ""))
-    if not isinstance(branch, str) or not branch.strip() or sha is None:
+    if not isinstance(branch, str) or not branch.strip() or not is_commit_id(payload.get("headRefOid")):
         raise GeminiChangedPathListError("PR payload has no head branch and full head SHA")
     from lu_machinery.common.git_context import UnsafeBranchNameError, validate_plain_branch_name
 
@@ -217,30 +217,22 @@ def list_commit_changed_paths(sha: str, *, repo_root: str) -> list[str]:
     ref. ``--no-renames`` keeps the pre-rename path, so a rename of
     ``scripts/x.py`` onto a content path still reports the old name.
     """
-    pinned = _full_git_sha(sha)
-    if pinned is None:
+    if not is_commit_id(sha):
         raise GeminiChangedPathListError(f"refusing to diff non-SHA {sha!r}")
     from lu_machinery.common.git_context import sanitized_git_env
 
     git_env = sanitized_git_env()
     _run_changed_path_command(
-        ["git", "-c", "core.hooksPath=/dev/null", "fetch", "origin", pinned],
+        ["git", "-c", "core.hooksPath=/dev/null", "fetch", "origin", sha],
         cwd=repo_root,
         env=git_env,
     )
     raw = _run_changed_path_command(
-        ["git", "diff", "--name-only", "--no-renames", f"origin/main...{pinned}"],
+        ["git", "diff", "--name-only", "--no-renames", f"origin/main...{sha}"],
         cwd=repo_root,
         env=git_env,
     )
     return [line.strip() for line in raw.splitlines() if line.strip()]
-
-
-def _full_git_sha(value: str) -> str | None:
-    sha = value.strip().lower()
-    if len(sha) == 40 and all(char in "0123456789abcdef" for char in sha):
-        return sha
-    return None
 
 
 def list_branch_changed_paths(
@@ -273,14 +265,12 @@ def list_branch_changed_paths(
         cwd=repo_root,
         env=git_env,
     )
-    sha = _full_git_sha(
-        _run_changed_path_command(
-            ["git", "rev-parse", "--verify", f"refs/remotes/origin/{name}"],
-            cwd=repo_root,
-            env=git_env,
-        )
-    )
-    if sha is None:
+    sha = _run_changed_path_command(
+        ["git", "rev-parse", "--verify", f"refs/remotes/origin/{name}"],
+        cwd=repo_root,
+        env=git_env,
+    ).removesuffix("\n")
+    if not is_commit_id(sha):
         raise GeminiChangedPathListError(f"fetch of {name!r} did not resolve an exact SHA")
     if head_out is not None:
         head_out.append(sha)
@@ -324,11 +314,12 @@ def gemini_pr_or_branch_content_error(
             if parsed_pr is None:
                 raise GeminiChangedPathListError(f"refusing to list files for PR {pr_number!r}")
         if head_sha is not None or parsed_pr is not None:
-            pinned = _full_git_sha(head_sha or "")
-            if pinned is None:
-                if parsed_pr is None:
-                    raise GeminiChangedPathListError(f"refusing to diff non-SHA {head_sha!r}")
+            if head_sha is None and parsed_pr is not None:
                 _branch, pinned = resolve_same_repo_pr_head(parsed_pr, repo_root=repo_root)
+            elif is_commit_id(head_sha):
+                pinned = head_sha
+            else:
+                raise GeminiChangedPathListError(f"refusing to diff non-SHA {head_sha!r}")
             if head_out is not None:
                 head_out.append(pinned)
             paths = list_commit_changed_paths(pinned, repo_root=repo_root)

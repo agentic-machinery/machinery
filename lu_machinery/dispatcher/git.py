@@ -27,6 +27,7 @@ from urllib.parse import urlencode
 from lu_machinery.agent_deploy.plan import DESCRIPTOR as AGENT_DEPLOY_DESCRIPTOR
 from lu_machinery.agent_deploy.plan import STATE as AGENT_DEPLOY_STATE
 from lu_machinery.common import git_credentials, json_depth, profile
+from lu_machinery.common.commit_id import COMMIT_ID, is_commit_id
 from lu_machinery.common.git_context import origin_tracking_refspec, sanitized_git_env
 from lu_machinery.common.git_credentials import canonical_origins as canonical_origins
 from lu_machinery.common.git_credentials import verification_credentials
@@ -185,12 +186,14 @@ def _complete_since_task_base(run, shallow: Path, task_base: str) -> bool:
 
 
 @contextmanager
-def _private_remote_git(task_id: str, remote: str):
+def _private_remote_git(task_id: str, remote: str, tip: str | None = None):
     """Use one recorded URL in the ownership verifier's private Git namespace."""
     scratch = allocate(task_id + "-ownership")
     try:
         run = partial(_verification_git, scratch.payload_dir, git_dir=scratch.payload_dir, credential_remote=remote)
-        run("init", "--bare", "--template=")
+        # Only ls-remote works independently of the object format. Fetch must parse the pinned refspecs.
+        object_format = "sha256" if tip is not None and len(tip) == 64 else "sha1"
+        run("init", "--bare", "--template=", f"--object-format={object_format}")
         for key, value in (("maintenance.auto", "false"),
                            ("remote.origin.url", remote), ("remote.origin.promisor", "true"),
                            ("remote.origin.partialCloneFilter", "blob:none"),
@@ -259,14 +262,14 @@ def ownership_git(record: dict, head: str | None = None):
         delivery_ref = record["remote_ref"]
     base_ref = f"refs/heads/{base.removeprefix('origin/')}"
     delivery_sha = record["head_sha"] if head is None else head
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", delivery_sha):
+    if not is_commit_id(delivery_sha):
         raise ValueError("delivery head must be a full object name")
     if head is None and record.get("remote_ref") and record.get("remote_head_sha") != delivery_sha:
         raise ValueError("remote delivery tip does not match snapshot")
     pinned_objects: tuple[str, ...] = (f"+{delivery_sha}:refs/heads/delivery", f"+{start_sha}:refs/ownership/start")
     if base_sha != start_sha:
         pinned_objects += (f"+{base_sha}:refs/ownership/base",)
-    with _private_remote_git(record["task_id"], remote) as (run, git_dir):
+    with _private_remote_git(record["task_id"], remote, delivery_sha) as (run, git_dir):
         run("check-ref-format", base_ref)
         upstream_sha = start_sha
         if head is None:
@@ -420,7 +423,7 @@ def publish_start(repo: Path, repository: dict, branch: str, task_id: str, *, la
                 raise
             raise ValueError(f"branch_absent_on_remote: {label} is absent from the canonical remote: {branch}") from None
         fields = advertised.split()
-        if len(fields) != 2 or fields[1] != source or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[0]):
+        if len(fields) != 2 or fields[1] != source or not is_commit_id(fields[0]):
             raise ValueError(f"{label} must advertise one full object name")
         sha = fields[0]
     # Materialize the immutable advertised object, never a worker-writable ref.
@@ -440,20 +443,12 @@ def review_branch_start(repo: Path, repository: dict, branch: str, task_id: str,
     the review's base ref and does not name the checkout commit.
     """
     sha, _remote = publish_start(repo, repository, branch, task_id, label="review branch")
-    if base and re.fullmatch(r"[0-9a-fA-F]{4,64}", base):
-        if len(base) in (40, 64):
-            resolved = base.lower()
-        else:
-            try:
-                resolved = _verification_git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
-            except subprocess.SubprocessError:
-                resolved = base.lower()
-        if resolved != sha:
-            raise ValueError(
-                f"read_only_branch_base_mismatch: --base {base} is {resolved}, "
-                f"but the remote head of {branch} is {sha}; "
-                "drop --base or pass the remote head"
-            )
+    # A hex base is a pin. Never let rev-parse expand a prefix into the advertised SHA.
+    if base and re.fullmatch(r"[0-9a-fA-F]+", base) and (not is_commit_id(base) or base != sha):
+        raise ValueError(
+            f"read_only_branch_base_mismatch: --base {base} is not the full remote head of {branch} ({sha}); "
+            "drop --base or pass the remote head"
+        )
     return sha
 
 
@@ -472,7 +467,7 @@ def worktree_plan(repo: Path, agent: str, task_id: str, base: str, cwd=None, wor
         branch = _git(path, "symbolic-ref", "--short", "HEAD")
     if exact:
         # A published start is used verbatim; shared replace refs must not re-resolve it.
-        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+        if not is_commit_id(base):
             raise ValueError("exact start must be a full object name")
         _verification_git(repo, "cat-file", "-e", f"{base}^{{commit}}")
         return path, branch, base
@@ -1303,9 +1298,6 @@ def _batch_blobs(local, oids: list[str]) -> list[bytes]:
     return blobs
 
 
-_OBJECT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-
-
 def task_start_remote_refs(task_id: str, remote: str) -> list[str]:
     """The distinct commits every branch of the recorded remote pointed at before the writer starts, sorted (#1615).
 
@@ -1318,7 +1310,7 @@ def task_start_remote_refs(task_id: str, remote: str) -> list[str]:
     refs: dict[str, str] = {}
     for line in listing.splitlines():
         sha, _, ref = line.partition("\t")
-        if not _OBJECT_NAME.fullmatch(sha) or not ref.startswith("refs/heads/") or ref in refs:
+        if not is_commit_id(sha) or not ref.startswith("refs/heads/") or ref in refs:
             raise ValueError("remote branch advertisement is malformed")
         refs[ref] = sha
     if not refs:
@@ -1337,14 +1329,13 @@ def credited_commits(record: dict, head: str) -> tuple[list[str] | None, str]:
     read. Absent start refs or any failed fetch or walk credit nothing.
     """
     tips = record.get("task_start_remote_refs")
-    if not isinstance(tips, list) or not tips or not all(
-            isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha) for sha in tips):
+    if not isinstance(tips, list) or not tips or not all(is_commit_id(sha) for sha in tips):
         return None, "task_start_remote_refs_absent"
     remote = record.get("worktree_remote_url")
     start = record.get("worktree_start_sha") or record.get("worktree_base_sha")
     if not isinstance(remote, str) or not remote:
         return None, "remote_unrecorded"
-    if not isinstance(start, str) or not _OBJECT_NAME.fullmatch(start) or not _OBJECT_NAME.fullmatch(head):
+    if not is_commit_id(start) or not is_commit_id(head):
         return None, "start_or_head_unrecorded"
     try:
         base = verifiable_origin_base(str(record.get("worktree_base_ref") or "")).removeprefix("origin/")
@@ -1354,7 +1345,7 @@ def credited_commits(record: dict, head: str) -> tuple[list[str] | None, str]:
     refspecs = [f"+{head}:refs/credit/head", f"+{start}:refs/credit/start", f"+refs/heads/{base}:refs/credit/base",
                 *(f"+{sha}:refs/credit/tip/{index}" for index, sha in enumerate(tips))]
     try:
-        with _private_remote_git(record["task_id"] + "-credit", remote) as (run, _):
+        with _private_remote_git(record["task_id"] + "-credit", remote, head) as (run, _):
             run("check-ref-format", f"refs/heads/{base}")
             run("fetch", "--no-tags", "--no-write-fetch-head", "--filter=tree:0", "--", "origin", *refspecs,
                 timeout=VERIFICATION_FETCH_TIMEOUT)
@@ -1367,7 +1358,7 @@ def credited_commits(record: dict, head: str) -> tuple[list[str] | None, str]:
     except (OSError, ValueError, subprocess.SubprocessError, TaskScratchError):
         return None, "walk_failed"
     commits = listing.split()
-    if not all(_OBJECT_NAME.fullmatch(sha) for sha in commits):
+    if not all(is_commit_id(sha) for sha in commits):
         return None, "walk_failed"
     return sorted(commits), "computed"
 
@@ -1641,7 +1632,7 @@ def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
     # acceptance, or an unchanged exit head on the recorded publish branch.
     commits = record.get("commits_ahead")
     queried_head: str | None = None
-    if head and type(commits) is int and commits > 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+    if head and type(commits) is int and commits > 0 and is_commit_id(head):
         queried_head = head
         yield from _commit_pull_candidates(repo, head, seen)
     merged_tip = record.get("placement_merged_tip")
@@ -1650,7 +1641,7 @@ def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
         isinstance(merged_tip, str)
         and merged_tip != start
         and merged_tip != queried_head
-        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_tip)
+        and is_commit_id(merged_tip)
     ):
         yield from _commit_pull_candidates(repo, merged_tip, seen)
 
@@ -1662,7 +1653,7 @@ def _advertised_default(run: Callable[..., str]) -> tuple[str, str]:
     """Read origin's default branch and its tip in one ref advertisement."""
     lines = run("ls-remote", "--symref", "--", "origin", "HEAD").split("\n")
     names = [match[1] for line in lines if (match := _DEFAULT_BRANCH.fullmatch(line))]
-    tips = [match[1] for line in lines if (match := re.fullmatch(r"([0-9a-f]{40}|[0-9a-f]{64})\tHEAD", line))]
+    tips = [match[1] for line in lines if (match := re.fullmatch(rf"({COMMIT_ID.pattern})\tHEAD", line))]
     if len(names) != 1 or len(tips) != 1:
         raise ValueError("remote default branch is not advertised")
     return names[0], tips[0]
@@ -1693,11 +1684,11 @@ def _supplemental_paths(record: dict, snapshot: str, start: str,
     """Paths from an independently published snapshot beyond trusted or already verified history."""
     from lu_machinery.dispatcher import ownership
 
-    with _private_remote_git(record["task_id"], record["worktree_remote_url"]) as (run, _):
+    with _private_remote_git(record["task_id"], record["worktree_remote_url"], snapshot) as (run, _):
         _, upstream = _advertised_default(run)
         other_bases = sorted(covered_commits)
         objects = tuple(dict.fromkeys((snapshot, start, upstream, *other_bases)))
-        if any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for sha in objects):
+        if any(not is_commit_id(sha) for sha in objects):
             raise ValueError("supplemental ownership requires full object names")
         _ownership_fetch(run, record, "--", "origin", *objects, phase="supplemental-history")
         if run("rev-parse", "--is-shallow-repository") != "false":
@@ -1748,7 +1739,7 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
             (snapshot is None or snapshot == start)
             and isinstance(merged_tip, str)
             and merged_tip != start
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", merged_tip)
+            and is_commit_id(merged_tip)
         ):
             snapshot = merged_tip
         # A reset to an ancestor can have zero commits ahead while leaving unpublished work.
@@ -1770,7 +1761,7 @@ def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
             pr = json_depth.loads(_gh("pr", "view", str(number), "--repo", repo, "--json",
                                 "state,baseRefName,mergedAt,headRefOid,headRefName,mergeCommit,isCrossRepository"), max_depth=512)
             if (pr["state"] != "MERGED" or pr["isCrossRepository"] or not pr["mergeCommit"]
-                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pr["mergeCommit"]["oid"])
+                    or not is_commit_id(pr["mergeCommit"]["oid"])
                     or datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00")) < started
                     or not accepted_base(pr["baseRefName"])):
                 continue
@@ -1872,8 +1863,7 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
         return None
     start = record.get("worktree_start_sha", record.get("worktree_base_sha"))
     if (
-        not isinstance(start, str)
-        or not _OBJECT_NAME.fullmatch(start)
+        not is_commit_id(start)
         or record.get("head_sha") != start
         or (record.get("commits_ahead") or 0) != 0
     ):
@@ -1885,11 +1875,11 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
     raw_start_refs = record.get("task_start_remote_refs")
     inherited = {
         head for head in ownership.inherited_heads(record)
-        if isinstance(head, str) and _OBJECT_NAME.fullmatch(head)
+        if is_commit_id(head)
     }
     pre_start_tips: set[str] = {
         sha for sha in (raw_start_refs if isinstance(raw_start_refs, list) else ())
-        if isinstance(sha, str) and _OBJECT_NAME.fullmatch(sha)
+        if is_commit_id(sha)
     }
     if not pre_start_tips:
         pre_start_tips.update(inherited)
@@ -1901,7 +1891,7 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
         if repo is None:
             return None
         default_branch, default_tip = remote_default(record)
-        if not _OBJECT_NAME.fullmatch(default_tip):
+        if not is_commit_id(default_tip):
             return None
 
         deliveries: list[dict[str, Any]] = []
@@ -1922,8 +1912,7 @@ def open_scoped_pr_delivery(record: dict) -> dict | None:
             pr_head = pr.get("headRefOid")
             head_ref = pr.get("headRefName")
             if (
-                not isinstance(pr_head, str)
-                or not _OBJECT_NAME.fullmatch(pr_head)
+                not is_commit_id(pr_head)
                 or not isinstance(head_ref, str)
                 or not head_ref
             ):
@@ -2034,7 +2023,7 @@ def _canonical_publication(record: dict, ref: str, head: str) -> tuple[str | Non
     remote = record["worktree_remote_url"]
     if not remote:
         raise ValueError("no canonical remote URL was recorded at dispatch")
-    with _private_remote_git(record["task_id"] + "-settle", remote) as (run, _):
+    with _private_remote_git(record["task_id"] + "-settle", remote, head) as (run, _):
         advertised = [line.split() for line in run("ls-remote", "--", "origin", ref, PULL_HEADS).splitlines()]
         tip = next((sha for sha, name in advertised if name == ref), None)
         if tip == head:
@@ -2327,7 +2316,7 @@ def _published_pull_request(record: dict, branch: str, tip: str, default: str) -
 def _placed_followup_paths(record: dict, run: Callable[..., str], pr: dict, tip: str, upstream: str) -> list[str]:
     """Prove the earlier delivery and attribute every non-upstream commit before saving an extra tip."""
     start, head, merge = record["worktree_start_sha"], pr["head"]["sha"], pr["merge_commit_sha"]
-    if not _OBJECT_NAME.fullmatch(head):
+    if not is_commit_id(head):
         raise ValueError("invalid earlier head")
     # A second merged PR has its own delivery and ownership walk (#3505). Leave that case to _tip_merged.
     probe = dict(record, head_sha=tip, commits_ahead=1)
@@ -2377,7 +2366,7 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
 
     def fork_point(commit: str) -> str:
         common = run("merge-base", "--all", tip, commit)
-        if not _OBJECT_NAME.fullmatch(common):
+        if not is_commit_id(common):
             raise ValueError("ambiguous placed range")
         return common
 
@@ -2391,7 +2380,7 @@ def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: 
             raise PlacedLandingRefused("placement_landing_refused:publication_unverifiable") from None
     if pr is not None and pr.get("merged_at") is not None:
         merge = pr.get("merge_commit_sha")
-        if (pr.get("state") != "closed" or not isinstance(merge, str) or not _OBJECT_NAME.fullmatch(merge)
+        if (pr.get("state") != "closed" or not is_commit_id(merge)
                 or datetime.fromisoformat(pr["merged_at"]) < datetime.fromisoformat(record["started_at"])):
             raise ValueError("unverified placed merge")
         if pr["base"]["ref"] == default:
@@ -2492,7 +2481,7 @@ def _bundle_heads(tree: Path, bundle: Path) -> list[tuple[str, str]]:
     heads: list[tuple[str, str]] = []
     for line in raw.splitlines():
         parts = line.split()
-        if len(parts) != 2 or not _OBJECT_NAME.fullmatch(parts[0]):
+        if len(parts) != 2 or not is_commit_id(parts[0]):
             raise PlacedLandingRefused("placement_landing_refused:bundle_heads")
         heads.append((parts[0], parts[1]))
     return heads

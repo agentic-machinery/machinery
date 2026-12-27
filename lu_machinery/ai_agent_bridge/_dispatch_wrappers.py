@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import product_root, state_root
 from lu_machinery.config_layer.agent_defaults import agent_default_model
 from lu_machinery.orchestration.fleet_repos import registered_repo
@@ -191,7 +192,7 @@ def build_review_deep_command(target: str, prompt_file: Path, effort: str, *, pr
     if not isinstance(pr, dict):
         raise ValueError("review-deep could not load PR metadata")
     branch, head = pr.get("headRefName"), pr.get("headRefOid")
-    if not isinstance(branch, str) or not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+    if not isinstance(branch, str) or not is_commit_id(head):
         raise ValueError("review-deep requires the PR head ref and full head SHA")
     branch = validate_plain_branch_name(branch, repo_root=product_root())
     command = [

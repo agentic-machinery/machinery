@@ -219,7 +219,7 @@
         "repository": {"type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$"},
         "issue": {"type": "integer", "minimum": 1},
         "pr": {"type": ["integer", "null"], "minimum": 1},
-        "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}
+        "commit": {"type": ["string", "null"], "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])"}
       }
     },
     "evidence": {

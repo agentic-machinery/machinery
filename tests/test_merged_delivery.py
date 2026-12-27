@@ -320,7 +320,7 @@ def test_merged_pr_proves_delivery_after_branch_and_pull_ref_are_gone(
     _git(work, "remote", "set-url", "origin", "https://github.com/org/repo.git")
 
     @contextmanager
-    def private_remote(task_id, url):
+    def private_remote(task_id, url, tip=None):
         namespace = tmp_path / f"ns-{task_id}-{len(list(tmp_path.glob('ns-*')))}"
         namespace.mkdir()
         run = partial(git._verification_git, namespace, git_dir=namespace)
@@ -511,7 +511,7 @@ def test_stacked_pr_merged_to_default_branch_after_base_ref_deleted(tmp_path, mo
     assert snapshot != merge and commits_ahead > 1
 
     @contextmanager
-    def private_remote(task_id, url):
+    def private_remote(task_id, url, tip=None):
         namespace = tmp_path / f"ns-{task_id}-{len(list(tmp_path.glob('ns-*')))}"
         namespace.mkdir()
         run = partial(git._verification_git, namespace, git_dir=namespace)

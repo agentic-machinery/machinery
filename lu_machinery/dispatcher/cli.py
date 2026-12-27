@@ -1045,6 +1045,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     from lu_machinery import cto_safe_mode
     from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
+    from lu_machinery.common.commit_id import is_commit_id
     from lu_machinery.common.git_context import validate_plain_branch_name
     from lu_machinery.common.git_credentials import active_slug, repository_registry
     from lu_machinery.dispatcher import (
@@ -1250,9 +1251,11 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     deadlines(vars(args))
     if args.cwd and (args.branch or args.pinned_head or args.worktree is not None):
         raise ValueError("invalid process deadline or conflicting existing-worktree options")
+    if args.pinned_head is not None and not is_commit_id(args.pinned_head):
+        raise ValueError("pinned head must be a full lowercase commit SHA")
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None:
-        if not isinstance(expected_head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected_head):
+        if not is_commit_id(expected_head):
             raise ValueError(
                 "expected_head_invalid: --expected-head must be a full lowercase commit SHA (40 or 64 hex chars)"
             )
@@ -1814,8 +1817,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             worktree, branch, sha = git.worktree_plan(
                 repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
             )
+        if review_pr is None and args.pinned_head is not None and args.pinned_head != sha:
+            raise ValueError("pinned head does not match the full checkout commit SHA")
         if expected_head is not None:
-            if not exact or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+            if not exact or not is_commit_id(sha):
                 raise ValueError(
                     f"expected_head_unproven: could not prove exact published start head for branch {args.branch!r}"
                 )
@@ -1824,8 +1829,6 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                     f"expected_head_mismatch: published start head of {args.branch!r} is {sha}, "
                     f"expected {expected_head}"
                 )
-    if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
-        raise ValueError("pinned head must be a full commit SHA")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
     push_gate = None
@@ -1849,7 +1852,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 # The PR tip is the start, not an ancestor of upstream. Settlement needs both
                 # that tip (to exclude inherited edits) and its unique fork from the trusted base.
                 takeover_base = git._verification_git(repo, "merge-base", "--all", base_sha, sha)
-                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", takeover_base):
+                if not is_commit_id(takeover_base):
                     raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
             placement_decision = host_admission.confirm_placement(
@@ -1865,8 +1868,6 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.mode == "workspace-write" and orchestrator is None and (args.branch or args.pr is not None):
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
             checks.check_write_review_budget(args, info, sha)
-    if review_pr is not None and args.pinned_head:
-        args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
                if value is not None and key not in {"prompt", "input", "input_from_task", "read_path", "pr_scope"}}
     turn_run_nonce = uuid.uuid4().hex if orchestrator is not None else None

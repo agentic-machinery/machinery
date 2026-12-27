@@ -332,7 +332,7 @@ def origin(tmp_path, monkeypatch):
     subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True, capture_output=True, timeout=60)
 
     @contextmanager
-    def private_remote(task_id, url):
+    def private_remote(task_id, url, tip=None):
         assert url == str(bare)
         namespace = tmp_path / f"ns-{task_id}-{len(list(tmp_path.glob('ns-*')))}"
         namespace.mkdir()

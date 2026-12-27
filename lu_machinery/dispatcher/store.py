@@ -19,6 +19,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.common.git_context import validate_plain_branch_name
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.safe_open import safe_open_below
@@ -257,7 +258,7 @@ def new_record(
     # since the brief was written, and a checklist generated later then names a narrower one (#3319).
     base = metadata.get("review_base")
     if base and re.findall(rb"(?m)^Review target: (\S+)[ \t\r]*$", prompt) == [f"{base}..{sha}".encode()] and set(
-        re.findall(rb"\b([0-9a-f]{40})\.\.\.?" + sha.encode(), prompt)
+        re.findall(rf"\b({COMMIT_ID.pattern})\.\.\.?".encode() + sha.encode(), prompt)
     ) == {base.encode()}:
         record["review_base_sha"] = base
     if binding:

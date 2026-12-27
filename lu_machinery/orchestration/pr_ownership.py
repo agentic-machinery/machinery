@@ -57,6 +57,7 @@ from typing import Any, TypeGuard
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import is_commit_id as _git_head
 from lu_machinery.common.github_client import GitHubRateLimited
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.fleet.pr_identity import supervisor_liveness as liveness
@@ -183,11 +184,6 @@ def _empty() -> dict[str, Any]:
         "schema": 1, "last_tick": None, "episodes": {}, "handoffs": {},
         "history": [], "outbox": [], "heal_attempts": {},
     }
-
-
-def _git_head(value: object) -> TypeGuard[str]:
-    """A Git commit id: 40 lowercase hex characters, with no regular expression."""
-    return isinstance(value, str) and len(value) == 40 and all(character in "0123456789abcdef" for character in value)
 
 
 def _single_line(value: object) -> TypeGuard[str]:
@@ -856,7 +852,7 @@ def _with_head_commits(
 
 def _head_messages(slug: str, oids: list[str]) -> dict[str, str]:
     """The messages of several head commits by oid, from one query (#3379); a commit it lacks is read alone."""
-    if len(oids) < 2 or not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in oids):
+    if len(oids) < 2 or not all(_git_head(oid) for oid in oids):
         return {}
     owner, name = slug.split("/", 1)
     commits = " ".join(f'c{oid}:object(oid:"{oid}"){{... on Commit{{message}}}}' for oid in dict.fromkeys(oids))
@@ -1551,7 +1547,7 @@ def transfer_to_keeper(
         raise OwnershipError("draft or unknown-draft PR cannot transfer to keeper custody")
     head = pr.get("headRefOid")
     if not _git_head(head):
-        raise OwnershipError("PR head must be a 40-character lowercase git SHA")
+        raise OwnershipError("PR head must be a full lowercase Git SHA (40 or 64 hex digits)")
     base = pr.get("baseRefName")
     if not _single_line(base):
         raise OwnershipError("PR base branch is unreadable")
