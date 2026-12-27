@@ -747,7 +747,10 @@ def test_remote_host_warns_safely_when_census_missing_or_incomplete(
         publish_to=recorder,
         owner_resolver=lambda: owner,
         fleet_reader=lambda **_kw: watermark.read_fleet_disk_samples(
-            local_host="server-1", local_filesystems={"root"}, prometheus_vector=lambda q: missing_census_vecs[q]
+            local_host="server-1",
+            local_filesystems={"root"},
+            known_remote_hosts=("server-2",),
+            prometheus_vector=lambda q: missing_census_vecs[q],
         ),
         now="2026-12-27T01:00:00Z",
     )
@@ -816,6 +819,135 @@ def test_remote_host_warns_safely_when_census_missing_or_incomplete(
     assert "unknown for scratch, unclassified: no two complete census figures" in msg2
     assert "census incomplete (time_budget_exceeded)" in msg2
     assert "99.0 GiB" not in msg2
+
+
+def test_local_root_is_never_double_alerted_when_census_missing_or_renamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (#3198 F2): missing disk-census.json, non-'root' fs name, or local host label doubles local alert."""
+    t0 = 1_700_200_000.0
+    monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: t0 + 60))
+    monkeypatch.setattr(adm, "worktrees_disk_path", lambda: Path("/"))
+    # Point census settings to an absent file so local_filesystems is empty.
+    monkeypatch.setenv("LU_DISK_CENSUS_SETTINGS", str(tmp_path / "absent-census.json"))
+    owner = watermark.OwnerRoute(recipient="turn-hygiene-f2", active_hygiene_owner=True, stream_id="epic:5703", reason="active_hygiene_turn")
+    local_node_vecs = {
+        watermark._FLEET_CENSUS_QUERY: [],
+        watermark._FLEET_ROOT_FS_QUERY: [
+            # Local node_exporter with an opaque host label that differs from local_host must NOT invent a second host.
+            {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "localhost:9100", "host": "main-box", "device": "/dev/vda1", "fstype": "ext4"}, "value": [t0, str(400 * _GIB)]},
+            {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "localhost:9100", "host": "main-box", "device": "/dev/vda1", "fstype": "ext4"}, "value": [t0, str(92 * _GIB)]},
+            # Unknown remote host label not in known_remote_hosts must also be ignored.
+            {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "rogue:9100", "host": "rogue-box", "device": "/dev/vda1", "fstype": "ext4"}, "value": [t0, str(400 * _GIB)]},
+            {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node_remote", "instance": "rogue:9100", "host": "rogue-box", "device": "/dev/vda1", "fstype": "ext4"}, "value": [t0, str(92 * _GIB)]},
+        ],
+    }
+    recorder = _RecipientRecorder()
+    watermark.check_and_alert(
+        tmp_path / "state_absent",
+        tmp_path,
+        limits=_LIMITS,
+        probe=_disk(77.0),
+        publish_to=recorder,
+        owner_resolver=lambda: owner,
+        fleet_reader=lambda **kw: watermark.read_fleet_disk_samples(
+            local_host="server-1",
+            local_filesystems=kw["local_filesystems"],
+            known_remote_hosts=("server-2",),
+            prometheus_vector=lambda q: local_node_vecs[q],
+        ),
+        now="2026-12-27T01:00:00Z",
+    )
+    assert len(recorder.calls) == 1
+    assert "on the .worktrees filesystem" in recorder.calls[0][0]
+    assert "main-box" not in recorder.calls[0][0]
+
+    # Case (b): census names '/' as 'system' (not 'root'): local_filesystems={'system'}, still only ONE alert.
+    prom = tmp_path / "system.prom"
+    prom.write_text(
+        f'lu_disk_census_last_run_timestamp_seconds{{server="server-1"}} {t0}\n'
+        f'lu_disk_census_category_bytes{{category="scratch",filesystem="system",server="server-1"}} {10 * _GIB}\n',
+        encoding="utf-8",
+    )
+    settings = tmp_path / "system-census.json"
+    settings.write_text(
+        json.dumps({
+            "schema": "disk-census.settings.v1",
+            "server": "server-1",
+            "prom_out": str(prom),
+            "filesystems": [{"name": "system", "path": "/", "categories": [{"name": "scratch", "paths": ["/srv/scratch"]}]}],
+        }),
+        encoding="utf-8",
+    )
+    settings.chmod(0o600)
+    monkeypatch.setenv("LU_DISK_CENSUS_SETTINGS", str(settings))
+    recorder2 = _RecipientRecorder()
+    watermark.check_and_alert(
+        tmp_path / "state_renamed",
+        tmp_path,
+        limits=_LIMITS,
+        probe=_disk(77.0),
+        publish_to=recorder2,
+        owner_resolver=lambda: owner,
+        fleet_reader=lambda **kw: watermark.read_fleet_disk_samples(
+            local_host="server-1",
+            local_filesystems=kw["local_filesystems"],
+            known_remote_hosts=("server-2",),
+            prometheus_vector=lambda q: local_node_vecs[q],
+        ),
+        now="2026-12-27T01:00:00Z",
+    )
+    assert len(recorder2.calls) == 1
+    assert "on the .worktrees filesystem" in recorder2.calls[0][0]
+
+
+def test_stale_census_on_non_root_filesystem_is_skipped_and_never_reports_healthy_or_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (#3198 F3): stale census usage on non-root fs evaluated as current healthy or crossing reading."""
+    ten_days_ago = 1_700_000_000.0
+    now_s = ten_days_ago + 10 * 86400
+    monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: now_s))
+    owner = watermark.OwnerRoute(recipient="turn-hygiene-f3", active_hygiene_owner=True, stream_id="epic:5703", reason="active_hygiene_turn")
+
+    # Pre-seed an existing 'notice' state on server-2/data so we also prove a stale 60% reading does NOT clear/re-arm it.
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    data_state = state_dir / watermark._host_state_name("server-2", "data")
+    data_state.write_text(json.dumps({"state": "notice", "since_utc": "2026-12-17T00:00:00Z"}), encoding="utf-8")
+
+    for pct in (60.0, 78.0):
+        stale_vecs = {
+            watermark._FLEET_CENSUS_QUERY: [
+                {"metric": {"__name__": "lu_disk_census_last_run_timestamp_seconds", "server": "server-2"}, "value": [now_s, str(ten_days_ago)]},
+                {"metric": {"__name__": "lu_disk_census_filesystem_size_bytes", "server": "server-2", "filesystem": "data"}, "value": [now_s, str(200 * _GIB)]},
+                {"metric": {"__name__": "lu_disk_census_filesystem_used_bytes", "server": "server-2", "filesystem": "data"}, "value": [now_s, str(round(200 * _GIB * pct / 100.0))]},
+                {"metric": {"__name__": "lu_disk_census_filesystem_complete", "server": "server-2", "filesystem": "data", "reason": "none"}, "value": [now_s, "1"]},
+            ],
+            watermark._FLEET_ROOT_FS_QUERY: [],
+        }
+        recorder = _RecipientRecorder()
+        def _stale_reader(
+            vecs: Mapping[str, list[dict[str, Any]]] = stale_vecs, **_kw: object
+        ) -> list[watermark.HostDiskSample]:
+            return watermark.read_fleet_disk_samples(
+                local_host="server-1", local_filesystems={"root"}, prometheus_vector=lambda q: vecs[q]
+            )
+
+        res = watermark.check_and_alert(
+            state_dir,
+            tmp_path,
+            limits=_LIMITS,
+            probe=_disk(50.0),
+            publish_to=recorder,
+            owner_resolver=lambda: owner,
+            fleet_reader=_stale_reader,
+            now="2026-12-27T01:00:00Z",
+        )
+        assert "server-2/data: disk watermark alert skipped: disk check skipped (disk census is stale)" in res
+        assert "below the notice level" not in res.split("server-2/data:")[1]
+        assert recorder.calls == []
+        assert json.loads(data_state.read_text())["state"] == "notice"
 
 
 def test_older_stored_state_and_pending_records_upgrade_without_duplicates(tmp_path: Path) -> None:

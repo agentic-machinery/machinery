@@ -31,9 +31,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from lu_machinery import state_paths
+from lu_machinery import config, state_paths
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
+from lu_machinery.fleet_comms.authority import RECIPIENT_NOT_REGISTERED_REASON, RECIPIENT_SETTLED_REASON
 from lu_machinery.hygiene import disk_census
 from lu_machinery.orchestration import backup_failure_alert as alerts
 from lu_machinery.orchestration import dispatch_admission as admission
@@ -45,7 +46,7 @@ _PACKAGE = f"{Path(os.path.abspath(__file__)).parents[1].name}.{Path(os.path.abs
 
 STATE_NAME = "disk-watermark-alert.json"
 GROWTH_NAME = "disk-growth.json"
-NOTICE_USED_PERCENT = 75.0
+NOTICE_USED_PERCENT = config.DISPATCH_DISK_ALERT_USED_PERCENT
 _MAX_NOTICE_USED_PERCENT = 80.0
 HYGIENE_STREAM_NAME = "devops"
 HYGIENE_STREAM_ANCHOR = "epic:5703"
@@ -54,14 +55,14 @@ _RANK = {_NOTICE: 1, _ABOVE: 2}
 _GROWTH_WINDOW_S = 86400
 # The census runs hourly; three missed runs make its figures stale, as on the ops dashboard.
 _CENSUS_STALE_S = 3 * 3600
-_CENSUS_FUTURE_SKEW_S = 300
+_CENSUS_FUTURE_SKEW_S = 300  # not-a-parameter: clock-skew guard on census timestamp
 _GROWTH_LISTED = 3
 _GIB = 1024**3
 _FLEET_CENSUS_QUERY = '{__name__=~"lu_disk_census_.+"}'
 _FLEET_ROOT_FS_QUERY = (
     '{__name__=~"node_filesystem_size_bytes|node_filesystem_avail_bytes",job=~"node|node_remote",mountpoint="/"}'
 )
-_RECIPIENT_REFUSED_TOKENS = ("recipient_settled", "recipient_not_registered")
+_RECIPIENT_REFUSED_TOKENS = (RECIPIENT_SETTLED_REASON, RECIPIENT_NOT_REGISTERED_REASON)
 
 RecipientPublisher = Callable[[str, str, tuple[str, ...]], None]
 
@@ -231,7 +232,13 @@ def fleet_comms_publisher(project_root: Path) -> RecipientPublisher:
         # Fixed interpreter, -I and module argv list; message body travels on stdin, no shell runs.
         try:
             result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                command, input=message, cwd=project_root, capture_output=True, text=True, check=False, timeout=120
+                command,
+                input=message,
+                cwd=project_root,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,  # not-a-parameter: bounded CLI timeout matching backup_failure_alert
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise alerts.AlertError("fleet_comms delivery could not run") from error
@@ -240,7 +247,10 @@ def fleet_comms_publisher(project_root: Path) -> RecipientPublisher:
                 raise _RecipientRefusedError("fleet_comms refused alert recipient")
             raise alerts.AlertError(f"fleet_comms delivery exited {result.returncode}")
         try:
-            receipt = json_depth.loads(result.stdout, max_depth=512)
+            receipt = json_depth.loads(
+                result.stdout,
+                max_depth=512,  # not-a-parameter: JSON nesting guard matching backup_failure_alert
+            )
         except ValueError as error:
             raise alerts.AlertError("fleet_comms delivery returned malformed JSON") from error
         if not isinstance(receipt, dict):
@@ -574,7 +584,10 @@ def _finish_pending(path: Path, publish: RecipientPublisher) -> None:
     """Replay the frozen payload and recipients through Fleet idempotency under ``state_lock``."""
     pending_path = path.with_name(path.name + ".pending")
     try:
-        pending = json_depth.loads(pending_path.read_text(encoding="utf-8"), max_depth=512)
+        pending = json_depth.loads(
+            pending_path.read_text(encoding="utf-8"),
+            max_depth=512,  # not-a-parameter: JSON nesting guard matching backup_failure_alert
+        )
     except FileNotFoundError:
         return
     except ValueError as error:
@@ -634,11 +647,33 @@ def _prom_item(item: object) -> tuple[dict[str, Any], float] | None:
     return (metric, num) if math.isfinite(num) else None
 
 
+def _local_root_is_worktrees() -> bool:
+    """True when ``/`` and ``.worktrees/`` live on the same device, regardless of census naming."""
+    try:
+        return os.stat("/").st_dev == os.stat(admission.worktrees_disk_path()).st_dev
+    except OSError:
+        return False
+
+
+def _census_freshness_error(census_at: float | None, now_s: float) -> str | None:
+    if census_at is None:
+        return "disk census timestamp is missing"
+    age = now_s - census_at
+    if age > _CENSUS_STALE_S:
+        return "disk census is stale"
+    if age < -_CENSUS_FUTURE_SKEW_S:
+        return "disk census timestamp is invalid"
+    return None
+
+
 def read_fleet_disk_samples(
     *,
     local_host: str | None = None,
     local_filesystems: set[str] | None = None,
+    local_root_is_worktrees: bool | None = None,
+    known_remote_hosts: Iterable[str] | None = None,
     prometheus_vector: Callable[[str], list[dict[str, Any]]] | None = None,
+    now_epoch: float | None = None,
 ) -> list[HostDiskSample]:
     """Read multi-host disk usage and census snapshots from loopback Prometheus (fail-safe)."""
     from lu_machinery.api import ops_router
@@ -692,17 +727,27 @@ def read_fleet_disk_samples(
                 elif name == "lu_disk_census_category_complete":
                     entry["cat_complete"][cat] = num
 
-    remote_servers = sorted({s for s, _ in by_target_fs if s != local_host} | {s for s in by_server_at if s != local_host})
-    if not remote_servers:
+    configured_remotes: list[str] = []
+    if known_remote_hosts is not None:
+        configured_remotes = [s for s in known_remote_hosts if s != local_host and opaque_host_id(s)]
+    else:
         try:
             from lu_machinery.api import telemetry_router
 
-            remote_servers = [s for s in telemetry_router._default_server_host_ids()[1] if s != local_host and opaque_host_id(s)]
+            configured_remotes = [s for s in telemetry_router._default_server_host_ids()[1] if s != local_host and opaque_host_id(s)]
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-            remote_servers = []
+            configured_remotes = []
+    remote_servers = sorted(
+        {s for s, _ in by_target_fs if s != local_host}
+        | {s for s in by_server_at if s != local_host}
+        | set(configured_remotes)
+    )
+    remote_id_set = set(remote_servers)
+    skip_local_root = _local_root_is_worktrees() if local_root_is_worktrees is None else local_root_is_worktrees
 
     live_root_mounts: dict[tuple[str, str], dict[tuple[str, str], dict[str, int | None]]] = {}
     live_host_labels: dict[tuple[str, str], str] = {}
+    live_labeled_targets: set[tuple[str, str]] = set()
     for item in fs_vec:
         if (parsed := _prom_item(item)) is None:
             continue
@@ -719,10 +764,12 @@ def read_fleet_disk_samples(
             slot["size"] = round(num)
         elif name == "node_filesystem_avail_bytes":
             slot["avail"] = round(num)
-        if target_key not in live_host_labels:
+        if job == "node_remote":
             for label_key in ("server", "host"):
-                if isinstance(cand := metric.get(label_key), str) and opaque_host_id(cand):
-                    live_host_labels[target_key] = cand
+                if isinstance(cand := metric.get(label_key), str) and cand.strip():
+                    live_labeled_targets.add(target_key)
+                    if cand in remote_id_set and target_key not in live_host_labels:
+                        live_host_labels[target_key] = cand
                     break
 
     live_root_by_server: dict[str, admission.DiskProbe] = {}
@@ -732,12 +779,18 @@ def read_fleet_disk_samples(
         if not valid:
             continue
         total, avail = max(valid, key=lambda pair: pair[0])
-        server_id = live_host_labels.get((job, instance))
-        if server_id is None:
-            server_id = local_host if job == "node" else (remote_servers[0] if len(remote_servers) == 1 and len(remote_targets) == 1 else None)
+        if job == "node":
+            if skip_local_root or local_host is None or not opaque_host_id(local_host):
+                continue
+            server_id: str | None = local_host
+        else:
+            server_id = live_host_labels.get((job, instance))
+            if server_id is None and (job, instance) not in live_labeled_targets and len(remote_servers) == 1 and len(remote_targets) == 1:
+                server_id = remote_servers[0]
         if server_id is not None and opaque_host_id(server_id):
             live_root_by_server[server_id] = admission.DiskProbe(used_bytes=total - avail, free_bytes=avail)
 
+    now_s = time.time() if now_epoch is None else now_epoch
     skip_local = local_filesystems or set()
     samples: list[HostDiskSample] = []
     seen: set[tuple[str, str]] = set()
@@ -745,26 +798,31 @@ def read_fleet_disk_samples(
         if local_host is not None and server == local_host and fs in skip_local:
             continue
         seen.add((server, fs))
+        census_at = by_server_at.get(server)
         probe = live_root_by_server.get(server) if fs == "root" else None
         if probe is None:
-            size_b, used_b = entry["size_bytes"], entry["used_bytes"]
-            probe = (
-                admission.DiskProbe(used_bytes=used_b, free_bytes=size_b - used_b)
-                if size_b is not None and used_b is not None and size_b > 0 and 0 <= used_b <= size_b
-                else admission.DiskProbe(skipped="disk usage unavailable from census")
-            )
+            freshness_err = _census_freshness_error(census_at, now_s)
+            if freshness_err is not None:
+                probe = admission.DiskProbe(skipped=freshness_err)
+            else:
+                size_b, used_b = entry["size_bytes"], entry["used_bytes"]
+                probe = (
+                    admission.DiskProbe(used_bytes=used_b, free_bytes=size_b - used_b)
+                    if size_b is not None and used_b is not None and size_b > 0 and 0 <= used_b <= size_b
+                    else admission.DiskProbe(skipped="disk usage unavailable from census")
+                )
         cat_complete = entry["cat_complete"]
         cat_bytes = {cat: val for cat, val in entry["raw_bytes"].items() if cat_complete.get(cat, 1.0) == 1.0}
         expected = tuple(sorted(set(cat_complete) | set(cat_bytes) | {disk_census.UNCLASSIFIED}))
         samples.append(
             HostDiskSample(
-                server, fs, probe, by_server_at.get(server), cat_bytes, expected,
+                server, fs, probe, census_at, cat_bytes, expected,
                 census_complete=entry["complete"], census_incomplete_reason=entry["reason"],
                 unmeasured_bytes=entry["unmeasured_bytes"],
             )
         )
     for server, probe in sorted(live_root_by_server.items()):
-        if (local_host is None or server != local_host or "root" not in skip_local) and (server, "root") not in seen:
+        if (local_host is None or server != local_host or (not skip_local_root and "root" not in skip_local)) and (server, "root") not in seen:
             samples.append(HostDiskSample(server, "root", probe, census_error="missing"))
     return samples
 
