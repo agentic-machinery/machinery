@@ -1674,12 +1674,12 @@ table.acct-table td.acct-name {
 }
 
 /* ---- Fleet area owners & ledger (#3853) ---- */
-.owners-attention { margin: 4px 0 10px; padding: 8px 12px; border: 1px solid var(--bad); border-left-width: 4px; border-radius: 8px; background: var(--warn-fill); }
-.owners-attention h3 { margin: 0 0 4px; color: var(--bad); font-size: 13px; }
-.owners-attention ul { margin: 0; padding-inline-start: 1.25rem; }
-.owners-attention li { margin: 2px 0; }
+#owners-content > table td { overflow-wrap: anywhere; }
+#owners-content > table details { margin: 0; }
+#owners-content > table summary { color: var(--link); cursor: pointer; min-height: 24px; }
+#owners-content > table td:first-child { width: 21%; }
+#owners-content > table .owner-state { white-space: normal; }
 .owner-ledger-btn { background: transparent; border: 0; padding: 0; font: inherit; font-weight: 600; color: var(--link); text-align: left; cursor: pointer; text-decoration: underline; overflow-wrap: anywhere; }
-.owner-ledger-btn.bad { color: var(--bad); }
 .owner-sub { font-size: 12px; line-height: 1.35; margin-top: 2px; }
 .owner-state { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .owner-state.is-works, .owner-state.is-waits { background: var(--ok-fill); }
@@ -1692,7 +1692,10 @@ table.acct-table td.acct-name {
 .brief-owners-line { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: baseline; }
 @media (max-width: 640px) {
   .owner-ledger-btn { min-height: 36px; display: inline-flex; align-items: center; }
-  .owner-state { white-space: normal; }
+  #owners-content > table td:first-child { width: auto; }
+  #owners-content > table td[data-label] { position: relative; padding-left: 6.5rem; }
+  #owners-content > table td[data-label]::before { position: absolute; left: 0; }
+  #owners-content .owner-times { display: none; }
 }
 
 @media (forced-colors: active) {

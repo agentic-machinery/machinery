@@ -151,7 +151,7 @@ def _validate_contract_canary_accounts(data: Any, file_path: Path) -> None:
 def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "context_unknown_alert_seconds", "streams"})
-    _check_keys(root, file_path, "", required=keys, allowed=keys | {"areas"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys | {"areas", "external_areas"})
     if root["schema_version"] != "coordinator-reporting.v1":
         _fail(file_path, "schema_version", "must be 'coordinator-reporting.v1'")
     _require_int(root["context_unknown_alert_seconds"], file_path, "context_unknown_alert_seconds", min_val=1)
@@ -171,14 +171,15 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
     seen: set[int] = set()
     for index, value in enumerate(_require_list(root["streams"], file_path, "streams")):
         path, row = f"streams[{index}]", _require_dict(value, file_path, f"streams[{index}]")
-        _check_keys(row, file_path, path, required=required, allowed=required | {"silence_minutes", "answers_for", "resting", "owner", "next"})
+        _check_keys(row, file_path, path, required=required, allowed=required | {"silence_minutes", "answers_for", "area_name", "resting", "owner", "next"})
         epic = _require_int(row["epic"], file_path, f"{path}.epic", min_val=1)
         if epic in seen:
             _fail(file_path, f"{path}.epic", "duplicate stream epic")
         seen.add(epic)
-        _check_common(row, path, ("name", "milestone", *(f for f in ("answers_for",) if f in row)))
+        _check_common(row, path, ("name", "milestone", *(f for f in ("answers_for", "area_name") if f in row)))
+    seen_areas: set[str] = set()
     if "areas" in root:
-        area_req, seen_areas = frozenset({"id", "name", "answers_for", "repository", "ticket"}), set()
+        area_req = frozenset({"id", "name", "answers_for", "repository", "ticket"})
         for index, value in enumerate(_require_list(root["areas"], file_path, "areas")):
             path, row = f"areas[{index}]", _require_dict(value, file_path, f"areas[{index}]")
             _check_keys(row, file_path, path, required=area_req, allowed=area_req | {"owner", "silence_minutes", "resting", "next"})
@@ -189,6 +190,16 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
             _require_str(row["repository"], file_path, f"{path}.repository")
             _require_int(row["ticket"], file_path, f"{path}.ticket", min_val=1)
             _check_common(row, path, ("name", "answers_for"))
+    external_req = frozenset({"id", "name", "lead"})
+    for index, value in enumerate(_require_list(root.get("external_areas", []), file_path, "external_areas")):
+        path = f"external_areas[{index}]"
+        row = _require_dict(value, file_path, path)
+        _check_keys(row, file_path, path, required=external_req, allowed=external_req | {"next"})
+        slug = _require_str(row["id"], file_path, f"{path}.id")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", slug) or slug in seen_areas:
+            _fail(file_path, f"{path}.id", "must be a unique lowercase slug")
+        seen_areas.add(slug)
+        _check_common(row, path, ("name", "lead"))
 
 
 def _validate_advisory_watch(data: Any, file_path: Path) -> None:

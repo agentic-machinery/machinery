@@ -1373,3 +1373,14 @@ def test_task_log_retention_config_refuses_invalid_values_and_floor_weakening(
     assert exc.value.key_path == field
 
 
+
+
+def test_private_owner_override_rejects_duplicate_area_ids(tmp_path: Path) -> None:
+    """A private registration must not overwrite an existing ticket-backed area."""
+    folder = _make_override_dir(tmp_path)
+    name = "coordinator_reporting.yaml"
+    _write_override(folder, name, "external_areas: [{id: example, name: Example, lead: Visitor}]")
+    assert load_config(name, override_dir=folder).data["external_areas"][0]["lead"] == "Visitor"
+    _write_override(folder, name, "external_areas: [{id: routing, name: Example, lead: Visitor}]")
+    with pytest.raises(ConfigOverrideError, match="external_areas"):
+        load_config(name, override_dir=folder)
