@@ -888,6 +888,7 @@ def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
 
 @pytest.mark.parametrize("words, asked, reason", [
     ({"openai": "APPROVED", "google": "APPROVED"}, [], work.FINISHED), ({}, ["review-gemini-1", "review-gpt-1"], work.FINISHED),
+    ({"openai": "APPROVED"}, ["review-gemini-1"], work.FINISHED),
     ({"openai": "APPROVED", "google": "CHANGES_REQUESTED"}, [], "A review on GitHub does not approve this commit")])
 def test_approval_that_somebody_else_ordered_is_not_paid_for_again(site, words, asked, reason):
     """Defect class: a second review of an approved commit, or one next to a standing objection."""

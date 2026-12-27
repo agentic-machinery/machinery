@@ -933,11 +933,12 @@ class Work(runner.Runner):
             (runner._task(self.batch, attempt["task_id"]) or {}).get(verdict_record.KEY) or {}).get("state") == verdict_record.RECORDED}
         # The merge queue reads GitHub, so what somebody else ordered or objected to counts there too.
         comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), proof.SITE, pull["number"])
-        refused = integration_sweep.contributing_ukrainian_chunks(comments, head, login)["refused"]
-        if refused is None:
+        standing = integration_sweep.contributing_ukrainian_chunks(comments, head, login)
+        if (refused := standing["refused"]) is None:
             return []
         if refused in integration_sweep.REJECTED:
             raise NeedsDecision("A review on GitHub does not approve this commit")
+        known |= {f"review-{_FAMILIES[seat]}" for seat in standing.get("approved", ())}
         if lost := [attempt["task_id"] for part, attempt in said.items() if part not in known]:
             raise NeedsDecision(f"{lost[0]} approves the pull request, but its approval is not on GitHub")
         missing = [part for part in (f"review-{_FAMILIES[seat]}" for seat in seats) if part not in known]
