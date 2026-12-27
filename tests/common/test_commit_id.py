@@ -70,8 +70,10 @@ def test_delivery_readers_do_not_reintroduce_local_commit_width_checks():
         for i, line in enumerate(path.read_text().splitlines(), 1):
             if line.startswith("def "):
                 scope = line.split("(", 1)[0].removeprefix("def ")
+            if path.name == "github.py" and line.startswith("_WORKFLOW_SHA ="):
+                continue
             if path.name == "github.py" and scope in {
-                "_workflow_input_schema", "_workflow_input_accepted",
+                "_workflow_input_schema",
                 "_validate_open_pr", "_open_pr_instance_matches_head", "_external_ready",
             }:
                 continue

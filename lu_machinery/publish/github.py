@@ -210,7 +210,9 @@ SCHEMAS = {
 # required flags, booleans and choice options are read from each workflow file.
 # String inputs must have a PATTERNS key. Only the publisher can supply the
 # Pages SHA, and only if the workflow actually requires it.
-_PAGES_COMMIT = {"sha": ("sha", True)}
+# Workflow files and the workspace smoke destination still require case-insensitive SHA-1.
+_WORKFLOW_SHA = re.compile(r"[0-9a-fA-F]{40}")
+_PAGES_COMMIT = {"sha": (_WORKFLOW_SHA, True)}
 _RELEASE_PROOF = "release-proof.yml"
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
 # Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
@@ -308,7 +310,7 @@ def _declared_workflow_input(name: object, spec: object) -> tuple[object, bool] 
             return None
         return (("choice", tuple(options)), required)
     if kind == "string" and name in PATTERNS:
-        return (name, required)
+        return (_WORKFLOW_SHA if name == "sha" else name, required)
     return None
 
 
@@ -368,7 +370,7 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
         }
     if workflow == _WORKSPACE_SMOKE:
         # Destination-owned contract. Do not admit expected_head in product YAML.
-        return {"expected_head": ("sha", True)}
+        return {"expected_head": (_WORKFLOW_SHA, True)}
     from lu_machinery.common.repo_root import ProductRootError
     from lu_machinery.common.repo_root import product_root as resolve_product_root
 
@@ -406,9 +408,6 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
 
 
 def _workflow_input_accepted(kind: object, raw: object) -> bool:
-    # Coverage, Pages and workspace smoke have their own case-insensitive SHA-1 input contract.
-    if kind == "sha":
-        return isinstance(raw, str) and re.fullmatch(r"[0-9a-fA-F]{40}", raw) is not None
     if isinstance(kind, re.Pattern):
         return type(raw) is str and kind.fullmatch(raw) is not None
     if kind == "bool":
