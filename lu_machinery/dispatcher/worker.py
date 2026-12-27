@@ -3226,6 +3226,44 @@ def _read_own_cgroup_memory_stats() -> dict[str, int | None] | None:
     return dispatch_isolation.read_cgroup_memory_stats(cg_dir)
 
 
+_PLACED_RUNAWAY_EXIT = 125
+
+
+class _WorkerRunaway(Exception):
+    def __init__(self, kills: int, tasks: int | None, limit: int):
+        self.kills, self.tasks, self.limit = kills, tasks, limit
+
+    def record_stop(self, record: dict) -> str:
+        record.update(kill_reason="worker_runaway", provider_terminal_failure=False,
+                      worker_runaway=dict(oom_kill_count=self.kills, tasks_current=self.tasks, limit=self.limit))
+        count = self.tasks if self.tasks is not None else "unknown"
+        return (f"worker_runaway: Stopped the worker after {self.kills} out-of-memory kills "
+                f"(limit {self.limit}, processes and threads at stop {count}).")
+
+
+def _runaway_check(baseline: int | None) -> Callable[[], None]:
+    """One baseline and limit per worker, including provider continuations. Only for a dedicated cgroup."""
+    from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
+
+    limit = dispatch_admission.limits_section(os.environ)["worker_oom_kill_limit"]
+    next_read = 0.0
+
+    def check() -> None:
+        nonlocal next_read
+        now = time.monotonic()
+        if now < next_read:
+            return
+        next_read = now + 1
+        group = dispatch_isolation.own_cgroup_path()
+        if group is None:
+            return
+        kills = dispatch_isolation.read_cgroup_memory_stats(group)["oom_kill"]
+        if kills is not None and (delta := kills - (baseline or 0)) >= limit:
+            raise _WorkerRunaway(delta, dispatch_isolation.read_cgroup_current_tasks(group), limit)
+
+    return check
+
+
 def _read_own_cgroup_task_stats() -> dict[str, int | None] | None:
     from lu_machinery.orchestration import dispatch_isolation
 
@@ -3275,6 +3313,8 @@ def _apply_oom_attribution(
         "cap_bytes": cap_bytes,
         "peak_bytes": peak_bytes,
     }
+    if record.get("kill_reason") == "worker_runaway":
+        return status, error
     if provider_failed and status in {"failed", "crashed", "no_deliverable"}:
         record["kill_reason"] = "worker_memory_cap_oom"
         return (
@@ -3511,6 +3551,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         invocation.env.update(LU_TASKS_DIR=str(state_dir),
                               LU_PLACED_LAUNCH=f"{task_id}:{placement.run_hash(task_id, run_nonce)}:{launch_number}")
         stdout_path = run_dir / "stdout"
+        initial = _read_own_cgroup_memory_stats()
+        runaway_check = _runaway_check(initial["oom_kill"] if initial else None)
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
             stdin.write(invocation.stdin or b"")
@@ -3524,7 +3566,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             try:
                 lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
-                                       activity=activity_observer(spec, invocation),
+                                       activity=activity_observer(spec, invocation), checkpoint=runaway_check,
                                        terminal_result=observer(stdout_path) if observer else None,
                                        on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
@@ -3532,6 +3574,9 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 assert child.returncode is not None  # communicate or _end_lingering collected the exit status
                 _mark_provider_ended(record, path)
                 status = 0 if lingered else child.returncode
+                if status == _PLACED_RUNAWAY_EXIT:
+                    # Preserve a provider's own exit code but never accept its last line as our stop report.
+                    err.write(b"\n\n")
                 if start is None and status == 0:
                     try:
                         placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
@@ -3542,6 +3587,12 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                         for blob in run_dir.glob("artifact-*"):
                             blob.unlink(missing_ok=True)
                 return status
+            except _WorkerRunaway as exc:
+                child.terminate()
+                _end_lingering(child, spec)
+                # The peer owns the limit. Send the trip sample through the existing sealed launch.
+                err.write(f"\nworker_runaway {exc.kills} {exc.tasks} {exc.limit}\n".encode("ascii"))
+                return _PLACED_RUNAWAY_EXIT
             except DeadlineExpired:
                 child.terminate()
                 return 124
@@ -4056,6 +4107,17 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     stdout.write_bytes(output)
     code = child.returncode
     assert code is not None
+    if code == _PLACED_RUNAWAY_EXIT:
+        # A provider exit alone is not a watchdog stop. Require the seal to corroborate the kill count.
+        match = re.search(rb"\nworker_runaway ([0-9]{1,20}) (None|[0-9]{1,20}) ([0-9]{1,20})\n\Z", errors)
+        if match:
+            memory = run.read()["launches"][str(n)].get("memory") or {}
+            kills, tasks, limit = match.groups()
+            if 0 < int(limit) <= int(kills) <= (memory.get("oom_kill") or 0):
+                stop = _WorkerRunaway(int(kills), None if tasks == b"None" else int(tasks), int(limit))
+                stderr.write_bytes(match[0])
+                run.abandon("failed", stop.record_stop(record))
+                return
     # Keep the original stream for the provider parser. Only a bounded, redacted diagnostic leaves
     # staging on a failed launch, even when the provider never opened stdout.
     error_text = errors.decode(errors="replace")
@@ -4667,6 +4729,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             _supervise_placed_provider(placed_run, spec, record, path, stdout_path, stderr_path, hard_timeout, schema,
                                        lambda: cancel_requested or _client_cancel_marked())
             return
+        runaway_check = _runaway_check(initial_oom_kill) if record.get("launch_mode") == "scope" else None
         provider = providers.load(spec.agent)
         if spec.mode == "workspace-write":
             try:
@@ -4878,6 +4941,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     # A running author's commits are reviewable only once its record attests the model (#12014).
                     nonlocal resolved_model
                     checkpoint()
+                    if runaway_check is not None:
+                        runaway_check()
                     report_output(last_output_at)
                     if observe_model is None or source is None:
                         return
@@ -5111,6 +5176,12 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 else:
                     status, error = "failed", refusal
                 record["provider_terminal_failure"] = False
+    except _WorkerRunaway as exc:
+        status, error = "failed", exc.record_stop(record)
+        # A detached command can outlive its provider. Sweep the scope before any Git or network work.
+        terminate(grace_s=0)
+        returncode = child.returncode if child is not None else None
+        _end_own_scope(record)
     except _Cancelled:
         if _check_scope_runtime_timeout():
             status, error = "timeout", "scope RuntimeMaxSec exceeded"
@@ -5288,7 +5359,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     if transport_warning and record["status"] == "done":
                         record["transport_warning"] = transport_warning
                     if ((children := record.get("orphaned_child_tasks")) and record["status"] != "done"
-                            and record.get("kill_reason") != "scope_runtime_max_timeout"
+                            and record.get("kill_reason") not in {"scope_runtime_max_timeout", "worker_runaway"}
                             and not str(record.get("error") or "").startswith("orchestrator_orphaned_children:")):
                         record["error"] = f"orphaned_child_tasks: {', '.join(children)}; {record['error']}"
                     if schema_rejection is not None and record["status"] == "failed" and record["error"] == error:
