@@ -1168,6 +1168,43 @@ def test_untrusted_omissions_cannot_supply_alert_text_or_hide_an_empty_manifest(
     assert "private-name" not in json.dumps(outcome)
 
 
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_retry_after_install_keeps_peer_and_alerts_for_damaged_handoff(
+    world: World, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    """A nonempty directory left before the receipt was recorded need not contain the verified handoff."""
+    from lu_machinery.dispatcher import change_audit, worker
+
+    world.provider.files.update({pl.ARTIFACT_MANIFEST: _manifest("notes", "nested/handoff.md"),
+                                 "artifact-0": b"proof", "artifact-1": b"proof"})
+    assert world.run.start(1, "inputs") is not None
+    assert world.run.cancel("client-1") == "cancel_marked"
+    collect = world.run._collect
+
+    def interrupt_after_install(*args):
+        assert collect(*args)["state"] == "promoted"
+        raise Killed
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(world.run, "_collect", interrupt_after_install)
+        with pytest.raises(Killed):
+            world.run.collect_artifacts()
+    assert "artifacts" not in world.record()
+    installed = world.state / f"{TASK}.artifacts" / f"placed-{NONCE}"
+    handoff = installed / "nested/handoff.md"
+    if damage == "missing":
+        handoff.unlink()
+    else:
+        handoff.write_bytes(b"wrong")  # same size
+
+    notices = []
+    monkeypatch.setattr(change_audit, "_alert", lambda key, message: notices.append(message))
+    assert worker._collect_placed_artifacts(world.run) is False
+    outcome = world.record()["artifacts"]
+    assert outcome["state"] == "kept" and (installed / "notes").read_bytes() == b"proof"
+    assert len(notices) == 1 and TASK in notices[0] and outcome["error"] in notices[0]
+
+
 def test_an_unsent_alert_keeps_the_run_charged_until_it_is_sent(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#3362): the server sets a failed copy aside and nobody ever hears of it."""
     from lu_machinery.dispatcher import change_audit, worker
