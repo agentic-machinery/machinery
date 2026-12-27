@@ -40,6 +40,14 @@ def write(path, data):
     path.write_text(json.dumps(data))
 
 
+def add_version(root, page, path):
+    digest = sha(json.dumps([page, {path: hashlib.sha256((root / path).read_bytes()).hexdigest()}], separators=(",", ":")))
+    write(root / f"site/page-versions/{page}/index.json", {
+        "schema": "page-versions.v1", "page": page, "kept": [],
+        "selected": {"date": "2026-12-25", "version": "1.0", "sha256": digest, "change": "First release."},
+    })
+
+
 @pytest.fixture
 def site(tmp_path, monkeypatch):
     monkeypatch.setattr(proof, "batch_state_dir", lambda: tmp_path)
@@ -106,6 +114,11 @@ def site(tmp_path, monkeypatch):
     write(tmp_path / RECORD, record)
     monkeypatch.setattr(proof, "local_changes", lambda *_: [])
     monkeypatch.setattr(proof, "github", lambda *_: api.get)
+    write(tmp_path / PATH, {"title": "Lesson"})
+    add_version(tmp_path, PAGE, PATH)
+    tree_api(api, PATH)
+    for path in (PATH, f"site/page-versions/{PAGE}/index.json"):
+        api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode((tmp_path / path).read_bytes()).decode()}
     return tmp_path, record, api
 
 
@@ -411,15 +424,20 @@ def test_truncated_github_difference_cannot_hide_a_late_page_change(tmp_path, mo
         ).strip()
 
     git("init", "-q")
-    git("commit", "-qm", "base", "--allow-empty")
+    index = "site/page-versions/bio/story/index.json"
+    write(tmp_path / index, {})
+    git("add", index)
+    git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
     write(tmp_path / PATH, {})
     git("add", PATH)
+    (tmp_path / index).unlink()
+    git("add", "-u")
     git("commit", "-qm", "page")
     head = git("rev-parse", "HEAD")
     (tmp_path / PATH).unlink()
     files = [{"filename": f"code/{n}", "status": "modified"} for n in range(300)]
-    assert proof.comparison(lambda _: {"status": "ahead", "files": files}, base, head) == [PAGE]
+    assert proof.comparison(lambda _: {"status": "ahead", "files": files}, base, head) == [PAGE, "bio/story"]
 
 
 def test_a2_teacher_answers_cannot_replace_the_final_head_ukrainian_review(site, capsys):
@@ -501,6 +519,7 @@ def life(site):
         *(dict(since, id=sid) for sid in ("teacher_read", "teacher_reread", "final_read")),
         dict(since, id="source_check", proof={"min_checkers": 2, "one_checker_until": "2026-12-24T16:00:00Z"})]})
     write(root / LIFE, {"published": True, "whats_new": {"published": "2026-12-25T12:00:00Z"}})
+    add_version(root, PERSON, LIFE)
     old, new = ["00000001", "00000002"], ["00000003"]
     checks = []
 
@@ -765,6 +784,7 @@ def test_second_reading_cannot_be_claimed_when_only_one_took_place(life, capsys)
     """Defect class: the record of an older page names a time for a second reading that has no answer."""
     root, record, _, *_, prove = life
     write(root / LIFE, {"published": True, "whats_new": {"published": "2026-12-24T12:00:00Z"}})
+    add_version(root, PERSON, LIFE)
     record.update(task=["last"], response=record["response"].splitlines()[1], must=[], must_count=0)
     del record["before_fingerprint"]
     record["response_sha256"] = sha(record["response"])
@@ -779,6 +799,7 @@ def test_one_repeated_reading_opens_a_page_from_before_the_records(life, capsys,
     """Defect class: an unprovable old reading in the record keeps a corrected page closed for ever."""
     root, record, *_, compare, check, prove = life
     write(root / LIFE, {"published": True, "whats_new": {"published": published}})
+    add_version(root, PERSON, LIFE)
     for name in ("source-neon", "source-sol", "source-repair", "first"):
         (root / f"tasks/{name}.json").unlink()
     record.update(task=["last"], response=record["response"].splitlines()[1], must=[], must_count=0)
@@ -1020,3 +1041,154 @@ def test_publisher_records_actual_step_outcome_including_a_later_refusal_for_mon
     assert report["steps"]["final_read"] == ("missing" if refused else "proved")
     assert report["verdict"] == ("missing" if refused else "proved")
     assert "response" not in repr(report) and "nonce-" not in repr(report)
+
+
+def test_checked_readings_cannot_publish_without_a_current_version(site, capsys):
+    """A missing index or an added recording must invalidate even an otherwise proved lesson."""
+    root, _, _ = site
+    index = root / f"site/page-versions/{PAGE}/index.json"
+    if index.exists():
+        index.unlink()
+    assert proof.main(["--page", PAGE]) == 1
+    assert "version  missing" in capsys.readouterr().out
+    write(root / PATH, {"title": "Lesson"})
+    add_version(root, PAGE, PATH)
+    assert proof.main(["--page", PAGE]) == 0
+    write(root / f"site/public/audio/{PAGE}/new.mp3", "new recording")
+    assert proof.main(["--page", PAGE]) == 1
+    assert "version  missing" in capsys.readouterr().out
+
+
+def test_removed_version_alone_cannot_bypass_publication(site):
+    """The publisher must inspect a page even when only its version file disappears."""
+    _, _, api = site
+    del api[f"contents/site/page-versions/{PAGE}/index.json?ref={HEAD}"]
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
+        "status": "ahead", "files": [{"filename": f"site/page-versions/{PAGE}/index.json", "status": "removed"}]}
+    assert PAGE in (proof.publication(None, None, None) or "")
+
+
+def test_index_only_does_not_make_an_unchanged_public_story_owe_new_readings(site, publish):
+    """Metadata for a 0.9 story should need a valid edition, while changed text still owes all readings."""
+    _, _, api = site
+    index = f"site/page-versions/{PERSON}/index.json"
+    story = '{"published":true}'
+    digest = sha(json.dumps([PERSON, {LIFE: sha(story)}], separators=(",", ":")))
+    edition = dict(version="0.9", date="2026-12-25", sha256=digest, change="First number.")
+    record = dict(schema="page-versions.v1", page=PERSON, kept=[], selected=edition)
+    tree_api(api, LIFE)
+    texts = {LIFE: story, index: json.dumps(record)}
+    assert publish(texts, [index]) is None
+    assert "teacher_read" in publish(texts, [index, LIFE])
+    edition["sha256"] = "0" * 64
+    assert "version" in publish({index: json.dumps(record)}, [index])
+
+
+def test_remote_version_uses_only_the_page_tree_when_the_full_repository_is_truncated(site):
+    """A complete page tree still proves its edition in a repository with a truncated recursive listing."""
+    _, _, api = site
+    api[f"git/trees/{HEAD}?recursive=1"] = {"truncated": True, "tree": []}
+    tree_api(api, PATH)
+    assert proof.version(PAGE, proof.contents(api.get, HEAD), api.get, HEAD).code == 0
+
+
+def tree_api(api, path):
+    ref = HEAD
+    parts = path.split("/")
+    for part in parts[:-1]:
+        child = sha(f"{ref}/{part}")[:40]
+        api[f"git/trees/{ref}"] = {"truncated": False, "tree": [{"path": part, "sha": child, "type": "tree"}]}
+        ref = child
+    api[f"git/trees/{ref}?recursive=1"] = {
+        "truncated": False, "tree": [{"path": parts[-1], "type": "blob", "mode": "100644"}]}
+
+
+def test_page_runner_does_not_schedule_readers_for_a_version_number_alone():
+    """Only callers checking the edition need to see a change confined to the version index."""
+    files = [{"filename": f"site/page-versions/{PAGE}/index.json", "status": "modified"}]
+    metadata = set()
+    assert proof.changed(files) == []
+    assert proof.changed(files, metadata) == [PAGE] and metadata == {PAGE}
+
+
+def test_removed_recording_invalidates_the_page_even_when_the_index_also_changes(tmp_path, monkeypatch):
+    """Both the GitHub diff and its local fallback must include deleted inputs of an existing page."""
+    audio = "site/public/audio/a1/lesson-05/word.wav"
+    metadata = set()
+    files = [{"filename": audio, "status": "removed"},
+             {"filename": f"site/page-versions/{PAGE}/index.json", "status": "modified"}]
+    assert proof.changed(files, metadata) == [PAGE] and not metadata
+    monkeypatch.setattr(proof, "product_root", lambda: tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"D\0{audio}\0".encode())
+    assert audio in proof.local_changes(BASE, HEAD)
+
+
+def test_deleting_a_page_with_its_index_leaves_no_page_to_publish(site):
+    """A removed page must not block publication, even when its recordings and reading record also disappear."""
+    _, _, api = site
+    index = f"site/page-versions/{PAGE}/index.json"
+    files = [PATH, index, "site/public/audio/a1/lesson-05/word.wav", RECORD]
+    for path in files:
+        api.pop(f"contents/{path}?ref={HEAD}", None)
+    changes = [dict(filename=path, status="removed") for path in files]
+    api["pulls/42"]["changed_files"] = len(files)
+    api["pulls/42/files?per_page=100&page=1"] = changes
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
+    assert proof.publication(None, None, None) is None
+    assert proof.main(["--pr", "42"]) == 0
+
+
+@pytest.mark.parametrize("course", [True, False])
+def test_removing_a_story_cannot_hide_a_surviving_course_or_block_a_retired_unversioned_story(site, course):
+    """Routes can have two sources. Removing the numbered one must still check a surviving course page."""
+    api = site[2]
+    changes = [dict(filename=LIFE, status="removed")]
+    if course:
+        path = f"site/src/content/docs/{PERSON}.mdx"
+        changes += [dict(filename=f"site/page-versions/{PERSON}/index.json", status="removed"),
+                    dict(filename=path, status="added")]
+        api[f"contents/{path}?ref={HEAD}"] = {"content": base64.b64encode(b"Course").decode()}
+    api["pulls/42"]["changed_files"] = len(changes)
+    api["pulls/42/files?per_page=100&page=1"] = changes
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
+    assert bool(proof.publication(None, None, None)) == course
+    assert proof.main(["--pr", "42"]) == int(course)
+
+
+@pytest.mark.parametrize(("case", "refused"), [
+    ("damaged", True), ("removed", True), ("release", True), ("baseline", False), ("retired", False),
+    ("with note", True), ("with receipt", True),
+])
+def test_enqueue_and_pr_agree_on_unproved_editions_and_retired_pages(site, case, refused, monkeypatch):
+    """Enqueue must not skip index-only edits, demand fresh readings for 0.9 or block a retired route."""
+    from lu_machinery.ops import page_conditions
+
+    root, _, api = site
+    index = f"site/page-versions/{PAGE}/index.json"
+    files = [{"filename": index, "status": "modified"}]
+    key = f"contents/{index}?ref={HEAD}"
+    if case in {"damaged", "with note"}:
+        api[key] = {"content": base64.b64encode(b"{").decode()}
+        if case == "with note":
+            files.append({"filename": f"plans/teacher-reads/live-checks/{PAGE}.json", "status": "added"})
+    elif case in {"removed", "retired"}:
+        files[0]["status"] = "removed"
+        del api[key]
+        if case == "retired":
+            files.append({"filename": PATH, "status": "removed"})
+            del api[f"contents/{PATH}?ref={HEAD}"]
+    elif case in {"baseline", "with receipt"}:
+        data = json.loads((root / index).read_bytes())
+        data["selected"]["version"] = "0.9"
+        api[key] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+        if case == "with receipt":
+            files.append({"filename": SOUND, "status": "modified"})
+    api["pulls/42"]["changed_files"] = len(files)
+    api["pulls/42/files?per_page=100&page=1"] = files
+    monkeypatch.setattr(page_conditions, "_conditions", lambda *_: [])
+    assert proof.main(["--pr", "42"]) == int(refused)
+    result = page_conditions.check(42, HEAD, (files, [], "seat"), None, None, {})
+    assert bool(result) == refused, result

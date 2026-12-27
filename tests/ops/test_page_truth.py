@@ -104,10 +104,6 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         "#14750: page_life._evaluate_source_check does not verify data['page'] matches page",
         ("disagreement — page_proof refused source_check",),
     ),
-    "broken-11-other-page-version-index": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
     "broken-13-other-page-owner-read": (
         "#14750: page_proof.owner_read does not check rec['page'] and overrides page_life into release.ready",
         (
@@ -148,10 +144,6 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking task start/finish ordering",
         ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
     ),
-    "broken-28-impossible-time-feb-31-version-date": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
     "broken-29-impossible-time-claimed-outside-run-window": (
         "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking recorded_at against task window",
         ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
@@ -160,33 +152,9 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         "#14750: page_life._evaluate_teacher_read marks teacher_read done on empty response string before publication verdict",
         ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
     ),
-    "broken-33-wrong-version-integer": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
-    "broken-34-wrong-version-invalid-number": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
-    "broken-35-wrong-version-semver-three-part": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
-    "broken-36-wrong-version-short-sha256": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
-    "broken-40-v1-0-untracked-dirty-index": (
-        "#14750: page_proof.prove does not refuse an untracked dirty version index",
-        ("page_proof accepted a broken page (expected refusal at publication)",),
-    ),
     "broken-41-hidden-brought-back-old-source-check": (
         "#14750: page_life marks unproved source-check done before publication verdict runs",
         ("disagreement — page_proof refused source_check",),
-    ),
-    "broken-44-damaged-version-index-truncated": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
     ),
     "broken-46-damaged-source-check-malformed-faults": (
         "#14750: page_proof.source_check ignores malformed faults and overrides page_life",
@@ -197,19 +165,15 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "broken-48-unknown-field-version-index": (
-        "#14750: page_life._page_versions and page_proof accept unknown top-level index fields",
+        "#14750: page_life._page_versions accepts unknown top-level index fields",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
     ),
     "broken-49-unknown-field-version-entry": (
-        "#14750: page_life._page_versions and page_proof accept unknown edition fields",
+        "#14750: page_life._page_versions accepts unknown edition fields",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
@@ -223,10 +187,8 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "broken-51-future-record-version-date": (
-        "#14750: page_life._page_versions and page_proof accept future version dates",
+        "#14750: page_life._page_versions accepts future version dates",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
@@ -243,10 +205,8 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         ("disagreement — page_proof refused source_check",),
     ),
     "broken-56-two-faults-future-date-and-unknown-field": (
-        "#14750: page_life._page_versions and page_proof accept future date + unknown field",
+        "#14750: page_life._page_versions accepts future date + unknown field",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
@@ -258,14 +218,6 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
             "page_life accepted a broken page-versions.v1 index",
         ),
     ),
-    "broken-58-switch-back-invalid-kept-state": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
-    "broken-59-switch-back-never-public-future-schema": (
-        "#14750: page_proof.prove does not validate site/page-versions index",
-        ("page_proof accepted a broken page (expected refusal at versions)",),
-    ),
     "broken-60-open-source-check-fault": (
         "#14750: page_proof.source_check accepts unsettled open faults and overrides page_life",
         (
@@ -275,37 +227,21 @@ KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "broken-61-stale-version-digest-after-page-edit": (
-        "#14750: page_life._page_versions and page_proof do not recompute page input sha256",
+        "#14750: page_life._page_versions does not recompute page input sha256",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
     ),
     "broken-62-duplicate-field-version-index": (
-        "#14750: page_life._page_versions and page_proof accept duplicate JSON keys",
+        "#14750: page_life._page_versions accepts duplicate JSON keys",
         (
-            "page_proof accepted a broken page (expected refusal at versions)",
-            "page_life marked a broken page release-ready",
             "versions accepted a broken page-versions.v1 index",
             "page_life accepted a broken page-versions.v1 index",
         ),
     ),
 }
 
-# Defects present today in learn-ukrainian's scripts/review/page_versions.py (first PR of cto-pageversions2),
-# which hardcodes version == "0.9" and kept == [] until release calculation & kept editions land (#14750).
-KNOWN_PRODUCT_PAGE_VERSIONS_FAILURES: dict[str, str] = {
-    "good-a1-release-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-bio-release-1-0-with-live-check": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-bio-release-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-hist-release-1-0-with-live-check": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-hist-release-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 releases (hardcodes version == '0.9')",
-    "good-bio-correction-1-1": "#14750: scripts/review/page_versions.py refuses 1.1 and kept editions",
-    "good-hist-new-text-2-0": "#14750: scripts/review/page_versions.py refuses 2.0 and kept editions",
-    "good-bio-rollback-to-formerly-public-1-0": "#14750: scripts/review/page_versions.py refuses 1.0 rollback and kept editions",
-}
 
 _OLD_FP = "a" * 64
 _NEW_FP = "b" * 64
@@ -1708,7 +1644,7 @@ def test_broken_page_truth(
     _assert_truth_errors(case["id"], wrong, KNOWN_MACHINERY_FAILURES)
 
 
-@pytest.mark.parametrize("case", [_param(c, KNOWN_PRODUCT_PAGE_VERSIONS_FAILURES) for c in _GOOD_DATA["cases"]])
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _GOOD_DATA["cases"]])
 def test_product_page_versions_good_cases(case: dict[str, Any], tmp_path: Path) -> None:
     """Reject false-positive refusals by scripts/review/page_versions.py on valid 0.9/1.0/1.1/2.0/rollback pages."""
     product = _has_product_page_versions()
