@@ -69,8 +69,9 @@ to validate it again.
 ## What a tick does
 
 The watch walks the list in coordinator order. It passes over expired, changed, blocked or
-oversized jobs. For each job it tries compatible accounts in pace order, giving priority to
-windows in their last day, earliest reset first. Dispatch checks the open issue and dependencies
+oversized jobs. For each job it tries compatible accounts in the order of
+[the account rule](claude-account-routing.md#reading-the-routing-view): earliest reset first, but an
+account that is `too_fast` comes after a sibling that can take the job. Dispatch checks the open issue and dependencies
 again with `--worklist-start`. It chooses the server, honors earlier admission tickets and applies
 the load limit. With `--no-queue`, a refusal leaves the job on this list alone. A proven refusal
 leaves room for later jobs on the same tick.

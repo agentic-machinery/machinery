@@ -127,7 +127,8 @@ directory, or the reverse).
 ## Choosing the account
 
 `dispatch --agent agy --agy-account a|b`, optionally with `--account-reason`. An unpinned
-Gemini dispatch on a two-account fleet takes the account furthest behind pace
+Gemini dispatch on a two-account fleet takes the account that
+[the account rule](claude-account-routing.md#reading-the-routing-view) names
 (`dispatcher/pool_pace.py`, pools `agy:gemini` and `agy:gemini:b` in
 `config/pool_pace.yaml`), else a. An unpinned Claude or GPT dispatch keeps a
 (`agy_claude_gpt_keeps_default`). An unpinned Gemini review takes the same paced choice;

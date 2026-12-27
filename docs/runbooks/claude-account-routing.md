@@ -113,11 +113,24 @@ Use account a up before its reset and close account b:
   advised runs are in the cycle).
 - `preferred_claude_account`: the account an unpinned Claude dispatch takes now
   (`dispatcher.pool_pace.choose` on the served pools), or null.
-- `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
-  behind its target. An account in the last 24 hours before its reset with more than 5% left
-  goes before that, earliest reset first, under the same reason. `default_ahead_of_line` names an account whose
-  burn is not measured yet, for example just after its reset, because it is on its even line and the default
-  account is ahead of its own. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
+- `preferred_claude_account_reason`: why. The account that resets first is used first. An account that is
+  `too_fast` gives up that place to a sibling measured `ok` or `too_slow` that can take the work now.
+  The reason names the first rule, in this order, that separates the chosen account from the next best:
+
+  | Reason | The chosen account won because |
+  | --- | --- |
+  | `sibling_kept_for_reviews` | the other one is kept for reviews |
+  | `default_ahead_of_line`, `sibling_ahead_of_line` | the default account, or another one, is ahead of its even line and new work would wait there |
+  | `sibling_too_fast` | the other one would run out before its reset |
+  | `full_speed_window` | it is in its last 24 hours, or 36 with a sibling to fall back on, with more than 5% left, and resets first among those |
+  | `sibling_at_target` | the other one has 5% or less left |
+  | `earliest_reset` | it resets first |
+  | `largest_deficit` | the resets are equal and it is furthest behind its target |
+  | `most_room` | that is equal too and it has more left |
+  | `default_account`, `first_label` | everything is equal: the default account, else the first label |
+  | `only_eligible` | no other account could take the work |
+
+  `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
   dispatcher keeps its default account, and no account is named. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.

@@ -1049,7 +1049,7 @@ def tick(
             report["pools"][pool] = {**fc, "action": "observe", "reason": "no_eligible_standby_job"}
 
         # Rank accounts only *within* an entry. Use the same signed pace and reset tie-breaks as dispatch.
-        def rank(pool: str) -> tuple:
+        def rank(pool: str, behind: set[str]) -> tuple:
             fc = report["pools"][pool]
             return pool_pace.rank_key(
                 fc["final_day"],
@@ -1057,6 +1057,7 @@ def tick(
                 _moment(fc["window_resets_at"]),
                 fc["remaining_pct"],
                 reserved=pool_pace.is_review_reserved(pool, pools_map[pool]),
+                too_fast=pool in behind,
             )
 
         # A refusal ends with its allowance window, or when the entry leaves the list.
@@ -1077,9 +1078,11 @@ def tick(
             paths, _ = scope.with_generated_outputs(item.get("owned_paths", ()), item["repo"])
             if item["item_id"] in refused or _conflicts(item, paths, holds):
                 continue
-            for pool in sorted(eligible, key=rank):
-                if not pool_matches_item(pool, item) or f"{pool}:{_entry_key(raw)}" in refusals:
-                    continue
+            pools = [pool for pool in eligible
+                     if pool_matches_item(pool, item) and f"{pool}:{_entry_key(raw)}" not in refusals]
+            behind = pool_pace.giving_way({
+                pool: (verdicts[pool]["verdict"], report["pools"][pool]["remaining_pct"]) for pool in pools})
+            for pool in sorted(pools, key=lambda name: rank(name, behind)):
                 fc = report["pools"][pool]
                 elapsed = time.monotonic() - began
                 at = now + dt.timedelta(seconds=elapsed)

@@ -196,8 +196,8 @@ def test_ineligible_pool_is_never_chosen_for_its_deficit():
 
 @pytest.mark.parametrize(("b_row", "refused", "age_s", "expected"), [
     pytest.param({}, False, 0, ("b-sub", "pace", "largest_deficit"), id="eligible"),
-    pytest.param({"status": "near_cap"}, False, 0, ("sub", "pace", "largest_deficit"), id="near-cap"),
-    pytest.param({}, True, 0, ("sub", "pace", "largest_deficit"), id="refused"),
+    pytest.param({"status": "near_cap"}, False, 0, ("sub", "pace", "only_eligible"), id="near-cap"),
+    pytest.param({}, True, 0, ("sub", "pace", "only_eligible"), id="refused"),
     pytest.param({"status": "unknown", "pace_deficit_pct_per_hour": None}, False, 0,
                  ("sub", "default", "pace_unknown:b-sub"), id="unknown-pace"),
     pytest.param({}, False, 901, ("sub", "default", "budget_stale"), id="stale-snapshot"),

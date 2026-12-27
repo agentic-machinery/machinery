@@ -289,6 +289,54 @@ def test_choose_prefers_earliest_reset_unless_reserved_for_reviews() -> None:
     assert fallback["chosen"] == "b"
 
 
+_DEC27 = datetime(2026, 12, 27, 9, 17, tzinfo=UTC)
+
+
+def _dec27_row(account: str, used: float, burn: float | None, hours: float, **fields: Any) -> dict[str, Any]:
+    """An open account that resets in ``hours``; its deficit follows from what is left and the measured burn."""
+    required = (100.0 - used) / hours
+    return {
+        "route": {"agent": "claude", "account": account}, "status": "cool", "target_model": "fixed_anchor",
+        "used_pct": used, "weekly_resets_at": _iso(_DEC27 + timedelta(hours=hours)),
+        "required_burn_pct_per_hour": required, "burn_pct_per_hour": burn, "burn_3h_pct_per_hour": burn,
+        "pace_deficit_pct_per_hour": 0.1 if burn is None else required - burn, **fields,
+    }
+
+
+# From the record of 27 December 2026: both deficits, both verdicts, the 18 % and which one resets first. The use and
+# the hours are chosen to give exactly those.
+_TOO_FAST = _dec27_row("a", 70.0, 30.0 / 15.0 + 0.236, 15.0)  # deficit -0.236, resets first
+_WOULD_EXPIRE = _dec27_row("b", 60.0, 40.0 / 20.7 - 0.869, 20.7)  # deficit +0.869, 18 % would expire
+
+
+@pytest.mark.parametrize(("a", "b", "verdicts", "chosen", "reason"), [
+    pytest.param(_TOO_FAST, _WOULD_EXPIRE, ("too_fast", "too_slow"), "b", "sibling_too_fast", id="recorded-27-december"),
+    pytest.param(_TOO_FAST, _dec27_row("b", 60.0, 40.0 / 80.0, 80.0), ("too_fast", "ok"), "b", "sibling_too_fast",
+                 id="sibling-on-pace-outside-its-window"),
+    pytest.param(_TOO_FAST, _dec27_row("b", 60.0, 3.0, 20.7), ("too_fast", "too_fast"), "a", "full_speed_window",
+                 id="all-too-fast"),
+    pytest.param(_dec27_row("a", 70.0, 1.0, 15.0), _WOULD_EXPIRE, ("too_slow", "too_slow"), "a", "full_speed_window",
+                 id="none-too-fast"),
+    pytest.param(_TOO_FAST, _dec27_row("b", 60.0, None, 20.7), ("too_fast", "unknown"), "a", "full_speed_window",
+                 id="sibling-unknown"),
+    pytest.param(_TOO_FAST, _dec27_row("b", 96.0, 0.2, 20.7), ("too_fast", "ok"), "a", "full_speed_window",
+                 id="sibling-at-its-last-share"),
+    pytest.param(_TOO_FAST, {**_WOULD_EXPIRE, "reserved_for_reviews": True}, ("too_fast", "too_slow"), "a",
+                 "sibling_kept_for_reviews", id="sibling-kept-for-reviews"),
+])
+def test_an_account_that_is_too_fast_gives_way_to_a_sibling_that_can_relieve_it(
+    a: dict[str, Any], b: dict[str, Any], verdicts: tuple[str, str], chosen: str, reason: str,
+) -> None:
+    """Defect class (#3584): new work goes to the account that resets first although it will run out before that,
+    while its sibling lets allowance expire; or the record names a rule that did not decide."""
+    budget = state_router._public_routing_budget({"generated_at": _iso(_DEC27), "pools": {"claude:a": a, "claude:b": b}})
+    record = pool_pace.choose("claude", "a", budget, lambda _label: None, now=_DEC27)
+    assert tuple(record["candidates"][label]["verdict"] for label in ("a", "b")) == verdicts
+    assert (record["chosen"], record["source"], record["reason"]) == (chosen, "pace", reason)
+    served = state_router._public_routing_budget({**budget, "preferred_claude_account_reason": record["reason"]})
+    assert served["preferred_claude_account_reason"] == reason  # Monitor withholds a reason it does not know
+
+
 def test_account_verdict_handles_unknown_stale_and_missing_burn() -> None:
     """Defect class (#3584): stale or missing readings fabricate a concrete verdict instead of unknown."""
     now = _DEC25_1739

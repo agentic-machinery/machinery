@@ -851,7 +851,7 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
     args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-6", "--prompt", "x"])
     record = cli.choose_account(args, "claude")
 
-    assert (record["chosen"], record["source"], record["reason"], args.claude_account) == ("b", "pace", "largest_deficit", "b")
+    assert (record["chosen"], record["source"], record["reason"], args.claude_account) == ("b", "pace", "default_ahead_of_line", "b")
     deficits = {label: candidate["deficit_pct_per_hour"] for label, candidate in record["candidates"].items()}
     assert deficits["a"] < 0 < deficits["b"]
     assert budget["pools"]["claude:b"]["extra_workers"] >= 1 and budget["pools"]["claude:a"]["extra_workers"] == 0
