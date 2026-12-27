@@ -12,10 +12,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.opsec.prepublish import PublishBlocked, normalize_repository
 
 MARKER = re.compile(r"<!-- ci-recovery-evidence\s+(\{.*?\})\s*-->", re.S)
-SHA = re.compile(r"[0-9a-f]{40}\Z")
+SHA = COMMIT_ID
 RECOVERY_ACTIONS = frozenset({"run-rerun", "re-enqueue"})
 CANCELLED_MERGE_GROUP_RECOVERY_MODE = "cancelled_merge_group_no_artifact"
 INCOHERENT_CHECK_RECOVERY_MODE = "incoherent_check_row_full_rerun"

@@ -3803,7 +3803,7 @@ def test_finding_outcome_ledger_keeps_one_label_per_finding_and_skips_damaged_li
                                  finding_id="F1", head=_HEAD_A, started_at=_START_A, reviewer_model=bad_model,
                                  label="fixed", recorded_at=_at(1))
     for bad_head, bad_start in (
-        (None, _START_A), ("not-a-sha", _START_A), ("a" * 64, _START_A), ("A" * 40, _START_A),
+        (None, _START_A), ("not-a-sha", _START_A), ("a" * 63, _START_A), ("A" * 40, _START_A),
         (_HEAD_A, None), (_HEAD_A, "not-a-time"),
     ):
         with pytest.raises(ValueError, match="wrong shape"):
@@ -3836,12 +3836,12 @@ def test_finding_outcome_ledger_keeps_one_label_per_finding_and_skips_damaged_li
         rows.record_finding_outcomes(batch_state, [legacy])
     extra = {**first, "note": "free text"}
     half_bound = {k: v for k, v in first.items() if k != "started_at"}
-    # A 64-hex head is refused on raw write as well as on read (only 40-hex Git commit SHAs are valid).
-    sha256_head = {**first, "finding_id": "F8", "head": "a" * 64}
+    # A partial SHA-256 head must be refused on both raw write and read.
+    partial_head = {**first, "finding_id": "F8", "head": "a" * 63}
     with pytest.raises(ValueError, match="wrong shape"):
-        rows.record_finding_outcomes(batch_state, [sha256_head])
-    # Unhashable values, half-bound run keys, 64-hex heads, invalid reviewer_model, and wrong types are damaged lines.
-    damaged = [extra, half_bound, sha256_head, {**first, "label": ["fixed"]}, {**first, "kind": {"label": 1}},
+        rows.record_finding_outcomes(batch_state, [partial_head])
+    # Unhashable values, half-bound run keys, partial heads, invalid reviewer_model, and wrong types are damaged lines.
+    damaged = [extra, half_bound, partial_head, {**first, "label": ["fixed"]}, {**first, "kind": {"label": 1}},
                {**first, "pr": "1"}, {**first, "reviewer_model": "unknown"},
                {**first, "reviewer_model": ["claude-opus-5-5"]}]
     # A repeated member name: the decoder would keep "wrong" and hide "fixed".
@@ -3871,6 +3871,9 @@ def test_finding_outcome_ledger_keeps_one_label_per_finding_and_skips_damaged_li
                   head=_HEAD_B, started_at=_at(0.5), recorded_at=_at(0.25)) == 1
     labels_after, _, _ = rows.read_finding_outcomes(batch_state)
     assert ("o1-review", machinery, 1, "F9", _HEAD_B, rows.timestamp(_at(0.5))) in labels_after
+    # Losing a full SHA-256 head on either write or read drops a recorded review finding.
+    assert rows.record_finding_outcomes(batch_state, [{**first, "finding_id": "F8", "head": "a" * 64}]) == 1
+    assert ("o1-review", machinery, 1, "F8", "a" * 64, t_start) in rows.read_finding_outcomes(batch_state)[0]
 
 
 def test_author_results_split_by_risk_tier(tmp_path):

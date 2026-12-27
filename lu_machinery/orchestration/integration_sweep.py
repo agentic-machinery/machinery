@@ -57,6 +57,7 @@ from typing import Any
 from lu_machinery.ci.advisory_checks import is_advisory, load_advisory_checks
 from lu_machinery.ci.deploy_paths import DeployPathsError, load_deploy_paths
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.common.github_client import GitHubRateLimited, timer
 from lu_machinery.common.repo_root import MachineryConfigError, ProductRootError, product_root
 from lu_machinery.github_check_rollup import group_collapsed_by_name
@@ -83,7 +84,7 @@ _MACHINERY = _PACKAGE.partition(".")[0]
 _MODULE = f"{_PACKAGE}.{Path(__file__).stem}"
 
 Runner = Callable[[list[str]], str]
-SHA = re.compile(r"[0-9a-f]{40}\Z")
+SHA = COMMIT_ID
 # Dispatch identities are basenames, never task-store locators such as archive/task.
 REVIEW_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 # Item ids on a coverage marker. One token, no spaces; the recorder uses ITEM_ID_RE.
@@ -99,19 +100,19 @@ _REVIEW_PAIRS = "|".join(sorted(re.escape("_".join(sorted(pair))) for pair in MI
 _EFFORT_PATTERN = rf"unknown|{VARIANT_SUFFIX.pattern}"
 # Applied with fullmatch to one trailer line: literal-keyed optional tokens, anchored at \Z, no nested quantifier.
 MARKER = re.compile(  # nosemgrep: python.lang.security.audit.regex_dos
-    r"<!-- cf-verdict v1 sha=(?P<sha>[0-9a-f]{40}) task=(?P<task>[^\s]+) "
+    rf"<!-- cf-verdict v1 sha=(?P<sha>{SHA.pattern}) task=(?P<task>[^\s]+) "
     r"started=(?P<started>[^\s]+) verdict=(?P<verdict>APPROVED|APPROVE|CHANGES_REQUESTED|BLOCKED) "
     r"model=(?P<model>[^\s]+) family=(?P<family>[^\s]+)(?: review_mode=(?P<review_mode>red_team))?"
-    r"(?: unknown_history=(?P<unknown_history>[0-9a-f]{40}(?:,[0-9a-f]{40})*))?"
+    rf"(?: unknown_history=(?P<unknown_history>{SHA.pattern}(?:,{SHA.pattern})*))?"
     r"(?: authorship=(?P<authorship>verified_app_bot))?"
     r"(?: review_profile=(?P<review_profile>ukrainian))?(?: sources_calls=(?P<sources_calls>[0-9]+))?"
     rf"(?: denominator=(?P<denominator>{_ITEM_LIST}))?(?: coverage=(?P<coverage>-|{_ITEM_LIST}))?"
     rf"(?: void=(?P<void>{VOID_QUOTE_MISMATCH}|{VOID_REVIEWER_BOOKKEEPING}))?"
     rf"(?: review_pair=(?P<review_pair>{_REVIEW_PAIRS})"
-    r" scope_commits=(?P<scope_commits>[0-9a-f]{40}(?:,[0-9a-f]{40})*))?"
+    rf" scope_commits=(?P<scope_commits>{SHA.pattern}(?:,{SHA.pattern})*))?"
     r"(?: second_review=(?P<second_review>carbon))?"
     r"(?: shared_commit=(?P<shared_commit>yes))?"
-    r"(?: carried_from=(?P<carried_from>[0-9a-f]{40}))?"
+    rf"(?: carried_from=(?P<carried_from>{SHA.pattern}))?"
     rf"(?: effort=(?P<effort>{_EFFORT_PATTERN}))?(?: route=(?P<route>{GEMINI_API_ROUTE}))? -->\Z"
 )
 # The marker token, and its readable line, of a binding second review (operator 2026-11-11).
@@ -122,7 +123,7 @@ SECOND_REVIEW_LINE = f"Second review: {SECOND_REVIEW_TOKEN}"
 MARKER_PREFIX = CF_VERDICT_MARKER_PREFIX
 # Stable reason codes for an ``unknown`` verdict (#11127); consumers may match on them.
 COMMENTS_UNAVAILABLE = "comments-unavailable"  # lookup failed, partial, or not a comment list
-HEAD_INVALID = "head-invalid"  # the head is not a full 40-hex SHA
+HEAD_INVALID = "head-invalid"  # the head is not a full commit SHA
 IDENTITY_UNAVAILABLE = "identity-unavailable"  # no authenticated login to trust markers from
 COMMENT_MALFORMED = "comment-malformed"  # a comment row or its body has the wrong type
 MARKER_UNATTRIBUTABLE = "marker-unattributable"  # a malformed marker names no single head

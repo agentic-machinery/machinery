@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 from lu_machinery.agent_runtime.agent_identity import resolve_retired_agent_alias
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.fleet import credit_lane
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount, bind_snapshot, require_account
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
@@ -1294,7 +1295,7 @@ def mixed_family_scope(author_commits: Iterable[tuple[str, str]], reviewer_famil
         # The Anthropic/OpenAI pair keeps bot commits as whole-head context; the three-family pair has no seat scoped to them.
         raise ValueError("three-family review cannot scope a verified app-bot commit")
     attributed = [(sha, family) for sha, family in commits if family in families]
-    if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha, _family in attributed):
+    if any(not is_commit_id(sha) for sha, _family in attributed):
         raise ValueError("mixed-family review requires complete commit scopes for both families")
     if len({sha for sha, _family in attributed}) != len(set(attributed)):
         raise SharedAuthorCommit("mixed-family review cannot partition a commit authored by both families")

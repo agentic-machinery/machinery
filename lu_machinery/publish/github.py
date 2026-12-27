@@ -35,6 +35,7 @@ from lu_machinery.ci.pr_issue_link import ISSUE_LINK_RE as _ISSUE_LINK_RE
 from lu_machinery.ci.pr_issue_link import _markdown_parser, classify_compare_files, has_inline_card
 from lu_machinery.ci.pr_issue_link import markdown_prose as _markdown_prose
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.common.pr_hold import on_hold
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
 from lu_machinery.common.scratch import ensure_scratch_root
@@ -272,7 +273,7 @@ _RULESET_WRITABLE = frozenset({
 PATTERNS = {
     "repo": r"(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
     "ref": r"[A-Za-z0-9_][A-Za-z0-9_./-]*",
-    "sha": r"[0-9a-fA-F]{40}",
+    "sha": COMMIT_ID.pattern,
     "node": r"[A-Za-z0-9_=-]+",
     "color": r"[0-9a-fA-F]{6}",
     # A registry alias, or owner/name; issue-transfer resolves either through the registry.
@@ -7886,7 +7887,7 @@ def _parse_args(argv):
                 "Start one allowlisted workflow on an explicit ref.\n"
                 "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
                 "personal-workspace-smoke.yml uses the registered private target's protected default branch.\n"
-                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository.\n"
+                "Its sole input, expected_head, must be the full 40- or 64-hex head SHA of an open PR from that repository.\n"
                 "release-proof.yml runs only on machinery main. Supply commit_sha and product_commit (40 hex),\n"
                 "wheel_sha256 (64 hex), proof_nonce (16 to 64 hex), baseline_tag (vX.Y.Z), and shards (1 to 12).\n"
                 "All six values must be strings. Use lowercase hex.\n"
@@ -8312,7 +8313,7 @@ def _parse_args(argv):
                     "subject": "Direct squash subject, defaults to GitHub's headline",
                     "body": "Direct squash body text, defaults to GitHub's body",
                     "body_file": "Read the body from a file, e.g. message.md, instead of --body",
-                    "match_head": "Reviewed 40-digit commit SHA, defaults to the current PR head",
+                    "match_head": "Reviewed full commit SHA (40 or 64 lowercase hex digits), defaults to the current PR head",
                 }[key]
             if verb == "pr-merge" and key == "expect_queue":
                 kwargs["help"] = (
@@ -8405,7 +8406,7 @@ def _parse_args(argv):
             "--" + key,
             default=argparse.SUPPRESS,
             help=(
-                f"{key.capitalize()} commit SHA for compare (40 hexadecimal characters); omitted by default"
+                f"{key.capitalize()} commit SHA for compare (40 or 64 lowercase hex digits); omitted by default"
                 if key in {"base", "head"}
                 else "Git ref for code-scanning-alerts (e.g. refs/heads/main); use either --ref or --number"
                 if key == "ref"

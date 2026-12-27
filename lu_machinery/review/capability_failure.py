@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.opsec.prepublish import check_texts, normalize_repository, publication_boundary, publication_cli
 from lu_machinery.orchestration.integration_sweep import _author_login
 from lu_machinery.review import record_cf_verdict as recorder
@@ -69,7 +70,7 @@ DECLARATION_FIELD = MISSING_CAPABILITIES_FIELD
 # Only the CTO seat records a classification.
 AUTHORITIES = frozenset({"claude-cto"})
 _EVENT = re.compile(
-    r"<!-- review-capability-failure v1 sha=(?P<sha>[0-9a-f]{40}) task=(?P<task>\S+) "
+    rf"<!-- review-capability-failure v1 sha=(?P<sha>{COMMIT_ID.pattern}) task=(?P<task>\S+) "
     r"started=(?P<started>\S+) run=(?P<run>[0-9A-Za-z._-]+) result_sha256=(?P<result_sha256>[0-9a-f]{64}) "
     r"capability=(?P<capability>[a-z-]+) model=(?P<model>\S+) family=(?P<family>\S+) "
     r"authority=(?P<authority>\S+) -->"

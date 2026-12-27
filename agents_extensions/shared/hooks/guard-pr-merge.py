@@ -149,6 +149,7 @@ except (ImportError, ValueError):
     print("guard dependency unavailable: merge readiness or product root", file=sys.stderr)
     raise SystemExit(2) from None
 try:
+    from lu_machinery.common.commit_id import is_commit_id
     from lu_machinery.publish.merge_guard import (
         NO_CHECKS,
         _checks_json_unsupported,
@@ -1540,7 +1541,7 @@ def _bound_states(pr: str, repo: str | None, cwd: str | None, meta, bound: dict 
     data = meta() if meta is not None else _pr_meta(pr, repo, cwd)
     owner_repo = _judged_repo(pr, repo, data)
     head = data.get("headRefOid") if isinstance(data, dict) else None
-    if owner_repo is None or not isinstance(head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+    if owner_repo is None or not is_commit_id(head):
         return None
     try:
         return bound_rollup_judgment(

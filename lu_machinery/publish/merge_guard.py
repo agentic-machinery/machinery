@@ -9,6 +9,7 @@ from collections.abc import Callable
 from urllib.parse import parse_qs
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.github_client import GitHubRateLimited
 from lu_machinery.github_check_rollup import (
     bind_workflow_runs,
@@ -468,8 +469,7 @@ def ensure_merge_ready(repo, number, *, runner, cwd, environment, match_head=Non
             not isinstance(meta, dict)
             or type(meta.get("number")) is not int
             or meta.get("number") != number
-            or not isinstance(meta.get("headRefOid"), str)
-            or not re.fullmatch(r"[0-9a-fA-F]{40}", meta["headRefOid"])
+            or not is_commit_id(meta.get("headRefOid"))
         ):
             raise PublishBlocked("OPSEC: merge readiness unverifiable" + detail("pr view metadata: invalid") + ".")
         reason = readiness_reason(meta, ([], []))

@@ -7,12 +7,12 @@ Git collection disables rename compaction so both names and deletions survive.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 from collections.abc import Iterable
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.review.target_resolution import TargetResolutionError, _run_git
 
 # Machinery files are matched by their checkout-relative paths, which start with the
@@ -126,7 +126,7 @@ def git_changed_paths(repo_root: Path, base_sha: str, head_sha: str | None = Non
     paths are already supplied by the local target and are unioned by the caller.
     """
     endpoints = [base_sha, head_sha] if head_sha is not None else [base_sha]
-    if any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha) for sha in endpoints):
+    if any(not is_commit_id(sha) for sha in endpoints):
         raise TargetResolutionError("security review target_sha_invalid: expected full commit SHAs")
     try:
         proc = _run_git(["diff", "--no-renames", "--name-only", "-z", *endpoints, "--"], repo_root)
