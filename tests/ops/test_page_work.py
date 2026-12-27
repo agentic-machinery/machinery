@@ -30,6 +30,16 @@ HARNESS = {"agy": "gemini", "codex": "gpt", "claude": "claude"}
 MODELS = {"gpt": "gpt-6.2-sol", "gemini": "gemini-4-neon-high", "claude": "claude-opus-5-6"}
 
 
+def posted(verdict, family, head="1" * 40, author=("claude-opus-5-6",)):
+    """A review as the recorder writes it to GitHub."""
+    model = {"openai": MODELS["gpt"], "google": MODELS["gemini"], "anthropic": MODELS["claude"]}[family]
+    body = record_cf_verdict.build_comment(
+        sha=head, task_id=f"else-{family}", started="2026-12-26T12:00:00.000001+00:00", verdict=verdict, model=model, family=family,
+        reply=f"VERDICT: {verdict}", review_profile="ukrainian", sources_mcp_call_count=3, author_models=author)
+    return {"body": body, "user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"https://github.com/x/y/pull/7#issuecomment-{len(family)}",
+            "created_at": "2026-12-26T13:00:00Z", "updated_at": "2026-12-26T13:00:00Z"}
+
+
 class Site:
     def __init__(self, root, monkeypatch):
         self.ctx = fixture_context(root)
@@ -101,7 +111,8 @@ class Site:
         if name.endswith("/files"):
             return [f if isinstance(f, dict) else {"filename": f, "status": "modified"} for f in pull["files"]]
         if name.endswith("/commits"):
-            return [{"sha": f"{n:040}", "parents": [{}] * (1 + (a == "merge")), "commit": {"message": f"Change\n\nX-Agent: {a}\n" if "/" in a else "Change"}}
+            return [{"sha": f"{n:040}", "parents": [{}] * (1 + ("merge" in a)), "committer": {"login": "web-flow" if a in ("merge", "unsigned-merge") else "somebody"},
+                     "commit": {"message": f"Change\n\nX-Agent: {a}\n" if "/" in a else "Change", "verification": {"verified": a in ("merge", "signed-merge")}}}
                     for n, a in enumerate(pull["agents"])]
         return {"head": {"sha": pull["head"]}, "changed_files": len(pull["files"]), "commits": len(pull["agents"]), **pull.get("now", {})}
 
@@ -180,6 +191,10 @@ class Site:
             if reply is None and self.part(task_id).startswith("review"):
                 given = 'VERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"}\n```\n'
                 self.write(task_id, verdict_record={"state": self.recorded})
+                if self.recorded == "recorded" and status == "done":
+                    args = self.args[task_id]
+                    self.standing.append(posted("APPROVED", {"gpt": "openai", "gemini": "google", "claude": "anthropic"}[self.part(task_id).split("-")[1]],
+                                                args[args.index("--pinned-head") + 1], author=self.wrote()))
             if self.part(task_id).startswith("records") and status == "done":
                 place = self.args[task_id][self.args[task_id].index("--path") + 1]
                 self.committed[place] = self.blob(self.tasks / f"{task_id}.inputs/teacher.json")
@@ -198,6 +213,10 @@ class Site:
         client = work.Work(self.ctx, self.get, tutor=self.tutor, root=self.batch)
         client.run()
         return client.faults
+
+    def wrote(self):
+        """The models with a commit on the open pull requests, as the recorder names them in its comment."""
+        return sorted({json.loads((self.tasks / f"{a.split('/')[1]}.json").read_text())["model"] for p in self.pulls.values() for a in p["agents"] if "/" in a})
 
     def entry(self, page=PAGE, number=7):
         return next(r for r in history.read(self.batch, page)["runner"] if r["request_id"] == f"pr-{number}")
@@ -760,7 +779,7 @@ def test_page_that_would_become_public_stops_before_its_approval_with_one_questi
 
 
 def test_page_that_the_publication_check_refuses_is_not_approved(site):
-    """Defect class: an approval paid for a page whose records nobody can prove, or a fault of an hour ago that stops it for ever."""
+    """Defect class: an approval paid for a page whose records nobody can prove, or a third try that nobody allowed."""
     site.rows = [proof.Step(PUBLIC, "source_check", 1, "1 of 2 whole readings")]
     site.complete()
     assert not reviews(site) and "does not accept" in site.entry()["reason"] and "1 of 2 whole readings" in site.entry()["reason"]
@@ -768,8 +787,11 @@ def test_page_that_the_publication_check_refuses_is_not_approved(site):
     site.run()
     assert not reviews(site)
     entry = history.read(site.batch, PAGE)["runner"]
-    entry[-1]["failed"]["at"] = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    entry[-1]["failed"]["at"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     runner._save(site.batch, PAGE, entry)
+    site.run()
+    assert not reviews(site) and site.entry()["state"] == "stopped" and len(site.questions) == 1
+    site.list({"page": PUBLIC, "runs": 3})  # The coordinator's answer.
     site.run()
     assert reviews(site) == ["review-gpt-1"]
 
@@ -790,7 +812,7 @@ def test_objection_of_the_approver_goes_to_a_repair_and_a_declined_one_to_the_co
         site.run()
         site.finish()
     site.run()
-    site.finish(reply="VERDICT: REQUEST_CHANGES\n```json\n{}\n```\n")
+    site.finish(reply='VERDICT: REQUEST_CHANGES\n```json\n{"summary": "F1", "sources": "none"}\n```\n')
     site.run()
     repair = site.starts[-1]
     assert site.part(repair) == "repair-1" and "REQUEST_CHANGES" in (site.tasks / f"{repair}.prompt").read_text()
@@ -799,15 +821,54 @@ def test_objection_of_the_approver_goes_to_a_repair_and_a_declined_one_to_the_co
     assert "does not approve" in site.entry()["reason"] and reviews(site) == ["review-gpt-1"]
 
 
-def test_blocked_reviewer_is_no_approval(site):
-    """Defect class: a verdict that nobody gave."""
+@pytest.mark.parametrize("reply, error", [
+    ("VERDICT: BLOCKED\n", None), ("VERDICT: REQUEST_CHANGES\n```json\n{}\n```\n", None), ("VERDICT: APPROVE\n", None),
+    ('I read it.\nVERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"}\n```\n', None),
+    ('VERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"\n```\n', None), ("It is fine.", "review_missing_verdict_line")])
+def test_review_in_another_form_stops_the_page(site, reply, error):
+    """Defect class: a verdict that nobody gave, a repair without a finding, or a second review because the first had a fault of form."""
     for _ in range(3):
         site.run()
         site.finish()
     site.run()
-    site.finish(reply="VERDICT: BLOCKED\n")
+    site.finish(reply=reply, status="failed" if error else "done")
+    site.write(site.starts[-1], error=error)
+    begun = len(site.starts)
+    site.run()
     site.run()
     assert "holds no verdict" in site.entry()["reason"] and site.entry()["state"] == "stopped"
+    assert len(site.starts) == begun and len(site.questions) == 1
+
+
+def test_review_that_ended_without_an_answer_is_ordered_once_more(site):
+    """Defect class: a run that broke off and is taken for an answer."""
+    for _ in range(3):
+        site.run()
+        site.finish()
+    site.run()
+    site.finish(reply="", status="failed")
+    site.write(site.starts[-1], error="review_missing_verdict_line")
+    site.run()
+    assert reviews(site) == ["review-gpt-1", "review-gpt-2"]
+
+
+def test_objection_after_our_own_approval_is_not_called_finished(site):
+    """Defect class: a page called finished that the merge queue refuses, because only our own reviews were counted."""
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    assert site.entry()["state"] == "done"
+    site.standing.append(posted("CHANGES_REQUESTED", "google"))
+    site.run()
+    assert "A review on GitHub does not approve" in site.entry()["reason"] and site.entry()["state"] == "stopped"
+
+
+def test_approval_that_the_merge_queue_does_not_count_asks(site):
+    """Defect class: a page called finished on the word of our own records."""
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    site.standing[0]["updated_at"] = "2026-12-26T14:00:00Z"  # Somebody changed the comment, so it counts for nothing.
+    site.run()
+    assert "the merge queue does not take them" in site.entry()["reason"] and len(reviews(site)) == 1
 
 
 def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
@@ -823,16 +884,6 @@ def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
     site.complete()
     assert reviews(site) == ["review-gpt-1"] and site.entry()["state"] == "done"
     assert site.entry("life/other")["reason"] == "Ready. The last steps of the pull request stand at bio/example"
-
-
-def posted(verdict, family, head="1"):
-    """A review as the recorder writes it to GitHub."""
-    model = {"openai": "gpt-6.2-sol", "google": "gemini-4-neon-high"}[family]
-    body = record_cf_verdict.build_comment(
-        sha=head * 40, task_id=f"else-{family}", started="2026-12-26T12:00:00.000001+00:00", verdict=verdict, model=model, family=family,
-        reply=f"VERDICT: {verdict}", review_profile="ukrainian", sources_mcp_call_count=3, author_models=["claude-opus-5-6"])
-    return {"body": body, "user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"https://github.com/x/y/pull/7#issuecomment-{len(family)}",
-            "created_at": "2026-12-26T13:00:00Z", "updated_at": "2026-12-26T13:00:00Z"}
 
 
 @pytest.mark.parametrize("words, asked, reason", [
@@ -895,8 +946,11 @@ def test_the_same_question_about_a_newer_commit_is_asked_again(site):
     assert len(site.questions) == 2 and site.questions[0] == site.questions[1]
 
 
-@pytest.mark.parametrize("agents, asked", [(["codex/one", "nobody"], []), (["codex/one", "merge"], ["review-gemini-1"])])
-def test_commit_without_an_author_asks_and_a_merge_of_main_does_not(site, agents, asked):
+@pytest.mark.parametrize("agents, asked", [(["codex/one", "nobody"], []), (["codex/one", "merge"], ["review-gemini-1"]),
+                                           (["codex/one", "unsigned-merge"], []), (["codex/one", "signed-merge"], []),
+                                           (["codex/one", "claude/merge"], ["review-gemini-1"]),
+                                           (["agy/one", "codex/merge"], ["review-claude-1"])])
+def test_commit_without_an_author_asks_and_a_merge_by_github_does_not(site, agents, asked):
     """Defect class: an approval ordered for a branch of which the merge queue does not know who wrote it, whatever the list says."""
     site.list({"page": "bio/example", "writers": ["gpt-6.2-sol"]})
     site.push(agents=agents, by=["codex/one"], whole=["gemini", "claude"], open=[])

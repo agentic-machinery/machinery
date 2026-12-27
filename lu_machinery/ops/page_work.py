@@ -19,7 +19,7 @@ import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -53,7 +53,7 @@ TEACHER = "gemini-4-neon"  # not-a-parameter: the one model that the site accept
 RECORDED = "records"
 REVIEW = "ukrainian_review"
 _REFUSED = {"records": "The records could not be made", "proof": "The publication check does not accept this pull request"}
-_AGAIN = timedelta(hours=1)  # not-a-parameter: a fault that is over by then needs nobody
+_REVIEWED = re.compile(r"VERDICT: (APPROVE|REQUEST_CHANGES)\s*\n```json\n(.*)\n```", re.S)
 TEACHERS = "plans/teacher-reads/{}.json"
 SOURCES = "site/src/data/source-checks/{}.json"
 RECORDS = (TEACHERS, SOURCES, "plans/teacher-reads/before-check.json")  # The last one lists the pages that still wait for a reading.
@@ -156,13 +156,20 @@ def pulls(get: Callable[[str], Any], saved: Path) -> list[Row]:
                 "touched": sorted({*pages, *proof.pr_paths(files)}) if whole else pages,  # Also what a removed or moved file belonged to.
                 "foreign": next((path for path in integration_sweep.pr_file_paths(files) if not _DATA.fullmatch(path)), None)
                 if whole else "more files or commits than GitHub lists",
-                "agents": sorted({agent for c in commits if len(c["parents"]) < 2  # A merge of main writes nothing.
-                                  for agent in _AGENT.findall(c["commit"]["message"]) or [f"unknown/{c['sha'][:7]}"]}),
+                "agents": sorted({agent for commit in commits for agent in _committed(commit)}),
             }
         rows.append({**row, "ref": pull["head"]["ref"]})  # A branch can get another name without a new commit.
     if rows != list(known.values()):
         history.replace_file(saved.parent, saved.name, json.dumps(rows).encode())
     return rows
+
+
+def _committed(commit: Row) -> list[str]:
+    """Who wrote this commit. Only a merge that GitHub itself made and signed is nobody's work."""
+    if agents := _AGENT.findall(commit["commit"]["message"]):
+        return agents
+    by_github = (commit.get("committer") or {}).get("login") == "web-flow" and commit["commit"]["verification"]["verified"]
+    return [] if len(commit["parents"]) > 1 and by_github else [f"unknown/{commit['sha'][:7]}"]
 
 
 def _run(args: Sequence[str | Path], cwd: Path, env: Mapping[str, str]) -> str:
@@ -513,6 +520,7 @@ class Work(runner.Runner):
         self.folder = self.batch / history.DIR_NAME
         self.builds: dict[str, tuple[Path, Future[None]]] = {}
         self.ended: dict[str, tuple[Path, Future[None]]] = {}
+        self.allowed = MAX_RUNS  # How often this page may try one thing. The coordinator answers a question by raising it in the list.
 
     def run(self) -> None:
         with runner.turn(self.folder / "packets") as alone:  # A second run would build into the same folders.
@@ -568,7 +576,10 @@ class Work(runner.Runner):
             elif runner._closed(task):  # Also when the dispatcher never settles its folder: the answer itself is there.
                 row = history.task_row(task, match_kind="page_label")
                 attempt.update({k: row[k] for k in ("started_at", "finished_at", "duration_s", "allowance") if k in row})
-                attempt.update(state="done" if task["status"] == "done" else "stopped", why=f"Task {task['status']}")
+                # A review whose form the dispatcher refuses has answered. Another one would be paid for the same text.
+                answered = task["status"] == "done" or (
+                    attempt["step"] == REVIEW and str(task.get("error")).startswith("review_") and self._answer(attempt).strip())
+                attempt.update(state="done" if answered else "stopped", why=f"Task {task['status']}")
         if len(entry["attempts"]) < begun:  # Starts that went out together and were lost together are one failure.
             entry["lost"] = entry.get("lost", 0) + 1
 
@@ -578,6 +589,7 @@ class Work(runner.Runner):
             self._refresh(page, old)
             _show(old, "Another pull request took over this page")
         self._refresh(page, entry)
+        self.allowed = item["runs"] if item else MAX_RUNS
         _show(entry, entry["reason"])  # When every start was lost, an error below must not save it as running.
         try:
             why = self._next(page, item, mine, entry, runs, pool) if item else "No longer on the list"
@@ -704,8 +716,7 @@ class Work(runner.Runner):
             if failed.get("what") == ready.name:
                 del entry["failed"]
             return True
-        if (failed.get("what") == ready.name and failed["tries"] >= runner.MAX_TRIES and "at" in failed
-                and datetime.now(UTC) - datetime.fromisoformat(failed["at"]) < _AGAIN):
+        if failed.get("what") == ready.name and failed["tries"] >= max(runner.MAX_TRIES, self.allowed) and "at" in failed:
             raise NeedsDecision(f"{_REFUSED.get(ready.name.split('-')[0], 'The reading orders could not be made')} ({failed['why']})")
         if page in (busy := runner.working(self.batch) | self.builds.keys()) or len(busy) < runner.MAX_PAGES:
             # Counted and saved before it begins, so a run that breaks off cannot lose a refusal.
@@ -832,7 +843,7 @@ class Work(runner.Runner):
         settled = {task for a in done for task in a["answers"]}
         read = [a for a in entry["attempts"] if a["step"] != REPAIR and a["state"] == "done" and a["task_id"] not in settled
                 # A reviewer who could not judge an older commit says nothing about this one.
-                and (a["step"] != REVIEW or a["head"] == pull["head"] or self._answer(a).lstrip().startswith("VERDICT: REQUEST_CHANGES"))]
+                and (a["step"] != REVIEW or a["head"] == pull["head"] or self._judged(a) == "REQUEST_CHANGES")]
         points = [point for a in read for point in self._points(a)]
         if not points:
             return []
@@ -920,23 +931,33 @@ class Work(runner.Runner):
                 raise NeedsDecision(f"{attempt['task_id']} does not approve the pull request, and the repair found nothing to change")
         known = {part for part, attempt in said.items() if (
             (runner._task(self.batch, attempt["task_id"]) or {}).get(verdict_record.KEY) or {}).get("state") == verdict_record.RECORDED}
-        needed = [f"review-{_FAMILIES[seat]}" for seat in seats]
-        if not known.issuperset(needed):  # The merge queue reads GitHub, so an approval that somebody else ordered counts there too.
-            comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), proof.SITE, pull["number"])
-            refused = integration_sweep.contributing_ukrainian_chunks(comments, head, login)["refused"]
-            if refused in integration_sweep.REJECTED:
-                raise NeedsDecision("A review on GitHub does not approve this commit")
-            known |= set() if refused else set(needed)
+        # The merge queue reads GitHub, so what somebody else ordered or objected to counts there too.
+        comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), proof.SITE, pull["number"])
+        refused = integration_sweep.contributing_ukrainian_chunks(comments, head, login)["refused"]
+        if refused is None:
+            return []
+        if refused in integration_sweep.REJECTED:
+            raise NeedsDecision("A review on GitHub does not approve this commit")
         if lost := [attempt["task_id"] for part, attempt in said.items() if part not in known]:
             raise NeedsDecision(f"{lost[0]} approves the pull request, but its approval is not on GitHub")
-        return [{"step": REVIEW, "part": part, "family": part.removeprefix("review-"), "author": authors[-1]} for part in needed if part not in known]
+        missing = [part for part in (f"review-{_FAMILIES[seat]}" for seat in seats) if part not in known]
+        if not missing:
+            raise NeedsDecision(f"Every approval is given, but the merge queue does not take them ({refused})")
+        return [{"step": REVIEW, "part": part, "family": part.removeprefix("review-"), "author": authors[-1]} for part in missing]
+
+    def _judged(self, attempt: Row) -> str | None:
+        """The verdict of a review of record, when the whole answer has the ordered form."""
+        found = _REVIEWED.fullmatch(self._answer(attempt).strip())
+        try:
+            said = _json(found[2]) if found else None
+        except ValueError:
+            said = None
+        return found[1] if found and isinstance(said, dict) and _said(said, "summary", "sources") else None
 
     def _word(self, attempt: Row) -> str:
-        """The verdict of a review of record, its first line."""
-        word = self._answer(attempt).lstrip().split("\n", 1)[0].strip()
-        if word not in ("VERDICT: APPROVE", "VERDICT: REQUEST_CHANGES"):
-            raise NeedsDecision(f"The answer of {attempt['task_id']} holds no verdict, or its reviewer was blocked")
-        return word.removeprefix("VERDICT: ")
+        if (word := self._judged(attempt)) is None:
+            raise NeedsDecision(f"The answer of {attempt['task_id']} holds no verdict in the ordered form, or its reviewer was blocked")
+        return word
 
     def _said(self, told: Sequence[str], packet: Row, done: Sequence[Row], compared: Sequence[Row], final: Row) -> Row:
         """Everything that the records take from the readings, the repairs and the last reading of this text."""
