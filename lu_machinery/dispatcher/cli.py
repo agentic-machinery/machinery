@@ -9,7 +9,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -494,7 +494,20 @@ def build_parser() -> argparse.ArgumentParser:
             if name == "status" else None
         ))
         if name == "list":
-            sub.add_argument("--status", help="Filter exact state, e.g. running (default: all states)")
+            sub.description = ("List live tasks and tasks finished in the last 24 hours.\n"
+                               "Use --full for history, diagnostics and other record fields.")
+            sub.formatter_class = argparse.RawDescriptionHelpFormatter
+            sub.epilog = (
+                f"Examples:\n  .venv/bin/python {_DISPATCH} list --status running\n"
+                f"  .venv/bin/python {_DISPATCH} list --full --all --status failed\n"
+                "Outputs: JSON array of task_id, status, agent, model, server, started_at and finished_at.\n"
+                "  Missing fields are null. For older records without an end time, use the start time.\n"
+                "  Unreadable records are skipped. Listing can recover stalled tasks before filtering.\n"
+                "Exit codes: 0 listed, 2 invalid request or listing error.\n"
+                "Related: dispatch status TASK, dispatch worktrees, #3198."
+            )
+            sub.add_argument("--status", help="Filter exact state after recovery, e.g. running (default: all states)")
+            sub.add_argument("--full", action="store_true", help="Print complete records without the 24-hour limit")
             sub.add_argument("--all", action="store_true", help="Include archived records (default: hot only)")
         else:
             sub.add_argument("task_id", help="Task ID returned by dispatch")
@@ -2833,18 +2846,8 @@ def main(
     if args.command == "list":
         import subprocess
 
-        from lu_machinery.dispatcher import store
-
         try:
-            # Active records can transition to crashed during observation, so status queries include them too.
-            statuses = (frozenset({args.status}) | store.ACTIVE) if args.status is not None else None
-            rows = (
-                row
-                for record in store.iter_tasks(include_archive=args.all, statuses=statuses)
-                if (row := _observe_listed(record)) is not None
-                and (args.status is None or row.get("status") == args.status)
-            )
-            _print_listed(rows)
+            _print_listed(_listed_tasks(args), compact=not args.full)
             return 0
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             if isinstance(exc, ValueError):
@@ -3083,10 +3086,49 @@ def main(
         return 2
 
 
-def _print_listed(records) -> None:
-    """Stream observed task records as an indented JSON array without holding them all in memory."""
+def _listed_tasks(args):
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration.task_record_store import ListedTask
+
+    # A spawn or running task can become crashed during observation.
+    statuses = (frozenset({args.status}) | store.ACTIVE) if args.status is not None else None
+    cutoff = datetime.now(UTC) - timedelta(hours=24)
+    records = store.iter_tasks(include_archive=args.all, statuses=statuses, list_since=None if args.full else cutoff)
+    for record in records:
+        if isinstance(record, ListedTask):
+            if args.status is None or record["status"] == args.status:
+                yield record
+            continue
+        if record.get("status") is not None and not isinstance(record["status"], str):
+            continue
+        row = _observe_listed(record) if record.get("status") is not None else record
+        if args.status is not None and row.get("status") != args.status:
+            continue
+        if not args.full:
+            if not store.in_list_window(row.get("status"), row.get("started_at"), row.get("finished_at"), cutoff):
+                continue
+            row = {key: row.get(key) for key in (
+                "task_id", "status", "agent", "model", "server", "started_at", "finished_at"
+            )}
+        cleared = store.clear_non_finite_fields(row)
+        if cleared is not None:
+            print(f"dispatcher: task record {row['task_id']} listed with non-finite fields as null: {cleared}",
+                  file=sys.stderr)
+        yield row
+
+
+def _print_listed(records, *, compact=False) -> None:
+    """Stream strict JSON, retaining the original indentation for --full."""
     import json
 
+    if compact:
+        sys.stdout.write("[")
+        separator = ""
+        for record in records:
+            sys.stdout.write(separator + json.dumps(record, allow_nan=False))
+            separator = ","
+        sys.stdout.write("]\n")
+        return
     first = True
     for record in records:
         chunk = json.dumps(record, indent=2, allow_nan=False)
@@ -3128,14 +3170,11 @@ def _needs_observe(record: dict, active_statuses: set[str]) -> bool:
 
 
 def _observe_listed(record: dict) -> dict:
-    """One row of ``dispatch list``: the record as ``worker._observe`` leaves it, as strict JSON (#1440).
+    """Observe the complete record before filtering or projecting it.
 
     A heal the writer refuses leaves that record as stored, and the other records are still listed.
     ``_observe`` updates the dict it heals before writing it, so it gets a copy: a refused record is listed as
-    read, never in the unwritten ``crashed`` state. A row holding NaN or an infinity (a record stored before
-    #1440) lists each such top-level field as ``null``, as the settlement fallback records it, so the listing
-    stays valid JSON for strict readers; stderr names the first such field, and the record on disk is
-    unchanged.
+    read, never in the unwritten ``crashed`` state.
     """
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.task_record_store import NonFiniteRecordValue
@@ -3153,9 +3192,6 @@ def _observe_listed(record: dict) -> dict:
             row = copy.deepcopy(record)
     else:
         row = record
-    cleared = store.clear_non_finite_fields(row)
-    if cleared is not None:
-        print(f"dispatcher: task record {task_id} listed with non-finite fields as null: {cleared}", file=sys.stderr)
     return row
 
 

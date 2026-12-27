@@ -547,7 +547,7 @@ def dispatch_dry_run(_: list[str]) -> tuple[bool, dict]:
 def linked_worktree(_: list[str]) -> tuple[bool, dict]:
     """From a linked worktree the release's dispatcher reads the primary's task records."""
     worktree = os.environ["DRILL_WORKTREE"]
-    result = module("lu_machinery.dispatch", "list", cwd=worktree)
+    result = module("lu_machinery.dispatch", "list", "--full", cwd=worktree)
     try:
         ids = sorted(item.get("task_id") for item in json.loads(result.stdout))
     except (ValueError, AttributeError):
@@ -1259,7 +1259,7 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         ok, detail = PROBES[argv[0]](argv[1:])
-    except Exception as exc:  # noqa: BLE001 - a probe that crashes is a failed row, with the reason
+    except Exception as exc:
         ok, detail = False, {"exception": f"{type(exc).__name__}: {exc}"[:800]}
     print(
         json.dumps(

@@ -9,7 +9,7 @@ import signal
 import subprocess
 import threading
 import tracemalloc
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1739,6 +1739,129 @@ def aged_store(tmp_path, monkeypatch):
         return run
 
     return SimpleNamespace(root=root, write=write, begin=begin)
+
+
+def test_list_warm_index_skips_payload_and_date_parse_for_old_records(aged_store, monkeypatch, capsys):
+    """An indexed listing must not decode every old date or reopen unchanged terminal records."""
+    monkeypatch.setattr(task_record_store, "_TASK_INDEX_MIN_FILES", 1)
+    old = "2024-01-01T00:00:00Z"
+    recent = store.now()
+    for name, end in (("old", old), ("recent", recent)):
+        path = aged_store.write(name + ".json", status="done", finished_at=end, model="m", server="s")
+        os.utime(path, (1, 1))
+    assert cli.main(["list"]) == 0
+    expected = json.loads(capsys.readouterr().out)
+    assert [(r["task_id"], r["model"], r["server"]) for r in expected] == [("recent", "m", "s")]
+
+    # Simulate the original v1 store. Its dates are sufficient to upgrade
+    # history but the in-window row needs model and server from its payload.
+    index = task_record_store._task_index_path(aged_store.root, is_archive=False)
+    lines = index.read_text().splitlines()
+    index.write_text("".join("\t".join(line.split("\t")[:16]) + "\n" for line in lines))
+    read = task_record_store._read_regular_with_stat
+
+    def recent_only(path, *args):
+        assert path.name == "recent.json"
+        return read(path, *args)
+
+    monkeypatch.setattr(task_record_store, "_read_regular_with_stat", recent_only)
+    assert cli.main(["list"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("warm listing reparsed history or reopened a settled payload")
+
+    monkeypatch.setattr(task_record_store, "_read_regular_with_stat", unexpected)
+    monkeypatch.setattr(store, "parse_utc_timestamp", unexpected)
+    monkeypatch.setattr(task_record_store, "parse_utc_timestamp", unexpected)
+    monkeypatch.setattr(task_record_store, "_decode_task_index_rest", unexpected)
+    assert cli.main(["list"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_list_invalidates_cached_projection_on_damage_repair_or_removal(aged_store, monkeypatch, capsys):
+    """Same-size in-place damage or a leftover reply must not keep an ended task visible."""
+    monkeypatch.setattr(task_record_store, "_TASK_INDEX_MIN_FILES", 1)
+
+    def models():
+        assert cli.main(["list"]) == 0
+        return [r["model"] for r in json.loads(capsys.readouterr().out, parse_constant=pytest.fail)]
+
+    path = aged_store.write("task.json", status="done", model="one", finished_at=store.now())
+    os.utime(path, (1, 1))
+    assert models() == ["one"]
+    saved = path.read_bytes()
+    path.write_bytes(b"!" * len(saved))
+    os.utime(path, (1, 1))
+    assert models() == []
+    path.write_bytes(saved.replace(b'"one"', b'"two"'))
+    os.utime(path, (1, 1))
+    assert models() == ["two"]
+    path.with_suffix(".result").write_text("ended")
+    path.unlink()
+    assert models() == []
+
+
+def test_list_projects_recent_and_live_tasks_without_reopening_indexed_history(aged_store, monkeypatch, capsys):
+    """Old payloads dominate list even when the index proves their age, or the window drops a long-running task."""
+    monkeypatch.setattr(task_record_store, "_TASK_INDEX_MIN_FILES", 1)
+    now = datetime.now(UTC)
+    old = (now - timedelta(days=2)).isoformat()
+    recent = (now - timedelta(hours=23)).isoformat()
+    history = aged_store.write("history.json", status="done", started_at=old, finished_at=old)
+    os.utime(history, (1, 1))
+    aged_store.write("live.json", started_at=old, model="m", agent="codex", server="peer", prompt="private")
+    aged_store.write("finished.json", status="failed", started_at=old, finished_at=recent, model=float("inf"))
+    aged_store.write("legacy.json", schema_version=1, status="done", started_at=old)
+    aged_store.write("archive/earlier.json", status="done", started_at=old, finished_at=old)
+
+    def listed(*args):
+        assert cli.main(["list", *args]) == 0
+        return json.loads(capsys.readouterr().out, parse_constant=pytest.fail)
+
+    assert listed() == [
+        dict(task_id="finished", status="failed", agent=None, model=None, server=None,
+             started_at=old, finished_at=recent),
+        dict(task_id="live", status="running", agent="codex", model="m", server="peer",
+             started_at=old, finished_at=None),
+    ]
+    assert [r["task_id"] for r in listed("--full", "--all")] == ["finished", "history", "legacy", "live", "earlier"]
+    assert listed("--full", "--status", "running")[0]["prompt"] == "private"
+    read = task_record_store.read_task_record_bytes_with_stat
+
+    def check_read(path, **kwargs):
+        assert path != history
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(task_record_store, "read_task_record_bytes_with_stat", check_read)
+    assert [r["task_id"] for r in listed()] == ["finished", "live"]
+
+
+def test_list_recovers_replaced_spawn_before_filtering_despite_damaged_neighbors(aged_store, monkeypatch, capsys):
+    """A stale terminal index hides a replacement, or a malformed file prevents active recovery and strict JSON."""
+    tasks = aged_store.root
+    monkeypatch.setattr(task_record_store, "_TASK_INDEX_MIN_FILES", 1)
+
+    def listed(*args):
+        assert cli.main(["list", *args]) == 0
+        return json.loads(capsys.readouterr().out, parse_constant=pytest.fail)
+
+    old = "2024-01-01T00:00:00Z"
+    path = aged_store.write("past.json", status="done", started_at=old, finished_at=old)
+    os.utime(path, (1, 1))
+    assert listed() == []
+    replacement = tasks / "new"
+    replacement.write_text(json.dumps(dict(schema_version=2, task_id=path.stem, status="spawning",
+                                          started_at=old, run_nonce="b" * 32, pid=None)))
+    os.utime(replacement, (1, 1))
+    replacement.replace(path)
+    (tasks / "broken.json").write_text('{"task_id":')
+    (tasks / "foreign.json").write_text('{"schema_version":2,"task_id":"other","status":"running"}')
+    aged_store.write("bad-status.json", status=["running"])
+    rows = listed("--status", "crashed")
+    assert [(r["task_id"], r["status"]) for r in rows] == [("past", "crashed")]
+    assert json.loads(path.read_text())["returncode_reason"] == "spawn_process_missing"
+    assert listed("--status", "spawning") == []
 
 
 CHILD = {"parent_task_id": "turn", "parent_run_nonce": "a" * 32}

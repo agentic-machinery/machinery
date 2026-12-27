@@ -36,6 +36,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -516,11 +517,26 @@ def read_task_record_bytes_with_stat(
             return counterpart, raw, opened
 
 
+# An ISO-8601 UTC date-time as now() (+00:00) or Monitor (Z) writes it: ASCII digits, a T separator, at most
+# microseconds. datetime.fromisoformat alone also accepts other separators and forms.
+_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
+
+
+def parse_utc_timestamp(value: object) -> datetime | None:
+    """``value`` as an aware UTC datetime when it is exactly such a timestamp, else None."""
+    if not isinstance(value, str) or not _UTC_TIMESTAMP.fullmatch(value):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:  # a field out of range, such as month 13
+        return None
+
+
 _TASK_INDEX_HEADER = "# task-index-v1"
 _TASK_INDEX_DIR_NAME = "dispatcher-cache"
 _TASK_INDEX_SETTLE_S = 2.0  # not-a-parameter: filesystem timestamp settle guard matching dispatch_admission
 _TASK_INDEX_MIN_FILES = 64  # not-a-parameter: internal directory-size threshold for maintaining the index file
-_TASK_INDEX_BAD_CHARS = ("\t", "\n", "\r", "\x00")
+_TASK_INDEX_BAD_CHARS = re.compile(r"[\t\n\r\x00\ud800-\udfff]")
 _TASK_INDEX_ACTIVE = frozenset({"spawning", "running"})
 _TASK_INDEX_OPTIONAL_STR_FIELDS = (
     "mode",
@@ -570,7 +586,7 @@ def _task_index_path(tasks_dir: Path, *, is_archive: bool) -> Path:
 
 
 def _has_bad_index_char(value: str) -> bool:
-    return any(bad in value for bad in _TASK_INDEX_BAD_CHARS)
+    return _TASK_INDEX_BAD_CHARS.search(value) is not None
 
 
 def _encode_task_index_row(name: str, stat_sig: str, record: dict[str, Any]) -> str | None:
@@ -596,12 +612,19 @@ def _encode_task_index_row(name: str, stat_sig: str, record: dict[str, Any]) -> 
             values.append(raw)
         else:
             return None
+    # The optional v1 tail lets list render settled records without opening their payloads.
+    # An empty column means null, so keep unusual values on the original reader.
+    extra = [record.get("model"), record.get("server")]
+    if all(v is None or (isinstance(v, str) and v and not _has_bad_index_char(v)) for v in extra):
+        values.extend(v or "" for v in extra)
+    when = parse_utc_timestamp(record.get("finished_at") or record.get("started_at"))
+    values.append(when.isoformat(timespec="microseconds") if when else "")
     return "\t".join(values) + "\n"
 
 
 def _decode_task_index_rest(name: str, status: str, rest: str) -> TaskIndexRow | None:
     parts = rest.rstrip("\n").split("\t")
-    if len(parts) != 13:
+    if len(parts) not in (13, 14, 16):
         return None
     pr_text = parts[1]
     if pr_text:
@@ -628,6 +651,49 @@ def _decode_task_index_rest(name: str, status: str, rest: str) -> TaskIndexRow |
         agent=parts[11],
         worktree_path=parts[12],
     )
+
+
+class ListedTask(dict[str, Any]):
+    """Seven fields of a settled index hit. No recovery or sanitization is due."""
+
+
+def _listed_task(
+    name: str, line: str, status: str, rest: str, window: tuple[frozenset[str], str],
+    updates: dict[str, str | None] | None,
+) -> ListedTask | None:
+    """None requires a payload read. An empty projection is outside the window.
+
+    After name, signature and status, v1 stores 13 columns. The optional tail
+    adds a normalized date, preceded by model and server when both are encodable.
+    """
+    terminal, cutoff = window
+    columns = rest.count("\t") + 1
+    if not rest.endswith("\n"):
+        return None
+    if columns == 13:
+        # Upgrade an old row without reopening its payload. If it comes back into
+        # the window (clock adjustment), retrieve the missing fields from disk.
+        prior = _decode_task_index_rest(name, status, rest)
+        end = parse_utc_timestamp(prior.finished_at or prior.started_at) if prior else None
+        if status not in terminal or end is None or (when := end.isoformat(timespec="microseconds")) >= cutoff:
+            return None
+        if updates is not None:
+            updates[name] = line[:-1] + "\t" + when + "\n"
+        return ListedTask()
+    if columns not in (14, 16):
+        return None
+    # Fixed-width UTC timestamps compare in chronological order, including fractional seconds.
+    when = rest.rpartition("\t")[2].removesuffix("\n")
+    if when and (len(when) != 32 or not when.endswith("+00:00")):
+        return None
+    if status in terminal and when and when < cutoff:
+        return ListedTask()
+    if columns == 14:
+        return None
+    fields = rest.split("\t")
+    return ListedTask(task_id=fields[0], status=status, agent=fields[11] or None,
+                      model=fields[13] or None, server=fields[14] or None,
+                      started_at=fields[9] or None, finished_at=fields[10] or None)
 
 
 def _open_index_reader(path: Path) -> Any | None:
@@ -786,6 +852,7 @@ def iter_indexed_task_records(
     not_before: float | None = None,
     on_error: Callable[[Path, OSError], None] | None = None,
     inventory: TaskInventory | None = None,
+    list_window: tuple[frozenset[str], str] | None = None,
     parse_record: Callable[[Path, bytes], dict[str, Any] | None] = parse_task_record,
 ) -> Generator[tuple[Path, dict[str, Any]]]:
     """Stream task records matching index filters via a stat-validated sorted merge-join.
@@ -796,9 +863,13 @@ def iter_indexed_task_records(
     Missing, stale, corrupt, non-regular, symlinked, active, foreign, misnamed, or damaged
     entries always read and validate from disk.
 
+    Only list_window may substitute a ListedTask on a hit. It supplies terminal statuses
+    and a fixed-width UTC cutoff. Unsettled records always reach the caller in full.
     Inventory callers receive parse and read errors in scan order, including for records
     without IDs. ``on_error`` covers listing and file types. Neither relaxes strict mode.
     """
+    if list_window is not None and (strict or inventory is not None or match_index is not None):
+        raise ValueError("compact listing cannot replace complete inventory records")
     global _SCAN_DEPTH
     with _FOREIGN_LOCK:
         _SCAN_DEPTH += 1
@@ -921,6 +992,14 @@ def iter_indexed_task_records(
                                     continue
                                 if statuses is not None and hit_status not in statuses:
                                     continue
+                                if list_window is not None:
+                                    projection = _listed_task(
+                                        name, old_line, hit_status, hit_rest, list_window, write_updates,
+                                    )
+                                    if projection is not None:
+                                        if projection:
+                                            yield directory / name, projection
+                                        continue
                                 if match_index is not None:
                                     row = _decode_task_index_rest(name, hit_status, hit_rest)
                                     if row is not None and not match_index(row):
