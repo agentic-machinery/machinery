@@ -67,7 +67,6 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     assert registry["docs-knowledge"] == [5535]
     assert registry["devops"] == [5703, 10844]
     assert registry["monitor"] == [7919]
-    assert registry["seminars-bio"] == [4431, 4215]
     assert registry["epics"] == [LIVE, 12239, 12504, 13276, 13452, 13588, 13668, 13882]
     assert registry["ukrainian-llm-eval"] == [13277]
     audit = load_registry(REGISTRY_PATH, audit_only=True)
@@ -75,7 +74,6 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     assert "docs-knowledge" not in audit
     assert "devops" not in audit
     assert "monitor" not in audit
-    assert audit["seminars-bio"] == [4431]
     assert audit["epics"] == [LIVE, 12239, 12504, 13276, 13452, 13588, 13668, 13882]
     assert audit["ukrainian-llm-eval"] == [13277]
     audit_roots = {epic for epics in audit.values() for epic in epics}
@@ -85,6 +83,19 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
 
     machinery_audit = load_registry(REGISTRY_PATH, repo="machinery", audit_only=True)
     assert machinery_audit == {"epics": [1415, 1532, 1907, 2145, 2425, 2631, 2862, 3151, 3744]}
+
+
+@pytest.mark.parametrize(
+    ("stream", "registered_roots", "audit_roots"),
+    [
+        ("seminars-bio", [4431, 4215, 14792], [4431, 14792]),
+        ("curriculum-upgrade", [7994, 14793], [7994, 14793]),
+    ],
+)
+def test_full_and_overflow_roots_remain_in_the_same_stream(stream, registered_roots, audit_roots):
+    """Detect missing overflow roots or loss of membership traversal for full roots."""
+    assert load_registry(REGISTRY_PATH)[stream] == registered_roots
+    assert load_registry(REGISTRY_PATH, audit_only=True)[stream] == audit_roots
 
 
 def test_audit_assigns_program_child_to_exactly_one_epic_and_stream():
