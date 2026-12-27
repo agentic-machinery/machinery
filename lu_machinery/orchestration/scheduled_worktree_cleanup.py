@@ -1133,6 +1133,7 @@ class GitHubReads:
     """
 
     def __init__(self) -> None:
+        self.kept_branches: dict[Path, set[str]] = {}
         self.refusal: str | None = None
         self._seen = github_client._LAST_REFUSAL.get()
         self._indexes: dict[str, tuple[PullIndex | None, str | None]] = {}
@@ -1262,7 +1263,7 @@ def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, 
     try:
         if apply:
             # Once the run is degraded, settlement's proof reads are refused before they are sent.
-            with dispatcher_git.github_degraded_when(github.degraded):
+            with dispatcher_git.github_degraded_when(github.degraded, kept_branches=github.kept_branches):
                 worker.settle_left_worktrees(salvage=True)
     except Exception as exc:  # one failed record must not hide the others' state
         complete, error = False, f"settlement retry failed ({type(exc).__name__})"
@@ -1291,6 +1292,11 @@ def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, 
                 or (record.get("options") or {}).get("cwd")
                 or not isinstance(path, str) or not path or not Path(path).is_dir()):
             continue
+        preview = {}
+        if not apply and worker._tree_needs_retry(record) and dispatcher_git.interrupted_start(record):
+            preview = dispatcher_git.settle_worktree(
+                record, borrowed=lambda current=record: worker._provider_alive(current) is not False
+                or worker._borrowed(current), preview=True, preview_interrupted=True)
         reason = record.get("worktree_disposition_reason") or "unsettled"
         trees.append({
             "identity": record.get("task_id"),
@@ -1298,7 +1304,8 @@ def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, 
             "worktree_path": path,
             "disposition": record.get("worktree_disposition"),
             "reason": reason,
-            "detail": record.get("worktree_disposition_detail"),
+            "detail": preview.get("worktree_disposition_detail") or record.get("worktree_disposition_detail"),
+            "would_remove": preview.get("worktree_disposition_reason") == "interrupted_checkout",
             "safety_stop": record.get("worktree_disposition") == "error" or reason in SAFETY_STOP_REASONS,
         })
     return {"complete": complete, "error": error, "unreadable": unreadable, "trees": trees}
@@ -1350,7 +1357,7 @@ def cleanup_stale_origin_branches(
 ) -> list[dict[str, Any]]:
     """Delete origin heads only with merged/closed, ancestry, or remote-ref proof."""
     github = github or GitHubReads()
-    checked_out = _checked_out_branches(repo_root)
+    checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
     results: list[dict[str, Any]] = []
     for branch, head_sha in _origin_heads(repo_root):
         if branch in checked_out:
@@ -1549,7 +1556,7 @@ def cleanup_gone_local_branches(
 ) -> list[dict[str, Any]]:
     """Delete gone-upstream branches only with containment proof, never by name."""
     github = github or GitHubReads()
-    checked_out = _checked_out_branches(repo_root)
+    checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
     results: list[dict[str, Any]] = []
     for branch, head_sha in _gone_local_branches(repo_root):
         if branch in checked_out:
@@ -1702,7 +1709,7 @@ def cleanup_untracked_local_branches(
     A branch a running task names is kept, and so is every one when that check is unavailable.
     """
     github = github or GitHubReads()
-    checked_out = _checked_out_branches(repo_root)
+    checked_out = _checked_out_branches(repo_root) | github.kept_branches.get(repo_root, set())
     results: list[dict[str, Any]] = []
     for branch, head_sha in _untracked_local_branches(repo_root):
         if branch in checked_out:
@@ -2011,7 +2018,7 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
         names, protected_error = github.protected_branches(repo)
         if names is None:
             raise RuntimeError(protected_error or "protected-branch state unknown")
-        return set(names)
+        return set(names) | github.kept_branches.get(repo, set())
 
     def issue_lookup(repo: Path, issue: int) -> tuple[branch_sweep.IssueClosure | None, str | None]:
         if github.degraded():
@@ -2331,6 +2338,7 @@ def build_receipt(
             "task_scratch_bytes_freed": task_scratch_bytes_freed,
             "task_scratch_preserved": task_scratch_preserved,
             "retained_count": len(retained_trees),
+            "interrupted_would_remove": sum(bool(tree.get("would_remove")) for tree in retained_trees),
             "retained_safety_stops": sum(tree["safety_stop"] for tree in retained_trees),
             # False when no scan ran or one was incomplete: retention history must not be cleared from it.
             "retained_complete": bool(retained and retained["complete"]),
@@ -2520,6 +2528,7 @@ def build_public_summary(
             "task_scratch_bytes_freed": summary.get("task_scratch_bytes_freed", 0),
             "task_scratch_preserved": summary.get("task_scratch_preserved", 0),
             "retained_count": summary.get("retained_count", 0),
+            "interrupted_would_remove": summary.get("interrupted_would_remove"),
             "retained_safety_stops": summary.get("retained_safety_stops", 0),
             "retained_complete": summary.get("retained_complete", False),
             "github_degraded": summary.get("github_degraded", False),

@@ -826,6 +826,7 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
         "task_scratch_bytes_freed": 0,
         "task_scratch_preserved": 0,
         "retained_count": 0,
+        "interrupted_would_remove": 0,
         "retained_safety_stops": 0,
         "retained_complete": True,
         "github_degraded": True,

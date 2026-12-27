@@ -630,6 +630,7 @@ tests/orchestration/test_release_pause.py
 tests/orchestration/test_reused_worktree_retention.py
 tests/orchestration/test_run_scheduled_backup.py
 tests/orchestration/test_safe_git_context.py
+tests/orchestration/test_scheduled_worktree_broken_start.py
 tests/orchestration/test_scheduled_worktree_cleanup.py
 tests/orchestration/test_settle_public_causes.py
 tests/orchestration/test_stale_task_records.py
