@@ -348,17 +348,16 @@ def combine(step: Mapping[str, Any], ev: dict[str, Any], checked: Mapping[str, A
                   explanation="Run not confirmed for this revision.")
 
 
-def public_edition(edition: dict[str, Any], footer: bytes) -> dict[str, Any] | None:
+def public_number(issued: str, description: str, footer: bytes) -> str:
     """Read PageVersion.astro's output. A cached footer from a different edition is not evidence."""
     rows = re.findall(rb"<small data-page-version\b[^>]*>\s*<span[^>]*>Version ([0-9]+\.[0-9]+) [^<]*"
                       rb'<time datetime="([0-9-]+)"[^>]*>[^<]+</time></span> [^ ]+ ([^<]+)</small>', footer)
     if len(rows) != 1:
-        return None
+        raise ValueError("unreadable lesson footer")
     version, date, change = rows[0]
-    selected = edition["selected"]
-    if date.decode() != selected["date"] or html.unescape(change.decode().strip()) != selected["change"]:
-        return None
-    return {**edition, "selected": {**selected, "version": version.decode()}}
+    if date.decode() != issued or html.unescape(change.decode().strip()) != description:
+        raise ValueError("footer belongs to another edition")
+    return bytes(version).decode()
 
 
 def release(edition: dict[str, Any] | None, checked: Mapping[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:

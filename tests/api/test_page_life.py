@@ -3639,3 +3639,20 @@ def test_published_lesson_keeps_publisher_steps_after_unrelated_merges_but_not_n
     audio.write_bytes(b"new")
     _git_commit_all(repo, "Replace the recording")
     assert collect()["release"]["verdict"] == "unknown"
+
+
+def test_old_footer_does_not_hide_a_revised_lesson_for_the_whole_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale site response must be retried even when the deployment SHA has not changed."""
+    copies = iter(["Old", "Revised"])
+
+    def fetch(*args: Any, **kwargs: Any) -> bytes:
+        return (f'<small data-page-version lang="en"><span>Version 1.1 · <time datetime="2026-12-27">'
+                f'2026-12-27</time></span> · {next(copies)}</small>').encode()
+
+    monkeypatch.setattr(subprocess, "check_output", fetch)
+    def number() -> str:
+        return page_life._lesson_number("a1/lesson-04", "d" * 40, "2026-12-27", "Revised", page_life._lesson_footer)
+
+    with pytest.raises(ValueError, match="another edition"):
+        number()
+    assert number() == "1.1"

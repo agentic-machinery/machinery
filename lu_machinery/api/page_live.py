@@ -158,9 +158,9 @@ class Live:
         def read(row: dict[str, Any]) -> Pull:
             key = (row["number"], row["head"]["sha"])
             files = dict(known[key].files) if key in known else None
-            if files is None and re.fullmatch("[0-9a-f]{40}", key[1]):
+            if files is None and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (main["sha"], key[1])):
                 # The content checkout already has most PRs. Compare the immutable head to its merge base.
-                diff = self._git("diff", "--no-renames", "--name-status", "-z", f"HEAD...{key[1]}", "--")
+                diff = self._git("diff", "--no-renames", "--name-status", "-z", f"{main['sha']}...{key[1]}", "--")
                 if diff.returncode == 0:
                     fields = iter(diff.stdout.rstrip("\0").split("\0") if diff.stdout else ())
                     files = {path: "removed" if mode == "D" else "modified" for mode, path in zip(fields, fields, strict=True)}
@@ -516,8 +516,13 @@ class Live:
             self._ctx, since=datetime.fromtimestamp(now, UTC) - _RECENT)
 
         def pages(paths: Iterable[str]) -> set[str]:
-            files = [{"filename": path, "status": "modified"} for path in paths]
-            return set(page_proof.pr_paths(files, include_notes=True))
+            found: set[str] = set()
+            for path in paths:
+                try:
+                    found.update(page_proof.pr_paths([{"filename": path, "status": "modified"}], include_notes=True))
+                except ValueError:
+                    continue  # A glob or unrelated document cannot name a page.
+            return found
 
         pulls: dict[str, list[int]] = {}
         for pull in github.pulls:

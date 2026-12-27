@@ -801,3 +801,22 @@ def test_unpublished_merge_cannot_replace_the_version_shown_on_the_public_page(w
     pending = watch.after_github()["page"]
     assert pending["versions"]["selected"]["version"] == "0.9"
     assert pending["places"]["merged_not_public"]
+
+
+def test_lagging_checkout_does_not_attribute_other_merged_pages_to_a_pull_request(watch: Watch) -> None:
+    """A proposal based on newer main used to claim every other page merged since the checkout."""
+    github = watch.github
+    behind = github.main
+    _write_json(github.repo / CHECK, {})
+    github.main = _git_commit_all(github.repo, "Another page was merged")
+    github.propose(7, lambda: _write_json(github.repo / "site/src/data/a1/lessons/lesson-08/input.json", {}))
+    github.git("checkout", "-q", "--detach", behind)
+    watch.live.read_github()
+    assert watch.live.overview()["pulls"] == {"a1/lesson-08": [7]}
+
+
+def test_unmappable_path_cannot_hide_a_worker_on_another_page(watch: Watch, ctx: MonitorContext) -> None:
+    """A path glob inside one worker's scope broke all activity for the open list."""
+    _task(ctx, "worker", owned_paths=["site/src/data/bio/entries/*/entry.json",
+                                     "site/src/data/a1/lessons/lesson-08/lesson.ts"])
+    assert "a1/lesson-08" in watch.live.overview()["running"]

@@ -3861,9 +3861,8 @@ def _deployed_versions(root: Path, page: str, commit: str) -> dict[str, Any] | N
         return None
 
 
-@lru_cache(maxsize=128)
 def _lesson_footer(page: str, deployment: str) -> bytes:
-    """Only public lessons, from the configured site. Cache successful reads per deployment."""
+    """Only public lessons, from the configured site."""
     from lu_machinery.ops.page_proof import SITE  # noqa: PLC0415  # lazy-ok: the publisher uses workflow readers
 
     # Match the public-page checker. No redirects, user curl settings or unbounded response.
@@ -3871,11 +3870,17 @@ def _lesson_footer(page: str, deployment: str) -> bytes:
         raise ValueError("not a public lesson")
     body = subprocess.check_output(
         ["curl", "--disable", "--silent", "--fail", "--max-time", "3", "--max-filesize", str(_MAX_JSON_BYTES),
-         f"https://{SITE.split('/')[1]}/{page}/"],
+         f"https://{SITE.split('/')[1]}/{page}/?revision={deployment}"],
         timeout=float(_PAGES_SCHEDULE["timeout_s"]), stderr=subprocess.DEVNULL,
     )
     start = body.index(b"<small data-page-version")
     return body[start:body.index(b"</small>", start) + len(b"</small>")]
+
+
+@lru_cache(maxsize=128)
+def _lesson_number(page: str, deployment: str, issued: str, change: str, read: Callable[[str, str], bytes]) -> str:
+    """Only matching results enter the cache. A previous edition may still be served after deployment."""
+    return page_state.public_number(issued, change, read(page, deployment))
 
 
 def _publication(record: Mapping[str, Any], head: str | None, root: Path, page: str,
@@ -5032,7 +5037,9 @@ def collect_page_life_snapshot(
             if (versions and lesson_footer and public_key.startswith("a1/") and proposal is None
                     and (deployed or waiting or places["public_site"]["state"] == "public")):
                 try:
-                    versions = page_state.public_edition(versions, lesson_footer(public_key, deployed_head or head or ""))
+                    selected = versions["selected"]
+                    number = _lesson_number(public_key, deployed_head or head or "", selected["date"], selected["change"], lesson_footer)
+                    versions = {**versions, "selected": {**selected, "version": number}}
                 except (OSError, ValueError, subprocess.SubprocessError):
                     versions = None
 
