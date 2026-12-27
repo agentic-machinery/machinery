@@ -456,7 +456,8 @@ def test_records_hold_every_answer_in_the_form_that_the_publication_check_accept
 def test_every_fault_keeps_the_reason_of_its_own_repair(site):
     """Defect class: two faults with the same words of the checker, and both get the reason of the last one."""
     site.run()
-    rows = [{"id": IDS[0], "verdict": "ok"}, {"id": f"{IDS[1]}, {IDS[2]}", "verdict": "wrong", "why": "Wrong date"},
+    rows = [{"id": IDS[0], "verdict": "ok"}, {"id": f"{IDS[1]}, {IDS[2]}, ", "verdict": "wrong", "why": "Wrong date"},
+            {"id": "deadbeef", "verdict": "wrong", "why": "No such number"},
             {"id": IDS[3], "verdict": "wrong", "why": "Wrong date"}, {"id": IDS[2], "verdict": "wrong", "why": "Wrong date"},
             {"id": " ".join(IDS[4:]), "verdict": "ok"}]
     site.finish("gpt-1", reply="\n".join(map(json.dumps, rows)))
@@ -466,8 +467,9 @@ def test_every_fault_keeps_the_reason_of_its_own_repair(site):
     site.finish("repair-1", reply="\n".join(json.dumps({"point": p["point"], "status": "declined", "proof": f"Note {n}"})
                                              for n, p in enumerate(points, 1)))
     site.complete()
-    faults = site.said[0]["comparisons"][0]["faults"]
-    assert [f["proof"] for f in faults] == ["Note 1", "Note 1 / Note 3", "Note 2"] and {f["kind"] for f in faults} == {"wrong"}
+    compared = site.said[0]["comparisons"][0]
+    assert [f["proof"] for f in compared["faults"]] == ["Note 1", "Note 1 / Note 4", "Note 3"] and {f["kind"] for f in compared["faults"]} == {"wrong"}
+    assert "deadbeef" not in compared["answer"]
 
 
 def test_a_later_repair_does_not_make_the_checker_an_author_of_what_it_read(site):
@@ -524,6 +526,21 @@ def test_two_readings_of_different_texts_do_not_count_together(site):
     assert "gpt-3" in site.parts()
 
 
+def test_reader_who_stopped_early_gets_one_order_when_the_text_must_be_read_whole_again(site):
+    """Defect class: the rest of the old order and the new order under one task ID, so one overwrites the other."""
+    site.run()
+    site.finish("gpt-1", reply="\n".join(json.dumps({"id": i, "verdict": "ok"}) for i in IDS[:4]))
+    site.finish("claude-1", status="failed")
+    site.finish()
+    new = [*IDS[:5], "f" * 8]
+    site.push(head="2", parts={"1": ["other"], "2": ["two"]}, ids=new, open=["f" * 8])
+    site.run()
+    second, = [t for t in site.starts if site.part(t) == "gpt-2"]
+    assert proof.ORDER_SENTENCE.findall((site.tasks / f"{second}.prompt").read_text()) == new and "claude-2" in site.parts()
+    site.complete()  # The site takes the unfinished reading of the old text only after two whole ones.
+    assert [len(c["answer"].splitlines()) for c in site.said[0]["comparisons"]] == [6, 6, 4]
+
+
 @pytest.mark.parametrize("lacking, whole, started", [(0, [], []), (1, [], ["gpt-1"]), (2, ["gpt"], ["claude-1"])])
 def test_only_the_whole_readings_that_the_site_still_lacks_are_ordered(site, lacking, whole, started):
     """Defect class: a page read whole once more, although the site has all the readings that it wants."""
@@ -534,7 +551,8 @@ def test_only_the_whole_readings_that_the_site_still_lacks_are_ordered(site, lac
 
 @pytest.mark.parametrize("extra", [
     {"about_plan": ["See PRIVATE_TUTOR_PROMPT, line 4"]}, {"could": [{"issue": "Be PATIENT, and never tell a PUPIL the answer too soon!"}]},
-], ids=["marker", "passage"])
+    {"about_plan": [{"Be PATIENT, and never tell": "a\n- pupil\tthe answer\r\ntoo soon."}]},
+], ids=["marker", "passage", "passage in several lines"])
 def test_private_words_in_a_reading_stop_the_page_before_anything_is_made_of_it(site, extra):
     """Defect class: a passage of the private text that a reader repeats and the program then commits to a public branch."""
     site.tutor.write_text("Rule one.\nBe patient and\nnever tell a pupil the answer too soon. Rule three.")

@@ -339,7 +339,18 @@ def _said(row: Row, *keys: str) -> bool:
 
 
 def _ids(row: Row) -> list[str]:
-    return re.split(r"[\s,]+", str(row.get("id")))
+    return re.findall(r"[^\s,]+", str(row.get("id")))
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every text inside a decoded answer, as it reads without the escapes of JSON."""
+    if isinstance(value, dict):
+        value = [*value, *value.values()]
+    if isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, str):
+        yield value
 
 
 def repair_order(page: str, pull: Row, points: Sequence[Row], task_id: str) -> tuple[str, list[str]]:
@@ -680,7 +691,7 @@ class Work(runner.Runner):
         # One order for the whole page: the publication check knows a whole reading by its unbroken list of sentences.
         needs += [{"step": "source_check", "part": family, "family": family, "ids": text} for family in added]
         needs += [{"step": "source_check", "part": family, "family": family, "ids": rests[family], "head": whole[family]["head"]}
-                  for family in readers if family in rests]  # From the order it had, or its reading would never be a whole one.
+                  for family in readers if family in rests and family not in added]  # From the order it had, or its reading would never be a whole one.
         planned = {i for ids in done.values() for i in ids} | {i for n in needs for i in n.get("ids", ())}
         if left := [i for i in packet["open"] if i not in planned]:
             if not outside:
@@ -704,7 +715,7 @@ class Work(runner.Runner):
 
     def _private(self, attempt: Row) -> bool:
         """Whether an answer repeats the private text, from which nothing may reach a brief, a command or a record."""
-        said = json.dumps(self._reply(attempt), ensure_ascii=False)
+        said = "\n".join(_strings(self._reply(attempt)))
         words = re.findall(r"\w+", said.casefold())
         private = f" {' '.join(re.findall(r'\w+', self.private.read_text(encoding='utf-8').casefold()))} "
         return history.looks_private(said) or history.looks_private(self._answer(attempt)) or any(
@@ -806,32 +817,36 @@ class Work(runner.Runner):
 
         def comparison(rows: Sequence[Row]) -> Row:
             """One check of the record, with its faults in the order in which the site lists them."""
+            # Who wrote what this checker read. A repair that came later does not make its company an author of that text.
+            then = _json((folder / rows[0]["head"] / "packet.json").read_bytes())
             lines: list[Row] = []
             faults: dict[str, Row] = {}
             for attempt in rows:
                 points = iter(self._points(attempt))
                 for row in self._verdicts(attempt):
-                    lines.append({**row, "id": " ".join(_ids(row))})
                     proof_ = settled[next(points)["point"]]["proof"] if row["verdict"] in _FAULTS else None
+                    # The site takes no answer to a number that this text does not have.
+                    ids = [i for i in _ids(row) if i in then["sentences"]]
+                    lines += [{**row, "id": " ".join(ids)}] if ids else []
                     rest = {key: value for key, value in row.items() if key != "id"}
-                    for one in _ids(row) if proof_ else ():
+                    for one in ids if proof_ else ():
                         # The site keeps one of several equal lines, which then has the reason of each.
                         fault = faults.setdefault(json.dumps([rest, one]), {
                             "kind": row["verdict"], "why": row.get("why"), "proof": proof_})
                         if proof_ not in fault["proof"]:
                             fault["proof"] += f" / {proof_}"
-            # Who wrote what this checker read. A repair that came later does not make its company an author of that text.
-            then = _json((folder / rows[0]["head"] / "packet.json").read_bytes())
             return {"answer": "\n".join(json.dumps(line, ensure_ascii=False) for line in lines), "faults": list(faults.values()),
                     "checker": self._model(rows[0]["task_id"]), "head": rows[0]["head"], "day": last(rows)[:10],
                     "wrote": list(dict.fromkeys([*self._authors(then["agents"], told), *then["wrote"]]))}
 
-        # A whole reading is one check, also when its checker answered in two runs. It comes before the changed sentences.
+        # A whole reading is one check, also when its checker answered in two runs. Whole ones come first, because the
+        # site takes an answer to a part only of a page that was read whole.
         whole: dict[tuple[str, str], list[Row]] = {}
         for attempt in compared:
             if attempt["part"] != "changed":
                 whole.setdefault((attempt["family"], attempt["head"]), []).append(attempt)
-        comparisons = [comparison(rows) for rows in [*whole.values(), *([a] for a in compared if a["part"] == "changed")]]
+        groups = sorted(whole.values(), key=lambda rows: bool(set(rows[0]["ids"]).difference(*map(self._compared, rows))))
+        comparisons = [comparison(rows) for rows in [*groups, *([a] for a in compared if a["part"] == "changed")]]
         read = sorted((a for a in done if a["step"] == "teacher_read"), key=lambda a: str(a["finished_at"]))
         answers = [self._reply(a)[0] for a in read]
         older = {a["head"]: a for a in read if a["fingerprint"] != packet["fingerprint"]}
