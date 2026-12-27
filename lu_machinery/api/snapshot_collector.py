@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import ctypes
 import logging
+import math
 import multiprocessing
 import os
 import resource
@@ -143,6 +144,41 @@ SNAPSHOT_COLLECTOR_CORE_FLOOR_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR"
 DEFAULT_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR: int = _COLLECTOR["core_sends_per_hour"]
 DEFAULT_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR = github_client.DEFAULT_BACKGROUND_CORE_FLOOR
 SNAPSHOT_COLLECTOR_CORE_WINDOW_S = github_client.DEFAULT_CALLER_WINDOW_SECONDS
+
+
+class _BackgroundBudget(github_client.CallerBudget):
+    """Limit ordinary sends within the collector's total, including concurrent sends.
+
+    Page one uses the total directly. Both paths must reserve against the same
+    headroom and in-flight count, even when the background ceiling is full.
+    """
+
+    def __init__(self, total: github_client.CallerBudget, limit: int) -> None:
+        super().__init__(max_core_calls=limit, window_seconds=total.window_seconds,
+                         core_headroom_floor=total.core_headroom_floor, name=total.name)
+        self.total = total
+
+    def peek_refusal(self, now: float, *, observed_core: tuple[int, int] | None = None) -> tuple[str, int] | None:
+        return self.total.peek_refusal(now, observed_core=observed_core) or super().peek_refusal(now)
+
+    def reserve(
+        self, now: float, *, observed_core: tuple[int, int] | None = None,
+    ) -> tuple[bool, tuple[str, int] | None]:
+        admitted, refusal = super().reserve(now)
+        if not admitted:
+            return admitted, refusal
+        admitted, refusal = self.total.reserve(now, observed_core=observed_core)
+        if not admitted:
+            super().release(now, charged=False)
+            self.note_refusal()
+        return admitted, refusal
+
+    def release(
+        self, now: float, *, charged: bool, observed_core: tuple[int, int] | None = None,
+        prior_core: tuple[int, int] | None = None,
+    ) -> None:
+        self.total.release(now, charged=charged, observed_core=observed_core, prior_core=prior_core)
+        super().release(now, charged=charged)
 
 
 def _parse_non_negative_int_env(name: str, default: int) -> int:
@@ -676,7 +712,7 @@ class SnapshotCollector:
         self._prep_timeout_override_s = prep_timeout_override_s
         self._metrics_timeout_s = metrics_timeout_s
         self._heartbeat_interval_s = heartbeat_interval_s
-        self.github_caller_budget = (
+        self._release_budget = (
             github_caller_budget
             if github_caller_budget is not None
             else build_snapshot_collector_budget(
@@ -684,7 +720,17 @@ class SnapshotCollector:
                 core_headroom_floor=core_headroom_floor,
             )
         )
+        self.github_caller_budget = self._release_budget
+        cap = self._release_budget.max_core_calls
+        releases = next((spec for spec in self.specs if spec.key == "releases:v1:p1"), None)
+        if cap is not None and releases is not None:
+            # One core GET per refresh. Allow a late send followed by an early one.
+            spacing = releases.interval_s - releases.timeout_s
+            reserve = math.ceil(self._release_budget.window_seconds / (spacing if spacing > 0 else releases.interval_s))
+            self.github_caller_budget = _BackgroundBudget(self._release_budget, max(0, cap - reserve))
         self._github_client_factory = github_client_factory
+        self._retry_cost: dict[str, int] = {}
+        self._planning_retry_at = 0.0
         self._yielded_prep_groups: set[str] = set()
         self._next_due: dict[str, float] = {spec.key: 0.0 for spec in self.specs}
         self._next_metrics_due: float = 0.0
@@ -819,19 +865,20 @@ class SnapshotCollector:
                 jobs.append(("prep:orient", self._prep_orient, 20.0))
         return jobs
 
-    def _github_core_refusal(self) -> tuple[str, int] | None:
+    def _github_core_refusal(self, budget: github_client.CallerBudget | None = None) -> tuple[str, int] | None:
         """Return ``(reason, reset_at)`` if collector REST ``core`` budget or shared headroom floor is exhausted."""
+        budget = budget or self.github_caller_budget
         try:
             client = (
                 self._github_client_factory()
                 if self._github_client_factory is not None
-                else github_client.GitHubClient(caller_budget=self.github_caller_budget)
+                else github_client.GitHubClient(caller_budget=budget)
             )
             if hasattr(client, "core_budget_status"):
-                return client.core_budget_status(caller_budget=self.github_caller_budget)
+                return client.core_budget_status(caller_budget=budget)
         except Exception:
             logger.debug("snapshot collector could not inspect shared GitHub core budget", exc_info=True)
-        return self.github_caller_budget.peek_refusal(time.time())
+        return budget.peek_refusal(time.time())
 
     def _prep_orient(self) -> None:
         """Warm cold or expired orient sections before snapshotting orient:full / orient:lean."""
@@ -868,34 +915,62 @@ class SnapshotCollector:
         )
         self._visibility()
 
+    @staticmethod
+    def _core_reads(payload: object) -> int:
+        if isinstance(payload, planning.IssueSnapshot):
+            return payload.forge_reads.get("core", 0)
+        if isinstance(payload, dict):
+            return sum(row.get("rest_reads", 0) for row in payload.get("repositories", ()))
+        return 0
+
+    def _refresh_github_cache(
+        self, group: str, key: str, ttl: float, stored: tuple[object, float] | None, collect: Callable[[], object],
+    ) -> None:
+        """After a refusal, wait for the whole known read, not just the first free slot."""
+        budget = self.github_caller_budget
+        required = self._retry_cost.get(key, 0)
+        if required:
+            usage = budget.snapshot()
+            if usage["charged"] + usage["in_flight"] + required > usage["max_core_calls"]:
+                return
+        if group == "planning" and time.monotonic() < self._planning_retry_at:
+            return
+        if (refusal := self._github_core_refusal()) is not None:
+            self._yielded_prep_groups.add(group)
+            logger.info("snapshot collector yielding %s refresh: reason=%s reset_at=%s", group, *refusal)
+            return
+
+        def refresh() -> object:
+            before = budget.refusal_count()
+            fresh = collect()
+            planning_refused = isinstance(fresh, planning.IssueSnapshot) and fresh.forge_reads.get("core_refused")
+            if planning_refused or budget.refusal_count() > before:
+                cost = max(required, self._core_reads(fresh), self._core_reads(stored[0]) if stored else 0)
+                if planning_refused:
+                    # Planning counts even conditional 304s against its own rolling hour.
+                    self._planning_retry_at = planning._CORE_BUDGET.retry_at(max(1, cost))
+                if budget.max_core_calls is not None:
+                    self._retry_cost[key] = min(cost, budget.max_core_calls)
+                raise _BudgetYielded
+            return fresh
+
+        try:
+            with github_client.caller_budget_scope(budget, process_wide=True):
+                cache_get_or_compute(key, ttl, refresh, force=True)
+        except _BudgetYielded:
+            self._yielded_prep_groups.add(group)
+            logger.info("snapshot collector yielded mid-refresh on %s; preserving cached data", group)
+        else:
+            self._retry_cost.pop(key, None)
+            self._yielded_prep_groups.discard(group)
+
     def _prep_planning(self) -> None:
         """Synchronously refresh planning caches only when missing or past their configured TTLs."""
         issues_key = ctx_scoped_ttl_key(self.ctx, "planning", "issues", self.ctx.roots)
         stored_issues = cache_get_stored(issues_key)
         if stored_issues is None or stored_issues[1] >= planning.ISSUE_REFRESH_S:
-            refusal = self._github_core_refusal()
-            if refusal is not None:
-                self._yielded_prep_groups.add("planning")
-                logger.info(
-                    "snapshot collector yielding planning issues refresh: reason=%s reset_at=%s",
-                    refusal[0],
-                    refusal[1],
-                )
-            else:
-                def _refresh_issues() -> Any:
-                    before_refusals = self.github_caller_budget.refusal_count()
-                    fresh = planning.collect_issues()
-                    if stored_issues is not None and self.github_caller_budget.refusal_count() > before_refusals:
-                        raise _BudgetYielded
-                    return fresh
-
-                try:
-                    with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
-                        cache_get_or_compute(issues_key, planning.ISSUE_REFRESH_S, _refresh_issues, force=True)
-                    self._yielded_prep_groups.discard("planning")
-                except _BudgetYielded:
-                    self._yielded_prep_groups.add("planning")
-                    logger.info("snapshot collector yielded mid-refresh on planning issues; preserving cached data")
+            self._refresh_github_cache("planning", issues_key, planning.ISSUE_REFRESH_S, stored_issues,
+                                       planning.collect_issues)
         meters_key = ctx_scoped_ttl_key(self.ctx, "planning", "meters", self.ctx.roots)
         stored_meters = cache_get_stored(meters_key)
         if stored_meters is None or stored_meters[1] >= planning.METER_REFRESH_S:
@@ -911,35 +986,8 @@ class SnapshotCollector:
             or stored[1] >= milestones_router.REFRESH_SECONDS
             or milestones_router._has_uncollected_public_pairs(stored[0], confirmed)
         ):
-            refusal = self._github_core_refusal()
-            if refusal is not None:
-                self._yielded_prep_groups.add("milestones")
-                logger.info(
-                    "snapshot collector yielding milestones refresh: reason=%s reset_at=%s",
-                    refusal[0],
-                    refusal[1],
-                )
-                return
-
-            def _refresh_milestones() -> dict[str, Any]:
-                before_refusals = self.github_caller_budget.refusal_count()
-                fresh = milestones_router.collect_milestones(confirmed=confirmed)
-                if stored is not None and self.github_caller_budget.refusal_count() > before_refusals:
-                    raise _BudgetYielded
-                return fresh
-
-            try:
-                with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
-                    cache_get_or_compute(
-                        ms_key,
-                        milestones_router.REFRESH_SECONDS,
-                        _refresh_milestones,
-                        force=True,
-                    )
-                self._yielded_prep_groups.discard("milestones")
-            except _BudgetYielded:
-                self._yielded_prep_groups.add("milestones")
-                logger.info("snapshot collector yielded mid-refresh on milestones; preserving cached data")
+            self._refresh_github_cache("milestones", ms_key, milestones_router.REFRESH_SECONDS, stored,
+                                       partial(milestones_router.collect_milestones, confirmed=confirmed))
 
     def _milestones_history_due(self) -> bool:
         hist_key = ctx_scoped_ttl_key(self.ctx, "milestones_history")
@@ -962,34 +1010,8 @@ class SnapshotCollector:
             today_utc=today_utc,
             confirmed=confirmed,
         ):
-            refusal = self._github_core_refusal()
-            if refusal is not None:
-                self._yielded_prep_groups.add("milestones")
-                logger.info(
-                    "snapshot collector yielding milestones history refresh: reason=%s reset_at=%s",
-                    refusal[0],
-                    refusal[1],
-                )
-                return
-
-            def _refresh_history() -> dict[str, Any]:
-                before_refusals = self.github_caller_budget.refusal_count()
-                fresh = milestones_router.collect_history(confirmed=confirmed)
-                if stored_hist is not None and self.github_caller_budget.refusal_count() > before_refusals:
-                    raise _BudgetYielded
-                return fresh
-
-            try:
-                with github_client.caller_budget_scope(self.github_caller_budget, process_wide=True):
-                    cache_get_or_compute(
-                        hist_key,
-                        milestones_router.HISTORY_REFRESH_SECONDS,
-                        _refresh_history,
-                        force=True,
-                    )
-            except _BudgetYielded:
-                self._yielded_prep_groups.add("milestones")
-                logger.info("snapshot collector yielded mid-refresh on milestones history; preserving cached data")
+            self._refresh_github_cache("milestones-history", hist_key, milestones_router.HISTORY_REFRESH_SECONDS,
+                                       stored_hist, partial(milestones_router.collect_history, confirmed=confirmed))
 
     async def _run_bounded_sync_job(self, job_key: str, fn: Callable[[], Any], timeout_s: float) -> bool:
         """Run one blocking prep/maintenance callable with its own timeout and in-flight guard."""
@@ -1166,7 +1188,7 @@ class SnapshotCollector:
         return resp.status_code, out_headers, bytes(resp.body)
 
     def _spec_github_yielded(self, spec: SnapshotSpec) -> bool:
-        if spec.key.startswith("milestones:") and "milestones" in self._yielded_prep_groups:
+        if spec.key.startswith("milestones:") and self._yielded_prep_groups & {"milestones", "milestones-history"}:
             return True
         if spec.key.startswith("model-stats:planning") and "planning" in self._yielded_prep_groups:
             return True
@@ -1181,7 +1203,8 @@ class SnapshotCollector:
             return await asyncio.to_thread(self._render_cache_only_planning, spec)
         app = self._ensure_app()
         trusted = not spec.key.endswith(":public")
-        with github_client.caller_budget_scope(self.github_caller_budget):
+        budget = self._release_budget if spec.key == "releases:v1:p1" else self.github_caller_budget
+        with github_client.caller_budget_scope(budget):
             return await invoke_asgi_get(app, spec.request_target, trusted=trusted, timeout_s=spec.timeout_s)
 
     def _task_observed_at(self, started_epoch: float) -> float:
@@ -1219,7 +1242,7 @@ class SnapshotCollector:
                 and self._job_runner is None
                 and spec.key == "releases:v1:p1"
                 and self.writer.has_good_snapshot(spec.key)
-                and (refusal := self._github_core_refusal()) is not None
+                and (refusal := self._github_core_refusal(self._release_budget)) is not None
             ):
                 logger.info(
                     "snapshot collector yielding %s refresh: reason=%s reset_at=%s",

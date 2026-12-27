@@ -967,7 +967,7 @@ def test_unresolved_public_selector_cannot_sign_a_partial_registry(monkeypatch: 
 @pytest.mark.parametrize("case", ["old_data", "expired_proof", "expired_view", "changed_digest"])
 @pytest.mark.usefixtures("public_registry")
 def test_data_age_cannot_expire_visibility_or_renew_a_view(tmp_path: Path, case: str) -> None:
-    """AC-06. Old source data hid both milestone pages even with a current build and proof."""
+    """Defect class: old data hides milestones or an expired release page outlives its source limit."""
     from fastapi import Request
 
     now = 1_800_000_000.0
@@ -994,16 +994,16 @@ def test_data_age_cannot_expire_visibility_or_renew_a_view(tmp_path: Path, case:
             assert record is not None
             request = Request({"type": "http", "method": "GET", "path": spec.path, "headers": []})
             response = snapshot_store.build_snapshot_response(request, spec, record, now=now)
-            if case == "old_data":
+            if case == "old_data" and spec.key != "releases:v1:p1":
                 assert response.status_code == 200, spec.key
                 assert float(response.headers["X-Snapshot-Age-S"]) == 421
                 assert response.headers["X-Snapshot-State"] == "stale"
                 if spec.aging_kind == "milestones":
-                    assert json.loads(response.body)["stale"] is True
+                    assert json.loads(bytes(response.body))["stale"] is True
             else:
                 assert response.status_code == 503, spec.key
                 assert b"visible" not in response.body
-                assert json.loads(response.body)["reason"] == "visibility_unconfirmed"
+                assert json.loads(bytes(response.body))["reason"] == "visibility_unconfirmed"
     finally:
         writer.close()
         reader.close()
