@@ -124,12 +124,18 @@ def _catalog_rescans(node: ast.FunctionDef) -> Iterator[int]:
 def _inline_setup(node: ast.FunctionDef) -> Iterator[int]:
     """The CLI must hand setup to a detached first attempt before it can enter the queue."""
     submissions = set()
+    callers = {"_dispatch"}
     for part in ast.walk(node):
-        if (isinstance(part, ast.Assign) and isinstance(part.targets[0], ast.Name)
-                and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                        and isinstance(call.func.value, ast.Name) and call.func.value.id == "queue"
-                        and call.func.attr == "submission" for call in ast.walk(part.value))):
-            submissions.add(part.targets[0].id)
+        if not isinstance(part, ast.Assign) or not isinstance(part.targets[0], ast.Name):
+            continue
+        choices = (part.value.body, part.value.orelse) if isinstance(part.value, ast.IfExp) else (part.value,)
+        for value in choices:
+            if isinstance(value, ast.Name) and value.id == "_dispatch":
+                callers.add(part.targets[0].id)
+            if (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                    and isinstance(value.func.value, ast.Name) and value.func.value.id == "queue"
+                    and value.func.attr == "submission"):
+                submissions.add(part.targets[0].id)
     if not submissions:
         return
     returns = [part for part in ast.walk(node) if isinstance(part, ast.Return)]
@@ -138,7 +144,7 @@ def _inline_setup(node: ast.FunctionDef) -> Iterator[int]:
         if handoffs and min(handoffs) < part.lineno:
             continue
         for call in ast.walk(part):
-            if (isinstance(call, ast.Call) and _call_name(call) == "_dispatch"
+            if (isinstance(call, ast.Call) and _call_name(call) in callers
                     and any(isinstance(arg, ast.Name) and arg.id in submissions for arg in call.args)):
                 yield call.lineno
 
@@ -160,7 +166,10 @@ def _session_timeouts(node: ast.FunctionDef) -> Iterator[int]:
         if isinstance(part, ast.If):
             tests = list(ast.walk(part.test))
             if (any(isinstance(t, ast.Constant) and t.value == "timeout" for t in tests)
-                    and any(_call_name(t) == "placed_sources_probe" for t in tests)):
+                    and any(isinstance(t, ast.Compare) and _call_name(t.left) == "placed_sources_probe"
+                            and len(t.ops) == 1 and isinstance(t.ops[0], ast.Is)
+                            and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value is None
+                            for t in tests)):
                 probes.append(part.lineno)
     for write in writes:
         for name, line in posts.items():

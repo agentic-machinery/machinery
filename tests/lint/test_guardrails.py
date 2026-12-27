@@ -93,6 +93,9 @@ def run(args, words):
     assert not list(scan(source.replace("    attempt =", "    if primary:\n        return queue.first_attempt(words)\n    attempt =")))
     assert not list(scan(source.replace("_dispatch(args, attempt)", "describe(args, attempt)")))
     assert not list(scan(source.replace("queue.submission", "jobs.submission")))
+    alias = source.replace("_dispatch(args", "start(args").replace(
+        "    with", "    start = partial(_dispatch, detached=True) if detached else _dispatch\n    with")
+    assert list(scan(alias)) == [(6, "caller-lifetime")]
 
 
 def test_one_tool_timeout_must_not_terminate_a_healthy_sources_session():
@@ -108,5 +111,7 @@ def relay(self, request):
         reply, error = local_error(), ""
 """
     assert not list(scan(source.replace("    if error and", recovery + "    if error and")))
+    inverted = recovery.replace("is None", "is not None")
+    assert list(scan(source.replace("    if error and", inverted + "    if error and"))) == [(8, "read-timeout")]
     assert list(scan(source + recovery)) == [(5, "read-timeout")]
     assert not list(scan(source.replace("self.placed_failure", "request_error")))
