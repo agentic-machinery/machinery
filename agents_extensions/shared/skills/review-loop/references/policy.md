@@ -139,7 +139,12 @@ tighten that path's tier; otherwise loosen with evidence.
 - **The verdict of record** is the reviewer's reply at the exact pushed head, published by
   `record_cf_verdict`. A moved head voids it, except as
   [below](#carry-an-approval-over-a-clean-update). On `security_paths.py` PRs, approval needs
-  `SECURITY_VERDICT: PASS` from the qualified critical reviewer.
+  `SECURITY_VERDICT: PASS` from the qualified critical reviewer. Put that line first in
+  `overall.explanation` and give it once. Mentioning the security verdict in a sentence
+  supplies no sign-off. Conflicting declarations and open security findings still block.
+- **Source evidence.** Follow the [draft check](ukrainian.md#check-the-draft-during-the-review)
+  during a Ukrainian review. The recorder verifies excerpts independently. It never uses the
+  wording of a summary or finding as a source citation.
 - **Mixed author families.** If the resolver returns a scoped pair, both seats APPROVE the same head, as one
   round. If one commit has several families, one qualified reviewer outside all of them reviews the whole diff. A
   trusted same-head rejection still blocks.

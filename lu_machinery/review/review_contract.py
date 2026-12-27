@@ -2551,43 +2551,52 @@ def captured_sources_events(
     return tuple(captured)
 
 
+def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
+    """Never let an unhandled container present an excerpt that no receipt or frozen item will check."""
+    reserved = {"sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
+                "source_conflict", "unsupported_by_source"}
+    pending: list[Any] = [{key: value for key, value in row.items() if key not in allowed}]
+    seen: set[int] = set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:  # YAML aliases
+            continue
+        seen.add(id(value))
+        if isinstance(value, dict):
+            if misplaced := reserved.intersection(value):
+                raise ContractError(f"CLAIM_PAYLOAD_MALFORMED: misplaced evidence field {min(misplaced)}")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
 def validate_ukrainian_reply_claims(
     reply: str, *, ledger_path: Path | None = None,
     binding: Mapping[str, Any] | None = None,
     tool_events: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, ClaimsValidationResult]:
-    """The same claim check at execution and publication, including prose outside the payload."""
+    """Check declared evidence at draft, settlement and publication, never infer citations from prose."""
     import yaml
 
-    # A second payload under another tag would be read as prose, skipping its findings checks.
+    from lu_machinery.review.verdict_parser import load_findings_json
+
     tagged = [(name, body) for name in ("ukrainian-item-judgments", "yaml", "yml", "json")
               for body in _fenced(reply, name)]
     if len(tagged) > 1:
         raise ContractError("CLAIM_PAYLOAD_COUNT: expected one review payload")
-    tag = tagged[0][0] if tagged else None
-    outside = reply
-    if tag:
-        body = tagged[0][1]
-        pattern = rf"^```{tag}[ \t]*\n.*?\n```[ \t]*$"
-        outside = re.sub(pattern, "", reply, count=1, flags=re.M | re.S)
-    else:
-        body = reply
+    tag, body = tagged[0] if tagged else (None, reply)
+    json_body = tag in {"ukrainian-item-judgments", "json"} or (not tag and body.lstrip().startswith("{"))
     try:
-        payload = yaml.safe_load(body)
-    # The reply is untrusted: besides YAMLError, PyYAML's constructors raise ValueError, KeyError,
-    # IndexError, AttributeError or OverflowError on bad scalars, and deep nesting RecursionError.
+        payload = load_findings_json(body) if json_body else yaml.safe_load(body)
     except Exception as exc:
-        if tag:
+        # Legacy unstructured replies have a verdict line followed by ordinary Markdown.
+        if tag or json_body:
             raise ContractError("CLAIM_PAYLOAD_MALFORMED: review payload is not readable") from exc
         payload = None
-    structured = isinstance(payload, dict)
-    if not structured:
-        if tag:
-            decoded = yaml.safe_dump(payload, allow_unicode=True) if payload is not None else body
-            outside += "\n" + decoded
-        payload = {}
-    elif not tag and (reply.lstrip().startswith("{") or any(key in payload for key in ("items", "findings", "evidence"))):
-        outside = ""
+    if not isinstance(payload, dict):
+        if tag or json_body:
+            raise ContractError("CLAIM_PAYLOAD_MALFORMED: expected a review object")
+        return reply, ClaimsValidationResult(0, 0, 0, ())
     rows = payload.get("items", [])
     if not isinstance(rows, list):
         raise ContractError("CLAIM_PAYLOAD_MALFORMED: items must be a list")
@@ -2595,22 +2604,42 @@ def validate_ukrainian_reply_claims(
     findings = payload.get("findings", [])
     if not isinstance(findings, list) or not all(isinstance(finding, Mapping) for finding in findings):
         raise ContractError("CLAIM_PAYLOAD_MALFORMED: findings must be a list of mappings")
-    working = {**payload, "items": [*rows, {
-        "id": "review-prose", "verdict": "APPROVE", "finding": outside, "sources": "none",
-    }]}
+    _check_evidence_fields(payload, {"sources", "evidence", "broadened_searches", "items", "findings"})
+    for row in rows:
+        if isinstance(row, dict):
+            _check_evidence_fields(row, {"sources", "evidence", "quote", "quotes"})
+    for finding in findings:
+        _check_evidence_fields(finding, {"sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
     sanitized, result = validate_item_claims(
-        working, ledger_path=ledger_path, binding=binding, tool_events=tool_events,
+        payload, ledger_path=ledger_path, binding=binding, tool_events=tool_events,
     )
-    sanitized["items"] = sanitized["items"][:-1]
-    if "items" not in payload:
-        sanitized.pop("items")
-    if not structured:
+    if not result.claims_unsupported:
         return reply, result
-    rendered = (json.dumps(sanitized, ensure_ascii=False, indent=2) if tag in {"ukrainian-item-judgments", "json"}
+    rendered = (json.dumps(sanitized, ensure_ascii=False, indent=2) if json_body
                 else yaml.safe_dump(sanitized, allow_unicode=True, sort_keys=False).rstrip())
     if not tag:
         return rendered + "\n", result
+    pattern = rf"^```{tag}[ \t]*\n.*?\n```[ \t]*$"
     return re.sub(pattern, lambda _: f"```{tag}\n{rendered}\n```", reply, count=1, flags=re.M | re.S), result
+
+
+def check_ukrainian_draft(
+    reply: str, tool_events: Sequence[Mapping[str, Any]], *, packet: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Reviewer-side feedback only. Never publish or persist the reviewer's own copy of an event."""
+    from lu_machinery.review.record_cf_verdict import normalize_verdict
+
+    _, checked = validate_ukrainian_reply_claims(reply, tool_events=tool_events)
+    if checked.claims_unsupported:
+        return checked.dropped_claims
+    if packet is not None:
+        verdict = item_judgments_verdict(packet, reply)
+        chunk = judge_item_reply(packet, reply, stated=verdict, ukrainian=True, source_claims_validated=True)
+        if chunk.void:
+            raise ContractError(chunk.void)
+    else:
+        normalize_verdict(reply)
+    return ()
 
 
 def validate_item_claims(
@@ -2629,7 +2658,8 @@ def validate_item_claims(
     """
     from lu_machinery.review.product_hooks import attempt_hooks
 
-    ledger = attempt_hooks().ledger()
+    if ledger_path is not None or binding is not None:
+        ledger = attempt_hooks().ledger()
     indexed: dict[str, dict[str, Any]] = {}
     all_events: list[dict[str, Any]] = []
     ambiguous_receipts: set[str] = set()
@@ -2712,8 +2742,8 @@ def validate_item_claims(
         # bound ledger records hold one text result.
         return value if isinstance(value, tuple) else ()
 
-    def text_claims(row: Mapping[str, Any], *, item: bool = False, finding: bool = False,
-                    children_handled: bool = False) -> bool:
+    def text_claims(row: Mapping[str, Any]) -> bool:
+        """Only explicit fields carry source excerpts or structured result claims."""
         nonlocal claims_total, claims_unsupported
         unsupported = False
         candidates = list(all_events)
@@ -2725,51 +2755,18 @@ def validate_item_claims(
                 if _validate_claim(claim, require_quote=False)[0]
             }
             candidates = [event for rid, event in indexed.items() if rid in receipts]
-        reference_roots = [("evidence",)]
-        if children_handled:
-            reference_roots.append(("broadened_searches",))
-        if finding:
-            reference_roots.extend((("source_conflict", "a"), ("source_conflict", "b"),
-                                    ("unsupported_by_source", "searches")))
-
-        def leaves(value: Any, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
-            if isinstance(value, str):
-                yield path, value
-            elif isinstance(value, Mapping):
-                for field, part in value.items():
-                    field_path = (*path, str(field))
-                    yield (*field_path, "__key__"), str(field)
-                    reference = path in reference_roots
-                    if not path and (item or finding) and field == "id" and isinstance(part, str):
-                        continue
-                    if not path and finding and field == "priority" and part in ("P0", "P1", "P2", "P3"):
-                        continue
-                    if finding and path == ("location",) and field == "path" and isinstance(part, str):
-                        continue
-                    if reference and field in {"receipt", "receipt_id"} and isinstance(part, str):
-                        continue
-                    if not path and finding and field == "expected" and isinstance(part, str):
-                        continue
-                    if field in {"quote", "quotes"} and (
-                        (item and not path and (isinstance(part, str) or (
-                            field == "quotes" and isinstance(part, list) and all(isinstance(quote, str) for quote in part)
-                        ))) or (reference and isinstance(part, str))
-                    ):
-                        continue
-                    # Only list rows are validated below; any other shape stays free text here.
-                    if children_handled and not path and field in {"items", "findings"} and isinstance(part, list):
-                        for child in part:
-                            if not isinstance(child, Mapping):
-                                yield from leaves(child, field_path)
-                        continue
-                    yield from leaves(part, field_path)
-            elif isinstance(value, list):
-                for part in value:
-                    yield from leaves(part, path)
-
-        for path, text in leaves(row):
-            claim_field = ".".join(path)
-            sources = path[-1] == "sources"
+        fields: list[tuple[str, str]] = []
+        if "sources" in row:
+            excerpts = row["sources"]
+            if isinstance(excerpts, str):
+                excerpts = [excerpts]
+            if not isinstance(excerpts, list) or not all(isinstance(part, str) for part in excerpts):
+                raise ContractError("CLAIM_PAYLOAD_MALFORMED: sources must be text or a list of excerpts")
+            fields.extend(("sources", part) for part in excerpts)
+        if isinstance(row.get("claim"), str):
+            fields.append(("claim", row["claim"]))
+        for claim_field, text in fields:
+            sources = claim_field == "sources"
             for clause, claims in _cited_fact_clauses(text, sources=sources):
                 claims_total += len(claims)
                 # A cited clause is supported as one excerpt, as on the base, or else part by part through the
@@ -2918,7 +2915,7 @@ def validate_item_claims(
             if has_dropped and verdict == "APPROVED":
                 item_copy["_approval_void"] = True
 
-        if text_claims(item_copy, item=True) and verdict == "APPROVED":
+        if text_claims(item_copy) and verdict == "APPROVED":
             item_copy["_approval_void"] = True
         updated_items.append(item_copy)
 
@@ -2946,7 +2943,7 @@ def validate_item_claims(
                     continue
                 f_copy = dict(finding)
                 f_id = f_copy.get("id")
-                text_claims(f_copy, finding=True)
+                text_claims(f_copy)
                 valid_receipt_ids: list[str] = []
 
                 if "evidence" in f_copy:
@@ -3015,7 +3012,7 @@ def validate_item_claims(
 
                 updated_findings.append(f_copy)
 
-    text_claims(payload, children_handled=True)
+    text_claims(payload)
     updated_payload = dict(payload)
     if "items" in payload:
         updated_payload["items"] = updated_items
