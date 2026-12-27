@@ -919,9 +919,11 @@ def place(
     nothing, since agent workers mostly wait on model APIs (#2960). Weights order eligible servers and never change what a
     task needs. A server that lacks a checkout of ``origin``, the task's ``model`` or its ``account``
     (``<agent>:<label>``) is refused with what is missing. An explicit ``server`` (main included) is honoured or
-    refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
-    are preferred over main (fill-peer-first), reserving main for main-only work or fallback when every peer
-    is full, ineligible, unreachable, or in ``awaited`` (an earlier queued start waits for it).
+    refused, never replaced. When no explicit ``server`` is requested, main and eligible peers are compared on
+    effective load (one-minute load per processor plus recent burst starts), with ``SERVER_BALANCE_MARGIN``
+    favouring the peer so main wins only when it has clearly more room; main is skipped when it is refused or in
+    ``awaited``, and falls back to main when every peer is full, ineligible, unreachable, or in ``awaited`` (an
+    earlier queued start waits for it).
     """
     if not settings.enabled:
         if canary or server not in (None, MAIN):

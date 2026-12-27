@@ -517,9 +517,18 @@ def plan_placement(
     main_refusal: str | None = None
     if server is None and (main_snap := _main_snapshot(recent_starts.get(placement.MAIN, 0), taken_at=now_mono)) is not None:
         snapshots[placement.MAIN] = main_snap
-        mode = job_class.partition(":")[2] or "read-only"
+        agent_name, _, raw_mode = job_class.partition(":")
+        mode = raw_mode or "read-only"
         try:
-            local = evaluate(mode, sweep=False, thresholds=limits, disk_guard=(mode in legacy.WRITE_CAPABLE_MODES), record_shadow=False)
+            local = evaluate(
+                mode,
+                agent=agent_name or None,
+                model=_resolved_model(agent_name, model) if agent_name else None,
+                sweep=False,
+                thresholds=limits,
+                disk_guard=(mode in legacy.WRITE_CAPABLE_MODES),
+                record_shadow=False,
+            )
             if not allows(local, "forced" if forced else None):
                 main_refusal = next(iter(local.limits_hit), "local_capacity")
         except (OSError, ValueError, Refused):

@@ -598,13 +598,15 @@ def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world,
     ("cause", "expected_reason"),
     [
         ("worker_memory_pool", "worker_memory_pool"),
+        ("class_reserve_pool", "worker_memory_pool"),
         ("memory_pressure_unknown", "host_reading"),
         ("queue_order", "queue_order"),
     ],
 )
 def test_automatic_placement_moves_to_peer_when_main_is_unavailable(world, monkeypatch, cause, expected_reason):
-    """Defect class (#3584 R1): main with a full worker memory pool, unreadable memory PSI, or an earlier
-    main-only queued ticket still beats a busier eligible peer and then fails or cuts ahead on main."""
+    """Defect class (#3584 R1, R2): main with a full worker memory pool (default or agent-class reserve),
+    unreadable memory PSI, or an earlier main-only queued ticket still beats a busier eligible peer and then
+    fails or cuts ahead on main."""
     world.enable(weight="normal")
     monkeypatch.setattr(queue, "enabled", lambda: True)
     monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
@@ -622,6 +624,19 @@ def test_automatic_placement_moves_to_peer_when_main_is_unavailable(world, monke
                 reserve_bytes=int(reserve_gib * 1024**3),
                 memory=dispatch_admission.pool_headroom.SliceMemory(
                     current=int(3.95 * 1024**3), file_cache=0, high=4 * 1024**3, max=4 * 1024**3,
+                ),
+            ),
+        )
+    elif cause == "class_reserve_pool":
+        # 2.6 GiB headroom fits the 2.5 GiB default reserve but overflows codex:read-only's 3.0 GiB class reserve.
+        monkeypatch.setenv("DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB", json.dumps({"codex:read-only": 3.0}))
+        monkeypatch.setattr(
+            dispatch_admission,
+            "probe_pool",
+            lambda reserve_gib: dispatch_admission.pool_headroom.PoolCheck(
+                reserve_bytes=int(reserve_gib * 1024**3),
+                memory=dispatch_admission.pool_headroom.SliceMemory(
+                    current=int(1.4 * 1024**3), file_cache=0, high=4 * 1024**3, max=4 * 1024**3,
                 ),
             ),
         )
