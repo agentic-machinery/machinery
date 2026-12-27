@@ -51,6 +51,12 @@ the same text confirms the step and does not move it. The owner's approval of an
 recordings it names (`sound_sha256`). Then it may also be older than a repeated final reading. Every other step keeps
 the order of the plan, and the publication follows them all.
 
+When the reading record links the approval of a step, that approval decides: its pull request and its time. The pull
+request may bring new proofs without a change of the text. When no approval is recorded there up to that time, the
+step is open, and no other pull request takes its place. A repeated approval of the same text, or a list of repairs
+without a repair, does not outdate a reading. The record of the edition (`site/page-versions`) is written after the
+publication, so the look at the public page does not wait for it.
+
 ## Which pages are here
 
 The lives, the lessons of the history course, the lessons of the new A1 course and the KubeDojo modules. The
