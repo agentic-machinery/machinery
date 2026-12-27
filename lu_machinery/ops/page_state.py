@@ -286,7 +286,13 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
             if not isinstance(info, dict) or info.keys() - {"ULIF", "marked wrong"}:
                 raise Invalid("invalid dictionary finding")
     elif kind in {"a1_receipt", "a1_sound"}:
-        fields(body, "ukrainian sound links recorded_at sound_recorded_at sound_check_run")
+        fields(body, "ukrainian sound links recorded_at sound_recorded_at sound_check_run in_print")
+        in_print = data.get("in_print", {})
+        if not isinstance(in_print, dict) or not all(
+            isinstance(sentence, str) and sentence.strip() and isinstance(reason, str) and reason.strip()
+            for sentence, reason in in_print.items()
+        ):
+            raise Invalid("invalid print-only sentences")
         fields(data.get("ukrainian", {}), "phrases right russianisms sha256 words")
         if not isinstance(data.get("sound", {}), dict):
             raise Invalid("invalid recording list")
