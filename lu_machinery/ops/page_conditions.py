@@ -87,7 +87,7 @@ def _connection(reader, cwd, env, number, head, key, fields):
         variables["cursor"] = cursor
 
 
-def _conditions(reader, cwd, env, pr, pages, read, comments):
+def _conditions(reader, cwd, env, pr, pages, read, comments, files):
     number, head = pr["number"], pr["head"]["sha"]
     paths = sorted(path for group in pages.values() for path in group)
     reviews = _connection(reader, cwd, env, number, head, "reviews", "state author{login}")
@@ -102,12 +102,19 @@ def _conditions(reader, cwd, env, pr, pages, read, comments):
         raise ValueError
     data = dict(number=number, title=pr["title"], body=pr["body"] or "", headRefOid=head,
                 comments=comments, reviews=reviews, reviewThreads=threads, files=[{"path": p} for p in paths])
+    # An exact switch can remove the reading. Keep its path for ticket checks, but
+    # never treat a missing response for a surviving record as a deletion.
+    removed = {f["filename"] for f in files if f["status"] == "removed"}
+    removed.update(f.get("previous_filename") for f in files if f["status"] == "renamed")
     records = {}
     for page, changed in pages.items():
         kind, slug = page.split("/")
         path = proof.RECORD.format(kind=kind, slug=slug)
         if path in changed:
-            records[path] = read.raw(path).decode()
+            raw = read.raw(path)
+            if raw is None and path in removed:
+                continue
+            records[path] = raw.decode()
     return teacher_conditions(data, records)
 
 
@@ -146,7 +153,7 @@ def check(number, head, evidence, reader, cwd, env):
         if pages:
             label = ", ".join(sorted(pages))
             step = "teacher conditions"
-            for fault in _conditions(reader, cwd, env, pr, pages, read, comments):
+            for fault in _conditions(reader, cwd, env, pr, pages, read, comments, files):
                 action = "unknown — restore access to" if "unreadable" in fault else "resolve"
                 failures.append(f"{label}  {step}  {action} {' '.join(fault.split())}")
     except github_client.GitHubRateLimited:

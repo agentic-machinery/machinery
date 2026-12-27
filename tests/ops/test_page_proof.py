@@ -1094,8 +1094,7 @@ def test_remote_version_uses_only_the_page_tree_when_the_full_repository_is_trun
     assert proof.version(PAGE, proof.contents(api.get, HEAD), api.get, HEAD).code == 0
 
 
-def tree_api(api, path):
-    ref = HEAD
+def tree_api(api, path, ref=HEAD):
     parts = path.split("/")
     for part in parts[:-1]:
         child = sha(f"{ref}/{part}")[:40]
@@ -1432,3 +1431,96 @@ def test_unusable_records_and_a_stale_dictionary_check_never_count_as_current(tm
     env.head_sha = truth._git_commit(env.repo, "Review (#42)", when=stamp(14))
     result = truth._evaluate_env(env, monkeypatch)
     assert result["proof_steps"][step] == ("proved" if fault == "flat dictionary" else "missing"), result["proof_failures"]
+
+
+def test_release_receipt_loses_no_required_file_steps_and_cannot_use_a_local_draft(life, publish, capsys):
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    plan = "plans/workflow/life.json"
+    workflow = json.loads((root / plan).read_text())
+    draft = "plans/bio-drafts/person/draft.md"
+    workflow["steps"].extend([
+        dict(id="draft", required_for_publish=True, proof=dict(kind="file", path="plans/bio-drafts/{slug}/draft.md")),
+        dict(id="publish", required_for_publish=True,
+             proof=dict(kind="json_field", path=LIFE, field="published", equals=True)),
+    ])
+    files = {path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json")}
+    files[plan] = json.dumps(workflow)
+    write(root / draft, "local copy")
+    assert publish(files, [LIFE])
+    assert page_history.read(root, PERSON)["publication"]["steps"]["draft"] == "missing"
+    assert publish({draft: "published copy"}, [LIFE]) is None
+    receipt = page_history.read(root, PERSON)["publication"]
+    assert receipt["head"] == HEAD and receipt["verdict"] == "proved"
+    assert all(receipt["steps"][step["id"]] == "proved" for step in workflow["steps"])
+
+
+def restored_life(api):
+    """The last deployment kept this pre-reading edition when it published the replacement."""
+    story = '{"published":true}'
+    newer = '{"published":true,"updated":true}'
+    index = f"site/page-versions/{PERSON}/index.json"
+    workflow = "plans/workflow/life.json"
+    plan = json.dumps({"steps": [
+        {"id": "teacher_read", "required_for_publish": True, "proof": {"path": "plans/teacher-reads/bio/{slug}.json"}},
+        {"id": "draft", "required_for_publish": True, "proof": {"path": "plans/bio-drafts/{slug}/draft.md"}},
+    ]})
+    draft = "plans/bio-drafts/person/draft.md"
+
+    def edition(text):
+        return dict(version="0.9", date="2026-12-25", change="First edition.",
+                    sha256=sha(json.dumps([PERSON, {LIFE: sha(text)}], separators=(",", ":"))))
+
+    old, current = edition(story), edition(newer)
+    manifest = f"site/page-versions/{PERSON}/{old['sha256']}/manifest.json"
+    bundle = dict(schema="page-bundle.v1", page=PERSON, sha256=old["sha256"], baseline=OLD,
+                  files={LIFE: sha(story), draft: sha("Draft")}, shared={workflow: sha(plan)})
+    common = {workflow: plan, manifest: json.dumps(bundle), draft: "Draft",
+              f"site/page-versions/blobs/{sha(story)}": story, f"site/page-versions/blobs/{sha('Draft')}": "Draft"}
+    for ref, selected, former, text in [(BASE, current, old, newer), (HEAD, old, current, story)]:
+        data = dict(schema="page-versions.v1", page=PERSON, selected=selected, kept=[dict(former, state="former")])
+        tree_api(api, LIFE, ref)
+        for path, value in {**common, index: json.dumps(data), LIFE: text}.items():
+            api[f"contents/{path}?ref={ref}"] = {"content": base64.b64encode(value.encode()).decode()}
+    return index, manifest, draft, workflow
+
+
+def test_exact_public_rollback_needs_no_new_readings_and_supplies_no_release_receipt(site, publish):
+    root, _, api = site
+    index, *_ = restored_life(api)
+    assert publish({}, [index, LIFE]) is None
+    assert "publication" not in page_history.read(root, PERSON)
+
+
+@pytest.mark.parametrize("fault", ["waiting", "changed bytes", "changed label", "missing draft", "added record",
+                                   "different plan", "no trusted manifest", "no trusted blob", "no baseline", "course"])
+def test_rollback_cannot_authorize_unpublished_files_or_untrusted_history(site, publish, fault):
+    _, _, api = site
+    index, manifest, draft, workflow = restored_life(api)
+    assert publish({}, [index, LIFE]) is None
+    edits = {}
+    if fault == "waiting":
+        data = proof.contents(api.get, BASE)(index)
+        data["kept"][0]["state"] = "waiting"
+        api[f"contents/{index}?ref={BASE}"]["content"] = base64.b64encode(json.dumps(data).encode()).decode()
+    elif fault == "changed label":
+        data = proof.contents(api.get, HEAD)(index)
+        data["selected"]["version"] = "1.0"
+        edits[index] = json.dumps(data)
+    elif fault == "no baseline":
+        bundle = dict(proof.contents(api.get, BASE)(manifest), baseline=None)
+        edits[manifest] = json.dumps(bundle)
+        api[f"contents/{manifest}?ref={BASE}"]["content"] = base64.b64encode(edits[manifest].encode()).decode()
+    elif fault == "no trusted manifest":
+        del api[f"contents/{manifest}?ref={BASE}"]
+    elif fault == "no trusted blob":
+        del api[f"contents/site/page-versions/blobs/{sha('Draft')}?ref={BASE}"]
+    elif fault == "missing draft":
+        del api[f"contents/{draft}?ref={HEAD}"]
+    else:
+        path = {"changed bytes": LIFE, "added record": f"plans/teacher-reads/{PERSON}.json",
+                "different plan": workflow, "course": f"site/src/content/docs/{PERSON}.mdx"}[fault]
+        edits[path] = (proof.contents(api.get, HEAD).raw(path) or b"{}").decode() + " "
+    assert publish(edits, [index, LIFE])

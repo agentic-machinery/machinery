@@ -668,7 +668,7 @@ def commit_inputs(page, head, get):
                 yield f"{folder}/{item['path']}"
 
 
-def version(page, read, get, head):
+def edition_at(page, read, get, head):
     raw = read.raw(f"site/page-versions/{page}/index.json")
     if head:
         edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw),
@@ -676,6 +676,11 @@ def version(page, read, get, head):
     else:
         edition = page_state.local_versions(product_root(), page, raw, timeout=page_life._GIT_TIMEOUT_S,
                                             max_depth=page_life._MAX_JSON_DEPTH)
+    return edition
+
+
+def version(page, read, get, head):
+    edition = edition_at(page, read, get, head)
     return Step(page, "version", 0, edition["selected"]["version"])
 
 
@@ -998,7 +1003,8 @@ def hidden(page, read, *, strict=False):
 class Reader:
     """Read JSON or raw bytes from one commit or checkout, caching each path once."""
 
-    def __init__(self, raw):
+    def __init__(self, raw, commit=None):
+        self.commit = commit
         self._raw = raw
         self._cache = {}
 
@@ -1029,7 +1035,7 @@ def contents(get, commit):
             raise OSError("incomplete page input")
         return raw
 
-    return Reader(fetch)
+    return Reader(fetch, commit)
 
 
 def public_reader(get):
@@ -1044,9 +1050,75 @@ def public_reader(get):
     return Reader(fetch)
 
 
+def restored_version(page, read, base, get, head):
+    """Only a former edition in the deployed index can stand in for fresh readings."""
+    kind, slug = page.split("/")
+    story = SWITCH[kind].format(slug)
+    folder = f"site/page-versions/{page}"
+    index = f"{folder}/index.json"
+    previous = base(index)
+    if not previous or not previous.get("kept"):
+        return None
+    selected = read(index)["selected"]
+    if not any(row.get("sha256") == selected.get("sha256") for row in previous["kept"]):
+        return None
+    prior = edition_at(page, base, get, base.commit)
+    former = next((row for row in prior["kept"] if row["state"] == "former" and
+                   {k: v for k, v in row.items() if k not in ("state", "bundle_sha256")} == selected), None)
+    if not former:
+        return None
+    if (base(story).get("published") is not True or read(story).get("published") is not True
+            or any(read.raw(f"site/src/content/docs/{page}{ext}") is not None for ext in (".md", ".mdx"))):
+        raise page_state.Invalid("not a public story restoration")
+
+    row = version(page, read, get, head)
+    bundle = former.get("bundle_sha256")
+    path = f"{folder}/{selected['sha256']}/{bundle or 'manifest'}.json"
+    raw = base.raw(path)
+    if not raw or read.raw(path) != raw or (bundle and digest(raw) != bundle):
+        raise page_state.Invalid("missing or changed public archive")
+    meta = base(path)
+    if (set(meta) != {"schema", "page", "sha256", "files", "shared", "baseline"}
+            or meta["schema"] != "page-bundle.v1" or meta["page"] != page or meta["sha256"] != selected["sha256"]):
+        raise page_state.Invalid("wrong public archive")
+
+    # Include absent proof paths too. A new receipt alongside old text is not an exact switch.
+    plan = f"{page_life.WORKFLOW_DIR_REL}/{'life' if kind == 'bio' else 'history'}.json"
+    files = set(commit_inputs(page, head, get))
+    shared = {plan, "site/src/trail-post/shell/TrailPostShell.astro", "site/src/trail-post/shell/StoryReader.astro"}
+    if kind == "bio":
+        shared.update(f"site/src/data/bio/{name}.json" for name in ("series", "people", "timeline"))
+    else:
+        shared.add("site/src/data/history/eras.json")
+    if meta["shared"].get(plan) != digest(read.raw(plan)):
+        raise page_state.Invalid("workflow changed since publication")
+    for step in read(plan)["steps"]:
+        if step["id"] == "version":
+            continue
+        spec = step["proof"]
+        for template in (spec.get("path"), *spec.get("paths", [])):
+            if template:
+                name = page_life._expand_template(template, kind=kind, slug=slug)
+                if not name:
+                    raise page_state.Invalid("invalid archive path")
+                (files if "{slug}" in template else shared).add(name)
+    for group, names in (("files", files), ("shared", shared)):
+        if {p: digest(data) for p in names if (data := read.raw(p)) is not None} != meta[group]:
+            raise page_state.Invalid("restored files differ from public archive")
+    if f"plans/teacher-reads/{page}.json" not in meta["files"] and (
+            row.reason != "0.9" or not FINGERPRINT.fullmatch(meta["baseline"] or "")):
+        raise page_state.Invalid("no public baseline")
+    for key in set(meta["files"].values()):
+        blob = f"site/page-versions/blobs/{key}"
+        data = base.raw(blob)
+        if data is None or digest(data) != key or read.raw(blob) != data:
+            raise page_state.Invalid("missing or changed archived file")
+    return row
+
+
 def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):
     read = read or contents(get, head)
-    base = public if public is not None else public_reader(get)
+    base = public
     for page in pages:
         if hidden(page, read, strict=pr is not None):
             yield Step(page, HIDDEN, 0, "")
@@ -1059,6 +1131,16 @@ def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, re
                 continue
             if row.reason == "0.9":
                 yield row
+                continue
+        if page.split("/")[0] in SWITCH and read.raw(f"site/page-versions/{page}/index.json") is not None:
+            try:
+                base = base or contents(get, deployment(get))
+                restored = restored_version(page, read, base, get, head)
+            except page_state.Invalid as exc:
+                yield Step(page, "version", 1, str(exc))
+                continue
+            if restored:
+                yield restored  # Like index-only edits, a switch cannot mint publication proof.
                 continue
         yield from prove(page, read, get, pr, head, base, review_data)
 
