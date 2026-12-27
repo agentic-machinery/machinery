@@ -56,6 +56,35 @@ def test_timer_polling_loop_fails(tmp_path: Path) -> None:
     assert all(": new sleep " not in item for item in violations)
 
 
+def test_existence_can_race_a_child_writing_json_before_the_file_is_complete(tmp_path: Path) -> None:
+    source = """
+import subprocess, sys
+
+def test_child():
+    program = '''import json, sys
+from pathlib import Path
+Path(sys.argv[2]).write_text(json.dumps({"result": 1}))
+'''
+    child = subprocess.Popen([sys.executable, "-c", program, str(other), str(output)])
+    while not output.exists():
+        check_child(child)
+    consume(output.read_text())
+"""
+    root, baseline = _tree(tmp_path, source)
+    write_baseline(baseline, [])
+    violations = evaluate(root, baseline)
+    assert len(violations) == 1
+    assert "partial-json" in violations[0]
+    assert "replace" in violations[0]
+
+    sample = root / "tests/test_sample.py"
+    sample.write_text(source.replace("output.exists()", "other.exists()"), encoding="utf-8")
+    assert evaluate(root, baseline) == []
+    atomic = source.replace("Path(sys.argv[2])", 'tmp = Path(sys.argv[2] + ".tmp")\ntmp')
+    sample.write_text(atomic.replace("}))", "}))\ntmp.replace(sys.argv[2])"), encoding="utf-8")
+    assert evaluate(root, baseline) == []
+
+
 def test_baselined_occurrence_passes_and_second_identical_occurrence_fails(tmp_path: Path) -> None:
     """Defect class: a second identical sleep in a baselined function is a new occurrence."""
 
