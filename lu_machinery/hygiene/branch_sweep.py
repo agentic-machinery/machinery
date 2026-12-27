@@ -44,7 +44,7 @@ from lu_machinery.config_layer import load_config
 from lu_machinery.hygiene.remote_branch_cleanup import KEEP_PATH
 from lu_machinery.orchestration import worktree_git as reaper
 from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
-from lu_machinery.orchestration.task_family.git_safety import remote_protected_branches
+from lu_machinery.orchestration.task_family.git_safety import remote_protected_branches, run_gh
 from lu_machinery.orchestration.task_record_store import (
     candidate_task_record_names,
     iter_task_records,
@@ -1164,14 +1164,10 @@ def _remote_holds(repo: Path) -> set[str]:
         f'defaultBranchRef{{name}} keep:object(expression:"HEAD:{KEEP_PATH}"){{... on Blob{{text isTruncated}}}}'
         " pullRequests(states:OPEN,first:100){nodes{headRefName baseRefName} pageInfo{hasNextPage}}}}"
     )
-    result = github_client.run(
-        ["gh", "api", "graphql", "-f", f"query={query}"], cwd=repo, fresh=True,
-        timeout=30, capture_output=True, text=True, check=False, env=sanitized_git_env(),
-    )
-    payload = json_depth.loads(result.stdout, max_depth=512)
-    if result.returncode or not isinstance(payload, dict) or payload.get("errors"):
+    result = run_gh(["api", "graphql", "-f", f"query={query}"], cwd=repo)
+    if result.returncode:
         raise RuntimeError("remote guard query failed")
-    data = payload["data"]["repository"]
+    data = github_client.parse_graphql_envelope(result.stdout)["data"]["repository"]
     keep, prs = data["keep"], data["pullRequests"]
     if keep["isTruncated"] is not False or prs["pageInfo"]["hasNextPage"] is not False:
         raise RuntimeError("incomplete remote guards")
