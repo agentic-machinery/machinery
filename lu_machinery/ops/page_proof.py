@@ -14,6 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -264,21 +265,20 @@ def readings(page, rec, runs, required):
         raise page_state.Invalid("invalid reading answer")
     fp = rec["fingerprint"]
     before = rec.get("before_fingerprint", fp)
-    if not answers or answers[0].get("fingerprint") != before or answers[-1].get("fingerprint") != fp:
+    versions = [answer.get("fingerprint") for answer in answers]
+    # Texts between the first and the last may be read too. A text that was left does not come back.
+    if (not all(isinstance(version, str) and FINGERPRINT.fullmatch(version) for version in versions)
+            or versions[:1] != [before] or versions[-1:] != [fp]
+            or len(list(groupby(versions))) != len(set(versions))):
         yield Step(page, "teacher_read", 1, "wrong page version")
         return
     plan = rec.get("plan_sha256")
     tutor = rec.get("tutor_sha256")
     original_plan = digest(rec["before_plan"].encode()) if "before_plan" in rec else plan
-    current = False
-    for answer in answers:
-        current |= answer.get("fingerprint") == fp
-        if answer.get("fingerprint") != (fp if current else before):
-            yield Step(page, "teacher_read", 1, "wrong page version")
-            return
+    for answer, version in zip(answers, versions, strict=True):
         if (not canonical_model_id(rec.get("model")) or not all(
             isinstance(value, str) and page_state.DIGEST.fullmatch(value) for value in (plan, tutor)
-        ) or answer.get("tutor_sha256") != tutor or answer.get("plan_sha256") != (plan if current else original_plan)):
+        ) or answer.get("tutor_sha256") != tutor or answer.get("plan_sha256") != (original_plan if version == before else plan)):
             yield Step(page, "teacher_read", 1, "model, plan or tutor differs")
             return
     names = rec.get("task", [None] * len(lines))
@@ -291,9 +291,6 @@ def readings(page, rec, runs, required):
     for line, answer, name in zip(lines, answers, names, strict=True):
         version = answer["fingerprint"]
         step = "teacher_read" if not proved or version == before != fp else "teacher_reread"
-        if not version:
-            yield Step(page, step, 1, "missing fingerprint")
-            return
         points.extend((version, point) for point in answer["must"])
         row = runs.find(step, name, model=rec["model"], fp=version, answer=line.encode())
         if row.run:
@@ -668,7 +665,7 @@ def commit_inputs(page, head, get):
                 yield f"{folder}/{item['path']}"
 
 
-def version(page, read, get, head):
+def edition_at(page, read, get, head):
     raw = read.raw(f"site/page-versions/{page}/index.json")
     if head:
         edition = page_state.versions(page, raw, lambda: page_state.fingerprint(page, commit_inputs(page, head, get), read.raw),
@@ -676,6 +673,11 @@ def version(page, read, get, head):
     else:
         edition = page_state.local_versions(product_root(), page, raw, timeout=page_life._GIT_TIMEOUT_S,
                                             max_depth=page_life._MAX_JSON_DEPTH)
+    return edition
+
+
+def version(page, read, get, head):
+    edition = edition_at(page, read, get, head)
     return Step(page, "version", 0, edition["selected"]["version"])
 
 
@@ -998,7 +1000,8 @@ def hidden(page, read, *, strict=False):
 class Reader:
     """Read JSON or raw bytes from one commit or checkout, caching each path once."""
 
-    def __init__(self, raw):
+    def __init__(self, raw, commit=None):
+        self.commit = commit
         self._raw = raw
         self._cache = {}
 
@@ -1029,7 +1032,7 @@ def contents(get, commit):
             raise OSError("incomplete page input")
         return raw
 
-    return Reader(fetch)
+    return Reader(fetch, commit)
 
 
 def public_reader(get):
@@ -1044,9 +1047,93 @@ def public_reader(get):
     return Reader(fetch)
 
 
+def restored_version(page, read, base, get, head):
+    """Only a former edition in the deployed index can stand in for fresh readings."""
+    kind, slug = page.split("/")
+    story = SWITCH[kind].format(slug)
+    folder = f"site/page-versions/{page}"
+    index = f"{folder}/index.json"
+    previous = base(index)
+    if base.raw(index) is None:
+        return None
+    if (not isinstance(previous, dict) or not isinstance(previous.get("kept"), list)
+            or not all(isinstance(item, dict) for item in previous["kept"])):
+        raise page_state.Invalid("invalid deployed version index")
+    if not previous["kept"]:
+        return None
+    candidate = read(index)
+    if not isinstance(candidate, dict) or not isinstance(candidate.get("selected"), dict):
+        raise page_state.Invalid("invalid selected edition")
+    selected = candidate["selected"]
+    if not any(row.get("sha256") == selected.get("sha256") for row in previous["kept"]):
+        return None
+    prior = edition_at(page, base, get, base.commit)
+    former = next((row for row in prior["kept"] if row["state"] == "former" and
+                   {k: v for k, v in row.items() if k not in ("state", "bundle_sha256")} == selected), None)
+    if not former:
+        return None
+    if (not all(isinstance(data, dict) and data.get("published") is True for data in (base(story), read(story)))
+            or any(read.raw(f"site/src/content/docs/{page}{ext}") is not None for ext in (".md", ".mdx"))):
+        raise page_state.Invalid("not a public story restoration")
+
+    row = version(page, read, get, head)
+    bundle = former.get("bundle_sha256")
+    path = f"{folder}/{selected['sha256']}/{bundle or 'manifest'}.json"
+    raw = base.raw(path)
+    if not raw or read.raw(path) != raw or (bundle and digest(raw) != bundle):
+        raise page_state.Invalid("missing or changed public archive")
+    meta = base(path)
+    if (not isinstance(meta, dict) or set(meta) != {"schema", "page", "sha256", "files", "shared", "baseline"}
+            or not isinstance(meta["files"], dict) or not isinstance(meta["shared"], dict)
+            or not isinstance(meta["baseline"], str | None)
+            or meta["schema"] != "page-bundle.v1" or meta["page"] != page or meta["sha256"] != selected["sha256"]):
+        raise page_state.Invalid("wrong public archive")
+
+    # Include absent proof paths too. A new receipt alongside old text is not an exact switch.
+    plan = f"{page_life.WORKFLOW_DIR_REL}/{'life' if kind == 'bio' else 'history'}.json"
+    files = set(commit_inputs(page, head, get))
+    shared = {plan, "site/src/trail-post/shell/TrailPostShell.astro", "site/src/trail-post/shell/StoryReader.astro"}
+    if kind == "bio":
+        shared.update(f"site/src/data/bio/{name}.json" for name in ("series", "people", "timeline"))
+    else:
+        shared.add("site/src/data/history/eras.json")
+    plan_raw = read.raw(plan)
+    if not plan_raw or meta["shared"].get(plan) != digest(plan_raw):
+        raise page_state.Invalid("workflow changed since publication")
+    workflow = read(plan)
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("steps"), list) or not workflow["steps"]:
+        raise page_state.Invalid("invalid archived workflow")
+    for step in workflow["steps"]:
+        if not isinstance(step, dict) or not isinstance(step.get("id"), str):
+            raise page_state.Invalid("invalid archived step")
+        if step["id"] == "version":
+            continue
+        spec = step.get("proof")
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths", []), list):
+            raise page_state.Invalid("invalid archive proof")
+        for template in (spec.get("path"), *spec.get("paths", [])):
+            if template is not None:
+                name = page_life._expand_template(template, kind=kind, slug=slug)
+                if not name:
+                    raise page_state.Invalid("invalid archive path")
+                (files if "{slug}" in template else shared).add(name)
+    for group, names in (("files", files), ("shared", shared)):
+        if {p: digest(data) for p in names if (data := read.raw(p)) is not None} != meta[group]:
+            raise page_state.Invalid("restored files differ from public archive")
+    if f"plans/teacher-reads/{page}.json" not in meta["files"] and (
+            row.reason != "0.9" or not FINGERPRINT.fullmatch(meta["baseline"] or "")):
+        raise page_state.Invalid("no public baseline")
+    for key in set(meta["files"].values()):
+        blob = f"site/page-versions/blobs/{key}"
+        data = base.raw(blob)
+        if data is None or digest(data) != key or read.raw(blob) != data:
+            raise page_state.Invalid("missing or changed archived file")
+    return row
+
+
 def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, review_data=None):
     read = read or contents(get, head)
-    base = public if public is not None else public_reader(get)
+    base = public
     for page in pages:
         if hidden(page, read, strict=pr is not None):
             yield Step(page, HIDDEN, 0, "")
@@ -1059,6 +1146,23 @@ def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, re
                 continue
             if row.reason == "0.9":
                 yield row
+                continue
+        if page.split("/")[0] in SWITCH:
+            try:
+                restored = None
+                if read.raw(f"site/page-versions/{page}/index.json") is not None:
+                    base = base or contents(get, deployment(get))
+                    restored = restored_version(page, read, base, get, head)
+            except page_state.Invalid as exc:
+                yield Step(page, "version", 1, str(exc))
+                continue
+            except github_client.GitHubRateLimited:
+                raise
+            except UNKNOWN:
+                yield Step(page, "version", 2, "cannot read edition history")
+                continue
+            if restored:
+                yield restored  # Like index-only edits, a switch cannot mint publication proof.
                 continue
         yield from prove(page, read, get, pr, head, base, review_data)
 
@@ -1098,15 +1202,15 @@ def deployment(get):
     raise ValueError
 
 
-def publication(reader, cwd, env):
-    """Only the publisher records proved steps. No diagnostic command writes history."""
+def publication(reader, cwd, env) -> tuple[str | None, str | None]:
+    """Return the exact checked commit or a refusal. Only the publisher writes history."""
     get = github(reader, cwd, env)
     refusals = []
     try:
         head = get("commits/main")["sha"]
         base_sha = deployment(get)
         public = contents(get, base_sha)
-        metadata = set()
+        metadata: set[str] = set()
         for page in comparison(get, base_sha, head, metadata):
             rows = list(target(get, head, [page], public=public, metadata=metadata))
             if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
@@ -1135,7 +1239,9 @@ def publication(reader, cwd, env):
             refusals.append("Page proof unknown because main moved")
     except UNKNOWN:
         refusals.append("Page proof unknown because the publication difference or history is unreadable")
-    return "\n".join(refusals) or None
+    if refusals:
+        return None, "\n".join(refusals)
+    return head, None
 
 
 def main(argv=None):

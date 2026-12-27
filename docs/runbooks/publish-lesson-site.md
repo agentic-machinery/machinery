@@ -79,5 +79,9 @@ the checkout and check the same revision again.
 After site checks and operator approval, use the lesson site publisher with
 `workflow-run --workflow deploy-pages.yml --ref main`. It checks pages changed since the last
 successful Pages deployment, records proof in page history and refuses missing or unreadable proof.
+The publisher supplies the checked commit as the required `sha` input. Do not pass it on the command line.
+The site workflow must require that input and compare it with `GITHUB_SHA` before building a manual dispatch.
+If main moved, repeat the publication checks on the new commit. An older workflow without this input cannot
+be used with this publisher.
 A code-only difference needs no page records. A changed record alone does not stop a publication, because readers see
 no record and the late record of a public page would close the whole site. `--pr` does check it. Verify the live site separately.

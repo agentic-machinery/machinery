@@ -229,7 +229,7 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
     monkeypatch.setenv("GH_HOST", "github.com")
     workflow = root / ".github/workflows/deploy-pages.yml"
     workflow.parent.mkdir(parents=True)
-    workflow.write_text("on:\n  workflow_dispatch:\n")
+    workflow.write_text("on:\n  workflow_dispatch:\n    inputs:\n      sha: {type: string, required: true}\n")
     api["commits/main"] = {"sha": HEAD}
     api["deployments?environment=github-pages&per_page=100"] = [{"id": 2}, {"id": 1, "sha": BASE}]
     api["deployments/2/statuses?per_page=100"] = [{"state": "failure"}]
@@ -247,9 +247,15 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
         del api["deployments/1/statuses?per_page=100"]
     sent = []
 
+    reads = 0
+
     def get(endpoint):
+        nonlocal reads
         result = api.get(endpoint)
-        if case == "moved" and endpoint == "commits/main":
+        if endpoint == "commits/main":
+            reads += 1
+        # A merge can land immediately after the final check. Never look up a new SHA to send.
+        if endpoint == "commits/main" and (case == "moved" or reads == 2):
             api[endpoint] = {"sha": BASE}
         return result
 
@@ -259,6 +265,9 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
 
     monkeypatch.setattr(proof, "github", lambda *_: get)
     fields = dict(repo="unit/public", workflow="deploy-pages.yml", ref="main", runner=send)
+    with pytest.raises(gate.PublishBlocked):
+        pub.publish("workflow-run", **fields, inputs={"sha": BASE})
+    assert not sent
     if case in {"missing", "unknown", "moved"}:
         with pytest.raises(gate.PublishBlocked, match=f"{PAGE}  final_read" if case == "missing" else "unknown"):
             pub.publish("workflow-run", **fields)
@@ -266,6 +275,7 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
     else:
         pub.publish("workflow-run", **fields)
         assert len(sent) == 1 and sent[0][:4] == ["gh", "workflow", "run", "deploy-pages.yml"]
+        assert [arg for arg in sent[0] if arg.startswith("--raw-field=")] == [f"--raw-field=sha={HEAD}"]
         history = page_history.read(root, PAGE)
         proofs = {row["task_id"]: row["publication_proof"] for row in history["tasks"] if "publication_proof" in row}
         if case == "code":
@@ -280,8 +290,29 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
             assert "publication_proof" not in page_history.public_view(private)
 
 
+def test_publisher_refuses_an_old_pages_workflow_that_cannot_bind_the_checked_commit(site, monkeypatch, synthetic_opsec):
+    root, _, api = site
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    monkeypatch.setenv("GH_HOST", "github.com")
+    workflow = root / ".github/workflows/deploy-pages.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("on:\n  workflow_dispatch:\n")
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": []}
+    with pytest.raises(gate.PublishBlocked):
+        pub.publish("workflow-run", repo="unit/public", workflow="deploy-pages.yml", ref="main",
+                    runner=lambda *args, **kwargs: pytest.fail("unbound publication"))
+
+
 LIFE = "site/src/data/bio/entries/person/entry.json"
 LESSON = "site/src/data/history/lessons/event/lesson.json"
+
+
+def publication_refusal():
+    head, refusal = proof.publication(None, None, None)
+    assert (head is None) == bool(refusal)
+    return refusal
 
 
 @pytest.fixture
@@ -296,7 +327,7 @@ def publish(site):
             "status": "ahead", "files": [{"filename": path, "status": "modified"} for path in changed]}
         for path, text in texts.items():
             api[f"contents/{path}?ref={head}"] = {"content": base64.b64encode(text.encode()).decode()}
-        return proof.publication(None, None, None)
+        return publication_refusal()
 
     return run
 
@@ -939,7 +970,7 @@ def test_repaired_exercise_on_pre_check_page_passes_publication(repair, capsys, 
     """Defect class: a pre-check docs page whose only change is an exercise form repair blocks publication."""
     root, _, setup = repair
     setup(page, before, after)
-    assert proof.publication(None, None, None) is None
+    assert publication_refusal() is None
     assert not (root / "page-history" / f"{page}.json").exists()
     assert proof.main(["--pr", "77"]) == 0
     assert f"{page}  before_check  proved  exercise form only" in capsys.readouterr().out
@@ -971,7 +1002,7 @@ def test_exercise_repair_refuses_changed_word_answer_sentence_sound_or_picture(
     """Defect class: a word, answer, sentence, sound, picture or shadowed file slips through as an exercise form repair."""
     page = "b1/aspect-past-tense"
     repair[2](page, before, after, target_waiting={page: "sha256-v2-b64:" + "B" * 43}, extra_head=extra_head)
-    refusal = proof.publication(None, None, None)
+    refusal = publication_refusal()
     assert refusal is not None and page in refusal and "missing" in refusal, fault
     assert proof.main(["--pr", "77"]) == 1
 
@@ -988,7 +1019,7 @@ def test_exercise_repair_requires_public_before_check_entry_not_invented(
     """Defect class: a page outside the live deployment's before-check.json, or an entry invented in the target commit, passes."""
     page = "b1/aspect-past-tense"
     repair[2](page, FROZEN_MARK, REPAIRED_MARK, public_waiting=public_waiting, target_waiting=target_waiting)
-    refusal = proof.publication(None, None, None)
+    refusal = publication_refusal()
     assert refusal is not None, case
     assert proof.main(["--pr", "77"]) == expected_code
 
@@ -1023,7 +1054,7 @@ def test_exercise_repair_never_applies_to_new_workflows_or_hidden_pages(
 ):
     """Defect class: a new-workflow page (A1, life, history), a graduated page or a hidden page bypasses proof via before-check.json."""
     repair[2](page, before, after, extra_base=extra_base, extra_head=extra_head)
-    refusal = proof.publication(None, None, None)
+    refusal = publication_refusal()
     assert refusal is not None and page in refusal, case
     assert proof.main(["--pr", "77"]) == 1
 
@@ -1067,7 +1098,7 @@ def test_removed_version_alone_cannot_bypass_publication(site):
     api["commits/main"] = {"sha": HEAD}
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
         "status": "ahead", "files": [{"filename": f"site/page-versions/{PAGE}/index.json", "status": "removed"}]}
-    assert PAGE in (proof.publication(None, None, None) or "")
+    assert PAGE in (publication_refusal() or "")
 
 
 def test_index_only_does_not_make_an_unchanged_public_story_owe_new_readings(site, publish):
@@ -1094,8 +1125,7 @@ def test_remote_version_uses_only_the_page_tree_when_the_full_repository_is_trun
     assert proof.version(PAGE, proof.contents(api.get, HEAD), api.get, HEAD).code == 0
 
 
-def tree_api(api, path):
-    ref = HEAD
+def tree_api(api, path, ref=HEAD):
     parts = path.split("/")
     for part in parts[:-1]:
         child = sha(f"{ref}/{part}")[:40]
@@ -1137,7 +1167,7 @@ def test_deleting_a_page_with_its_index_leaves_no_page_to_publish(site):
     api["pulls/42/files?per_page=100&page=1"] = changes
     api["commits/main"] = {"sha": HEAD}
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
-    assert proof.publication(None, None, None) is None
+    assert publication_refusal() is None
     assert proof.main(["--pr", "42"]) == 0
 
 
@@ -1155,7 +1185,7 @@ def test_removing_a_story_cannot_hide_a_surviving_course_or_block_a_retired_unve
     api["pulls/42/files?per_page=100&page=1"] = changes
     api["commits/main"] = {"sha": HEAD}
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
-    assert bool(proof.publication(None, None, None)) == course
+    assert bool(publication_refusal()) == course
     assert proof.main(["--pr", "42"]) == int(course)
 
 
@@ -1337,6 +1367,54 @@ def test_pre_repair_plan_binds_only_the_leading_parts_and_never_the_rereading(si
     assert "teacher_read  missing" in capsys.readouterr().out
 
 
+# Forms of the readings of hist/chornobyl-1986 and hist/granite-1990: a text, its plan, and the task that read it.
+MIDDLE, LATER = ("sha256-v2-b64:" + c * 43 for c in "yk")
+
+
+@pytest.mark.parametrize(("middle", "fault"), [
+    ([(MIDDLE, "new")], None),
+    ([(MIDDLE, "new"), (LATER, "new")], None),
+    ([(MIDDLE, "old")], "model, plan or tutor differs"),
+    ([(OLD, "new")], "model, plan or tutor differs"),
+    ([(MIDDLE, "new"), (OLD, "old")], "wrong page version"),
+    ([(NEW, "new"), (MIDDLE, "new")], "wrong page version"),
+    ([(None, "new")], "wrong page version"),
+    (["no final text", (MIDDLE, "new")], "wrong page version"),
+    (["no run", (MIDDLE, "new")], "no matching run"),
+    (["late run", (MIDDLE, "new")], "reading out of order"),
+])
+def test_rereading_of_a_text_between_repairs_is_proved_against_its_own_plan(site, capsys, middle, fault):
+    """Fault: an honest extra rereading is refused, or it hides a gap, a wrong plan or an unread final text."""
+    root, record, _ = site
+    case = middle.pop(0) if isinstance(middle[0], str) else None
+    packet = "The original plan."
+    plans = {"old": sha(packet), "new": record["plan_sha256"]}
+    first, last = map(json.loads, record["response"].splitlines())
+    first["plan_sha256"] = plans["old"]
+    between = [dict(last, fingerprint=fp, plan_sha256=plans[plan]) for fp, plan in middle]
+    names = ["first", *(f"middle-{n}" for n in range(len(between))), "last"]
+    answers = [first, *between, last]
+    if case == "no final text":
+        names, answers = names[:-1], answers[:-1]
+    tasks = root / "tasks"
+    for n, (name, answer) in enumerate(zip(names, answers, strict=True)):
+        if name == "middle-0" and case == "no run":
+            continue
+        minute = 10 if name == "middle-0" and case == "late run" else 2 + n
+        if name == "last":
+            minute = 6
+        prompt = f"Check {PAGE} {answer['fingerprint']}"
+        run = json.loads((tasks / "first.json").read_text())
+        write(tasks / f"{name}.json", dict(run, task_id=name, run_nonce=f"nonce-{name}", started_at=stamp(minute), finished_at=stamp(minute + 1),
+                                           prompt_sha256=sha(prompt), result_sha256=sha(json.dumps(answer))))
+        (tasks / f"{name}.prompt").write_text(prompt)
+        (tasks / f"{name}.result").write_text(json.dumps(answer))
+    response = "\n".join(map(json.dumps, answers))
+    write(root / RECORD, dict(record, before_plan=packet, task=names, response=response, response_sha256=sha(response)))
+    code, out = proof.main(["--page", PAGE]), capsys.readouterr().out
+    assert (code, fault is None or f"missing  {fault}" in out) == (int(fault is not None), True), out
+
+
 def test_duplicate_run_status_cannot_turn_a_failed_reading_into_a_pass(site, capsys):
     root, _, _ = site
     path = root / "tasks/first.json"
@@ -1432,3 +1510,128 @@ def test_unusable_records_and_a_stale_dictionary_check_never_count_as_current(tm
     env.head_sha = truth._git_commit(env.repo, "Review (#42)", when=stamp(14))
     result = truth._evaluate_env(env, monkeypatch)
     assert result["proof_steps"][step] == ("proved" if fault == "flat dictionary" else "missing"), result["proof_failures"]
+
+
+def test_release_receipt_loses_no_required_file_steps_and_cannot_use_a_local_draft(life, publish, capsys):
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    plan = "plans/workflow/life.json"
+    workflow = json.loads((root / plan).read_text())
+    draft = "plans/bio-drafts/person/draft.md"
+    workflow["steps"].extend([
+        dict(id="draft", required_for_publish=True, proof=dict(kind="file", path="plans/bio-drafts/{slug}/draft.md")),
+        dict(id="publish", required_for_publish=True,
+             proof=dict(kind="json_field", path=LIFE, field="published", equals=True)),
+    ])
+    files = {path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json")}
+    files[plan] = json.dumps(workflow)
+    write(root / draft, "local copy")
+    assert publish(files, [LIFE])
+    assert page_history.read(root, PERSON)["publication"]["steps"]["draft"] == "missing"
+    assert publish({draft: "published copy"}, [LIFE]) is None
+    receipt = page_history.read(root, PERSON)["publication"]
+    assert receipt["head"] == HEAD and receipt["verdict"] == "proved"
+    assert all(receipt["steps"][step["id"]] == "proved" for step in workflow["steps"])
+
+
+def restored_life(api):
+    """The last deployment kept this pre-reading edition when it published the replacement."""
+    story = '{"published":true}'
+    newer = '{"published":true,"updated":true}'
+    index = f"site/page-versions/{PERSON}/index.json"
+    workflow = "plans/workflow/life.json"
+    plan = json.dumps({"steps": [
+        {"id": "teacher_read", "required_for_publish": True, "proof": {"path": "plans/teacher-reads/bio/{slug}.json"}},
+        {"id": "draft", "required_for_publish": True, "proof": {"path": "plans/bio-drafts/{slug}/draft.md"}},
+    ]})
+    draft = "plans/bio-drafts/person/draft.md"
+
+    def edition(text):
+        return dict(version="0.9", date="2026-12-25", change="First edition.",
+                    sha256=sha(json.dumps([PERSON, {LIFE: sha(text)}], separators=(",", ":"))))
+
+    old, current = edition(story), edition(newer)
+    manifest = f"site/page-versions/{PERSON}/{old['sha256']}/manifest.json"
+    bundle = dict(schema="page-bundle.v1", page=PERSON, sha256=old["sha256"], baseline=OLD,
+                  files={LIFE: sha(story), draft: sha("Draft")}, shared={workflow: sha(plan)})
+    common = {workflow: plan, manifest: json.dumps(bundle), draft: "Draft",
+              f"site/page-versions/blobs/{sha(story)}": story, f"site/page-versions/blobs/{sha('Draft')}": "Draft"}
+    for ref, selected, former, text in [(BASE, current, old, newer), (HEAD, old, current, story)]:
+        data = dict(schema="page-versions.v1", page=PERSON, selected=selected, kept=[dict(former, state="former")])
+        tree_api(api, LIFE, ref)
+        for path, value in {**common, index: json.dumps(data), LIFE: text}.items():
+            api[f"contents/{path}?ref={ref}"] = {"content": base64.b64encode(value.encode()).decode()}
+    return index, manifest, draft, workflow
+
+
+def test_exact_public_rollback_needs_no_new_readings_and_supplies_no_release_receipt(site, publish):
+    root, _, api = site
+    index, *_ = restored_life(api)
+    assert publish({}, [index, LIFE]) is None
+    assert "publication" not in page_history.read(root, PERSON)
+
+
+@pytest.mark.parametrize("fault", ["waiting", "changed bytes", "changed label", "missing draft", "added record",
+                                   "different plan", "no trusted manifest", "no trusted blob", "no baseline", "course"])
+def test_rollback_cannot_authorize_unpublished_files_or_untrusted_history(site, publish, fault):
+    _, _, api = site
+    index, manifest, draft, workflow = restored_life(api)
+    assert publish({}, [index, LIFE]) is None
+    edits = {}
+    if fault == "waiting":
+        data = proof.contents(api.get, BASE)(index)
+        data["kept"][0]["state"] = "waiting"
+        api[f"contents/{index}?ref={BASE}"]["content"] = base64.b64encode(json.dumps(data).encode()).decode()
+    elif fault == "changed label":
+        data = proof.contents(api.get, HEAD)(index)
+        data["selected"]["version"] = "1.0"
+        edits[index] = json.dumps(data)
+    elif fault == "no baseline":
+        bundle = dict(proof.contents(api.get, BASE)(manifest), baseline=None)
+        edits[manifest] = json.dumps(bundle)
+        api[f"contents/{manifest}?ref={BASE}"]["content"] = base64.b64encode(edits[manifest].encode()).decode()
+    elif fault == "no trusted manifest":
+        del api[f"contents/{manifest}?ref={BASE}"]
+    elif fault == "no trusted blob":
+        del api[f"contents/site/page-versions/blobs/{sha('Draft')}?ref={BASE}"]
+    elif fault == "missing draft":
+        del api[f"contents/{draft}?ref={HEAD}"]
+    else:
+        path = {"changed bytes": LIFE, "added record": f"plans/teacher-reads/{PERSON}.json",
+                "different plan": workflow, "course": f"site/src/content/docs/{PERSON}.mdx"}[fault]
+        edits[path] = (proof.contents(api.get, HEAD).raw(path) or b"{}").decode() + " "
+    assert publish(edits, [index, LIFE])
+
+
+@pytest.mark.parametrize("fault", ["index", "base", "story", "manifest", "plan", "steps", "unavailable"])
+def test_malformed_restore_still_records_refusal_instead_of_aborting_the_batch(site, publish, fault):
+    root, _, api = site
+    index, manifest, _, plan = restored_life(api)
+
+    def put(path, data, ref=HEAD):
+        api[f"contents/{path}?ref={ref}"] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+
+    if fault == "index":
+        put(index, {})
+    elif fault == "base":
+        put(index, {"kept": [None]}, BASE)
+    elif fault == "story":
+        put(LIFE, [])
+    elif fault == "manifest":
+        for ref in (BASE, HEAD):
+            put(manifest, None, ref)
+    elif fault == "plan":
+        del api[f"contents/{plan}?ref={HEAD}"]
+    elif fault == "steps":
+        put(plan, {"steps": [None]})
+        bundle = proof.contents(api.get, BASE)(manifest)
+        bundle["shared"][plan] = sha(json.dumps({"steps": [None]}))
+        for ref in (BASE, HEAD):
+            put(manifest, bundle, ref)
+    else:
+        api[f"git/trees/{HEAD}"]["truncated"] = True
+    assert publish({}, [index, LIFE])
+    result = page_history.read(root, PERSON)["publication"]
+    assert result["steps"]["version"] == ("unknown" if fault == "unavailable" else "missing")

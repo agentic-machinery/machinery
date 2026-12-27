@@ -166,3 +166,26 @@ def test_rate_limit_reaches_keeper_with_reset_time(monkeypatch):
     with pytest.raises(publisher.github_client.GitHubRateLimited) as error:
         page_conditions.check(42, HEAD, ([], [], "seat"), None, None, {})
     assert error.value.reset_at == 9001
+
+
+def test_restored_page_with_removed_record_still_checks_review_threads(site, monkeypatch):
+    """Decoding a deleted reading blocks rollback. Skipping conditions instead would hide open objections."""
+    from tests.ops.test_page_proof import PERSON, restored_life
+
+    _, _, api = site
+    index, *_ = restored_life(api)
+    record = f"plans/teacher-reads/{PERSON}.json"
+    files = [{"filename": name, "status": "removed" if name == record else "modified"} for name in (LIFE, index, record)]
+    api["pulls/42"].update(changed_files=len(files), title="Restore", body="Refs #3", comments=0)
+    threads = []
+
+    def conditions(pr, records):
+        assert not records and {"path": record} in pr["files"]
+        return ["unresolved"] if pr["reviewThreads"] else []
+
+    monkeypatch.setattr(page_conditions, "teacher_conditions", conditions)
+    monkeypatch.setattr(page_conditions, "_connection", lambda *args: threads if args[-2] == "reviewThreads" else [])
+    args = (42, HEAD, (files, [], "seat"), None, None, {})
+    assert page_conditions.check(*args) is None
+    threads.append({"id": "T", "isResolved": False, "path": record})
+    assert "unresolved" in page_conditions.check(*args)

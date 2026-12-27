@@ -79,6 +79,28 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_stale"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.monitor_pages:pages_fresh"}
 
+  - id: green-checks
+    source: {kind: api, ref: "GitHub head checks and workflow runs"}
+    detector: lu_machinery.signals.detectors.green_checks:detect_green_checks
+    level: record-only
+    opaque_category: ops
+    owner: cto
+    handler: lu_machinery.signals.handlers.green_checks:repair
+    mode: act
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 36, cooldown_s: 60, attempts: 10}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 300}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 1800
+    runbook: docs/runbooks/ci-gate.md#green-checks
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_failed"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_passed"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_pending"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_unavailable"}
+
   - id: regular-prompts-calendar
     source: {kind: ledger, ref: "lu_machinery.regular_prompts check"}
     detector: lu_machinery.signals.detectors.regular_prompts:detect_regular_prompts

@@ -207,9 +207,9 @@ SCHEMAS = {
 }
 # Workflows this publisher may start. Product workflow_dispatch input names,
 # required flags, booleans and choice options are read from each workflow file.
-# There is no second copy of that schema. A string input is admitted only when its
-# name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
-# that workflow refuse every dispatch.
+# String inputs must have a PATTERNS key. Only the publisher can supply the
+# Pages SHA, and only if the workflow actually requires it.
+_PAGES_COMMIT = {"sha": ("sha", True)}
 _RELEASE_PROOF = "release-proof.yml"
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
 # Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
@@ -516,6 +516,8 @@ def _validate(verb, fields):
             input_schema = (
                 _workflow_input_schema(workflow) if isinstance(workflow, str) and workflow in WORKFLOWS else None
             )
+            if workflow == "deploy-pages.yml" and input_schema == _PAGES_COMMIT:
+                input_schema = {}  # Only the publisher supplies the proved SHA, never the caller.
             valid = isinstance(value, dict) and input_schema is not None and set(value) <= set(input_schema)
             if valid:
                 required_inputs = {name for name, (_, is_required) in input_schema.items() if is_required}
@@ -7375,8 +7377,14 @@ def publish(
                 if gh_repo.lower() == page_proof.SITE.lower():
                     if fields["ref"] != "main":
                         raise gate.PublishBlocked("Page proof requires main for publication.")
-                    if refusal := page_proof.publication(readiness_runner, cwd, environment):
-                        raise gate.PublishBlocked(refusal)
+                    if _workflow_input_schema(fields["workflow"]) != _PAGES_COMMIT:
+                        raise gate.PublishBlocked("Pages workflow must require the proved commit.")
+                    head, refusal = page_proof.publication(readiness_runner, cwd, environment)
+                    if refusal or not head or not page_proof.SHA.fullmatch(head):
+                        raise gate.PublishBlocked(refusal or "No proved Pages commit.")
+                    fields["inputs"] = {"sha": head}
+                elif _workflow_input_schema(fields["workflow"]) == _PAGES_COMMIT:
+                    raise gate.PublishBlocked("The proved Pages commit belongs to the lesson site only.")
             if fields["workflow"] == _WORKSPACE_SMOKE:
                 _require_workspace_head(
                     dest, fields["ref"], fields["inputs"]["expected_head"], readiness_runner, cwd, environment,
