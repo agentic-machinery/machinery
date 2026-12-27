@@ -31,6 +31,7 @@ BRANCH = "topic"
 @pytest.fixture
 def placed(tmp_path, monkeypatch):
     """Run both ends of the wire with distinct task directories, replacing only transport and forge."""
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
     tasks = tmp_path / "authority" / "tasks"
     tasks.mkdir(parents=True)
     root = tmp_path / "checkout"
