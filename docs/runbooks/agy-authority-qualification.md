@@ -53,7 +53,7 @@ Keep these outcomes separate:
 The denominator is **all protocol gates and requested capability tracks**,
 including clean cases, failed cases, tools and isolation; provider-call success
 is not the denominator. Use the existing
-[task-quality contract](../best-practices/task-quality.md) and
+[task-quality contract](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/best-practices/task-quality.md) and
 [lifecycle evidence contract](../../agents_extensions/shared/contracts/task-lifecycle-closeout.md).
 No qualification calls, credential changes or host changes are authorized by
 this runbook's implementation.
@@ -82,11 +82,11 @@ they are not a provider forecast or lasting health attestation.
 | --- | --- |
 | `agy --help` | Lists `--model`, `--effort` (`low`, `medium`, `high`, `xhigh`, `max`), `--sandbox`, stream-JSON input/output, `--log-file` and `--disable-slash-commands`. A flag's existence does not prove adapter wiring or effective enforcement. |
 | `agy models` | Lists Gemini 3.8 Flash, 3.7 Flash, 3.6 Flash and 3.1 Pro variants, plus non-Gemini models. No Gemini 4 identity was listed. Listing proves availability only, not permission, tool access or authority suitability. |
-| [AGY adapter](../../scripts/agent_runtime/adapters/agy.py), `build_invocation` and `_resolve_model_flag` | Emits a resolved `--model` slug and rejects unknown explicit models. Effort remains a no-op with the `not yet wired through CLI` diagnostic. Historical docstrings about display-label-only invocation are not current argv evidence. |
+| [AGY adapter](../../lu_machinery/agent_runtime/adapters/agy.py), `build_invocation` and `_resolve_model_flag` | Emits a resolved `--model` slug and rejects unknown explicit models. On the review route the adapter forwards an explicit effort as `--effort`. Outside review it logs a debug message and leaves effort at the model default. |
 | Same adapter, native `review_isolation` branch | Raises `agy_isolated_review_unsupported` without `review_attempt_boundary`. Existing content attempts with that boundary are a distinct route; their success cannot establish native formal code/infra isolation. |
-| [AGY permission runbook](agy-review-permissions.md), [attempt isolation runbook](formal-review-attempt-isolation.md), [review MCP provisioner](../../scripts/agent_runtime/review_mcp.py) and [receipt ledger](../../scripts/review/receipts/ledger.py) | Source implements scoped Sources exposure, exact tool grants and attempt boundaries for content review. Configuration, unit tests and fixture success do not prove all required tools work for a new candidate/runtime. |
-| [Formal AGY isolation runbook](agy-formal-cf-isolation.md), [catalog](../../scripts/config/model_catalog.yaml), [catalog validation](../../scripts/review/model_catalog.py), [resolver](../../scripts/review/reviewer_resolver.py) and [target admission](../../scripts/agent_runtime/target_admission.py) | Native AGY formal eligibility admits code and infra review at every risk tier, including critical and security paths, through resolver and target admission (operator order NEON-SOLTIER-1120, 2026-11-20). Non-AGY routes and the ACP bridge refuse Gemini code review. This admission does not confer designated approval; qualification cannot override the production gates. |
-| [Historical benchmark](../../scripts/audit/code_review_benchmark.py), case fields, `score_case` and `aggregate` | Prior art for case/gold structure and TP/FP/FN accounting only. Its historical model/transport matrix, heuristic matching and lack of blind adjudication do not implement this qualification protocol. Do not execute that matrix. |
+| [AGY permission runbook](agy-review-permissions.md), [attempt isolation runbook](formal-review-attempt-isolation.md), [review MCP provisioner](../../lu_machinery/agent_runtime/review_mcp.py) and [receipt ledger](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/scripts/review/receipts/ledger.py) | Source implements scoped Sources exposure, exact tool grants and attempt boundaries for content review. Configuration, unit tests and fixture success do not prove all required tools work for a new candidate/runtime. |
+| [Formal AGY isolation runbook](agy-formal-cf-isolation.md), [catalog](../../lu_machinery/config/model_catalog.yaml), [catalog validation](../../lu_machinery/review/model_catalog.py), [resolver](../../lu_machinery/review/reviewer_resolver.py) and [target admission](../../lu_machinery/agent_runtime/target_admission.py) | Native AGY formal eligibility admits code and infra review at every risk tier, including critical and security paths, through resolver and target admission (operator order NEON-SOLTIER-1120, 2026-11-20). Non-AGY routes and the ACP bridge refuse Gemini code review. This admission does not confer designated approval; qualification cannot override the production gates. |
+| [Historical benchmark](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/scripts/audit/code_review_benchmark.py), case fields, `score_case` and `aggregate` | Prior art for case/gold structure and TP/FP/FN accounting only. Its historical model/transport matrix, heuristic matching and lack of blind adjudication do not implement this qualification protocol. Do not execute that matrix. |
 
 Four prerequisite proof rows must be complete **before any AGY qualification
 run**, including calibration through AGY. Missing evidence is `unknown` and a
@@ -230,7 +230,7 @@ Retain facet-specific receipts and source locators, not model-written gold:
   A missing needed facet tool blocks readiness; do not widen grants ad hoc.
 - Include authentic heritage forms, justified uncertainty/withholding and A1
   English support as clean negative controls. Apply `IMMERSION_POLICIES` and
-  `compute_immersion_band()` in [config](../../scripts/config.py); do not turn
+  `compute_immersion_band()` in [the curriculum configuration](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/scripts/curriculum/pedagogy_config.py); do not turn
   intended A1 scaffolding into an error. Unsupported modern meaning stays
   unresolved. Never use СУМ-11 as a source or check.
 

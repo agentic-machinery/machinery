@@ -126,7 +126,7 @@ except that one inside `.agent`, `.claude`, `batch_state` or `data` of a
 checkout (a directory that holds a `.git` directory, so a linked worktree does
 not count) is refused: pytest exits 4 before creating anything, because the
 nightly data backup refuses the absolute symlinks a base temp holds
-([data backup](data-backup.md)). The former pre-push pytest hook owned its base temp.
+([data backup](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/runbooks/data-backup.md)). The former pre-push pytest hook owned its base temp.
 Other managed scratch is untouched.
 
 **The sweep.** A killed session, or one kept on request, is reclaimed by the

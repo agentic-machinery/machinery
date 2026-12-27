@@ -2,7 +2,7 @@
 
 **Audience:** drivers who need UI QA, design review, UX review or a retest.
 **Status:** operator order EGGBOT-FLEET-1112 (C-5336, 2026-11-12). Eggbot is a fleet member. It is not a `dispatch.py` agent and not a review of record.
-**Related:** Grok coding and review = [`model-assignment.md`](../../agents_extensions/shared/rules/model-assignment.md); roster = [`docs/best-practices/agent-activity-matrix.md`](../best-practices/agent-activity-matrix.md) §2. The send procedure is the infra-private runbook `docs/runbooks/bot-gateway.md` (name only; this public page has no host, tunnel or credential detail).
+**Related:** Grok coding and review = [`model-assignment.md`](../../agents_extensions/shared/rules/model-assignment.md); roster = [`docs/best-practices/agent-activity-matrix.md`](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/best-practices/agent-activity-matrix.md) §2. The send procedure is the infra-private runbook `docs/runbooks/bot-gateway.md` (name only; this public page has no host, tunnel or credential detail).
 
 ## Role
 
