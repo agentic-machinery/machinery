@@ -219,8 +219,7 @@ voids that enqueue gate and CI; re-establish that gate and CI on the new head (t
 with the task-prescribed interpreter and `-m lu_machinery.publish pr-merge --number <N> --match-head <head>
 --expect-queue <true|false>` after both gates, passing the `isMergeQueueEnabled` reading the gate was checked for
 (`full-send` steps 7 and 8; never `--auto` as a substitute for review). Do **not** pass `--delete-branch` while this repo uses a
-merge queue (head deletion mid-queue can close without landing); delete the remote branch
-only after `MERGED`. Dispatched agents still do NOT self-enable auto-merge or apply merge-automation labels.
+merge queue (head deletion mid-queue can close without landing). Delete a PR branch only after MERGED, except that the sweep may delete only the remote head of a same-repository PR last closed unmerged over 14 days ago after verifying a recovery bundle, recording its location and PR, rechecking all holds, protection, worktrees, tasks, open PR heads and bases and the exact GitHub pull ref, and leasing that exact tip (never `rescue/*`). Dispatched agents still do NOT self-enable auto-merge or apply merge-automation labels.
 `--auto` never bypasses blocking checks (#M-0.5 semantics unchanged).
 Only non-draft PRs with no unresolved BLOCKING finding may enqueue. Pending
 or cancelled required checks fail the gate; never use `--admin` to bypass CI.
