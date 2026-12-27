@@ -754,7 +754,33 @@ function preview(page, action, key) {
       : "If the result changes, checks and reviews that depend on it must be repeated.";
   }
   return `<p>${escapeHtml(what)}</p><p>${escapeHtml(after)}</p>`
-    + '<p class="muted">This sends a request only. It starts no work and grants no approval.</p>';
+    + '<p class="muted">This sends a request and grants no approval.</p>';
+}
+
+/** What the program starts after this button, where it stops, and what the same steps took before. */
+function toldText(page, told) {
+  if (!told) return "It is not known now which steps follow and how long they take.";
+  const title = id => { const step = list(page.steps).find(item => item.id === id); return step ? stepName(step) : id; };
+  const following = list(told.steps).map(title), says = [];
+  const minutes = Math.max(1, Math.round((told.seconds || 0) / 60));
+  says.push(following.length ? `These steps follow by themselves: ${following.join(" → ")}.` : "No step starts by itself.");
+  if (told.stops_at) says.push(`Then it stops at “${title(told.stops_at)}”: ${told.reason}.`);
+  if (list(told.may_repeat).length) says.push(`A change of the text can also repeat ${names(told.may_repeat.map(title))}.`);
+  if (!following.length) return says.join(" ");
+  const points = told.weekly_points && Object.entries(told.weekly_points);
+  says.push(told.seconds == null ? "How long they take is unknown." : `Last time they took ${minutes} min.`);
+  says.push(points ? `They used ${names(points.map(([pool, used]) => `${used}% of the weekly allowance of ${pool}`)) || "no weekly allowance"}.`
+    : "How much weekly allowance they use is unknown.");
+  return says.join(" ");
+}
+
+async function tellSteps(page, action, key, line) {
+  let told = null;
+  try {
+    const {data} = await Machinery.fetchJson(`${requestsUrl(page)}?preview=true`);
+    told = action === "repair" ? data.preview?.repair : data.preview?.redo?.[key];
+  } catch { /* The window says that it is unknown. */ }
+  line.textContent = toldText(page, told);
 }
 
 function confirmRequest(page, button, onReceipt) {
@@ -764,6 +790,7 @@ function confirmRequest(page, button, onReceipt) {
   const fault = action === "fault";
   dialog.innerHTML = `<h2 id="request-title">${ACTIONS[action]}</h2><strong>${escapeHtml(pageTitle(page))}</strong>`
     + preview(page, action, key)
+    + (action === "redo" || action === "repair" ? '<p id="request-steps" aria-live="polite">Looking up which steps follow…</p>' : "")
     + `<label>${fault ? "What is wrong?" : "Note for the coordinator (optional)"}<textarea maxlength="1000" ${fault ? "required" : ""}></textarea></label>`
     + '<small>Up to 1,000 characters. Leave out private information.</small><p role="alert"></p>'
     + '<div class="pl-actions"><button type="button" class="pl-action" autofocus>Cancel</button>'
@@ -811,6 +838,7 @@ function confirmRequest(page, button, onReceipt) {
   };
   dialog.showModal();
   if (fault) note.focus();
+  if (action === "redo" || action === "repair") tellSteps(page, action, key, dialog.querySelector("#request-steps"));
 }
 
 

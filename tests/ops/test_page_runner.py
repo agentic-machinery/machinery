@@ -145,8 +145,8 @@ class Timer:
         file = self.task_file(task_id)
         task = json.loads(file.read_text())
         task.update(status=status, finished_at="2026-12-26T13:59:00Z", duration_s=8, delivery_merge_sha="e" * 40, worktree_disposition="removed",
-                    head_sha="d" * 40, allowance={"pool": "example", "start": {"remaining_pct": 50},
-                                                "finish": {"remaining_pct": 49}})
+                    head_sha="d" * 40, allowance={"pool": "example", "start": {"remaining_pct": 50, "at": f"2026-12-26T{len(self.starts):02}:00:00Z"},
+                                                "finish": {"remaining_pct": 49, "at": f"2026-12-26T{len(self.starts):02}:08:00Z"}})
         task.update(fields)
         file.write_text(json.dumps(task))
         if prove:
@@ -221,11 +221,41 @@ def test_one_part_without_a_time_makes_the_time_unknown():
 @pytest.mark.parametrize("state, seconds, points", [("done", 220, 5), ("running", 930, 11), ("stopped", 930, 11)])
 def test_only_the_last_complete_run_of_a_step_is_counted(state, seconds, points):
     """Defect class: a run with a part that still runs or failed hides the last whole one, so parts and pools are missing."""
-    before = {"attempts": [part("1", 600, meter(50, 40)), part("2", 900, meter(50, 40)), part(None, 30, meter(40, 39), "final_read")]}
+    before = {"attempts": [part("1", 600, meter(50, 40)), part("2", 900, meter(50, 40)), part(None, 30, meter(40, 39, begin="11:00", end="11:10"), "final_read")]}
     latest = {"attempts": [part("1", 100, meter(30, 29)), {**part("2", 190, meter(29, 26, begin="10:10", end="10:20")), "state": state}]}
     assert runner.estimate(["teacher_read", "final_read"], [before, latest]) == {"seconds": seconds, "weekly_points": {"example": points}}
     latest["attempts"] += [part("2", 190, meter(29, 26, begin="10:10", end="10:20")), {**part("2", 1, None), "state": "stopped"}]
-    assert runner.estimate(["teacher_read"], [before, latest])["seconds"] == 190
+    assert runner.estimate(["teacher_read"], [before, latest])["seconds"] == (380 if state == "done" else 190)
+
+
+def test_two_orders_of_one_part_that_both_ended_well_both_count():
+    """Defect class: the first order of a checker who stopped early vanishes from the price of the step."""
+    run = {"attempts": [part("gpt", 600, meter(50, 47), "source_check"), part("claude", 700, meter(80, 79, pool="other"), "source_check"),
+                        part("gpt", 300, meter(47, 45, begin="10:20", end="10:30"), "source_check")]}
+    assert runner.estimate(["source_check"], [run]) == {"seconds": 900, "weekly_points": {"example": 5, "other": 1}}
+
+
+def test_steps_that_ran_at_the_same_time_share_their_meter():
+    """Defect class: the same fall of one meter counts for two steps."""
+    run = {"attempts": [part("1", 600, meter(50, 47)), part("gpt", 600, meter(50, 47), "source_check")]}
+    assert runner.estimate(["teacher_read", "source_check"], [run]) == {"seconds": 1200, "weekly_points": {"example": 3}}
+
+
+def test_answers_of_a_pull_request_count_only_when_all_its_steps_were_proven():
+    """Defect class: the price of a reading in a wrong form, which had to be paid again, shown as the usual one."""
+    run = {"pr": 7, "attempts": [part("1", 600, meter(50, 47))]}
+    assert runner.estimate(["teacher_read"], [run])["seconds"] is None
+    assert runner.estimate(["teacher_read"], [{**run, "ready": "a" * 40}])["seconds"] == 600
+
+
+@pytest.mark.parametrize("broken, reason", [({"prompt": None}, "The planned prompt is unavailable"),
+                                            ({"who": "nobody"}, "No independent worker is configured for this role")])
+def test_the_preview_stops_where_no_order_can_be_written(timer, broken, reason):
+    """Defect class: steps promised after one that the program refuses to start."""
+    page = timer.pages[PAGE]
+    page["steps"][1]["planned"] = {**page["steps"][1]["planned"], **broken}
+    told = runner.preview(page, timer.batch, [])["redo"]["source_check"]
+    assert (told["steps"], told["stops_at"], told["reason"]) == ([], "source_check", reason)
 
 
 def test_the_preview_names_the_steps_that_really_start_and_where_the_run_stops(timer):
@@ -240,7 +270,7 @@ def test_the_preview_names_the_steps_that_really_start_and_where_the_run_stops(t
     told = runner.preview(page, timer.batch, timer.runs())
     assert told["redo"]["source_check"] == {
         "steps": [key for _, key in timer.starts], "stops_at": "publish", "reason": timer.runs()[-1]["reason"],
-        "seconds": 32, "weekly_points": {"example": 4}}
+        "may_repeat": ["source_check"], "seconds": 32, "weekly_points": {"example": 4}}
     assert page["steps"][0]["id"] not in told["redo"]
     assert told["repair"]["stops_at"] == timer.runs()[-1]["steps"][0]
 

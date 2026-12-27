@@ -2823,6 +2823,25 @@ def _request_body(client: TestClient, action: str, **fields: Any) -> dict[str, A
     return {"action": action, "request_id": uuid4().hex, "revision": page["request_revision"], **fields}
 
 
+def test_preview_of_the_buttons_comes_only_on_request_and_never_breaks_the_receipts(
+    request_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a page whose requests cannot be read because its plan or its runs are unreadable."""
+    from unittest.mock import Mock
+
+    from lu_machinery.api import page_history
+    from lu_machinery.ops import page_runner
+
+    assert "preview" not in request_client.get(_REQUESTS).json()
+    answer = request_client.get(_REQUESTS, params={"preview": "true"}).json()
+    assert answer["orders"] == [] and {"steps", "stops_at", "seconds", "weekly_points"} <= answer["preview"]["repair"].keys()
+    assert "sources" in answer["preview"]["redo"]
+    for fault in (ValueError(), page_history.HistoryError("runner_record_damaged")):
+        monkeypatch.setattr(page_runner, "page_runs", Mock(side_effect=fault))
+        broken = request_client.get(_REQUESTS, params={"preview": "true"})
+        assert broken.status_code == 200 and broken.json() == {**request_client.get(_REQUESTS).json(), "preview": None}
+
+
 def test_page_request_retry_cannot_duplicate_or_rewrite_a_quoted_order(
     request_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
