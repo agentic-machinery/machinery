@@ -3,6 +3,7 @@
 schema_version: task-log-retention.v1
 # Preview only until every host has the inode recheck and older writers have exited (#3198).
 retire_refusals: false
+pack_artifacts: false
 refused_age_days: 1
 compression:
   min_age_days: 1

@@ -26,7 +26,7 @@ git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service |
 ```
 
 - The [task retention pass](#dispatch-stdout-and-stderr-log-expiry-1206) checks
-  its own schedule. For a nonempty `<task-id>.artifacts/` directory, expiry
+  its own schedule. With packing disabled, for a nonempty `<task-id>.artifacts/` directory, expiry
   also needs proof that every file is published or reproducible. One unique
   file or a failed check keeps the directory. Inspect the dry-run reasons
   before deciding what still needs publication.
@@ -834,6 +834,26 @@ the lock inode after acquiring it and all older writers have exited. A writer
 waiting on a retired inode could otherwise race a writer on its replacement.
 After both checks, the hygiene lead sets `retire_refusals: true` for the
 scheduled sweep. The normal apply switch still controls deletion.
+
+#### Packing settled task artifacts (#3198)
+
+Leave `pack_artifacts: false` in
+`task_log_retention.yaml` until the lesson tooling owner confirms external
+readers support packed tasks. With the switch enabled, preview without
+`--apply`. The journal gives `packs` and `pack_net_gb` in decimal GB based
+on allocated blocks, excluding files with links outside the folder.
+The preview uses temporary space for one ZIP at a time.
+
+Only recorded, settled tasks older than seven days and past the payload
+floor qualify. Holds, referenced paths, handoffs, adoption and evidence
+files keep their directories loose. Read `<id>.artifacts.index` as JSON
+keyed by original path. Read each `member` from `<id>.artifacts.zip`
+(shared by hard links), or use the `git` triple with
+`git -C REPOSITORY show COMMIT:PATH`. Check size and SHA-256 before use.
+The ZIP contains a second copy called `index.json`. A retry verifies
+existing files before completing interrupted removal. Investigate
+`artifact_pack_withheld` with both copies intact. Never overwrite an
+existing archive to force a retry.
 
 #### Lossless compression of settled logs (#3169)
 
