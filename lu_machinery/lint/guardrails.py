@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 RULES = {
+    "caller-lifetime": "caller exit can kill admitted setup. Hand the first CLI attempt to the detached queue worker.",
+    "read-timeout": "one slow read can end the session. Probe service health and isolate a single call timeout.",
     "settlement-scan": "a per-task lookup loads all task records. Apply a store filter or a proven run cutoff.",
     "catalog-rescan": "per-row catalog checks repeat file stats. Read the batch pin before checking the stat key.",
     "branch-reading": "a branch or language hint alone triggers review. Keep routing hints out of review flags.",
@@ -119,6 +121,63 @@ def _catalog_rescans(node: ast.FunctionDef) -> Iterator[int]:
             yield stmt.lineno
 
 
+def _inline_setup(node: ast.FunctionDef) -> Iterator[int]:
+    """The CLI must hand setup to a detached first attempt before it can enter the queue."""
+    submissions = set()
+    callers = {"_dispatch"}
+    for part in ast.walk(node):
+        if not isinstance(part, ast.Assign) or not isinstance(part.targets[0], ast.Name):
+            continue
+        choices = (part.value.body, part.value.orelse) if isinstance(part.value, ast.IfExp) else (part.value,)
+        for value in choices:
+            if isinstance(value, ast.Name) and value.id == "_dispatch":
+                callers.add(part.targets[0].id)
+            if (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                    and isinstance(value.func.value, ast.Name) and value.func.value.id == "queue"
+                    and value.func.attr == "submission"):
+                submissions.add(part.targets[0].id)
+    if not submissions:
+        return
+    returns = [part for part in ast.walk(node) if isinstance(part, ast.Return)]
+    handoffs = [part.lineno for part in returns if part.value and _call_name(part.value) == "first_attempt"]
+    for part in returns:
+        if handoffs and min(handoffs) < part.lineno:
+            continue
+        for call in ast.walk(part):
+            if (isinstance(call, ast.Call) and _call_name(call) in callers
+                    and any(isinstance(arg, ast.Name) and arg.id in submissions for arg in call.args)):
+                yield call.lineno
+
+
+def _session_timeouts(node: ast.FunctionDef) -> Iterator[int]:
+    """Look for per-call transport errors copied directly into session failure state."""
+    posts = {}
+    probes = []
+    writes = []
+    for part in ast.walk(node):
+        if isinstance(part, ast.Assign):
+            target = part.targets[0]
+            if isinstance(target, ast.Tuple) and len(target.elts) >= 2 and _call_name(part.value) == "_placed_post":
+                error = target.elts[1]
+                if isinstance(error, ast.Name):
+                    posts[error.id] = part.lineno
+            if isinstance(target, ast.Attribute) and target.attr == "placed_failure":
+                writes.append(part)
+        if isinstance(part, ast.If):
+            tests = list(ast.walk(part.test))
+            if (any(isinstance(t, ast.Constant) and t.value == "timeout" for t in tests)
+                    and any(isinstance(t, ast.Compare) and _call_name(t.left) == "placed_sources_probe"
+                            and len(t.ops) == 1 and isinstance(t.ops[0], ast.Is)
+                            and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value is None
+                            for t in tests)):
+                probes.append(part.lineno)
+    for write in writes:
+        for name, line in posts.items():
+            if (line < write.lineno and not any(line < probe < write.lineno for probe in probes)
+                    and any(isinstance(v, ast.Name) and v.id == name for v in ast.walk(write.value))):
+                yield write.lineno
+
+
 def scan(source: str) -> Iterator[tuple[int, str]]:
     """Yield the line and rule of each finding without executing the input."""
     roots = "_ROOT_DERIVED" in source
@@ -127,12 +186,20 @@ def scan(source: str) -> Iterator[tuple[int, str]]:
     holds = "RELEASE_HOLD_SCHEMA" in source or "RELEASE_HOLD_ACTIVE" in source
     tasks = "list_tasks" in source and "task_id" in source
     catalog = "_model_catalog_stat_key" in source
-    if not (roots or endpoints or reviews or holds or tasks or catalog):
+    setup = "submission" in source and "_dispatch" in source
+    relay = "_placed_post" in source and "placed_failure" in source
+    if not (roots or endpoints or reviews or holds or tasks or catalog or setup or relay):
         return
     tree = ast.parse(source)
     markers = {target.id for node in tree.body if isinstance(node, ast.Assign) and _marker(node.value)
                for target in node.targets if isinstance(target, ast.Name)}
     for node in ast.walk(tree):
+        if setup and isinstance(node, ast.FunctionDef):
+            for line in _inline_setup(node):
+                yield line, "caller-lifetime"
+        if relay and isinstance(node, ast.FunctionDef):
+            for line in _session_timeouts(node):
+                yield line, "read-timeout"
         if tasks and isinstance(node, ast.FunctionDef):
             for line in _unbounded_task_queries(node):
                 yield line, "settlement-scan"
