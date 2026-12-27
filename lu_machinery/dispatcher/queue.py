@@ -579,10 +579,12 @@ def _setting() -> bool | None:
 
 
 def submission(argv: Sequence[str], writer_run: str | None = None) -> Submission | None:
-    """The queue's part in one dispatch command, or None when nothing can wait and nothing does."""
+    """Keep the request for queuing, or for a relayed review's one immediate fallback."""
     from lu_machinery.dispatcher import prepared_work
 
-    if TICKET_ENV in os.environ or enabled() or (directory().is_dir() and (tickets() or prepared_work.has_prepared())):
+    # A relayed review also needs its writer binding for the immediate retry when queuing is off.
+    if (writer_run is not None or TICKET_ENV in os.environ or enabled()
+            or (directory().is_dir() and (tickets() or prepared_work.has_prepared()))):
         return Submission(argv, writer_run)
     return None
 
@@ -724,6 +726,12 @@ class Submission:
         held = _held(cast("Ticket", self.ticket))
         if held is None or held["cancelling"] or _own_record(held) is not None:
             raise ValueError(_GONE)
+
+    def review_on_main(self, account: str | None) -> None:
+        """A relayed review lost its slot before launch. Keep its original job key for joins."""
+        if self.request is None or not self.request.get("writer_run"):
+            raise ValueError("queued_review_writer_missing")
+        self.request.update(server=placement.MAIN, servers=[placement.MAIN], review_main_account=account)
 
     def awaited(self) -> frozenset[str]:
         """The peers an earlier start waits for: automatic placement passes them over."""
@@ -892,7 +900,10 @@ class Submission:
             raise Queued(ticket) from None
         with _locked():
             if (held := _held(self.ticket)) is not None:
-                _save({**held, "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
+                fallback = ({"server": placement.MAIN, "review_main_account": self.ticket["review_main_account"]}
+                            if "review_main_account" in self.ticket else {})
+                _save({**held, **fallback,
+                       "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
                        "holds_turn": holds_turn, "meter": meter, "line": line,
                        "keeps_line": before.get("keeps_line", True), "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
