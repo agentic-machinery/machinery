@@ -75,6 +75,7 @@ const said = problems(process.argv[1], page, record).join('\\n');
 console.log(!record || said.includes('two models from different companies must read') ? 2 : said.includes('a model must read the whole page') ? 1 : 0);"""
 _REF = re.compile(r"[A-Za-z0-9][\w./-]*")
 _NAMES = re.compile(r"(?im)^(Authored by|Reviewer model)\b")  # The publication check takes such a line for the reviewer's name.
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"(\s*:)?')  # A string of JSON, with the colon when it names a field.
 _ITEM = re.compile(r"(?m)^(?=- \[[0-9a-f]{8}\] )")
 
 
@@ -719,11 +720,12 @@ class Work(runner.Runner):
     def _private(self, attempt: Row) -> bool:
         """Whether an answer repeats the private text, from which nothing may reach a brief, a command or a record."""
         raw = self._answer(attempt)
-        said = _plain(raw)
-        words = re.findall(r"\w+", said.casefold())
+        # Once as it stands and once without the names of the fields, which would cut a passage that goes on in the next field.
+        texts = [_plain(raw), _plain(_STRING.sub(lambda found: " " if found[1] else found[0], raw))]
         private = f" {' '.join(re.findall(r'\w+', self.private.read_text(encoding='utf-8').casefold()))} "
-        return history.looks_private(said) or history.looks_private(raw) or any(
-            f" {' '.join(words[n:n + _COPIED])} " in private for n in range(len(words) - _COPIED + 1))
+        return history.looks_private(raw) or any(history.looks_private(text) for text in texts) or any(
+            f" {' '.join(words[n:n + _COPIED])} " in private
+            for words in (re.findall(r"\w+", text.casefold()) for text in texts) for n in range(len(words) - _COPIED + 1))
 
     def _teacher_form(self, attempt: Row) -> bool:
         """The publication check takes one line for each reading, with the text it read and a list of points."""

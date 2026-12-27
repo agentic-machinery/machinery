@@ -553,8 +553,9 @@ def test_only_the_whole_readings_that_the_site_still_lacks_are_ordered(site, lac
     {"about_plan": ["See PRIVATE_TUTOR_PROMPT, line 4"]}, {"could": [{"issue": "Be PATIENT, and never tell a PUPIL the answer too soon!"}]},
     {"about_plan": [{"Be PATIENT, and never tell": "a\n- pupil\tthe answer\r\ntoo soon."}]},
     {"about_plan": [{"Be PATIENT, and never tell": "a pupil the answer too soon.", "other": "words"}]},
+    {"about_plan": [{"place": "Be PATIENT, and never tell", "issue": "a pupil the answer too soon."}]},
     '"about_plan": ["See PRIVATE_TUTOR_PROMPT"], "about_plan": []', '"could": "Be PATIENT, and never tell a pupil the answer too soon.", "could": []',
-], ids=["marker", "passage", "passage in several lines", "passage from a key into its value", "marker in a key that comes twice", "passage in a key that comes twice"])
+], ids=["marker", "passage", "passage in several lines", "passage from a key into its value", "passage over two fields", "marker in a key that comes twice", "passage in a key that comes twice"])
 def test_private_words_in_a_reading_stop_the_page_before_anything_is_made_of_it(site, extra):
     """Defect class: a passage of the private text that a reader repeats and the program then commits to a public branch."""
     site.tutor.write_text("Rule one.\nBe patient and\nnever tell a pupil the answer too soon. Rule three.")
