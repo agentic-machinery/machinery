@@ -64,6 +64,8 @@ ANNOUNCED_RESET_RESERVE_HOURS = 2.0  # not-a-parameter: target reached 2h before
 DEFAULT_ANNOUNCED_TARGET_PCT = 95.0  # not-a-parameter: remaining 5% stays for reviews until reset (#3584)
 LOCAL_OVERRIDES_ENV = "LU_ACCOUNT_PACE_OVERRIDES"
 _OVERRIDE_RESET_TOLERANCE_S = 300.0  # not-a-parameter: window_resets_at match tolerance
+_OVERRIDES_MAX_DEPTH = 16  # not-a-parameter: JSON parser depth bound for local override file
+_ANNOUNCED_RESET_CAP_PCT = 99.5  # not-a-parameter: final-2h announced-reset ceiling (#3584)
 _OVERRIDE_KEYS = frozenset({
     "announced_reset_at", "announced_target_pct", "outside_points", "outside_until", "window_resets_at",
 })
@@ -219,7 +221,7 @@ def load_local_overrides(path: Path | None = None) -> dict[str, dict[str, Any]]:
                 return {}
             path = root / "account_pace_overrides.json"
     try:
-        raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=16)
+        raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_OVERRIDES_MAX_DEPTH)
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(raw, Mapping):
@@ -371,8 +373,8 @@ def _even_line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | No
                 line_pct = round(target_pct * min(1.0, (now - start) / (ramp_end - start)), 1)
                 opens = start + (ramp_end - start) * ((used - LINE_TOLERANCE_PCT) / target_pct)
             else:
-                tail = max(0.5, 99.5 - target_pct)
-                line_pct = round(min(99.5, target_pct + tail * ((now - ramp_end) / (ann_reset - ramp_end))), 1)
+                tail = max(0.5, _ANNOUNCED_RESET_CAP_PCT - target_pct)
+                line_pct = round(min(_ANNOUNCED_RESET_CAP_PCT, target_pct + tail * ((now - ramp_end) / (ann_reset - ramp_end))), 1)
                 opens = ramp_end + (ann_reset - ramp_end) * max(0.0, (used - LINE_TOLERANCE_PCT - target_pct) / tail)
             ann_result: dict[str, Any] = {"used_pct": round(used, 1), "line_pct": line_pct, "starts_at": None}
             if opens > now:
