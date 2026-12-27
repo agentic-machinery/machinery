@@ -1296,7 +1296,7 @@ def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, 
         if not apply and worker._tree_needs_retry(record) and dispatcher_git.interrupted_start(record):
             preview = dispatcher_git.settle_worktree(
                 record, borrowed=lambda current=record: worker._provider_alive(current) is not False
-                or worker._borrowed(current), preview=True)
+                or worker._borrowed(current), preview=True, preview_interrupted=True)
         reason = record.get("worktree_disposition_reason") or "unsettled"
         trees.append({
             "identity": record.get("task_id"),

@@ -2994,7 +2994,8 @@ def _broken_checkout_refusal(repo: Path, tree: Path, record: dict, head: str) ->
 
 
 def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False, *,
-                    verified_merged_head: str | None = None, preview: bool = False) -> dict:
+                    verified_merged_head: str | None = None, preview: bool = False,
+                    preview_interrupted: bool = False) -> dict:
     """Remove the task's own worktree when nothing in it can be lost; otherwise record why it stays.
 
     Runs from outside the worktree after the provider has exited. Uncommitted tracked changes keep the
@@ -3056,7 +3057,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         head, remote, merged = _git(tree, "rev-parse", "HEAD", isolate=True), None, False
         seen_head.append(head)
         if ((changed or head != record.get("worktree_start_sha")) and interrupted_start(record)
-                and (salvage or preview)):
+                and (salvage or (preview and preview_interrupted))):
             from lu_machinery.orchestration import worktree_claims
             from lu_machinery.orchestration.dispatch_admission import is_unspawned_terminal_record
 
