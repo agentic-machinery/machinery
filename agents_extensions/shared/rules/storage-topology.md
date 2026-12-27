@@ -1,7 +1,7 @@
 # Storage Topology v1
 
 > Binding layout for bulk sources and active SQLite. Full runbook:
-> [`docs/runbooks/storage-topology.md`](../../../docs/runbooks/storage-topology.md).
+> [`docs/runbooks/storage-topology.md`](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/runbooks/storage-topology.md).
 
 ## Where things live
 

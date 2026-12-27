@@ -1,6 +1,7 @@
 version: 1
 code_roots: [lu_machinery/]
 mappings:
+  agents_extensions/shared/rules/workflow.md: [agents_extensions/shared/rules/fleet-shared-doctrine.md]
   lu_machinery/docs/policy.py: [docs/knowledge/docs-as-code.md]
   lu_machinery/docs/find.py: [docs/knowledge/docs-as-code.md]
   lu_machinery/docs/order_docs.py: [docs/knowledge/docs-as-code.md]

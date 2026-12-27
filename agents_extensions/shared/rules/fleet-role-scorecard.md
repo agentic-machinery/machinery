@@ -173,7 +173,7 @@ Recon                     → GPT-6 Luna high (driver brief or Sol envelope) | C
 
 ## 9. Change log
 
-[Historical scorecard changes](../decisions/agent-rules-routing-history.md)
+[Historical scorecard changes](https://github.com/learn-ukrainian/learn-ukrainian.github.io/blob/main/docs/decisions/agent-rules-routing-history.md)
 are evidence only; they never establish the current roster.
 
 **Approval authority:** operator for ceiling-seat changes; orchestrator may update provisional notes and evidence ledger.
