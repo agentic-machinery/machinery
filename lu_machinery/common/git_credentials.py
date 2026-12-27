@@ -302,7 +302,7 @@ def _read_host_selector_bytes(selector_path: Path) -> bytes:
 
 
 @cache
-def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
+def repository_registry(path: Path, *, config: tuple[Path | None, bool] | None = None) -> dict[str, dict[str, Any]]:
     """Cache registry row types; each reader requires the fields it uses.
 
     Cached in-process with ``@cache``: long-running processes must restart after
@@ -314,7 +314,7 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
     except Exception:  # PyYAML also raises RecursionError, KeyError, ValueError, IndexError, AttributeError
         raise ValueError("invalid fleet repository registry") from None
     repos = registry.get("repos") if isinstance(registry, dict) else None
-    return with_private_repositories(validated_repository_rows(repos))
+    return with_private_repositories(validated_repository_rows(repos), config=config)
 
 
 _PRIVATE_REGISTRY = ".fleet_repos.private.yaml"
@@ -332,7 +332,8 @@ def private_registry_projection(directory: Path) -> dict[str, bytes]:
     return {_PRIVATE_REGISTRY: yaml.safe_dump({"repos": rows}).encode()}
 
 
-def _private_rows(*, installed: bool, projection_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+def _private_rows(*, installed: bool, projection_dir: Path | None = None,
+                  config: tuple[Path | None, bool] | None = None) -> dict[str, dict[str, Any]]:
     """Use the host config trust checks, never its replace/deep-merge semantics.
 
     Only the installed binding can grant a private publication exemption. A
@@ -350,7 +351,8 @@ def _private_rows(*, installed: bool, projection_dir: Path | None = None) -> dic
         if _agy_projected_host_binding(os.environ):
             binding[host_context.CONTEXT_ENV] = str(host_context.DEFAULT_PATH)
     try:
-        directory, allow_user = loader.resolve_override_dir(env=binding if installed else None)
+        directory, allow_user = (loader.resolve_override_dir(env=binding if installed else None)
+                                 if installed or config is None else config)
         if projection_dir is not None and projection_dir != directory:
             raise ValueError
         if directory is None:
@@ -419,9 +421,10 @@ def private_name_pattern() -> re.Pattern[str] | None:
     return re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, names)) + r")(?![\w-])", re.I)
 
 
-def with_private_repositories(repos: dict[str, dict[str, Any]], *, installed: bool = False) -> dict[str, dict[str, Any]]:
+def with_private_repositories(repos: dict[str, dict[str, Any]], *, installed: bool = False,
+                              config: tuple[Path | None, bool] | None = None) -> dict[str, dict[str, Any]]:
     """Append only. Check aliases across both sources before returning any row."""
-    private = _private_rows(installed=installed)
+    private = _private_rows(installed=installed, config=config)
     if not private:
         return repos
     keys = {key.strip().casefold() for key in repos}
