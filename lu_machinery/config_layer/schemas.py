@@ -2174,8 +2174,7 @@ def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     _require_number(compression["min_age_days"], file_path, "compression.min_age_days", min_val=1)
     _require_int(compression["min_bytes"], file_path, "compression.min_bytes", min_val=0)
     task_storage = _require_dict(root["task_storage"], file_path, "task_storage")
-    storage_keys = frozenset({"limit_bytes"})
-    _check_keys(task_storage, file_path, "task_storage", required=storage_keys, allowed=storage_keys)
+    _check_keys(task_storage, file_path, "task_storage", required=frozenset({"limit_bytes"}), allowed=frozenset({"limit_bytes"}))
     _require_int(task_storage["limit_bytes"], file_path, "task_storage.limit_bytes", min_val=1)
 
 

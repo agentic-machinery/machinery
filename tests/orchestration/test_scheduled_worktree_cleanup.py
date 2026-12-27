@@ -2553,12 +2553,19 @@ def test_scheduled_cleanup_reports_live_task_overrun_on_either_host_and_preserve
 
     (cfg_dir := tmp_path / "cfg").mkdir(mode=0o700)
     (cfg_dir / "task_log_retention.yaml").write_text("task_storage:\n  limit_bytes: 32768\n")
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(cfg_dir))
     (scratch_base := tmp_path / "var-tmp").mkdir()
     state, tasks = cleanup.state_root(), cleanup.state_root() / "batch_state" / "tasks"
-    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
-    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", scratch_base)
-    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    for k, v in ((CONFIG_DIR_ENV, str(cfg_dir)), ("LU_TASKS_DIR", str(tasks))):
+        monkeypatch.setenv(k, v)
+    sent: list[tuple[str, str, tuple[str, ...]]] = []
+    for target, name, val in ((environment, "TASK_SCRATCH_BASE", scratch_base), (environment, "TASK_SCRATCH_PATH_MAX", 4096),
+                              (cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda *_a, **_kw: cleanup.disk_watermark_alert.OwnerRoute("turn-hygiene2", active_hygiene_owner=True, stream_id="epic:5703", reason="active_hygiene_turn")),
+                              (cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _r: lambda m, k, r: sent.append((m, k, r))),
+                              (cleanup, "build_receipt", lambda *_a, **_kw: {"observed_at": "2026-12-27T13:00:00Z", "summary": {"errors": 0}, "repositories": []}),
+                              (cleanup, "batch_state_retention_reports", lambda *_a, **_kw: []), (cleanup, "sweep_sessions", lambda **_kw: {"summary": {"errors": 0}}),
+                              (cleanup.home_session_retention_check, "build_report", lambda: {}), (cleanup.home_session_retention_check, "warning_lines", lambda _r: []),
+                              (cleanup, "disk_watermark_alert_report", lambda _d: {"detail": "ok", "errors": 0})):
+        monkeypatch.setattr(target, name, val)
     tid, nonce = f"runaway-{host_kind}", "b" * 32
     scratch_id = scratch.create(tid)
     (payload := scratch_base / tid / "dump.bin").write_bytes(b"x" * 40960)
@@ -2572,26 +2579,19 @@ def test_scheduled_cleanup_reports_live_task_overrun_on_either_host_and_preserve
         (task_dir := out_dir / ".task").joinpath(f"{tid}.artifacts").mkdir(parents=True)
         art_file, log_file, rec_file = task_dir / f"{tid}.artifacts" / "out.bin", out_dir / "stdout", task_dir / "task.json"
         rec = {"schema_version": 2, "task_id": tid, "run_nonce": nonce, "status": "running", "mode": "workspace-write"}
-    art_file.write_bytes(b"a" * 8192)
-    log_file.write_bytes(b"live-stdout\n")
+    for p, data in ((art_file, b"a" * 8192), (log_file, b"live-stdout\n")):
+        p.write_bytes(data)
     rec_file.write_text(json.dumps(rec))
-    sent: list[tuple[str, str, tuple[str, ...]]] = []
-    monkeypatch.setattr(cleanup.disk_watermark_alert, "resolve_hygiene_owner", lambda *_a, **_kw: cleanup.disk_watermark_alert.OwnerRoute("turn-hygiene2", active_hygiene_owner=True, stream_id="epic:5703", reason="active_hygiene_turn"))
-    monkeypatch.setattr(cleanup.disk_watermark_alert, "fleet_comms_publisher", lambda _r: lambda m, k, r: sent.append((m, k, r)))
-    for target, name, val in ((cleanup, "build_receipt", lambda *_a, **_kw: {"observed_at": "2026-12-27T13:00:00Z", "summary": {"errors": 0}, "repositories": []}),
-                              (cleanup, "batch_state_retention_reports", lambda *_a, **_kw: []), (cleanup, "sweep_sessions", lambda **_kw: {"summary": {"errors": 0}}),
-                              (cleanup.home_session_retention_check, "build_report", lambda: {}), (cleanup.home_session_retention_check, "warning_lines", lambda _r: []),
-                              (cleanup, "disk_watermark_alert_report", lambda _d: {"detail": "ok", "errors": 0})):
-        monkeypatch.setattr(target, name, val)
     argv = ["--repo-root", str(tmp_path), "--apply", "--receipt-dir", str(tmp_path / "receipts"), "--alert-state-dir", str(tmp_path / "alerts")]
     assert cleanup.main(argv) == 0
     pub = json.loads(capsys.readouterr().out)
     assert pub["task_storage"] == {"limit_bytes": 32768, "running_tasks": 1, "overruns": 1, "incomplete": 0, "complete": True, "alert_errors": 0} and str(tmp_path) not in json.dumps(pub)
     assert len(sent) == 1 and sent[0][2] == ("turn-hygiene2",) and tid in sent[0][0] and "largest: scratch" in sent[0][0] and str(tmp_path) not in sent[0][0]
     assert cleanup.main(argv) == 0 and len(sent) == 1 and payload.read_bytes() == b"x" * 40960 and art_file.read_bytes() == b"a" * 8192 and log_file.read_bytes() == b"live-stdout\n"
+    assert cleanup.task_storage_alert_report(tmp_path / "alerts", {"errors": ["task_storage_unavailable:OSError"], "overruns": [], "incomplete_tasks": []}, publish_to=lambda m, k, r: sent.append((m, k, r)))["reported"] == 0
+    assert cleanup.main(argv) == 0 and len(sent) == 1
     capsys.readouterr()
-    rec.update(status="done", task_scratch=scratch_id)
-    rec_file.write_text(json.dumps(rec))
-    scratch.settle(rec, lambda: True)
-    assert rec["task_scratch_disposition"] == "removed" and not (scratch_base / tid).exists()
+    rec_file.write_text(json.dumps({**rec, "status": "done", "task_scratch": scratch_id}))
+    scratch.settle(settled := {**rec, "status": "done", "task_scratch": scratch_id}, lambda: True)
+    assert settled["task_scratch_disposition"] == "removed" and not (scratch_base / tid).exists()
     assert cleanup.main(argv) == 0 and json.loads(capsys.readouterr().out)["task_storage"]["overruns"] == 0 and not (tmp_path / "alerts" / cleanup.TASK_STORAGE_ALERT_STATE_NAME).exists()
