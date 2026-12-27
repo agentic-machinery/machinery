@@ -912,10 +912,7 @@ def queue_snapshot(tmp_path, monkeypatch, members, errors=()):
 def test_queue_snapshot_costs_two_requests_for_any_number_of_pull_requests(tmp_path, monkeypatch):
     """Defect class: the snapshot costs one more request for each open pull request (#3379, #3198)."""
     states = ["DRAFT", "CLEAN", "BLOCKED", "BEHIND", "DIRTY", "UNSTABLE", "HAS_HOOKS", None, ["CLEAN"]]
-    members = {
-        n: {"isInMergeQueue": n == 2, "autoMergeRequest": None, "mergeStateStatus": state}
-        for n, state in enumerate(states, start=1)
-    }
+    members = {n: {"isInMergeQueue": n == 2, "autoMergeRequest": None, "mergeStateStatus": s} for n, s in enumerate(states, 1)}
     result, asked = queue_snapshot(tmp_path, monkeypatch, members)
     assert result.returncode == 0 and asked == ["repos/o/r/pulls", "graphql"]
     nodes = json.loads(result.stdout)["data"]["repository"]["pullRequests"]["nodes"]
@@ -938,8 +935,7 @@ def test_one_unreadable_pull_request_does_not_end_the_queue_snapshot(tmp_path, m
     assert (result.returncode == 0) is read
     if read:
         value = json.loads(result.stdout)
-        nodes = value["data"]["repository"]["pullRequests"]["nodes"]
-        facts = [(n["number"], n["isInMergeQueue"], n["mergeStateStatus"]) for n in nodes]
+        facts = [(n["number"], n["isInMergeQueue"], n["mergeStateStatus"]) for n in value["data"]["repository"]["pullRequests"]["nodes"]]
         assert facts == [(2, None, "UNKNOWN"), (3, False, "CLEAN")] and "errors" not in value
 
 

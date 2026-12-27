@@ -432,6 +432,7 @@ class SlowTransport:
         self.numbers, self.hangs, self.unreadable = numbers, hangs, unreadable
         self.queued: Collection[int] = ()
         self.accepted: Collection[int] = ()  # in the queue although their enqueue never answered
+        self.takes = {"read-queue-snapshot": 6.42}  # measured: the open list and one query for the queue and merge states
         self.listed: range | None = self.workflow_runs  # the ones the list of a head's runs has; None is no answer
         self.conclusion = "success"
         self.sent: list[tuple[str, int, float]] = []
@@ -457,8 +458,7 @@ class SlowTransport:
         self.sent.append((verb, number, self.now))
         # An enqueue is many requests of the publisher, so no single request limit ends it.
         limit = float("inf") if verb == "pr-merge" else kwargs["timeout"]
-        # The snapshot is the open list and one query, measured at 6 s, for the queue and merge states.
-        took = limit if self.hangs.get(number) == verb else 6.42 if verb == "read-queue-snapshot" else 0.42
+        took = limit if self.hangs.get(number) == verb else self.takes.get(verb, 0.42)
         if self.now + took >= self.ends or took >= limit:
             self.now = min(self.now + took, self.ends)
             raise subprocess.TimeoutExpired("gh", took)
@@ -473,7 +473,8 @@ class SlowTransport:
             for _ in range(3 if rows and number not in self.events else 0):
                 gh.call(keeper.Request("read-labels", repo=gh.repository, number=number))
             self.events.update([number] if rows else [])
-        return "written"
+            return "written" if rows else "pending"
+        return "error: KeeperError"
 
     def run_row(self, number: int) -> dict[str, Any]:
         return {"id": number, "head_sha": f"{number // 100:040x}", "check_suite_id": 5, "workflow_id": 1 + number % 100}
@@ -499,7 +500,7 @@ class SlowTransport:
             "read-head-runs": [{"workflow_runs": [self.run_row(number * 100 + run) for run in self.listed or ()]}],
             "read-run": self.run_row(number),
             "read-membership": {"data": {"repository": {"pullRequest": {"isInMergeQueue": number in self.accepted}}}},
-            "read-timeline": [[]], "read-labels": [[]], "pr-comment": {"ok": True},
+            "read-timeline": [[]], "read-labels": [[]], "read-pull": {}, "pr-comment": {"ok": True},
             "pr-dequeue": {"data": {"dequeuePullRequest": {"clientMutationId": None}}},
         }[verb]
 
@@ -559,11 +560,27 @@ def test_new_slow_enqueues_do_not_keep_the_oldest_from_its_turn(tmp_path: Path, 
 def test_an_enqueue_stopped_after_github_took_it_is_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool) -> None:
     """Defect class: a PR is in the queue, but no pass knows it, so its exit is never reported (#3198)."""
     fake, path = SlowTransport(monkeypatch, range(7, 8), hangs={7: "pr-merge"}), tmp_path / "state.json"
-    fake.accepted = [7]
+    fake.accepted, fake.takes["read-membership"] = [7], 3  # the run has time for one such read, not for two
     path.write_text(json.dumps({"queued": {}, "round_done": first}))
     _started, lines = fake.pass_(path)
     assert "#7 enqueued" in lines and list(json.loads(path.read_text())["queued"]) == ["7"]
     assert (fake.now > 2 * keeper.SLOW_SECONDS) is first  # only one long enqueue of a round has the rest of the run
+    assert any("queue exit alerted" in line for line in fake.pass_(path)[1])
+
+
+@pytest.mark.parametrize(("failing", "still_open"), [("read-checks", 1), ("read-checks", 8), ("read-labels", 1)])
+def test_an_event_left_by_an_earlier_run_outlives_a_failed_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str, still_open: int) -> None:
+    """Defect class: a ci.result event left for the next run is lost, or read for ever, when its reads fail (#3198)."""
+    fake = SlowTransport(monkeypatch, range(still_open, still_open + 1), hangs={7: failing, 8: failing})
+    path = tmp_path / "state.json"
+    left = {f"{number}:{number:040x}": "2026-09-23T23:58:00+00:00" for number in (7, 8)}  # two minutes before the first pass
+    path.write_text(json.dumps({"queued": {}, "ci_results": left}))
+    fake.pass_(path)
+    del fake.hangs[7]
+    fake.pass_(path)
+    assert 7 in fake.events and [item[0] for item in json.loads(path.read_text())["ci_results"]] == ["8"]
+    fake.now = keeper.CI_RESULT_KEEP_SECONDS - 60  # a wait counted from the last try would keep it
+    assert fake.pass_(path) and json.loads(path.read_text())["ci_results"] == {}
 
 
 def test_a_failed_list_of_workflow_runs_does_not_keep_a_red_head_queued(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -574,9 +591,7 @@ def test_a_failed_list_of_workflow_runs_does_not_keep_a_red_head_queued(tmp_path
 
 
 @pytest.mark.parametrize("unlisted", [0, 2])
-def test_an_ordinary_pull_request_costs_one_request_for_all_its_workflow_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unlisted: int
-) -> None:
+def test_an_ordinary_pull_request_costs_one_request_for_all_its_workflow_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unlisted: int) -> None:
     """Defect class: each Actions run of a head costs a request, and the check read before a decision all again (#3198)."""
     fake = SlowTransport(monkeypatch, range(7, 8), hangs={})
     fake.listed = fake.workflow_runs[unlisted:]
@@ -587,7 +602,7 @@ def test_an_ordinary_pull_request_costs_one_request_for_all_its_workflow_runs(
     assert verbs.count("read-checks") == 2 and verbs.count("read-comments") == 2  # the evidence itself is read fresh
 
 
-@pytest.mark.parametrize("damage", [{"slow": ["7"]}, {"slow": {"7": 5}}, {"slow_turn_at": 5}, {"ci_results": ["7"]}])
+@pytest.mark.parametrize("damage", [{"slow": ["7"]}, {"slow": {"7": 5}}, {"slow_turn_at": 5}, {"ci_results": {"7": ""}}])
 def test_a_malformed_slow_state_is_refused(tmp_path: Path, damage: dict[str, Any]) -> None:
     """Defect class: damaged data on slow pull requests or unwritten events ends every pass with a crash (#3198)."""
     path = tmp_path / "state.json"

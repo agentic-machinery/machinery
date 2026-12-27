@@ -106,13 +106,14 @@ SLOW_INTERVAL_SECONDS = 300
 READ_SECONDS = 120  # not-a-parameter: leaves the last pull request and the ownership check 50 seconds
 # No GitHub request of an --apply run outlives this many seconds, so the run ends by itself and saves its state.
 RUN_SECONDS = 170  # not-a-parameter: the three minutes a run may take, less ten seconds for local work
-# An enqueue proves every page of a lesson pull request again, for minutes. In one round of all pull requests one enqueue
-# may take the rest of a run; any other is stopped after SLOW_SECONDS. A stopped one is named and tried again only at the
-# start of a run, one per SLOW_ENQUEUE_SECONDS for all of them, so the others are still read (#3198).
+# In one round of all pull requests one enqueue may take the rest of a run; any other is stopped after SLOW_SECONDS. It is
+# tried again only at the start of a run, one per SLOW_ENQUEUE_SECONDS for all, so the others are still read (#3198).
 SLOW_SECONDS = 60  # not-a-parameter: an ordinary pull request needs 5, an enqueue with one or two pages up to 55
 SLOW_ENQUEUE_SECONDS = 900  # not-a-parameter: at most two of the ten runs in half an hour
 # The ci.result events take three requests each. They are written after the reading, up to this second of a run (#3198).
 CI_RESULT_SECONDS = 145  # not-a-parameter: leaves the ownership check 25 seconds
+CI_RESULT_KEEP_SECONDS = 7200  # not-a-parameter: one that cannot be written is given up after two hours
+CI_RESULT_DONE = {"written", "duplicate", "skipped", "pending", "unregistered"}
 PARTIAL_PASS = "merge queue keeper: time budget reached"
 # Timer jitter allowance so a throttled minute timer still runs on the fifth minute.
 INTERVAL_SLACK_SECONDS = 15
@@ -1189,17 +1190,6 @@ def _reading_order(rows: Sequence[dict[str, Any]], resume_at: object) -> list[di
     return [row for _number, row in sorted(numbered, key=lambda item: (item[0] > resume_at, -item[0]))]
 
 
-def _slow_enqueue_turn(slow: Mapping[str, str], previous: Mapping[str, Any], observed: str) -> str | None:
-    """The slow pull request whose enqueue this run may try: the one that waited longest, or None when none is due.
-
-    ``slow`` maps each to the time of its last try. Between two tries the reading comes round to every pull request.
-    """
-    due = (datetime.fromisoformat(observed) - timedelta(seconds=SLOW_ENQUEUE_SECONDS)).isoformat()
-    if previous.get("round_done", True) is not True or previous.get("slow_turn_at", "") > due:
-        return None
-    return min(slow, key=lambda number: slow[number], default=None)
-
-
 def _latest(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return max(rows, key=lambda item: item.get("started_at") or item.get("created_at") or "")
 
@@ -1532,10 +1522,9 @@ def _load(path: Path) -> dict[str, Any]:
             for k, v in data.get("hold_alerts", {}).items()
         )
         or not isinstance(data.get("base_ci_alerts", {}), dict)
-        or not isinstance(data.get("slow", {}), dict)
-        or not all(isinstance(value, str) for value in (*data.get("slow", {}).values(), data.get("slow_turn_at", "")))
-        or not isinstance(data.get("ci_results", []), list)
-        or not all(isinstance(item, str) and re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{40}", item) for item in data.get("ci_results", []))
+        or not all(isinstance(data.get(name, {}), dict) for name in ("slow", "ci_results"))
+        or not all(isinstance(v, str) for name in ("slow", "ci_results") for v in (*data.get(name, {}).values(), data.get("slow_turn_at", "")))
+        or not all(re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{40}", item) for item in data.get("ci_results", {}))
         or not isinstance(data.get("report_heads", {}), dict)
         or not all(
             isinstance(k, str) and parse_ascii_positive_int(k) is not None and isinstance(v, str) and SHA.fullmatch(v)
@@ -3418,9 +3407,12 @@ def run(
     resume_at: int | None = None  # the first pull request this pass had no time to read
     read = 0
     slow = {number: last for number, last in previous.get("slow", {}).items() if number in open_numbers}
-    turn = _slow_enqueue_turn(slow, previous, observed) if apply else None
-    if turn is not None:
-        del slow[turn]  # its enqueue is tried now, and put back when it is still slow
+    turn = None  # the slow one whose enqueue this run tries first: the one that waited longest, after a whole round
+    now = datetime.fromisoformat(observed)
+    due, expired = ((now - timedelta(seconds=age)).isoformat() for age in (SLOW_ENQUEUE_SECONDS, CI_RESULT_KEEP_SECONDS))
+    if slow and apply and previous.get("round_done", True) is True and previous.get("slow_turn_at", "") <= due:
+        turn = min(slow, key=lambda number: slow[number])
+        del slow[turn]  # put back when it is still slow
 
     def timed(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """Each row, and a line that names the pull request when it held the run for long."""
@@ -3430,8 +3422,7 @@ def run(
             if clock() - began >= SLOW_SECONDS:
                 lines.append(f"#{row.get('number')} slow: held the run for more than {SLOW_SECONDS} s")
 
-    rows = _reading_order(snap["prs"], previous.get("resume_at"))
-    for pr in timed(sorted(rows, key=lambda row: str(row.get("number")) != turn)):
+    for pr in timed(sorted(_reading_order(snap["prs"], previous.get("resume_at")), key=lambda row: str(row.get("number")) != turn)):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3505,7 +3496,7 @@ def run(
         except KeeperError:
             check_rows, checks = [], "CI-unknown"
         # Both modes observe this head's CI: the once-only telemetry write is no keeper decision.
-        ci_results[f"{number}:{head}"] = check_rows
+        ci_results[f"{number}:{head}"] = check_rows or ci_results.get(f"{number}:{head}", [])  # one left earlier stays
         if comment_safe and _recorded_approval_for_head(comments, head, verdict_login, low_tier=low_tier):
             approved_before = True
         if approved_before:
@@ -4371,7 +4362,7 @@ def run(
                         "head": head, "mode": "queue", "status": "enqueuing", "updated_at": observed,
                     }
                     _save(state_path, previous)
-                began = clock()
+                began, taken = clock(), False
                 limit = RUN_SECONDS - (began - started) - 5  # leaves time to read the membership
                 if key == turn:
                     previous["slow_turn_at"] = observed
@@ -4384,13 +4375,13 @@ def run(
                     if clock() - began < min(limit, SLOW_SECONDS) - 1:
                         raise
                     slow[key] = observed
-                    if not gh.membership(number):  # else GitHub took it before the publisher was stopped
+                    jumped, taken = False, gh.membership(number)  # GitHub may have taken it before the stop
+                    if not taken:
                         raise
-                    jumped = False
                 finally:
                     if clock() - began >= SLOW_SECONDS:
                         previous["round_done"] = False
-                if not gh.membership(number):
+                if not (taken or gh.membership(number)):
                     after_enqueue = gh.current(number)
                     if _auto_merge_armed(after_enqueue):
                         lines.append(f"#{number} armed")
@@ -4589,8 +4580,8 @@ def run(
                 "(rules core P4); a failure with no failing test node is infrastructure."
             ),
         )
+    late = previous["ci_results"] = {item: previous.get("ci_results", {}).get(item, observed) for item in ci_results}
     if apply:
-        previous["ci_results"] = list(ci_results)
         _save(state_path, previous)
     elif report_state_dirty:
         _save_report_delta(
@@ -4601,20 +4592,18 @@ def run(
             cto_outbox=report_outbox_delta,
             report_heads=report_heads_delta,
         )
-    for item, seen_rows in list(ci_results.items()):
+    for item, rows_read in ci_results.items():
         if apply and clock() - started >= CI_RESULT_SECONDS:
             break
-        item_number, _, item_head = item.partition(":")
+        since, (item_number, _, item_head) = late.pop(item), item.partition(":")
         try:
-            ci_rows = gh.checks(item_head) if seen_rows is None else seen_rows
-        except GitHubRateLimited:
-            break
-        except KeeperError:
-            ci_rows = []  # nothing is written; an open pull request is seen again in the next round
-        _emit_ci_result(gh, int(item_number), item_head, ci_rows, ci_seen)
-        del ci_results[item]
-    if apply and previous["ci_results"]:  # the next run writes the ones left first
-        previous["ci_results"] = list(ci_results)
+            result = _emit_ci_result(gh, int(item_number), item_head, gh.checks(item_head) if rows_read is None else rows_read, ci_seen)
+        except (GitHubRateLimited, KeeperError) as exc:
+            result = f"error: {exc}"
+        # An open pull request is read again in the next round; one that an earlier run left may be closed by now.
+        if rows_read is None and since > expired and not set(result.split("; ")) <= CI_RESULT_DONE:
+            late[item] = since  # behind the others, so it keeps none of them waiting
+    if apply and ci_results:
         _save(state_path, previous)
     return lines, failed
 
