@@ -11,7 +11,7 @@ import pytest
 
 def _module_help(module: str) -> str:
     result = subprocess.run(
-        [sys.executable, "-m", module, "--help"], capture_output=True, text=True, timeout=30
+        [sys.executable, "-m", module, "--help"], check=False, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
