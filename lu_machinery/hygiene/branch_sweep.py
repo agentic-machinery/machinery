@@ -1189,6 +1189,9 @@ def _remote_archive_blocks(repo: Path, names: set[str], protected: set[str]) -> 
         if held or not isinstance(status, str) or status not in RELEASED_TASK_STATUSES:
             blocked.update(_task_branch_names(state))
             blocked.add(f"salvage/{state.get('task_id', path.stem)}")
+            for key in ("publish_branch", "review_branch", "worktree_base_ref"):
+                if isinstance(ref := state.get(key), str):
+                    blocked.add(ref.removeprefix("refs/remotes/").removeprefix("origin/"))
     trees = _occupied_worktrees(repo)
     blocked.update(tree.branch for tree in trees if tree.branch)
     return blocked, {tree.head for tree in trees if tree.detached and tree.head}

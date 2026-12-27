@@ -487,17 +487,13 @@ records the branch, tip SHA, evidence kind, evidence detail, and UTC time. It
 does not by itself claim that the deletion succeeded. While GitHub still has
 the object, `git fetch origin <tip-sha>` recovers it.
 
-For remote `salvage/*`, refresh tracking refs and run `branch_sweep --json`.
-Count `archive-salvage` decisions. The remote tip's committer date must be
-older than `salvage_after_days` in `branch_sweep.yaml` (14 days by default).
-Runtime overrides may extend this window. A shorter window refuses the sweep of salvage refs.
-The sweep checks both ends of open PRs, the default branch's
-`.github/branch-cleanup-keep.txt`, protection, worktrees, active tasks and
-task retention holds again before each leased deletion. Unknown evidence
-keeps the branch. Apply first verifies one self-contained bundle and reads
-back each receipt in `stale-local-receipts.jsonl`. Run its `restore` command
-in an empty Git repository to recover the branch offline. The sweep leaves
-same-named local branches alone. The scheduled local archive skips this rule.
+Refresh tracking refs and count `archive-salvage` decisions in `branch_sweep --json`.
+Remote `salvage/*` tips must exceed `branch_sweep.yaml`'s `salvage_after_days` by
+committer date (default 14 days, overrides may extend it). Apply verifies a full
+bundle and reads back `stale-local-receipts.jsonl` before each leased deletion.
+The sweep rechecks PR heads and bases, `.github/branch-cleanup-keep.txt`, protection,
+worktrees, live task references and holds. Unknowns keep the branch. Run the receipt's
+`restore` in an empty Git repository for offline recovery. Local salvage branches stay.
 
 `branch_sweep --archive-after-days N` also classifies expired local report-only
 branches as `archive-expired` after seven days by default. Apply writes one thin

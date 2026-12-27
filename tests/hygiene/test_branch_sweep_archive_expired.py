@@ -1732,7 +1732,10 @@ def test_salvage_receipt_restores_remote_offline_without_touching_divergent_loca
     assert ref_sha(empty, name) == tip
 
 
-@pytest.mark.parametrize("change", ["head", "base", "truncated", "keep", "active", "held", "worktree", "moved", "damage"])
+@pytest.mark.parametrize("change", [
+    "head", "base", "truncated", "keep", "active", "held", "worktree", "moved", "damage",
+    "publish_branch", "review_branch", "worktree_base_ref",
+])
 def test_salvage_late_veto_after_receipt_keeps_remote(repo, remote_guards, monkeypatch, change):
     name = "salvage/task"
     tip = commit_unique(repo, name, days=20)
@@ -1751,6 +1754,10 @@ def test_salvage_late_veto_after_receipt_keeps_remote(repo, remote_guards, monke
             remote_guards["keep"]["text"] = name
         elif change == "damage":
             kwargs["bundle_path"].write_bytes(b"damaged after receipt")
+        elif change.endswith(("_branch", "_ref")):
+            target = f"refs/remotes/origin/{name}" if change == "worktree_base_ref" else name
+            task = {"task_id": "other", "worktree_branch": "codex/other", "status": "running", change: target}
+            (repo / "batch_state/tasks/other.json").write_text(json.dumps(task))
         elif change in {"active", "held"}:
             tasks = repo / "batch_state/tasks"
             if change == "held":
