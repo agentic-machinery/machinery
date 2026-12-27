@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import csv
 import hashlib
-import http.client
 import io
 import json
 import logging
@@ -3867,17 +3866,16 @@ def _lesson_footer(page: str, deployment: str) -> bytes:
     """Only public lessons, from the configured site. Cache successful reads per deployment."""
     from lu_machinery.ops.page_proof import SITE  # noqa: PLC0415  # lazy-ok: the publisher uses workflow readers
 
-    connection = http.client.HTTPSConnection(SITE.split("/")[1], timeout=3)
-    try:
-        connection.request("GET", f"/{page}/")
-        response = connection.getresponse()
-        if response.status != 200:
-            raise OSError("lesson unavailable")
-        body = response.read(_MAX_JSON_BYTES)
-        start = body.index(b"<small data-page-version")
-        return body[start:body.index(b"</small>", start) + len(b"</small>")]
-    finally:
-        connection.close()
+    # Match the public-page checker. No redirects, user curl settings or unbounded response.
+    if not page.startswith("a1/") or not page_state.VERSIONED.fullmatch(page):
+        raise ValueError("not a public lesson")
+    body = subprocess.check_output(
+        ["curl", "--disable", "--silent", "--fail", "--max-time", "3", "--max-filesize", str(_MAX_JSON_BYTES),
+         f"https://{SITE.split('/')[1]}/{page}/"],
+        timeout=4, stderr=subprocess.DEVNULL,
+    )
+    start = body.index(b"<small data-page-version")
+    return body[start:body.index(b"</small>", start) + len(b"</small>")]
 
 
 def _publication(record: Mapping[str, Any], head: str | None, root: Path, page: str,
@@ -5035,7 +5033,7 @@ def collect_page_life_snapshot(
                     and (deployed or waiting or places["public_site"]["state"] == "public")):
                 try:
                     versions = page_state.public_edition(versions, lesson_footer(public_key, deployed_head or head or ""))
-                except (OSError, ValueError, http.client.HTTPException):
+                except (OSError, ValueError, subprocess.SubprocessError):
                     versions = None
 
             if not plan_list_available:
