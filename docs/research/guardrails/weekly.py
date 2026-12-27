@@ -1,0 +1,139 @@
+"""Recount the JSON readiness rule against confirmed incidents, without executing old code."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from lu_machinery.common import json_depth
+from lu_machinery.lint.lint_test_waits import _scan_source
+
+HERE = Path(__file__).resolve().parent
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True, timeout=30)
+
+
+def touched(commit: str) -> set[str]:
+    return set(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit, "--", "tests").split("\0"))
+
+
+def markers(commit: str, path: str) -> set[str]:
+    text = git("show", f"{commit}:{path}")
+    if not all(token in text for token in ("write_text", "argv", "exists")):
+        return set()
+    rows, error = _scan_source(text, path)
+    if error:
+        raise ValueError(error)
+    return {row.scope for row in rows if row.kind == "partial-json"}
+
+
+def caught(case: dict) -> bool:
+    bad, fix = case["broken"], case["repair"]
+    if case["repo"] != "machinery" or bad is None:
+        return False
+    for path in touched(bad) & touched(fix):
+        if not path.endswith(".py") or not git("ls-tree", bad, "--", path) or not git("ls-tree", fix, "--", path):
+            continue
+        failures = markers(bad, path)
+        if not failures:
+            continue
+        before = markers(bad + "^", path) if git("ls-tree", bad + "^", "--", path) else set()
+        if (failures - before) & (markers(fix + "^", path) - markers(fix, path)):
+            return True
+    return False
+
+
+def inventory(extra: Path | None) -> tuple[dict, list[str]]:
+    groups: dict[str, tuple[str, list]] = {}
+    seen: set[tuple] = set()
+    additions = []
+    sources = [(part, HERE / f"{part}.jsonl") for part in ("open", "held")]
+    sources.extend(("later", path) for path in sorted(HERE.glob("week-*.jsonl")))
+    if extra:
+        sources.append(("incoming", extra))
+    for part, source in sources:
+        lines = source.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            raise ValueError(f"empty {part} inventory")
+        for line in lines:
+            row = json_depth.loads(line, max_depth=8)
+            if not isinstance(row, dict) or set(row) != {"group", "cases"} or not isinstance(row["group"], str):
+                raise ValueError("expected an object with a group name and cases")
+            name, cases = row["group"], row["cases"]
+            if not re.fullmatch("[a-z0-9-]+", name) or not isinstance(cases, list) or not cases:
+                raise ValueError("expected a cause name and at least one incident")
+            if part in {"incoming", "later"}:
+                bucket = "held" if int(hashlib.sha256(name.encode()).hexdigest(), 16) % 3 == 0 else "open"
+                bucket = groups.get(name, (bucket, []))[0]
+            else:
+                bucket = part
+                if name in groups:
+                    raise ValueError("duplicate or split cause")
+            _, members = groups.setdefault(name, (bucket, []))
+            for case in cases:
+                fields = {"repo", "broken", "repair", "evidence", "cause", "cost"}
+                if not isinstance(case, dict) or set(case) != fields:
+                    raise ValueError("expected an incident with repo, broken, repair, evidence, cause and cost")
+                if not all(isinstance(case[key], str) for key in ("repo", "cause", "cost")):
+                    raise ValueError("repository, cause and impact must be text")
+                evidence = case["evidence"]
+                if (case["repo"] not in {"machinery", "lessons"} or not isinstance(evidence, list)
+                        or not evidence or not all(isinstance(item, str) and item.strip() for item in evidence)):
+                    raise ValueError("expected repository and evidence")
+                for field in ("broken", "repair"):
+                    if field == "broken" and case[field] is None:
+                        continue
+                    if not isinstance(case[field], str) or not re.fullmatch("[a-f0-9]{40}", case[field]):
+                        raise ValueError("expected full commit ID")
+                if case["broken"] == case["repair"] or not case["cause"].strip() or not case["cost"].strip():
+                    raise ValueError("missing cause or impact")
+                key = name, case["repo"], case["broken"], case["repair"]
+                if key in seen:
+                    raise ValueError("duplicate incident")
+                seen.add(key)
+                members.append(case)
+            if part == "incoming":
+                additions.append(json.dumps(dict(group=name, cases=cases), ensure_ascii=False))
+    return groups, additions
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Recompute cause coverage from machinery Git history.\n"
+        "Run weekly on a complete checkout after triage. Never import unverified fix titles.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Example: .venv/bin/python -m docs.research.guardrails.weekly
+Outputs: JSON counts on stdout. With --add, save a new week-<digest>.jsonl alongside the lists.
+Exit codes: 0 counted, nonzero on incomplete evidence, Git failure or invalid input.
+Related: #3789 and report-2026-12-27.md""",
+    )
+    parser.add_argument("--add", type=Path, help="Confirmed incident JSONL, e.g. week.jsonl (default: none)")
+    args = parser.parse_args()
+    try:
+        groups, additions = inventory(args.add)
+    except (ValueError, RecursionError, OSError) as exc:
+        parser.error(f"Cannot read incident data. Check the JSONL records and paths ({exc}).")
+    totals = []
+    for part in ("open", "held"):
+        scores = [[caught(c) for c in cases] for bucket, cases in groups.values() if bucket == part]
+        total = sum(map(all, scores))
+        totals.append(dict(split=part, groups=len(scores), caught=total, percent=round(100 * total / len(scores), 2),
+                           cases=sum(map(len, scores)), hits=sum(map(sum, scores))))
+    if additions:
+        payload = "\n".join(additions) + "\n"
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        with TemporaryDirectory(dir=HERE) as stage:
+            ready = Path(stage) / "intake"
+            ready.write_text(payload, encoding="utf-8")
+            (HERE / f"week-{digest}.jsonl").hardlink_to(ready)
+    for row in totals:
+        print(json.dumps(row))
+
+
+if __name__ == "__main__":
+    main()
