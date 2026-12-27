@@ -356,6 +356,12 @@ recorded and never fails settlement.
 
 Each running task has a fixed 2 GiB storage limit (`task_storage.limit_bytes` in `lu_machinery/config/task_log_retention.yaml`) across scratch, artifacts and logs on either host. `scheduled_worktree_cleanup.py` measures live tasks read-only (deduplicating hardlinks, excluding shared storage, exposing incomplete measurements) and in `--apply` alerts the active hygiene owner on overruns without touching live output or recovery.
 
+Run `"$LU_PYTHON" -m lu_machinery.orchestration.scheduled_worktree_cleanup --task-storage-only`
+on each host to preview local inbox recipients without publishing or writing state.
+The hourly pass sends the task its three largest immediate subfolder names and
+repeats only after usage doubles or three hours pass since the last notice.
+Check the private receipt for unverified deliveries and incomplete measurements.
+
 ### Listening sockets
 
 A listening Unix socket never appears as a path in `/proc/<pid>/fd`, only as

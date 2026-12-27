@@ -641,6 +641,7 @@ tests/orchestration/test_task_closeout.py
 tests/orchestration/test_task_identity.py
 tests/orchestration/test_task_lifecycle_carriers.py
 tests/orchestration/test_task_record_store.py
+tests/orchestration/test_task_storage_alert.py
 tests/orchestration/test_thread_handoff.py
 tests/orchestration/test_thread_handoff_confirmation.py
 tests/orchestration/test_tmp_leak_sweep.py
