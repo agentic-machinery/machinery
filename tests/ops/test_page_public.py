@@ -41,7 +41,8 @@ class Online(Site):
         self.switch(True)
 
     def switch(self, on, *pages):
-        (self.batch / work.LIST).write_text(json.dumps({"pages": pages or [PUBLIC], "publish": on}))
+        path = self.batch / work.LIST
+        history.replace_file(path.parent, path.name, json.dumps({"pages": pages or [PUBLIC], "publish": on}).encode())
 
     def get(self, endpoint):
         self.asked.append(endpoint)

@@ -1224,6 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
         epilog="""Example: .venv/bin/python -m lu_machinery.ops.page_work --once --tutor /private/tutor.md
 Outputs: page history, reading orders and dispatch requests. The pages stand in cto/page-runner.json,
 {"pages": ["bio/ivan-bohun", {"page": "hist/kruty-1918", "order": true, "runs": 3, "writers": ["<model>"]}], "publish": true}.
+Write the new list beside the old file, then rename it over the old file in one step.
 Without it nothing starts, and without "publish" nothing becomes public.
 Exit codes: 0 after a run, 1 for unavailable evidence, 2 for invalid arguments.
 Related: docs/design/page-history.md, #2805.""",
