@@ -47,12 +47,16 @@ LIST = "cto/page-runner.json"
 MAX_RUNS = 2  # not-a-parameter: #2805 AC-09, one run for a text and one more after a repair
 STARTS = 3  # not-a-parameter: the starter takes one lane at a time, more would only wait for each other
 FINISHED = "Every step is proven and approved. The merge queue takes the pull request by itself when its checks are green"
+ONLINE = "Public and checked"
+HIDDEN = "On main and hidden. Nothing of it is public"
+BACK = "back"
 REPAIR = "teacher_repairs"
 FINAL = "final_read"
 TEACHER = "gemini-4-neon"  # not-a-parameter: the one model that the site accepts as its teacher
 RECORDED = "records"
 REVIEW = "ukrainian_review"
-_REFUSED = {"records": "The records could not be made", "proof": "The publication check does not accept this pull request"}
+_REFUSED = {"records": "The records could not be made", "publication": "The publication was refused",
+            "live": "Nobody could look at the public page", "proof": "The publication check does not accept this pull request"}
 _FORMS = ("review_missing_verdict_line", "review_ambiguous_verdict", "review_unsupported_verdict_token")  # The dispatcher read an answer and refused it.
 _REVIEWED = re.compile(r"VERDICT: (APPROVE|REQUEST_CHANGES)\s*\n```json\n(.*)\n```", re.S)
 TEACHERS = "plans/teacher-reads/{}.json"
@@ -120,6 +124,14 @@ def listed(batch: Path) -> dict[str, Row]:
             raise ValueError("The page list holds an entry that is not understood")
         pages[f"{_KINDS[kind]}/{slug}"] = row
     return pages
+
+
+def publishing(batch: Path) -> bool:
+    """Whether the coordinator lets finished pages become public without a hand."""
+    try:
+        return _json(proof.store.read_regular_bytes(batch / LIST)).get("publish") is True
+    except FileNotFoundError:
+        return False
 
 
 def _pages(get: Callable[[str], Any], endpoint: str) -> list[Row]:
@@ -210,15 +222,16 @@ def _spans(text: str, headings: Sequence[Sequence[str]]) -> list[list[str]]:
 
 
 @contextmanager
-def built(root: Path, page: str, number: int, head: str) -> Iterator[tuple[Path, Path, dict[str, str]]]:
-    """The files of this head with the page built from them: the checkout, the built site and a bare environment."""
+def built(root: Path, page: str, number: int | None, head: str) -> Iterator[tuple[Path, Path, dict[str, str]]]:
+    """The files of this head, of a pull request or of main, with the page built from them: the checkout, the built site and a bare environment."""
     with tempfile.TemporaryDirectory(prefix="page-work-") as name:
         work = Path(name)
         tree, home, tar = work / "tree", work / "home", work / "tree.tar"
         tree.mkdir()
         home.mkdir()
         git = sanitized_git_env()
-        _run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", f"refs/pull/{number}/head"], root, git)
+        _run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+              f"refs/pull/{number}/head" if number else "refs/heads/main"], root, git)
         _run(["git", "archive", f"--output={tar}", head], root, git)
         _run(["tar", "-xf", tar, "-C", tree], work, git)
         site = tree / "site"
@@ -325,7 +338,8 @@ def make_records(root: Path, page: str, number: int, head: str, tutor: Path, out
               "--must-file", file("must.json", json.dumps(teacher["must"], ensure_ascii=False)), "--could", str(teacher["could"]),
               "--recorded-at", times["teacher_read"], "--final-read-url", teacher["comment"],
               *option("--before-fingerprint", teacher["before"]), *option("--before-text", teacher["texts"]),
-              *option("--about-plan", teacher["about_plan"]), *option("--step-ts", [f"{k}={v}" for k, v in sorted(times.items())]),
+              *(f"--about-plan={note}" for note in teacher["about_plan"]),  # A note may begin with a dash.
+              *option("--step-ts", [f"{k}={v}" for k, v in sorted(times.items())]),
               *[arg for role, name in people.items() if name for arg in option(f"--{role}", [name])]], tree, env)
         made.mkdir()
         changed: dict[str, Row] = {}
@@ -457,7 +471,7 @@ def review_order(pull: Row, task_id: str) -> str:
 
 # Review of record of pull request #{pull['number']}
 
-Repository {proof.SITE}, commit {pull['head']}, base main. Pages: {', '.join(pull['pages'])}. They are hidden from the public, and this review lets them into main.
+Repository {proof.SITE}, commit {pull['head']}, base main. Pages: {', '.join(pull['pages'])}. This review lets them into main, and from there every page that is not hidden goes to the public.
 
 ## Outcome
 
@@ -555,7 +569,9 @@ class Work(runner.Runner):
             except history.HistoryError as exc:
                 self._fault(page, exc)
                 continue
-            mine = found.get(page, []) if page in wanted else []
+            taking = {a["task_id"] for run in runs for a in run["attempts"] if a.get("step") == BACK}  # Ordered here, so it is no new text to read.
+            mine = [pull for pull in found.get(page, []) if page in wanted and not taking.intersection(
+                agent.split("/")[1] for agent in pull["agents"])]
             entry = next((r for r in reversed(runs) if "pr" in r and (not mine or r["pr"] == mine[-1]["number"])), None)
             if entry is None:
                 if not mine:
@@ -619,7 +635,7 @@ class Work(runner.Runner):
 
     def _next(self, page: str, item: Row, mine: list[Row], entry: Row, runs: list[Row], pool: ThreadPoolExecutor) -> str:
         if not mine:
-            return FINISHED if entry["state"] == "done" else "Its pull request is closed"
+            return self._after(page, item, entry, runs, pool)
         if len(mine) > 1:
             raise NeedsDecision(f"Pull requests {', '.join(str(p['number']) for p in mine)} all change this page")
         pull = mine[0]
@@ -633,8 +649,6 @@ class Work(runner.Runner):
             name = agent.split("/")[1]
             if proof.TASK.fullmatch(name) and (task := runner._found(self.batch, name)) and not runner._over(task):
                 return f"Task {name} still works on this pull request"
-        if entry.get("lost", 0) >= runner.MAX_TRIES:
-            raise NeedsDecision("The starter left no task twice")
         packet = self._packet(page, pull, entry, runs, pool)
         if isinstance(packet, str):
             return packet
@@ -653,6 +667,19 @@ class Work(runner.Runner):
                 if isinstance(made, str):
                     return made
                 needs = made
+        return self._begin(page, item, pull, packet, entry, runs, needs)
+
+    def _publishing(self) -> bool:
+        return False
+
+    def _after(self, _page: str, _item: Row, entry: Row, _runs: list[Row], _pool: ThreadPoolExecutor) -> str:
+        """What happens to a page whose pull request is no longer open."""
+        return FINISHED if entry["state"] == "done" else "Its pull request is closed"
+
+    def _begin(self, page: str, item: Row, pull: Row, packet: Row, entry: Row, runs: list[Row], needs: list[Row]) -> str:
+        """Start what is needed, within the limits of tries and places."""
+        if needs and entry.get("lost", 0) >= runner.MAX_TRIES:
+            raise NeedsDecision("The starter left no task twice")
         entry["steps"] = sorted({need["step"] for need in needs} | {a["step"] for a in entry["attempts"] if a["state"] == "running"})
         for need in needs:
             count = sum((a["step"], a["part"]) == (need["step"], need["part"]) for a in entry["attempts"])
@@ -899,7 +926,9 @@ class Work(runner.Runner):
 
         The approval lets the merge queue take the pull request, so a page that would become public stops before it.
         """
-        entry["ready"], head = pull["head"], pull["head"]
+        head = pull["head"]
+        if entry.get("ready") != head:
+            entry.update(ready=head, ready_at=datetime.now(UTC).isoformat())
         for name in pull["pages"]:
             kind, slug = name.split("/")
             if name != runner._public(page) and not any(run.get("pr") == pull["number"] and run.get("ready") == head for run in runner.page_runs(
@@ -916,7 +945,7 @@ class Work(runner.Runner):
         ready = self.folder / "packets" / page.replace("/", "-") / f"proof-{head}"
         if not self._made(page, entry, runs, ready, lambda: pool.submit(prove, self.get, pull, ready)):
             return "Asking the publication check" if page in self.builds else "Waiting for a page slot"
-        if public := _json((ready / "proof.json").read_bytes())["public"]:
+        if (public := _json((ready / "proof.json").read_bytes())["public"]) and not self._publishing():
             raise NeedsDecision(f"Every step of {', '.join(public)} is proven. The approval would let it become public, so it waits for you")
         # The merge queue counts from the commits, so the writers in the list do not help here.
         models = {agent: self._model(agent.split("/")[1]) for agent in pull["agents"]}
@@ -936,6 +965,8 @@ class Work(runner.Runner):
         comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), proof.SITE, pull["number"])
         standing = integration_sweep.contributing_ukrainian_chunks(comments, head, login)
         if (refused := standing["refused"]) is None:
+            if not (since := ready / "proven").exists():  # One time for every page of the pull request.
+                history.replace_file(ready, since.name, datetime.now(UTC).isoformat().encode())
             return []
         if refused in integration_sweep.REJECTED:
             raise NeedsDecision("A review on GitHub does not approve this commit")
@@ -1101,7 +1132,7 @@ class Work(runner.Runner):
             task_id = f"page-{pull['number']}-{pull['head'][:7]}-{token}-{need['part']}-{need['try']}"
             attempt: Row = {"step": need["step"], "part": need["part"], "try": need["try"], "family": need["family"], "task_id": task_id,
                        "state": "running", "handed_at": datetime.now(UTC).isoformat(),
-                       **{key: packet[key] for key in ("fingerprint", "plan_sha256", "tutor_sha256")},
+                       **{key: packet[key] for key in ("fingerprint", "plan_sha256", "tutor_sha256") if key in packet},
                        **{key: need[key] for key in ("units", "ids", "answers", "points", "files", "part_of") if key in need}, "head": need.get("head", pull["head"])}
             if need["step"] == FINAL:
                 attempt["lines"] = ["Step: final_read", f"Page: {runner._public(page)}", f"Fingerprint: {packet['fingerprint']}"]
@@ -1156,6 +1187,9 @@ class Work(runner.Runner):
         else:
             order = packet["folder"].with_name(need.get("head", packet["folder"].name)) / "sentences.md"
             text = cut(order.read_text(encoding="utf-8"), need["ids"], task_id)
+        return self._brief(item, task_id, text, args, extra)
+
+    def _brief(self, item: Row, task_id: str, text: str, args: list[str], extra: list[str]) -> list[str]:
         if item["order"]:
             args.append("--order")
         briefs = self.folder / "briefs"
@@ -1167,31 +1201,32 @@ class Work(runner.Runner):
 def _show(entry: Row, why: str) -> None:
     """The state for the page history: work goes on, it is finished, it waits, or somebody has to decide."""
     live = any(a["state"] == "running" for a in entry["attempts"])
-    entry.update(state="running" if live else "stopped" if entry.get("decision") else "done" if why == FINISHED else "waiting",
+    entry.update(state="running" if live else "stopped" if entry.get("decision") else "done" if why in (FINISHED, HIDDEN) or why.startswith(ONLINE) else "waiting",
                  reason=why)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Start all readings that listed pages in pull requests are ready for.\n"
-                    "Use on the coordinator's timer, never to publish, approve or change a page.",
+                    "Use on the coordinator's timer, never to approve or change a page by hand.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example: .venv/bin/python -m lu_machinery.ops.page_work --once --tutor /private/tutor.md
 Outputs: page history, reading orders and dispatch requests. The pages stand in cto/page-runner.json,
-{"pages": ["bio/ivan-bohun", {"page": "hist/kruty-1918", "order": true, "runs": 3, "writers": ["<model>"]}]}.
-Without it nothing starts.
+{"pages": ["bio/ivan-bohun", {"page": "hist/kruty-1918", "order": true, "runs": 3, "writers": ["<model>"]}], "publish": true}.
+Without it nothing starts, and without "publish" nothing becomes public.
 Exit codes: 0 after a run, 1 for unavailable evidence, 2 for invalid arguments.
 Related: docs/design/page-history.md, #2805.""",
     )
     parser.add_argument("--once", action="store_true", required=True, help="Do what is ready and exit (required).")
     parser.add_argument("--tutor", type=Path, required=True, help="Approved private tutor input file for readings (required).")
     args = parser.parse_args(argv)
+    from lu_machinery.ops.page_public import Publisher  # It builds on this module.
     from lu_machinery.publish.github import merge_readiness_runner
 
     try:
         ctx = production_context()
         get = proof.github(merge_readiness_runner(), Path.cwd(), os.environ.copy())
-        work = Work(ctx, get, tutor=args.tutor, root=life._resolve_content_root(ctx))
+        work = Publisher(ctx, get, tutor=args.tutor, root=life._resolve_content_root(ctx))
         work.run()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error, LookupError, TypeError) as exc:
         parser.exit(1, f"Could not advance the pages in work ({type(exc).__name__}).\n")
