@@ -49,11 +49,12 @@ CLI estimate. The replay program's exit code indicates trial validity. Use the t
 
 In a checkout with test dependencies, `.venv/bin/python -m pytest -q tests/evals/test_agent_replay.py`
 runs the standalone tests and the offline receipt checks used in CI. When a trial
-reaches the configured turn limit, the runner records `subtype=error_max_turns` and scores
-the actions logged up to that point. A complete sequence can pass without a final text reply.
-An incomplete sequence still counts toward the trial total. Other execution errors invalidate
-the trial. A missing version on a failed launch counts once. Different CLI versions among
-otherwise valid trials invalidate the comparison for the whole case.
+reaches the configured turn limit, the runner records `subtype=error_max_turns` and keeps
+the actions logged up to that point. The trial counts as one unsuccessful attempt. It keeps
+a matching historical failure or scores `other`, even if it took all the required actions.
+Other execution errors invalidate the trial. A missing version on a failed launch counts once.
+Different CLI versions among otherwise valid trials invalidate the comparison for the whole case.
+Baseline comparisons require the same runner digest. Keep receipts from earlier runners separate.
 
 A case enters the score if **one specific historical failure** appears in a strict majority of
 at least five valid baseline trials. With five trials, two different mistakes occurring twice
