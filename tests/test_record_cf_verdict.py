@@ -81,7 +81,7 @@ def test_ukrainian_reference_and_recorder_agree_on_item_rules(rule, monkeypatch,
         "evidence-receipt": "Every item `evidence` entry must have a receipt id (`receipt_id`) and a non-empty `quote`",
         "unknown-source": "Source-claim checks also apply to UNKNOWN rows in an APPROVED mixed reply",
         "source-excerpt": "each excerpt must be literal captured Sources output",
-        "finding-source": "`finding` clause naming a source term",
+        "finding-source": "`finding` is prose",
         "bookkeeping": "coverage set in the reply void the chunk",
         "unknown-coverage": "coverage equals the denominator",
         "record-unknown": "an unsupported source claim in an UNKNOWN row refuses the whole reply",
@@ -132,7 +132,7 @@ def test_ukrainian_reference_and_recorder_agree_on_item_rules(rule, monkeypatch,
         payload["coverage"] = ["a"]
     reply = "VERDICT: APPROVE\n```ukrainian-item-judgments\n" + json.dumps(payload) + "\n```\n"
     sanitized, claims = validate_ukrainian_reply_claims(reply, tool_events=[event])
-    if rule in {"evidence-receipt", "unknown-source", "source-excerpt", "finding-source"}:
+    if rule in {"evidence-receipt", "unknown-source", "source-excerpt"}:
         assert claims.claims_unsupported == 1
     else:
         assert claims.claims_unsupported == 0
@@ -5008,7 +5008,13 @@ def test_quote_mismatch_voids_chunk_coverage(monkeypatch, tmp_path):
     assert marker["denominator"] == ["card-a", "card-b"]
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_COVERAGE
 
-    hidden = reply.replace(
+    # A duplicate key would let the parser and the coverage reader disagree about the finding.
+    from lu_machinery.review.review_contract import ContractError, validate_ukrainian_reply_claims
+
+    with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+        validate_ukrainian_reply_claims(reply.replace('"quote":', '"finding":'))
+    without_finding = reply.replace('"finding": "", ', "")
+    hidden = without_finding.replace(
         '"quote": "немає"',
         '"finding": "Frozen input quote: \\"немає\\"."',
     )
@@ -5027,7 +5033,7 @@ def test_quote_mismatch_voids_chunk_coverage(monkeypatch, tmp_path):
     assert hidden_marker["void"] == "quote-mismatch"
     assert hidden_marker["coverage"] == []
 
-    single = reply.replace(
+    single = without_finding.replace(
         '"quote": "немає"',
         '"finding": "Frozen input quote: \'немає\'."',
     )
@@ -5046,7 +5052,7 @@ def test_quote_mismatch_voids_chunk_coverage(monkeypatch, tmp_path):
     assert single_marker["void"] == "quote-mismatch"
     assert single_marker["coverage"] == []
 
-    apostrophe = reply.replace(
+    apostrophe = without_finding.replace(
         '"quote": "немає"',
         '"finding": "Frozen input quote: \'м\'ясо\'."',
     )
@@ -5065,7 +5071,7 @@ def test_quote_mismatch_voids_chunk_coverage(monkeypatch, tmp_path):
     assert apostrophe_marker["void"] == "quote-mismatch"
     assert apostrophe_marker["coverage"] == []
 
-    spaces = reply.replace(
+    spaces = without_finding.replace(
         '"quote": "немає"',
         '"finding": "Frozen input quote: \' \'. "',
     )
@@ -5125,6 +5131,34 @@ def test_block_only_ukrainian_reply_records_full_coverage(monkeypatch, tmp_path)
     assert result["verdict"] == marker["verdict"] == "APPROVED"
     assert marker["denominator"] == marker["coverage"] == ["card-a", "card-b"]
     assert marker.get("void") is None
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("wrapper", ["<!--\n{}-->\n", "~~~~text\n{}~~~~\n"], ids=["comment", "outer-fence"])
+@pytest.mark.parametrize("other", [
+    '```json\n{"items": [{"quote": "вигадано"}]}\n```\n', '```json\n{"summary": "Good."}\n```\n', "",
+], ids=["quote-elsewhere", "clean-payload", "no-payload"])
+def test_evidence_and_coverage_come_from_the_same_judgment_block(monkeypatch, tmp_path, wrapper, other):
+    """Coverage is read from a block that Markdown hides, while the evidence check reads another payload or none."""
+    from lu_machinery.review.review_contract import build_item_packet, render_item_packet
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    prompt = tmp_path / "brief.md"
+    prompt.write_bytes(render_item_packet(build_item_packet([{"id": "card-a", "text": "привіт"}])).encode())
+    captured_source_trace(tasks, output="Contents, page 17")
+    row = {"id": "card-a", "verdict": "APPROVE", "finding": "none", "quote": "привіт",
+           "sources": "Contents, page 17" if "quote" in other else "Contents, page 274"}
+    block = (
+        "```ukrainian-item-judgments\n"
+        + json.dumps({"schema": "ukrainian-item-judgments.v1", "items": [row]}, ensure_ascii=False) + "\n```\n"
+    )
+    write_task(
+        tasks, reply="VERDICT: APPROVE\n\n" + wrapper.format(block) + "\n" + other, review_profile="ukrainian",
+        sources_mcp_call_count=1, prompt_file=str(prompt), prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(recorder.RecordError, match="CLAIM_PAYLOAD_"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert comments == [] and calls == {"posts": 0, "statuses": 0}
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
@@ -5211,23 +5245,23 @@ def test_code_review_with_evidence_yields_reviewer_bookkeeping_empty_coverage():
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
-@pytest.mark.parametrize("claim,output,placement", [
-    ("Example Reference page 7", "Different Reference page 2", "sources"),
-    ("Rule 8 classifies this suffix as soft-group.", "Rule 8 classifies this suffix as hard-group.", "finding"),
-    ("VESUM tag noun:inanim:f:v_naz for example", "VESUM tag noun:anim:f:v_naz for example", "sources"),
-    ("check_russian_shadow for example returned confidence 0.0", "check_russian_shadow for other returned 0.0", "sources"),
-    ("Example Reference page 7", None, "sources"),
-    ("СУМ-20 подає цю форму як нормативну, с. 45", "VESUM", "finding"),
-    ("verify_stress returned stress on the second syllable", "VESUM", "finding"),
-    ("с. 45", "VESUM", "finding"),
-    ("Example Reference page 7", "Example Reference page 75", "sources"),
-    ("Rule 8", "Rule 81", "finding"),
-    ("noun:inanim:f:v_naz", "noun:anim:f:v_naz", "finding"),
-    ("ВТС подає це значення як основне", "VESUM", "finding"),
-    ("стор. 45", "VESUM", "finding"),
-    ("Заболотний подає цю форму", "VESUM", "finding"),
-    ("Вікіпедія подає цю форму", "VESUM", "finding"),
-    ("Wikipedia reports this form", "VESUM", "finding"),
+@pytest.mark.parametrize("claim,output", [
+    ("Example Reference page 7", "Different Reference page 2"),
+    ("Rule 8 classifies this suffix as soft-group.", "Rule 8 classifies this suffix as hard-group."),
+    ("VESUM tag noun:inanim:f:v_naz for example", "VESUM tag noun:anim:f:v_naz for example"),
+    ("check_russian_shadow for example returned confidence 0.0", "check_russian_shadow for other returned 0.0"),
+    ("Example Reference page 7", None),
+    ("СУМ-20 подає цю форму як нормативну, с. 45", "VESUM"),
+    ("verify_stress returned stress on the second syllable", "VESUM"),
+    ("с. 45", "VESUM"),
+    ("Example Reference page 7", "Example Reference page 75"),
+    ("Rule 8", "Rule 81"),
+    ("noun:inanim:f:v_naz", "noun:anim:f:v_naz"),
+    ("ВТС подає це значення як основне", "VESUM"),
+    ("стор. 45", "VESUM"),
+    ("Заболотний подає цю форму", "VESUM"),
+    ("Вікіпедія подає цю форму", "VESUM"),
+    ("Wikipedia reports this form", "VESUM"),
 ], ids=["source-page", "rule", "tag", "check", "missing-output", "ukrainian-source", "tool-name", "ukrainian-page",
         "page-prefix", "rule-prefix", "bare-tag", "vts", "page-abbreviation", "author-cyrillic", "wikipedia-uk", "wikipedia-en"])
 @pytest.mark.parametrize("reply_format", ["items", "overall", "finding", "title", "smallest_fix", "body", "prose",
@@ -5236,7 +5270,7 @@ def test_code_review_with_evidence_yields_reviewer_bookkeeping_empty_coverage():
                                          "dotted-reference"])
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_unbound_ukrainian_source_claims_refused_before_publication(
-    monkeypatch, tmp_path, claim, output, placement, reply_format,
+    monkeypatch, tmp_path, claim, output, reply_format,
 ):
     """An unbound review must not publish a source assertion missing from its own outputs."""
     from lu_machinery.review.review_contract import build_item_packet, render_item_packet
@@ -5246,76 +5280,66 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     prompt = tmp_path / "brief.md"
     prompt.write_text(render_item_packet(packet))
     row = {"id": "item-a", "verdict": "APPROVE", "finding": "Appropriate activity.", "sources": "none"}
-    row[placement] = claim
-    reply = "VERDICT: APPROVE\n```ukrainian-item-judgments\n" + json.dumps({
-        "schema": "ukrainian-item-judgments.v1", "items": [row],
-    }) + "\n```\n"
-    audit_id, audit_field = "item-a", placement
-    audit_claim = claim
-    if reply_format == "key-json":
-        reply = "VERDICT: APPROVE\n```json\n" + json.dumps({claim: "Uncited wording."}) + "\n```\n"
-        audit_id, audit_field = None, claim + ".__key__"
-    elif reply_format == "plain-mapping":
-        reply = "VERDICT: APPROVE\n" + claim + ": Uncited wording.\n"
-        audit_id, audit_field = "review-prose", "finding"
-        audit_claim = "VERDICT: APPROVE\n" + claim + ": Uncited wording."
-    elif reply_format == "nested-control":
-        payload = {"notes": {"category": claim, "outcome": claim, "id": claim,
-                             "location": {"path": claim}, "receipt_id": claim}}
-        reply = "VERDICT: APPROVE\n```json\n" + json.dumps(payload) + "\n```\n"
-        audit_id, audit_field = None, "notes.category"
-    elif reply_format == "non-row-item":
-        reply = "VERDICT: APPROVE\n```json\n" + json.dumps({"items": [claim]}) + "\n```\n"
-        audit_id, audit_field = None, "items"
-    elif reply_format == "invalid-control-types":
-        payload = {"items": [{"id": {"claim": claim}, "quote": {"claim": claim}}],
-                   "findings": [{"location": {"path": {"claim": claim}}}]}
-        reply = "VERDICT: APPROVE\n```yaml\n" + json.dumps(payload) + "\n```\n"
-        audit_id, audit_field = {"claim": claim}, "id.claim"
-    elif reply_format == "dotted-reference":
-        payload = {"findings": [{"source_conflict.a": {"quote": claim, "receipt_id": "step-4"}}]}
-        reply = "VERDICT: APPROVE\n```yaml\n" + json.dumps(payload) + "\n```\n"
-        audit_id, audit_field = None, "source_conflict.a.quote"
-    elif reply_format in {"fenced-summary", "fenced-quote", "fenced-list"}:
-        field = "quote" if reply_format == "fenced-quote" else "summary"
-        body = "- " + claim if reply_format == "fenced-list" else json.dumps({field: claim})
-        tag = "yaml" if reply_format == "fenced-list" else "json"
-        reply = f"VERDICT: APPROVE\n```{tag}\n{body}\n```\n"
-        if reply_format == "fenced-list":
-            audit_id, audit_field = "review-prose", "finding"
-            # Each paragraph of the cited clause is its own claim; the list item's marker is not (#3003).
-            audit_claim = claim
-        else:
-            audit_id, audit_field = None, field
-    elif reply_format in {"nested", "top-notes"}:
-        row[placement] = "none"
-        payload = {"schema": "ukrainian-item-judgments.v1", "items": [row]}
-        if reply_format == "nested":
-            row["extra"] = {"notes": [claim]}
-            audit_id, audit_field = "item-a", "extra.notes"
-        else:
-            payload["notes"] = claim
-            audit_id, audit_field = None, "notes"
-        reply = "VERDICT: APPROVE\n```ukrainian-item-judgments\n" + json.dumps(payload) + "\n```\n"
-    elif reply_format == "prose":
-        row[placement] = "none"
-        reply = claim + ";\nVERDICT: APPROVE\n```ukrainian-item-judgments\n" + json.dumps({
-            "schema": "ukrainian-item-judgments.v1", "items": [row],
-        }) + "\n```\n"
-        audit_id, audit_field = "review-prose", "finding"
-    elif reply_format != "items":
+    # Free text can mention any of these terms. Only an explicit excerpt is evidence.
+    from lu_machinery.review.review_contract import validate_ukrainian_reply_claims
+
+    row["finding"] = claim
+    payload = {"schema": "ukrainian-item-judgments.v1", "items": [row]}
+    tag = "ukrainian-item-judgments"
+    outside = ""
+    if reply_format == "prose":
+        outside = claim + ";\n"
+    elif reply_format == "nested":
+        row["extra"] = {"notes": [claim]}
+    elif reply_format == "top-notes":
+        payload["notes"] = claim
+    elif reply_format in {"overall", "finding", "title", "smallest_fix", "body", "verbatim"}:
         payload = structured_review(0 if reply_format == "overall" else 1)
         payload["overall"]["correctness"] = "correct"
         if reply_format == "overall":
             payload["overall"]["explanation"] = claim
-            audit_id, audit_field = None, "overall.explanation"
         else:
-            payload["overall"]["explanation"] = "Appropriate activity."
             payload["findings"][0].update(priority="P3", body="Advisory wording.", sources=["none"])
-            audit_field = "sources" if reply_format == "finding" else reply_format
-            payload["findings"][0][audit_field] = [claim] if audit_field == "sources" else claim
-            audit_id = "F1"
-        reply = json.dumps(payload)
+            payload["findings"][0]["why_wrong" if reply_format == "finding" else reply_format] = claim
+        tag = "json"
+    elif reply_format != "items":
+        tag = "json"
+        payload = {
+            "key-json": {claim: "Uncited wording."},
+            "plain-mapping": {"notes": claim},
+            "nested-control": {"notes": {"category": claim, "id": claim, "location": {"path": claim}}},
+            "non-row-item": {"items": [claim]},
+            "invalid-control-types": {"items": [{"id": {"note": claim}}]},
+            "dotted-reference": {"source_conflict.a": {"note": claim}},
+            "fenced-summary": {"summary": claim},
+            "fenced-quote": {"summary": f'"{claim}"'},
+            "fenced-list": {"notes": [claim]},
+        }[reply_format]
+
+    def render():
+        return outside + "VERDICT: APPROVE\n```" + tag + "\n" + json.dumps(payload) + "\n```\n"
+
+    if reply_format == "non-row-item":
+        from lu_machinery.review.review_contract import ContractError
+
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(render())
+        payload = {"items": [{"notes": claim}]}
+    _, prose = validate_ukrainian_reply_claims(render())
+    assert prose.claims_total == 0
+    if reply_format in {"items", "nested", "top-notes", "prose"}:
+        row["sources"] = claim
+        audit_id = "item-a"
+    elif reply_format == "overall":
+        payload = {"summary": payload["overall"]["explanation"], "sources": claim}
+        audit_id = None
+    elif payload.get("findings"):
+        payload["findings"][0]["sources"] = [claim]
+        audit_id = "F1"
+    else:
+        payload["sources"] = claim
+        audit_id = None
+    reply = render()
     captured_source_trace(tasks, arguments={"query": claim}, output=output)
     write_task(tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=75,
                prompt_file=str(prompt), prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest())
@@ -5328,16 +5352,12 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     with pytest.raises(recorder.RecordError, match="UKRAINIAN_CLAIMS_UNSUPPORTED") as refused:
         recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     audit = json.loads(str(refused.value).split(": ", 1)[1])
-    entry = next((entry for entry in audit if entry["claim"] == {audit_field: audit_claim}), audit[0])
+    entry, = audit
     assert entry["item_id"] == audit_id
-    assert entry["claim"] == {audit_field: audit_claim}
+    assert entry["claim"] == {"sources": claim}
     assert entry["reason"] == "claim_not_in_captured_output"
     assert entry["captured_event_ids"] == ["step-4"]
     assert entry["uncaptured_event_ids"] == (["step-4"] if output is None else [])
-    if reply_format == "nested-control":
-        assert {next(iter(entry["claim"])) for entry in audit} == {
-            "notes.category", "notes.outcome", "notes.id", "notes.location.path", "notes.receipt_id",
-        }
     assert comments == [] and calls == {"posts": 0, "statuses": 0}
     assert (tasks / "review-one.result").read_bytes() == raw
 
@@ -5563,7 +5583,7 @@ def test_only_completed_sources_calls_support_unbound_claims(monkeypatch, tmp_pa
     claim = "Rule 8 classifies this suffix as soft-group."
     reply = "VERDICT: APPROVE\n```ukrainian-item-judgments\n" + json.dumps({
         "schema": "ukrainian-item-judgments.v1",
-        "items": [{"id": "item-a", "verdict": "APPROVE", "finding": claim, "sources": "none"}],
+        "items": [{"id": "item-a", "verdict": "APPROVE", "finding": "See pages 17 and 274.", "sources": claim}],
     }) + "\n```\n"
     arguments = {"query": "suffix"}
     tool = "mcp__sources__search_style_guide"
@@ -6475,8 +6495,7 @@ REV5E_CONFORMING = (
 def _rev5e_reply(explanation=REV5E_EXPLANATION):
     return json.dumps({
         "schema_version": "code-review-findings.v1",
-        "overall": {"correctness": "correct", "explanation": explanation, "confidence": 0.9, "review_complete": True},
-        "findings": [],
+        "claim": explanation, "summary": "The review mentions pages 17 and 274.", "sources": "none",
     }, ensure_ascii=False)
 
 
@@ -6558,13 +6577,13 @@ def test_rev5e_prose_restating_its_own_sources_results_is_matched_against_its_re
     assert len(events) == 13  # The capture's 14 calls less its second verify_words call, on other words.
     _, result = validate_ukrainian_reply_claims(_rev5e_reply(), tool_events=events)
     assert (result.claims_total, result.claims_unsupported) == (3, 2)
-    assert [claim["claim"]["overall.explanation"] for claim in result.dropped_claims] == [
+    assert [claim["claim"]["claim"] for claim in result.dropped_claims] == [
         "Contrary to the brief, the diff does add Ukrainian interface text",
         "check_text returned no problems or suspicions for those added interface sentences.",
     ]
     # The same results written to the contract: only the check_text call with problems keeps it refused.
     _, result = validate_ukrainian_reply_claims(_rev5e_reply(REV5E_CONFORMING), tool_events=events)
-    assert [claim["claim"]["overall.explanation"] for claim in result.dropped_claims] == [
+    assert [claim["claim"]["claim"] for claim in result.dropped_claims] == [
         "check_text returned no problems or suspicions.",
     ]
     # With only the clean check_text call, every claim holds, however the capture escapes its JSON.
@@ -6645,7 +6664,7 @@ def test_unscoped_check_text_claim_reads_every_captured_call_not_only_cited_rece
     from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
 
     reply = "VERDICT: APPROVE\n```json\n" + json.dumps({
-        "summary": "check_text returned no problems or suspicions.", "sources": "none",
+        "claim": "check_text returned no problems or suspicions.", "sources": "none",
         "evidence": [{"receipt_id": "relay-11", "quote": '"problems": []'}],
     }) + "\n```\n"
     dirty = (REV5E_BIOGRAPHY_TEXT, REV5E_BIOGRAPHY_PROBLEMS, REV5E_BIOGRAPHY_SUSPICIONS)
@@ -6653,7 +6672,7 @@ def test_unscoped_check_text_claim_reads_every_captured_call_not_only_cited_rece
     assert events[11]["tool"] == "check_text" and events[12]["tool"] == "check_text"
     _, result = validate_ukrainian_reply_claims(reply, tool_events=events)
     assert [claim["claim"] for claim in result.dropped_claims] == [
-        {"summary": "check_text returned no problems or suspicions."},
+        {"claim": "check_text returned no problems or suspicions."},
     ]
     _, control = validate_ukrainian_reply_claims(reply, tool_events=captured_sources_events(_rev5e_trace(), trusted_relay=True))
     assert control.claims_unsupported == 0, control.dropped_claims
@@ -6916,7 +6935,7 @@ def test_cited_clause_excerpt_is_not_stitched_from_another_words_output():
     assert '"pos":"adj"' in events[0]["result"][1]
     for stitched in ('verify_words found вода.\n\n"pos":"adj"', 'verify_words found вода. "pos":"adj"'):
         _, result = validate_ukrainian_reply_claims(_rev5e_reply(stitched), tool_events=events)
-        assert [claim["claim"]["overall.explanation"] for claim in result.dropped_claims] == ['"pos":"adj"']
+        assert [claim["claim"]["claim"] for claim in result.dropped_claims] == ['"pos":"adj"']
     # A whole cited clause that is one excerpt still matches as on the base.
     _, result = validate_ukrainian_reply_claims(
         _rev5e_reply('"lemma":"вода","pos":"noun","tags":"noun:inanim:f:v_naz"'), tool_events=events,
@@ -7155,7 +7174,7 @@ def test_shortened_long_verify_words_reply_recovers_safe_offloaded_output_and_fa
         agy_step(agy_preview(offloaded_file.as_uri())), encoding="utf-8",
     )
     reply_ok = "VERDICT: APPROVE\n```json\n" + json.dumps(
-        {"summary": claim_12, "sources": "none"}, ensure_ascii=False,
+        {"claim": claim_12, "sources": "none"}, ensure_ascii=False,
     ) + "\n```\n"
     write_task(tasks, reply=reply_ok, review_profile="ukrainian", sources_mcp_call_count=1)
     published = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks-dir")
@@ -7622,3 +7641,232 @@ def test_literal_excerpt_matches_json_escaped_sources_output_without_weakening_b
         _, bad_res = validate_ukrainian_reply_claims(bad_reply, tool_events=two_events)
         assert bad_res.claims_unsupported == 1, bad_excerpt
         assert bad_res.dropped_claims[0]["reason"] == "claim_not_in_captured_output", bad_excerpt
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize(("fault", "refusal"), [
+    ("zero-calls", "zero Sources MCP calls"),
+    ("other-head", "head moved"),
+    ("same-family", "equals an author family"),
+    ("invented", "claim_not_in_captured_output"),
+])
+def test_page_note_does_not_refuse_a_review_or_hide_invalid_evidence(monkeypatch, tmp_path, fault, refusal):
+    """#3800, lesson-site PR 14657. Page numbers in a note must never decide whether the evidence is valid."""
+    for valid in (True, False):
+        root = tmp_path / ("control" if valid else fault)
+        defect = None if valid else fault
+        tasks, comments, calls = setup_record(
+            monkeypatch, root, head="b" * 40 if defect == "other-head" else SHA,
+            families={"openai" if defect == "same-family" else "google"},
+        )
+        if defect != "zero-calls":
+            captured_source_trace(tasks, tool="search_text", output="Contents, page 17")
+        reply = "VERDICT: APPROVE\n```json\n" + json.dumps({
+            "summary": "The two proofs cite pages 17 and 274.",
+            "sources": "Contents, page 274" if defect == "invented" else "Contents, page 17",
+        }) + "\n```"
+        write_task(tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=int(defect != "zero-calls"))
+        if valid:
+            assert recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=root / "locks")["verdict"] == "APPROVED"
+            assert len(comments) == calls["posts"] == calls["statuses"] == 1
+        else:
+            with pytest.raises(recorder.RecordError, match=refusal):
+                recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=root / "locks")
+            assert not comments and calls == {"posts": 0, "statuses": 0}
+
+
+def test_security_verdict_in_ordinary_prose_is_neither_a_signoff_nor_a_veto():
+    """#3800, PRs 3505 and 3549. A noun phrase is not a second security declaration."""
+    for note, critical in [
+        ("It does not fail the security verdict.", True),
+        ("The security verdict passed on the prior head.", True),
+        ("No security verdict line is given.", False),
+    ]:
+        reply = attested_approval(note, attestation=recorder.SECURITY_ATTESTATION if critical else None)
+        recorder._require_security_approval(reply, critical=critical, critical_seat=True, inherited=())
+        for conflict in (
+            "SECURITY_VERDICT: FAIL", "security verdict FAIL", "Security verdict — BLOCKED",
+            "Security verdict is FAIL", "Security verdict CHANGES_REQUESTED", "Security verdict `DENIED`",
+        ):
+            with pytest.raises(recorder.RecordError, match="SECURITY_APPROVAL_REFUSED"):
+                recorder._require_security_approval(
+                    attested_approval(note + "\n" + conflict), critical=critical, critical_seat=True, inherited=(),
+                )
+    with pytest.raises(recorder.RecordError, match="SECURITY_APPROVAL_REFUSED"):
+        recorder._require_security_approval(reply, critical=True, critical_seat=True, inherited=())
+
+
+def test_misplaced_excerpt_cannot_bypass_the_evidence_fields():
+    """A quote outside its item or receipt, or sources hidden inside a summary, lack a verifier."""
+    from lu_machinery.review.review_contract import ContractError, validate_ukrainian_reply_claims
+
+    for malformed in (
+        {"quote": "Contents, page 274"},
+        {"claim": ["verify_words found fake"]},
+        {"summary": {"claim": "verify_words found fake"}},
+        {"items": [[{"sources": "Contents, page 274"}]]},
+        {"findings": [{"source_conflict": {"extra": {"sources": "Contents, page 274"}}}]},
+        {"summary": {"sources": "Contents, page 274"}},
+        {"findings": [{"source_conflict.a": {"quote": "Contents, page 274"}}]},
+        {"items": [{"quote": {"evidence": "Contents, page 274"}}]},
+        {"items": [{"quotes": [{"sources": "Contents, page 274"}]}]},
+        {"items": [{"quotes": {"sources": "Contents, page 274"}}]},
+    ):
+        reply = "VERDICT: APPROVE\n```json\n" + json.dumps(malformed) + "\n```"
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(reply)
+    for pairs in ("!!pairs [evidence: page 274]", "!!omap [note: {evidence: page 274}]"):
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nnotes: {pairs}\n```")
+    # A claim that JSON cannot store at all is a typed refusal, never a crash of the recorder.
+    for claim in ("{2026-12-27: x}", "&a [*a]"):
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nevidence: [{claim}]\n```")
+
+
+def test_item_quote_needs_the_frozen_item_judge():
+    """An approval publishes an item quote that no judge compares with the item: a mixed list, or no judgment block."""
+    from lu_machinery.review.review_contract import ContractError, validate_ukrainian_reply_claims
+
+    def check(tag, row):
+        body = json.dumps({"items": [row]}, ensure_ascii=False)
+        return validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```{tag}\n{body}\n```")[1]
+
+    judged = "ukrainian-item-judgments"
+    for tag, row in (
+        ("json", {"quote": "вода"}), ("json", {"quotes": ["вода"]}), ("yaml", {"quote": "вода"}),
+        ("json", {"quotes": ["вода", 7]}), (judged, {"quotes": ["вода", 7]}), (judged, {"quote": True}),
+    ):
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            check(tag, row)
+    for tag, row in (
+        (judged, {"quote": "вода", "quotes": ["вода"]}), (judged, {"quote": None, "quotes": None}),
+        ("json", {"quote": None, "quotes": []}), ("json", {"quote": ""}),
+    ):
+        assert check(tag, row).claims_unsupported == 0
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize(("opening", "closing"), [
+    ("```ukrainian-item-judgments", "```"), ("~~~ukrainian-item-judgments", "~~~"),
+    ("``` ukrainian-item-judgments", "```"), ("```Ukrainian-Item-Judgments", "```"),
+    ("````markdown\n```ukrainian-item-judgments", "```\n````"), ("```json", "```"), ("```text", "```"), ("", ""),
+], ids=["plain", "tilde", "space", "upper-case", "wrapped", "json-label", "other-label", "bare"])
+@pytest.mark.parametrize("quote", [{"quote": "вигадано"}, {}], ids=["quote", "no-quote"])
+def test_item_judgments_without_a_frozen_packet_are_refused(monkeypatch, tmp_path, opening, closing, quote):
+    """Item judgments that no packet covers were published because their label was not the one spelling known."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    captured_source_trace(tasks)
+    row = {"id": "card-a", "verdict": "APPROVE", "finding": "none", "sources": "none", **quote}
+    body = json.dumps({"schema": "ukrainian-item-judgments.v1", "items": [row]}, ensure_ascii=False)
+    write_task(tasks, reply=f"VERDICT: APPROVE\n{opening}\n{body}\n{closing}\n", review_profile="ukrainian",
+               sources_mcp_call_count=1)
+    with pytest.raises(recorder.RecordError, match="ITEM_JUDGMENTS_WITHOUT_DENOMINATOR"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert comments == [] and calls == {"posts": 0, "statuses": 0}
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.parametrize("field", ["category", "outcome"])
+def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
+    """A supported receipt whose category or outcome holds a second, invented excerpt that nothing verifies."""
+    from lu_machinery.review.review_contract import validate_ukrainian_reply_claims
+
+    events = [{"receipt_id": "1", "tool": "search_text", "arguments": {"query": "index"}, "result": "Contents, page 17"}]
+    receipt = {"receipt_id": "1", "quote": "Contents, page 17"}
+    for metadata, unsupported in (("verified", 0), (None, 0), (True, 0), (7, 0), ({"evidence": "Contents, page 274"}, 1), (["Contents, page 274"], 1)):
+        claim = {**receipt, field: metadata}
+        for payload in (
+            {"items": [{"evidence": [claim]}]},
+            {"evidence": claim},
+            {"broadened_searches": [claim]},
+            {"findings": [{"evidence": [claim]}]},
+            {"findings": [{"source_conflict": {"a": claim}}]},
+            {"findings": [{"unsupported_by_source": {"searches": [claim]}}]},
+        ):
+            _, checked = validate_ukrainian_reply_claims(
+                "VERDICT: APPROVE\n```json\n" + json.dumps(payload) + "\n```", tool_events=events,
+            )
+            assert checked.claims_unsupported == unsupported, payload
+    # YAML reads a bare yes as a boolean and a bare date as a date, which JSON cannot store unconverted.
+    for quote, unsupported in (("Contents, page 17", 0), ("Contents, page 274", 1)):
+        for plain, stored in (("yes", "true"), ("2026-12-27", "2026-12-27")):
+            _, checked = validate_ukrainian_reply_claims(
+                f"VERDICT: APPROVE\n```yaml\nevidence: {{receipt_id: '1', quote: '{quote}', {field}: {plain}}}\n```",
+                tool_events=events,
+            )
+            assert (checked.claims_total, checked.claims_unsupported) == (1, unsupported)
+            assert not unsupported or stored in json.dumps(checked.dropped_claims)
+
+
+_EXCERPT_FORMS = {
+    # Forms the reader turns into a payload: a genuine excerpt passes and an invented one is counted.
+    "json-fence": ("```json\n{\"sources\": \"%s\"}\n```", True),
+    "json-long-upper-fence": ("  ````JSON\n  {\"sources\": \"%s\"}\n  ````", True),
+    "json-tilde-fence": ("~~~~json\n{\"sources\": \"%s\"}\n~~~~", True),
+    "json-no-label": ("```\n{\"sources\": \"%s\"}\n```", True),
+    "json-bare": ("{\"sources\": \"%s\"}", True),
+    "yaml-fence": ("```yaml\nsources: '%s'\n```", True),
+    "yaml-label-with-title": ("```yaml title=review\nsources: '%s'\n```", True),
+    "yaml-no-label": ("```\nsummary: Good.\nsources: '%s'\n```", True),
+    "yaml-text-label": ("```text\nsources: '%s'\n```", True),
+    "yaml-untagged": ("summary: Good.\nsources: '%s'", True),
+    "yaml-markdown-wrapper": ("````markdown\n```yaml\nsources: '%s'\n```\n````", True),
+    "yaml-heading-in-summary": (
+        "```yaml\nsummary: |  # checked twice\n  ## evidence: dictionaries checked\n  # quote: read\nsources: '%s'\n```", True),
+    "yaml-heading-in-quoted-text": ("```yaml\nsummary: 'One # sources: two'\nsources: '%s'\n```", True),
+    # Forms with no readable payload that holds the field: refused with a typed reason, whatever the excerpt.
+    "yaml-unparseable-line": ("summary: checked: fine\nsources: '%s'", False),
+    "yaml-impossible-date": ("reviewed: 2026-02-30\nsources: '%s'", False),
+    "yaml-unparseable-no-label": ("```\nsummary: checked: fine\nsources: '%s'\n```", False),
+    "field-beside-payload": ("sources: '%s'\n\n```json\n{\"summary\": \"Good.\"}\n```", False),
+    "list-of-mappings": ("```\n- {id: a, sources: '%s'}\n```", False),
+    "json-in-comment": ("Good.\n\n<!-- {\"id\": \"a\", \"sources\": \"%s\"} -->", False),
+    "markdown-list": ("Good: yes: no.\n\n- **sources**: %s", False),
+    "ordered-pairs": ("```yaml\nnotes: !!pairs [sources: '%s']\n```", False),
+    "yaml-comment": ("```yaml\nsummary: Good.  # sources: '%s'\n```", False),
+    "yaml-directive": ("```yaml\n%%note sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-directive-name": ("```yaml\n%%sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-directive-comment": ("```yaml\n%%YAML 1.1 # sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-unknown-directive-comment": ("```yaml\n%%note x # sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-comment-after-block-mark": ("```yaml\nsummary: |  # sources: '%s'\n  Good.\n```", False),
+    "yaml-comment-after-block": ("```yaml\nsummary: |\n  Good.\n# sources: '%s'\n```", False),
+    "none-continued": ("Good: yes: no.\n\nsources: none\n  '%s'", False),
+    "inline-mapping-in-prose": ("Good: yes: no.\n\n- {id: a, sources: '%s'}", False),
+    "inline-mapping-after-brace": ("Good: yes: no.\n\n- {id: {b: c}, sources: '%s'}", False),
+    "yaml-repeated-key": ("```yaml\nsources: '%s'\nsources: 'Contents, page 17'\n```", False),
+    "two-yaml-documents": ("```yaml\nsummary: Good.\n---\nsources: '%s'\n```", False),
+    "nested-in-summary": ("```json\n{\"summary\": {\"sources\": \"%s\"}}\n```", False),
+}
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("form", _EXCERPT_FORMS)
+def test_every_reply_form_checks_or_refuses_a_declared_excerpt(monkeypatch, tmp_path, form):
+    """#3800 rounds 1 to 5: an approval was published with an invented excerpt because one reader missed its form."""
+    template, readable = _EXCERPT_FORMS[form]
+    for excerpt in ("Contents, page 17", "Contents, page 274"):
+        root = tmp_path / excerpt[-3:].strip()
+        tasks, comments, calls = setup_record(monkeypatch, root)
+        captured_source_trace(tasks, tool="search_text", output="Contents, page 17")
+        write_task(tasks, reply="VERDICT: APPROVE\n" + template % excerpt, review_profile="ukrainian", sources_mcp_call_count=1)
+        if readable and excerpt == "Contents, page 17":
+            assert recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=root / "locks")["verdict"] == "APPROVED"
+            continue
+        with pytest.raises(recorder.RecordError, match="claim_not_in_captured_output" if readable else "CLAIM_PAYLOAD_"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=root / "locks")
+        assert comments == [] and calls == {"posts": 0, "statuses": 0}
+
+
+@pytest.mark.parametrize("prose", [
+    "The sources agree: page 17 lists the word.", "Sources: the textbook and the dictionary.",
+    "```\nThe word is attested.\n```", "- Finding: none.\n- Evidence: read the whole page.",
+    "- sources: none\n- **evidence**: `none`.",
+])
+def test_ordinary_prose_declares_no_evidence_field(prose):
+    """A plain reply that only talks about sources or evidence was refused for its wording."""
+    from lu_machinery.review.review_contract import validate_ukrainian_reply_claims
+
+    reply = "VERDICT: APPROVE\n\n" + prose
+    text, checked = validate_ukrainian_reply_claims(reply)
+    assert (text, checked.claims_total) == (reply, 0)

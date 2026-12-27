@@ -554,7 +554,7 @@ def _public_review_core(monkeypatch):
 
 
 def _run_manifest_ukrainian_attempt(
-    attempt, tmp_path, monkeypatch, reply: str, *, ledger_records=(), foreign_records=()
+    attempt, tmp_path, monkeypatch, reply, *, ledger_records=(), foreign_records=()
 ):
     from lu_machinery.agent_runtime import attempt_boundary, review_mcp, runner
     from lu_machinery.dispatcher import headroom
@@ -608,7 +608,7 @@ def _run_manifest_ukrainian_attempt(
     monkeypatch.setattr(review_mcp, "review_attempt_tool_config", lambda *a, **k: {})
 
     def invoke_runtime(agent, text, **kwargs):
-        return SimpleNamespace(ok=True, response=reply, identity_state="observed",
+        return SimpleNamespace(ok=True, response=reply() if callable(reply) else reply, identity_state="observed",
                                observed_model="gemini-3.8-flash-high", observed_model_source="provider",
                                failure_code=None, stderr_excerpt=None)
 
@@ -1121,3 +1121,30 @@ def test_attempt_boundary_refuses_a_bound_home_that_staging_would_rename(codex_a
         stage_codex_account_auth("b-sub", staged)
     login = staged / ".codex" / "auth.json"
     assert not login.exists() or login.read_bytes() != (a / "auth.json").read_bytes()
+
+
+def test_draft_rejects_bad_copy_before_the_same_bound_reviewer_finishes(attempt, tmp_path, monkeypatch):
+    """#3800. A mistyped excerpt must be correctable before sealing, without another attempt or a lost finding."""
+    from lu_machinery.review.review_contract import check_ukrainian_draft
+
+    calls = []
+    event = _receipt()
+
+    def reviewer():
+        calls.append(True)
+        item = {"id": "card-1", "verdict": "APPROVE", "finding": "The note cites pages 17 and 274.",
+                "sources": "VESUM", "evidence": [{"receipt_id": event["receipt_id"], "quote": "attested in ULIF"}]}
+        draft = _judgments(item)
+        errors = check_ukrainian_draft(draft, [event])
+        assert errors[0]["reason"] == "quote_not_in_result"
+        assert errors[0]["item_id"] == "card-1"
+        assert errors[0]["claim"] == item["evidence"][0]
+        item["evidence"][0]["quote"] = "attested in VESUM"
+        corrected = _judgments(item)
+        assert not check_ukrainian_draft(corrected, [event])
+        return corrected
+
+    done, final, _ = _run_manifest_ukrainian_attempt(attempt, tmp_path, monkeypatch, reviewer, ledger_records=[event])
+    assert len(calls) == 1
+    assert done["status"] == "done" and done["claims_total"] == 2 and done["claims_unsupported"] == 0
+    assert "pages 17 and 274" in final and "attested in VESUM" in final and "_approval_void" not in final

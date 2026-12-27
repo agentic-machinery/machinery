@@ -336,7 +336,16 @@ def _review_verdict_and_count(
     return normalize_verdict(reply, for_publication=for_publication), "unknown"
 
 
-_SECURITY_VERDICT = re.compile(r"(?i)\*{0,2}security(?:[_\- ]+)verdict\*{0,2}\s*[:\u2014\u2013\-=]?\s*")
+# Keep the broad privacy signal even for a discussion of the security verdict. Only a
+# field, or a standalone verdict token after the spaced label, declares a decision.
+_SECURITY_MENTION = re.compile(r"(?i)security[_\- ]+verdict")
+_SECURITY_VERDICT = re.compile(
+    r"(?i)\*{0,2}security(?:"
+    r" *[_\-][_\- ]*verdict\*{0,2}\s*[:\u2014\u2013\-=]?|"
+    r" +verdict\*{0,2}\s*(?:[:\u2014\u2013\-=]|(?=(?:is\s+)?[`*]*(?:NOT\s+)?"
+    r"(?:PASS|FAIL|BLOCK(?:ED)?|REJECT|UNKNOWN|INCOMPLETE|CHANGES_REQUESTED|REQUEST_CHANGES|UNCERTAIN|DENIED)\b))"
+    r")\s*"
+)
 _SECURITY_PASS = re.compile(r"(?i)\*{0,2}PASS\*{0,2}\.?\s*(?:\n|$)")
 _RESIDUAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _EFFORT_TOKEN = re.compile(rf"(?:unknown|{VARIANT_SUFFIX.pattern})\Z")
@@ -888,7 +897,8 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
         profile == "security"
         or signals.texts is None
         or bool(signals.security_findings)
-        or _SECURITY_VERDICT.search(signals.text) is not None
+        or _SECURITY_MENTION.search(signals.text) is not None
+        or any(_SECURITY_MENTION.search(text) for text in signals.texts)
         or signals.declarations > 0
         or _security_labeled(pr)
     )

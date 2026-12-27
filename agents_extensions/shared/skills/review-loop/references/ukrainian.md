@@ -46,16 +46,7 @@ each id in the packet's coverage set. Each row has four string fields.
 
 - `id` is the exact id from the packet.
 - `verdict` is `APPROVE`, `REQUEST_CHANGES`, `BLOCKED` or `UNKNOWN`. An `UNKNOWN` row adds no coverage.
-- `finding` states the finding, or `none` when there is none. A semicolon-separated
-  `finding` clause naming a source term — source acronyms (`VESUM`, `ULIF`, `PULS`, `SUM-<N>`,
-  `ESUM`, `GRAC`, `CEFR`, matched case-insensitively outside lowercase CLI flag arguments),
-  named authorities (`Pravopys`, `Zabolotnyi`, `Bolshakova`, `Prystinska`,
-  `Antonenko`, `Grinchenko`, `Wikipedia`, `slovnyk`, or Cyrillic equivalents), a Sources tool name,
-  structured POS tags (`noun:anim:...`), `rule <N>`, `§ <N>`, page citations (`page <N>`, `p. <N>`,
-  `pp. <N>`, `с. <N>`, `стор. <N>`), `soft-group`/`hard-group`, `source:`/`citation:`/`reference:`
-  markers, Cyrillic dictionary/rule/tag terms, or a Ukrainian word paired with a gloss — must occur
-  literally in captured output, or else each of its sentences must use one of the fixed result forms
-  below. Put literal source excerpts in `sources`.
+- `finding` is prose. State the finding or write `none`. Use the separate fields below for evidence.
 - `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks,
   Markdown emphasis marks and backticks as captured. For an approval, each excerpt must be literal
   captured Sources output.
@@ -80,17 +71,12 @@ match inside `0.8`. The recorder parses neither signs nor exponents and applies 
 rules. Any other change inside the excerpt, such as a different word, tag, number or mark, or a space
 added or removed away from a line break, fails.
 
-Prose outside `sources` is checked by semicolon clause. A clause that names a source term is one
-claim, supported when the whole clause occurs literally in captured output, or else when every one of
-its sentences, paragraphs and list items (a list marker is not part of a claim) uses a result form
-below. A literal excerpt is never matched in parts. A note on code, CI or tests is not a claim when its
-paragraph or list item starts with `Code: `, `CI: ` or `Tests: `, it names no source term, contains no
-Ukrainian word, and each of its sentences is one operational fact: a count in a state
-(`12 tests passed, 0 failed`, `1 commit added since <sha>`), or the status of a code span (a single
-token in backticks), run, job, CI Gate, head or commit (`` `x.py` was changed ``, `run 123 passed`,
-`the CI Gate passed on <sha>`). Any other labelled paragraph stays part of its clause. Every semicolon
-ends a clause; splits into paragraphs, list items and sentences never fall inside a source citation or
-a word-gloss pairing.
+Explain the decision in `summary` or `finding`. Page numbers, tool names and other references
+in the explanation neither supply evidence nor require a verbatim match. For existing reviews with
+an explicit `claim` field, the recorder still checks its source assertions against captured output
+or the following result forms. Inside that legacy field, a note is separate when it starts with
+`Code: `, `CI: ` or `Tests: `, has no source term or Ukrainian word, and each of its sentences is
+one operational fact such as a test count. No such labels are needed in summaries or findings.
 
 A result-form sentence reports results in one of these forms only, joined by `, and`, with nothing
 before the first tool name. Each form is checked against every captured call
@@ -140,13 +126,37 @@ or `VERDICT: BLOCKED`. Follow it with one fenced `json` object. Put findings and
 repository-relative citations, or the reason the review is blocked, in the `summary` string.
 Put literal captured Sources excerpts, separated by semicolons, in the `sources` string.
 Use `none` for that string when the reply makes no source claim. Keep source excerpts in
-`sources` and retain their punctuation. Any semicolon-separated clause in `summary`
-that names a source term (the trigger list above) is checked by sentence as for
-item-packet findings above: each claim clause occurs literally in captured output, or each of its
-sentences uses one of the result forms.
+`sources` and retain their punctuation. The summary is prose and contributes no source evidence.
+Leave out the item fields `quote` and `quotes`: without a frozen packet nothing can check them.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.
+
+## Check the draft during the review
+
+Before replying, run `check_ukrainian_draft` in the same review. Give it the complete draft and
+the original results visible from this review’s Sources calls. For an item review, pass the frozen
+packet from the brief as `packet` after reading it with `parse_item_packet`. Use receipt IDs
+from the calls when available. For unbound calls with no receipt IDs, number the results locally
+and omit `evidence` from the draft. Here is a shell example with illustrative values.
+
+````bash
+.venv/bin/python -I - <<'CHECK'
+import json
+from lu_machinery.review.review_contract import check_ukrainian_draft
+fields = {"summary": "The index refers to pages 17 and 274.", "sources": "Contents, page 17"}
+draft = "VERDICT: APPROVE\n```json\n" + json.dumps(fields) + "\n```"
+events = [{"receipt_id": "1", "tool": "search_text", "arguments": {"query": "index"},
+           "result": "Contents, page 17"}]
+print(check_ukrainian_draft(draft, events))
+CHECK
+````
+
+An empty tuple means the draft passed. A rejected copy identifies the excerpt and the reason.
+Correct the copy from the original output and check the same draft again before replying.
+Keep the verdict and findings intact. When evidence is unavailable, state the gap in a blocked
+review. The local result grants no approval. The recorder independently checks the sealed reply
+against the runtime’s own captures, including the receipt and attempt binding.
 
 ## Findings
 

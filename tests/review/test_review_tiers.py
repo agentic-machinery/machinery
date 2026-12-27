@@ -578,7 +578,7 @@ def test_version_downgrade_or_missing_patch_is_not_trivial():
 def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gloss_refused():
     """Defect class (LU #13731): ordinary English review prose and metadata-only curriculum records
     trigger Ukrainian-claim refusals or Ukrainian-content tiering, while an invented Ukrainian gloss
-    in the summary escapes the cited-fact scan.
+    in an excerpt escapes verification.
     """
     from lu_machinery.ci.deploy_paths import decide_auto_deploy
     from lu_machinery.orchestration.integration_sweep import changes_learner_content
@@ -687,5 +687,9 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
             + "\n```\n"
         )
         _, bad_result = validate_ukrainian_reply_claims(bad_reply, tool_events=events)
-        assert bad_result.claims_unsupported >= 1, bad_summary
+        assert bad_result.claims_unsupported == 0, bad_summary
+        _, bad_result = validate_ukrainian_reply_claims(
+            bad_reply.replace('"Found: 1/1"', json.dumps(bad_summary, ensure_ascii=False)), tool_events=events,
+        )
+        assert bad_result.claims_unsupported == 1, bad_summary
         assert bad_result.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
