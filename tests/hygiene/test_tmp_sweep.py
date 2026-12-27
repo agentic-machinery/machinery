@@ -691,17 +691,17 @@ def test_cli_dry_run_json_table_and_errors(inventory, capsys):
     assert exc.value.code == 2
 
 
-def test_hardlinks_in_directory_reclaim_while_preserving_outside_link(inventory, tmp_path):
+def test_hardlinks_in_directory_reclaim_while_preserving_outside_link(inventory):
     """Defect class (#3198): hard-linked files inside ended scratch blocked reclamation."""
-    path = inventory.make()
-    outside = tmp_path / "outside-link"
-    os.link(path / "payload", path / "second-link")
-    os.link(path / "payload", outside)
-    os.utime(path, (time.time() - 86400, time.time() - 86400))
-    report = inventory.run(apply=True)
-    assert report["rows"][0]["decision"] == "quarantined" and not path.exists()
-    assert inventory.run(apply=True, quarantine_s=1e-6)["purged_entries"] == 1
-    assert outside.read_bytes() == b"x" * 8192
+    path, outside = inventory.make(), inventory.root.parent / f"outside-hl-{inventory.root.name}"
+    try:
+        for dst in (path / "second-link", outside):
+            os.link(path / "payload", dst)
+        os.utime(path, (time.time() - 86400, time.time() - 86400))
+        assert inventory.run(apply=True)["rows"][0]["decision"] == "quarantined" and not path.exists()
+        assert inventory.run(apply=True, quarantine_s=1e-6)["purged_entries"] == 1 and outside.read_bytes() == b"x" * 8192
+    finally:
+        outside.unlink(missing_ok=True)
 
 
 def test_foreign_ownership_is_preserved(inventory, monkeypatch):
