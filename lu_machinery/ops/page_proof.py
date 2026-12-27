@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, deque
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -74,6 +75,9 @@ class Step:
     reason: str
     run: dict[str, Any] | None = None
     approved_at: str | None = None
+    span: tuple[datetime, datetime] | None = None
+    answer_count: int = 0
+    additional_text: str = ""
 
     @property
     def outcome(self):
@@ -82,7 +86,10 @@ class Step:
     def __str__(self):
         if self.step == HIDDEN:
             return f"{self.page}  {HIDDEN}"
-        return f"{self.page}  {self.step}  {self.outcome}  {self.reason}"
+        note = ""
+        if self.additional_text:
+            note = "  additional text: " + json.dumps(self.additional_text, ensure_ascii=False)[1:-1]
+        return f"{self.page}  {self.step}  {self.outcome}  {self.reason}{note}"
 
 
 class Comparison(NamedTuple):
@@ -125,6 +132,28 @@ def read_run(path):
     return store.classify_task_object(path, data)
 
 
+def teacher_reply(result: bytes, expected: list[bytes]) -> tuple[int, str, str | None]:
+    """Consume one complete reply in order. Never print an unrecorded answer in a refusal."""
+    count, notes = 0, []
+    for number, line in enumerate(result.decode().split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
+        except page_state.Invalid:
+            if line.lstrip().startswith(("{", "[", '"')):
+                return 0, "", f"unreadable JSON on reply line {number}"
+            notes.append(line)
+            continue
+        raw = line.encode()
+        if count == len(expected) or raw != expected[count]:
+            return 0, "", f"reply line {number} ({digest(raw)}) missing or changed in record"
+        count += 1
+    if not count:
+        return 0, "", "no JSON answer"
+    return count, "\n".join(notes), None
+
+
 class Runs:
     """History supplies candidates, never a verdict. Read only the matching run's prompt and final answer."""
 
@@ -147,7 +176,7 @@ class Runs:
                     sizes.setdefault(path.lstat().st_size, []).append(path)
         return sizes
 
-    def candidates(self, name, answer):
+    def candidates(self, name, answer, *, teacher_model=None):
         # A supplied name is binding, even if a different task has an identical answer.
         if name is not None:
             if isinstance(name, str) and TASK.fullmatch(name) and ".." not in name:
@@ -156,15 +185,33 @@ class Runs:
                     for file in store.candidate_task_record_names(name, names):
                         yield root / file
             return
-        hashes = {digest(answer), digest(answer + b"\n")}
+        # Without a task ID, a run may cover any prefix of this version's remaining
+        # answers. Hash each byte once, also allowing the dispatcher's final newline.
+        hashes, sizes = set(), set()
+        prefix = hashlib.sha256()
+        length = 0
+        for line in answer if isinstance(answer, list) else [answer]:
+            prefix.update(line)
+            length += len(line)
+            hashes.add(prefix.hexdigest())
+            prefix.update(b"\n")
+            length += 1
+            hashes.add(prefix.hexdigest())
+            sizes.update((length - 1, length))
         for row in self.history["tasks"]:
             if row.get("result_sha256") in hashes and row.get("task_id"):
                 yield from self.candidates(row["task_id"], answer)
         # Older unlabelled readings predate the page index. Filter by byte count before hashing.
-        for size in (len(answer), len(answer) + 1):
+        for size in sorted(sizes):
             for path in self.results.get(size, []):
                 if digest(store.read_regular_bytes(path)) in hashes:
                     yield path.with_suffix(".json")
+        # A page's own history can locate an unlabelled reply whose full hash includes more lines.
+        if teacher_model:
+            for row in self.history["tasks"]:
+                if (row.get("result_sha256") and row["result_sha256"] not in hashes and row.get("task_id")
+                        and canonical_model_id(row.get("model")) == canonical_model_id(teacher_model)):
+                    yield from self.candidates(row["task_id"], answer)
 
     def finished(self, run):
         """Start and end of a successful run for this page, or the reason why it proves nothing."""
@@ -218,7 +265,8 @@ class Runs:
 
     def find(self, step, name, *, model=None, fp=None, answer=None, nonce=None, at=None, sound=None):
         reason = "no matching run"
-        for path in self.candidates(name, answer):
+        teacher_lines = answer if isinstance(answer, list) else None
+        for path in self.candidates(name, answer, teacher_model=model if teacher_lines else None):
             try:
                 run = read_run(path)
             except FileNotFoundError:
@@ -251,11 +299,20 @@ class Runs:
             if sound and f"Sound run: {nonce or name} {sound}" not in result.decode().splitlines():
                 reason = "run did not confirm these measurements"
                 continue
-            if answer is not None and result not in (answer, answer + b"\n"):
+            count, note = 0, ""
+            if teacher_lines is not None:
+                count, text, fault = teacher_reply(result, teacher_lines)
+                if fault:
+                    reason = fault
+                    continue
+                if text:
+                    cleaned = page_history.clean_text(text)[0] if emit.record_visibility(run) == emit.PUBLIC else None
+                    note = cleaned or "[withheld]"
+            elif answer is not None and result not in (answer, answer + b"\n"):
                 reason = "answer differs"
                 continue
             self.used.add(key)
-            return Step(self.page, step, 0, run_name(run), run)
+            return Step(self.page, step, 0, run_name(run), run, span=times, answer_count=count, additional_text=note)
         return Step(self.page, step, 1, reason)
 
 
@@ -286,40 +343,68 @@ def readings(page, rec, runs, required):
         ) or answer.get("tutor_sha256") != tutor or answer.get("plan_sha256") != (original_plan if version == before else plan)):
             yield Step(page, "teacher_read", 1, "model, plan or tutor differs")
             return
-    names = rec.get("task", [None] * len(lines))
+    names = rec.get("task")
     if isinstance(names, str):
         names = [names]
-    if not isinstance(names, list) or len(names) != len(lines) or ("task" in rec and not all(names)):
-        yield Step(page, "teacher_read", 1, "expected one task per answer")
+    if "task" in rec and (not isinstance(names, list) or not 1 <= len(names) <= len(lines)
+                          or not all(isinstance(name, str) and name for name in names)):
+        yield Step(page, "teacher_read", 1, "invalid reading tasks")
         return
-    previous, proved, points = None, [], []
-    for line, answer, name in zip(lines, answers, names, strict=True):
-        version = answer["fingerprint"]
+    # Older lists name every line. A shorter list names each run once. Either way a run
+    # must consume consecutive answers of one version, and can supply only one step.
+    groups = deque()
+    if names and len(names) == len(lines):
+        for (name, _), group in groupby(zip(names, versions, strict=True)):
+            groups.append((name, len(list(group))))
+    elif names:
+        groups.extend((name, None) for name in names)
+    raw = [line.encode() for line in lines]
+    previous, proved, points, index = None, [], [], 0
+    spans = {}
+    while index < len(lines):
+        version = versions[index]
         step = "teacher_read" if not proved or version == before != fp else "teacher_reread"
-        points.extend((version, point) for point in answer["must"])
-        row = runs.find(step, name, model=rec["model"], fp=version, answer=line.encode())
-        if row.run:
-            ended = page_life._parse_utc_ts(row.run["finished_at"])
-            if previous and version != previous[0] and ended <= previous[1]:
-                row = Step(page, step, 1, "reading out of order")
-            previous = version, ended
+        if names and not groups:
+            yield Step(page, "teacher_read", 1, f"expected one task per answer, no task for record line {index + 1}")
+            return
+        name, size = groups.popleft() if groups else (None, None)
+        end = index + size if size else len(lines) - len(groups)
+        while end > index and versions[end - 1] != version:
+            end -= 1
+        row = runs.find(step, name, model=rec["model"], fp=version, answer=raw[index:end])
+        if not row.run:
+            yield row
+            yield Step(page, "teacher_repairs", 1, "unproved readings")
+            return
+        if size and row.answer_count != size:
+            yield Step(page, step, 1, f"no answer for record line {index + row.answer_count + 1}")
+            return
+        ended = row.span[1]
+        if previous and version != previous[0] and ended <= previous[1]:
+            yield Step(page, step, 1, "reading out of order")
+            return
+        previous = version, ended
+        spans.setdefault((step, version), []).append(row.span)
+        for answer in answers[index:index + row.answer_count]:
+            points.extend((version, point) for point in answer["must"])
+        index += row.answer_count
         proved.append(row)
         yield row
-    times, runs_read = rec.get("step_timestamps", {}), list(zip(proved, answers, strict=True))
-    for step, claim, version, read in (
-        ("teacher_read", times.get("teacher_read") or rec.get("recorded_at"), before, runs_read),
-        ("teacher_reread", times.get("teacher_reread"), fp, runs_read),
+    if groups:
+        yield Step(page, "teacher_read", 1, "task without a recorded answer")
+        return
+    times = rec.get("step_timestamps", {})
+    for step, claim, version in (
+        ("teacher_read", times.get("teacher_read") or rec.get("recorded_at"), before),
+        ("teacher_reread", times.get("teacher_reread"), fp),
     ):
         # A2 has no workflow yet, so nothing defines what its times stand for.
-        if required and not any(row.code for row in proved):
-            yield from wrong_time(page, step, claim, [
-                runs.finished(row.run)[0] for row, answer in read if row.step == step and answer["fingerprint"] == version])
-    if len(lines) < 2 and ("teacher_reread" in required or before != fp):
+        if required:
+            yield from wrong_time(page, step, claim, spans.get((step, version), []))
+    if len(proved) < 2 and ("teacher_reread" in required or before != fp):
         yield Step(page, "teacher_reread", 1, "no second answer")
     settled = rec.get("must", [])
-    if any(row.code for row in proved):
-        yield Step(page, "teacher_repairs", 1, "unproved readings")
-    elif len(points) != len(settled) or rec.get("must_count") != len(points) or any(
+    if len(points) != len(settled) or rec.get("must_count") != len(points) or any(
         item.get("status") not in ("repaired", "declined") or not item.get("proof", "").strip()
         or (item["status"] == "repaired" and version == fp)
         or any(point[k] != item[k] for k in ("place", "issue"))
@@ -1288,6 +1373,8 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
                 if row.run:
                     task = page_history.task_row(row.run, match_kind="page_proof", private=row.reason == "private run")
                     task["publication_proof"] = {"step": row.step, "head": head}
+                    if row.additional_text and not task.get("private"):
+                        task["publication_proof"]["additional text"] = row.additional_text
                     tasks.append(task)
             if tasks or tracked:
                 page_history.add(batch_state_dir(), page, {"tasks": tasks}, publication=result if tracked else None)

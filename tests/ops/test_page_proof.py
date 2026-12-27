@@ -205,6 +205,78 @@ def test_invented_steps_cannot_be_proved_by_consistent_page_history(site, capsys
     assert f"{PAGE}  {step}  missing" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("case", [
+    "two", "repeated task", "unlabelled", "unindexed", "missing", "changed", "duplicate", "broken", "prose", "private prose",
+])
+def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, case):
+    """A complete reply can be refused, or a missing, altered, repeated or unreadable answer can disappear."""
+    root, record, _ = site
+    first, last = record["response"].splitlines()
+    extra = json.dumps(dict(json.loads(first), must=[], part="second"))
+    reply = f"{first}\n{extra}\n"
+    if case in {"prose", "private prose"}:
+        reply = f"{first}\nI checked the second part too.\n"
+    elif case == "broken":
+        reply = f'{first}\n  {{"part":\n'
+    elif case == "duplicate":
+        reply = f"{first}\n{first}\n"
+    elif case in {"two", "repeated task", "unlabelled", "unindexed", "changed"}:
+        recorded = extra.replace("second", "secoNd") if case == "changed" else extra
+        record.update(response=f"{first}\n{recorded}\n{last}")
+        if case == "repeated task":
+            record["task"].insert(0, "first")
+        if case in {"unlabelled", "unindexed"}:
+            del record["task"]
+        if case == "unindexed":
+            (root / "page-history" / f"{PAGE}.json").unlink()
+    record["response_sha256"] = sha(record["response"])
+    write(root / RECORD, record)
+    task = root / "tasks/first"
+    task.with_suffix(".result").write_text(reply)
+    run = json.loads(task.with_suffix(".json").read_text())
+    write(task.with_suffix(".json"), dict(run, result_sha256=sha(reply), ticket_source_private=case == "private prose"))
+
+    code = proof.main(["--page", PAGE])
+    output = capsys.readouterr().out
+    if case in {"missing", "changed", "duplicate", "broken"}:
+        assert code == 1 and "teacher_read  missing" in output
+        assert "line 2" in output
+        if case != "broken":
+            assert sha(first if case == "duplicate" else extra) in output
+    else:
+        assert code == 0, output
+        assert output.count("teacher_read  proved") == output.count("teacher_reread  proved") == 1
+        if case == "prose":
+            assert "additional text: I checked the second part too." in output
+        if case == "private prose":
+            assert "I checked" not in output
+        texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+        assert publish(texts, [PATH]) is None
+        history = page_history.read(root, PAGE)
+        first_proof = next(row["publication_proof"] for row in history["tasks"] if row["task_id"] == "first")
+        assert first_proof["step"] == "teacher_read"
+        if case == "prose":
+            assert first_proof["additional text"] == "I checked the second part too."
+        if case == "private prose":
+            assert "I checked" not in repr(history)
+
+
+def test_two_answers_from_one_run_cannot_supply_a_reread(site):
+    """Counting answers instead of runs lets the first reading prove its own reread."""
+    root, record, _ = site
+    last = record["response"].splitlines()[-1]
+    reply = f"{last}\n{last}"
+    task = root / "tasks/last"
+    task.with_suffix(".result").write_text(reply)
+    run = json.loads(task.with_suffix(".json").read_text())
+    write(task.with_suffix(".json"), dict(run, result_sha256=sha(reply)))
+    del record["before_fingerprint"]
+    record.update(task=["last", "last"], response=reply, response_sha256=sha(reply), must=[], must_count=0)
+    rows = list(proof.readings(PAGE, record, proof.Runs(root, PAGE), {"teacher_reread": {}}))
+    assert [row.step for row in rows if row.run] == ["teacher_read"]
+    assert any(row.step == "teacher_reread" and row.code for row in rows)
+
+
 @pytest.mark.parametrize("named", [True, False])
 def test_archived_prompt_stays_in_hot_store_and_lookup_does_not_modify_history(site, capsys, named):
     root, record, _ = site
