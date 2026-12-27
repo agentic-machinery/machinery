@@ -19,6 +19,7 @@ from lu_machinery.common.git_context import sanitized_git_env
 
 VERSIONED = re.compile(r"(?:(?:bio|hist)/[a-z0-9]+(?:-[a-z0-9]+)*|a1/lesson-[0-9]{2,})")
 DIGEST = re.compile("[a-f0-9]{64}")
+SENTENCES = re.compile("[a-f0-9]{8}(?: [a-f0-9]{8})*")
 
 
 class Invalid(ValueError):
@@ -179,6 +180,14 @@ def fields(record: Any, allowed: str) -> None:
         raise Invalid("unknown field or malformed record")
 
 
+def excerpt_counts(value: Any) -> bool:
+    """A quote in several pieces has, for each piece, its count in the page text and in the built page."""
+    return isinstance(value, list) and len(value) > 1 and all(
+        isinstance(pair, list) and len(pair) == 2 and all(type(n) is int and n >= 0 for n in pair) and any(pair)
+        for pair in value
+    )
+
+
 def timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)", value):
         raise Invalid("expected UTC timestamp")
@@ -235,7 +244,9 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
         fields(data.get("verdicts", {}), "ukrainian_check final_read")
         fields(data.get("sound_check_run", {}), "runner run_id")
         for item in data.get("must", []):
-            fields(item, "place issue quote proof status before_count correct_before")
+            fields(item, "place issue quote proof status before_count correct_before excerpt_counts")
+            if "excerpt_counts" in item and not excerpt_counts(item["excerpt_counts"]):
+                raise Invalid("invalid excerpt counts")
     elif kind == "source_check":
         fields(body, "page sentences checks")
         sentences = data.get("sentences", {})
@@ -244,7 +255,11 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
         if not isinstance(data.get("checks"), list):
             raise Invalid("missing source checks")
         for check in data["checks"]:
-            fields(check, "checker date wrote read of text faults named settled_in statements")
+            fields(check, "page checker date wrote read of text ids faults named settled_in statements")
+            if "page" in check and check["page"] != page:
+                raise Invalid("source check for another page")
+            if "ids" in check and not (isinstance(check["ids"], str) and SENTENCES.fullmatch(check["ids"])):
+                raise Invalid("invalid sentence ids")
             day(check.get("date"))
             if not isinstance(check.get("faults", []), list) or not isinstance(check.get("wrote", []), list):
                 raise Invalid("invalid source faults or authors")

@@ -59,6 +59,7 @@ WATCHER_MODULE_PATHS: tuple[tuple[str, str], ...] = (
     ("lu_machinery.signals.detectors.stalls", "signals/detectors/stalls.py"),
     ("lu_machinery.signals.detectors.telemetry", "signals/detectors/telemetry.py"),
     ("lu_machinery.signals.detectors.alerts", "signals/detectors/alerts.py"),
+    ("lu_machinery.signals.detectors.green_checks", "signals/detectors/green_checks.py"),
     ("lu_machinery.signals.detectors.monitor_pages", "signals/detectors/monitor_pages.py"),
     ("lu_machinery.signals.detectors.monitor_reports", "signals/detectors/monitor_reports.py"),
     ("lu_machinery.signals.detectors.regular_prompts", "signals/detectors/regular_prompts.py"),

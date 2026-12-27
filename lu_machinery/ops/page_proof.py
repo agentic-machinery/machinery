@@ -14,6 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -264,21 +265,20 @@ def readings(page, rec, runs, required):
         raise page_state.Invalid("invalid reading answer")
     fp = rec["fingerprint"]
     before = rec.get("before_fingerprint", fp)
-    if not answers or answers[0].get("fingerprint") != before or answers[-1].get("fingerprint") != fp:
+    versions = [answer.get("fingerprint") for answer in answers]
+    # Texts between the first and the last may be read too. A text that was left does not come back.
+    if (not all(isinstance(version, str) and FINGERPRINT.fullmatch(version) for version in versions)
+            or versions[:1] != [before] or versions[-1:] != [fp]
+            or len(list(groupby(versions))) != len(set(versions))):
         yield Step(page, "teacher_read", 1, "wrong page version")
         return
     plan = rec.get("plan_sha256")
     tutor = rec.get("tutor_sha256")
     original_plan = digest(rec["before_plan"].encode()) if "before_plan" in rec else plan
-    current = False
-    for answer in answers:
-        current |= answer.get("fingerprint") == fp
-        if answer.get("fingerprint") != (fp if current else before):
-            yield Step(page, "teacher_read", 1, "wrong page version")
-            return
+    for answer, version in zip(answers, versions, strict=True):
         if (not canonical_model_id(rec.get("model")) or not all(
             isinstance(value, str) and page_state.DIGEST.fullmatch(value) for value in (plan, tutor)
-        ) or answer.get("tutor_sha256") != tutor or answer.get("plan_sha256") != (plan if current else original_plan)):
+        ) or answer.get("tutor_sha256") != tutor or answer.get("plan_sha256") != (original_plan if version == before else plan)):
             yield Step(page, "teacher_read", 1, "model, plan or tutor differs")
             return
     names = rec.get("task", [None] * len(lines))
@@ -291,9 +291,6 @@ def readings(page, rec, runs, required):
     for line, answer, name in zip(lines, answers, names, strict=True):
         version = answer["fingerprint"]
         step = "teacher_read" if not proved or version == before != fp else "teacher_reread"
-        if not version:
-            yield Step(page, step, 1, "missing fingerprint")
-            return
         points.extend((version, point) for point in answer["must"])
         row = runs.find(step, name, model=rec["model"], fp=version, answer=line.encode())
         if row.run:
