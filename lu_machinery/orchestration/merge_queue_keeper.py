@@ -17,7 +17,7 @@ import time
 import unicodedata
 import zipfile
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -106,10 +106,10 @@ SLOW_INTERVAL_SECONDS = 300
 READ_SECONDS = 120  # not-a-parameter: leaves the last pull request and the ownership check 50 seconds
 # No GitHub request of an --apply run outlives this many seconds, so the run ends by itself and saves its state.
 RUN_SECONDS = 170  # not-a-parameter: the three minutes a run may take, less ten seconds for local work
-# One pull request's share of a run. One that needs more (a publication proof of many pages) is stopped and named, and
-# gets a run of its own, one per WHOLE_RUN_SECONDS for all of them, so the others are still read (#3198).
-TURN_SECONDS = 45  # not-a-parameter: READ_SECONDS plus one share still ends inside RUN_SECONDS
-WHOLE_RUN_SECONDS = 900  # not-a-parameter: at most two of the ten runs in half an hour
+# An enqueue proves every page of a lesson pull request again, for minutes. One that needs more than SLOW_SECONDS and
+# fails is named and tried again only at the start of a run, one per SLOW_ENQUEUE_SECONDS for all of them (#3198).
+SLOW_SECONDS = 45  # not-a-parameter: ten times what an ordinary pull request needs
+SLOW_ENQUEUE_SECONDS = 900  # not-a-parameter: at most two of the ten runs in half an hour
 PARTIAL_PASS = "merge queue keeper: time budget reached"
 # Timer jitter allowance so a throttled minute timer still runs on the fifth minute.
 INTERVAL_SLACK_SECONDS = 15
@@ -264,22 +264,19 @@ class GitHub:
     def __init__(self, root: Path, repository: str) -> None:
         self.root, self.repository = root, repository
         self.queue_jump = False
-        self.turn_ends: float | None = None  # monotonic end of the current pull request's share; None is no share
         self._run_reads: dict[int, Any] = {}  # Actions runs read this pass, by id (``checks`` binds through them)
 
     @publication_boundary(KeeperError)
     def call(self, *args: str | Request) -> str:
-        share = contextlib.nullcontext() if self.turn_ends is None else time_limit(self.turn_ends - time.monotonic())
         try:
-            with share:
-                result = request_run(
-                    args[0] if len(args) == 1 and isinstance(args[0], Request) else ["gh", *args],
-                    cwd=self.root,
-                    text=True,
-                    capture_output=True,
-                    timeout=60,
-                    check=False,
-                )
+            result = request_run(
+                args[0] if len(args) == 1 and isinstance(args[0], Request) else ["gh", *args],
+                cwd=self.root,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
         except subprocess.TimeoutExpired as exc:
             raise KeeperError("GitHub request timed out") from exc
         observation = getattr(result, "github_result", None)
@@ -380,11 +377,25 @@ class GitHub:
         ):
             raise KeeperError("check-runs page incomplete")
         repo = self.repository.removeprefix("github.com/")
+        located = {actions_run_id(row, repo) for row in data["check_runs"] if isinstance(row, dict)} - {None}
+        if not located <= self._run_reads.keys():
+            self._read_head_runs(head)
         # The rows are fresh. A run's head, suite and workflow never change, so one read of it binds them all pass.
         rows = bind_workflow_runs(data["check_runs"], head, repo, self.run)
         if rows is None:
             raise KeeperError("check workflow provenance unknown")
         return rows
+
+    def _read_head_runs(self, head: str) -> None:
+        """Read the Actions runs of ``head`` in one request; ``run`` reads one the list does not have by itself."""
+        pages = self.json(Request("read-head-runs", repo=self.repository, sha=head, paginate=True, slurp=True))
+        if not isinstance(pages, list) or not all(
+            isinstance(page, dict) and isinstance(page.get("workflow_runs"), list) for page in pages
+        ):
+            raise KeeperError("workflow run page incomplete")
+        for run in (run for page in pages for run in page["workflow_runs"]):
+            if isinstance(run, dict) and type(run.get("id")) is int:
+                self._run_reads[run["id"]] = run
 
     def _read_run(self, run_id: int) -> Any:
         self._run_reads[run_id] = self.json(Request("read-run", repo=self.repository, number=run_id))
@@ -483,7 +494,6 @@ class GitHub:
         branch whose merge queue was turned off is refused instead of squash-merged directly.
         """
         self.call(Request("pr-merge", repo=self.repository, number=number, match_head=head, expect_queue="true"))
-        self.turn_ends = None  # queued now: the proof of its membership is not cut short
         return self.queue_jump
 
     def direct_merge(self, number: int, head: str) -> None:
@@ -502,7 +512,6 @@ class GitHub:
                 recovery_run_id=recovery_run_id,
             )
         )
-        self.turn_ends = None
         return self.queue_jump
 
     def branch_head(self, branch: str) -> str:
@@ -1156,7 +1165,7 @@ def _run_verify_gate(
     return True, areas, ""
 
 
-def _exit_unreported(previous: Mapping[str, Any], number: object, head: object) -> bool:
+def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> bool:
     """Whether the keeper still owes PR ``number`` a queue-exit report or a removal comment."""
     key = f"{number}:{head}"
     return (
@@ -1177,12 +1186,13 @@ def _reading_order(rows: Sequence[dict[str, Any]], resume_at: object) -> list[di
     return [row for _number, row in sorted(numbered, key=lambda item: (item[0] > resume_at, -item[0]))]
 
 
-def _whole_run_for(slow: Mapping[str, str], last: str, open_numbers: Collection[str], observed: str) -> str | None:
-    """The slow pull request this run belongs to: the one that waited longest, or None when none is due.
+def _slow_enqueue_turn(slow: Mapping[str, str], open_numbers: Collection[str], observed: str) -> str | None:
+    """The slow pull request whose enqueue this run may try: the one that waited longest, or None when none is due.
 
-    ``slow`` maps each to the time of its last whole run, or to "" when it had none; ``last`` is that of any.
+    ``slow`` maps each to the time of its last try.
     """
-    if last > (datetime.fromisoformat(observed) - timedelta(seconds=WHOLE_RUN_SECONDS)).isoformat():
+    due = (datetime.fromisoformat(observed) - timedelta(seconds=SLOW_ENQUEUE_SECONDS)).isoformat()
+    if max(slow.values(), default="") > due:
         return None
     return min((number for number in slow if number in open_numbers), key=lambda number: slow[number], default=None)
 
@@ -1520,7 +1530,7 @@ def _load(path: Path) -> dict[str, Any]:
         )
         or not isinstance(data.get("base_ci_alerts", {}), dict)
         or not isinstance(data.get("slow", {}), dict)
-        or not all(isinstance(value, str) for value in (*data.get("slow", {}).values(), data.get("whole_run_at", "")))
+        or not all(isinstance(value, str) for value in data.get("slow", {}).values())
         or not isinstance(data.get("report_heads", {}), dict)
         or not all(
             isinstance(k, str) and parse_ascii_positive_int(k) is not None and isinstance(v, str) and SHA.fullmatch(v)
@@ -3400,39 +3410,21 @@ def run(
 
     resume_at: int | None = None  # the first pull request this pass had no time to read
     read = 0
-    slow: dict[str, str] = dict(previous.get("slow", {}))
-    whole = _whole_run_for(slow, previous.get("whole_run_at", ""), open_numbers, observed) if apply else None
-    if whole is not None:
-        previous["whole_run_at"] = observed
+    slow = {number: last for number, last in previous.get("slow", {}).items() if number in open_numbers}
+    turn = _slow_enqueue_turn(slow, open_numbers, observed) if apply else None
+    if turn is not None:
+        del slow[turn]  # its enqueue is tried now, and put back when it is still slow
 
-    def turns() -> Iterator[dict[str, Any]]:
-        """Each pull request with its share of the run; the one that owns this run comes first and has no share.
+    def timed(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        """Each row, and a line that names the pull request when it held the run for long."""
+        for row in rows:
+            began = clock()
+            yield row
+            if clock() - began >= SLOW_SECONDS:
+                lines.append(f"#{row.get('number')} slow: held the run for more than {SLOW_SECONDS} s")
 
-        Nor has one that is queued or armed, or that owes a queue-exit report: a removal from the queue and that
-        report never wait for another run.
-        """
-        rows = _reading_order(snap["prs"], previous.get("resume_at"))
-        for pr in sorted(rows, key=lambda row: str(row.get("number")) != whole):
-            key, began, read_before = str(pr.get("number")), clock(), read
-            guarded = (
-                pr.get("isInMergeQueue") is not False or _auto_merge_armed(pr)
-                or _exit_unreported(previous, pr.get("number"), pr.get("headRefOid"))
-            )
-            left = RUN_SECONDS - (began - started)
-            gh.turn_ends = time.monotonic() + min(TURN_SECONDS, left) if apply and not guarded and key != whole else None
-            yield pr
-            if not apply or (read == read_before and key != whole):
-                continue
-            over = read > read_before and clock() - began >= TURN_SECONDS
-            if over:
-                lines.append(f"#{key} slow: needs more than {TURN_SECONDS} s of a run")
-            if over and not guarded:
-                slow[key] = observed if key == whole else slow.get(key, "")
-            else:
-                slow.pop(key, None)  # in time, never stopped, or not read at all because it is a draft or held
-        gh.turn_ends = None
-
-    for pr in turns():
+    order = _reading_order(snap["prs"], previous.get("resume_at"))
+    for pr in timed(sorted(order, key=lambda row: str(row.get("number")) != turn)):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3993,8 +3985,6 @@ def run(
                 current = gh.current(number)
             except KeeperError:
                 current = {}
-            if _auto_merge_armed(current):
-                gh.turn_ends = None  # armed since the snapshot: a disarm below must not wait for another run
             if current.get("state") == "MERGED":
                 # GitHub takes a merged PR out of the queue: the exit is the landing, not an ejection.
                 queued_now.pop(key, None)
@@ -4353,6 +4343,8 @@ def run(
                             )
                         estimated_remaining -= 30
                         reason = "ready"
+            elif reason == "ready" and key in slow:
+                lines.append(f"#{number} slow: its enqueue waits for its turn at the start of a run")
             elif reason == "ready":
                 if mq_custody_error is not None:
                     lines.append(f"#{number} held: {mq_custody_error}")
@@ -4372,7 +4364,13 @@ def run(
                         "head": head, "mode": "queue", "status": "enqueuing", "updated_at": observed,
                     }
                     _save(state_path, previous)
-                jumped = gh.enqueue(number, head)
+                began = clock()
+                try:
+                    jumped = gh.enqueue(number, head)
+                except KeeperError:
+                    if clock() - began >= min(SLOW_SECONDS, RUN_SECONDS - (began - started) - 1):
+                        slow[key] = observed
+                    raise
                 if not gh.membership(number):
                     after_enqueue = gh.current(number)
                     if _auto_merge_armed(after_enqueue):
@@ -4467,7 +4465,7 @@ def run(
         previous["queued"] = queued_now
         previous["approved"] = approved_now
         previous["observed"] = observed
-        previous["slow"] = {item: value for item, value in slow.items() if item in open_numbers}
+        previous["slow"] = slow
         previous.pop("resume_at", None)
         if resume_at is not None:
             previous["resume_at"] = resume_at
@@ -4588,7 +4586,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that needs more than {TURN_SECONDS} s is printed as slow and stopped, unless it is queued, armed or\nowes a queue-exit report. One stopped PR at a time gets a whole run, at most every {WHOLE_RUN_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that held a run for more than {SLOW_SECONDS} s is printed as slow. An enqueue that failed after that time is tried again only at the start\nof a run, one of them every {SLOW_ENQUEUE_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
