@@ -783,6 +783,7 @@ def git_worktree_remove(
     task_record: Mapping[str, Any] | None = None,
     preservation_receipt: dict[str, Any] | None = None,
     stage_removal: RemovalStager | None = None,
+    interrupted_checkout: Callable[[Path], str | None] | None = None,
     preserve_files: list[str] | None = None,
     check_only: bool = False,
     not_before: float | None = None,
@@ -853,11 +854,25 @@ def git_worktree_remove(
         return refusal
     if force and metadata is not None and metadata.get("creator_id"):
         return "artifact preservation failed: helper worktree removal never forces; refusing worktree removal"
-    if check_only:
+    if check_only or interrupted_checkout is not None:
+        # Repeat the content and process proof after preservation, before disturbing Git's lock.
+        if not check_only and interrupted_checkout is not None and (why := interrupted_checkout(target)) is not None:
+            return REMOVAL_STAGE_REFUSED + why
         git_dir = _git_probe(["rev-parse", "--absolute-git-dir"], cwd=target)
         if git_dir is None or git_dir.returncode != 0:
             return "git directory of the worktree is unreadable"
-        return "locked with git worktree lock" if (Path(git_dir.stdout.strip()) / "locked").exists() else None
+        lock = Path(git_dir.stdout.strip()) / "locked"
+        if os.path.lexists(lock):
+            if interrupted_checkout is None:
+                return "locked with git worktree lock"
+            if lock.is_symlink() or not lock.is_file() or lock.read_bytes() not in (b"initializing", b"initializing\n"):
+                return REMOVAL_STAGE_REFUSED + "manual worktree lock"
+            if not check_only:
+                unlocked = _git_probe(["worktree", "unlock", str(target)], cwd=repo_root)
+                if unlocked is None or unlocked.returncode:
+                    return REMOVAL_STAGE_REFUSED + "initialization lock not released"
+        if check_only:
+            return None
     bound = GIT_WORKTREE_REMOVE_TIMEOUT_S if timeout is None else timeout
     stager: RemovalStager = stage_removal if stage_removal is not None else contextlib.nullcontext
     try:
@@ -903,6 +918,7 @@ def remove_unclaimed_worktree(
     task_record: Mapping[str, Any] | None = None,
     settled_claim: Callable[[dict[str, Any]], bool] | None = None,
     stage_removal: RemovalStager | None = None,
+    interrupted_checkout: Callable[[Path], str | None] | None = None,
     preserve_files: list[str] | None = None,
     after_removed: Callable[[], None] | None = None,
     check_only: bool = False,
@@ -915,7 +931,10 @@ def remove_unclaimed_worktree(
     1. ``releasable()``, the caller's ownership proof returning ``(ok, detail)``;
     2. with ``force``, ``dirty_probe(worktree)`` (default
        :func:`worktree_is_dirty`) must return ``False``: dirty or unknown
-       refuses;
+       refuses. For an interrupted checkout the dispatcher supplies
+       ``interrupted_checkout`` instead, returning a refusal or None after
+       checking every file against HEAD. Only this proof, repeated after
+       preservation, can release Git's temporary initializing lock;
     3. :func:`active_worktree_claim_refusal`, which exempts only
        ``owner_task_id``'s own record (``None`` exempts nothing) and a
        ``needs_finalize`` claim that ``settled_claim`` proves settled;
@@ -985,6 +1004,8 @@ def remove_unclaimed_worktree(
                 tasks_dir = state_paths.tasks_dir(control_root)
             if lock_dir is None:
                 lock_dir = repository_lock_dir(control_root)
+            if check_only and interrupted_checkout and (busy := existing_worktree_lock_refusal(worktree, lock_dir=lock_dir)):
+                return outcome("skipped", busy)
             if not check_only:
                 locks.enter_context(worktree_lock(worktree, lock_dir=lock_dir, timeout_s=lock_timeout_s))
         except (ControlPlaneError, OSError, ValueError) as exc:
@@ -1003,7 +1024,10 @@ def remove_unclaimed_worktree(
                     runner=git_runner, text=True, capture_output=True, check=False,
                 )
                 branch = probe.stdout.strip() if probe.returncode == 0 else None
-            if force:
+            if interrupted_checkout is not None:
+                if (why := interrupted_checkout(worktree)) is not None:
+                    return outcome("skipped", why)
+            elif force:
                 dirty = (dirty_probe if dirty_probe is not None else worktree_is_dirty)(worktree)
                 if dirty is not False:
                     return outcome("skipped", "dirty or unknown; refusing worktree removal")
@@ -1035,6 +1059,7 @@ def remove_unclaimed_worktree(
                 stage_removal=preserved_stage,
                 preserve_files=preserve_files,
                 **runner_options,
+                interrupted_checkout=interrupted_checkout,
                 check_only=check_only,
                 not_before=not_before,
             )

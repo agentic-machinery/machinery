@@ -93,7 +93,7 @@ def is_spawn_phase_failure(
     """Determine if a task record represents a spawn-phase failure.
 
     A spawn-phase failure is defined as:
-    - status is "failed", "error" or "crashed"
+    - status is "failed", "error" or "crashed" and the worker did not hit the runaway guard
     - returncode is not None and not 0
     - duration_s is not None and less than the duration threshold
     """
@@ -101,7 +101,7 @@ def is_spawn_phase_failure(
     returncode = record.get("returncode")
     duration_s = record.get("duration_s")
 
-    is_failed_status = status in ("failed", "error", "crashed")
+    is_failed_status = status in ("failed", "error", "crashed") and record.get("kill_reason") != "worker_runaway"
     # ``needs_finalize`` and ``no_deliverable`` are completion-contract failures,
     # not provider spawn failures. Keep them out of lane availability scoring.
     # If returncode is None, the process is still running or hasn't updated its returncode yet.
@@ -387,7 +387,8 @@ def scan_lane_health(
 
                 record = read_monitor_task(entry, tasks_dir=tasks_path, retain=False)
 
-                if not isinstance(record, dict):
+                # A runaway command neither increments nor clears the spawn and account review streaks.
+                if not isinstance(record, dict) or record.get("kill_reason") == "worker_runaway":
                     continue
 
                 started_at_str = record.get("started_at")

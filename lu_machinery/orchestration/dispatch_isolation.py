@@ -361,6 +361,15 @@ def read_cgroup_memory_stats(cgroup_dir: Path) -> dict[str, int | None]:
     return stats
 
 
+def read_cgroup_current_tasks(cgroup_dir: Path) -> int | None:
+    """Processes and threads at the instant of a stop, independent of the peak in the settlement seal."""
+    with contextlib.suppress(OSError, UnicodeError):
+        raw = (cgroup_dir / "pids.current").read_text(encoding="ascii").strip()
+        if raw.isdigit():
+            return int(raw)
+    return None
+
+
 def read_cgroup_task_stats(cgroup_dir: Path) -> dict[str, int | None]:
     """A cgroup's task limit, its peak, and how often the kernel refused a new task there; ``None`` where unreadable."""
     stats: dict[str, int | None] = {"limit": None, "peak": None, "refused": None}

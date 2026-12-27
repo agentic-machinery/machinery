@@ -20,6 +20,7 @@
 #   Each needs the product checkout, which this repository does not hold.
 
 # [run]
+tests/docs/test_cli_help_references.py
 tests/docs/test_docs_policy.py
 tests/docs/test_incident_replay.py
 tests/evals/test_agent_replay.py
@@ -629,6 +630,7 @@ tests/orchestration/test_release_pause.py
 tests/orchestration/test_reused_worktree_retention.py
 tests/orchestration/test_run_scheduled_backup.py
 tests/orchestration/test_safe_git_context.py
+tests/orchestration/test_scheduled_worktree_broken_start.py
 tests/orchestration/test_scheduled_worktree_cleanup.py
 tests/orchestration/test_settle_public_causes.py
 tests/orchestration/test_stale_task_records.py
@@ -823,6 +825,7 @@ tests/opsec/test_override_command_scope.py
 tests/opsec/test_publish_hostname.py
 tests/opsec/test_publish_workflow_inputs.py
 tests/dispatcher/test_task_store_records.py
+tests/dispatcher/test_worker_runaway.py
 tests/dispatcher/test_worker_site.py
 tests/dispatcher/test_worktree_links.py
 tests/dispatcher/test_worktree_registry.py

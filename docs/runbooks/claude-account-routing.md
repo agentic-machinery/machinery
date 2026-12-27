@@ -50,9 +50,11 @@ Use account a up before its reset and close account b:
 }
 ```
 
-- **Burn**: a `deadline` before the reset makes the pool's target the deadline. A pool
-  behind that target has a positive `pace_deficit_pct_per_hour`, and the unpinned pick
-  takes the account furthest behind. The account stays usable down to the 1% floor.
+- **Burn**. A `deadline` before reset moves the pool's target forward. A positive
+  `pace_deficit_pct_per_hour` means the pool is behind that target. The largest
+  deficit alone does not determine the next dispatch. Check
+  [the routing view](#reading-the-routing-view) for the chosen account and the
+  rule that decided it.
 - **Early reset**: when the account is reset before its weekly anchor (the used share drops while
   `weekly_resets_at` stays), its `deadline` ends and the pool's own target applies again
   (`target_reason: reset`). To set a deadline for the new allowance, also set `after` to the time of

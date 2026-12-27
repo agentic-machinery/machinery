@@ -49,7 +49,8 @@
       "danger": 8.0,
       "orchestrator": 8.0
     },
-    "worker_tasks_max": 4096,
+    "worker_tasks_max": 2048,
+    "worker_oom_kill_limit": 100,
     "class_peaks": {
       "worker_class_peak_percentile": 50.0,
       "test_slot_peak_percentile": 95.0,

@@ -3,20 +3,17 @@
 ``split`` reads test file paths on stdin and prints the files for one shard.
 Every shard computes the same assignment: files are placed longest first on
 the least-loaded shard (LPT), using the recorded per-file seconds in
-``scripts/ci/pytest-file-durations.json``. A file with no recorded time gets
+the selected checkout's duration file. A file with no recorded time gets
 the median, so a new or renamed file is still run, only balanced less well.
 The shards are a partition of the input: every file lands on exactly one.
 
-The files listed in ``scripts/ci/history-tests.txt`` need git history (or
+The files on the checkout's history list need git history (or
 fetch from GitHub) and always go to shard 1 (``HISTORY_SHARD``), the only
 shard ci.yml checks out with full history; every other shard is a shallow
 checkout. The rest of the files are balanced around them. A listed file missing from the input fails
 the split, so the list cannot go stale silently.
 
-``durations`` rebuilds that JSON from the JUnit files of a full run:
-
-    python -m scripts.ci.split_tests durations junit/*.xml > scripts/ci/pytest-file-durations.json
-
+``durations`` rebuilds the weights from the JUnit files of a full run.
 With ``--shards`` it reads the per-shard artifacts instead, and records what a
 file costs rather than how fast its runner happened to be. Hosted runners
 differ in speed (in run 40633770801 seven shards ran their files at about 0.6x

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ratchet mypy on scripts/: new errors fail, and the baseline only shrinks (#12642).
+"""Ratchet mypy on the selected Python tree: new errors fail, and the baseline only shrinks (#12642).
 
 Identity is ``(path, error code, message)``. Line and column are not part of
 it, so inserting a line above an existing error does not churn the baseline.
@@ -15,9 +15,9 @@ shrink. Before that first landing, the baseline has no predecessor; it must
 still equal the mypy census exactly, so entries mypy does not report fail.
 
 Examples:
-  .venv/bin/python -m scripts.lint.mypy_ratchet
-  .venv/bin/python -m scripts.lint.mypy_ratchet scripts/lint/mypy_ratchet.py
-  .venv/bin/python -m scripts.lint.mypy_ratchet --write-baseline
+  .venv/bin/python {entry}
+  .venv/bin/python {entry} {source}
+  .venv/bin/python {entry} --write-baseline
 
 Outputs: one violation per new or stale identity on stderr, or a one-line
 pass message on stdout. ``--write-baseline`` is the only writer and only
@@ -28,7 +28,7 @@ is a reviewed baseline change. The baseline file and the command are trusted
 local inputs of one maintainer: no concurrent runs, no hostile content.
 Exit codes: 0 pass or baseline written; 1 a new error, a stale entry, growth,
 a refused write, or mypy could not run.
-Related: #12642, scripts/hygiene/lint_source_db_writable_connects.py.
+Related: #12642.
 """
 
 from __future__ import annotations
@@ -78,7 +78,8 @@ _MYPY_KEYS = (
 )
 _GIT_TIMEOUT_SECONDS = 30
 _SHRINK_REFS = ("HEAD", "HEAD^", "origin/main")
-_PRUNE_COMMAND = "python -m lu_machinery.lint.mypy_ratchet --write-baseline"
+_ENTRY = f"-m {__spec__.name}" if __spec__ else __file__
+_PRUNE_COMMAND = f"python {_ENTRY} --write-baseline"
 
 # path:line:col: error: message  [code]  — column is optional.
 _REPORT = re.compile(
@@ -843,7 +844,7 @@ def _default_root() -> Path:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description=__doc__,
+        description=(__doc__ or "").format(entry=_ENTRY, source=Path(__file__).relative_to(Path(__file__).parents[2])),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(

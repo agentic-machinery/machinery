@@ -194,9 +194,9 @@
     {
       "path": "batch_state/fleet-comms",
       "kind": "tree",
-      "required": true,
+      "required": false,
       "action": "keep",
-      "reason": "Fleet Comms is the durable message and job store."
+      "reason": "Legacy checkout copy. The live Fleet Comms store is in machinery state and is covered by the scheduled off-site backup."
     },
     {
       "path": "batch_state/review-receipts",

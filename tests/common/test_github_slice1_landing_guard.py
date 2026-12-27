@@ -886,32 +886,57 @@ def test_landing_flow_adapters_admit_at_zero(tmp_path, monkeypatch):
     ]
 
 
-def test_queue_snapshot_reads_the_detail_of_mergeable_candidates_only(tmp_path, monkeypatch):
-    """Defect class: the snapshot costs one more request for every draft and held pull request (#3379)."""
-    states = {1: {"draft": True}, 2: {"labels": [{"name": "hold"}]}, 3: {"title": "[hold] later"}, 4: {}}
+def queue_snapshot(tmp_path, monkeypatch, members, errors=()):
+    """The snapshot of the pull requests in ``members``, and the endpoints it asked."""
     rows = [
-        {"number": n, "node_id": f"PR_{n}", "title": "t", "state": "open", "draft": False, "labels": [],
-         "head": {"sha": HEAD}, "base": {"ref": "main"}, **state}
-        for n, state in states.items()
+        {"number": n, "node_id": f"PR_{n}", "title": "t", "state": "open", "draft": n == 1, "labels": [],
+         "head": {"sha": HEAD}, "base": {"ref": "main"}}
+        for n in members
     ]
 
     def reply(method, endpoint, body):
         if endpoint == "graphql":
-            members = {f"p{n}": {"isInMergeQueue": n == 2, "autoMergeRequest": None} for n in states}
-            data = {"rateLimit": {"remaining": 4000, "cost": 1}, "repository": {**members, "q0": {"url": "u"}}}
-            return gh.Response(200, {}, json.dumps({"data": data}).encode())
-        value = {**rows[3], "mergeable_state": "clean"} if endpoint.endswith("/pulls/4") else rows
+            repository = {**{f"p{n}": member for n, member in members.items()}, "q0": {"url": "u"}}
+            answer = {"data": {"rateLimit": {"remaining": 4000, "cost": 1}, "repository": repository}}
+            return gh.Response(200, {}, json.dumps({**answer, **({"errors": list(errors)} if errors else {})}).encode())
+        value = rows if endpoint.split("?")[0].endswith("/pulls") else {**rows[-1], "mergeable_state": "clean"}
         return gh.Response(200, {}, json.dumps(value).encode())
 
     wire = Wire(reply)
     client = store(tmp_path, wire)
     monkeypatch.setattr(gh, "GitHubClient", lambda **kwargs: client)
     result = gh.queue_read("queue-snapshot", "o/r", {"branches": ["main"]}, capture_output=True, text=True)
-    assert result.returncode == 0
-    assert [call[2].split("?")[0] for call in wire.sent] == ["repos/o/r/pulls", "repos/o/r/pulls/4", "graphql"]
+    return result, [call[2].split("?")[0] for call in wire.sent]
+
+
+def test_queue_snapshot_costs_two_requests_for_any_number_of_pull_requests(tmp_path, monkeypatch):
+    """Defect class: the snapshot costs one more request for each open pull request (#3379, #3198)."""
+    states = ["DRAFT", "CLEAN", "BLOCKED", "BEHIND", "DIRTY", "UNSTABLE", "HAS_HOOKS", None, ["CLEAN"]]
+    members = {n: {"isInMergeQueue": n == 2, "autoMergeRequest": None, "mergeStateStatus": s} for n, s in enumerate(states, 1)}
+    result, asked = queue_snapshot(tmp_path, monkeypatch, members)
+    assert result.returncode == 0 and asked == ["repos/o/r/pulls", "graphql"]
     nodes = json.loads(result.stdout)["data"]["repository"]["pullRequests"]["nodes"]
-    assert [(node["number"], node["isInMergeQueue"]) for node in nodes] == [(1, False), (2, True), (3, False), (4, False)]
-    assert nodes[3]["mergeStateStatus"] == "CLEAN" and nodes[3]["headRefOid"] == HEAD
+    assert [node["number"] for node in nodes if node["isInMergeQueue"]] == [2]
+    # A state the REST reads do not give is unknown, as before.
+    assert [node["mergeStateStatus"] for node in nodes] == [*states[:6], "UNKNOWN", "UNKNOWN", "UNKNOWN"]
+    assert all(node["headRefOid"] == HEAD for node in nodes)
+
+
+@pytest.mark.parametrize(
+    ("path", "read"),
+    [(["repository", "p2"], True), (["repository", "p2", "mergeStateStatus"], True), (["repository", "q0"], False),
+     (["repository"], False), (None, False)],
+)
+def test_one_unreadable_pull_request_does_not_end_the_queue_snapshot(tmp_path, monkeypatch, path, read):
+    """Defect class: an error on one pull request hides all others, or an error on the whole answer passes (#3198)."""
+    member = {"isInMergeQueue": False, "autoMergeRequest": None, "mergeStateStatus": "CLEAN"}
+    error = {"message": "Something went wrong", **({"path": path} if path else {})}
+    result, _asked = queue_snapshot(tmp_path, monkeypatch, {2: None, 3: member}, [error])
+    assert (result.returncode == 0) is read
+    if read:
+        value = json.loads(result.stdout)
+        facts = [(n["number"], n["isInMergeQueue"], n["mergeStateStatus"]) for n in value["data"]["repository"]["pullRequests"]["nodes"]]
+        assert facts == [(2, None, "UNKNOWN"), (3, False, "CLEAN")] and "errors" not in value
 
 
 def test_every_refusal_reason_is_from_the_closed_set():

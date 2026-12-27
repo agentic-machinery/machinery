@@ -109,11 +109,24 @@ nothing, because agent workers mostly wait on model APIs. The peer still reports
 `cpu` are accepted keys with no effect. Each worker keeps its own memory cap.
 
 **Task limit.** Each worker, on main or on a peer, may hold at most `admission.worker_tasks_max`
-processes and threads together (`admission_limits.json`, packaged value 4096; systemd
+processes and threads together (`admission_limits.json`, packaged value 2048, systemd
 `TasksMax`). At the limit the kernel refuses the new one to the command that asked for it
 (`Resource temporarily unavailable`). Nothing is killed and the worker goes on. The task record
 holds `worker_tasks` (`limit`, `peak`, `refused`), and `worker_tasks_warning` names the limit when
-it was reached. A new value applies from the next start; each server reads its own file.
+it was reached. Each server reads its own settings at the next start.
+
+Why 2048? In 4,482 completed workers over 4.5 days, the median peak was 69, 95% were below
+266 and 99% below 639. Page builds and tests reached 1,853. A ceiling of 512 would have
+affected 63 workers, 768 would have affected 30, 1024 would have affected 15 and 1536
+would have affected three. None reached 2048. A runaway command stayed near 1,900.
+
+**Repeated memory kills.** Only eight workers in that sample lost any processes to memory
+pressure, at most 14 each. The provider watchdog on main and on a peer checks the worker's
+own `memory.events` about once a second. At `admission.worker_oom_kill_limit` (default 100)
+additional `oom_kill` events since startup, it stops the worker and its descendants. Look
+for `failed` with `kill_reason` set to `worker_runaway`. The `worker_runaway` fields give the
+kill count, the process and thread count at the stop (`tasks_current`) and the limit.
+An unreadable sample is skipped. A plain fallback launch has no dedicated cgroup.
 
 Dispatches that plan on the same memory reading share its room. When the slot is reserved
 under the admission lock, workers admitted since that reading count against it, and a

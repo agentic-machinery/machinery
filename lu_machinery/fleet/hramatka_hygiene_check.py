@@ -4,18 +4,12 @@
 Verifies the invariants PR-1 (`docs/runbooks/hramatka-driver-queue.md`) put in
 writing: the public epic (#4542) stays charter-only (no live checklist) and
 keeps its pointer to the private priority board (#349); the local dispatch
-tree carries no orphaned worktrees for already-finished tasks; disk headroom
-is above the configured high-water mark. It never mutates GitHub or the
-filesystem — this is PR-4 of the stream-hygiene package
-(`conversation_7b6241377cd44c7ea5265da5c85efb5c`); it does not implement or
-import the PR-2 scope gate (`hramatka_scope_gate.py`), by design, so this gate
-has no hard dependency on its merge order.  The one deliberate exception is the
-shared open-PR identity probe (`scripts/fleet/pr_identity.py`, #7127): a leaf
-module that does not import this gate, so the PR-identity binding is expressed
-once without any import cycle.
+tree carries no orphaned worktrees for already-finished tasks; disk use
+stays below the configured high-water mark. The check uses the shared
+open-PR identity probe (`{probe}`, #7127) and writes no files.
 
 Usage:
-  .venv/bin/python -m scripts.fleet.hramatka_hygiene_check
+  .venv/bin/python {entry}
 
 Exit codes:
   0  verified — every check ran and came back clean
@@ -207,7 +201,7 @@ def _branch_has_open_pr(
 ) -> bool:
     """Return True only when ``branch`` provably has an OPEN same-repo PR.
 
-    PR identity binding lives in one shared probe (scripts.fleet.pr_identity,
+    PR identity binding lives in one shared probe (pr_identity,
     #7127), so this gate and the other retention callers cannot drift apart
     again.  This caller keeps the gate's fail-closed direction: ANY unknown (no branch identity, gh failure, malformed row such as
     ``[{}]``, fork head, mismatched branch) returns False and the worktree
@@ -508,7 +502,11 @@ def hygiene_check(
 
 
 def main(argv: list[str] | None = None, *, reader: IssueReader = _gh_issue) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    entry = f"-m {__spec__.name}" if __spec__ else __file__
+    parser = argparse.ArgumentParser(
+        description=(__doc__ or "").format(entry=entry, probe=pr_identity.__name__.replace(".", "/") + ".py"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--public-repo", help="owner/name of the public repo (default: the public registry entry)")
     parser.add_argument("--public-epic", type=int, help="public Hramatka epic issue number (default: its registry tracker)")
     parser.add_argument("--private-repo", help="owner/name of the private repo (default: the infra-private registry entry)")
@@ -517,7 +515,7 @@ def main(argv: list[str] | None = None, *, reader: IssueReader = _gh_issue) -> i
         "--high-water-percent",
         type=int,
         default=DEFAULT_HIGH_WATER_PERCENT,
-        help="disk Use%% at/above which the gate reports stale",
+        help="disk Use%% at/above which the gate reports stale (default: %(default)s%%)",
     )
     parser.add_argument("--disk-path", type=Path, default=None, help="path whose filesystem df is reported (default: the product's primary checkout)")
     parser.add_argument("--repo-root", type=Path, default=None, help="primary checkout used for git worktree list (default: the product's primary checkout)")
@@ -527,9 +525,10 @@ def main(argv: list[str] | None = None, *, reader: IssueReader = _gh_issue) -> i
         default=None,
         help=".worktrees/dispatch root to scan for zombies (default: under the product's primary checkout)",
     )
-    parser.add_argument("--tasks-dir", type=Path, default=default_tasks_dir(), help="batch_state/tasks directory")
+    parser.add_argument("--tasks-dir", type=Path, help="task records (default: configured batch_state/tasks directory)")
     args = parser.parse_args(argv)
 
+    tasks_dir = default_tasks_dir()
     receipt = hygiene_check(
         public_repo=args.public_repo,
         public_epic=args.public_epic,
@@ -539,7 +538,7 @@ def main(argv: list[str] | None = None, *, reader: IssueReader = _gh_issue) -> i
         disk_path=args.disk_path,
         repo_root=args.repo_root,
         dispatch_worktrees_root=args.dispatch_worktrees_root,
-        tasks_dir=args.tasks_dir,
+        tasks_dir=args.tasks_dir or tasks_dir,
         reader=reader,
     )
     print(json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True))
