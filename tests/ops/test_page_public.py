@@ -461,6 +461,16 @@ def test_program_that_broke_off_while_it_published_has_used_a_try(site, monkeypa
     assert site.tried == 1 and "does not show it yet" in site.entry()["reason"]
 
 
+@pytest.mark.parametrize("record", ["[]", "{}", "[5]", '[{"end": "failure"}]', "{"])
+def test_damaged_record_of_the_publications_starts_none_and_asks_once(site, record):
+    """Defect class: a lost count that allows more tries, or one broken file that ends the timer for every page."""
+    (site.batch / history.DIR_NAME).mkdir(exist_ok=True)
+    (site.batch / history.DIR_NAME / public.TRIES).write_text(record)
+    two_pages(site)
+    assert site.run() == [] and site.run() == []
+    assert not site.tried and len(site.questions) == 1 and {site.entry()["state"], site.entry("life/second", 8)["state"]} == {"stopped"}
+
+
 def later(site, sha, change):
     """Somebody else's commit on main is published, and it holds the commit that this page waits for."""
     before = site.trees[site.main[-1]]

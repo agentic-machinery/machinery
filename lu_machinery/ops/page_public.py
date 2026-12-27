@@ -339,6 +339,10 @@ class Publisher(work.Work):
             tries: list[Row] = work._json(proof.store.read_regular_bytes(self.folder / TRIES))
         except FileNotFoundError:
             return []
+        except ValueError:
+            tries = []
+        if not isinstance(tries, list) or not tries or not all(isinstance(row, dict) and {"head", "at", "before"} <= row.keys() for row in tries):
+            raise NeedsDecision("The publication record is damaged, so nobody knows what was tried already")
         if "end" not in (last := tries[-1]):
             known = {row.get("run") for row in tries[:-1]}.union(last["before"])
             run = next((r for r in reversed(started) if r["id"] == last.get("run") or (
