@@ -2356,6 +2356,8 @@ def _end_own_scope(record: dict):
     scope = worker_leftovers.WorkerScope(
         task_id=task_id, launch_mode=dispatch_isolation.LAUNCH_SCOPE, unit=unit, cgroup=cgroup, run_nonce=nonce)
     try:
+        if record.get("kill_reason") == "worker_runaway":
+            return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader(), grace_s=0)
         return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader())
     except (OSError, ValueError, worker_leftovers.ScanUnknown):
         return None
@@ -3588,7 +3590,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                             blob.unlink(missing_ok=True)
                 return status
             except _WorkerRunaway as exc:
-                child.terminate()
+                # Stop the sandbox, leaving its launcher alive to finish the boundary receipt.
                 _end_lingering(child, spec)
                 # The peer owns the limit. Send the trip sample through the existing sealed launch.
                 err.write(f"\nworker_runaway {exc.kills} {exc.tasks} {exc.limit}\n".encode("ascii"))
@@ -4610,9 +4612,13 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             interruptible = False  # one raise per run: a later signal cannot interrupt cleanup
             raise _Cancelled()
 
+    runaway_check = None
+
     def checkpoint():
         if cancel_requested:
             raise _Cancelled()
+        if runaway_check is not None:
+            runaway_check()
 
     def terminate(grace_s: float = TERMINAL_EXIT_GRACE_S):
         # Only an unreaped leader still pins its group id; a reaped one's id may name another group.
@@ -4941,8 +4947,6 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     # A running author's commits are reviewable only once its record attests the model (#12014).
                     nonlocal resolved_model
                     checkpoint()
-                    if runaway_check is not None:
-                        runaway_check()
                     report_output(last_output_at)
                     if observe_model is None or source is None:
                         return
@@ -5181,7 +5185,15 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         # A detached command can outlive its provider. Sweep the scope before any Git or network work.
         terminate(grace_s=0)
         returncode = child.returncode if child is not None else None
-        _end_own_scope(record)
+        deadline = time.monotonic() + 60
+        stopped = _end_own_scope(record)
+        # A detached command may fork between the process snapshot and the signals.
+        while stopped and stopped.survivors and not stopped.unsignalled and time.monotonic() < deadline:
+            time.sleep(0.01)
+            stopped = _end_own_scope(record)
+        if not stopped or not stopped.ok:
+            record["worker_runaway"]["stop_unconfirmed"] = True
+            error = error.replace("Stopped the worker", "Worker stop unconfirmed")
     except _Cancelled:
         if _check_scope_runtime_timeout():
             status, error = "timeout", "scope RuntimeMaxSec exceeded"
