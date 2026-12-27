@@ -563,7 +563,7 @@ def test_a_failed_try_stays_in_the_list_of_changes_with_its_cause(ctx: MonitorCo
     assert "run-1" not in json.dumps(answer) and "run-2" not in json.dumps(answer)  # the tasks of a page can be private
 
 
-def test_the_page_says_since_when_the_public_site_has_this_version(watch: Watch) -> None:
+def test_the_page_says_since_when_the_public_site_has_this_version(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: the page doubts that a published version is public, or calls one public before its publication."""
     github, entry = watch.github, watch.github.repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"
     times = [page_live._utc(watch.now - 60 * n) for n in range(4)]
@@ -578,6 +578,8 @@ def test_the_page_says_since_when_the_public_site_has_this_version(watch: Watch)
     before = github.main
     (github.repo / "plans/teacher-reads/before-check.json").unlink()  # the old list says "public" without a date
     _write_json(entry, {**json.loads(entry.read_text()), "published": True, "edition": 2})
+    # The list of public pages counts from its first commit. The version is as old, whatever the clock does between them.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", github.git("show", "-s", "--format=%aI", before))
     github.main = _git_commit_all(github.repo, "Publish the life")
     watch.look()
     old = deployment(1, before, ("queued", times[3]), ("success", times[2]), ("inactive", times[1]))
