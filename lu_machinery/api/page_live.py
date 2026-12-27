@@ -10,7 +10,6 @@ A source that cannot be read keeps its last answer, and the answer names its age
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import itertools
 import json
@@ -33,6 +32,7 @@ from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.fleet_comms.paths import default_plane_root
+from lu_machinery.ops import page_proof
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
 SCHEMA = "page-life-live.v1"
@@ -298,11 +298,10 @@ class Live:
         return bool(self._paths(pull, page))
 
     def _needed(self, pull: Pull, page: str) -> list[str]:
-        """The changed files that the page's steps can read. A recording or a picture counts only when a step names
-        it: the receipts, and not the media, prove the rest."""
+        """The edition digest includes the page's own pictures and audio, even without a separate media step."""
         exact, _ = self._page_paths(page)
         return sorted(path for path in {*self._paths(pull, page), *(p for p in pull.files if p.startswith(_SHARED))}
-                      if path in exact or not path.lower().endswith(_MEDIA))
+                      if path in exact or page_proof.edition_path(path) or not path.lower().endswith(_MEDIA))
 
     def _load(self, pull: Pull, page: str, contents: dict[tuple[str, str], tuple[bytes | None, dict[str, Any]]]) -> None:
         """Add the files of one head with the commit that last changed each. A head never changes."""
@@ -319,9 +318,11 @@ class Live:
             }
             if pull.files[path] == "removed":
                 return b"", commit
-            data = self._get(f"contents/{name}?ref={pull.head}")
-            # GitHub sends no text above 1 MB
-            return (base64.b64decode(data["content"]) if data.get("encoding") == "base64" else None), commit
+            try:
+                # The publisher also reads the blob when the contents response omits large inputs.
+                return page_proof.contents(self._get, pull.head).raw(name), commit
+            except (ValueError, KeyError, TypeError):
+                return None, commit
 
         with ThreadPoolExecutor(max_workers=_READERS) as pool:
             for path, value in zip(paths, pool.map(read, paths), strict=True):

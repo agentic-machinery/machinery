@@ -1770,7 +1770,14 @@ def test_a_repeated_approval_never_moves_the_step_and_the_owner_approves_the_cur
         "page": teacher["page"], "url": "https://example.org/a1/lesson-01/", "checked_at": at("23:25:20"),
         "fingerprint": teacher["fingerprint"]})
     assert merged("23:43:00", "Look at the public page (#14775)") == {"version"}
-    _write_json(repo / "site/page-versions/a1/lesson-01/index.json", {"schema": "page-versions.v1"})
+    index = repo / "site/page-versions/a1/lesson-01/index.json"
+    _write_json(index, {"schema": "page-versions.v1"})
+    assert steps()["version"]["status"] != "done"
+    _write_json(index, {
+        "schema": "page-versions.v1", "page": teacher["page"], "kept": [],
+        "selected": {"version": "0.9", "date": "2026-12-26", "change": "First edition.",
+                     "sha256": _edition_digest(repo, teacher["page"], lesson.relative_to(repo).as_posix())},
+    })
     assert merged("23:49:40", "Keep the edition (#14765)") == set()
 
     # Proofs that are renewed once more for the same text do not outdate its edition.
@@ -3212,6 +3219,11 @@ def test_new_source_requirement_does_not_invalidate_an_already_required_draft(tm
     assert [step["status"] for step in page["steps"]] == ["before_recording", "done"]
 
 
+def _edition_digest(repo: Path, page: str, path: str) -> str:
+    hashes = {path: hashlib.sha256((repo / path).read_bytes()).hexdigest()}
+    return hashlib.sha256(json.dumps([page, hashes], separators=(",", ":")).encode()).hexdigest()
+
+
 @pytest.mark.parametrize(("kind", "route"), [("life", "bio"), ("history", "hist"), ("a1", "a1")])
 def test_version_and_kept_copies_survive_packing_without_credit_for_missing_proof(tmp_path: Path, kind: str, route: str) -> None:
     repo = tmp_path / "content"
@@ -3221,16 +3233,22 @@ def test_version_and_kept_copies_survive_packing_without_credit_for_missing_proo
     _write_json(repo / f"plans/workflow/{kind}.json", wf)
     slug = "lesson-01"
     _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {"published": True})
-    selected = {"version": "0.9", "date": "2026-12-26", "sha256": "a" * 64, "change": "First edition"}
-    kept = [{**selected, "state": state, "sha256": digest * 64, "change": state}
+    path = {"bio": "site/src/data/bio/entries/lesson-01/entry.json",
+            "hist": "site/src/data/history/lessons/lesson-01/lesson.json",
+            "a1": "site/src/data/a1/lessons/lesson-01/lesson.ts"}[route]
+    _write_json(repo / path, {"published": True})
+    selected = {"version": "0.9", "date": "2026-12-26", "sha256": _edition_digest(repo, f"{route}/{slug}", path),
+                "change": "First edition."}
+    kept = [{**selected, "state": state, "sha256": digest * 64, "change": state + "."}
             for state, digest in (("former", "b"), ("waiting", "c"))]
     index = {"schema": "page-versions.v1", "page": f"{route}/{slug}", "selected": selected, "kept": kept}
     _write_json(repo / f"site/page-versions/{route}/{slug}/index.json", index)
     _git_commit_all(repo, "Select an edition and retain both copies")
     snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo))
+    detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug)
+    assert detail is not None
     for row in (page_life.project_list_response(snapshot)["pages"][0],
-                page_life.project_dashboard_list(snapshot)["pages"][0],
-                page_life.project_detail_response(snapshot, kind=kind, slug=slug)["page"]):
+                page_life.project_dashboard_list(snapshot)["pages"][0], detail["page"]):
         assert row["versions"]["selected"] == selected
         assert row["versions"]["kept"] == kept
         assert "sources" in row["release"]["missing"]
@@ -3242,8 +3260,8 @@ def test_damaged_missing_or_misaddressed_index_cannot_supply_a_version(tmp_path:
     _init_git_repo(repo)
     wf = _sample_bio_workflow()
     _write_json(repo / "plans/workflow/bio.json", wf)
-    selected = {"version": "1.0", "date": "2026-12-26", "sha256": "d" * 64, "change": "Release"}
-    faults = {
+    selected = {"version": "1.0", "date": "2026-12-26", "change": "Release."}
+    faults: dict[str, dict[str, Any]] = {
         "missing": {}, "bad-json": {}, "wrong-page": {"page": "bio/other"}, "future-schema": {"schema": "page-versions.v2"},
         "date": {"selected": {**selected, "date": "2026-02-31"}}, "hash": {"selected": {**selected, "sha256": "d"}},
         "version": {"selected": {**selected, "version": 1}}, "kept": {"kept": [{**selected, "state": "current"}]},
@@ -3251,6 +3269,11 @@ def test_damaged_missing_or_misaddressed_index_cannot_supply_a_version(tmp_path:
     for slug, fault in faults.items():
         _write_json(repo / wf["pages"]["page_file"].format(slug=slug), {"published": True})
         if slug != "missing":
+            selected["sha256"] = _edition_digest(repo, f"bio/{slug}", wf["pages"]["page_file"].format(slug=slug))
+            if "selected" in fault:
+                fault["selected"].setdefault("sha256", selected["sha256"])
+            if "kept" in fault:
+                fault["kept"][0]["sha256"] = "d" * 64
             path = repo / f"site/page-versions/bio/{slug}/index.json"
             _write_json(path, {"schema": "page-versions.v1", "page": f"bio/{slug}", "selected": selected, "kept": [], **fault})
             if slug == "bad-json":
@@ -3300,9 +3323,10 @@ def test_publication_verdict_beats_an_apparent_receipt_only_for_the_checked_revi
     _write_json(repo / "plans/workflow/life.json", wf)
     _write_json(repo / wf["pages"]["page_file"].format(slug="story"), {"published": True})
     _write_json(repo / "plans/teacher-reads/before-check.json", {"bio/story": "a" * 64})
+    digest = _edition_digest(repo, "bio/story", wf["pages"]["page_file"].format(slug="story"))
     _write_json(repo / "site/page-versions/bio/story/index.json", {
         "schema": "page-versions.v1", "page": "bio/story", "kept": [],
-        "selected": {"version": "1.0", "date": "2026-12-26", "sha256": "a" * 64, "change": "First release"},
+        "selected": {"version": "1.0", "date": "2026-12-26", "sha256": digest, "change": "First release."},
     })
     proof = repo / "plans/bio-drafts/story-sources/sources.md"
     proof.parent.mkdir(parents=True)
@@ -3354,9 +3378,10 @@ def test_untracked_release_index_cannot_upgrade_a_checked_tree_without_a_version
     head = _git_commit_all(repo, "No version selected")
     page_history.add(ctx.roots.batch_state_dir, "bio/story", {},
                      publication=page_history.publication_result(head, [("teacher_read", "proved")]))
+    digest = _edition_digest(repo, "bio/story", wf["pages"]["page_file"].format(slug="story"))
     _write_json(repo / "site/page-versions/bio/story/index.json", {
         "schema": "page-versions.v1", "page": "bio/story", "kept": [],
-        "selected": {"version": "1.0", "date": "2026-12-26", "sha256": "a" * 64, "change": "Uncommitted"},
+        "selected": {"version": "1.0", "date": "2026-12-26", "sha256": digest, "change": "Uncommitted."},
     })
     page = page_life.collect_page_life_snapshot(ctx, repo_root=repo)["pages"]["bio/story"]
     assert not page["release"]["ready"]

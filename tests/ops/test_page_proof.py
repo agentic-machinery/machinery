@@ -853,7 +853,8 @@ def test_owner_approval_counts_only_at_the_time_of_its_comment(site, capsys, fau
     url = "https://github.com/unit/public/issues/7#issuecomment-70"
     if fault != "absent":
         api["issues/comments/70"] = dict(created_at=stamp(12), html_url=url, body="Approved", author_association="OWNER")
-    write(root / f"plans/teacher-reads/owner-reads/{PAGE}.json", {"source": url, "recorded_at": stamp(13 if fault == "redated" else 12)})
+    write(root / f"plans/teacher-reads/owner-reads/{PAGE}.json", {"page": PAGE, "approved_by": "owner",
+          "fingerprint": NEW, "source": url, "recorded_at": stamp(13 if fault == "redated" else 12)})
     assert proof.main(["--page", PAGE]) == bool(fault)
     assert ("owner_read  missing" if fault else "owner_read  proved") in capsys.readouterr().out
 
@@ -1192,3 +1193,172 @@ def test_enqueue_and_pr_agree_on_unproved_editions_and_retired_pages(site, case,
     assert proof.main(["--pr", "42"]) == int(refused)
     result = page_conditions.check(42, HEAD, (files, [], "seat"), None, None, {})
     assert bool(result) == refused, result
+
+
+@pytest.mark.parametrize("fault", ["member", "wrong fingerprint", "other recordings", "missing", "unknown", "future"])
+def test_a_project_member_or_unbound_receipt_cannot_satisfy_owner_approval(site, capsys, fault):
+    """Neither a trusted contributor nor an old, future or unreadable receipt is an owner decision for this page."""
+    root, record, api = site
+    workflow = root / "plans/workflow/a1.json"
+    steps = json.loads(workflow.read_text())["steps"]
+    steps.append({"id": "owner_read", "required_for_publish": True, "proof": {"kind": "owner_read"}})
+    write(workflow, {"steps": steps})
+    link = "https://github.com/unit/public/issues/7#issuecomment-70"
+    at = "2099-01-03T10:00:00Z" if fault == "future" else stamp(12)
+    api["issues/comments/70"] = dict(created_at=at, html_url=link, body="Approved",
+                                     author_association="MEMBER" if fault == "member" else "OWNER")
+    owner = dict(page=PAGE, approved_by="owner", fingerprint=OLD if fault == "wrong fingerprint" else NEW,
+                 source=link, recorded_at=at, sound_sha256=OLD if fault == "other recordings" else record["sound_sha256"])
+    if fault == "unknown":
+        owner["override"] = True
+    if fault != "missing":
+        write(root / f"plans/teacher-reads/owner-reads/{PAGE}.json", owner)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "owner_read  missing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["unknown", "missing step"])
+def test_publication_refuses_ambiguous_teaching_records_or_an_absent_required_file(site, capsys, kind):
+    """A proved reading cannot stand in for malformed evidence or a required source file."""
+    root, record, _ = site
+    if kind == "missing step":
+        path = root / "plans/workflow/a1.json"
+        workflow = json.loads(path.read_text())
+        workflow["steps"].append({"id": "draft", "required_for_publish": True,
+                                  "proof": {"kind": "file", "path": "plans/{slug}/missing.md"}})
+        write(path, workflow)
+    else:
+        write(root / RECORD, dict(record, fake_pass=True))
+    assert proof.main(["--page", PAGE]) == 1
+    assert ("draft  missing" if kind == "missing step" else "teacher_read  missing") in capsys.readouterr().out
+
+
+def test_draft_can_collect_release_proof_but_cannot_replace_the_live_edition(site, publish):
+    """Refusing draft evidence strands the version update. Deploying a draft exposes unapproved changes."""
+    root, _, _ = site
+    index = f"site/page-versions/{PAGE}/index.json"
+    data = json.loads((root / index).read_bytes())
+    data["selected"]["version"] = "draft of 1.1"
+    files = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+    refusal = publish({**files, index: json.dumps(data)}, [PATH, index])
+    assert refusal and PAGE in refusal
+    result = page_history.read(root, PAGE)["publication"]
+    assert result["verdict"] == "proved" and result["steps"]["version"] == "proved"
+
+
+def test_lagging_local_checkout_cannot_disqualify_a_review_at_the_exact_published_commit(site, monkeypatch):
+    """An old local record may precede a text change that the current main reading already covers."""
+    root, _, api = site
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    monkeypatch.setattr(proof, "local_changes", lambda *_: [PATH])
+    api[f"commits?sha={HEAD}&path={RECORD}&per_page=1"] = [{"sha": HEAD}]
+    api[f"commits/{HEAD}/pulls"] = [dict(api["pulls/42"], merge_commit_sha=HEAD)]
+    rows = proof.head_review(PAGE, proof.Runs(root, PAGE), api.get, RECORD, None, HEAD)
+    assert rows and all(row.code == 0 for row in rows)
+
+
+def test_a_repair_recorded_after_its_rereading_cannot_release_changed_text(site, capsys):
+    """Individually authentic answers cannot prove a rereading that preceded the repair."""
+    root, record, _ = site
+    workflow = root / "plans/workflow/a1.json"
+    plan = json.loads(workflow.read_text())
+    for step in plan["steps"]:
+        if step["id"] == "teacher_reread":
+            step["needs"] = ["teacher_repairs"]
+    write(workflow, plan)
+    record["step_timestamps"].update(teacher_read=stamp(3), teacher_repairs=stamp(8), teacher_reread=stamp(7))
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "teacher_reread  missing" in capsys.readouterr().out
+
+
+def test_owner_approval_for_the_same_recordings_survives_the_stored_base64_digest(site):
+    """Legacy approval digests and hex run digests can name the same recordings."""
+    _, teacher, api = site
+    url = "https://github.com/unit/public/issues/7#issuecomment-70"
+    api["issues/comments/70"] = dict(created_at=stamp(12), html_url=url, body="Approved", author_association="OWNER")
+    encoded = base64.urlsafe_b64encode(bytes.fromhex(teacher["sound_sha256"])).decode().rstrip("=")
+    owner = dict(page=PAGE, approved_by="owner", recorded_at=stamp(12), source=url,
+                 fingerprint=NEW, sound_sha256=f"sha256-b64:{encoded}")
+    assert proof.owner_read(PAGE, owner, api.get, teacher, {}, None, "", SOUND).code == 0
+
+
+def test_unlinked_final_read_uses_only_independent_review_for_this_head(site, publish, capsys):
+    """Writing the final link would move the reviewed head. Earlier reviews and missing language runs cannot stand in."""
+    root, record, api = site
+    del record["verdicts"]["final_read"], record["step_timestamps"]["final_read"]
+    write(root / RECORD, record)
+    files = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+    api["pulls/42"]["merged_at"] = stamp(12)
+    assert publish(files, [PATH]) is None
+    assert page_history.read(root, PAGE)["publication"]["steps"]["final_read"] == "proved"
+    api["pulls/42"]["changed_files"] = 1
+    api["pulls/42/files?per_page=100&page=1"] = [{"filename": PATH, "status": "modified"}]
+    assert proof.main(["--pr", "42"]) == 0
+    assert "final_read  proved" in capsys.readouterr().out
+    task = root / "tasks/independent.json"
+    previous = json.loads(task.read_text())
+    write(task, dict(previous, worktree_base_sha=BASE))
+    assert proof.main(["--pr", "42"]) == 1
+    assert "final_read  missing" in capsys.readouterr().out
+    write(task, previous)
+    del api["issues/comments/4"]
+    assert proof.main(["--pr", "42"]) == 1
+    assert "ukrainian_check  missing" in capsys.readouterr().out
+
+
+def test_pre_repair_plan_binds_only_the_leading_parts_and_never_the_rereading(site, capsys):
+    """An old plan is valid for each original part only, and a single changed byte invalidates its digest."""
+    root, record, _ = site
+    packet = "The original plan.\r\n"
+    first, last = map(json.loads, record["response"].splitlines())
+    first["plan_sha256"] = sha(packet)
+    part = dict(first, must=[])
+    record.update(before_plan=packet, task=["first", "part", "last"])
+    tasks = root / "tasks"
+    (tasks / "part.prompt").write_bytes((tasks / "first.prompt").read_bytes())
+    for name, answer in (("first", first), ("part", part)):
+        run = json.loads((tasks / "first.json").read_text())
+        write(tasks / f"{name}.json", dict(run, task_id=name, run_nonce=f"nonce-{name}", result_sha256=sha(json.dumps(answer))))
+        (tasks / f"{name}.result").write_text(json.dumps(answer))
+    record["response"] = "\n".join(map(json.dumps, (first, part, last)))
+    record["response_sha256"] = sha(record["response"])
+    write(root / RECORD, record)
+    assert proof.main(["--page", PAGE]) == 0
+    capsys.readouterr()
+    write(root / RECORD, dict(record, before_plan=packet.rstrip()))
+    assert proof.main(["--page", PAGE]) == 1
+    assert "teacher_read  missing" in capsys.readouterr().out
+    write(root / RECORD, dict(record, plan_sha256=sha(packet)))
+    assert proof.main(["--page", PAGE]) == 1
+    assert "teacher_read  missing" in capsys.readouterr().out
+
+
+def test_duplicate_run_status_cannot_turn_a_failed_reading_into_a_pass(site, capsys):
+    root, _, _ = site
+    path = root / "tasks/first.json"
+    path.write_text('{"status":"failed",' + path.read_text().split("{", 1)[1])
+    assert proof.main(["--page", PAGE]) == 1
+    assert "teacher_read  missing  duplicate field" in capsys.readouterr().out
+
+
+def test_unmerged_pull_cannot_supply_a_missing_final_read_after_publication(site, publish):
+    """The test merge SHA of an open PR is not evidence that the checked page was merged."""
+    root, record, api = site
+    del record["verdicts"]["final_read"], record["step_timestamps"]["final_read"]
+    write(root / RECORD, record)
+    api["pulls/42"]["merged_at"] = None
+    files = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+    assert "final_read  missing" in (publish(files, [PATH]) or "")
+
+
+@pytest.mark.parametrize("note", ["...", "Two sentences. Another one."])
+def test_a_version_with_an_empty_or_multiple_sentence_description_cannot_be_published(site, capsys, note):
+    """The index must also be readable by the lesson site's edition reader."""
+    root, _, _ = site
+    index = root / f"site/page-versions/{PAGE}/index.json"
+    data = json.loads(index.read_bytes())
+    data["selected"]["change"] = note
+    write(index, data)
+    assert proof.main(["--page", PAGE]) == 1
+    assert "version  missing" in capsys.readouterr().out

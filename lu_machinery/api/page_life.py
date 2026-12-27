@@ -44,8 +44,10 @@ from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms import authority, message_plane
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.paths import default_plane_root
+from lu_machinery.ops import page_state
 from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.orchestration.fleet_repos import registered_repo, resolve_fleet_repo
+from lu_machinery.review.second_seat import concrete_family
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import reader as telemetry_reader
 
@@ -90,16 +92,9 @@ _MAX_TITLE_REGEX_LEN = 256  # not-a-parameter: structural safety cap on workflow
 _MAX_TITLE_SCAN_BYTES = 16 * 1024  # not-a-parameter: structural prefix cap for title_regex scan
 
 _RECEIPT_KINDS = {"owner_read", "live_check", "a1_sound"}
-_OWNER_IDENTITIES = {"owner", "site-owner", "operator"}
+_OWNER_IDENTITIES = page_state.OWNERS
 _ACTIVE_TASK_STATUSES = (*sorted(dispatch_admission.ACTIVE_STATUSES), "queued", "needs_finalize")
-_PLAN_FP_KEYS = frozenset({
-    "workflow_sha256",
-    "workflow_version",
-    "prompt_sha256",
-    "inputs_sha256",
-    "plan_fingerprints",
-    "plan_version",
-})
+_PLAN_FP_KEYS = page_state.PLAN_FIELDS
 _DEFAULT_PUBLIC_BASELINE_PATH = "plans/teacher-reads/before-check.json"
 _DEFAULT_PLANNED_LISTS: dict[str, dict[str, Any]] = {
     "a1": {
@@ -277,7 +272,7 @@ def _read_json_file(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> Any | No
 
 def _decode_json(raw: bytes) -> Any | None:
     try:
-        return json_depth.loads(raw.decode("utf-8"), max_depth=_MAX_JSON_DEPTH)
+        return page_state.decode(raw, max_depth=_MAX_JSON_DEPTH)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
 
@@ -286,21 +281,7 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _normalize_digest(value: object) -> str | None:
-    """Normalize a 64-char hex or ``sha256-b64:...`` digest to 64-char lowercase hex."""
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if _SHA256_HEX_RE.fullmatch(text):
-        return text
-    if re.fullmatch(r"sha256-b64:[A-Za-z0-9_-]{43}", text):
-        try:
-            raw = base64.urlsafe_b64decode(text.removeprefix("sha256-b64:") + "=")
-        except ValueError:
-            return None
-        if len(raw) == 32:
-            return raw.hex()
-    return None
+_normalize_digest = page_state.normalize_digest
 
 
 def _valid_plan_fp_fields(data: Mapping[str, Any]) -> bool:
@@ -552,23 +533,7 @@ def _a1_units(root: Path) -> dict[str, str | None]:
     """Map canonical lesson slugs to two-digit units. Ambiguous rows prove nothing."""
     path = _resolve_under(root, "plans/a1-course/lessons.tsv")
     raw = _read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES) if path else None
-    if not raw:
-        return {}
-    units: dict[str, str | None] = {}
-    try:
-        rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t", strict=True)
-        if not rows.fieldnames or any(rows.fieldnames.count(key) != 1 for key in ("lesson", "unit")):
-            return {}
-        for row in rows:
-            lesson, unit = row["lesson"] or "", row["unit"] or ""
-            if not re.fullmatch(r"[0-9]{1,4}", lesson) or not int(lesson):
-                continue
-            slug = f"lesson-{int(lesson):02d}"
-            valid = slug not in units and re.fullmatch(r"[0-9]{1,2}", unit) and int(unit)
-            units[slug] = f"{int(unit):02d}" if valid else None
-    except (UnicodeDecodeError, csv.Error):
-        return {}
-    return units
+    return page_state.parse_units(raw)
 
 
 def _unit_paths(proof: dict[str, Any], inputs: list[Any], unit: str) -> tuple[dict[str, Any], list[Any]]:
@@ -1634,8 +1599,13 @@ def _extract_markdown_table_points(text: str, *, max_rows: int = _MAX_MD_POINTS)
     return points
 
 
+def _refusal(rel: str, reason: str, exc: page_state.Invalid) -> dict[str, Any]:
+    return {"proved": False, "has_record": True, "reason": reason, "expected_path": rel, "explanation": str(exc)}
+
+
 def _evaluate_source_check(
     repo_root: Path,
+    public_page: str,
     proof_cfg: Mapping[str, Any],
     *,
     kind: str,
@@ -1656,7 +1626,12 @@ def _evaluate_source_check(
     if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
         return {"proved": False, "reason": "invalid_source_check_json", "expected_path": rel}
 
-    checks = [c for c in data["checks"] if isinstance(c, dict)]
+    try:
+        page_state.record("source_check", data, public_page, proof_cfg)
+    except page_state.Invalid as exc:
+        return _refusal(rel, "invalid_source_check_json", exc)
+    families: set[str] = set()
+    checks = data["checks"]
     completed_checkers: list[str] = []
     dates: list[str] = []
     points: list[dict[str, Any]] = []
@@ -1667,41 +1642,18 @@ def _evaluate_source_check(
 
     for check in checks:
         checker = _safe_text(check.get("checker"), max_chars=_TEXT_SHORT)
-        raw_wrote = check.get("wrote")
-        if raw_wrote is not None and not isinstance(raw_wrote, list):
-            return {
-                "proved": False,
-                "has_record": True,
-                "reason": "invalid_source_check_json",
-                "explanation": "Source-check record has a malformed 'wrote' field.",
-                "expected_path": rel,
-            }
-        wrote = {str(w) for w in (raw_wrote or []) if isinstance(w, str)}
         date_val = _parse_iso_day(check.get("date"))
         if date_val:
             dates.append(date_val)
-        read_n = check.get("read")
-        of_n = check.get("of")
-        if (
-            checker
-            and checker not in wrote
-            and type(read_n) is int
-            and type(of_n) is int
-            and of_n > 0
-            and read_n == of_n
-            and checker not in completed_checkers
-        ):
-            completed_checkers.append(checker)
-
+        if checker and page_state.complete(check):
+            try:
+                family = concrete_family(checker, what="checker")
+            except ValueError:
+                family = None
+            if family and family not in families:
+                families.add(family)
+                completed_checkers.append(checker)
         raw_faults = check.get("faults")
-        if raw_faults is not None and not isinstance(raw_faults, list):
-            return {
-                "proved": False,
-                "has_record": True,
-                "reason": "invalid_source_check_json",
-                "explanation": "Source-check record has a malformed 'faults' field.",
-                "expected_path": rel,
-            }
         for fault in raw_faults or []:
             if not isinstance(fault, dict):
                 continue
@@ -1711,7 +1663,7 @@ def _evaluate_source_check(
                 disposition = "corrected"
                 detail_reason = None
                 corrected += 1
-            elif isinstance(settled, str) and settled.startswith("kept:"):
+            elif isinstance(settled, str) and page_state.settled(fault):
                 disposition = "kept"
                 detail_reason = _safe_text(settled[5:], max_chars=_TEXT_SNIPPET)
                 kept += 1
@@ -1786,6 +1738,10 @@ def _evaluate_source_check(
     }
 
 
+def _word_accepted(word: str, info: Mapping[str, Any], accepted: set[str]) -> bool:
+    return bool(info.get("ULIF") or word in accepted or (_from_a_place_word(word) and not info.get("marked wrong")))
+
+
 def _evaluate_language_check(
     repo_root: Path,
     proof_cfg: Mapping[str, Any],
@@ -1808,6 +1764,10 @@ def _evaluate_language_check(
     if not isinstance(data, dict) or not isinstance(data.get("sha256"), str) or not data["sha256"].strip():
         return {"proved": False, "reason": "invalid_language_check_json", "expected_path": rel}
 
+    try:
+        page_state.record("language_check", data, f"{kind}/{slug}", proof_cfg)
+    except page_state.Invalid as exc:
+        return _refusal(rel, "invalid_language_check_json", exc)
     not_in_vesum = data.get("not in VESUM")
     points: list[dict[str, Any]] = []
     open_faults = 0
@@ -1819,14 +1779,13 @@ def _evaluate_language_check(
             marked_wrong = bool(info.get("marked wrong"))
             in_ulif = bool(info.get("ULIF"))
             accepted = word in accepted_words
-            from_place = _from_a_place_word(word) and not in_ulif and not marked_wrong
             if in_ulif:
                 disposition = "in_ulif"
                 settled += 1
             elif accepted:
                 disposition = "accepted"
                 settled += 1
-            elif from_place:
+            elif _word_accepted(word, info, accepted_words):
                 disposition = "from_place"
                 settled += 1
             else:
@@ -1888,9 +1847,10 @@ def _fingerprint(value: object) -> str | None:
 
 
 def _receipt_time(value: object) -> datetime | None:
-    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)", value):
-        return _parse_utc_ts(value)
-    return None
+    try:
+        return page_state.timestamp(value)
+    except page_state.Invalid:
+        return None
 
 
 def _evaluate_teacher_read(
@@ -1923,6 +1883,10 @@ def _evaluate_teacher_read(
     if not isinstance(data, dict):
         return {"proved": False, "reason": "invalid_teacher_read_json", "expected_path": rel}
 
+    try:
+        page_state.record("teacher_read", data, public_page, proof_cfg)
+    except page_state.Invalid as exc:
+        return _refusal(rel, "invalid_teacher_read_json", exc)
     model = _safe_text(data.get("model"), max_chars=_TEXT_SHORT)
     date_val = _parse_iso_day(data.get("date"))
     tutor_sha = data.get("tutor_sha256") if isinstance(data.get("tutor_sha256"), str) else None
@@ -2002,6 +1966,7 @@ def _evaluate_teacher_read(
         "recorded_at": data.get("recorded_at"),
         "step_timestamps": data.get("step_timestamps", {}),
         "verdict_links": data.get("verdicts"),
+        "unchanged": page_state.unchanged_reading(data, max_depth=_MAX_JSON_DEPTH),
         "page_fingerprint": _fingerprint(fp) if data.get("page") == public_page else None,
         "owner_question": data.get("owner_question") is True or (
             isinstance(data.get("about_plan"), list) and any(isinstance(v, str) and v.strip() for v in data["about_plan"])
@@ -2071,8 +2036,14 @@ def _evaluate_a1_receipt(
     if not isinstance(data, dict):
         return {"proved": False, "reason": "invalid_a1_receipt_json", "expected_path": rel}
 
+    try:
+        page_state.record("a1_receipt", data, f"{kind}/{slug}", proof_cfg)
+    except page_state.Invalid as exc:
+        return _refusal(rel, "invalid_a1_receipt_json", exc)
     uk = data.get("ukrainian")
     sound = data.get("sound")
+    if (meta := data.get("sound_check_run")) and _normalize_digest(meta.get("sound_sha256")) != _sound_digest(sound):
+        return {"proved": False, "reason": "invalid_sound_digest", "expected_path": rel, "has_record": True}
     uk_sha = uk.get("sha256") if isinstance(uk, dict) and isinstance(uk.get("sha256"), str) else None
     raw_russianisms = uk.get("russianisms") if isinstance(uk, dict) else None
     russianisms: list[Any] = raw_russianisms if isinstance(raw_russianisms, list) else []
@@ -2163,7 +2134,7 @@ def _evaluate_page_receipt(
 ) -> dict[str, Any]:
     rel = _expand_template(cfg.get("path", ""), kind=kind, slug=slug)
     path = _resolve_under(root, rel) if rel else None
-    if path is None or not path.is_file():
+    if not rel or path is None or not path.is_file():
         return {"proved": False, "expected_path": rel, "reason": "proof_file_missing"}
     raw = _read_regular_bytes(path)
     data = _decode_json(raw) if raw is not None else None
@@ -2181,15 +2152,10 @@ def _evaluate_page_receipt(
         return invalid
     live_url: str | None = None
     if owner:
-        source = data.get("source")
-        allowed = {s.strip().lower() for s in cfg.get("allowed_identities", _OWNER_IDENTITIES)}
-        if (
-            data.keys() - common - {"approved_by", "recorded_at", "source", "sound_sha256"}
-            or ("sound_sha256" in data and _normalize_digest(data["sound_sha256"]) is None)
-            or not isinstance(actor, str) or actor.strip().lower() not in allowed & _OWNER_IDENTITIES
-            or not isinstance(source, str) or not re.search(r"https://\S+|#\d+", source)
-        ):
-            return invalid
+        try:
+            page_state.record("owner_read", data, public_page, cfg)
+        except page_state.Invalid as exc:
+            return _refusal(rel, "invalid_receipt", exc)
     else:
         url = data.get("url")
         if (
@@ -2984,20 +2950,7 @@ def _resolve_step_prompt(
     }
 
 
-def _repeated_after_repair(
-    steps: Sequence[Mapping[str, Any]], sid: str, dep: str, times: Mapping[str, datetime | None],
-) -> bool:
-    """A text repair repeats earlier checks. The first reading keeps its time if a later one needs both."""
-    read, repeated = times.get(sid), times.get(dep)
-    if read is None or repeated is None:
-        return False
-    repairs = {step["id"] for step in steps if sid in step["needs"]}
-    return any(
-        (repaired := times.get(repair)) is not None and read < repaired <= repeated
-        for later in steps if dep in later["needs"] for repair in repairs.intersection(later["needs"])
-    )
-
-
+_repeated_after_repair = page_state.repeated_after_repair
 _EVENT_AFTER_COMMENT = timedelta(seconds=30)  # not-a-parameter: the recorder writes both in one go, the comment first
 
 
@@ -3030,6 +2983,7 @@ def _bind_receipts(
         ev for step, ev in zip(steps, evaluations, strict=True)
         if step["proof"]["kind"] == "teacher_read" and ev.get("proved")
     ]
+    unchanged_text = bool(teachers) and all(ev.get("unchanged") for ev in teachers)
     fingerprints = {ev.get("page_fingerprint") for ev in teachers}
     timestamps = {
         key: value for ev in teachers if isinstance(ev.get("step_timestamps"), dict)
@@ -3060,13 +3014,9 @@ def _bind_receipts(
     for step, ev in zip(steps, evaluations, strict=True):
         sid = step["id"]
         pkind = step["proof"]["kind"]
-        applies = step.get("applies_to")
-        if pkind == "owner_read" and isinstance(applies, dict) and isinstance(applies.get("lessons"), list):
-            match = re.fullmatch(r"lesson-(\d+)", slug)
-            question_requires_owner = applies.get("when_open_question") is True and has_question
-            if match and int(match[1]) not in applies["lessons"] and not question_requires_owner:
-                skipped[sid] = step["needs"]
-                continue
+        if pkind == "owner_read" and not page_state.needs_owner(step, slug, has_question):
+            skipped[sid] = step["needs"]
+            continue
         needs = [dep for name in step["needs"] for dep in skipped.get(name, [name])]
         if pkind == "live_check":
             needs = list(dict.fromkeys(dep for name in needs for dep in editions.get(name, [name])))
@@ -3089,7 +3039,7 @@ def _bind_receipts(
         if pkind in {"owner_read", "live_check", "github_verdict"}:
             moment = _parse_utc_ts(ev.get("when"))
         else:
-            when = ev.get("recorded_at")
+            when = None if sid in {"teacher_repairs", "teacher_reread"} else ev.get("recorded_at")
             if sid not in sounds and sid in timestamps:
                 when = timestamps[sid]
             moment = _receipt_time(when)
@@ -3118,7 +3068,8 @@ def _bind_receipts(
         if moment is not None and any(
             (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
             and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
-            for n in [*(before[sid] if pkind == "teacher_read" else needs), *(dep for name in needs for dep in approval_needs.get(name, ()))]
+            for n in [*page_state.predecessors(sid, before[sid] if pkind == "teacher_read" else needs, unchanged_text),
+                      *(dep for name in needs for dep in approval_needs.get(name, ()))]
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
                       explanation="The check did not follow its required earlier step.")
@@ -3821,29 +3772,28 @@ def _evaluate_places(
 
 
 def _page_versions(root: Path, page: str) -> dict[str, Any] | None:
-    """Only project the public fields of a complete index for this page."""
     path = _resolve_under(root, f"site/page-versions/{page}/index.json")
-    data = _read_json_file(path) if path and path.is_file() else None
-    if (not isinstance(data, dict) or data.get("schema") != "page-versions.v1"
-            or data.get("page") != page or not isinstance(data.get("kept"), list)):
+    try:
+        raw = _read_regular_bytes(path) if path else None
+        proposal = _PROPOSAL.get()
+        if proposal is None:
+            return page_state.local_versions(root, page, raw, timeout=_GIT_TIMEOUT_S, max_depth=_MAX_JSON_DEPTH)
+
+        def proposed_digest() -> str:
+            paths = set(page_state.local_inputs(root, page, timeout=_GIT_TIMEOUT_S))
+            folders = tuple(d + "/" for d in page_state.directories(page))
+            paths.update(name for name in proposal.commits if name.startswith(folders))
+            paths.difference_update(proposal.removed)
+
+            def read(name: str) -> bytes | None:
+                source = _resolve_under(root, name)
+                return source.read_bytes() if source else None
+
+            return page_state.fingerprint(page, paths, read)
+
+        return page_state.versions(page, raw, proposed_digest, max_depth=_MAX_JSON_DEPTH)
+    except (OSError, RuntimeError, page_state.Invalid, subprocess.SubprocessError):
         return None
-    entries = []
-    for index, row in enumerate([data.get("selected"), *data["kept"]]):
-        if not isinstance(row, dict):
-            return None
-        version, date, change, digest = (row.get(k) for k in ("version", "date", "change", "sha256"))
-        if (not isinstance(version, str) or not re.fullmatch(r"0\.9|[1-9][0-9]*\.(?:0|[1-9][0-9]*)", version)
-                or not isinstance(date, str) or not _ISO_DATE_RE.fullmatch(date) or not _parse_utc_ts(date)
-                or not isinstance(change, str) or not change.strip() or _has_control_or_bidi(change)
-                or not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest)):
-            return None
-        entry = {"version": version, "date": date, "change": change, "sha256": digest}
-        if index:
-            if row.get("state") not in ("waiting", "former"):
-                return None
-            entry["state"] = row["state"]
-        entries.append(entry)
-    return {"selected": entries[0], "kept": entries[1:]}
 
 
 def _clean_head(root: Path) -> str | None:
@@ -3872,17 +3822,6 @@ def _publication(record: Mapping[str, Any], head: str | None) -> dict[str, Any]:
         except ValueError:
             pass
     return {"steps": {}, "verdict": "unknown"}
-
-
-def _release(versions: dict[str, Any] | None, checked: Mapping[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
-    """An edition number is not evidence that the publisher accepted this revision."""
-    missing = [step["id"] for step in steps if step["status"] != "done"]
-    missing.extend(sid for sid, state in checked["steps"].items() if state != "proved" and sid not in missing)
-    return {
-        "verdict": checked["verdict"], "missing": missing,
-        "ready": bool(steps and not missing and checked["verdict"] == "proved"
-                      and versions and versions["selected"]["version"] != "0.9"),
-    }
 
 
 def _add_observations(pages: dict[str, dict[str, Any]], kinds: list[dict[str, Any]], *,
@@ -4070,7 +4009,12 @@ def page_paths(root: Path, kind: str, slug: str) -> tuple[set[str], set[str]] | 
     """The files and folders that belong to one page alone, or None for a kind without a workflow."""
     for workflow in load_workflows(root)[0]:
         if workflow["kind"] == kind:
-            return _collect_page_paths_and_dirs(workflow, kind=kind, slug=slug)
+            exact, folders = _collect_page_paths_and_dirs(workflow, kind=kind, slug=slug)
+            page = _public_page(workflow, slug)
+            if page_state.VERSIONED.fullmatch(page):
+                exact.add(f"site/page-versions/{page}/index.json")
+                folders.update(folder + "/" for folder in page_state.directories(page))
+            return exact, folders
     return None
 
 
@@ -4486,11 +4430,14 @@ def collect_page_life_snapshot(
                     ev = {"proved": False, "reason": "missing_live_receipt", "explanation": "No post-publication receipt."}
                 elif pkind == "file":
                     ev = _evaluate_file_proof(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
+                    if ev.get("proved") and versions is None and str(proof_cfg.get("path")).startswith("site/page-versions/"):
+                        ev.update(proved=False, has_record=True, reason="invalid_version",
+                                  explanation="The edition index is invalid or does not match the page inputs.")
                 elif pkind == "json_field":
                     ev = _evaluate_json_field_proof(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
                 elif pkind == "source_check":
                     ev = _evaluate_source_check(
-                        root, proof_cfg, kind=kind, slug=slug, published_at=published_at, file_commits=file_commits,
+                        root, public_key, proof_cfg, kind=kind, slug=slug, published_at=published_at, file_commits=file_commits,
                     )
                 elif pkind == "language_check":
                     ev = _evaluate_language_check(
@@ -4517,6 +4464,7 @@ def collect_page_life_snapshot(
                     if ev.get("recordings"):
                         recordings = ev["recordings"]
                 elif pkind == "github_verdict":
+                    linked = _linked_approval(step["id"], raw_evals)
                     ev = _evaluate_github_verdict(
                         proof_cfg,
                         repo_root=root,
@@ -4529,8 +4477,10 @@ def collect_page_life_snapshot(
                         verdicts_by_pr={},
                         verdicts_by_page={page_key: page_verdicts},
                         file_commits=file_commits,
-                        linked=_linked_approval(step["id"], raw_evals),
+                        linked=linked,
                     )
+                    if linked and checked["steps"].get(step["id"]) == "proved":
+                        ev.update(when=linked[1], linked=True)
                 else:
                     ev = {"proved": False, "unknown": True, "reason": f"unsupported_proof_kind:{_safe_text(pkind)}"}
 
@@ -4564,7 +4514,11 @@ def collect_page_life_snapshot(
                             "reason": "git_unavailable",
                             "explanation": "Cannot confirm whether the page file changed after this check because git history is unavailable.",
                         }
-                    elif page_commit is not None and _page_changed_after_proof(page_commit, proof_commit):
+                    elif (page_commit is not None and _page_changed_after_proof(page_commit, proof_commit)
+                          and not (pkind == "language_check" and page_rel and proof_commit
+                                   and page_state.unchanged_words(
+                                       root, page_rel, proof_commit["sha"], _resolve_under(root, page_rel),
+                                       timeout=_GIT_TIMEOUT_S, max_depth=_MAX_JSON_DEPTH))):
                         ev = {
                             **ev,
                             "proved": False,
@@ -4572,6 +4526,7 @@ def collect_page_life_snapshot(
                             "reason": "outdated",
                             "explanation": "Outdated: the page file changed after this check was recorded.",
                         }
+                page_state.combine(step, ev, checked, candidate=bool(versions and versions["selected"]["version"] != "0.9"))
                 raw_evals.append(ev)
 
             if any(s["proof"]["kind"] in _RECEIPT_KINDS for s in steps):
@@ -4618,10 +4573,6 @@ def collect_page_life_snapshot(
             for idx, (step, ev) in enumerate(zip(steps, raw_evals, strict=True)):
                 sid = step["id"]
                 gate = checked["steps"].get(sid)
-                if gate is not None:
-                    ev.update(proved=gate == "proved", has_record=True, unknown=gate == "unknown",
-                              reason=None if gate == "proved" else f"publication_{gate}",
-                              explanation=f"Publication check: {gate}.")
                 proved = bool(ev.get("proved"))
                 has_record = bool(ev.get("has_record", False))
                 # Compare historical evidence against the steps in force at publication.
@@ -4710,11 +4661,7 @@ def collect_page_life_snapshot(
 
                 explanation: str | None = ev.get("explanation") if isinstance(ev.get("explanation"), str) else None
                 reason: str | None
-                if gate == "proved":
-                    status = "done"
-                    reason = None
-                    done_count += 1
-                elif gate == "missing":
+                if gate == "missing":
                     status = "does not count"
                     reason = "publication_missing"
                     invalid_steps.append(sid)
@@ -5098,7 +5045,7 @@ def collect_page_life_snapshot(
                 "published": published,
                 "published_at": published_at if announcement and places["public_site"]["public"] else None,
                 "versions": versions,
-                "release": _release(versions, checked, evaluated_steps),
+                "release": page_state.release(versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],
                 "workflow_sha256": wf_sha256,
                 "workflow_version": wf_version or wf_sha256[:12],

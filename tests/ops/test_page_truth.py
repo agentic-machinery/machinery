@@ -4,17 +4,13 @@ Runs every good case (all 57 public lives, history lessons and new A1 lesson plu
 synthetic 0.9/1.0/1.1/2.0/rollback cases) and every broken case (62 named faults across
 all 14 AC-02 categories) against all three parts:
 
-1. Versions (`lu_machinery.api.page_life._page_versions` / `_release`, plus
+1. Versions (`lu_machinery.api.page_life._page_versions` / `page_state.release`, plus
    `scripts/review/page_versions.py` in the lesson repository when present)
 2. Page history (`lu_machinery.api.page_life.collect_page_life_snapshot`,
    `lu_machinery.api.page_history`)
 3. Check before publication (`lu_machinery.ops.page_proof.prove` / `publication`)
 
-Every case that passes today is enforced strictly on every PR touching these parts.
-Cases answered wrongly today are pinned with `pytest.mark.xfail(strict=True, raises=AssertionError)`
-and checked against expected failure markers so any unexpected regression on a passing part
-raises `RuntimeError` immediately while any full fix triggers `XPASS`. Running with
-`--runxfail` runs all cases strictly for nightly verification.
+Every case is enforced directly. The product checks also run when its checkout is available.
 """
 
 from __future__ import annotations
@@ -58,190 +54,6 @@ REQUIRED_FAULT_CATEGORIES = frozenset({
     "two_faults_at_once",
     "switch_back_never_public",
 })
-
-# Defects present today in lu_machinery (page_life / page_history / page_proof / _page_versions),
-# reported to claude-cto per AC-04 (#14750). Each maps case_id -> (reason, expected_error_substrings).
-# Pinned with strict=True and raises=AssertionError; any unexpected error outside expected_error_substrings
-# raises RuntimeError so regressions on currently-passing parts fail CI immediately.
-KNOWN_MACHINERY_FAILURES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "public-bio-hryhorii-skovoroda": (
-        "#14750: page_life marks language_check does-not-count on non-word citation edit (commit-date only)",
-        ("step language_check expected done, got 'does not count'",),
-    ),
-    "public-hist-dignity-2014": (
-        "#14750: page_life marks language_check does-not-count on non-word citation edit (commit-date only)",
-        ("step language_check expected done, got 'does not count'",),
-    ),
-    "public-hist-granite-1990": (
-        "#14750: page_life marks language_check does-not-count on non-word citation edit (commit-date only)",
-        ("step language_check expected done, got 'does not count'",),
-    ),
-    "good-a1-release-1-0": (
-        "#14750: page_life._release blocks 1.0 on optional post-publish live_check (required_for_publish=false)",
-        ("page_life release.ready=False, expected True",),
-    ),
-    "good-bio-release-1-0": (
-        "#14750: page_life._release blocks 1.0 on optional post-publish live_check (required_for_publish=false)",
-        ("page_life release.ready=False, expected True",),
-    ),
-    "good-hist-release-1-0": (
-        "#14750: page_life._release blocks 1.0 on optional post-publish live_check (required_for_publish=false)",
-        ("page_life release.ready=False, expected True",),
-    ),
-    "good-bio-correction-1-1": (
-        "#14750: page_life._release blocks 1.1 on optional post-publish live_check (required_for_publish=false)",
-        ("page_life release.ready=False, expected True",),
-    ),
-    "good-hist-new-text-2-0": (
-        "#14750: page_life._release blocks 2.0 on optional post-publish live_check (required_for_publish=false)",
-        ("page_life release.ready=False, expected True",),
-    ),
-    "good-bio-rollback-to-formerly-public-1-0": (
-        "#14750: page_life._release blocks 1.0 rollback on optional post-publish live_check (required_for_publish=false)",
-        ("page_life release.ready=False, expected True",),
-    ),
-    "broken-10-other-page-source-check": (
-        "#14750: page_life._evaluate_source_check does not verify data['page'] matches page",
-        ("disagreement — page_proof refused source_check",),
-    ),
-    "broken-13-other-page-owner-read": (
-        "#14750: page_proof.owner_read does not check rec['page'] and overrides page_life into release.ready",
-        (
-            "page_proof accepted a broken page (expected refusal at owner_read)",
-            "page_life marked a broken page release-ready",
-            "disagreement — page_life rejected owner_read",
-        ),
-    ),
-    "broken-14-other-page-task-run": (
-        "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking task page before publication verdict",
-        ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
-    ),
-    "broken-15-text-changed-after-teacher-read": (
-        "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking response fingerprint before publication verdict",
-        ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
-    ),
-    "broken-18-text-changed-after-sound-check": (
-        "#14750: page_life._evaluate_a1_receipt does not verify sound_sha256 against sound bytes",
-        ("disagreement — page_proof refused sound",),
-    ),
-    "broken-22-invented-reviewer-two-same-family-source-checkers": (
-        "#14750: page_life._evaluate_source_check counts model names, not unique companies",
-        ("disagreement — page_proof refused source_check",),
-    ),
-    "broken-23-invented-reviewer-agent-as-owner": (
-        "#14750: page_proof.owner_read ignores approved_by and overrides page_life reject_agents",
-        (
-            "page_proof accepted a broken page (expected refusal at owner_read)",
-            "page_life marked a broken page release-ready",
-            "disagreement — page_life rejected owner_read",
-        ),
-    ),
-    "broken-24-invented-reviewer-unknown-model": (
-        "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking reviewer model against task runs",
-        ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
-    ),
-    "broken-25-impossible-time-start-after-end": (
-        "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking task start/finish ordering",
-        ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
-    ),
-    "broken-29-impossible-time-claimed-outside-run-window": (
-        "#14750: page_life._evaluate_teacher_read marks teacher_read done without checking recorded_at against task window",
-        ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
-    ),
-    "broken-32-zero-sentences-empty-teacher-response": (
-        "#14750: page_life._evaluate_teacher_read marks teacher_read done on empty response string before publication verdict",
-        ("disagreement — page_proof refused teacher_read (missing) but page_life marked it 'done' before publication override",),
-    ),
-    "broken-41-hidden-brought-back-old-source-check": (
-        "#14750: page_life marks unproved source-check done before publication verdict runs",
-        ("disagreement — page_proof refused source_check",),
-    ),
-    "broken-46-damaged-source-check-malformed-faults": (
-        "#14750: page_proof.source_check ignores malformed faults and overrides page_life",
-        (
-            "page_proof accepted a broken page (expected refusal at source_check)",
-            "page_life marked a broken page release-ready",
-            "disagreement — page_life rejected source_check",
-        ),
-    ),
-    "broken-48-unknown-field-version-index": (
-        "#14750: page_life._page_versions accepts unknown top-level index fields",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-    "broken-49-unknown-field-version-entry": (
-        "#14750: page_life._page_versions accepts unknown edition fields",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-    "broken-50-unknown-field-owner-read": (
-        "#14750: page_proof.owner_read accepts unknown fields and overrides page_life",
-        (
-            "page_proof accepted a broken page (expected refusal at owner_read)",
-            "page_life marked a broken page release-ready",
-            "disagreement — page_life rejected owner_read",
-        ),
-    ),
-    "broken-51-future-record-version-date": (
-        "#14750: page_life._page_versions accepts future version dates",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-    "broken-52-future-record-teacher-read": (
-        "#14750: page_proof.readings accepts future timestamps and overrides page_life",
-        (
-            "page_proof accepted a broken page (expected refusal at teacher_read)",
-            "page_life marked a broken page release-ready",
-        ),
-    ),
-    "broken-53-future-record-source-check": (
-        "#14750: page_life._evaluate_source_check accepts future source-check dates before publication verdict",
-        ("disagreement — page_proof refused source_check",),
-    ),
-    "broken-56-two-faults-future-date-and-unknown-field": (
-        "#14750: page_life._page_versions accepts future date + unknown field",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-    "broken-57-switch-back-never-public-waiting-unread": (
-        "#14750: page_life._page_versions accepts selecting an unread waiting edition",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-    "broken-60-open-source-check-fault": (
-        "#14750: page_proof.source_check accepts unsettled open faults and overrides page_life",
-        (
-            "page_proof accepted a broken page (expected refusal at source_check)",
-            "page_life marked a broken page release-ready",
-            "disagreement — page_life rejected source_check",
-        ),
-    ),
-    "broken-61-stale-version-digest-after-page-edit": (
-        "#14750: page_life._page_versions does not recompute page input sha256",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-    "broken-62-duplicate-field-version-index": (
-        "#14750: page_life._page_versions accepts duplicate JSON keys",
-        (
-            "versions accepted a broken page-versions.v1 index",
-            "page_life accepted a broken page-versions.v1 index",
-        ),
-    ),
-}
-
 
 _OLD_FP = "a" * 64
 _NEW_FP = "b" * 64
@@ -1520,41 +1332,6 @@ def _materialize_all_public_pages(tmp_path: Path, cases: list[dict[str, Any]]) -
     return ctx, repo, batch_state, head_sha
 
 
-def _param(case: dict[str, Any], known: dict[str, Any]) -> Any:
-    cid = case["id"]
-    if cid in known:
-        entry = known[cid]
-        reason = entry[0] if isinstance(entry, tuple) else entry
-        return pytest.param(
-            case,
-            id=cid,
-            marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason),
-        )
-    return pytest.param(case, id=cid)
-
-
-def _assert_truth_errors(
-    case_id: str,
-    wrong: list[str],
-    known: dict[str, tuple[str, tuple[str, ...]]],
-) -> None:
-    if not wrong:
-        return
-    if case_id in known:
-        expected_markers = known[case_id][1]
-        unexpected = [err for err in wrong if not any(marker in err for marker in expected_markers)]
-        if unexpected:
-            raise RuntimeError(
-                f"{case_id}: unexpected regression outside known failure(s): " + "; ".join(unexpected)
-            )
-        stale = [marker for marker in expected_markers if not any(marker in err for err in wrong)]
-        if stale:
-            raise RuntimeError(
-                f"{case_id}: stale known-failure marker(s) matched no actual error: " + "; ".join(stale)
-            )
-    assert not wrong, "\n".join(wrong)
-
-
 @pytest.fixture(scope="module")
 def public57_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     root_tmp = tmp_path_factory.mktemp("public57")
@@ -1575,7 +1352,7 @@ def test_truth_fixture_inventory_covers_all_57_public_pages_and_all_14_fault_cat
     assert categories >= REQUIRED_FAULT_CATEGORIES, f"Missing categories: {REQUIRED_FAULT_CATEGORIES - categories}"
 
 
-@pytest.mark.parametrize("case", [_param(c, KNOWN_MACHINERY_FAILURES) for c in _PUBLIC_DATA["cases"]])
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _PUBLIC_DATA["cases"]])
 def test_public_57_page_truth(
     case: dict[str, Any],
     public57_bundle: dict[str, Any],
@@ -1614,10 +1391,10 @@ def test_public_57_page_truth(
         if step_statuses.get(sid) == "done":
             wrong.append(f"{case['id']}: step {sid} expected not-done (missing for 1.0), got 'done'")
 
-    _assert_truth_errors(case["id"], wrong, KNOWN_MACHINERY_FAILURES)
+    assert not wrong, "\n".join(wrong)
 
 
-@pytest.mark.parametrize("case", [_param(c, KNOWN_MACHINERY_FAILURES) for c in _GOOD_DATA["cases"]])
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _GOOD_DATA["cases"]])
 def test_good_synthetic_page_truth(
     case: dict[str, Any],
     tmp_path: Path,
@@ -1627,10 +1404,10 @@ def test_good_synthetic_page_truth(
     env = _make_base_env(tmp_path, case["id"], case["base"], case.get("overrides"))
     res = _evaluate_env(env, monkeypatch, record_pub=True)
     wrong = _check_machinery_case(case["id"], case["expected"], res, is_broken=False)
-    _assert_truth_errors(case["id"], wrong, KNOWN_MACHINERY_FAILURES)
+    assert not wrong, "\n".join(wrong)
 
 
-@pytest.mark.parametrize("case", [_param(c, KNOWN_MACHINERY_FAILURES) for c in _BROKEN_DATA["cases"]])
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _BROKEN_DATA["cases"]])
 def test_broken_page_truth(
     case: dict[str, Any],
     tmp_path: Path,
@@ -1641,7 +1418,7 @@ def test_broken_page_truth(
     _apply_mutation(env, case["mutation"])
     res = _evaluate_env(env, monkeypatch, record_pub=True)
     wrong = _check_machinery_case(case["id"], case["expected"], res, is_broken=True)
-    _assert_truth_errors(case["id"], wrong, KNOWN_MACHINERY_FAILURES)
+    assert not wrong, "\n".join(wrong)
 
 
 @pytest.mark.parametrize("case", [pytest.param(c, id=c["id"]) for c in _GOOD_DATA["cases"]])
