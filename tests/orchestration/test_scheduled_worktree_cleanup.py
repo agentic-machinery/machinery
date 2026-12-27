@@ -2570,6 +2570,9 @@ def test_scheduled_cleanup_reports_live_task_overrun_on_either_host_and_preserve
     tid, nonce = f"runaway-{host_kind}", "b" * 32
     scratch_id = scratch.create(tid)
     (payload := scratch_base / tid / "dump.bin").write_bytes(b"x" * 40960)
+    for name, size in (("big\n\x1b" + "x" * 100, 80000), ("middle", 40000), ("small", 20000), ("tiny", 1000)):
+        (folder := payload.parent / name / "nested").mkdir(parents=True)
+        (folder / "data").write_bytes(b"private-data" * size)
     if host_kind == "main":
         for d in (tasks / "logs", tasks / f"{tid}.artifacts"):
             d.mkdir(parents=True)
@@ -2584,13 +2587,22 @@ def test_scheduled_cleanup_reports_live_task_overrun_on_either_host_and_preserve
         p.write_bytes(data)
     rec_file.write_text(json.dumps(rec))
     argv = ["--repo-root", str(tmp_path), "--apply", "--receipt-dir", str(tmp_path / "receipts"), "--alert-state-dir", str(tmp_path / "alerts")]
+    preview = ["--task-storage-only", "--alert-state-dir", str(tmp_path / "alerts")]
+    assert cleanup.main(preview) == 0 and json.loads(capsys.readouterr().out)["would_notify"] == [tid]
+    assert not sent and not (tmp_path / "alerts").exists()
     assert cleanup.main(argv) == 0
     pub = json.loads(capsys.readouterr().out)
     assert pub["task_storage"] == {"limit_bytes": 32768, "running_tasks": 1, "overruns": 1, "incomplete": 0, "complete": True, "alert_errors": 0} and str(tmp_path) not in json.dumps(pub)
-    assert len(sent) == 1 and sent[0][2] == ("turn-hygiene2",) and tid in sent[0][0] and "largest: scratch" in sent[0][0] and str(tmp_path) not in sent[0][0]
-    assert cleanup.main(argv) == 0 and len(sent) == 1 and payload.read_bytes() == b"x" * 40960 and art_file.read_bytes() == b"a" * 8192 and log_file.read_bytes() == b"live-stdout\n"
+    assert len(sent) == 2 and sent[0][2] == ("turn-hygiene2",) and tid in sent[0][0] and "largest: scratch" in sent[0][0] and str(tmp_path) not in sent[0][0]
+    assert sent[1][2] == (tid,)
+    message = sent[1][0]
+    assert message.index("big") < message.index("middle") < message.index("small")
+    assert all(part not in message for part in ("tiny", "private-data", str(tmp_path), "\x1b", "x" * 65))
+    assert all(part in message for part in ("32768", "finished copies", "hard links", "changed files"))
+    assert cleanup.main(preview) == 0 and json.loads(capsys.readouterr().out)["would_notify"] == []
+    assert cleanup.main(argv) == 0 and len(sent) == 2 and payload.read_bytes() == b"x" * 40960 and art_file.read_bytes() == b"a" * 8192 and log_file.read_bytes() == b"live-stdout\n"
     assert cleanup.task_storage_alert_report(tmp_path / "alerts", {"errors": ["task_storage_unavailable:OSError"], "overruns": [], "incomplete_tasks": []}, publish_to=lambda m, k, r: sent.append((m, k, r)))["reported"] == 0
-    assert cleanup.main(argv) == 0 and len(sent) == 1
+    assert cleanup.main(argv) == 0 and len(sent) == 2
     capsys.readouterr()
     rec_file.write_text(json.dumps({**rec, "status": "done", "task_scratch": scratch_id}))
     scratch.settle(settled := {**rec, "status": "done", "task_scratch": scratch_id}, lambda: True)

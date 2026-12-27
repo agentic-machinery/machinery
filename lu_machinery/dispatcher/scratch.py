@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -406,15 +407,16 @@ class _StorageCensus:
         self._links: dict[tuple[int, int], list[Any]] = {}
         self._dirs: set[tuple[int, int]] = set()
         self._entries: set[tuple[int, int, str]] = set()
+        self.folders: Counter[str] = Counter()
 
     def note(self, cat: str, reason: str) -> None:
         if (tag := f"{cat}:{reason}") not in self.incomplete:
             self.incomplete.append(tag)
 
-    def _add(self, parent: tuple[int, int], name: str, info: os.stat_result, cat: str) -> None:
+    def _add(self, parent: tuple[int, int], name: str, info: os.stat_result, cat: str, folder: str) -> None:
         if (ek := (*parent, name)) not in self._entries:
             self._entries.add(ek)
-            row = self._links.setdefault((info.st_dev, info.st_ino), [info.st_blocks * 512, info.st_nlink, 0, stat.S_ISDIR(info.st_mode), cat])
+            row = self._links.setdefault((info.st_dev, info.st_ino), [info.st_blocks * 512, info.st_nlink, 0, stat.S_ISDIR(info.st_mode), cat, folder])
             row[1], row[2] = max(row[1], info.st_nlink), row[2] + 1
 
     def measure(self, path: Path, cat: str, *, expect_dir: bool) -> None:
@@ -422,31 +424,31 @@ class _StorageCensus:
             pfd = os.open(path.parent, _DIR_FLAGS)
         except OSError as exc:
             return None if isinstance(exc, FileNotFoundError) else self.note(cat, "unreadable")
-        stack: list[Any] = [(pfd, (0, 0), None, None, None, [path.name], expect_dir)]
+        stack: list[Any] = [(pfd, (0, 0), None, None, None, [path.name], expect_dir, "")]
         try:
-            stack[0] = (pfd, ((ps := os.fstat(pfd)).st_dev, ps.st_ino), None, None, None, [path.name], expect_dir)
+            stack[0] = (pfd, ((ps := os.fstat(pfd)).st_dev, ps.st_ino), None, None, None, [path.name], expect_dir, "")
             while stack:
-                fd, parent, dev, mnt, cur, pending, exp = stack[-1]
-                os.close(stack.pop()[0]) if not pending else self._visit(stack, fd, parent, pending.pop(), cat, expect_dir=exp, dev=dev, mnt=mnt, cur=cur)
+                fd, parent, dev, mnt, cur, pending, exp, folder = stack[-1]
+                os.close(stack.pop()[0]) if not pending else self._visit(stack, fd, parent, pending.pop(), cat, expect_dir=exp, dev=dev, mnt=mnt, cur=cur, folder=folder)
         except OSError:
             self.note(cat, "unreadable")
         finally:
             while stack:
                 os.close(stack.pop()[0])
 
-    def _visit(self, stack: list[Any], pfd: int, parent: tuple[int, int], name: str, cat: str, *, expect_dir: bool | None, dev: int | None, mnt: int | None, cur: Path | None) -> None:
+    def _visit(self, stack: list[Any], pfd: int, parent: tuple[int, int], name: str, cat: str, *, expect_dir: bool | None, dev: int | None, mnt: int | None, cur: Path | None, folder: str) -> None:
         try:
             info = os.stat(name, dir_fd=pfd, follow_symlinks=False)
         except OSError as exc:
             return None if isinstance(exc, FileNotFoundError) else self.note(cat, "unreadable" if expect_dir is not None else "stat_error")
         if stat.S_ISLNK(info.st_mode):
-            return self.note(cat, "symlink_skipped") if expect_dir is not None else self._add(parent, name, info, cat)
+            return self.note(cat, "symlink_skipped") if expect_dir is not None else self._add(parent, name, info, cat, folder)
         if expect_dir is False or not stat.S_ISDIR(info.st_mode):
             if expect_dir is True:
                 return self.note(cat, "non_directory_skipped")
             if expect_dir is False and (info.st_uid != self.uid or not stat.S_ISREG(info.st_mode)):
                 return self.note(cat, "foreign_owner" if info.st_uid != self.uid else "non_regular_skipped")
-            return self._add(parent, name, info, cat)
+            return self._add(parent, name, info, cat, folder)
         if info.st_uid != self.uid or self.mounts is None or (dev is not None and info.st_dev != dev) or (cur is not None and str(cur / name) in self.mounts):
             return self.note(cat, "foreign_owner" if info.st_uid != self.uid else "mount_info_unavailable" if self.mounts is None else "mount_boundary_skipped")
         try:
@@ -459,12 +461,14 @@ class _StorageCensus:
                 self.note(cat, "changed_during_measure" if (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino) or held.st_uid != self.uid else "mount_info_unavailable" if hm is None else "mount_boundary_skipped")
             elif (dk := (held.st_dev, held.st_ino)) not in self._dirs:
                 self._dirs.add(dk)
-                self._add(parent, name, held, cat)
+                if len(stack) == 2:
+                    folder = name
+                self._add(parent, name, held, cat, folder)
                 sub: Path | None = None
                 with contextlib.suppress(OSError):
                     sub = Path(os.readlink(f"/proc/self/fd/{fd}"))
                 with os.scandir(fd) as it:
-                    stack.append((fd, dk, held.st_dev, hm, sub, [e.name for e in it], None))
+                    stack.append((fd, dk, held.st_dev, hm, sub, [e.name for e in it], None, folder))
                     return
         except OSError:
             self.note(cat, "unreadable")
@@ -472,9 +476,13 @@ class _StorageCensus:
 
     def totals(self) -> dict[str, int]:
         by_cat, shared = dict.fromkeys(_STORAGE_CATEGORIES, 0), 0
-        for alloc, links, seen, is_dir, cat in self._links.values():
-            by_cat[cat] += alloc if (is_dir or seen >= links) else 0
-            shared += 0 if (is_dir or seen >= links) else alloc
+        for alloc, links, seen, is_dir, cat, folder in self._links.values():
+            if is_dir or seen >= links:
+                by_cat[cat] += alloc
+                if folder:
+                    self.folders[folder] += alloc
+            else:
+                shared += alloc
         return {**{f"{c}_bytes": by_cat[c] for c in _STORAGE_CATEGORIES}, "total_bytes": sum(by_cat.values()), "shared_bytes": shared}
 
 
@@ -509,7 +517,9 @@ def _measure_task(rec: dict[str, Any], sdir: Path, odir: Path | None, src: str, 
         for p in paths:
             census.measure(p, cat, expect_dir=False)
     totals = census.totals()
+    folders = ["".join(c if c.isprintable() else "?" for c in name[:64]) for name, _ in census.folders.most_common(3)]
     return {"task_id": tid, "run_nonce": nonce, "source": src, "status": str(rec.get("status") or ""), **totals, "limit_bytes": limit,
+            "folders": folders,
             "over_limit": totals["total_bytes"] > limit, "complete": not census.incomplete, "incomplete": sorted(census.incomplete),
             "largest_category": max(_STORAGE_CATEGORIES, key=lambda c: totals[f"{c}_bytes"]) if totals["total_bytes"] > 0 else "none"}
 

@@ -2456,6 +2456,7 @@ Related:
         help="Run only bounded foreground GC, without other hygiene. Default: hourly hygiene without GC.",
     )
     parser.add_argument("--apply", action="store_true", help="Apply safe cleanup candidates. Default: dry-run.")
+    parser.add_argument("--task-storage-only", action="store_true", help="Preview task inbox notices without cleanup or publication.")
     parser.add_argument(
         "--receipt-dir",
         type=Path,
@@ -2598,6 +2599,7 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
 
 
 TASK_STORAGE_ALERT_STATE_NAME = "task-storage-overrun-alert.json"
+TASK_INBOX_STATE_NAME = "task-storage-inbox.json"
 
 
 def task_storage_report(*, tasks_root: Path | None = None, hands_root: Path | None = None, limit_bytes: int | None = None) -> dict[str, Any]:
@@ -2625,24 +2627,101 @@ def _task_storage_alert_message(report: dict[str, Any], overruns: list[dict[str,
     return "\n".join(lines) + "\n"
 
 
+def _storage_key(row: dict[str, Any]) -> str:
+    return f"{row['task_id']}:{row.get('run_nonce') or ''}"
+
+
+def _read_notices(path: Path) -> dict[str, Any]:
+    try:
+        state = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=8)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(state, dict) or any(
+        not isinstance(v, dict) or not isinstance(v.get("total_bytes"), int)
+        or disk_watermark_alert._parse_utc(v.get("since_utc")) is None
+        or ("pending" in v and not (isinstance(v["pending"], list) and len(v["pending"]) == 2
+                                    and all(isinstance(s, str) and s for s in v["pending"])))
+        for v in state.values()
+    ):
+        raise ValueError("invalid task inbox state")
+    return state
+
+
+def _due_notices(report: dict[str, Any], notices: dict[str, Any], stamp: str) -> list[dict[str, Any]]:
+    due = []
+    for row in report["overruns"]:
+        last = notices.get(_storage_key(row), {})
+        since = disk_watermark_alert._parse_utc(last.get("since_utc"))
+        if ("pending" in last or since is None or row["total_bytes"] >= 2 * last["total_bytes"]
+                or (datetime.fromisoformat(stamp) - since).total_seconds() >= 3 * 3600):
+            due.append(row)
+    return due
+
+
+def _notify_tasks(path: Path, report: dict[str, Any], stamp: str, send: disk_watermark_alert.RecipientPublisher) -> list[str]:
+    # Freeze each retry independently so one unavailable inbox cannot block the others.
+    with backup_failure_alert.state_lock(path):
+        state = _read_notices(path)
+        keep = {_storage_key(r) for r in report["overruns"] + report.get("incomplete_tasks", [])}
+        notices = {k: dict(v) for k, v in state.items() if report.get("errors") or k in keep}
+        failed = []
+        for row in _due_notices(report, notices, stamp):
+            key, tid = _storage_key(row), row["task_id"]
+            if "pending" not in notices.get(key, {}):
+                size, limit = row["total_bytes"], report["limit_bytes"]
+                folders = json.dumps(row.get("folders", []), ensure_ascii=False)
+                bound = "at least " if row.get("incomplete") else ""
+                message = (f"Task {tid} uses {bound}{size} bytes (limit {limit} bytes). Largest subfolders: {folders}. "
+                           "Delete finished copies. For variants, copy with hard links and write changed files as new files.")
+                notices[key] = {"total_bytes": size, "since_utc": stamp, "pending": [message, f"lu-task-storage:{uuid4().hex}"]}
+                backup_failure_alert.write_state(path, notices)
+            message, token = notices[key]["pending"]
+            try:
+                send(message, token, (tid,))
+            except (backup_failure_alert.AlertError, OSError):
+                failed.append(tid)
+            else:
+                del notices[key]["pending"]
+                notices[key]["since_utc"] = stamp
+        if notices != state:
+            backup_failure_alert.write_state(path, notices) if notices else backup_failure_alert.clear_state(path)
+        return failed
+
+
 def task_storage_alert_report(state_dir: Path, report: dict[str, Any], *, project_root: Path | None = None, owner_resolver: Callable[[], disk_watermark_alert.OwnerRoute] | None = None, publish_to: disk_watermark_alert.RecipientPublisher | None = None, now: str | None = None) -> dict[str, Any]:
-    """Send a change-only actionable Fleet Comms overrun report to the active hygiene owner (#3198 AC-03)."""
-    root, state_path = (project_root or state_root()), state_dir / TASK_STORAGE_ALERT_STATE_NAME
+    root = project_root or state_root()
     send = publish_to or disk_watermark_alert.fleet_comms_publisher(root)
+    stamp = now or backup_failure_alert.utc_now()
+    result = _owner_storage_alert(state_dir, report, root, owner_resolver, send, stamp)
+    try:
+        failed = _notify_tasks(state_dir / TASK_INBOX_STATE_NAME, report, stamp, send)
+    except (OSError, ValueError, RecursionError):
+        failed = [r["task_id"] for r in report["overruns"]]
+        result["detail"] += "; task inbox state unavailable"
+        result["errors"] += 1
+    if failed:
+        result["errors"] += 1
+        result["detail"] += f"; task inbox delivery unverified for {', '.join(failed)}"
+    return result
+
+
+def _owner_storage_alert(state_dir: Path, report: dict[str, Any], root: Path, owner_resolver: Callable[[], disk_watermark_alert.OwnerRoute] | None, send: disk_watermark_alert.RecipientPublisher, stamp: str) -> dict[str, Any]:
+    """Send a change-only actionable Fleet Comms overrun report to the active hygiene owner (#3198 AC-03)."""
+    state_path = state_dir / TASK_STORAGE_ALERT_STATE_NAME
     try:
         with backup_failure_alert.state_lock(state_path):
             disk_watermark_alert._finish_pending(state_path, send)
             raw = backup_failure_alert.read_state(state_path).get("reported")
             reported: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
             overruns = [r for r in report.get("overruns", []) if isinstance(r, dict) and isinstance(r.get("task_id"), str)]
-            key_for = lambda r: f"{r['task_id']}:{r.get('run_nonce') or ''}"  # noqa: E731
+            key_for = _storage_key
             keep_keys = {key_for(r) for r in overruns} | {key_for(r) for r in report.get("incomplete_tasks", []) if isinstance(r, dict) and isinstance(r.get("task_id"), str)}
             kept = dict(reported) if report.get("errors") else {k: v for k, v in reported.items() if k in keep_keys}
             if not (new_overruns := [r for r in overruns if key_for(r) not in kept]):
                 if kept != reported:
                     backup_failure_alert.write_state(state_path, {"reported": kept}) if kept else backup_failure_alert.clear_state(state_path)
                 return {"detail": "no new running task storage overruns", "errors": 0, "reported": 0, "active_overruns": len(overruns), "recipients": []}
-            stamp, owner = now or backup_failure_alert.utc_now(), owner_resolver() if owner_resolver is not None else disk_watermark_alert.resolve_hygiene_owner(root)
+            owner = owner_resolver() if owner_resolver is not None else disk_watermark_alert.resolve_hygiene_owner(root)
             recips = (owner.recipient,)
             next_rep = {**kept, **{key_for(r): {"since_utc": stamp, "total_bytes": r["total_bytes"]} for r in new_overruns}}
             delivered = disk_watermark_alert._publish_transition(state_path, send, _task_storage_alert_message(report, new_overruns, stamp, owner, recips), f"lu-task-storage-overrun:{uuid4().hex}", {"reported": next_rep, "recipients": list(recips)}, recips)
@@ -2665,6 +2744,17 @@ def disk_watermark_alert_report(state_dir: Path) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.task_storage_only:
+        if args.apply or args.git_maintenance:
+            parser.error("--task-storage-only is a read-only preview")
+        report = task_storage_report()
+        try:
+            notices = _read_notices(args.alert_state_dir.expanduser() / TASK_INBOX_STATE_NAME)
+        except (OSError, ValueError, RecursionError):
+            parser.error("task inbox state unavailable")
+        due = _due_notices(report, notices, backup_failure_alert.utc_now())
+        print(json.dumps({"would_notify": [r["task_id"] for r in due], "complete": report["complete"]}))
+        return 0 if report["complete"] else 1
     fleet_missing: list[str] | None = None
     try:
         if args.fleet_repos:
