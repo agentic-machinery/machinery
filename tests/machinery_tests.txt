@@ -771,6 +771,7 @@ tests/dispatcher/test_environment.py
 tests/dispatcher/test_external_repositories.py
 tests/dispatcher/test_gemini_api_relay.py
 tests/dispatcher/test_git_settlement_reads.py
+tests/dispatcher/test_hands_serve_kept_runs.py
 tests/dispatcher/test_hands_ssh.py
 tests/dispatcher/test_installed_dispatch_linked_worktree.py
 tests/dispatcher/test_job_routing.py

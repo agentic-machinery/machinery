@@ -2543,6 +2543,8 @@ def build_public_summary(
         public_payload["session_transcripts"] = receipt["session_transcripts"]
     if "claude_session_scratch" in receipt:
         public_payload["claude_session_scratch"] = receipt["claude_session_scratch"]["summary"]
+    if "kept_runs" in receipt:
+        public_payload["kept_runs"] = receipt["kept_runs"]
     if "task_storage" in receipt:
         ts = receipt["task_storage"]
         public_payload["task_storage"] = {
@@ -2598,6 +2600,37 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
 
 
 TASK_STORAGE_ALERT_STATE_NAME = "task-storage-overrun-alert.json"
+
+
+def kept_runs_report(tasks: Path, *, apply: bool, now: float) -> dict[str, Any]:
+    """Only totals leave the private retry journal. Fleet deduplicates a crash after publish."""
+    from lu_machinery.dispatcher import placement
+
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    count = size = unknown = errors = 0
+    for path in index.root.glob("*/*.kept"):
+        try:
+            with placement.task_state_lock(path):
+                row = placement._read_json(path)
+                count += 1
+                size += row.get("bytes", 0)
+                unknown += int("bytes" not in row)
+                if apply and now - row["since"] > 86400 and not row.get("sent"):
+                    root = state_root()
+                    owner = disk_watermark_alert.resolve_hygiene_owner(root)
+                    if not owner.active_hygiene_owner:
+                        errors += 1
+                        continue
+                    body = (f"Placed run {row['task']} retained over 24 hours, "
+                            f"{row.get('bytes', 'unknown')} bytes, reason {row['reason']}.")
+                    disk_watermark_alert.fleet_comms_publisher(root)(
+                        body, f"lu-kept-run-{row['h']}", (owner.recipient,))
+                    placement._write_json(path, dict(row, sent=True), root=index.durable_root)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError, KeyError, backup_failure_alert.AlertError, MachineryConfigError):
+            errors += 1
+    return {"count": count, "gb": size / 1e9, "unknown_sizes": unknown, "errors": errors}
 
 
 def task_storage_report(*, tasks_root: Path | None = None, hands_root: Path | None = None, limit_bytes: int | None = None) -> dict[str, Any]:
@@ -2707,6 +2740,10 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, MachineryConfigError):
             receipt["session_transcripts"] = {"errors": 1}
         receipt["summary"]["errors"] += receipt["session_transcripts"]["errors"]
+    from lu_machinery.common.task_store_paths import tasks_dir
+
+    receipt["kept_runs"] = kept_runs_report(tasks_dir(), apply=bool(args.apply), now=time.time())
+    receipt["summary"]["errors"] += receipt["kept_runs"]["errors"]
     receipt["task_storage"] = task_storage_report()
     receipt["summary"]["errors"] += len(receipt["task_storage"].get("errors", []))
     if args.apply:
