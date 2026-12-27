@@ -794,18 +794,22 @@ def listed(life):
     return life
 
 
-def test_one_check_may_hold_the_answers_of_several_runs(listed, capsys):
-    """Defect class: finished runs recorded together, or beside another run with as many answers, count as never made."""
-    root, record, _, _, compare, _, prove = listed
+@pytest.mark.parametrize("known", [True, False])
+def test_one_check_may_hold_the_answers_of_several_runs(listed, capsys, known):
+    """Defect class: finished runs recorded together count as never made, or a dropped draft with the same sentences gives the time."""
+    root, record, _, sources, compare, _, prove = listed
+    if not known:
+        sources["checks"][-1]["text"] = "ffffffff"  # The whole text of that day stands in no order and no longer on the page.
     code, out = prove(capsys)
     assert code == 0, out
-    compare("source-dropped", SOL, ["00000005", "00000009"], minute=3)
-    compare("source-draft", SOL, ["00000001", "00000002", "00000009"], minute=20)
-    for at, code in (("10:30:30", 0), ("10:20:30", 1)):
+    compare("source-draft", SOL, ["00000003", "00000004", "00000005", "00000009"], minute=15,
+            faults=[("00000004", "stronger", "The source says some.")])
+    for at, code in (("10:30:30", 0), ("10:15:30", 1)):
         record["step_timestamps"]["source_check"] = f"2026-12-25T{at}Z"
         assert prove(capsys)[0] == code
     (root / "tasks/source-rest.json").unlink()
-    (root / "tasks/source-dropped.json").unlink()
+    if not known:
+        (root / "tasks/source-draft.json").unlink()
     assert "source_check  missing  3 of 4 sentences have no finished comparison: 00000003 00000004 00000005, see check 3" in prove(capsys)[1]
 
 
@@ -844,14 +848,39 @@ def test_forged_answer_between_real_ones_fails_the_check(listed, capsys, forged)
     assert code == 1 and f"{PERSON}  source_check  missing  " in out and "see check 3 of the record" in out
 
 
-def test_whole_reading_that_lists_its_sentences_must_be_of_the_text_it_names(life, capsys):
-    """Defect class: a listed whole reading of one text counts as the reading of another text of the same length."""
-    *_, sources, _, _, prove = life
-    for whole in sources["checks"][:2]:
-        whole["ids"] = "00000001 00000002"
+def test_failed_check_takes_no_run_from_an_older_one(life, capsys):
+    """Defect class: a check that proves nothing uses up a run, so an honest older check beside it counts as never made."""
+    *_, sources, _, check, prove = life
+    check("gpt-6-2-sol", ["00000001", "00000003", "00000006"], 2)
+    sources["checks"][-1].update(ids="00000003 00000006", of=3)
     code, out = prove(capsys)
     assert code == 0, out
-    sources["checks"][1]["text"] = sha("00000001 00000009")[:8]
+
+
+@pytest.mark.parametrize("forged", ["another text", "stopped early", "fault left out"])
+def test_whole_reading_that_lists_its_sentences_is_of_the_whole_text(life, capsys, forged):
+    """Defect class: a part of a reading, or the reading of another text, passes for a whole one. Runs side by side are no reason to refuse."""
+    root, _, _, sources, compare, _, prove = life
+    for whole in sources["checks"][:2]:
+        whole["ids"] = "00000001 00000002"
+    (root / "tasks/source-sol.json").unlink()
+    compare("source-sol-z", SOL, ["00000002"])
+    compare("source-sol-a", SOL, ["00000001"], minute=2)
+    code, out = prove(capsys)
+    assert code == 0, out
+    for part in "az":
+        (root / f"tasks/source-sol-{part}.json").unlink()
+    claim = sources["checks"][1]
+    match forged:
+        case "another text":
+            compare("source-sol", SOL, ["00000001", "00000002"])
+            claim["text"] = sha("00000001 00000009")[:8]
+        case "stopped early":
+            compare("source-sol", SOL, ["00000001", "00000002"], answered=["00000001"])
+            claim.update(ids="00000001", read=1, of=1, text=sha("00000001")[:8])
+        case "fault left out":
+            compare("source-sol", SOL, ["00000001", "00000002"], faults=[("00000002", "wrong", "Another year.")])
+            claim.update(ids="00000001", read=1, of=1, text=sha("00000001")[:8])
     assert "source_check  missing  1 of 2 whole readings have a finished run, see check 2" in prove(capsys)[1]
 
 

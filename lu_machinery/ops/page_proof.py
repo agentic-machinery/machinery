@@ -365,34 +365,34 @@ def source_check(page, rec, claim, runs, needed, public):
         parts = [[i for c in mine[first:last] for i in c.asked] for first in range(len(mine)) for last in range(first + 2, len(mine) + 1)]
         text = next((set(ids) for ids in texts + parts if digest(" ".join(ids).encode())[:8] == check.get("text")), None)
         whole = check in whole_readings(rec)
+        # The site records no answer to a sentence that the text does not have.
+        mine = [c for c in mine if c.answered and (text is None or c.answered <= text)]
         if "ids" in check:
             # The check lists its sentences, so several runs may have answered them. Every answer must stand in one of
-            # these runs as it is recorded: with the same faults, in the same words.
+            # these runs as it is recorded: with the same faults, in the same words. A whole reading leaves out nothing
+            # that its runs were asked, or one good answer of a run that stopped early would pass for the whole text.
             ids, faults = set(check["ids"].split()), {(str(f.get("kind")), str(f.get("why"))) for f in check.get("faults", [])}
-            same = [(c, {i for i in ids & c.answered if c.faults.get(i, set()) <= faults}) for c in mine]
-            if (not ids <= (text or ids)
-                    or (whole and digest(check["ids"].encode())[:8] != check.get("text"))
+            same = [(c, {i for i in ids & c.answered if c.faults.get(i, set()) <= faults})
+                    for c in mine if not whole or ids.issuperset(c.asked)]
+            if ((whole and digest(check["ids"].encode())[:8] != check.get("text"))
                     or faults - {fault for c, given in same for i in given for fault in c.faults.get(i, ())}):
                 same = []
             text = ids
-        else:
-            # The site records no answer to a sentence that the text does not have.
-            mine = [c for c in mine if c.answered and (text is None or c.answered <= text)]
-            if not whole:
-                partial.append((number, [c for c in mine if len(c.answered) == check.get("read")]))
-                continue
+        elif whole:
             same = [(c, c.answered) for c in mine]
+        else:
+            partial.append((number, [c for c in mine if len(c.answered) == check.get("read")]))
+            continue
         left, part = set(text or ()), []
-        # Of two runs that answered as many of them, the one without other sentences is the recorded one.
+        # A run with other sentences as well may be a dropped draft, so it comes last.
         while best := max(((c, given) for c, given in same if given & left),
-                          key=lambda pair: (len(pair[1] & left), -len(pair[0].answered)), default=None):
-            run, given = best
-            part.append(run)
-            left -= given
-            used.append(run)
+                          key=lambda pair: (pair[0].answered <= text, len(pair[1] & left)), default=None):
+            part.append(best[0])
+            left -= best[1]
         if not text or left or len(text) != check["read"]:
             unproved.append(number)
             continue
+        used.extend(part)
         compared |= text
         spans.extend((c.start, c.end) for c in part)
         if not whole:

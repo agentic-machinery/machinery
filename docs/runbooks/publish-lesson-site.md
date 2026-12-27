@@ -43,6 +43,7 @@ remains required where the workflow calls for it.
   `--at <commit>` when the page has changed since. A check that lists its sentences in `ids` may hold the answers of
   several runs, in any order. Every listed sentence must stand in a finished run of the named model with the recorded
   faults, word for word. One answer that stands in no run fails the whole check. Never edit an answer after the run.
+  A whole reading must hold every sentence that its runs were asked.
   An older partial check without `ids` must be one run with that number of sentences, and each run counts for one such
   check. When more runs fit than checks name them, a sentence that is not in all of them needs one repeated reading.
 - **Text of the last publication.** Its recorded sentences and whole readings stay accepted. Only new or changed sentences need a run.
