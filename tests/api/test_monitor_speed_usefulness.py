@@ -133,7 +133,7 @@ assert.doesNotMatch(renderWorkers({tasks: []}), /unfinished|zombie/);
 
 
 def test_account_refresh_uses_same_reading_on_both_pages_after_reset_and_expiry():
-    """Defect class: the brief retains pre-reset figures or Budget substitutes a different cached pool."""
+    """Defect class: a reset reorders accounts, retains old figures or shows a different cached pool on Budget."""
     _node(
         _DOM
         + _machinery_js_prelude()
@@ -175,7 +175,7 @@ const row = (html, pool) => html.split('<tr').find(r => r.includes('data-pool="'
 async function refresh() {
   await brief.refreshBrief();
   const first = accountTable("brief-pace-content");
-  assert.match(first, /Codex a/);
+  assert.match(first, /Codex a[\s\S]*Codex b/);
   document.getElementById("brief-pace-content").innerHTML = "";
   await budget.refreshAll();
   assert.equal(first, accountTable("brief-pace-content"));
@@ -186,7 +186,7 @@ async function refresh() {
   assert.match(row(first, "codex:a"), /27% left[\s\S]*1\.25 pp\/h/);
   assert.match(row(first, "codex:a"), /data-acct-age="70"/);
   assert.match(row(first, "codex:b"), /data-acct-age="860"/);
-  current = pace([reset, peer]);
+  current = pace([peer, reset]);
   const after = row(await refresh(), "codex:a");
   assert.match(after, /less than 1 h measured[\s\S]*100% left[\s\S]*target unknown/);
   assert.doesNotMatch(after, /1\.25 pp\/h|empty 2 h|On plan/i);
@@ -2043,8 +2043,8 @@ assert.equal(fakeAgeEl.textContent, '5 min old');
 """)
 
 
-def test_subscriptions_limits_block_renders_server_order_separate_routing_and_ticks_ages():
-    """Defect class: Subscriptions re-sorts server limits, merges forecast and routing, leaks AGY/codes, or freezes ages."""
+def test_subscriptions_limits_block_renders_name_order_separate_routing_and_ticks_ages():
+    """Defect class: Subscriptions ranks rows by urgency instead of display name, merges forecast and routing, leaks AGY/codes, or freezes ages."""
     _node(_DOM + _machinery_js_prelude()
           + _page_script("subscriptions.html", until="\nconst PANELS = [")
           + r"""
@@ -2089,13 +2089,24 @@ const aiAccounts = {
 const html = renderLimitsBlock(aiAccounts, now);
 assert.doesNotMatch(html, /\bAGY\b/);
 assert.doesNotMatch(html, /weekly_used_up|burn_rate_not_measured/);
-assert.ok(html.indexOf('Gemini account b (Claude/GPT)') < html.indexOf('Codex a'));
+assert.match(limitsHeadline(aiAccounts.limits), /Gemini account b \(Claude\/GPT\).*used up now/);
+const names = [...html.matchAll(/class="limit-name">([^<]+)</g)].map(match => match[1]);
+assert.deepEqual(names, ["Codex a", "Gemini account a (Gemini)", "Gemini account b (Claude/GPT)",
+  "Gemini account b (Gemini)", "Google AI plan a"]);
+// Two limits of the same account must not trade places as one runs out.
+const weekly = aiAccounts.limits.runs_out[1];
+const session = {...weekly, window: "session", kind_label: "5-hour"};
+for (const [urgent, other] of [[weekly, session], [session, weekly]]) {
+  const limits = {runs_out: [urgent], fine: [{...other, category: "fine"}]};
+  const both = renderLimitsBlock({limits}, now);
+  assert.deepEqual([...both.matchAll(/class="limit-kind">([^<]+)</g)].map(m => m[1]), ["5-hour", "Weekly"]);
+}
 assert.match(html, /Used up now/);
 assert.match(html, /Routing: held \(weekly window used up\)/);
 assert.match(html, /at this speed used up on 1 Jan 11:00 UTC, 4 hours too early/);
 assert.match(html, /Routing: admitting work now/);
 assert.match(html, /at this speed 27 % is left over/);
-assert.match(html, /Fine \(1\):<\/strong> Gemini account a \(Gemini\) \(5-hour\)\./);
+assert.match(html, /Gemini account a \(Gemini\)[\s\S]*5-hour[\s\S]*Fine/);
 assert.match(html, /Unknown: burn rate not measured · \$94\.43 USD left · expires 2030-02-01 00:00Z/);
 assert.match(html, /Shared fleet allowances \(global across all projects\)/);
 

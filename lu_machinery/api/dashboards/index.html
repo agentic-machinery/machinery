@@ -473,9 +473,12 @@ function renderBriefBlocked(section, reading = null, now = Date.now()) {
   return staleNote + partialNote + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
 }
 
+const limitAccount = item => String(poolDisplayLabel(item.account || item.pool_id || "Unknown"));
+const limitKind = item => String(item.kind_label || (item.window === "session" ? "5-hour" : item.window === "credit" ? "Credit" : "Weekly"));
+
 function formatLimitLine(item, now) {
-  const acct = escapeHtml(poolDisplayLabel(item.account || item.pool_id || "Unknown"));
-  const kind = escapeHtml(item.kind_label || (item.window === "session" ? "5-hour" : item.window === "credit" ? "Credit" : "Weekly"));
+  const acct = escapeHtml(limitAccount(item));
+  const kind = escapeHtml(limitKind(item));
   if (item.category === "runs_out") {
     const past = !item.exhausted && item.runs_out_at && toDate(item.runs_out_at) <= now;
     const when = item.exhausted ? '<strong class="bad">used up now</strong>'
@@ -508,7 +511,8 @@ function renderBriefLimits(section, reading = null, now = Date.now()) {
       : `<p class="muted">No measured limit running out${unknownCount ? `; ${unknownCount} unknown` : ""}.</p>`;
     return staleNote + body + sectionMetaFooter(section, st);
   }
-  const shown = items.slice(0, MAX_BRIEF_ITEMS);
+  const shown = items.slice(0, MAX_BRIEF_ITEMS).sort((a, b) =>
+    limitAccount(a).localeCompare(limitAccount(b)) || limitKind(a).localeCompare(limitKind(b)));
   const rows = shown.map(item => `<li class="brief-row">${formatLimitLine(item, now)}</li>`).join("");
   const remaining = Math.max(0, total - shown.length);
   const extraBits = [remaining > 0 ? `and ${remaining} more` : "", unknownCount > 0 ? `${unknownCount} unknown` : ""].filter(Boolean);

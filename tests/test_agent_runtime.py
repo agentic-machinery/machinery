@@ -3927,6 +3927,14 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
             return subprocess.CompletedProcess(argv, 0, json.dumps({"number": 77, "milestone": {"number": payload["milestone"]}}), "")
         raise AssertionError(f"unexpected runner argv: {argv!r}")
 
+    def assert_created_with_milestone():
+        # Prefetched closed-PR pages can finish between or after the two writes.
+        writes = [(argv, payload) for argv, payload in sent if argv[:4] != ["gh", "api", "--method", "GET"]]
+        create, patch = writes
+        assert create[0][:3] == ["gh", "pr", "create"]
+        assert patch[0][:5] == ["gh", "api", "--method", "PATCH", "repos/unit/public/issues/77"]
+        assert patch[1] == {"milestone": 13}
+
     # 1. Explicit milestone: scanned, validated pre-create, applied via PATCH /issues/77.
     result = pub.publish(
         "pr-create", repo="unit/public", title="feat: test", body="Body", base="main", head="feat/a",
@@ -3935,9 +3943,7 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
     )
     assert result.returncode == 0
     assert ("milestone", "v0.11.0 - CI and GitHub budget reliability") in scanned
-    assert sent[-2][0][:3] == ["gh", "pr", "create"]
-    assert sent[-1][0][:5] == ["gh", "api", "--method", "PATCH", "repos/unit/public/issues/77"]
-    assert sent[-1][1] == {"milestone": 13}
+    assert_created_with_milestone()
 
     # 2. Inherited milestone from linked closing issue in body.
     sent.clear()
@@ -3946,8 +3952,7 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
         runner=fake_runner, cwd=tmp_path, capture_output=True, text=True,
     )
     assert result.returncode == 0
-    assert sent[-1][0][:5] == ["gh", "api", "--method", "PATCH", "repos/unit/public/issues/77"]
-    assert sent[-1][1] == {"milestone": 13}
+    assert_created_with_milestone()
 
     # 3. Unresolved (no explicit milestone and unmilestoned issue / no linked issue): no PATCH, no refusal.
     for body in ("No issue link here", "Closes #43\n"):
