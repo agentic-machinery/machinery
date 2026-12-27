@@ -1523,7 +1523,7 @@ def test_cli_issue_mode_posts_opt_in_comment(tmp_path, monkeypatch, capsys):
             assert cmd.verb == "issue-comment"
             return ""
         if cmd[:3] == ["gh", "issue", "view"]:
-            return json.dumps({"comments": [{"body": json.dumps(payload)}]})
+            return json.dumps({"comments": [{"body": json.dumps(payload), "authorAssociation": "MEMBER"}]})
         if cmd[:3] == ["gh", "issue", "comment"]:
             return ""
         raise AssertionError(cmd)
@@ -2815,3 +2815,10 @@ def test_pr_merged_base_commits_without_trailers_attribute_only_own_commits(tmp_
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots", "github_command_boundary")
+
+
+def test_issue_review_skips_comments_of_outside_authors(monkeypatch):
+    """Defect class: the review is read from a comment that no project member wrote."""
+    comments = [{"body": "ours", "authorAssociation": "MEMBER"}, {"body": "theirs", "authorAssociation": "NONE"}]
+    monkeypatch.setattr(verify_review_cli, "_run", lambda cmd: json.dumps({"comments": comments}))
+    assert verify_review_cli._read_review(7, False, None) == "ours"

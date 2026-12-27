@@ -55,7 +55,7 @@ def transport(monkeypatch):
         if verb == "issue-reopen":
             issue["state"] = "open"
         elif verb == "issue-comment":
-            comments.append({"body": fields["body"]})
+            comments.append({"body": fields["body"], "author_association": "MEMBER"})
         else:
             pytest.fail(f"unexpected mutation {verb}")
 
@@ -81,6 +81,14 @@ def test_reopen_list_and_escalate(transport):
     assert request["kind"] == "request"
     assert "AC-02" in request["body"] and "AC-01" not in request["body"]
     transport.factory.assert_called_once_with(root=None)
+
+
+def test_marker_of_an_outside_author_does_not_stop_the_reminder(transport):
+    """Defect class: a comment that no project member wrote counts as the tool's own reminder."""
+    pc.run_postmerge_criteria(3, apply=True)
+    transport.comments[0]["author_association"] = "NONE"
+    pc.run_postmerge_criteria(3, apply=True)
+    assert [c["author_association"] for c in transport.comments] == ["NONE", "MEMBER"]
 
 
 def test_repeat_is_idempotent(transport):
