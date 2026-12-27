@@ -310,7 +310,8 @@ Sol advisory task at high effort. Include the worker's
 `--print-advisory-binding` digest and request the catalog's envelope fields.
 Use `--advisory-role bounded_advisory_envelope --advisory-binding <digest>`.
 Dispatch the worker with `--advisory-task <advisor task id>` and the same
-owned paths. Finalization checks the diff against the envelope's ceilings.
+owned paths. Before accepting delivery, compare the diff with the envelope’s
+file and line limits.
 
 Preserve the applicable contract and acceptance evidence at handoff.
 Escalate overruns, consequential ambiguity and integration decisions to
