@@ -828,7 +828,7 @@ def test_unpublished_git_work_saved_recovered_and_purged_within_24h(tmp_path, mo
     root, tasks, recovery, origin, clock = Path(tempfile.mkdtemp(prefix="heldout-3198-", dir="/var/tmp")), tmp_path / "tasks", tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, tmp_path / "origin.git", SimpleNamespace(now=time.time() + 3 * DAY)
     tasks.mkdir()
     _git(tmp_path, "init", "--bare", str(origin))
-    for attr, fn in (("time", SimpleNamespace(time=lambda: clock.now)), ("process_snapshot", lambda *a, **kw: ([], True)), ("registered_worktrees", lambda _: set()), ("protected_roots", lambda: set())):
+    for attr, fn in (("time", SimpleNamespace(time=lambda: clock.now)), ("process_snapshot", lambda *a, **kw: ([], True)), ("registered_worktrees", lambda _: set()), ("protected_roots", set)):
         monkeypatch.setattr(sweep, attr, fn)
     try:
         peer, unborn, clean = root / "peer-task-1", root / "legacy-task-1", root / "peer-clean"

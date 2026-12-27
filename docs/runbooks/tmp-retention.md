@@ -283,8 +283,8 @@ hard-linked files stay preserved. Git repos in ended scratch check external
 worktrees and `objects/info/alternates` borrowers, save/verify unpublished work
 under `<state-root>/batch_state/cto-scratch-saved/<YYYYMMDD>/` (`--recovery-dir`),
 and re-verify before purge. Under `/var/tmp` (outside `/var/tmp/lu`), ended scratch
-sets `purge_next_run` after 12h quiet, collected files stay protected, and verified
-`YYYYMMDD` recovery dirs expire after 14 days.
+sets `purge_next_run` after twelve quiet hours, collected files stay protected, and
+verified dated recovery dirs expire after fourteen days.
 
 Rule of 2026-12-25 (operator decision, #3169): scratch, sockets, unpacked copies
 and worktrees of a settled task go at its end, in the same step. What cannot go
