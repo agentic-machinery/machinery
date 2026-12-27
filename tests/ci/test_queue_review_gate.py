@@ -90,6 +90,7 @@ class Candidate:
                 "state": "OPEN",
                 "baseRefName": "main",
                 "headRefOid": head or self.heads[number],
+                "isCrossRepository": False,
             },
         }
 
@@ -409,6 +410,13 @@ def test_trivial_member_passes_without_review_status(
     assert _run(candidate, github) == 0
     out = capsys.readouterr().out
     assert "#1 (queue position 1" in out and "Trivial tier, no review required" in out
+    # Each member needs positive same-repository evidence to use the Trivial rule.
+    for origin in (True, None, 0):
+        first = candidate.entry(1)
+        first["pullRequest"]["isCrossRepository"] = origin
+        github = FakeGitHub(candidate.tip, [[first, candidate.entry(2)]], {candidate.heads[2]: "SUCCESS"})
+        assert _run(candidate, github) == 1
+        assert "no fleet/cross-family-review status" in capsys.readouterr().out
     # A rejection recorded on the Trivial head still fails it.
     github = FakeGitHub(
         candidate.tip,

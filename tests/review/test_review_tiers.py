@@ -287,6 +287,33 @@ def test_archived_task_path_alias_cannot_supply_both_review_runs(low_review, tmp
     assert admit() is None
 
 
+def test_review_exemption_requires_confirmed_repository_identity(low_review):
+    """Defect class: ambiguous repository identity in a projected pull request."""
+    from lu_machinery.common.github_client import _project
+
+    _tasks, _comments, _statuses, files, admit = low_review
+    files[:] = [_modified("README.md")]
+    for row in ({"head": {}, "base": {}}, {"head": {"repo": None}, "base": {"repo": None}}):
+        with pytest.raises(publisher.gate.PublishBlocked, match="APPROVE"):
+            admit(is_cross_repository=_project(row, "pr")["isCrossRepository"])
+
+
+def test_optional_recorder_requires_review_for_fork_and_unknown_origin(low_review, monkeypatch):
+    """Defect class: inconsistent review requirements across repository origins."""
+    _tasks, comments, _statuses, files, admit = low_review
+    monkeypatch.setattr(publisher.gate, "catalog", lambda: {
+        "public": {"github": "unit/public", "default": True, "verdict_recorder": False},
+    })
+    for path in ("CHANGELOG.md", "docs/guide.md", "src/example.py"):
+        files[:] = [_modified(path)]
+        assert admit() is None
+        for origin in (True, None, 0):
+            with pytest.raises(publisher.gate.PublishBlocked, match="APPROVE"):
+                admit(is_cross_repository=origin)
+    _record_of_record(comments)
+    assert admit(is_cross_repository=True) is None
+
+
 def test_optional_recorder_still_requires_one_review_on_a_security_path(low_review, monkeypatch):
     """Defect class: turning the verdict recorder off admits an unreviewed security PR."""
     _tasks, comments, _statuses, files, admit = low_review

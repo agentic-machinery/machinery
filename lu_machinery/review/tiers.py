@@ -14,7 +14,7 @@ import threading
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import yaml
 
@@ -49,6 +49,21 @@ _LOCK_HASH = re.compile(r"    --hash=sha256:[0-9a-f]{64}( \\)?")
 # the head. A Trivial head needs none, so it lands on these; a rejection or an unreadable
 # record still stops it.
 UNREVIEWED_STATES = frozenset({"needs-CF", "CF-stale", "CF-unrecorded"})
+
+
+class LandingReview(NamedTuple):
+    tier: ReviewTier
+    required: bool
+
+
+def landing_review(
+    tier: ReviewTier, *, is_cross_repository: object, recorder: bool = True,
+) -> LandingReview:
+    """Only a confirmed same-repository head can land without a recorded review."""
+    if is_cross_repository is not False:
+        # A reviewed Trivial change already uses Low's non-author qualification.
+        return LandingReview("low" if tier == "trivial" else tier, True)
+    return LandingReview(tier, tier == "high" or (recorder and tier != "trivial"))
 
 
 def review_satisfied(tier: ReviewTier, state: str) -> bool:
