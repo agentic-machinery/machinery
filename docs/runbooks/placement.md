@@ -234,7 +234,7 @@ outputs stay until main confirms the copy.
 
 Main writes a `.kept` retry record beside the charge before asking the peer to retain the run.
 It survives removal of the charge without occupying a worker slot. Reconcile retries after
-one minute, doubling the pause up to one hour. A missing retained manifest, an omission or
+`retry_interval_s`, doubling up to `import_seconds`. A missing retained manifest, an omission or
 a digest mismatch keeps the original. Main retries a lost release reply after recording success.
 The hourly cleanup reports `kept_runs` with count, decimal GB and unknown sizes. On apply it
 notifies the active hygiene owner once per run older than a day, waiting for an active owner

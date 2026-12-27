@@ -2896,17 +2896,19 @@ def _retain(index: ChargeIndex, hands: Hands, charge: Charge) -> None:
         if not path.exists():
             record = _read_json(PlacementRun.record_path(index.durable_root, task, nonce))
             reason = record.get("artifacts", {}).get("error") or record.get("recovery_bundle", {}).get("error")
+            settings = PlacementConfiguration.load().settings
+            delay = settings.retry_interval_s
             now = time.time()
             _write_json(path, dict(task=task, nonce=nonce, h=charge.h, reason=reason, since=now,
                                    launch=record["current_launch"], artifacts=record["artifacts"]["state"],
-                                   due=now + 60, delay=60), root=index.durable_root)
+                                   due=now + delay, delay=delay, budget=settings.import_seconds), root=index.durable_root)
     hands.release(charge.h, keep=True)
     _measure_kept(index, hands, path, charge.h)
 
 
 def _measure_kept(index: ChargeIndex, hands: Hands, path: Path, h: str) -> None:
     with suppress(HandsRefused, HandsReplyLost, HandsUnreachable, FileNotFoundError):
-        size = hands.get(h, 1, "kept-size", 0, 32, timeout=30)
+        size = hands.get(h, 1, "kept-size", 0, 32, timeout=_read_json(path)["budget"])
         if size.isdigit() and len(size) < 32:
             with task_state_lock(path):
                 _write_json(path, {**_read_json(path), "bytes": int(size)}, root=index.durable_root)
@@ -2934,7 +2936,7 @@ def _retry_kept(index: ChargeIndex, hands: Hands, collect: Callable[[Charge], bo
                         or path != index._path(hands.server, task, nonce).with_suffix(".kept")
                         or h != run_hash(task, nonce)):
                     continue
-                delay = min(row["delay"] * 2, 3600)
+                delay = min(row["delay"] * 2, row["budget"])
                 _write_json(path, dict(row, due=time.time() + delay, delay=delay), root=index.durable_root)
             if "bytes" not in row:
                 _measure_kept(index, hands, path, h)

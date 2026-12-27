@@ -50,7 +50,8 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     state.mkdir(parents=True)
     index = pl.ChargeIndex(state)
     index.open(pl.Charge(SERVER, TASK, NONCE, H, 1, "start"))
-    settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=0)
+    settings = pl.PlacementSettings(enabled=True, import_free_floor_bytes=0, retry_interval_s=7)
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda: pl.PlacementConfiguration(settings))
     run = pl.PlacementRun.create(state, task_record={}, task_id=TASK, nonce=NONCE, server=SERVER,
                                  mode="read-only" if permanent else "workspace-write",
                                  hard_deadline=None, hands=hands, settings=settings)
@@ -72,20 +73,20 @@ def test_kept_copy_survives_lost_retain_reply_and_retries_or_alerts_once(tmp_pat
     assert kept.exists()
     missing.rename(run.path)
     assert not index.count(SERVER) and len(attempts) == 1
-    now += 60
+    now += 7
     reconcile()
     assert len(attempts) == 2 and kept.exists()
     assert (tasks / run.read()["recovery_bundle"]["path"]).is_file()
-    now += 60
+    now += 7
     reconcile()
     assert len(attempts) == 2
-    now += 60
+    now += 7
     reconcile()
     assert len(attempts) == 3
     if not permanent:
         assert not kept.exists()
         assert (tasks / run.read()["artifacts"]["path"] / "notes").read_bytes() == b"only copy"
-        now += 240
+        now += 28
         reconcile()
         assert cleanup.kept_runs_report(tasks, apply=False, now=now)["count"] == 0
         return
