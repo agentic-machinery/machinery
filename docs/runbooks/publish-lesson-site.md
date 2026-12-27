@@ -107,7 +107,9 @@ gone live. If local Git lacks the commit, the publisher uses GitHub's comparison
 
 The required workflow steps name the inputs, including alternate sources and the source file for each A1 unit.
 A correction triggers a fresh check of the affected page. Only a successful check of the whole page, including its
-readings and edition, can replace the receipt. An unavailable or failed correction leaves the previous receipt in place.
+readings and edition, can replace the receipt. Previously accepted readings come from the last proved receipt's
+commit. A deployed correction cannot serve as its own evidence. If one page's history or comparison is unavailable,
+the publisher keeps its earlier receipt and continues with the other pages.
 Check its commit before promoting the edition. Verify the live site separately.
 
 ## Comparing the two record checks

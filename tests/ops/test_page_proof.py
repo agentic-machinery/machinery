@@ -2137,3 +2137,53 @@ def test_deployed_proof_correction_renews_only_its_page_when_old_commit_is_missi
     assert updated["head"] == HEAD
     assert updated["verdict"] == updated["steps"]["sources"] == updated["steps"]["source_check"] == "proved"
     assert page_history.read(root, "bio/other")["publication"] == old
+
+
+@pytest.mark.parametrize("fault", ["truncated comparison", "unlisted unit", "unproved sentence"])
+def test_deployed_correction_cannot_prove_itself_or_block_another_page(life, publish, capsys, fault):
+    """A missing older comparison or unit stopped sibling renewals. A deployed source could approve its own new sentence."""
+    root, _, api, sources, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    old = page_history.publication_result(BASE, [("teacher_read", "proved"), ("source_check", "proved")])
+    page_history.add(root, PERSON, {}, publication=old)
+    files = {path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json", "plans/workflow/life.json")}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
+        "status": "ahead", "files": [{"filename": SOURCES, "status": "modified"}]}
+    if fault == "unproved sentence":
+        sources["sentences"]["story"] += " 99999999"
+        files[SOURCES] = json.dumps(sources)
+    else:
+        older = page_history.publication_result("e" * 40, [("teacher_read", "proved")])
+        page_history.add(root, PAGE, {}, publication=older)
+        files["plans/workflow/a1.json"] = json.dumps({"steps": [
+            {"id": "sources", "required_for_publish": True, "proof": {"path": "plans/a1-course/sources/unit-{unit}.md"}}]})
+        api[f"compare/{older['head']}...{HEAD}?per_page=1"] = {
+            "status": "ahead", "files": [{"filename": f"code/{n}", "status": "modified"}
+                                         for n in range(300 if fault == "truncated comparison" else 1)]}
+    assert publish(files, [], base=HEAD) is None
+    if fault == "unproved sentence":
+        assert page_history.read(root, PERSON)["publication"] == old
+    else:
+        assert page_history.read(root, PAGE)["publication"] == older
+        assert page_history.read(root, PERSON)["publication"]["head"] == HEAD
+
+
+def test_deployed_owner_approval_before_final_read_cannot_use_itself_as_the_previous_approval(site, publish):
+    """A new approval for identical recordings could bypass the order check after deployment."""
+    root, record, api = site
+    plan = "plans/workflow/a1.json"
+    workflow = json.loads((root / plan).read_text())
+    path = f"plans/teacher-reads/owner-reads/{PAGE}.json"
+    workflow["steps"].append({"id": "owner_read", "required_for_publish": True, "proof": {"kind": "owner_read", "path": path}})
+    link = "https://github.com/unit/public/issues/7#issuecomment-70"
+    api["issues/comments/70"] = dict(created_at=stamp(7), html_url=link, body="Approved", author_association="OWNER")
+    owner = dict(page=PAGE, approved_by="owner", fingerprint=NEW, source=link, recorded_at=stamp(7),
+                 sound_sha256=record["sound_sha256"])
+    old = page_history.publication_result(BASE, [("teacher_read", "proved"), ("final_read", "proved")])
+    page_history.add(root, PAGE, {}, publication=old)
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": [{"filename": path, "status": "added"}]}
+    files = {name: (root / name).read_text() for name in (RECORD, SOUND)}
+    assert publish({**files, plan: json.dumps(workflow), path: json.dumps(owner)}, [], base=HEAD) is None
+    assert page_history.read(root, PAGE)["publication"] == old

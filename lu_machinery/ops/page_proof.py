@@ -1417,14 +1417,18 @@ def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, re
         yield from prove(page, read, get, pr, head, base, review_data)
 
 
-def _comparison_files(get, base, head):
+def _comparison_files(get, base, head, *, local_available=True):
     if not SHA.fullmatch(base) or not SHA.fullmatch(head):
         raise ValueError
     diff = get(f"compare/{base}...{head}?per_page=1")
     if diff["status"] not in ("ahead", "identical") or not isinstance(diff["files"], list):
         raise ValueError
     # GitHub truncates the file list at 300.
-    return local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
+    if len(diff["files"]) < 300:
+        return diff["files"]
+    if not local_available:
+        raise ValueError("truncated comparison without local history")
+    return local_files(base, head)
 
 
 def comparison(get, base, head, metadata=None):
@@ -1467,6 +1471,14 @@ def _proof_inputs(page, read):
     return {path for spec in required.values() for path in _proof_paths(kind, slug, spec, read)}
 
 
+def _changed_inputs(get, previous, head):
+    try:
+        return {f["filename"] for f in local_files(previous, head)}
+    except subprocess.CalledProcessError:
+        files = _comparison_files(get, previous, head, local_available=False)
+        return set(integration_sweep.pr_file_paths(files))
+
+
 def _refresh_corrections(get, public, head, pages):
     """Late proof-only edits do not gate publication. Replace a previous verdict only on full proof.
 
@@ -1481,24 +1493,37 @@ def _refresh_corrections(get, public, head, pages):
             page = f"{kind}/{path.stem}"
             if page in pages or not page_state.VERSIONED.fullmatch(page):
                 continue
-            saved = page_history.read(state, page).get("publication") or {}
-            previous = saved.get("head") if isinstance(saved, dict) else None
-            if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
-                continue
-            if previous not in differences:
-                try:
-                    differences[previous] = {f["filename"] for f in local_files(previous, head)}
-                except subprocess.CalledProcessError:
-                    files = _comparison_files(get, previous, head)
-                    differences[previous] = set(integration_sweep.pr_file_paths(files))
-            if _proof_inputs(page, read).isdisjoint(differences[previous]):
-                continue
-            rows = list(target(get, head, [page], public=public, read=read))
-            if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
-                continue
-            result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
-            if result["verdict"] == "proved" and "teacher_read" in result["steps"] and "version" in result["steps"]:
-                page_history.add(state, page, {}, publication=result)
+            try:
+                saved = page_history.read(state, page).get("publication") or {}
+                previous = saved.get("head") if isinstance(saved, dict) else None
+                if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
+                    continue
+                if previous not in differences:
+                    try:
+                        differences[previous] = _changed_inputs(get, previous, head)
+                    except github_client.GitHubRateLimited:
+                        raise
+                    except UNKNOWN:
+                        differences[previous] = None  # Do not retry an unreadable comparison for each page.
+                        raise
+                changed_files = differences[previous]
+                if not changed_files or _proof_inputs(page, read).isdisjoint(changed_files):
+                    continue
+                # Deployment alone cannot establish that the correction was checked. Compare with
+                # the last proved receipt, even when the new evidence is already public.
+                base = public if public.commit == previous else contents(get, previous)
+                if saved.get("verdict") != "proved":
+                    base = Reader(lambda _: None)
+                rows = list(target(get, head, [page], public=base, read=read))
+                if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
+                    continue
+                result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
+                if result["verdict"] == "proved" and "teacher_read" in result["steps"] and "version" in result["steps"]:
+                    page_history.add(state, page, {}, publication=result)
+            except github_client.GitHubRateLimited:
+                raise
+            except UNKNOWN:
+                print(f"{page}: late publication evidence unavailable. Keeping earlier receipt.", file=sys.stderr)
 
 
 def publication(reader, cwd, env) -> tuple[str | None, str | None]:
