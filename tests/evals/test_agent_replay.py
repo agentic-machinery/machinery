@@ -4,6 +4,7 @@ import json
 import runpy
 import subprocess
 import sys
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 REPLAY = ROOT / "evals/agents/replay.py"
 CONSOLE = ROOT / "evals/agents/console.py"
-ReplayTests = runpy.run_path(str(ROOT / "evals/agents/test_replay.py"))["ReplayTests"]
+standalone = runpy.run_path(str(ROOT / "evals/agents/test_replay.py"))
+
+
+@pytest.mark.parametrize("name", unittest.defaultTestLoader.getTestCaseNames(standalone["ReplayTests"]))
+def test_standalone_replay_contract(name):
+    """Keep subtest failures visible when xdist cannot serialize unittest subtest reports."""
+    result = standalone["ReplayTests"](name).run()
+    assert result.testsRun == 1 and not result.skipped and not result.expectedFailures
+    assert result.wasSuccessful(), (result.failures, result.errors, result.unexpectedSuccesses)
 
 
 @pytest.mark.parametrize(("subtype", "code", "commands", "outcome"), [
