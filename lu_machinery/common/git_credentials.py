@@ -345,11 +345,8 @@ def _private_rows(*, installed: bool, projection_dir: Path | None = None,
     # Resolve a projected installation against its verified binding alone, never an ambient override.
     filename = _PRIVATE_REGISTRY
     binding: dict[str, str] = {}
-    if installed and os.environ.get(host_context.CONTEXT_ENV) == str(host_context.DEFAULT_PATH):
-        from lu_machinery.dispatcher.write_boundary import _agy_projected_host_binding
-
-        if _agy_projected_host_binding(os.environ):
-            binding[host_context.CONTEXT_ENV] = str(host_context.DEFAULT_PATH)
+    if installed and host_context.agy_projected_host_binding(os.environ):
+        binding[host_context.CONTEXT_ENV] = str(host_context.DEFAULT_PATH)
     try:
         directory, allow_user = (loader.resolve_override_dir(env=binding if installed else None)
                                  if installed or config is None else config)

@@ -826,6 +826,32 @@ def _check_worker_binding(live: HostContext, pinned: HostContext, digest: str) -
     _check_hook_release(live.runtime.python, pinned.runtime)
 
 
+def agy_projected_host_binding(env: Mapping[str, str]) -> bool:
+    """Recognize the read-only default projection, including after a worker hook pins its runtime.
+
+    The hook origin is only a hint. Recheck the snapshot against the projected default without
+    loading the registry (its installed reader calls us). Never resolve installed settings from scratch.
+    """
+    uid = os.geteuid()
+    direct = env.get(CONTEXT_ENV) == str(DEFAULT_PATH)
+    if uid == 0 or (not direct and env.get(_HOOK_ORIGIN) != str(DEFAULT_PATH)):
+        return False
+    try:
+        info = DEFAULT_PATH.lstat()
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid == uid and os.statvfs(DEFAULT_PATH).f_flag & os.ST_RDONLY):
+            return False
+        if not direct:
+            path = _worker_hook_path(env)
+            if env.get(CONTEXT_ENV) != str(path):
+                return False
+            live = _parse(_read(DEFAULT_PATH, env, override=True))
+            pinned = _parse(_read(path, env, override=True))
+            _check_worker_binding(live, pinned, env[_HOOK_DIGEST])
+        return True
+    except (OSError, HostContextError):
+        return False
+
+
 def worker_hook_environment() -> dict[str, str] | None:
     """Check the deployed entry and the admission snapshot before switching to the pinned release.
 

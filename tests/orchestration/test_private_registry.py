@@ -1,9 +1,12 @@
 """Private fleet registration and worktree boundaries, with fictional projects only."""
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +16,9 @@ from lu_machinery import host_context
 from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import git_credentials
 from lu_machinery.config_layer import loader
-from lu_machinery.dispatcher import agy_sandbox, git
+from lu_machinery.dispatcher import agy_sandbox, git, write_boundary
+from lu_machinery.dispatcher.placement import run_hash
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.opsec import git_push
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration import fleet_repos as fleet
@@ -21,6 +26,8 @@ from lu_machinery.orchestration.merge_queue_keeper import GitHub
 from tests.dispatcher.conftest import run_git
 from tests.dispatcher.test_agy_sandbox_host_binding import _bwrap_usable
 from tests.dispatcher.test_real_run import World
+from tests.host_context.conftest import build_host_layout
+from tests.opsec_fixtures import make_tooling
 from tests.opsec_fixtures import synthetic_opsec as synthetic_opsec
 
 PUBLIC = {"github": "example/demo", "local_name": "demo", "role": "public-project",
@@ -173,6 +180,124 @@ assert os.statvfs(sys.argv[1]).f_flag & os.ST_RDONLY
     finally:
         for fd in descriptors:
             os.close(fd)
+
+
+def test_placed_agy_commit_preserves_the_projected_registry_across_hook_reentry(tmp_path):
+    """The commit scanner must see the installed projection even after the hook pins its own runtime."""
+    if not _bwrap_usable():
+        if os.environ.get("CI", "").lower() == "true":
+            pytest.fail("the worker registry boundary needs bubblewrap on CI")
+        pytest.skip("requires a working bubblewrap namespace")
+
+    root = Path(__file__).resolve().parents[2]
+    layout = build_host_layout(tmp_path)
+    repo = Path(layout.data["repos"]["machinery"])
+    config = tmp_path / "settings"
+    config.mkdir()
+    registry = config / ".fleet_repos.private.yaml"
+    entry = tmp_path / "current"
+    entry.symlink_to(layout.python.parents[1], target_is_directory=True)
+    layout.data["runtime"]["python"] = str(entry / "bin/python")
+    layout.data["config_dir"] = str(config)
+    layout.write()
+    tools = yaml.safe_load(host_context.REGISTRY_PATH.read_text())["repos"]["infra-private"]["local_name"]
+    make_tooling(repo.parent / tools / "tools/public_opsec_scan")
+    shutil.copytree(root / ".githooks", repo / ".githooks", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(root / ".pre-commit-config.yaml", repo)
+    run_git(repo, "config", "user.email", "fixture@example.invalid")
+    run_git(repo, "config", "user.name", "Fixture")
+    run_git(repo, "add", ".pre-commit-config.yaml", ".githooks")
+    run_git(repo, "commit", "-qm", "base")
+    base = run_git(repo, "rev-parse", "HEAD")
+    env = dict(layout.env, PATH=f"{tmp_path}:{os.defpath}", HOME=str(tmp_path), TMPDIR=str(tmp_path),
+               LU_PYTHON=layout.data["runtime"]["python"], LU_TASK_SCRATCH=str(tmp_path),
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["bash", str(root / "lu_machinery/install_git_hooks.sh")], cwd=repo, env=env, check=True, timeout=30)
+
+    # Answer only the fixture's ownership query locally. Use the actual placed-worker scope reader.
+    nonce = "a" * 32
+    scope = peer_relay._scope(dict(task_id="fixture", run_nonce=nonce, agent="agy", mode="workspace-write",
+                                   owned_paths=["note"], worktree_base_sha=base, worktree_start_sha=base))
+    relay = tmp_path / "ssh"
+    relay.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps({"scope": scope}) + "\nEOF\n")
+    relay.chmod(0o700)
+    env.update(LEARN_UKRAINIAN_DISPATCH_TASK_ID="fixture", LEARN_UKRAINIAN_DISPATCH_AGENT="agy",
+               LU_PLACED_WORKTREE=str(repo), LU_PLACED_LAUNCH=f"fixture:{run_hash('fixture', nonce)}:1",
+               LU_FLEET_COMMS_RELAY="fixture")
+    host_context.project_worker_hook_context(env)
+    assert "LU_CODEX_HOOK_CONTEXT" in env
+    # Pytest isolates DEFAULT_PATH in this process. Mount over the actual hook subprocess's default.
+    default = subprocess.check_output(
+        [layout.python, "-I", "-c", "from lu_machinery.host_context import DEFAULT_PATH; print(DEFAULT_PATH)"],
+        env=env, text=True, timeout=30,
+    ).strip()
+    env.update(LU_HOST_CONTEXT=default, LU_CONFIG_DIR=str(config))
+
+    def commit(message):
+        (repo / "note").write_text(message)
+        run_git(repo, "add", "note")
+        cmd = ["bwrap", "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+               "--unshare-pid", "--bind", str(tmp_path), str(tmp_path),
+               "--ro-bind", str(layout.file), default, "--ro-bind", str(config), str(config),
+               "--", "git", "commit", "-qm", message]
+        return subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=30, check=False)
+
+    registry.write_text("repos: [")
+    damaged = commit("damaged")
+    assert damaged.returncode != 0 and "invalid_registry" in damaged.stderr
+    assert run_git(repo, "rev-parse", "HEAD") == base
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    present = commit("present")
+    assert present.returncode == 0, present.stderr
+    assert run_git(repo, "show", "HEAD:note") == "present"
+    assert commit("fernkey").returncode != 0
+    assert run_git(repo, "show", "HEAD:note") == "present"
+    registry.unlink()
+    absent = commit("absent")
+    assert absent.returncode == 0, absent.stderr
+    assert run_git(repo, "show", "HEAD:note") == "absent"
+
+
+def test_hook_origin_cannot_grant_installed_trust_without_both_projections(registry, monkeypatch):
+    """Only a checked hook snapshot of the read-only default can recover installed rows."""
+    layout = build_host_layout(registry.parent.parent)
+    pointer = layout.file.parent / "current"
+    pointer.symlink_to(layout.python.parents[1])
+    entry = pointer / "bin/python"
+    layout.data["runtime"]["python"] = str(entry)
+    layout.data["config_dir"] = str(registry.parent)
+    layout.write()
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", layout.file)
+    worker = dict(layout.env, LEARN_UKRAINIAN_DISPATCH_TASK_ID="fixture", LEARN_UKRAINIAN_DISPATCH_AGENT="agy",
+                  LU_TASK_SCRATCH=str(layout.file.parent))
+    host_context.project_worker_hook_context(worker)
+    monkeypatch.setattr(os, "environ", worker)
+    monkeypatch.setattr(sys, "executable", str(entry))
+    hook = host_context.worker_hook_environment()
+    hook["LU_CONFIG_DIR"] = str(layout.file.parent)
+    monkeypatch.setattr(os, "environ", hook)
+    readonly = {layout.file, registry.parent, registry}
+    monkeypatch.setattr(os, "statvfs", lambda p: SimpleNamespace(f_flag=os.ST_RDONLY if p in readonly else 0))
+    assert gate.is_private(PRIVATE["github"])
+    with pytest.raises(write_boundary.Refused, match="unvalidated_projection"):
+        write_boundary._config_override_projection(hook)
+
+    for name in ("LU_CODEX_HOOK_CONTEXT", "LU_CODEX_HOOK_CONTEXT_SHA256", "LU_WORKER_HOOK_ORIGINAL_CONTEXT",
+                 "LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
+        with monkeypatch.context() as patch:
+            patch.delenv(name)
+            with pytest.raises(gate.PublishBlocked):
+                gate.is_private(PRIVATE["github"])
+    readonly.remove(layout.file)
+    with pytest.raises(gate.PublishBlocked):
+        gate.is_private(PRIVATE["github"])
+    readonly.add(layout.file)
+    snapshot = Path(hook["LU_HOST_CONTEXT"])
+    snapshot.write_text(json.dumps({**json.loads(snapshot.read_bytes()), "config_dir": str(layout.file.parent)}))
+    hook["LU_CODEX_HOOK_CONTEXT_SHA256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    with pytest.raises(gate.PublishBlocked):
+        gate.is_private(PRIVATE["github"])
 
 
 @pytest.mark.parametrize("readonly", [True, False])
