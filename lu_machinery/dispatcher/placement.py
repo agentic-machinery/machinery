@@ -2146,9 +2146,15 @@ class PlacementRun:
             try:
                 os.rename(tree, name, dst_dir_fd=target)
             except OSError as exc:
-                # Only a collector of this run makes this name, in one rename: it died before it recorded that.
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
                     raise
+                # A collector may have died after rename. Verify the tree we keep, not just the new staging copy.
+                installed = _staged_files(task.with_suffix(".artifacts") / name, total, artifacts=True)
+                if installed.keys() != set(paths) or any(
+                    len(installed[path]) != entry["size"] or _sha256(installed[path]) != entry["sha256"]
+                    for path, entry in zip(paths, entries, strict=True)
+                ):
+                    raise PlacementError("placement_artifact_tree_changed") from exc
             os.fsync(target)
         outcome["path"] = f"{task.with_suffix('.artifacts').name}/{name}"
         return outcome
