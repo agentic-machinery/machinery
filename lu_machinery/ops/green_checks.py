@@ -82,7 +82,7 @@ def page(cases: Sequence[CaseState], now: datetime, read: Callable[[CaseState], 
            "<table><tr><th>Check<th>Since UTC<th>Assigned task<th>Last event<th>Decision<th>Case</tr>"]
     for case in sorted(cases, key=lambda c: c.subject):
         if case.status != "resolved":
-            cells = (case.subject, case.first_observed_at.isoformat(), case.owner or "waiting",
+            cells = (case.subject, case.first_observed_at.isoformat(), case.owner if case.owner and case.owner != "cto" else "waiting",
                      case.last_reason_code or case.last_event, ACTIONS.get(reports[case.case_id].need, "—"), case.case_ref)
             out.append("<tr>" + "".join(f"<td>{escape(cell)}</td>" for cell in cells) + "</tr>")
     out.extend(["</table>", f"<p>{escape(line)}</p>", "<h2>Guardrails</h2><ul>"])

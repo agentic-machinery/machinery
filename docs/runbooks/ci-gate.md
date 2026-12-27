@@ -795,6 +795,12 @@ week. Time runs from first observed failure to observed recovery, clipped to tha
 Two repositories down for an hour contribute two hours. An incident spanning a boundary
 appears in both weeks. Without an assigned task's diagnosis the cause stays unknown.
 
+A delivery receipt confirms an assignment. The incident stays open until a fresh check
+passes or the PR closes. An unconfirmed start keeps the same task ID. On the next tick
+the handler checks the queue and task record before submitting that ID again. A new
+worker ID requires a settled predecessor. Missing evidence of settlement holds takeover.
+The page shows an unassigned incident as waiting.
+
 For a repair, identify the first bad change from the log or JUnit. Preserve all checks.
 A failed node or incomplete evidence rules out a retry. Only proven runner loss or a
 download failure before tests permits one documented retry on the same head. Count

@@ -12,6 +12,7 @@ from typing import Any
 from lu_machinery.common import github_client
 from lu_machinery.fleet_comms.bottleneck_alerts import ALERT_CHANNEL
 from lu_machinery.github_check_rollup import actions_run_id, bind_workflow_runs
+from lu_machinery.ops import page_runner
 from lu_machinery.ops.green_checks import ACTIONS, SIGNAL, diagnosis
 from lu_machinery.orchestration import pr_ownership
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos, resolve_active_fleet_repo
@@ -19,6 +20,7 @@ from lu_machinery.signals.detectors.green_checks import _RED, _UNAVAILABLE
 from lu_machinery.signals.detectors.telemetry import DEFAULT_HTTP_TIMEOUT_S
 from lu_machinery.signals.notify import FleetNotifier, resolve_lane_recipient
 from lu_machinery.signals.types import CaseState, HandlerOutcome, ReadingStatus, SignalReading, SignalSpec
+from lu_machinery.state_paths import batch_state_dir
 
 MAX_REPAIRS = 3  # not-a-parameter: #3791 concurrent repair limit
 REVERT_AFTER = timedelta(minutes=30)  # not-a-parameter: #3791 main recovery deadline
@@ -100,9 +102,14 @@ def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifie
             message = (f"{case.subject} is red ({case.case_ref}).\nSince {case.first_observed_at.isoformat()}\n"
                        f"{ACTIONS[report.need]} See the private checks page.")
             return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1], message, "person_needed")
-        if kind == "main" and reading.observed_at and reading.observed_at - case.first_observed_at >= REVERT_AFTER:
+        if _assigned(case) and case.owner not in active_repairs(set()):
+            if not _ended(case):
+                return HandlerOutcome("refused", "settlement_unknown")
+            if kind != "pr":
+                return launch(case, reading)
+        elif kind == "main" and reading.observed_at and reading.observed_at - case.first_observed_at >= REVERT_AFTER:
             return _send(fleet_notifier, case, str(case.owner), instructions(case, reading), "revert_due")
-        if kind != "pr" or case.owner == task_name(case):
+        elif kind != "pr" or _assigned(case):
             return HandlerOutcome("refused", "already_assigned")
     if kind == "pr":
         pr = reading.detail["pr"]
@@ -117,18 +124,32 @@ def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifie
 def active_repairs(owners: set[str]) -> set[str]:
     """The queue covers the interval before the dispatcher writes a task record."""
     from lu_machinery.dispatcher import queue, store
-    from lu_machinery.state_paths import batch_state_dir
 
     pending = queue.rows(batch_state_dir() / "tasks")
     active = store.list_tasks(strict=True, statuses=frozenset({"spawning", "running"}))
     return {row["task_id"] for row in [*active, *pending] if row["task_id"].startswith("green-") or row["task_id"] in owners}
 
 
+def _assigned(case: CaseState) -> bool:
+    return bool(case.owner and case.owner.startswith(f"green-{case.occurrence_id}"))
+
+
+def _ended(case: CaseState) -> bool:
+    record = page_runner._found(batch_state_dir(), str(case.owner))
+    return bool(record and "status" in record and page_runner._settled(record))
+
+
 def task_name(case: CaseState) -> str:
-    return f"green-{case.occurrence_id}"
+    """A refused start keeps its ID. Only a settled predecessor can move to the next ID."""
+    root = f"green-{case.occurrence_id}"
+    if _assigned(case):
+        previous = str(case.owner).removeprefix(root).removeprefix("-")
+        return f"{root}-{int(previous or 0) + 1}"
+    return root
 
 
-def ready(readings: list[SignalReading], previous: list[CaseState]) -> list[SignalReading]:
+def ready(readings: list[SignalReading], previous: list[CaseState],
+          attempts: int | None = None) -> list[SignalReading]:
     """Reserve places in the order the loop processes cases. Waiting does not consume an attempt."""
     if not any(r.status == ReadingStatus.BREACHED for r in readings):
         return readings
@@ -143,7 +164,11 @@ def ready(readings: list[SignalReading], previous: list[CaseState]) -> list[Sign
     red_main = {(r.subject.split(":")[1], r.evidence_ref) for r in readings
                 if r.subject.startswith("main:") and r.status == ReadingStatus.BREACHED}
     remaining = MAX_REPAIRS - len(active)
-    for reading in sorted(readings, key=lambda r: r.subject):
+    def priority(row: SignalReading) -> tuple[bool, int, str]:
+        prior = cases.get(row.subject)
+        return not row.subject.startswith("main:"), prior.action_attempts if prior else 0, row.subject
+
+    for reading in sorted(readings, key=priority):
         if reading.status != ReadingStatus.BREACHED:
             result.append(reading)
             continue
@@ -152,22 +177,36 @@ def ready(readings: list[SignalReading], previous: list[CaseState]) -> list[Sign
             result.append(replace(reading, actionable=False))
             continue
         case = cases.get(reading.subject)
+        if case and attempts is not None and case.action_attempts >= attempts:
+            result.append(replace(reading, actionable=False))
+            continue
+        needs_slot = not case or not case.last_acted_at
         if case and case.last_acted_at:
             if diagnosis(case).need in ACTIONS:
                 allowed = case.last_reason_code != "person_needed"
+            elif _assigned(case) and case.owner not in active:
+                try:
+                    allowed = needs_slot = _ended(case)
+                except _UNAVAILABLE:
+                    allowed = False
             elif reading.subject.startswith("main:"):
                 allowed = bool(reading.observed_at and reading.observed_at - case.first_observed_at >= REVERT_AFTER
                                and case.last_reason_code != "revert_due")
-            elif reading.subject.startswith("pr:") and case.owner != task_name(case):
+            elif kind == "pr" and not _assigned(case):
                 try:
-                    allowed = author(repo, reading.detail["pr"]) != case.owner
+                    allowed = needs_slot = author(repo, reading.detail["pr"]) != case.owner
                 except _UNAVAILABLE:
                     allowed = False
             else:
                 allowed = False
         else:
             allowed = True
-        if allowed and (not case or not case.last_acted_at or reading.subject.startswith("pr:")):
+        if allowed and needs_slot and kind == "pr" and reading.detail["pr"].get("isCrossRepository"):
+            try:
+                allowed = author(repo, reading.detail["pr"]) is not None
+            except _UNAVAILABLE:
+                allowed = False
+        if allowed and needs_slot:
             allowed = remaining > 0
             remaining -= 1
         result.append(replace(reading, actionable=allowed))
@@ -238,11 +277,13 @@ def launch(case: CaseState, reading: SignalReading) -> HandlerOutcome:
 
     from lu_machinery.common.repo_root import project_interpreter
     from lu_machinery.orchestration.process_identity import run_command
-    from lu_machinery.state_paths import batch_state_dir
 
     batch = batch_state_dir()
     task = task_name(case)
     kind, repo, *_ = reading.subject.split(":")
+    assigned = HandlerOutcome("acted", "repair_started", evidence_ref=task, metadata={"owner": task})
+    if page_runner._found(batch, task):
+        return assigned
     if len(active_repairs(set())) >= MAX_REPAIRS:
         return HandlerOutcome("refused", "capacity_full")
     extra = ["--refuse-on-overlap", "--no-queue"]
@@ -269,8 +310,8 @@ def launch(case: CaseState, reading: SignalReading) -> HandlerOutcome:
         brief = Path(temp) / "repair.md"
         brief.write_text(text, encoding="utf-8")
         result = run_command([*args, "--brief", str(brief), "--", *extra], cwd=batch)
-    if result.returncode == 0:
-        return HandlerOutcome("acted", "repair_started", metadata={"owner": task})
+    if result.returncode == 0 or page_runner._found(batch, task):
+        return assigned
     if result.returncode == 3:
         return HandlerOutcome("refused", "admission_held")
-    return HandlerOutcome("ambiguous", "start_unconfirmed")
+    return HandlerOutcome("refused", "start_unconfirmed")

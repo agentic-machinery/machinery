@@ -67,6 +67,7 @@ from lu_machinery.signals.notify import (
 from lu_machinery.signals.registry import resolve_callable
 from lu_machinery.signals.types import (
     ALLOWED_ACT_HANDLERS,
+    CHECK_HANDLER,
     SLICE1_FORBIDDEN_ACT_PREFIXES,
     SLICE1_FORBIDDEN_ACT_SIGNALS,
     CaseState,
@@ -1042,6 +1043,16 @@ def run_tick(
                                     metadata=outcome.metadata,
                                     occurred_at=now,
                                 )
+                                # The action assigns a repair. Its receipt verifies that handoff, while
+                                # only a later clear observation can resolve the underlying incident.
+                                if spec.handler == CHECK_HANDLER and event_name == "acted" and outcome.evidence_ref:
+                                    append_action(
+                                        conn, case_id=case.case_id, case_ref=case.case_ref, signal_id=spec.id,
+                                        subject=subject, occurrence_id=case.occurrence_id, event="verified",
+                                        actor="signal-loop", registry_version=registry.version_sha256,
+                                        reason_code=outcome.reason_code, evidence_ref=outcome.evidence_ref,
+                                        metadata={"verified_ok": True}, occurred_at=now,
+                                    )
                                 if outcome.destination_receipt:
                                     append_action(
                                         conn,

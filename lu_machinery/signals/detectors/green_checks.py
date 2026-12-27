@@ -153,4 +153,4 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
     with ledger.connect_ledger() as conn:
         previous = ledger.list_open_cases(conn, signal_id=spec.id)
     readings = scan(now, _collect, (case.subject for case in previous))
-    return DetectorOutput(spec.id, tuple(ready(readings, previous)))
+    return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts)))

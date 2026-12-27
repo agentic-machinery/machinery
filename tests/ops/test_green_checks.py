@@ -111,3 +111,9 @@ def test_unrelated_or_duplicated_report_cannot_request_owner_action(tmp_path, mo
     for invalid in (line + line, line.replace(case.case_ref, "SIG-123456789013"), line.replace("content", "review")):
         result.write_text(invalid)
         assert report.diagnosis(case).need == "none"
+
+
+def test_unassigned_incident_does_not_name_the_default_lane_as_a_repair_worker():
+    from lu_machinery.ops.green_checks import Diagnosis, page
+    html = page([incident("main:public", owner="cto")], NOW, lambda c: Diagnosis())
+    assert "waiting" in html and ">cto<" not in html

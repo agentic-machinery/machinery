@@ -161,3 +161,98 @@ def test_duplicate_deploy_failure_and_unobservable_capacity_never_start_extra_ag
     monkeypatch.setattr(repairs, "active_repairs", unknown)
     pending = repairs.ready([main], [])
     assert pending[0].status == ReadingStatus.BREACHED and not pending[0].actionable
+
+
+def test_stale_pr_assignment_cannot_trip_all_main_repairs(signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    monkeypatch.setattr(repairs, "author", lambda repo, pr: "writer")
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: owners)
+    fleet = _FakeFleetNotifier()
+    opened = [SignalReading("pr:public:23", ReadingStatus.BREACHED, "check_failed", HEAD, detail={"pr": {}})]
+    monkeypatch.setattr(checks, "_collect", lambda key: opened if key == "public" else [])
+    started = []
+
+    def launch(case, reading):
+        started.append(case.subject)
+        return HandlerOutcome("acted", "repair_started", metadata={"owner": repairs.task_name(case)})
+
+    monkeypatch.setattr(repairs, "launch", launch)
+    now = datetime.now(UTC)
+    for hours in (0, 25, 26):
+        if hours == 26:
+            opened.append(SignalReading("main:public", ReadingStatus.BREACHED, "check_failed", HEAD))
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda hours=hours: now + timedelta(hours=hours), fleet_notifier=fleet,
+                          owner_notifier=_FakeOwnerNotifier(), heartbeat_fn=lambda: (True, "ok"))
+        assert not result.circuits_tripped
+    assert started == ["main:public"] and len(fleet.sent) == 1
+
+
+def test_exhausted_and_unsupported_prs_cannot_starve_other_repairs(monkeypatch):
+    from tests.ops.test_green_checks import incident
+
+    refused = [replace(incident(f"pr:machinery:{n}"), action_attempts=10, owner="cto", last_event="refused")
+               for n in (1, 2, 3)]
+    rows = [SignalReading(c.subject, ReadingStatus.BREACHED, "check_failed", HEAD,
+                          detail={"pr": {"isCrossRepository": True}}) for c in refused]
+    rows.append(replace(rows[0], subject="pr:machinery:4", detail={"pr": {"isCrossRepository": False}}))
+    refused.append(replace(refused[0], subject=rows[-1].subject))
+    rows.append(replace(rows[0], subject="pr:machinery:5"))
+    rows.append(replace(rows[0], subject="publication:public:1", detail={}))
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    monkeypatch.setattr(repairs, "author", lambda repo, pr: None)
+    assert [r.subject for r in repairs.ready(rows, refused, 10) if r.actionable] == ["publication:public:1"]
+
+
+def test_starter_timeout_reconciles_existing_task_and_absence_releases_the_slot(tmp_path, monkeypatch):
+    from lu_machinery import state_paths
+    from lu_machinery.ops import page_runner
+    from lu_machinery.orchestration import process_identity
+    from tests.ops.test_green_checks import incident
+
+    case = incident("main:machinery", owner="cto")
+    row = SignalReading(case.subject, ReadingStatus.BREACHED, "check_failed", HEAD)
+    monkeypatch.setattr(state_paths, "batch_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    monkeypatch.setattr(repairs, "repair_paths", lambda repo, reading: ["lib.py"])
+    starts = []
+
+    def timeout(args, **kwargs):
+        starts.append(args[args.index("--task") + 1])
+        return process_identity.CommandResult(124, "", "")
+
+    monkeypatch.setattr(process_identity, "run_command", timeout)
+    record = None
+    monkeypatch.setattr(page_runner, "_found", lambda batch, name: record)
+    assert repairs.launch(case, row).status == "refused"
+    record = {"task_id": repairs.task_name(case), "status": "running"}
+    result = repairs.launch(case, row)
+    assert result.status == "acted" and result.metadata["owner"] == starts[0]
+    assert len(starts) == 1
+
+
+def test_only_confirmed_settlement_allows_successor_and_no_revert_to_dead_worker(monkeypatch):
+    from lu_machinery.ops import page_runner
+    from tests.ops.test_green_checks import NOW, incident
+
+    case = replace(incident("main:public"), owner="green-occ-1", last_acted_at=NOW, action_attempts=1)
+    row = SignalReading(case.subject, ReadingStatus.BREACHED, "check_failed", HEAD,
+                        observed_at=NOW + timedelta(minutes=35))
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    record = {"status": "failed", "task_id": case.owner}
+    monkeypatch.setattr(page_runner, "_found", lambda batch, name: record)
+    fleet = _FakeFleetNotifier()
+    started = []
+
+    def start(case, reading):
+        started.append(repairs.task_name(case))
+        return HandlerOutcome("acted", "repair_started", metadata={"owner": started[-1]})
+
+    monkeypatch.setattr(repairs, "launch", start)
+    assert repairs.ready([row], [case])[0].actionable
+    repairs._route(case, row, fleet)
+    assert len(started) == 1 and started[0] != case.owner and not fleet.sent
+    record.update(status="running")
+    assert not repairs.ready([replace(row, observed_at=NOW)], [case])[0].actionable
