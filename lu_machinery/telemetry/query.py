@@ -35,7 +35,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.telemetry import emit, reader
 
@@ -805,6 +805,16 @@ def _log_sources(batch_state: Path, ids: Sequence[str], runs: Iterable[tuple[str
         for stream, files in names.items():
             sizes = []
             for name in files:
+                if stream in _LOG_STREAMS:
+                    try:
+                        info = task_log_io.inspect_task_log_below(directory, name, verify_gzip=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        found[stream] = {"state": "unknown", "reason": "store_unreadable"}
+                        break
+                    sizes.append(info.stored_bytes)
+                    continue
                 try:
                     fd = safe_open_below(directory, name, os.O_RDONLY)
                 except FileNotFoundError:

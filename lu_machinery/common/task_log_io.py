@@ -7,20 +7,27 @@ files, and permission errors fail closed immediately without falling back to a c
 
 from __future__ import annotations
 
+import contextlib
+import gzip
 import hashlib
 import io
 import math
 import os
+import re
+import secrets
+import stat
 import zlib
 from collections import deque
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 
 __all__ = [
+    "COMPRESS_TMP_RE",
     "CorruptTaskLogError",
     "StaleTaskLogError",
     "TaskLogError",
@@ -28,17 +35,24 @@ __all__ = [
     "TaskLogStream",
     "TaskLogTooLargeError",
     "UnsafeEntryError",
+    "cleanup_compress_tmp_below",
+    "compress_task_log_below",
+    "entry_identity",
     "inspect_task_log_below",
     "open_task_log",
     "open_task_log_below",
     "read_task_log_bytes",
     "read_task_log_tail",
+    "run_not_before",
     "verify_gzip_fd",
 ]
 
 _CHUNK_BYTES = 65536  # not-a-parameter: internal streaming I/O buffer size
+_GZIP_COMPRESS_LEVEL = 6  # not-a-parameter: standard gzip level shared by settlement and retention
+_COARSE_CLOCK_SLACK_S = 1.0  # not-a-parameter: Linux coarse filesystem mtime tick tolerance
 _GZIP_MAGIC = b"\x1f\x8b"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+COMPRESS_TMP_RE = re.compile(r"\.compress\.(.+)\.[1-9][0-9]*\.[0-9a-f]{16}\.tmp")
 
 
 class TaskLogError(OSError):
@@ -536,3 +550,218 @@ def inspect_task_log_below(
         )
     finally:
         os.close(fd)
+
+
+def entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Stable inode identity tuple for TOCTOU verification across open/link/unlink."""
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, stat.S_IFMT(info.st_mode)
+
+
+def run_not_before(record: Mapping[str, Any]) -> datetime | None:
+    """Return a run-start freshness boundary for compressed log fallbacks, or None if unavailable."""
+    started = record.get("started_at")
+    if not isinstance(started, str) or not started:
+        return None
+    try:
+        when = datetime.fromisoformat(started.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    return when - timedelta(seconds=_COARSE_CLOCK_SLACK_S)
+
+
+def cleanup_compress_tmp_below(
+    logs_fd: int,
+    task_id: str,
+    *,
+    names: Iterable[str] | None = None,
+) -> int:
+    """Remove abandoned ``.compress.<task_id>.*.tmp`` staging links owned by current UID below ``logs_fd``."""
+    uid = os.geteuid()
+    cleaned = 0
+    candidates = os.listdir(logs_fd) if names is None else names
+    for name in candidates:
+        match = COMPRESS_TMP_RE.fullmatch(name)
+        if match is None or match[1] != task_id:
+            continue
+        try:
+            current = os.stat(name, dir_fd=logs_fd, follow_symlinks=False)
+            if not stat.S_ISREG(current.st_mode) or current.st_uid != uid:
+                continue
+            os.unlink(name, dir_fd=logs_fd)
+        except OSError:
+            continue
+        cleaned += 1
+    if cleaned:
+        with contextlib.suppress(OSError):
+            os.fsync(logs_fd)
+    return cleaned
+
+
+def _hash_fd(src_fd: int) -> tuple[int, str]:
+    """Read ``src_fd`` from offset 0 to EOF, returning ``(byte_count, sha256_hex)``."""
+    os.lseek(src_fd, 0, os.SEEK_SET)
+    hasher = hashlib.sha256()
+    total = 0
+    while chunk := os.read(src_fd, _CHUNK_BYTES):
+        hasher.update(chunk)
+        total += len(chunk)
+    return total, hasher.hexdigest()
+
+
+def compress_task_log_below(
+    logs_fd: int,
+    name: str,
+    *,
+    task_id: str,
+    min_bytes: int,
+    expected_info: os.stat_result | None = None,
+    verify_unchanged: Callable[[], bool] | None = None,
+) -> tuple[str, int, int]:
+    """Losslessly gzip-compress one regular raw log below ``logs_fd`` with full verification and safe recovery.
+
+    Returns ``(outcome, raw_bytes, compressed_bytes)`` where ``outcome`` is one of:
+    ``"compressed"``, ``"missing"``, ``"below_compress_threshold"``, ``"incompressible"``,
+    ``"compressed_exists"``, or ``"compress_refused"``.
+    """
+    _validate_name(name)
+    _validate_max_bytes(min_bytes, name="min_bytes")
+    if name.endswith(".gz"):
+        return "compress_refused", 0, 0
+    dst_name = f"{name}.gz"
+    tmp_name: str | None = None
+    tmp_unlinked = False
+    src_fd: int | None = None
+    tmp_fd: int | None = None
+    expected_id: tuple[int, int, int, int, int] | None = (
+        entry_identity(expected_info) if expected_info is not None else None
+    )
+
+    def _source_unchanged() -> bool:
+        if verify_unchanged is not None and not verify_unchanged():
+            return False
+        if expected_id is None:
+            return True
+        if entry_identity(os.stat(name, dir_fd=logs_fd, follow_symlinks=False)) != expected_id:
+            return False
+        return src_fd is None or entry_identity(os.fstat(src_fd)) == expected_id
+
+    try:
+        if verify_unchanged is not None and not verify_unchanged():
+            return "compress_refused", 0, 0
+        try:
+            src_fd = safe_open_below(logs_fd, name, os.O_RDONLY)
+        except FileNotFoundError:
+            return "missing", 0, 0
+        src_info = os.fstat(src_fd)
+        if expected_id is None:
+            expected_id = entry_identity(src_info)
+        elif entry_identity(src_info) != expected_id:
+            return "compress_refused", 0, 0
+        if src_info.st_size <= min_bytes:
+            return "below_compress_threshold", 0, 0
+        if not _source_unchanged():
+            return "compress_refused", 0, 0
+
+        # Handle preexisting destination (crash recovery after os.link, or ID reuse) without overwriting it.
+        dst_exists = True
+        try:
+            os.stat(dst_name, dir_fd=logs_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            dst_exists = False
+        if dst_exists:
+            raw_bytes, raw_digest = _hash_fd(src_fd)
+            if raw_bytes != src_info.st_size:
+                return "compress_refused", 0, 0
+            existing_fd = safe_open_below(logs_fd, dst_name, os.O_RDONLY)
+            try:
+                existing_size = os.fstat(existing_fd).st_size
+                decoded_bytes, decoded_digest = verify_gzip_fd(existing_fd)
+            finally:
+                os.close(existing_fd)
+            if (decoded_bytes, decoded_digest) != (raw_bytes, raw_digest):
+                return "compressed_exists", 0, 0
+            os.fsync(logs_fd)
+            if not _source_unchanged():
+                return "compress_refused", 0, 0
+            os.unlink(name, dir_fd=logs_fd)
+            os.fsync(logs_fd)
+            return "compressed", raw_bytes, existing_size
+
+        tmp_name = f".compress.{task_id}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=logs_fd,
+        )
+        hasher = hashlib.sha256()
+        raw_bytes = 0
+        # Duplicate tmp_fd so closing the gzip wrapper never closes tmp_fd before verification and fsync.
+        write_dup = os.dup(tmp_fd)
+        try:
+            raw_out = os.fdopen(write_dup, "wb", buffering=0)
+        except BaseException:
+            os.close(write_dup)
+            raise
+        with raw_out:
+            with gzip.GzipFile(
+                filename="", mode="wb", compresslevel=_GZIP_COMPRESS_LEVEL, mtime=0, fileobj=raw_out,
+            ) as gz_out:
+                while chunk := os.read(src_fd, _CHUNK_BYTES):
+                    hasher.update(chunk)
+                    raw_bytes += len(chunk)
+                    gz_out.write(chunk)
+            raw_out.flush()
+        if raw_bytes != src_info.st_size:
+            return "compress_refused", 0, 0
+        os.fsync(tmp_fd)
+        gz_size = os.fstat(tmp_fd).st_size
+        if gz_size >= raw_bytes:
+            return "incompressible", 0, 0
+        raw_digest = hasher.hexdigest()
+        verify_gzip_fd(tmp_fd, expected_sha256=raw_digest, expected_bytes=raw_bytes)
+        os.utime(tmp_fd, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
+        os.fsync(tmp_fd)
+        if not _source_unchanged():
+            return "compress_refused", 0, 0
+
+        try:
+            os.link(tmp_name, dst_name, src_dir_fd=logs_fd, dst_dir_fd=logs_fd)
+        except FileExistsError:
+            os.unlink(tmp_name, dir_fd=logs_fd)
+            tmp_unlinked = True
+            existing_fd = safe_open_below(logs_fd, dst_name, os.O_RDONLY)
+            try:
+                existing_size = os.fstat(existing_fd).st_size
+                decoded_bytes, decoded_digest = verify_gzip_fd(existing_fd)
+            finally:
+                os.close(existing_fd)
+            if (decoded_bytes, decoded_digest) != (raw_bytes, raw_digest):
+                return "compressed_exists", 0, 0
+            gz_size = existing_size
+            os.fsync(logs_fd)
+        else:
+            os.fsync(logs_fd)
+            os.unlink(tmp_name, dir_fd=logs_fd)
+            tmp_unlinked = True
+            os.fsync(logs_fd)
+
+        if not _source_unchanged():
+            return "compress_refused", 0, 0
+        os.unlink(name, dir_fd=logs_fd)
+        os.fsync(logs_fd)
+        return "compressed", raw_bytes, gz_size
+    except (OSError, ValueError, CorruptTaskLogError, UnsafeEntryError):
+        return "compress_refused", 0, 0
+    finally:
+        if tmp_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(tmp_fd)
+        if src_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(src_fd)
+        if tmp_name is not None and not tmp_unlinked:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=logs_fd)

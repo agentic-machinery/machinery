@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery import state_paths
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.repo_root import MachineryConfigError, primary_root, state_root
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.dispatcher.cli import ALIASES, finite_number
@@ -260,6 +260,29 @@ def read_text_excerpt(path: Path, max_chars: int) -> tuple[str | None, bool]:
     return text[:max_chars].rstrip() + "\n[truncated]", True
 
 
+def _read_task_log_excerpt(
+    path: Path,
+    max_chars: int,
+    *,
+    not_before: datetime | None = None,
+) -> str | None:
+    """Read a bounded UTF-8 excerpt from a raw or gzip-compressed task stream log."""
+    byte_cap = max(0, max_chars + 1) * 4  # not-a-parameter: max UTF-8 bytes per Unicode scalar
+    try:
+        data, truncated = task_log_io.read_task_log_bytes(
+            path,
+            max_bytes=byte_cap,
+            allow_truncate=True,
+            not_before=not_before,
+        )
+    except OSError:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if len(text) <= max_chars and not truncated:
+        return text
+    return text[:max_chars].rstrip() + "\n[truncated]"
+
+
 def resolve_existing_path(raw_path: Any, repo_root: Path) -> Path | None:
     if not raw_path:
         return None
@@ -307,12 +330,9 @@ def summarize_task(
     if include_logs:
         task_id = str(task.get("task_id") or "")
         log_dir = tasks_dir(repo_root) / "logs"
-        stdout_path = log_dir / f"{task_id}.stdout.log"
-        stderr_path = log_dir / f"{task_id}.stderr.log"
-        if stdout_path.exists():
-            stdout_excerpt, _ = read_text_excerpt(stdout_path, max_log_chars)
-        if stderr_path.exists():
-            stderr_excerpt, _ = read_text_excerpt(stderr_path, max_log_chars)
+        not_before = task_log_io.run_not_before(task)
+        stdout_excerpt = _read_task_log_excerpt(log_dir / f"{task_id}.stdout.log", max_log_chars, not_before=not_before)
+        stderr_excerpt = _read_task_log_excerpt(log_dir / f"{task_id}.stderr.log", max_log_chars, not_before=not_before)
 
     status = str(task.get("status") or "unknown")
     pr_urls = extract_pr_urls(result_excerpt, task.get("stderr_excerpt"))

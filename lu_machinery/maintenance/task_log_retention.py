@@ -5,14 +5,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import gzip
 import hashlib
 import json
 import logging
 import math
 import os
 import re
-import secrets
 import stat
 import subprocess
 import time
@@ -27,8 +25,15 @@ from typing import Any
 
 from lu_machinery import state_paths
 from lu_machinery.api import model_stats_rows
-from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
-from lu_machinery.common.task_log_io import CorruptTaskLogError, verify_gzip_fd
+from lu_machinery.common.task_log_io import (
+    COMPRESS_TMP_RE as _COMPRESS_TMP_RE,
+)
+from lu_machinery.common.task_log_io import (
+    compress_task_log_below,
+)
+from lu_machinery.common.task_log_io import (
+    entry_identity as _entry_identity,
+)
 from lu_machinery.common.task_scratch import ContainmentError, _rmdir_held, _rmtree_fd, fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.config_layer import ConfigLayerError, load_config_data
@@ -60,8 +65,6 @@ _RECORD = "record"
 _RESULT = ".result"
 _LOCK = ".json.lock"
 _COMPRESS_TMP = "compress_tmp"
-_COMPRESS_CHUNK_BYTES = 65536  # not-a-parameter: internal streaming gzip buffer size
-_COMPRESS_LEVEL = 6
 _SUFFIXES = tuple(sorted(_DISPATCHER_SIDECAR_SUFFIXES, key=len, reverse=True))
 _ORPHAN_SIDECARS = (frozenset(_SUFFIXES) - {_LOCK, _RESULT}) | {"stream_log"}
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -71,7 +74,6 @@ _RUN_NONCE = re.compile(r"[a-f0-9]{32}")
 _ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}(?=:)")
 _RAW_STREAM_LOG = re.compile(r"(.+)\.(?:stdout|stderr)\.log")
 _LOG_NAME = re.compile(r"(.+)\.(?:(?:stdout|stderr)\.log(?:\.gz)?|[a-f0-9]{32}\.sources\.jsonl)")
-_COMPRESS_TMP_RE = re.compile(r"\.compress\.(.+)\.[1-9][0-9]*\.[0-9a-f]{16}\.tmp")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 # Bound descriptors and time spent holding the archive lock during large sweeps.
@@ -745,10 +747,6 @@ def _archive_matches(tasks_fd: int, archive_fd: int | None) -> bool:
     return archive_fd is not None and stat.S_ISDIR(current.st_mode) and os.path.samestat(current, os.fstat(archive_fd))
 
 
-def _entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, stat.S_IFMT(info.st_mode)
-
-
 def _apply_family(
     entries: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
     *, check_orphan: Callable[[Entry], str | None] | None = None,
@@ -802,7 +800,12 @@ def _cleanup_compress_tmp(entries: list[Entry], fds: dict[str, int]) -> int:
             continue
         try:
             current = os.stat(entry.name, dir_fd=logs_fd, follow_symlinks=False)
-            if current.st_uid != uid or _entry_identity(current) != _entry_identity(entry.info):
+            if (
+                current.st_uid != uid
+                or current.st_dev != entry.info.st_dev
+                or current.st_ino != entry.info.st_ino
+                or stat.S_IFMT(current.st_mode) != stat.S_IFMT(entry.info.st_mode)
+            ):
                 continue
             os.unlink(entry.name, dir_fd=logs_fd)
         except OSError:
@@ -820,109 +823,26 @@ def _compress_entry(
     records: dict[tuple[str, str], tuple[dict, str]],
     fds: dict[str, int],
     *,
+    min_bytes: int,
     check_orphan: Callable[[Entry], str | None] | None = None,
 ) -> tuple[str, int, int]:
-    """Losslessly compress one raw log via exclusive staging, full-stream proof, and no-overwrite link."""
-    logs_fd = fds["logs"]
-    dst_name = f"{entry.name}.gz"
-    tmp_name: str | None = None
-    tmp_unlinked = False
-    src_fd: int | None = None
-    tmp_fd: int | None = None
+    """Losslessly compress one raw log via the shared descriptor-safe task_log_io primitive."""
+    if entry.task_id is None:
+        return "compress_refused", 0, 0
 
-    def _source_unchanged() -> bool:
+    def _verify_unchanged() -> bool:
         if check_orphan is not None and check_orphan(entry) is not None:
             return False
-        if not _unchanged(fds, records):
-            return False
-        if _entry_identity(os.stat(entry.name, dir_fd=logs_fd, follow_symlinks=False)) != _entry_identity(entry.info):
-            return False
-        return src_fd is None or _entry_identity(os.fstat(src_fd)) == _entry_identity(entry.info)
+        return _unchanged(fds, records)
 
-    try:
-        if not _source_unchanged():
-            return "compress_refused", 0, 0
-        src_fd = safe_open_below(logs_fd, entry.name, os.O_RDONLY)
-        src_info = os.fstat(src_fd)
-        if _entry_identity(src_info) != _entry_identity(entry.info):
-            return "compress_refused", 0, 0
-
-        tmp_name = f".compress.{entry.task_id}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-        tmp_fd = os.open(
-            tmp_name,
-            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-            dir_fd=logs_fd,
-        )
-        hasher = hashlib.sha256()
-        raw_bytes = 0
-        # Duplicate tmp_fd so closing the gzip wrapper never closes tmp_fd before verification and fsync.
-        write_dup = os.dup(tmp_fd)
-        try:
-            raw_out = os.fdopen(write_dup, "wb", buffering=0)
-        except BaseException:
-            os.close(write_dup)
-            raise
-        with raw_out:
-            with gzip.GzipFile(
-                filename="", mode="wb", compresslevel=_COMPRESS_LEVEL, mtime=0, fileobj=raw_out,
-            ) as gz_out:
-                while chunk := os.read(src_fd, _COMPRESS_CHUNK_BYTES):
-                    hasher.update(chunk)
-                    raw_bytes += len(chunk)
-                    gz_out.write(chunk)
-            raw_out.flush()
-        if raw_bytes != src_info.st_size:
-            return "compress_refused", 0, 0
-        os.fsync(tmp_fd)
-        gz_size = os.fstat(tmp_fd).st_size
-        if gz_size >= raw_bytes:
-            return "incompressible", 0, 0
-        raw_digest = hasher.hexdigest()
-        verify_gzip_fd(tmp_fd, expected_sha256=raw_digest, expected_bytes=raw_bytes)
-        os.utime(tmp_fd, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
-        os.fsync(tmp_fd)
-        if not _source_unchanged():
-            return "compress_refused", 0, 0
-
-        try:
-            os.link(tmp_name, dst_name, src_dir_fd=logs_fd, dst_dir_fd=logs_fd)
-        except FileExistsError:
-            os.unlink(tmp_name, dir_fd=logs_fd)
-            tmp_unlinked = True
-            existing_fd = safe_open_below(logs_fd, dst_name, os.O_RDONLY)
-            try:
-                existing_size = os.fstat(existing_fd).st_size
-                decoded_bytes, decoded_digest = verify_gzip_fd(existing_fd)
-            finally:
-                os.close(existing_fd)
-            if (decoded_bytes, decoded_digest) != (raw_bytes, raw_digest):
-                return "compressed_exists", 0, 0
-            gz_size = existing_size
-            os.fsync(logs_fd)
-        else:
-            os.fsync(logs_fd)
-            os.unlink(tmp_name, dir_fd=logs_fd)
-            tmp_unlinked = True
-            os.fsync(logs_fd)
-
-        if not _source_unchanged():
-            return "compress_refused", 0, 0
-        os.unlink(entry.name, dir_fd=logs_fd)
-        os.fsync(logs_fd)
-        return "compressed", raw_bytes, gz_size
-    except (OSError, ValueError, CorruptTaskLogError, UnsafeEntryError):
-        return "compress_refused", 0, 0
-    finally:
-        if tmp_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(tmp_fd)
-        if src_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(src_fd)
-        if tmp_name is not None and not tmp_unlinked:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=logs_fd)
+    return compress_task_log_below(
+        fds["logs"],
+        entry.name,
+        task_id=entry.task_id,
+        min_bytes=min_bytes,
+        expected_info=entry.info,
+        verify_unchanged=_verify_unchanged,
+    )
 
 
 @dataclass
@@ -1083,8 +1003,6 @@ def sweep(
                                 entry.compress_reason = "past_compress_floor"
                             else:
                                 entry.compress_reason = c_hold
-                    if apply and compress and blocked.get(task_id) is None and not _family_hold(task_id, family, keep):
-                        result.cleaned_tmp += _cleanup_compress_tmp(family, fds)
                     if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.
                         family.sort(key=lambda e: (e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
@@ -1096,12 +1014,20 @@ def sweep(
                             for entry in family:
                                 if entry.state == "eligible" and entry.reason != "deleted":
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
+                    # Clean orphan staging links after expiry unlink so unlinking a hard-linked tmp
+                    # never bumps a doomed .gz file's ctime before _apply_family checks it (#3718 F3).
+                    if apply and compress and blocked.get(task_id) is None and not _family_hold(task_id, family, keep):
+                        result.cleaned_tmp += _cleanup_compress_tmp(family, fds)
                     if apply and compress and any(entry.compress_eligible for entry in family):
                         for entry in family:
                             if not entry.compress_eligible:
                                 continue
                             outcome, before_b, after_b = _compress_entry(
-                                entry, records, fds, check_orphan=None if records else check_orphan_compress,
+                                entry,
+                                records,
+                                fds,
+                                min_bytes=compress_min_bytes,
+                                check_orphan=None if records else check_orphan_compress,
                             )
                             entry.compress_reason = outcome
                             if outcome == "compressed":

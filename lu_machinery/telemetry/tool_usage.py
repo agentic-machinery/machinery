@@ -15,11 +15,12 @@ import shlex
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from lu_machinery.agent_runtime.tool_calls import normalize_tool_calls
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 
 MAX_LOG_BYTES = 32 * 1024 * 1024
 MAX_COMMAND_INPUT_CHARS = 8_192
@@ -735,8 +736,14 @@ def _agy(event: Mapping[str, Any], collector: _Collector) -> bool:
     return True
 
 
-def _events(path: Path, max_bytes: int, usage: ToolUsage) -> Iterator[Mapping[str, Any]]:
-    with path.open("rb") as stream:
+def _events(
+    path: Path,
+    max_bytes: int,
+    usage: ToolUsage,
+    *,
+    not_before: float | datetime | None = None,
+) -> Iterator[Mapping[str, Any]]:
+    with task_log_io.open_task_log(path, max_bytes=max_bytes + 1, allow_truncate=True, not_before=not_before) as stream:
         # Each read is bounded by the budget left, so one long line is never read or held past the cap.
         while line := stream.readline(max_bytes - usage.bytes_read + 1):
             if usage.bytes_read + len(line) > max_bytes:
@@ -753,11 +760,16 @@ def _events(path: Path, max_bytes: int, usage: ToolUsage) -> Iterator[Mapping[st
                 yield event
 
 
-def summarize_log(path: Path, *, max_bytes: int = MAX_LOG_BYTES) -> ToolUsage | None:
+def summarize_log(
+    path: Path,
+    *,
+    max_bytes: int = MAX_LOG_BYTES,
+    not_before: float | datetime | None = None,
+) -> ToolUsage | None:
     """The tool usage in one provider stdout log, reading at most ``max_bytes``; None when it cannot be read."""
     collector = _Collector()
     try:
-        for event in _events(path, max_bytes, collector.usage):
+        for event in _events(path, max_bytes, collector.usage, not_before=not_before):
             if _claude(event, collector) or _codex(event, collector) or _agy(event, collector):
                 continue
             for call in normalize_tool_calls([event]):
@@ -775,4 +787,4 @@ def record_tool_usage(record: Mapping[str, Any], *, max_bytes: int = MAX_LOG_BYT
     stdout = paths.get("stdout") if isinstance(paths, Mapping) else None
     if not isinstance(stdout, str) or not stdout:
         return None
-    return summarize_log(Path(stdout), max_bytes=max_bytes)
+    return summarize_log(Path(stdout), max_bytes=max_bytes, not_before=task_log_io.run_not_before(record))

@@ -21,6 +21,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from lu_machinery.common import task_log_io
 from lu_machinery.dispatcher import environment, scratch, store, worker
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.dispatcher.write_boundary import verify as verify_write_boundary
@@ -179,7 +180,9 @@ case "$prompt" in
     )
     record = sandbox.settle(dispatched.stdout.splitlines(), expected=0 if second == "kept" else 1)
     launches = 1 if second in {"ambiguous", "quoted"} else 2
-    trace = (sandbox.tasks / "logs" / f"{record['task_id']}.stderr.log").read_text()
+    trace = task_log_io.read_task_log_bytes(
+        sandbox.tasks / "logs" / f"{record['task_id']}.stderr.log",
+    )[0].decode("utf-8")
     frames = trace.split("TEST_PROMPT_BEGIN\n")[1:]
     assert len(frames) == launches
     assert all("\nTEST_PROMPT_END\n" in frame for frame in frames)

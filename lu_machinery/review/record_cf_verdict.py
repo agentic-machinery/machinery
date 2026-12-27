@@ -51,7 +51,7 @@ import yaml
 
 from lu_machinery.agent_identity import normalize_seat
 from lu_machinery.ci.deploy_paths import DeployPathsError
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.safe_open import safe_open_below
@@ -5729,12 +5729,20 @@ def _require_ukrainian_claim_support(
     else:
         retained = _retained_relay_sources(task, task_id, task_root)
         if retained is None:
-            path = _hot_or_archived(task_root, f"logs/{task_id}.stdout.log")
+            raw_rel = f"logs/{task_id}.stdout.log"
             allowed_roots = _task_allowed_sources_roots(task_root, task_id)
             saved_outputs = _read_saved_tool_results(task_root, task_id)
+            not_before = task_log_io.run_not_before(task)
             try:
+                try:
+                    raw_bytes, _ = task_log_io.read_task_log_bytes(task_root / raw_rel, not_before=not_before)
+                except FileNotFoundError:
+                    raw_bytes, _ = task_log_io.read_task_log_bytes(
+                        task_root / ARCHIVE_DIR_NAME / raw_rel,
+                        not_before=not_before,
+                    )
                 events = captured_sources_events(
-                    path.read_text(encoding="utf-8"),
+                    raw_bytes.decode("utf-8"),
                     allowed_output_roots=allowed_roots,
                     saved_step_outputs=saved_outputs,
                 )
