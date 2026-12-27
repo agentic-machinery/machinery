@@ -86,7 +86,7 @@ rules use filesystem ages and their own exclusions.
 | --- | --- |
 | Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window; a recorded `task_scratch` is purged by the next run instead. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; a FIFO or a socket no process has bound does not either. Registered worktrees, mounts, foreign owners, live processes, task references and bound sockets still preserve it. |
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
-| Unregistered Git tree or tree with hard-linked content (outside a recorded `task_scratch`) | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
+| Unregistered Git tree or directory with hard-linked content (outside a recorded `task_scratch`) | Ended worker scratch saves and verifies unpublished Git work under `<state-root>/batch_state/cto-scratch-saved/<YYYYMMDD>/` before quarantine, checks external worktrees and `objects/info/alternates` borrowers, and allows directory hard links while keeping outside links intact; top-level hard-linked files stay preserved. |
 | Tree containing sockets or FIFOs (outside a recorded `task_scratch`) | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
 | `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
 | Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
@@ -201,8 +201,8 @@ left in the ledger quarantine keep their recorded recovery and purge path.
 Invalid `LU_SCRATCH_SCAN_ROOT` configuration reports `scan_root_invalid` and a
 nonzero exit while preserving the summary of any general temp-sweep actions
 already applied. It never falls back to host roots. General temporary
-directories and older ledger entries keep Git and hard-link preservation,
-including `purge_problem` and its default `tree_facts` check.
+directories keep top-level hard-link protection and save unpublished Git work
+before quarantine; older entries without `git_checked` keep `purge_git_metadata`.
 
 ### Other scratch
 
@@ -229,8 +229,9 @@ of these hold:
   `systemd-`, and it is not a harness runtime name (`codex-`, `gemini-` and
   the like).
 - The entry is not managed scratch (`LU_SCRATCH_ROOT`, the runtime temp base,
-  `TMPDIR`), not a registered worktree, holds no `.git` metadata, has no
-  hard-linked content, and is not on another device or a mount point.
+  `TMPDIR`), not an external/registered worktree, has no `alternates` borrowers,
+  no top-level hard link, no collected files, and is not a mount point; any Git
+  repos inside have unpublished work saved and verified before quarantine.
 
 An entry whose name maps to a dispatch task still follows the task rules from
 #8755: it goes only once that task has settled. The scratch rule never
@@ -277,9 +278,10 @@ sockets do not block quarantine or purge, while registered worktrees, mounts,
 foreign owners, bound sockets (`live_socket` / `special_file`), live processes
 and task references still keep it. A socket is dead when the kernel refuses a
 datagram `connect` to it, which it does only when no process in any network
-namespace has it bound; every other answer keeps the tree. Unrecorded or
-inode-mismatched directories keep the full `.git`, hard-link and special-file
-guards.
+namespace has it bound; every other answer keeps the tree. Directory hard links
+do not block reclamation (outside links stay intact; top-level hard-linked files
+stay kept). Git repos in ended scratch check external worktrees and `alternates`
+borrowers, save and verify unpublished work under `<state-root>/batch_state/cto-scratch-saved/<YYYYMMDD>/` (`--recovery-dir`), re-verify before purge, set `purge_next_run` after twelve quiet hours under `/var/tmp` (outside `/var/tmp/lu`), protect collected files, and expire verified dated recovery dirs after fourteen days.
 
 Rule of 2026-12-25 (operator decision, #3169): scratch, sockets, unpacked copies
 and worktrees of a settled task go at its end, in the same step. What cannot go

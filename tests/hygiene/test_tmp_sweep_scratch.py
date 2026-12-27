@@ -6,9 +6,13 @@ import errno
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +20,7 @@ import pytest
 from lu_machinery.common import task_scratch
 from lu_machinery.hygiene import tmp_sweep as sweep
 from lu_machinery.hygiene.retention_engine import reap_attributed_temp
+from lu_machinery.orchestration.execution_safe_git import safe_git_env
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -805,3 +810,85 @@ def test_cli_summary_has_counts_without_names(scratch, capsys):
     with pytest.raises(SystemExit) as exc:
         sweep.main([*argv, "--scratch-quiet-hours", "0"])
     assert exc.value.code == 2
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", *args], cwd=cwd, env=safe_git_env() | {"GIT_ALLOW_PROTOCOL": "file"}, capture_output=True, text=True, check=True).stdout.strip()
+def _mkrepo(path, fname, text, commit=True):
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init")
+    (path / fname).write_text(text)
+    for args in ((("add", fname), ("commit", "-m", "init")) if commit else ()):
+        _git(path, *args)
+def _age(*roots):
+    for node in (n for r in roots for n in [*sorted(r.rglob("*"), reverse=True), r]):
+        os.utime(node, (OLD, OLD), follow_symlinks=False)
+def test_unpublished_git_work_saved_recovered_and_purged_within_24h(scratch, tmp_path, monkeypatch):
+    """Defect class (#3198): legacy/peer worker scratch with Git repos, stashes, filters, nested clones or hardlinks stayed forever or lost work."""
+    root, recovery, origin, clock = Path(tempfile.mkdtemp(prefix="heldout-3198-", dir="/var/tmp")), tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, tmp_path / "origin.git", SimpleNamespace(now=time.time() + 3 * DAY)
+    outside, peer, unborn, clean, rec_stub, marker = root.parent / f"outside-hl-{root.name}", root / "peer-task-1", root / "legacy-task-1", root / "peer-clean", root / "rec-stub-1", tmp_path / "filter-ran"
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: clock.now))
+    _git(tmp_path, "init", "--bare", str(origin))
+    try:
+        for dst in (peer / "repo", clean / "repo"):
+            _git(tmp_path, "clone", str(origin), str(dst))
+        (peer / "repo" / ".gitattributes").write_text("*.txt diff=up filter=f\n")
+        for text, cmds in (("base\n", (("add", "."), ("commit", "-m", "base"), ("push", "-u", "origin", "HEAD"))), ("s1\n", (("stash", "push", "-m", "s1"),)), ("s2\n", (("stash", "push", "-m", "s2"),)), ("base\nunpushed\n", (("commit", "-am", "local"),)), ("base\nunpushed\ndirty\n", (("config", "diff.up.textconv", "tr a-z A-Z"), ("config", "filter.f.clean", f"sh -c 'touch {marker}; tr a-z A-Z'")))):
+            (peer / "repo" / "tracked.txt").write_text(text)
+            for c in cmds:
+                _git(peer / "repo", *c)
+        (peer / "repo" / "unique.txt").write_text("untracked\n")
+        os.link(peer / "repo" / "unique.txt", outside)
+        for p, fn, txt in ((peer / "repo" / "vendor", "sub.txt", "nested\n"), (unborn / "fresh", "draft.txt", "unborn\n")):
+            _mkrepo(p, fn, txt, False)
+        for sub, body in ((rec_stub / "bad-link" / ".git", "gitdir: /nonexistent/x\n"), (rec_stub / "bad-head" / ".git" / "HEAD", "bad\n")):
+            sub.parent.mkdir(parents=True, exist_ok=True)
+            sub.write_text(body)
+        st = rec_stub.lstat()
+        for tid, ex in (("legacy-task-1", {}), ("rec-stub-1", {"task_scratch": {"path": str(rec_stub), "dev": st.st_dev, "ino": st.st_ino}})):
+            (scratch.tasks / f"{tid}.json").write_text(json.dumps({"task_id": tid, "status": "done", "finished_at": "2020-01-01T00:00:00Z", **ex}))
+        _age(peer, unborn, clean, rec_stub)
+        kw = dict(temp_root=root, task_root=scratch.tasks, repo_root=tmp_path, scratch=sweep.ScratchPolicy(), recovery_dir=recovery, apply=True)
+        r1 = sweep.sweep(**kw)
+        clock.now += 3600
+        r2 = sweep.sweep(**kw)
+        bundles = sorted(recovery.glob("*/*/manifest.json"))
+        peer_dir, unborn_dir, restored = next(p.parent for p in bundles if "peer-task-1" in p.parent.name), next(p.parent for p in bundles if "legacy-task-1" in p.parent.name), tmp_path / "restored"
+        _git(tmp_path, "clone", str(origin), str(restored))
+        for a in (("fetch", str(next(peer_dir.glob("*-repo.bundle"))), "HEAD:refs/heads/recovered"), ("fetch", str(next(peer_dir.glob("*.stashes.bundle"))), "refs/stashes/*:refs/stashes/*"), ("checkout", "recovered"), ("apply", str(next(peer_dir.glob("*.patch"))))):
+            _git(restored, *a)
+        with tarfile.open(next(peer_dir.glob("*-repo.untracked.tgz")), "r:gz") as t1, tarfile.open(next(peer_dir.glob("*vendor.untracked.tgz")), "r:gz") as t2, tarfile.open(next(unborn_dir.glob("*.untracked.tgz")), "r:gz") as t3:
+            assert (r1["errors"], r2["errors"], r1["quarantined_entries"], r2["purged_entries"], len(bundles), marker.exists(), any(d.exists() for d in (peer, unborn, clean, rec_stub)), outside.read_text(), _git(restored, "show", "refs/stashes/0:tracked.txt"), _git(restored, "show", "refs/stashes/1:tracked.txt"), t1.extractfile("unique.txt").read(), t2.extractfile("sub.txt").read(), t3.extractfile("draft.txt").read(), (restored / "tracked.txt").read_text()) == (0, 0, 4, 4, 2, False, False, "untracked\n", "s1", "s2", b"untracked\n", b"nested\n", b"unborn\n", "base\nunpushed\ndirty\n")
+    finally:
+        outside.unlink(missing_ok=True)
+        shutil.rmtree(root, ignore_errors=True)
+def test_git_recovery_guards_and_14d_cto_saved_scratch_retention(scratch, tmp_path, monkeypatch):
+    """Defect class (#3198): incomplete saves, borrowed objects (incl. excluded/other temp), worktrees (both directions), collected files, running tasks or <14d recovery deleted."""
+    recovery, other_tmp = tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, tmp_path / "other-tmp"
+    other_tmp.mkdir()
+    monkeypatch.setattr(sweep, "SYSTEM_TEMP_AREAS", (scratch.root, other_tmp))
+    donor, donor2, donor3, borrower, ext_repo, wt_holder, wt_main, pdf_dir, running, bad_save = scratch.root / "donor", scratch.root / "donor-excl", scratch.root / "donor-other", scratch.root / "borrower", tmp_path / "ext-repo", scratch.root / "has-worktree", scratch.root / "wt-main", scratch.tree("has-pdf"), scratch.tree("live-task"), scratch.root / "bad-save"
+    for d, dst in ((donor, borrower / "repo"), (donor2, scratch.root / "claude-seat" / "repo"), (donor3, other_tmp / "other-borrower" / "repo")):
+        _mkrepo(d / "repo", "a.txt", "v\n")
+        _git(tmp_path, "clone", "--shared", str(d / "repo"), str(dst))
+    for rwt, br, dst in ((ext_repo, "b1", wt_holder / "wt"), (wt_main / "repo", "b2", tmp_path / "ext-wt")):
+        _mkrepo(rwt, "m.txt", "v\n")
+        _git(rwt, "worktree", "add", "-b", br, str(dst))
+    _mkrepo(bad_save / "repo", "u.txt", "v\n", False)
+    (pdf_dir / "book.pdf").write_bytes(b"%PDF-" + b"x" * 2048)
+    (scratch.tasks / "live-task.json").write_text(json.dumps({"task_id": "live-task", "status": "running"}))
+    _age(donor, donor2, donor3, borrower, wt_holder, wt_main, pdf_dir, running, bad_save)
+    real_save = sweep._save_unpublished_git
+    monkeypatch.setattr(sweep, "_save_unpublished_git", lambda p, *a, **kw: (None, None, "git_save_failed") if p.name == "bad-save" else real_save(p, *a, **kw))
+    by = {r["name"]: (r["decision"], r["reason"]) for r in scratch.run(apply=True, recovery_dir=recovery)["rows"]}
+    assert [by[k] for k in ("donor", "donor-excl", "donor-other", "has-worktree", "wt-main", "has-pdf", "live-task", "bad-save")] == [("preserve", "borrowed_git_objects")] * 3 + [("preserve", "registered_worktree")] * 2 + [("preserve", "collected_files"), ("preserve", "task_not_settled"), ("preserve", "git_save_failed")] and by["borrower"][0] == "quarantined"
+    monkeypatch.setattr(sweep, "_save_unpublished_git", real_save)
+    assert scratch.run(apply=True, recovery_dir=recovery)["quarantined_entries"] == 1
+    next(recovery.rglob("*.untracked.tgz")).write_bytes(b"corrupted")
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: scratch.now + 8 * DAY))
+    legacy_cto, legacy_bad, inv = recovery / "20261227", recovery / "20200102", sweep.TaskInventory({}, frozenset(), True)
+    for d, fn, body in ((legacy_cto, "t1.patch", "diff\n"), (legacy_bad, "notes.txt", "x\n")):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / fn).write_text(body)
+    early, later = [sweep.expire_recovery_dir(recovery, now=time.time() + days * DAY, retention_s=sweep.RECOVERY_RETENTION_S, tasks=inv, references=[], process_complete=True, repo_root=tmp_path, apply=True) for days in (9, 16)]
+    assert any(r["reason"] == "purge_recovery_incomplete" for r in scratch.run(apply=True, recovery_dir=recovery)["rows"]) and (early["expired_entries"], later["expired_entries"], legacy_cto.exists(), legacy_bad.is_dir(), later["by_reason"]["recovery_unverified_content"]) == (0, 1, False, True, 1) and early["by_reason"]["recovery_within_window"] >= 1
