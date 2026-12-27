@@ -642,6 +642,20 @@ def test_fault_online_brings_the_earlier_state_back_and_stops_the_page(site, for
     assert len(site.questions) == 1 and "public_after_s" not in entry
 
 
+def test_take_back_of_first_publication_propagates_unreadable_switch(site):
+    """Defect class: a failed read of the switch looks like a confirmed public page."""
+    switch = proof.SWITCH["bio"].format("example")
+
+    def get(endpoint):
+        if endpoint.startswith(f"contents/{switch}?"):
+            raise OSError("switch unavailable")
+        return site.get(endpoint)
+
+    publisher = public.Publisher(site.ctx, get, tutor=site.tutor, root=site.batch)
+    with pytest.raises(OSError, match="switch unavailable"):
+        publisher._recorded(PUBLIC, {"faults": ["missing picture"]}, NEW, None, LANDED)
+
+
 @pytest.mark.parametrize("former, brought", [([], NEW), ([FORMER], NEW), (["3" * 64, FORMER], "3" * 64), ([], FORMER), ([], "index stays")])
 def test_faulty_page_that_nobody_brought_back_is_not_called_repaired(site, former, brought):
     """Defect class: the word of the small task, or any other edition, counts instead of the one that was ordered."""

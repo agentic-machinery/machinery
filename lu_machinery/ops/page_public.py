@@ -310,7 +310,10 @@ class Publisher(work.Work):
         """The commit of main that holds what the small task had to bring there."""
         read = proof.contents(self.get, main)
         if live["faults"]:
-            back = self._edition(name, main)["selected"]["sha256"] == former if former else proof.hidden(name, read) and read(INDEX.format(name)) is None
+            if former:
+                back = self._edition(name, main)["selected"]["sha256"] == former
+            else:
+                back = proof.hidden(name, read, strict=True) and read(INDEX.format(name)) is None
             if not back:
                 raise NeedsDecision(f"It shows a fault online ({'; '.join(live['faults'])[:300]}), and its earlier state is not on main")
             return main

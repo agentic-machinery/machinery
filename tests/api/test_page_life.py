@@ -933,7 +933,7 @@ def test_finding7_page_edit_after_check_or_verdict_marks_step_outdated(tmp_path:
     _populate_sample_repo(repo)
     # Edit entry.json in a newer commit without updating source-checks or language-checks!
     entry_path = repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"
-    _write_json(entry_path, {"title": "Олекса Довбуш (edited)", "published": True, "whats_new": {"date": "2026-12-25"}})
+    _write_json(entry_path, {"title": "Олекса Довбуш", "html": "певний час", "published": True, "whats_new": {"date": "2026-12-25"}})
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, timeout=30)
     env = {
         "GIT_AUTHOR_DATE": _LATER,
