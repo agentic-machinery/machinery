@@ -57,13 +57,10 @@ subscription_pools:
     route: {agent: claude, account: a}
     reset_model: fixed_anchor
     window_hours: 168
-    # Twice the even rate from the reset: the allowance is used 3.5 days after each reset.
-    deplete_within_hours: 84
   "claude:b":
     route: {agent: claude, account: b}
     reset_model: fixed_anchor
     window_hours: 168
-    deplete_within_hours: 84
   "codex:a":
     route: {agent: codex, account: sub}
     reset_model: rolling
