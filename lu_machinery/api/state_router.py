@@ -3112,8 +3112,8 @@ def _age_codexbar_sources(
 
 
 # Why ``preferred_claude_account`` names an account or none (#2216): the unpinned dispatch pick's reason.
-PREFERRED_CLAUDE_REASONS = frozenset({
-    "largest_deficit", "default_ahead_of_line", "none_behind_pace", "pace_unknown", "no_paced_route",
+PREFERRED_CLAUDE_REASONS = dispatch_pace.CHOICE_REASONS | frozenset({
+    "none_behind_pace", "pace_unknown", "no_paced_route",
     "budget_stale", "budget_malformed", "budget_unreadable", "default_account_refused",
 })
 
@@ -3122,8 +3122,7 @@ def _preferred_claude_account(payload: Mapping[str, Any]) -> tuple[str | None, s
     """The Claude account an unpinned dispatch takes now, and why (#2216).
 
     The dispatcher's own rule (:func:`lu_machinery.dispatcher.pool_pace.choose`) on the served
-    pools: the account furthest behind its bound plan or reset target, never a used-up or closed
-    (``conserve``) pool. When no account is behind pace the dispatcher keeps its default account,
+    pools, never a used-up or closed (``conserve``) pool. When no account is behind pace the dispatcher keeps its default account,
     and this names none, with the reason. Display only: dispatch admission still decides.
     """
     try:

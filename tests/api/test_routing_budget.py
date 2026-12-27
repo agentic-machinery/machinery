@@ -2321,7 +2321,7 @@ def test_spend_down_pool_uses_credit_headroom_skips_pace_cap_and_conserve_while_
 
     # Dispatcher pool_pace.choose uses codex:a credit headroom without penalizing it for negative weekly deficit.
     choice = pool_pace.choose("codex", "sub", pub, lambda _label: None, now=now)
-    assert (choice["chosen"], choice["source"], choice["reason"]) == ("sub", "pace", "largest_deficit")
+    assert (choice["chosen"], choice["source"], choice["reason"]) == ("sub", "pace", "sibling_ahead_of_line")
 
     # 2. Weekly plan 100% used on codex:a with positive credits stays cool/spend_down (not near_cap).
     weekly_full = subscriptions.pool_status(
