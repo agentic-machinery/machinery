@@ -212,7 +212,8 @@ def test_placed_agy_commit_preserves_the_projected_registry_across_hook_reentry(
     env = dict(layout.env, PATH=f"{tmp_path}:{os.defpath}", HOME=str(tmp_path), TMPDIR=str(tmp_path),
                LU_PYTHON=layout.data["runtime"]["python"], LU_TASK_SCRATCH=str(tmp_path),
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    subprocess.run(["bash", str(root / "lu_machinery/install_git_hooks.sh")], cwd=repo, env=env, check=True, timeout=30)
+    installer = Path(host_context.__file__).with_name("install_git_hooks.sh")
+    subprocess.run(["bash", installer], cwd=repo, env=env, check=True, timeout=30)
 
     # Answer only the fixture's ownership query locally. Use the actual placed-worker scope reader.
     nonce = "a" * 32
@@ -238,7 +239,9 @@ def test_placed_agy_commit_preserves_the_projected_registry_across_hook_reentry(
         run_git(repo, "add", "note")
         cmd = ["bwrap", "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
                "--unshare-pid", "--bind", str(tmp_path), str(tmp_path),
-               "--ro-bind", str(layout.file), default, "--ro-bind", str(config), str(config),
+               # A clean runner has no mount point for the binding under the read-only root.
+               "--tmpfs", "/etc", "--ro-bind", str(layout.file), default, "--remount-ro", "/etc",
+               "--ro-bind", str(config), str(config),
                "--", "git", "commit", "-qm", message]
         return subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True, timeout=30, check=False)
 
