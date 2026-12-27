@@ -5147,7 +5147,7 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
             row["isInMergeQueue"] = membership.get("isInMergeQueue")
             row["autoMergeRequest"] = membership.get("autoMergeRequest")
             state = membership.get("mergeStateStatus")
-            row["mergeStateStatus"] = state if state in _MERGE_STATES else "UNKNOWN"
+            row["mergeStateStatus"] = state if isinstance(state, str) and state in _MERGE_STATES else "UNKNOWN"
         repository["pullRequests"] = {"totalCount": len(rows), "pageInfo": {"hasNextPage": False}, "nodes": rows}
         value = {"data": data}
     elif operation == "queue-status":

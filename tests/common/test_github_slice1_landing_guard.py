@@ -912,7 +912,7 @@ def queue_snapshot(tmp_path, monkeypatch, members, errors=()):
 
 def test_queue_snapshot_costs_two_requests_for_any_number_of_pull_requests(tmp_path, monkeypatch):
     """Defect class: the snapshot costs one more request for each open pull request (#3379, #3198)."""
-    states = ["DRAFT", "CLEAN", "BLOCKED", "BEHIND", "DIRTY", "UNSTABLE", "HAS_HOOKS", "UNKNOWN", None]
+    states = ["DRAFT", "CLEAN", "BLOCKED", "BEHIND", "DIRTY", "UNSTABLE", "HAS_HOOKS", None, ["CLEAN"]]
     members = {
         n: {"isInMergeQueue": n == 2, "autoMergeRequest": None, "mergeStateStatus": state}
         for n, state in enumerate(states, start=1)
