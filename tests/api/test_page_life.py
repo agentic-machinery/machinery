@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -2755,6 +2756,54 @@ def test_repeated_rows_neither_stop_the_page_list_nor_get_lost_in_the_detail(
         expected = page_life.project_detail_response(snap, kind="bio", slug=slug)
         assert expected is not None
         assert client.get(f"/api/state/page/v1/bio/{slug}").json()["page"] == expected["page"]
+
+
+def test_unique_long_histories_cannot_freeze_the_overview_or_disappear_from_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even after deduplication, 3,000 distinct records exceed the sanitizer's response limit."""
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    ctx = fixture_context(tmp_path).with_roots(project_root=repo)
+    snapshot = page_life.collect_page_life_snapshot(ctx)
+    source = snapshot["pages"]["bio/oleksa-dovbush"]
+    snapshot["pages"] = {
+        f"bio/entry-{i}": {
+            **source, "slug": f"entry-{i}",
+            "history": {"messages": [{"text": f"{i} " + "evidence " * 700}]},
+        }
+        for i in range(3000)
+    }
+    snapshot["pages"]["bio/entry-1"]["history"]["messages"][0]["text"] = "/home/example/private"
+    monkeypatch.setattr(page_life, "collect_page_life_snapshot", lambda ctx: snapshot)
+    spec = SNAPSHOT_SPECS_BY_KEY["state:pages:v1"]
+    collector = SnapshotCollector(ctx, specs=(spec,), include_metrics=False)
+    try:
+        assert asyncio.run(collector.collect_one(spec))
+    finally:
+        collector.close()
+    app = api_main.create_app(ctx, snapshot_mode="snapshot", collector_mode="external", disable_background_loops=True)
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        listing = client.get("/api/state/pages/v1").json()
+        assert listing["total_pages"] == 3000 and not listing["stale"]
+        filtered = client.get("/api/state/pages/v1?kind=bio&missing=any").json()
+        expected = page_life.project_dashboard_list(snapshot, kind="bio", missing="any")
+        for field in ("pages", "row_states", "plan_comparison", "pages_with_missing"):
+            assert filtered[field] == expected[field]
+        for slug in ("entry-0", "entry-2999"):
+            detail = client.get(f"/api/state/page/v1/bio/{slug}").json()
+            assert detail["page"]["history"] == snapshot["pages"][f"bio/{slug}"]["history"]
+            assert detail["collected_at"] == listing["collected_at"]
+        assert client.get("/api/state/page/v1/bio/absent").status_code == 404
+        with sqlite3.connect(snapshot_db_path(ctx)) as db:
+            stored = db.execute("SELECT body FROM page_views WHERE name='bio/entry-1'").fetchone()[0]
+            assert b"/home/example/private" not in stored and b"[redacted-path]" in stored
+            db.execute("UPDATE page_views SET body = x'00' WHERE name='bio/entry-1'")
+        # A damaged row cannot turn a filter summary into a detail or authorize requests.
+        assert client.get("/api/state/page/v1/bio/entry-1").status_code == 503
+        with pytest.raises(page_life.RequestRefused) as refused:
+            page_life_router._request_page(ctx, "bio/entry-1")
+        assert refused.value.status == 503
 
 
 def test_page_refresh_reuses_task_inventory_without_losing_grants_or_private_work(

@@ -220,7 +220,7 @@ def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
     if held is not None:
         return held
     if snapshot_store.is_snapshot_serve_mode(ctx):
-        record = snapshot_store.get_snapshot_reader(ctx).read_snapshot("state:pages:v1")
+        record = snapshot_store.get_snapshot_reader(ctx).read_page_view(page)
         if record is None or record.status_code != 200 or record.unavailable:
             raise page_life.RequestRefused(503, "records_unavailable")
         age = snapshot_store._true_age_s(record, time.time())
@@ -234,7 +234,9 @@ def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
         snapshot, age = stored
     if age > STALE_AFTER_SECONDS or snapshot.get("availability") != "ok":
         raise page_life.RequestRefused(503, "records_unavailable")
-    data = snapshot["pages"].get(page)
+    if page in snapshot.get("page_index", {}):
+        raise page_life.RequestRefused(503, "records_unavailable")
+    data = snapshot.get("page") or snapshot.get("pages", {}).get(page)
     if not isinstance(data, dict):
         raise page_life.RequestRefused(404, "page_not_found")
     whole: dict[str, Any] = page_life._unpacked(data, snapshot.get("shared", []))  # The stored copy keeps what many pages share once.

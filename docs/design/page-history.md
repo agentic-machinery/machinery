@@ -21,6 +21,12 @@ Both serve a stored snapshot, collected every 3 minutes from the step files in t
 (`plans/workflow/*.json`), the proof files, the Git history and the task records. The program works the
 actual state out from proofs. Nobody types it in.
 
+The collector writes the overview, the seat summary and each page’s detail together in one transaction.
+The parent record holds the fields needed to sort, filter and count pages. A long history belongs only to
+its page. The response size limit still applies to every HTTP answer. Older snapshots with all pages in
+one record stay readable until the next successful collection. If a listed detail is damaged, the Monitor
+refuses requests for that page until it has the full record again.
+
 ### The open page
 
 `GET /api/state/page-live/v1/{kind}/{slug}` gives one page as it is now. An open page asks every 5 seconds while it

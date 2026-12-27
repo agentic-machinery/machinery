@@ -433,6 +433,22 @@ def compute_etag(body: bytes) -> str:
     return f'"{hashlib.sha256(body).hexdigest()[:16]}"'
 
 
+@dataclass(frozen=True)
+class PageBatch:
+    index: bytes
+    views: list[tuple[str, str, bytes, str]]
+
+
+def collect_page_batch(ctx: MonitorContext) -> PageBatch:
+    """Prepare separate records in the collector thread. No HTTP response carries the combined histories."""
+    from lu_machinery.api import opsec_sanitize, page_life  # noqa: PLC0415  # lazy-ok: page_life uses the store
+
+    snapshot = opsec_sanitize.sanitize_document(page_life.collect_page_life_snapshot(ctx))
+    index = bytes(JSONResponse(page_life.page_filter_index(snapshot)).body)
+    views = _page_views(snapshot, compute_etag(index)) if snapshot.get("availability") == "ok" else []
+    return PageBatch(index, views)
+
+
 def _page_views(snapshot: dict[str, Any], etag: str) -> list[tuple[str, str, bytes, str]]:
     """Materialize only the local pages record, before acquiring the SQLite write lock."""
     from lu_machinery.api import page_life, seat_view  # noqa: PLC0415  # lazy-ok: both use the store
@@ -445,12 +461,14 @@ def _page_views(snapshot: dict[str, Any], etag: str) -> list[tuple[str, str, byt
 
     add("list", page_life.project_dashboard_list(snapshot))
     add("attention", seat_view.page_attention(snapshot))
+    # The same prompt occurs on many steps. Only reuse the decision for identical text in this batch.
+    prompt_checks: dict[str, bool] = {}
     pages = snapshot.get("pages")
     if isinstance(pages, dict):
         for name in pages:
             kind, _, slug = name.partition("/")
             if page_life.valid_kind(kind) and page_life.valid_slug(slug):
-                detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug)
+                detail = page_life.project_detail_response(snapshot, kind=kind, slug=slug, prompt_checks=prompt_checks)
                 if detail is not None:
                     add(name, detail)
     return rows
@@ -524,6 +542,7 @@ class SnapshotStoreWriter:
         schema_version: int = SNAPSHOT_SCHEMA_VERSION,
         visibility_digest: str | None = None,
         visibility_observed_at: float | None = None,
+        page_batch: PageBatch | None = None,
     ) -> str:
         """Atomically store one pre-rendered snapshot and return its ETag."""
         etag = compute_etag(body)
@@ -532,7 +551,7 @@ class SnapshotStoreWriter:
             try:
                 parsed = json_depth.loads(body, max_depth=512)
                 if key == _PAGES_KEY and isinstance(parsed, dict) and not unavailable:
-                    views = _page_views(parsed, etag)
+                    views = page_batch.views if page_batch is not None else _page_views(parsed, etag)
             except (ValueError, RecursionError) as exc:
                 raise SnapshotStoreWriteError("invalid_snapshot_json") from exc
         merged_headers = dict(headers or {})
@@ -2211,6 +2230,9 @@ def build_snapshot_response(
         expired = not record.unavailable and age_s > record.stale_after_s
         kind_str = str(pl_detail.get("kind") or "")
         slug_str = str(pl_detail.get("slug") or "")
+        if f"{kind_str}/{slug_str}" in data.get("page_index", {}):
+            # Listed, but the detail row is missing or damaged. Never serve a summary as proof.
+            return build_warming_response(spec, reason="page_detail_unavailable")
         projected_detail = page_life.project_detail_response(
             data,
             kind=kind_str,
