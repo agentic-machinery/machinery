@@ -83,9 +83,11 @@ _LOCK_BATCH_SIZE = 64
 _MAX_RECORD_BYTES = 32 * 1024 * 1024
 
 
-def compression_settings() -> Mapping[str, Any]:
-    """Live lossless-compression defaults from ``task_log_retention.yaml``."""
-    data: Mapping[str, Any] = load_config_data("task_log_retention.yaml")["compression"]
+def compression_settings(settings: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+    """Use the same validated snapshot as the rest of the sweep when supplied."""
+    if settings is None:
+        settings = load_config_data("task_log_retention.yaml")
+    data: Mapping[str, Any] = settings["compression"]
     return data
 
 
@@ -936,7 +938,7 @@ def sweep(
     input_floor = (cutoff + (DEFAULT_MIN_AGE_DAYS - DEFAULT_INPUTS_AGE_DAYS) * 86400
                    if inputs_cutoff is None else inputs_cutoff)
     if compress_cutoff is None or compress_min_bytes is None:
-        comp_cfg = settings["compression"]
+        comp_cfg = compression_settings(settings)
         if compress_cutoff is None:
             compress_cutoff = cutoff + (DEFAULT_MIN_AGE_DAYS - comp_cfg["min_age_days"]) * 86400
         if compress_min_bytes is None:
@@ -1275,7 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     try:
         settings = load_config("task_log_retention.yaml").data
-        comp_cfg = settings["compression"]
+        comp_cfg = compression_settings(settings)
     except ConfigLayerError:
         _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
         return 1

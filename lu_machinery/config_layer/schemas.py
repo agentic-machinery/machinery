@@ -2169,7 +2169,7 @@ def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     if "retire_refusals" in root:
         _require_bool(root["retire_refusals"], file_path, "retire_refusals")
     if "refused_age_days" in root:
-        _require_int(root["refused_age_days"], file_path, "refused_age_days", min_val=1, max_val=36500)
+        _require_number(root["refused_age_days"], file_path, "refused_age_days", min_val=1)
     if root["schema_version"] != "task-log-retention.v1":
         _fail(file_path, "schema_version", "expected task-log-retention.v1")
     compression = _require_dict(root["compression"], file_path, "compression")
