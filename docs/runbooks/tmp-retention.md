@@ -837,23 +837,14 @@ scheduled sweep. The normal apply switch still controls deletion.
 
 #### Packing settled task artifacts (#3198)
 
-Leave `pack_artifacts: false` in
-`task_log_retention.yaml` until the lesson tooling owner confirms external
-readers support packed tasks. With the switch enabled, preview without
-`--apply`. The journal gives `packs` and `pack_net_gb` in decimal GB based
-on allocated blocks, excluding files with links outside the folder.
-The preview uses temporary space for one ZIP at a time.
-
-Only recorded, settled tasks older than seven days and past the payload
-floor qualify. Holds, referenced paths, handoffs, adoption and evidence
-files keep their directories loose. Read `<id>.artifacts.index` as JSON
-keyed by original path. Read each `member` from `<id>.artifacts.zip`
-(shared by hard links), or use the `git` triple with
-`git -C REPOSITORY show COMMIT:PATH`. Check size and SHA-256 before use.
-The ZIP contains a second copy called `index.json`. A retry verifies
-existing files before completing interrupted removal. Investigate
-`artifact_pack_withheld` with both copies intact. Never overwrite an
-existing archive to force a retry.
+Keep `pack_artifacts: false` until lesson tooling owners check external readers.
+With packing enabled, omit `--apply` to preview `packs` and `pack_net_gb` (allocated
+blocks excluding external links). Holds and program references protect loose files.
+Only settled records past seven days and the payload floor qualify.
+Read `<id>.artifacts.index` by original path. Verify size and SHA-256 after reading
+the ZIP `member` (shared for hard links) from `<id>.artifacts.zip`, or use the
+`git` triple with `git -C REPOSITORY show COMMIT:PATH`. Retries verify the original
+ZIP and embedded `index.json`. Preserve both copies on `artifact_pack_withheld`.
 
 #### Lossless compression of settled logs (#3169)
 

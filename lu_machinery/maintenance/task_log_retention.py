@@ -605,7 +605,10 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> 
             container = not parent and name in fds
             kind, task_id = ("container", None) if container else _classify(parent, fd, name)
             entry = Entry(parent, name, kind, task_id, info, _allocated(info, seen))
-            if kind == _LOCK:
+            if (not task_id and parent != "logs" and stat.S_ISREG(info.st_mode)
+                    and name.endswith((".artifacts.zip", ".artifacts.index")) and _task_id(name.rsplit(".", 2)[0])):
+                entry.kind, entry.state, entry.reason = "artifact_pack", "held", "packed_deliverable"
+            elif kind == _LOCK:
                 entry.state, entry.reason = "held", "stable_lock"
             elif task_id is not None:
                 expected_type = stat.S_ISDIR if kind in _SIDE_DIRS else stat.S_ISREG
@@ -1118,6 +1121,7 @@ def sweep(
                                                 raise FileNotFoundError(entry.name)
                                             entry.artifact_fingerprint, entry.pack_net, entry.packed_files = task_artifact_pack.pack(
                                                 fd, entry.name, child, published, apply=apply,
+                                                index_bytes=settings.get("artifact_index_bytes", _MAX_RECORD_BYTES),
                                             )
                                         hold, eligible_reason = None, "packed"
                                     except (OSError, ValueError, RecursionError, ComponentOpenError, subprocess.SubprocessError,

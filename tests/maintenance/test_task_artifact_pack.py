@@ -60,6 +60,16 @@ def test_packing_cannot_drop_unique_bytes_or_count_external_links(tmp_path, monk
             assert data == b"unique" * 50000 and rows[key]["sha256"] == hashlib.sha256(data).hexdigest()
     assert preview.pack_bytes == result.pack_bytes == expected - (archive.stat().st_blocks + index.stat().st_blocks)*512
     assert all((tasks / f"{task}.artifacts/a").exists() for task in ("reader", "recent", "held", "open"))
+    source.mkdir()
+    (source / "renamed.png").write_bytes(b"published")
+    (source / "a").write_bytes(data)
+    (repo / "new").write_bytes(data)
+    git("add", "new")
+    git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "advance")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    retry = run(True)
+    assert not source.exists() and json.loads(index.read_bytes()) == rows
+    assert [e.state for e in retry.entries if e.name in (index.name, archive.name)] == ["held", "held"]
 
 
 def test_interrupted_removal_never_replaces_full_archive_with_remainder(tmp_path, monkeypatch):

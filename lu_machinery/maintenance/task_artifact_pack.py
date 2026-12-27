@@ -55,11 +55,22 @@ class Published:
         candidates = self.blobs.get(size, {})
         while digest not in self.verified and candidates:
             oid, (repo, key, commit, path) = candidates.popitem()
-            with tempfile.TemporaryFile() as blob:
-                run_git(["cat-file", "blob", oid.decode("ascii")], cwd=repo, stdout=blob, stderr=subprocess.PIPE, check=True)
-                blob.seek(0)
-                self.verified[hashlib.file_digest(blob, "sha256").hexdigest()] = [key, commit, path]
+            self.verified[_git_digest(repo, oid.decode("ascii"))] = [key, commit, path]
         return self.verified.get(digest)
+
+    def verify(self, row):
+        key, commit, path = row["git"]
+        repo = dict(self.roots.repos)[key]
+        _check(re.fullmatch(r"[a-f0-9]{40,64}", commit) and self.roots.published_ref(repo))
+        self.roots._git(repo, ["merge-base", "--is-ancestor", commit, self.roots.published_ref(repo)]).check_returncode()
+        _check(_git_digest(repo, f"{commit}:{path}") == row["sha256"])
+
+
+def _git_digest(repo, oid):
+    with tempfile.TemporaryFile() as blob:
+        run_git(["cat-file", "blob", oid], cwd=repo, stdout=blob, stderr=subprocess.PIPE, check=True)
+        blob.seek(0)
+        return hashlib.file_digest(blob, "sha256").hexdigest()
 
 
 def _source(root, path, mount):
@@ -93,7 +104,7 @@ def _inventory(root, snapshot, mount, published):
             with _source(root, path, mount) as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
                 seen[inode] = (path, os.fstat(source.fileno()).st_blocks)
-            ref = published.lookup(size, digest)
+            ref = published and published.lookup(size, digest)
             rows[path] = {"size": size, "sha256": digest, **({"git": ref} if ref else {"member": "files/" + path})}
         else:
             rows[path] = rows[seen[inode][0]]
@@ -122,16 +133,16 @@ def _existing(stack, parent, name):
         return None
 
 
-def pack(parent, name, root, published, *, apply):
+def pack(parent, name, root, published, *, apply, index_bytes):
     """Retry a partial unlink only against the original complete, verified ZIP."""
     mount = fd_mount_id(parent)
     _check(mount is not None and fd_mount_id(root) == mount)
     snapshot = artifact_tree_fingerprint(root, device=os.fstat(parent).st_dev, mount_id=mount)
-    rows, freed = _inventory(root, snapshot, mount, published)
     with ExitStack() as stack:
         archive = _existing(stack, parent, name + ".zip")
         index = _existing(stack, parent, name + ".index")
         fresh = archive is None
+        rows, freed = _inventory(root, snapshot, mount, published if fresh else None)
         if fresh:
             _check(index is None)
             archive = _stage(stack, parent, apply)
@@ -141,28 +152,28 @@ def pack(parent, name, root, published, *, apply):
                         with _source(root, path, mount) as source, out.open(row["member"], "w", force_zip64=True) as dest:
                             shutil.copyfileobj(source, dest, 1024 * 1024)
                 manifest = json.dumps(rows, indent=2).encode()
-                _check(len(manifest) <= 32 * 1024 * 1024)
+                _check(len(manifest) <= index_bytes)
                 out.writestr("index.json", manifest)
             archive.flush()
-            if apply:
-                _publish(parent, name + ".zip", archive)
-                archive = _existing(stack, parent, name + ".zip")
             freed -= os.fstat(archive.fileno()).st_blocks * 512
         identities = {".zip": entry_identity(os.fstat(archive.fileno()))}
         with zipfile.ZipFile(archive) as check:
-            _check(check.getinfo("index.json").file_size <= 32 * 1024 * 1024)
+            _check(check.getinfo("index.json").file_size <= index_bytes)
             data = check.read("index.json")
-            stored = json_depth.loads(data, max_depth=4)
+            stored = json_depth.loads(data, max_depth=3)  # not-a-parameter: path map, metadata object, Git triple
             _check(isinstance(stored, dict) and (not fresh or rows == stored))
             for path, row in rows.items():
                 previous = stored[path]
                 _check(isinstance(previous, dict))
-                _check(previous == row or ("member" in row and "member" in previous
-                       and previous["sha256"] == row["sha256"] and previous["size"] == row["size"]))
+                _check(previous == row or (previous["sha256"], previous["size"]) == (row["sha256"], row["size"]))
             checked = {}
             for row in stored.values():
                 _check(isinstance(row, dict))
-                if "member" not in row:
+                if row == {"directory": True}:
+                    continue
+                if "git" in row:
+                    if not fresh:
+                        published.verify(row)
                     continue
                 member = row["member"]
                 if member in checked:
@@ -171,6 +182,9 @@ def pack(parent, name, root, published, *, apply):
                 checked[member] = row
                 with check.open(member) as stream:
                     _check(hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"] and stream.tell() == row["size"])
+        if fresh and apply:
+            _publish(parent, name + ".zip", archive)
+            identities[".zip"] = entry_identity(os.fstat(archive.fileno()))
         if index is None:
             index = _stage(stack, parent, apply)
             index.write(data)
