@@ -1057,9 +1057,17 @@ def restored_version(page, read, base, get, head):
     folder = f"site/page-versions/{page}"
     index = f"{folder}/index.json"
     previous = base(index)
-    if not previous or not previous.get("kept"):
+    if base.raw(index) is None:
         return None
-    selected = read(index)["selected"]
+    if (not isinstance(previous, dict) or not isinstance(previous.get("kept"), list)
+            or not all(isinstance(item, dict) for item in previous["kept"])):
+        raise page_state.Invalid("invalid deployed version index")
+    if not previous["kept"]:
+        return None
+    candidate = read(index)
+    if not isinstance(candidate, dict) or not isinstance(candidate.get("selected"), dict):
+        raise page_state.Invalid("invalid selected edition")
+    selected = candidate["selected"]
     if not any(row.get("sha256") == selected.get("sha256") for row in previous["kept"]):
         return None
     prior = edition_at(page, base, get, base.commit)
@@ -1067,7 +1075,7 @@ def restored_version(page, read, base, get, head):
                    {k: v for k, v in row.items() if k not in ("state", "bundle_sha256")} == selected), None)
     if not former:
         return None
-    if (base(story).get("published") is not True or read(story).get("published") is not True
+    if (not all(isinstance(data, dict) and data.get("published") is True for data in (base(story), read(story)))
             or any(read.raw(f"site/src/content/docs/{page}{ext}") is not None for ext in (".md", ".mdx"))):
         raise page_state.Invalid("not a public story restoration")
 
@@ -1078,7 +1086,9 @@ def restored_version(page, read, base, get, head):
     if not raw or read.raw(path) != raw or (bundle and digest(raw) != bundle):
         raise page_state.Invalid("missing or changed public archive")
     meta = base(path)
-    if (set(meta) != {"schema", "page", "sha256", "files", "shared", "baseline"}
+    if (not isinstance(meta, dict) or set(meta) != {"schema", "page", "sha256", "files", "shared", "baseline"}
+            or not isinstance(meta["files"], dict) or not isinstance(meta["shared"], dict)
+            or not isinstance(meta["baseline"], str | None)
             or meta["schema"] != "page-bundle.v1" or meta["page"] != page or meta["sha256"] != selected["sha256"]):
         raise page_state.Invalid("wrong public archive")
 
@@ -1090,14 +1100,22 @@ def restored_version(page, read, base, get, head):
         shared.update(f"site/src/data/bio/{name}.json" for name in ("series", "people", "timeline"))
     else:
         shared.add("site/src/data/history/eras.json")
-    if meta["shared"].get(plan) != digest(read.raw(plan)):
+    plan_raw = read.raw(plan)
+    if not plan_raw or meta["shared"].get(plan) != digest(plan_raw):
         raise page_state.Invalid("workflow changed since publication")
-    for step in read(plan)["steps"]:
+    workflow = read(plan)
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("steps"), list) or not workflow["steps"]:
+        raise page_state.Invalid("invalid archived workflow")
+    for step in workflow["steps"]:
+        if not isinstance(step, dict) or not isinstance(step.get("id"), str):
+            raise page_state.Invalid("invalid archived step")
         if step["id"] == "version":
             continue
-        spec = step["proof"]
+        spec = step.get("proof")
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths", []), list):
+            raise page_state.Invalid("invalid archive proof")
         for template in (spec.get("path"), *spec.get("paths", [])):
-            if template:
+            if template is not None:
                 name = page_life._expand_template(template, kind=kind, slug=slug)
                 if not name:
                     raise page_state.Invalid("invalid archive path")
@@ -1132,12 +1150,19 @@ def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, re
             if row.reason == "0.9":
                 yield row
                 continue
-        if page.split("/")[0] in SWITCH and read.raw(f"site/page-versions/{page}/index.json") is not None:
+        if page.split("/")[0] in SWITCH:
             try:
-                base = base or contents(get, deployment(get))
-                restored = restored_version(page, read, base, get, head)
+                restored = None
+                if read.raw(f"site/page-versions/{page}/index.json") is not None:
+                    base = base or contents(get, deployment(get))
+                    restored = restored_version(page, read, base, get, head)
             except page_state.Invalid as exc:
                 yield Step(page, "version", 1, str(exc))
+                continue
+            except github_client.GitHubRateLimited:
+                raise
+            except UNKNOWN:
+                yield Step(page, "version", 2, "cannot read edition history")
                 continue
             if restored:
                 yield restored  # Like index-only edits, a switch cannot mint publication proof.

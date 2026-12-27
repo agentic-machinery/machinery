@@ -1524,3 +1524,35 @@ def test_rollback_cannot_authorize_unpublished_files_or_untrusted_history(site, 
                 "different plan": workflow, "course": f"site/src/content/docs/{PERSON}.mdx"}[fault]
         edits[path] = (proof.contents(api.get, HEAD).raw(path) or b"{}").decode() + " "
     assert publish(edits, [index, LIFE])
+
+
+@pytest.mark.parametrize("fault", ["index", "base", "story", "manifest", "plan", "steps", "unavailable"])
+def test_malformed_restore_still_records_refusal_instead_of_aborting_the_batch(site, publish, fault):
+    root, _, api = site
+    index, manifest, _, plan = restored_life(api)
+
+    def put(path, data, ref=HEAD):
+        api[f"contents/{path}?ref={ref}"] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+
+    if fault == "index":
+        put(index, {})
+    elif fault == "base":
+        put(index, {"kept": [None]}, BASE)
+    elif fault == "story":
+        put(LIFE, [])
+    elif fault == "manifest":
+        for ref in (BASE, HEAD):
+            put(manifest, None, ref)
+    elif fault == "plan":
+        del api[f"contents/{plan}?ref={HEAD}"]
+    elif fault == "steps":
+        put(plan, {"steps": [None]})
+        bundle = proof.contents(api.get, BASE)(manifest)
+        bundle["shared"][plan] = sha(json.dumps({"steps": [None]}))
+        for ref in (BASE, HEAD):
+            put(manifest, bundle, ref)
+    else:
+        api[f"git/trees/{HEAD}"]["truncated"] = True
+    assert publish({}, [index, LIFE])
+    result = page_history.read(root, PERSON)["publication"]
+    assert result["steps"]["version"] == ("unknown" if fault == "unavailable" else "missing")
