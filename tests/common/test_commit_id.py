@@ -3,10 +3,10 @@
 import json
 import re
 import subprocess
-from pathlib import Path
 
 import pytest
 
+from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.opsec import git_push, prepublish
 from lu_machinery.publish import github
 from lu_machinery.review import record_cf_verdict as recorder
@@ -52,15 +52,14 @@ def test_status_and_landing_reject_short_mixed_case_and_intermediate_ids():
 
 def test_delivery_readers_do_not_reintroduce_local_commit_width_checks():
     """Catch another SHA-1-only reader even on a delivery branch the fixture did not take."""
-    root = Path(__file__).resolve().parents[2]
-    package = root / "lu_machinery"
-    readers = [root / "agents_extensions/shared/hooks/guard-pr-merge.py"]
+    package = machinery_root()
+    readers = [machinery_path("agents_extensions/shared/hooks/guard-pr-merge.py")]
     for folder in ("publish", "review"):
         readers.extend((package / folder).rglob("*.py"))
     readers.extend(package / path for path in (
         "api/model_stats_rows.py", "common/github_client.py", "opsec/git_push.py", "orchestration/integration_sweep.py",
     ))
-    # Separate contracts for release proofs, queue branches, security alert dismissal, external drafts.
+    # Separate contracts for workflow inputs, release proofs, queue branches, security alert dismissal, external drafts.
     off_path = {"contract_canary.py"}
     width = re.compile(r"\[(?:0-9a-f|a-f0-9)(?:A-F)?\]\{\{?40\}|len\([^)]+\)\s*[!=]=\s*40\b")
     copies = []
@@ -72,13 +71,14 @@ def test_delivery_readers_do_not_reintroduce_local_commit_width_checks():
             if line.startswith("def "):
                 scope = line.split("(", 1)[0].removeprefix("def ")
             if path.name == "github.py" and scope in {
-                "_workflow_input_schema", "_validate_open_pr", "_open_pr_instance_matches_head", "_external_ready",
+                "_workflow_input_schema", "_workflow_input_accepted",
+                "_validate_open_pr", "_open_pr_instance_matches_head", "_external_ready",
             }:
                 continue
             if path.name == "model_stats_rows.py" and line.startswith("_GIT_HEAD_SHA ="):  # CI dashboard
                 continue
             if width.search(line) and "gh-readonly-queue/" not in line:
-                copies.append(f"{path.relative_to(root)}:{i}")
+                copies.append(f"{path.relative_to(package.parent)}:{i}")
     assert not copies, copies
 
 

@@ -406,6 +406,9 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
 
 
 def _workflow_input_accepted(kind: object, raw: object) -> bool:
+    # Coverage, Pages and workspace smoke have their own case-insensitive SHA-1 input contract.
+    if kind == "sha":
+        return isinstance(raw, str) and re.fullmatch(r"[0-9a-fA-F]{40}", raw) is not None
     if isinstance(kind, re.Pattern):
         return type(raw) is str and kind.fullmatch(raw) is not None
     if kind == "bool":
@@ -7887,7 +7890,7 @@ def _parse_args(argv):
                 "Start one allowlisted workflow on an explicit ref.\n"
                 "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
                 "personal-workspace-smoke.yml uses the registered private target's protected default branch.\n"
-                "Its sole input, expected_head, must be the full 40- or 64-hex head SHA of an open PR from that repository.\n"
+                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository.\n"
                 "release-proof.yml runs only on machinery main. Supply commit_sha and product_commit (40 hex),\n"
                 "wheel_sha256 (64 hex), proof_nonce (16 to 64 hex), baseline_tag (vX.Y.Z), and shards (1 to 12).\n"
                 "All six values must be strings. Use lowercase hex.\n"
