@@ -78,6 +78,7 @@ class Step:
     span: tuple[datetime, datetime] | None = None
     answer_count: int = 0
     additional_text: str = ""
+    faults: tuple[str, ...] = ()
 
     @property
     def outcome(self):
@@ -132,9 +133,10 @@ def read_run(path):
     return store.classify_task_object(path, data)
 
 
-def teacher_reply(result: bytes, expected: list[bytes]) -> tuple[int, str, str | None]:
+def teacher_reply(result: bytes, expected: list[bytes]) -> tuple[int, str, list[tuple[int, str]], str | None]:
     """Consume one complete reply in order. Never print an unrecorded answer in a refusal."""
     count, notes = 0, []
+    missing: list[tuple[int, str]] = []
     for number, line in enumerate(result.decode().split("\n"), 1):
         if not line.strip():
             continue
@@ -142,14 +144,28 @@ def teacher_reply(result: bytes, expected: list[bytes]) -> tuple[int, str, str |
             page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
         except page_state.Invalid:
             if line.lstrip().startswith(("{", "[", '"')):
-                return count, "", f"unreadable JSON on reply line {number}"
+                return count, "", missing, f"unreadable JSON on reply line {number}"
             notes.append(line)
             continue
         raw = line.encode()
-        if count == len(expected) or raw != expected[count]:
-            return count, "", f"reply line {number} ({digest(raw)}) missing or changed in record"
-        count += 1
-    return count, "\n".join(notes), None
+        if count < len(expected) and raw == expected[count]:
+            count += 1
+        else:
+            missing.append((number, digest(raw)))
+    return count, "\n".join(notes), missing, None
+
+
+def _valid_point(point: Any) -> bool:
+    return bool(point.strip()) if isinstance(point, str) else (
+        isinstance(point, dict) and all(isinstance(point.get(k), str) and point[k].strip() for k in ("place", "issue"))
+    )
+
+
+def _point_matches(point: Any, item: Any) -> bool:
+    return isinstance(item, dict) and (
+        item.get("issue") == point if isinstance(point, str)
+        else item.get("place") == point["place"] and item.get("issue") == point["issue"]
+    )
 
 
 class Runs:
@@ -159,6 +175,7 @@ class Runs:
         self.root = state / "tasks"
         self.page, self.history = page, page_history.read(state, page)
         self.used = set()
+        self._by_fp = {}
         self.names = {self.root: os.listdir(self.root)}
         archive = self.root / store.ARCHIVE_DIR_NAME
         with suppress(FileNotFoundError):
@@ -174,7 +191,19 @@ class Runs:
                     sizes.setdefault(path.lstat().st_size, []).append(path)
         return sizes
 
-    def candidates(self, name, answer, *, teacher_model=None):
+    def prompt_matches(self, fp):
+        if fp not in self._by_fp:
+            needle, found = fp.encode(), []
+            for file in sorted(self.names[self.root]):
+                if file.endswith(".prompt"):
+                    with suppress(FileNotFoundError):
+                        if needle in store.read_regular_bytes(self.root / file):
+                            stem = file[:-7]
+                            found.extend(root / f"{stem}.json" for root, names in self.names.items() if f"{stem}.json" in names)
+            self._by_fp[fp] = found
+        return self._by_fp[fp]
+
+    def candidates(self, name, answer, *, teacher_model=None, fp=None):
         # A supplied name is binding, even if a different task has an identical answer.
         if name is not None:
             if isinstance(name, str) and TASK.fullmatch(name) and ".." not in name:
@@ -212,6 +241,8 @@ class Runs:
                 if row.get("private") or (row.get("result_sha256") and row["result_sha256"] not in hashes
                                           and canonical_model_id(row.get("model")) == canonical_model_id(teacher_model)):
                     yield from self.candidates(row["task_id"], answer)
+            if fp:
+                yield from self.prompt_matches(fp)
 
     def finished(self, run):
         """Start and end of a successful run for this page, or the reason why it proves nothing."""
@@ -265,10 +296,15 @@ class Runs:
 
     def find(self, step, name, *, model=None, fp=None, answer=None, nonce=None, at=None, sound=None):
         reason = "no matching run"
-        reply_fault, longest_prefix = None, -1
+        best_fault = None
         missing_file = False
+        seen = set()
         teacher_lines = answer if isinstance(answer, list) else None
-        for path in self.candidates(name, answer, teacher_model=model if teacher_lines else None):
+        later_hashes = {digest(line) for line in teacher_lines[1:]} if teacher_lines else set()
+        for path in self.candidates(name, answer, teacher_model=model if teacher_lines else None, fp=fp):
+            if path in seen:
+                continue
+            seen.add(path)
             try:
                 run = read_run(path)
             except FileNotFoundError:
@@ -311,10 +347,18 @@ class Runs:
                 continue
             count, note = 0, ""
             if teacher_lines is not None:
-                count, text, fault = teacher_reply(result, teacher_lines)
-                if fault:
-                    if count > longest_prefix:
-                        reply_fault, longest_prefix = fault, count
+                count, text, missing, broken = teacher_reply(result, teacher_lines)
+                if missing or broken:
+                    if name is None and count == 0 and not broken and all(h in later_hashes for _, h in missing):
+                        continue
+                    overlap = sum(1 for _, h in missing if h in later_hashes) if count == 0 else 0
+                    score = (count, -overlap, -len(missing))
+                    if best_fault is None or score > best_fault[0]:
+                        who = run_name(run)
+                        msgs = [f"answer {h} of run {who} is missing in the record" for _, h in missing]
+                        if broken:
+                            msgs.append(f"{broken} of run {who}")
+                        best_fault = (score, key, count, tuple(msgs))
                     continue
                 if not count:
                     # A sound or verdict reply is not evidence of a damaged teacher answer.
@@ -328,9 +372,13 @@ class Runs:
                 continue
             self.used.add(key)
             return Step(self.page, step, 0, run_name(run), run, span=times, answer_count=count, additional_text=note)
-        if missing_file and not reply_fault:
+        if best_fault is not None:
+            _, key, count, msgs = best_fault
+            self.used.add(key)
+            return Step(self.page, step, 1, msgs[0], answer_count=count, faults=msgs)
+        if missing_file:
             return Step(self.page, step, 2, "cannot read evidence")
-        return Step(self.page, step, 1, reply_fault or reason)
+        return Step(self.page, step, 1, reason)
 
 
 def readings(page, rec, runs, required):
@@ -340,7 +388,11 @@ def readings(page, rec, runs, required):
         return
     lines = [line for line in response.split("\n") if line.strip()]
     answers = [page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH) for line in lines]
-    if not all(isinstance(answer, dict) and isinstance(answer.get("must"), list) for answer in answers):
+    if not all(
+        isinstance(answer, dict) and isinstance(answer.get("must"), list)
+        and all(_valid_point(point) for point in answer["must"])
+        for answer in answers
+    ):
         raise page_state.Invalid("invalid reading answer")
     fp = rec["fingerprint"]
     before = rec.get("before_fingerprint", fp)
@@ -376,26 +428,34 @@ def readings(page, rec, runs, required):
     elif names:
         groups.extend((name, None) for name in names)
     raw = [line.encode() for line in lines]
-    previous, proved, points, index = None, [], [], 0
+    previous, proved, failed, points, index, seen_runs = None, [], [], [], 0, 0
     spans = {}
     while index < len(lines):
         version = versions[index]
-        step = "teacher_read" if not proved or version == before != fp else "teacher_reread"
+        step = "teacher_read" if not seen_runs or version == before != fp else "teacher_reread"
         if names and not groups:
-            yield Step(page, "teacher_read", 1, f"expected one task per answer, no task for record line {index + 1}")
-            return
+            row = Step(page, "teacher_read", 1, f"expected one task per answer, no task for record line {index + 1}")
+            failed.append(row)
+            yield row
+            break
         name, size = groups.popleft() if groups else (None, None)
         end = index + size if size else len(lines) - len(groups)
         while end > index and versions[end - 1] != version:
             end -= 1
         row = runs.find(step, name, model=rec["model"], fp=version, answer=raw[index:end])
+        seen_runs += 1
         if not row.run:
-            yield row
-            yield Step(page, "teacher_repairs", row.code, "unproved readings")
-            return
+            fault_rows = [Step(page, step, row.code, msg) for msg in (row.faults or (row.reason,))]
+            failed.extend(fault_rows)
+            yield from fault_rows
+            index += size or row.answer_count or 1
+            continue
         if size and row.answer_count != size:
-            yield Step(page, step, 1, f"no answer for record line {index + row.answer_count + 1}")
-            return
+            miss = Step(page, step, 1, f"no answer for record line {index + row.answer_count + 1}")
+            failed.append(miss)
+            yield miss
+            index += size
+            continue
         ended = row.span[1]
         if previous and version != previous[0] and ended <= previous[1]:
             yield Step(page, step, 1, "reading out of order")
@@ -407,6 +467,9 @@ def readings(page, rec, runs, required):
         index += row.answer_count
         proved.append(row)
         yield row
+    if failed:
+        yield Step(page, "teacher_repairs", max(r.code for r in failed), "unproved readings")
+        return
     if groups:
         yield Step(page, "teacher_read", 1, "task without a recorded answer")
         return
@@ -421,10 +484,28 @@ def readings(page, rec, runs, required):
     if len(proved) < 2 and ("teacher_reread" in required or before != fp):
         yield Step(page, "teacher_reread", 1, "no second answer")
     settled = rec.get("must", [])
-    if len(points) != len(settled) or rec.get("must_count") != len(points) or any(
-        item.get("status") not in ("repaired", "declined") or not item.get("proof", "").strip()
+    if len(points) == len(settled):
+        missing_sentences = [
+            point for (_, point), item in zip(points, settled, strict=True)
+            if isinstance(point, str) and not _point_matches(point, item)
+        ]
+    else:
+        available = list(settled)
+        missing_sentences = []
+        for _, point in points:
+            hit = next((i for i, item in enumerate(available) if _point_matches(point, item)), None)
+            if hit is not None:
+                available.pop(hit)
+            elif isinstance(point, str):
+                missing_sentences.append(point)
+    if missing_sentences:
+        text = "; ".join(" ".join(sentence.splitlines()) for sentence in missing_sentences)
+        yield Step(page, "teacher_repairs", 1, f"unsettled findings: {text}")
+    elif len(points) != len(settled) or rec.get("must_count") != len(points) or any(
+        not isinstance(item, dict) or item.get("status") not in ("repaired", "declined")
+        or not isinstance(item.get("proof"), str) or not item["proof"].strip()
         or (item["status"] == "repaired" and version == fp)
-        or any(point[k] != item[k] for k in ("place", "issue"))
+        or not _point_matches(point, item)
         for (version, point), item in zip(points, settled, strict=True)
     ):
         yield Step(page, "teacher_repairs", 1, "unsettled findings")
@@ -1363,7 +1444,7 @@ def deployment(get):
 def publication(reader, cwd, env) -> tuple[str | None, str | None]:
     """Return the exact checked commit or a refusal. Only the publisher writes history."""
     get = github(reader, cwd, env)
-    refusals = []
+    refusals: list[str] = []
     try:
         head = get("commits/main")["sha"]
         base_sha = deployment(get)
@@ -1379,7 +1460,9 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
             tracked = page.split("/")[0] in NEW_WORKFLOWS
             result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
             if result["verdict"] != "proved":
-                refusals.append(str(next(row for row in rows if row.code)))
+                failed = [row for row in rows if row.code]
+                missing_answers = [row for row in failed if row.reason.startswith("answer ")]
+                refusals.extend(str(row) for row in (missing_answers or failed[:1]))
                 if tracked:
                     page_history.add(batch_state_dir(), page, {}, publication=result)
                 continue
