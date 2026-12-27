@@ -145,3 +145,54 @@ def test_non_strict_xfail_fails_and_strict_xfail_passes(tmp_path: Path) -> None:
     assert "new xfail in test_loose " in violations[0]
     assert "strict=True" in violations[0]
     assert "test_strict" not in violations[0]
+
+
+def test_hook_fixture_leaks_unlisted_environment_keys_after_in_process_call(tmp_path: Path) -> None:
+    source = """
+@pytest.fixture
+def bound(monkeypatch, layout):
+    for key, value in installed_hook_env(layout).items():
+        monkeypatch.setenv(key, value)
+    return layout
+
+def test_local(bound):
+    assert hook.main(["--agy-hook"]) == 0
+
+def test_other():
+    assert hook.main(["--agy-hook"]) == 0
+
+def test_child(bound):
+    subprocess.run([sys.executable, "-m", "hook", "--agy-hook"])
+"""
+    root, baseline = _tree(tmp_path, source)
+    write_baseline(baseline, [])
+    violations = evaluate(root, baseline)
+    assert len(violations) == 1
+    assert "hook-environment in test_local" in violations[0]
+
+    sample = root / "tests/test_sample.py"
+    for context in ("patch.dict(os.environ)", "patch.dict(other)"):
+        protected = source.replace("return layout", f"with {context}:\n        yield layout")
+        sample.write_text(protected, encoding="utf-8")
+        assert len(evaluate(root, baseline)) == int(context == "patch.dict(other)")
+
+
+def test_signal_between_readiness_and_blocking_shell_read_can_stall_trap(tmp_path: Path) -> None:
+    source = '''
+def test_signal():
+    launch(f"""#!/bin/bash
+trap 'forward {sig}' TERM
+echo ready > "$NOTICE"
+IFS= read -r token < "$PIPE"
+""")
+    child.send_signal(sig)
+'''
+    root, baseline = _tree(tmp_path, source)
+    write_baseline(baseline, [])
+    violations = evaluate(root, baseline)
+    assert len(violations) == 1
+    assert "signal-window in test_signal" in violations[0]
+
+    sample = root / "tests/test_sample.py"
+    sample.write_text(source.replace("read -r", "read -r -t 10"), encoding="utf-8")
+    assert evaluate(root, baseline) == []
