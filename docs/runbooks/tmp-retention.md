@@ -26,7 +26,7 @@ git show HEAD:lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service |
 ```
 
 - The [task retention pass](#dispatch-stdout-and-stderr-log-expiry-1206) checks
-  its own schedule. For a nonempty `<task-id>.artifacts/` directory, expiry
+  its own schedule. With packing disabled, for a nonempty `<task-id>.artifacts/` directory, expiry
   also needs proof that every file is published or reproducible. One unique
   file or a failed check keeps the directory. Inspect the dry-run reasons
   before deciding what still needs publication.
@@ -834,6 +834,17 @@ the lock inode after acquiring it and all older writers have exited. A writer
 waiting on a retired inode could otherwise race a writer on its replacement.
 After both checks, the hygiene lead sets `retire_refusals: true` for the
 scheduled sweep. The normal apply switch still controls deletion.
+
+#### Packing settled task artifacts (#3198)
+
+Keep `pack_artifacts: false` until lesson tooling owners check external readers.
+With packing enabled, omit `--apply` to preview `packs` and `pack_net_gb` (allocated
+blocks excluding external links). Holds and program references protect loose files.
+Only settled records past seven days and the payload floor qualify.
+Read `<id>.artifacts.index` by original path. Verify size and SHA-256 after reading
+the ZIP `member` (shared for hard links) from `<id>.artifacts.zip`, or use the
+`git` triple with `git -C REPOSITORY show COMMIT:PATH`. Retries verify the original
+ZIP and embedded `index.json`. Preserve both copies on `artifact_pack_withheld`.
 
 #### Lossless compression of settled logs (#3169)
 
