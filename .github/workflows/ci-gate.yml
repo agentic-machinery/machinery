@@ -424,6 +424,9 @@ jobs:
       - name: Refuse unbounded JSON readers
         run: python -m lu_machinery.lint.json_readers
 
+      - name: Check machinery guardrails
+        run: python -m lu_machinery.lint.guardrails
+
       - name: Refuse new state path literals
         run: python -m lu_machinery.lint.state_path_literals
 
