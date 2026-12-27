@@ -422,32 +422,32 @@ def test_every_pull_request_is_read_when_a_pass_has_time_for_one(tmp_path: Path)
 class SlowTransport:
     """The real client on a GitHub that takes 0.42 s for each request, as measured on the service (#3198).
 
-    ``hangs`` maps an approved pull request to the request that never answers; ``queued`` ones are in the merge queue and
-    ``unreadable`` refuses its comments. The others wait for a review.
+    ``hangs`` maps an approved pull request to the request that never answers; the others wait for a review.
     """
 
     workflow_runs = range(11)  # one head's check rows come from this many Actions runs
 
-    def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, numbers: range, *, hangs: dict[int, str], queued: Collection[int] = (),
-        unreadable: int = 0,
-    ) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, numbers: range, *, hangs: dict[int, str], unreadable: int = 0) -> None:
         self.now, self.ends = 0.0, float("inf")
         self.numbers, self.hangs, self.unreadable = numbers, hangs, unreadable
-        self.queued = queued
+        self.queued: Collection[int] = ()
+        self.accepted: Collection[int] = ()  # in the queue although their enqueue never answered
         self.listed: range | None = self.workflow_runs  # the ones the list of a head's runs has; None is no answer
         self.conclusion = "success"
         self.sent: list[tuple[str, int, float]] = []
-        monkeypatch.setattr(keeper, "request_run", self.request_run)
-        monkeypatch.setattr(keeper, "_emit_ci_result", lambda *_args: "written")
-        clock = self
+        self.events: set[int] = set()
+        clock = type("Clock", (datetime,), {"now": lambda tz=None: datetime(2026, 9, 24, tzinfo=tz) + timedelta(seconds=self.now)})
+        fakes = {"request_run": self.request_run, "time_limit": self.time_limit, "_emit_ci_result": self.emit, "datetime": clock}
+        for name, fake in fakes.items():
+            monkeypatch.setattr(keeper, name, fake)
 
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz: Any = None) -> datetime:
-                return datetime(2026, 9, 24, tzinfo=tz) + timedelta(seconds=clock.now)
-
-        monkeypatch.setattr(keeper, "datetime", Clock)
+    @contextlib.contextmanager
+    def time_limit(self, seconds: float) -> Iterator[None]:
+        outer, self.ends = self.ends, self.now + seconds
+        try:
+            yield
+        finally:
+            self.ends = outer
 
     def request_run(self, request: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         verb = " ".join(request[1:3]) if isinstance(request, list) else request.verb
@@ -467,18 +467,23 @@ class SlowTransport:
             return subprocess.CompletedProcess([], 1, "", "HTTP 502")
         return subprocess.CompletedProcess([], 0, json.dumps(self.answer(verb, number)), "")
 
+    def emit(self, gh: Any, number: int, _head: str, rows: list[Any], _seen: Any) -> str:
+        """The event writer: a head's first event costs the three reads of its jobs, tested commit and message."""
+        with contextlib.suppress(keeper.KeeperError):
+            for _ in range(3 if rows and number not in self.events else 0):
+                gh.call(keeper.Request("read-labels", repo=gh.repository, number=number))
+            self.events.update([number] if rows else [])
+        return "written"
+
     def run_row(self, number: int) -> dict[str, Any]:
         return {"id": number, "head_sha": f"{number // 100:040x}", "check_suite_id": 5, "workflow_id": 1 + number % 100}
 
     def answer(self, verb: str, number: int) -> Any:
         head = f"{number:040x}"
         if verb == "read-queue-snapshot":
-            nodes = [
-                pr(number=n, id=f"PR_{n}", headRefOid=f"{n:040x}", isInMergeQueue=n in self.queued)
-                for n in reversed(self.numbers)
-            ]
-            return {"data": {"rateLimit": {"remaining": 5000, "cost": 1}, "repository": {
-                "q0": {}, "pullRequests": {"nodes": nodes, "totalCount": len(nodes), "pageInfo": {"hasNextPage": False}}}}}
+            nodes = [pr(number=n, headRefOid=f"{n:040x}", isInMergeQueue=n in self.queued) for n in reversed(self.numbers)]
+            found = {"nodes": nodes, "totalCount": len(nodes), "pageInfo": {"hasNextPage": False}}
+            return {"data": {"rateLimit": {"remaining": 5000, "cost": 1}, "repository": {"q0": {}, "pullRequests": found}}}
         approval = recorded("APPROVED", "2026-09-23T12:00:00.000001+00:00", head)
         return {
             "pr list": [{"baseRefName": "main"}],
@@ -493,6 +498,7 @@ class SlowTransport:
                 for run in self.workflow_runs]},
             "read-head-runs": [{"workflow_runs": [self.run_row(number * 100 + run) for run in self.listed or ()]}],
             "read-run": self.run_row(number),
+            "read-membership": {"data": {"repository": {"pullRequest": {"isInMergeQueue": number in self.accepted}}}},
             "read-timeline": [[]], "read-labels": [[]], "pr-comment": {"ok": True},
             "pr-dequeue": {"data": {"dequeuePullRequest": {"clientMutationId": None}}},
         }[verb]
@@ -501,37 +507,41 @@ class SlowTransport:
         """One service run and its start: it has RUN_SECONDS, and the timer starts the next one on a full minute."""
         started = self.now = -(-self.now // 60) * 60
         self.ends = started + keeper.RUN_SECONDS
-        lines, _failed = keeper.run(keeper.GitHub(path.parent, "github.com/unit/public"), path, apply=True,
-                                    clock=lambda: self.now)
-        return started, lines
+        gh = keeper.GitHub(path.parent, "github.com/unit/public")
+        return started, keeper.run(gh, path, apply=True, clock=lambda: self.now)[0]
 
 
 @pytest.mark.parametrize(
-    ("hangs", "queued"),
+    ("quiet", "hangs", "queued"),
     [
-        ({14: "pr-merge", 30: "read-comments", 45: "pr-merge", 60: "pr-merge", 75: "pr-merge"}, ()),
-        (dict.fromkeys(range(76, 81), "read-comments"), range(76, 81)),
-        (dict.fromkeys(range(77, 81), "pr-merge") | dict.fromkeys(range(74, 77), "read-comments"), range(74, 77)),
+        (0, {14: "pr-merge", 30: "read-comments", 45: "pr-merge", 60: "pr-merge", 75: "pr-merge"}, ()),
+        (0, dict.fromkeys(range(76, 81), "read-comments"), range(76, 81)),
+        (0, dict.fromkeys(range(77, 81), "pr-merge") | dict.fromkeys(range(74, 77), "read-comments"), range(74, 77)),
+        (3, dict.fromkeys(range(76, 80), "pr-merge") | dict.fromkeys(range(73, 76), "read-comments"), range(73, 76)),
     ],
-    ids=["enqueues", "queued", "both-first"],
+    ids=["enqueues", "queued", "both-first", "both-after-a-round"],
 )
 def test_every_pull_request_is_read_within_half_an_hour_beside_slow_ones(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hangs: dict[int, str], queued: Collection[int]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quiet: int, hangs: dict[int, str], queued: Collection[int]
 ) -> None:
     """Defect class: PRs whose publication proof or reads never end use up the runs, and the others wait (#3198)."""
-    fake = SlowTransport(monkeypatch, range(1, 81), hangs=hangs, queued=queued, unreadable=20)
+    fake = SlowTransport(monkeypatch, range(1, 81), hangs={}, unreadable=20)
     path, printed = tmp_path / "state.json", []
+    for _ in range(quiet):  # the slow ones come up after a round without any
+        fake.pass_(path)
+    fake.hangs, fake.queued = hangs, queued
     own: set[int] = set()  # the enqueues tried at the start of a run, with nearly all of it
     while fake.now < 5400:
         started, lines = fake.pass_(path)
         assert fake.now - started <= 180
         printed += lines
         own |= {n for verb, n, at in fake.sent if verb == "pr-merge" and started <= at < started + 20}
-    for start in range(0, 3601, 600):
+    for start in range(0, 3601, 180):
         read = {n for verb, n, at in fake.sent if verb == "read-comments" and start <= at < start + 1800}
         assert read == set(range(1, 81)), f"not read in the half hour from {start} s"
     assert {line.split()[0] for line in printed if " slow: " in line} == {f"#{number}" for number in hangs}
     assert own == {number for number, verb in hangs.items() if verb == "pr-merge"}
+    assert fake.events == set(range(1, 81))
 
 
 def test_new_slow_enqueues_do_not_keep_the_oldest_from_its_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -545,14 +555,22 @@ def test_new_slow_enqueues_do_not_keep_the_oldest_from_its_turn(tmp_path: Path, 
     assert sum(verb == "pr-merge" and number == 80 for verb, number, _at in fake.sent) >= 2
 
 
-def test_a_failed_list_of_workflow_runs_does_not_keep_a_red_head_queued(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.parametrize("first", [True, False])
+def test_an_enqueue_stopped_after_github_took_it_is_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool) -> None:
+    """Defect class: a PR is in the queue, but no pass knows it, so its exit is never reported (#3198)."""
+    fake, path = SlowTransport(monkeypatch, range(7, 8), hangs={7: "pr-merge"}), tmp_path / "state.json"
+    fake.accepted = [7]
+    path.write_text(json.dumps({"queued": {}, "round_done": first}))
+    _started, lines = fake.pass_(path)
+    assert "#7 enqueued" in lines and list(json.loads(path.read_text())["queued"]) == ["7"]
+    assert (fake.now > 2 * keeper.SLOW_SECONDS) is first  # only one long enqueue of a round has the rest of the run
+
+
+def test_a_failed_list_of_workflow_runs_does_not_keep_a_red_head_queued(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: CI is unknown, and a red head stays queued, when only the list of its runs fails (#3198)."""
-    fake = SlowTransport(monkeypatch, range(7, 8), hangs={7: "never"}, queued=[7])
-    fake.listed, fake.conclusion = None, "failure"
-    _started, lines = fake.pass_(tmp_path / "state.json")
-    assert "#7 revoked: CI-red-CI Gate" in lines
+    fake = SlowTransport(monkeypatch, range(7, 8), hangs={7: "never"})
+    fake.queued, fake.listed, fake.conclusion = [7], None, "failure"
+    assert "#7 revoked: CI-red-CI Gate" in fake.pass_(tmp_path / "state.json")[1]
 
 
 @pytest.mark.parametrize("unlisted", [0, 2])
@@ -569,9 +587,9 @@ def test_an_ordinary_pull_request_costs_one_request_for_all_its_workflow_runs(
     assert verbs.count("read-checks") == 2 and verbs.count("read-comments") == 2  # the evidence itself is read fresh
 
 
-@pytest.mark.parametrize("damage", [{"slow": ["7"]}, {"slow": {"7": 5}}, {"slow_turn_at": 5}])
-def test_a_malformed_slow_list_refuses_the_state(tmp_path: Path, damage: dict[str, Any]) -> None:
-    """Defect class: a damaged list of slow pull requests ends every pass with a crash (#3198)."""
+@pytest.mark.parametrize("damage", [{"slow": ["7"]}, {"slow": {"7": 5}}, {"slow_turn_at": 5}, {"ci_results": ["7"]}])
+def test_a_malformed_slow_state_is_refused(tmp_path: Path, damage: dict[str, Any]) -> None:
+    """Defect class: damaged data on slow pull requests or unwritten events ends every pass with a crash (#3198)."""
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"queued": {}, **damage}))
     with pytest.raises(keeper.KeeperError, match="keeper state malformed"):

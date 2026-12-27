@@ -899,8 +899,7 @@ def queue_snapshot(tmp_path, monkeypatch, members, errors=()):
             repository = {**{f"p{n}": member for n, member in members.items()}, "q0": {"url": "u"}}
             answer = {"data": {"rateLimit": {"remaining": 4000, "cost": 1}, "repository": repository}}
             return gh.Response(200, {}, json.dumps({**answer, **({"errors": list(errors)} if errors else {})}).encode())
-        only_list = endpoint.split("?")[0].endswith("/pulls")
-        value = rows if only_list else {**rows[-1], "mergeable_state": "clean"}
+        value = rows if endpoint.split("?")[0].endswith("/pulls") else {**rows[-1], "mergeable_state": "clean"}
         return gh.Response(200, {}, json.dumps(value).encode())
 
     wire = Wire(reply)
@@ -918,8 +917,7 @@ def test_queue_snapshot_costs_two_requests_for_any_number_of_pull_requests(tmp_p
         for n, state in enumerate(states, start=1)
     }
     result, asked = queue_snapshot(tmp_path, monkeypatch, members)
-    assert result.returncode == 0
-    assert asked == ["repos/o/r/pulls", "graphql"]
+    assert result.returncode == 0 and asked == ["repos/o/r/pulls", "graphql"]
     nodes = json.loads(result.stdout)["data"]["repository"]["pullRequests"]["nodes"]
     assert [node["number"] for node in nodes if node["isInMergeQueue"]] == [2]
     # A state the REST reads do not give is unknown, as before.
@@ -941,10 +939,8 @@ def test_one_unreadable_pull_request_does_not_end_the_queue_snapshot(tmp_path, m
     if read:
         value = json.loads(result.stdout)
         nodes = value["data"]["repository"]["pullRequests"]["nodes"]
-        assert "errors" not in value
-        assert [(n["number"], n["isInMergeQueue"], n["mergeStateStatus"]) for n in nodes] == [
-            (2, None, "UNKNOWN"), (3, False, "CLEAN"),
-        ]
+        facts = [(n["number"], n["isInMergeQueue"], n["mergeStateStatus"]) for n in nodes]
+        assert facts == [(2, None, "UNKNOWN"), (3, False, "CLEAN")] and "errors" not in value
 
 
 def test_every_refusal_reason_is_from_the_closed_set():

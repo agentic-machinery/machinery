@@ -106,11 +106,13 @@ SLOW_INTERVAL_SECONDS = 300
 READ_SECONDS = 120  # not-a-parameter: leaves the last pull request and the ownership check 50 seconds
 # No GitHub request of an --apply run outlives this many seconds, so the run ends by itself and saves its state.
 RUN_SECONDS = 170  # not-a-parameter: the three minutes a run may take, less ten seconds for local work
-# An enqueue proves every page of a lesson pull request again, for minutes. One that needs more than SLOW_SECONDS and
-# fails is named and tried again only at the start of a run, one per SLOW_ENQUEUE_SECONDS for all of them and only
-# after a whole round of all pull requests (#3198).
-SLOW_SECONDS = 45  # not-a-parameter: ten times what an ordinary pull request needs
+# An enqueue proves every page of a lesson pull request again, for minutes. In one round of all pull requests one enqueue
+# may take the rest of a run; any other is stopped after SLOW_SECONDS. A stopped one is named and tried again only at the
+# start of a run, one per SLOW_ENQUEUE_SECONDS for all of them, so the others are still read (#3198).
+SLOW_SECONDS = 60  # not-a-parameter: an ordinary pull request needs 5, an enqueue with one or two pages up to 55
 SLOW_ENQUEUE_SECONDS = 900  # not-a-parameter: at most two of the ten runs in half an hour
+# The ci.result events take three requests each. They are written after the reading, up to this second of a run (#3198).
+CI_RESULT_SECONDS = 145  # not-a-parameter: leaves the ownership check 25 seconds
 PARTIAL_PASS = "merge queue keeper: time budget reached"
 # Timer jitter allowance so a throttled minute timer still runs on the fifth minute.
 INTERVAL_SLACK_SECONDS = 15
@@ -395,9 +397,8 @@ class GitHub:
             isinstance(page, dict) and isinstance(page.get("workflow_runs"), list) for page in pages
         ):
             raise KeeperError("workflow run page incomplete")
-        for run in (run for page in pages for run in page["workflow_runs"]):
-            if isinstance(run, dict) and type(run.get("id")) is int:
-                self._run_reads[run["id"]] = run
+        listed = [run for page in pages for run in page["workflow_runs"] if isinstance(run, dict)]
+        self._run_reads.update({run["id"]: run for run in listed if type(run.get("id")) is int})
 
     def _read_run(self, run_id: int) -> Any:
         self._run_reads[run_id] = self.json(Request("read-run", repo=self.repository, number=run_id))
@@ -1194,7 +1195,7 @@ def _slow_enqueue_turn(slow: Mapping[str, str], previous: Mapping[str, Any], obs
     ``slow`` maps each to the time of its last try. Between two tries the reading comes round to every pull request.
     """
     due = (datetime.fromisoformat(observed) - timedelta(seconds=SLOW_ENQUEUE_SECONDS)).isoformat()
-    if previous.get("round_done") is not True or previous.get("slow_turn_at", "") > due:
+    if previous.get("round_done", True) is not True or previous.get("slow_turn_at", "") > due:
         return None
     return min(slow, key=lambda number: slow[number], default=None)
 
@@ -1533,6 +1534,8 @@ def _load(path: Path) -> dict[str, Any]:
         or not isinstance(data.get("base_ci_alerts", {}), dict)
         or not isinstance(data.get("slow", {}), dict)
         or not all(isinstance(value, str) for value in (*data.get("slow", {}).values(), data.get("slow_turn_at", "")))
+        or not isinstance(data.get("ci_results", []), list)
+        or not all(isinstance(item, str) and re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{40}", item) for item in data.get("ci_results", []))
         or not isinstance(data.get("report_heads", {}), dict)
         or not all(
             isinstance(k, str) and parse_ascii_positive_int(k) is not None and isinstance(v, str) and SHA.fullmatch(v)
@@ -3218,6 +3221,8 @@ def run(
     direct_merged_this_tick = 0
     base_ci_cache: dict[str, tuple[str, str | None, list[int]]] = {}
     ci_seen: dict[str, set[Any]] = {}  # ci.result keys already in the event log, read once per pass
+    # The heads whose ci.result is still to be written, with their check rows; None for one an earlier run left.
+    ci_results: dict[str, list[dict[str, Any]] | None] = dict.fromkeys(previous.get("ci_results", ()))
     observed = datetime.now(UTC).isoformat()
     open_numbers = {str(pr.get("number")) for pr in snap["prs"]}
     # Unknown membership or an incomplete row cannot erase a previously observed queue stay.
@@ -3425,8 +3430,8 @@ def run(
             if clock() - began >= SLOW_SECONDS:
                 lines.append(f"#{row.get('number')} slow: held the run for more than {SLOW_SECONDS} s")
 
-    order = _reading_order(snap["prs"], previous.get("resume_at"))
-    for pr in timed(sorted(order, key=lambda row: str(row.get("number")) != turn)):
+    rows = _reading_order(snap["prs"], previous.get("resume_at"))
+    for pr in timed(sorted(rows, key=lambda row: str(row.get("number")) != turn)):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3500,7 +3505,7 @@ def run(
         except KeeperError:
             check_rows, checks = [], "CI-unknown"
         # Both modes observe this head's CI: the once-only telemetry write is no keeper decision.
-        _emit_ci_result(gh, number, head, check_rows, ci_seen)
+        ci_results[f"{number}:{head}"] = check_rows
         if comment_safe and _recorded_approval_for_head(comments, head, verdict_login, low_tier=low_tier):
             approved_before = True
         if approved_before:
@@ -4366,15 +4371,25 @@ def run(
                         "head": head, "mode": "queue", "status": "enqueuing", "updated_at": observed,
                     }
                     _save(state_path, previous)
-                if key == turn:
-                    previous["slow_turn_at"], previous["round_done"] = observed, False
                 began = clock()
+                limit = RUN_SECONDS - (began - started) - 5  # leaves time to read the membership
+                if key == turn:
+                    previous["slow_turn_at"] = observed
+                elif previous.get("round_done", True) is not True:
+                    limit = min(limit, SLOW_SECONDS)
                 try:
-                    jumped = gh.enqueue(number, head)
+                    with time_limit(limit):
+                        jumped = gh.enqueue(number, head)
                 except KeeperError:
-                    if clock() - began >= min(SLOW_SECONDS, RUN_SECONDS - (began - started) - 1):
-                        slow[key] = observed
-                    raise
+                    if clock() - began < min(limit, SLOW_SECONDS) - 1:
+                        raise
+                    slow[key] = observed
+                    if not gh.membership(number):  # else GitHub took it before the publisher was stopped
+                        raise
+                    jumped = False
+                finally:
+                    if clock() - began >= SLOW_SECONDS:
+                        previous["round_done"] = False
                 if not gh.membership(number):
                     after_enqueue = gh.current(number)
                     if _auto_merge_armed(after_enqueue):
@@ -4575,6 +4590,7 @@ def run(
             ),
         )
     if apply:
+        previous["ci_results"] = list(ci_results)
         _save(state_path, previous)
     elif report_state_dirty:
         _save_report_delta(
@@ -4585,6 +4601,21 @@ def run(
             cto_outbox=report_outbox_delta,
             report_heads=report_heads_delta,
         )
+    for item, seen_rows in list(ci_results.items()):
+        if apply and clock() - started >= CI_RESULT_SECONDS:
+            break
+        item_number, _, item_head = item.partition(":")
+        try:
+            ci_rows = gh.checks(item_head) if seen_rows is None else seen_rows
+        except GitHubRateLimited:
+            break
+        except KeeperError:
+            ci_rows = []  # nothing is written; an open pull request is seen again in the next round
+        _emit_ci_result(gh, int(item_number), item_head, ci_rows, ci_seen)
+        del ci_results[item]
+    if apply and previous["ci_results"]:  # the next run writes the ones left first
+        previous["ci_results"] = list(ci_results)
+        _save(state_path, previous)
     return lines, failed
 
 
@@ -4592,7 +4623,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that held a run for more than {SLOW_SECONDS} s is printed as slow. An enqueue that failed after that time is tried again only at the start\nof a run, one of them every {SLOW_ENQUEUE_SECONDS // 60} minutes and only after a round of all PRs.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that held a run for more than {SLOW_SECONDS} s is printed as slow. In one round of all PRs one\nenqueue may take longer; any other is stopped, and tried again only at the start of a run, one every {SLOW_ENQUEUE_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
