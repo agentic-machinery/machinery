@@ -50,6 +50,7 @@ TEACHERS = "plans/teacher-reads/{}.json"
 SOURCES = "site/src/data/source-checks/{}.json"
 RECORDS = (TEACHERS, SOURCES, "plans/teacher-reads/before-check.json")  # The last one lists the pages that still wait for a reading.
 _PAUSE_S = 20.0  # not-a-parameter: how often other pages are looked at while one is being prepared
+_COPIED = 8  # not-a-parameter: this many words in a row are a passage of the private text, not chance
 _BUILD_S = 600  # not-a-parameter: guard of one build step, a page takes about 20 seconds
 _KINDS = {"bio": "life", "life": "life", "hist": "history", "history": "history"}
 _TEXTS = {"bio": "site/src/data/bio/entries/{}", "hist": "site/src/data/history/lessons/{}"}
@@ -67,6 +68,11 @@ _RECORDS = re.compile(r"plans/teacher-reads/.+|site/src/data/(source|language)-c
 _AGENT = re.compile(r"(?m)^X-Agent:[ \t]*([a-z][a-z0-9-]*/[\w.-]+)[ \t]*$")
 _FAULTS = {"wrong", "stronger", "reference", "uncheckable"}  # The words of the site's source check.
 _VERDICTS = {"ok", "none", *_FAULTS}
+# How many companies the site still wants to read the whole text. Without a record it wants two.
+_LACKING = """import {problems, loadPage, loadRecord} from './scripts/source-check.mjs';
+const [page, record] = [loadPage(process.argv[1]), loadRecord(process.argv[1])];
+const said = problems(process.argv[1], page, record).join('\\n');
+console.log(!record || said.includes('two models from different companies must read') ? 2 : said.includes('a model must read the whole page') ? 1 : 0);"""
 _REF = re.compile(r"[A-Za-z0-9][\w./-]*")
 _NAMES = re.compile(r"(?im)^(Authored by|Reviewer model)\b")  # The publication check takes such a line for the reviewer's name.
 _ITEM = re.compile(r"(?m)^(?=- \[[0-9a-f]{8}\] )")
@@ -216,19 +222,23 @@ def prepare(root: Path, page: str, number: int, head: str, tutor: Path, out: Pat
         manifest = _json(printed[printed.index("{"):])
         order = ["node", "scripts/source-check.mjs", "order", page]
         still_open, whole_text = _run(order, site, env), _run([*order, "--all"], site, env)
+        # The site knows best which earlier readings still count for this text.
+        said = _run(["node", "--input-type=module", "-e", _LACKING, page], site, env)
         checks = (_kept(tree, SOURCES, page) or {}).get("checks", [])
     units = _spans((made / "page.txt").read_text(encoding="utf-8"), [part["headings"] for part in manifest["parts"]])
     parts = [{**part, "part": str(part["index"]), "units": spans} for part, spans in zip(manifest["parts"], units, strict=True)]
     if whole := manifest.get("whole"):
         parts.append({**whole, "part": "all", "units": ["whole"]})
+    sentences = proof.ORDER_SENTENCE.findall(whole_text)
+    now = sha256(" ".join(sentences).encode()).hexdigest()[:8]  # As the site names a text in its record.
     (made / "sentences.md").write_text(whole_text, encoding="utf-8")
     (made / "packet.json").write_text(json.dumps({
         "head": head, "agents": agents, "fingerprint": manifest["fingerprint"], "plan_sha256": manifest["plan_sha256"],
         "tutor_sha256": manifest["tutor_sha256"],
         "parts": [{"part": p["part"], "units": p["units"], "task_id": p["task_id"], "brief": Path(p["brief"]).name,
                    "inputs": [Path(i).name for i in p["inputs"]]} for p in parts],
-        "sentences": proof.ORDER_SENTENCE.findall(whole_text), "open": proof.ORDER_SENTENCE.findall(still_open),
-        "whole": sorted({_family(c["checker"]) for c in checks if c.get("of") and c.get("read") == c["of"]}),
+        "sentences": sentences, "lacking": int(said), "open": proof.ORDER_SENTENCE.findall(still_open),
+        "whole": sorted({_family(c["checker"]) for c in checks if c.get("of") and c.get("read") == c["of"] and c.get("text") == now}),
         "writers": sorted({_family(name) for c in checks for name in c.get("wrote") or [] if name != "person"}),
         "wrote": sorted({name for c in checks for name in c.get("wrote") or []}),
     }), encoding="utf-8")
@@ -252,7 +262,8 @@ def _kept(tree: Path, path: str, page: str) -> Row | None:
 def make_records(root: Path, page: str, number: int, head: str, tutor: Path, out: Path, said: Row) -> None:
     """Put the answers of the readers into the two records of the page, with the site's own commands.
 
-    ``said`` holds the comparisons, the readings and what became of each point. A command that finds a fault ends this.
+    ``said`` holds the comparisons, the readings and what became of each point. A command that finds a fault ends this,
+    and so does a record that the site would still refuse.
     """
     made, python = _fresh(out), root / ".venv/bin/python"
     with built(root, page, number, head) as (tree, dist, env):
@@ -276,12 +287,16 @@ def make_records(root: Path, page: str, number: int, head: str, tutor: Path, out
             keep = []
             for number_, (check, one) in enumerate(zip(sources["checks"][::-1], said["comparisons"][::-1], strict=False)):
                 check["date"] = one["day"]  # The command writes today's date. The publication check looks for the run on that day.
-                for place, fault in enumerate(check["faults"], 1):
+                if [(f["kind"], f["why"]) for f in check["faults"]] != [(f["kind"], f["why"]) for f in one["faults"]]:
+                    raise BuildError("The record lists other faults than the checker named", "")
+                for place, (fault, found) in enumerate(zip(check["faults"], one["faults"], strict=True), 1):
                     if "settled" not in fault:  # The words still stand, so the record needs the reason that the repair gave.
-                        keep.append(f"{len(sources['checks']) - number_}.{place}={said['reasons'][fault['why']]}")
+                        keep.append(f"{len(sources['checks']) - number_}.{place}={found['proof']}")
             file(f"tree/{SOURCES.format(page)}", json.dumps(sources, ensure_ascii=False, indent=2) + "\n")
-            if keep:
-                _run([*record, *option("--keep", keep)], tree / "site", git)
+            # The command writes a record also when something is still open, and says so.
+            verdict = _run([*record, *option("--keep", keep)], tree / "site", git)
+            if verdict.strip() != f"{page}: may be public":
+                raise BuildError("The site still finds something open in the record of the comparisons", verdict)
 
         teacher, old = said["teacher"], _kept(tree, TEACHERS, page) or {}
         times = {**old.get("step_timestamps", {}), **teacher["times"]}
@@ -525,18 +540,20 @@ class Work(runner.Runner):
                 return f"Task {name} still works on this pull request"
         if entry.get("lost", 0) >= runner.MAX_TRIES:
             raise NeedsDecision("The starter left no task twice")
-        packet = self._packet(page, pull, entry, pool)
+        packet = self._packet(page, pull, entry, runs, pool)
         if isinstance(packet, str):
             return packet
         writers = {_family(model) for model in self._authors(packet["agents"], item["writers"])}
+        if not writers.union(packet["writers"]):  # Every choice below asks who wrote the text.
+            raise NeedsDecision("Neither the branch nor the records say who wrote this page. Name the writers in the list")
         needs = self._needs(packet, entry, writers)
         if not needs and not any(a["state"] == "running" for a in entry["attempts"]):
             needs = self._repairs(pull, entry, writers.union(packet["writers"]))
-            if needs and (other := self._repaired_now(pull)):
-                return f"The repair of {other} on the same branch is still running"
+            if needs and (other := self._writing(pull)):
+                return other
             needs = needs or self._final(pull, packet, entry, writers.union(packet["writers"]))
             if not needs:
-                made = self._records(page, item, pull, packet, entry, writers, pool)
+                made = self._records(page, item, pull, packet, entry, runs, writers.union(packet["writers"]), pool)
                 if isinstance(made, str):
                     return made
                 needs = made
@@ -573,7 +590,7 @@ class Work(runner.Runner):
             models += [model] if model else []
         return list(dict.fromkeys([*models, *told]))
 
-    def _packet(self, page: str, pull: Row, entry: Row, pool: ThreadPoolExecutor) -> Row | str:
+    def _packet(self, page: str, pull: Row, entry: Row, runs: list[Row], pool: ThreadPoolExecutor) -> Row | str:
         folder = self.folder / "packets" / page.replace("/", "-")
         head = entry.get("head")
         if page not in self.builds and head != pull["head"]:
@@ -581,13 +598,13 @@ class Work(runner.Runner):
                 os.symlink(os.path.realpath(folder / head), folder / pull["head"])
             entry["head"] = pull["head"]
         ready = folder / pull["head"]
-        if not self._made(page, entry, ready, lambda: pool.submit(
+        if not self._made(page, entry, runs, ready, lambda: pool.submit(
                 prepare, self.root, runner._public(page), pull["number"], pull["head"], self.private, ready)):
             return "Waiting for a page slot" if page not in self.builds else "Preparing the reading orders"
         packet: Row = _json((ready / "packet.json").read_bytes())
         return {**packet, "folder": ready}
 
-    def _made(self, page: str, entry: Row, ready: Path, build: Callable[[], Future[None]]) -> bool:
+    def _made(self, page: str, entry: Row, runs: list[Row], ready: Path, build: Callable[[], Future[None]]) -> bool:
         """Whether this folder is there. If not, it is being built when a place is free, and a failed build is tried once more."""
         if page in self.builds:
             return False
@@ -598,9 +615,7 @@ class Work(runner.Runner):
             if isinstance(fault, BuildError):  # The reason names the command, its own words stand beside the orders.
                 ready.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 history.replace_file(ready.parent, "last-failure.log", fault.said.encode())
-            failed = {"what": ready.name, "tries": (failed["tries"] if failed.get("what") == ready.name else 0) + 1,
-                      "why": str(fault) if isinstance(fault, BuildError) else type(fault).__name__}
-            entry["failed"] = failed
+            failed["why"] = str(fault) if isinstance(fault, BuildError) else type(fault).__name__
         if ready.exists():
             if failed.get("what") == ready.name:
                 del entry["failed"]
@@ -608,6 +623,10 @@ class Work(runner.Runner):
         if failed.get("what") == ready.name and failed["tries"] >= runner.MAX_TRIES:
             raise NeedsDecision(f"The {'records' if ready.name.startswith('records') else 'reading orders'} could not be made ({failed['why']})")
         if page in (busy := runner.working(self.batch) | self.builds.keys()) or len(busy) < runner.MAX_PAGES:
+            # Counted and saved before it begins, so a run that breaks off cannot lose a refusal.
+            entry["failed"] = {"what": ready.name, "tries": (failed["tries"] if failed.get("what") == ready.name else 0) + 1,
+                               "why": "it did not end"}
+            runner._save(self.batch, page, runs)
             self.builds[page] = ready, build()
         return False
 
@@ -621,6 +640,8 @@ class Work(runner.Runner):
         needs, live = [], [a for a in entry["attempts"] if a["state"] in ("running", "done")]
         teacher = [a for a in live if a["step"] == "teacher_read"]
         for attempt in teacher:
+            if attempt["state"] == "done" and self._private(attempt):
+                raise NeedsDecision(f"The answer of {attempt['task_id']} holds words of the private text, so nothing may be made of it")
             if attempt["state"] == "done" and not self._teacher_form(attempt):
                 raise NeedsDecision(f"The answer of {attempt['task_id']} is not in the form of a reading, the tool needs a repair")
         read = {unit for a in teacher for unit in a["units"]}
@@ -638,15 +659,22 @@ class Work(runner.Runner):
         outside = [f for f in ("gpt", "gemini", "claude") if f not in authors.union(packet["writers"])]
         rests: dict[str, list[str]] = {}  # What a checker who stopped early has not answered.
         whole = {a["family"]: a for a in compared if a["part"] != "changed"}
-        for family in whole:
-            own = [a for a in compared if a["part"] == family]
+        texts: dict[str, list[str]] = {}
+        for family, latest in whole.items():
+            own = [a for a in compared if a["part"] == family and a["head"] == latest["head"]]
+            texts[family] = own[0]["ids"]
             asked = [i for a in own for i in a["ids"]]
             if rest := [i for i in dict.fromkeys(asked) if not any(i in done[a["task_id"]] for a in own)]:
                 rests[family] = rest
         # Who wrote on the page meanwhile can no longer finish a comparison, so it does not count.
-        readers = [family for family in whole if family not in rests or family in outside]
-        lacking = 2 - len({*packet["whole"], *readers})
-        added = [f for f in outside if f not in packet["whole"] and f not in readers][:max(lacking, 0)]
+        # Nor does a reading of a text of which not even half still stands.
+        readers = [family for family in whole if (family not in rests or family in outside)
+                   and 2 * len(set(texts[family]).intersection(text)) > len(set(text))]
+        # Two readings count together only when both were of one text.
+        same = {family for family in readers if texts[family] == text}.union(packet["whole"])
+        older = [{f for f in readers if texts[f] == asked} for asked in texts.values()]
+        lacking = 0 if any(len(group) >= packet["lacking"] for group in older) else packet["lacking"] - len(same)
+        added = [f for f in outside if f not in same][:max(lacking, 0)]
         if len(added) < lacking:
             raise NeedsDecision("No second company is left that did not write this page, so nobody may compare it whole")
         # One order for the whole page: the publication check knows a whole reading by its unbroken list of sentences.
@@ -673,6 +701,14 @@ class Work(runner.Runner):
             except ValueError:
                 rows.append(None)
         return rows
+
+    def _private(self, attempt: Row) -> bool:
+        """Whether an answer repeats the private text, from which nothing may reach a brief, a command or a record."""
+        said = json.dumps(self._reply(attempt), ensure_ascii=False)
+        words = re.findall(r"\w+", said.casefold())
+        private = f" {' '.join(re.findall(r'\w+', self.private.read_text(encoding='utf-8').casefold()))} "
+        return history.looks_private(said) or history.looks_private(self._answer(attempt)) or any(
+            f" {' '.join(words[n:n + _COPIED])} " in private for n in range(len(words) - _COPIED + 1))
 
     def _teacher_form(self, attempt: Row) -> bool:
         """The publication check takes one line for each reading, with the text it read and a list of points."""
@@ -730,31 +766,37 @@ class Work(runner.Runner):
             last.update(comment=comment["html_url"], posted_at=comment["created_at"])
         return []
 
-    def _records(self, page: str, item: Row, pull: Row, packet: Row, entry: Row, writers: set[str], pool: ThreadPoolExecutor) -> str | list[Row]:
+    def _records(self, page: str, item: Row, pull: Row, packet: Row, entry: Row, runs: list[Row], writers: set[str], pool: ThreadPoolExecutor) -> str | list[Row]:
         """What the readers said, in the page's own records: made here, committed by a small task, then compared byte for byte."""
         done = [a for a in entry["attempts"] if a["state"] == "done"]
         final = [a for a in done if a["step"] == FINAL and a["fingerprint"] == packet["fingerprint"]][-1]
-        ready = self.folder / "packets" / page.replace("/", "-") / f"records-{final['task_id']}"
-        if commit := next((a for a in done if a["step"] == RECORDED and a["part_of"] == ready.name), None):
-            if "checked" not in commit:
+        if commit := next((a for a in done if a["step"] == RECORDED and a["part_of"] == final["task_id"]), None):
+            if commit.get("checked") != pull["head"]:
                 for file in commit["files"].values():
-                    if (self.get(f"contents/{file['path']}?ref={pull['ref']}") or {}).get("sha") != file["blob"]:
-                        raise NeedsDecision(f"{commit['task_id']} did not commit {file['path']} as it was made")
-                commit["checked"] = True
+                    if "checked" in commit and file["path"] == RECORDS[2]:
+                        continue  # Every page takes itself off this list, so another page's records change it later.
+                    if (self.get(f"contents/{file['path']}?ref={pull['head']}") or {}).get("sha") != file["blob"]:
+                        raise NeedsDecision(f"{file['path']} is not on the branch as it was made for {commit['task_id']}")
+                commit["checked"] = pull["head"]
             return []
+        if other := self._writing(pull):
+            return other
+        # The files belong to one commit, because another page's records may change the list that they share.
+        ready = self.folder / "packets" / page.replace("/", "-") / f"records-{final['task_id']}-{pull['head'][:12]}"
         taken = {task for a in done if a["step"] == RECORDED and "checked" in a for task in a["answers"]}
         compared = [a for a in done if a["step"] == "source_check" and a["task_id"] not in taken]
-        if not self._made(page, entry, ready, lambda: pool.submit(
+        if not self._made(page, entry, runs, ready, lambda: pool.submit(
                 make_records, self.root, runner._public(page), pull["number"], pull["head"], self.private, ready,
-                self._said(self._authors(packet["agents"], item["writers"]), packet, done, compared, final))):
+                self._said(item["writers"], packet, done, compared, final))):
             return "Making the records" if page in self.builds else "Waiting for a page slot"
         files: dict[str, Row] = _json((ready / "files.json").read_bytes())
-        return [{"step": RECORDED, "part": "records", "family": next((f for f in ("claude", "gpt", "gemini") if f in writers), "claude"),
-                 "files": files, "part_of": ready.name, "answers": [a["task_id"] for a in compared], "made": ready}] if files else []
+        return [{"step": RECORDED, "part": "records", "family": next(f for f in ("claude", "gpt", "gemini") if f in writers),
+                 "files": files, "part_of": final["task_id"], "answers": [a["task_id"] for a in compared], "made": ready}] if files else []
 
-    def _said(self, authors: Sequence[str], packet: Row, done: Sequence[Row], compared: Sequence[Row], final: Row) -> Row:
+    def _said(self, told: Sequence[str], packet: Row, done: Sequence[Row], compared: Sequence[Row], final: Row) -> Row:
         """Everything that the records take from the readings, the repairs and the last reading of this text."""
         settled = {r["point"]: r for a in done if a["step"] == REPAIR for r in self._reply(a) if isinstance(r, dict) and "point" in r}
+        folder, authors = packet["folder"].parent, self._authors(packet["agents"], told)
 
         def when(attempt: Row) -> str:
             return str(attempt["finished_at"])[:19] + "Z"
@@ -762,16 +804,37 @@ class Work(runner.Runner):
         def last(rows: Sequence[Row]) -> str:
             return max(map(when, rows))
 
+        def comparison(rows: Sequence[Row]) -> Row:
+            """One check of the record, with its faults in the order in which the site lists them."""
+            lines: list[Row] = []
+            faults: dict[str, Row] = {}
+            for attempt in rows:
+                points = iter(self._points(attempt))
+                for row in self._verdicts(attempt):
+                    lines.append({**row, "id": " ".join(_ids(row))})
+                    proof_ = settled[next(points)["point"]]["proof"] if row["verdict"] in _FAULTS else None
+                    rest = {key: value for key, value in row.items() if key != "id"}
+                    for one in _ids(row) if proof_ else ():
+                        # The site keeps one of several equal lines, which then has the reason of each.
+                        fault = faults.setdefault(json.dumps([rest, one]), {
+                            "kind": row["verdict"], "why": row.get("why"), "proof": proof_})
+                        if proof_ not in fault["proof"]:
+                            fault["proof"] += f" / {proof_}"
+            # Who wrote what this checker read. A repair that came later does not make its company an author of that text.
+            then = _json((folder / rows[0]["head"] / "packet.json").read_bytes())
+            return {"answer": "\n".join(json.dumps(line, ensure_ascii=False) for line in lines), "faults": list(faults.values()),
+                    "checker": self._model(rows[0]["task_id"]), "head": rows[0]["head"], "day": last(rows)[:10],
+                    "wrote": list(dict.fromkeys([*self._authors(then["agents"], told), *then["wrote"]]))}
+
         # A whole reading is one check, also when its checker answered in two runs. It comes before the changed sentences.
-        whole = [[a for a in compared if a["part"] == family] for family in dict.fromkeys(a["family"] for a in compared if a["part"] != "changed")]
-        comparisons = [{"answer": "\n".join(json.dumps({**r, "id": " ".join(_ids(r))}, ensure_ascii=False) for a in rows for r in self._verdicts(a)),
-                        "checker": self._model(rows[0]["task_id"]), "head": rows[0]["head"], "day": last(rows)[:10],
-                        "wrote": list(dict.fromkeys([*authors, *packet["wrote"]]))}
-                       for rows in [*whole, *([a] for a in compared if a["part"] == "changed")]]
+        whole: dict[tuple[str, str], list[Row]] = {}
+        for attempt in compared:
+            if attempt["part"] != "changed":
+                whole.setdefault((attempt["family"], attempt["head"]), []).append(attempt)
+        comparisons = [comparison(rows) for rows in [*whole.values(), *([a] for a in compared if a["part"] == "changed")]]
         read = sorted((a for a in done if a["step"] == "teacher_read"), key=lambda a: str(a["finished_at"]))
         answers = [self._reply(a)[0] for a in read]
         older = {a["head"]: a for a in read if a["fingerprint"] != packet["fingerprint"]}
-        folder = packet["folder"].parent
         repairs, times = [a for a in done if a["step"] == REPAIR], {"teacher_read": when(read[0]), "final_read": final["posted_at"]}
         if len(read) > 1:
             times["teacher_reread"] = last(read)
@@ -781,7 +844,6 @@ class Work(runner.Runner):
             times["source_check"] = last(compared)
         return {
             "comparisons": comparisons,
-            "reasons": {p["issue"]: settled[p["point"]]["proof"] for a in compared for p in self._points(a)},
             "teacher": {
                 "fingerprint": packet["fingerprint"], "before": [read[0]["fingerprint"]] if older else [],
                 "texts": sorted({str(text) for head in older for text in (folder / head).glob("read-*.json")}),
@@ -825,13 +887,16 @@ class Work(runner.Runner):
         if done.returncode:
             raise NeedsDecision(f"{args[0]} was refused: {(done.stderr or done.stdout).splitlines()[-1:]}")
 
-    def _repaired_now(self, pull: Row) -> str | None:
-        """Another page of this pull request whose repair is running. Two of them would push to one branch."""
+    def _writing(self, pull: Row) -> str | None:
+        """What another page of this pull request pushes now. Two tasks may not write on one branch at the same time."""
         for name in pull["pages"]:
             kind, slug = name.split("/")
-            if any(run.get("pr") == pull["number"] and any(a["step"] == REPAIR and a["state"] == "running" for a in run["attempts"])
-                   for run in runner.page_runs(self.batch, f"{_KINDS.get(kind, kind)}/{slug}")):
-                return str(name)
+            for run in runner.page_runs(self.batch, f"{_KINDS.get(kind, kind)}/{slug}"):
+                for a in run["attempts"] if run.get("pr") == pull["number"] else ():
+                    # A commit that GitHub does not show yet would be missing in what is made from this head.
+                    if (a["step"] in (REPAIR, RECORDED) and a["state"] == "running") or (
+                            a["step"] == RECORDED and a["state"] == "done" and a["head"] == pull["head"]):
+                        return f"Another task writes on the same branch, for {name}"
         return None
 
     def _points(self, attempt: Row) -> list[Row]:
