@@ -2358,7 +2358,7 @@ def _end_own_scope(record: dict):
     try:
         if record.get("kill_reason") == "worker_runaway":
             # Allow one poll for signal delivery before retargeting a new generation.
-            return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader(), grace_s=0.1)
+            return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader(), grace_s=worker_leftovers._POLL_S)
         return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader())
     except (OSError, ValueError, worker_leftovers.ScanUnknown):
         return None
