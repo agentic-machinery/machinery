@@ -9,6 +9,34 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.170"></a>
+## [0.1.170] - 2026-12-27
+
+### Added
+
+- Archive expired closed PR branches before leased remote deletion ([#3878](https://github.com/agentic-machinery/machinery/pull/3878))
+- Compress settled Claude worker transcripts on opt-in ([#3887](https://github.com/agentic-machinery/machinery/pull/3887))
+- Verify and pack settled task artifacts behind a switch ([#3886](https://github.com/agentic-machinery/machinery/pull/3886))
+- Notify running tasks of storage overruns ([#3895](https://github.com/agentic-machinery/machinery/pull/3895))
+
+### Changed
+
+- Give each pull request a bounded share of a run ([#3869](https://github.com/agentic-machinery/machinery/pull/3869))
+- Match command guidance to retention, routing and proof checks ([#3884](https://github.com/agentic-machinery/machinery/pull/3884))
+- Skip superseded statistics rows after verifying the ledger prefix ([#3897](https://github.com/agentic-machinery/machinery/pull/3897))
+
+### Fixed
+
+- Expire named refusals filed under random IDs ([#3877](https://github.com/agentic-machinery/machinery/pull/3877))
+- Deliver placed worker mail to running orchestrator turns ([#3880](https://github.com/agentic-machinery/machinery/pull/3880))
+- Keep CLI examples and file references valid across package moves ([#3882](https://github.com/agentic-machinery/machinery/pull/3882))
+- Safely remove interrupted dispatch checkouts ([#3881](https://github.com/agentic-machinery/machinery/pull/3881))
+- Make the legacy Fleet Comms tree optional ([#3885](https://github.com/agentic-machinery/machinery/pull/3885))
+- Stop workers after repeated memory kills ([#3879](https://github.com/agentic-machinery/machinery/pull/3879))
+- Show the public edition and live work on each lesson ([#3889](https://github.com/agentic-machinery/machinery/pull/3889))
+- Prioritize ready heads and separate PR refusals from run failures ([#3896](https://github.com/agentic-machinery/machinery/pull/3896))
+- Accept full SHA-256 Git IDs in PR reviews and merge guards ([#3893](https://github.com/agentic-machinery/machinery/pull/3893))
+
 <a id="v0.1.169"></a>
 ## [0.1.169] - 2026-12-27
 
@@ -4185,7 +4213,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.169...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.170...HEAD
+[0.1.170]: https://github.com/agentic-machinery/machinery/compare/v0.1.169...v0.1.170
 [0.1.169]: https://github.com/agentic-machinery/machinery/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/agentic-machinery/machinery/compare/v0.1.167...v0.1.168
 [0.1.167]: https://github.com/agentic-machinery/machinery/compare/v0.1.166...v0.1.167
