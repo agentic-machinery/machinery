@@ -722,7 +722,7 @@ def test_record_gets_the_day_of_the_reading_and_the_reason_of_every_open_fault(t
     verdict, faults = f"{PUBLIC}: may be public\n", [{"kind": "wrong", "why": "Same words", "proof": f"Note {n}"} for n in (3, 4)]
     said = {"comparisons": [{"answer": "{}", "checker": name, "head": "1" * 40, "wrote": ["x"], "day": f"2026-12-2{n}", "faults": faults}
                             for n, name in enumerate("bc")],
-            "teacher": {"fingerprint": "f", "answers": "{}\n", "must": [], "could": 0, "before": [], "texts": [], "about_plan": [], "comment": "url",
+            "teacher": {"fingerprint": "f", "answers": "{}\n", "must": [], "could": 0, "before": [], "texts": [], "about_plan": ["--- the plan lacks a date"], "comment": "url",
                         "times": {"teacher_read": "t"}, "writer": "w", "editor": "e", "reviewer": "r"}}
     work.make_records(tmp_path, PUBLIC, 7, "2" * 40, tmp_path / "tutor.md", tmp_path / "packets/records-x", said)
     assert [c["date"] for c in json.loads(sources.read_text())["checks"]] == ["2026-12-01", "2026-12-20", "2026-12-21"]
@@ -731,6 +731,7 @@ def test_record_gets_the_day_of_the_reading_and_the_reason_of_every_open_fault(t
     files = json.loads((tmp_path / "packets/records-x/files.json").read_text())
     assert sorted(f["path"] for f in files.values()) == sorted(path.format(PUBLIC) for path in (work.SOURCES, work.TEACHERS))
     assert not any("GH_TOKEN" in env for _, env in calls)
+    assert any("--about-plan=--- the plan lacks a date" in args for args, _ in calls)  # Apart, the tool would take it for an option.
     verdict = f"{PUBLIC}: two models from different companies must read the whole of the same text of this page\n"
     with pytest.raises(work.BuildError) as refused:
         work.make_records(tmp_path, PUBLIC, 7, "2" * 40, tmp_path / "tutor.md", tmp_path / "packets/records-y", said)
