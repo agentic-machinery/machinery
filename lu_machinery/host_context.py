@@ -598,9 +598,17 @@ def _load_binding(
 ) -> tuple[HostContext, Mapping[str, dict[str, Any]]]:
     context = _parse(raw)
     from lu_machinery.common.git_credentials import repository_registry
+    from lu_machinery.config_layer.loader import resolve_override_dir
 
+    if context.config_dir is not None:
+        _outside_git(context.config_dir, code="config_dir_in_git", label="config_dir")
+        if context.config_dir == DEFAULT_PATH or DEFAULT_PATH.is_relative_to(context.config_dir):
+            raise HostContextError("invalid_schema", "config_dir must not contain the host binding file")
+        _check_assertions({"LU_CONFIG_DIR": context.config_dir}, env)
     try:
-        registry = repository_registry(REGISTRY_PATH)
+        # Isolated consumers supply their own binding. Never cache it as the process default.
+        registry = (repository_registry(REGISTRY_PATH) if env is os.environ else
+                    repository_registry(REGISTRY_PATH, config=resolve_override_dir(env=env)))
     except (OSError, ValueError):
         raise HostContextError("invalid_registry", "packaged fleet registry cannot be loaded") from None
     if not context.repos.keys() <= registry.keys():
@@ -608,10 +616,6 @@ def _load_binding(
     _assert_legacy(context, env, registry)
     if running_python is not None and running_python != context.runtime.python:
         raise HostContextError("interpreter_binding_mismatch", "entry must use the bound machinery interpreter")
-    if context.config_dir is not None:
-        _outside_git(context.config_dir, code="config_dir_in_git", label="config_dir")
-        if context.config_dir == DEFAULT_PATH or DEFAULT_PATH.is_relative_to(context.config_dir):
-            raise HostContextError("invalid_schema", "config_dir must not contain the host binding file")
     return context, registry
 
 

@@ -14,6 +14,27 @@
 
 3. Review and release the registry change through the usual process. Restart long-running consumers to refresh their cached registry. Run a normal dispatch with a valid brief and `--repo example --worktree --owned-path src --dry-run`. Check the planned directory and base before dropping `--dry-run`. Pass the actual base, for example `--base origin/trunk`, when it differs from `origin/main`.
 
+## A private repository
+
+For a fleet-owned project, keep the row outside Git in `.fleet_repos.private.yaml` in the installation's trusted `config_dir`. Use the same checkout preparation as above. Only the installed configuration can grant the private publication exemption. The fictional example uses a private role and keeps review recording enabled.
+
+```yaml
+version: 1
+repos:
+  fernkey:
+    github: example/moonfern
+    local_name: fern-tree
+    transport: https
+    role: private-project
+    visibility: private
+    verdict_recorder: true
+    withheld_paths: [records/raw]
+```
+
+Omit the file when there are no additions. A duplicate key, checkout, slug, alias or repository ID stops loading. Restart registry consumers after changes and check a dry run with the new key. Keep project names out of public text and Monitor labels.
+
+`withheld_paths` lists literal repository-relative paths. Tasks use fresh local worktrees and omit those paths even with `--full-checkout` or `--sparse-include`. Push checks reject any introduced commit that touches them, including a change later reverted. Sparse checkout controls which files Git writes. Anyone with access to Git objects can still read history, so keep secrets outside the repository.
+
 ## Send a contribution
 
 Run the following from the assigned worktree, substituting the registered slug, checked-out branch, base, title and issue reference. Both public and private upstreams use the public publication checks.

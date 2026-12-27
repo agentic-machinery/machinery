@@ -167,7 +167,9 @@ def scan_environment(environment: dict[str, str]) -> dict[str, str]:
     scrubbed = {
         key: value
         for key, value in environment.items()
-        if key not in (gate.OVERRIDE, "GIT_CONFIG", "GIT_CURL_VERBOSE") and not key.startswith("GIT_TRACE")
+        if key not in (gate.OVERRIDE, "GIT_CONFIG", "GIT_CURL_VERBOSE", "GIT_LITERAL_PATHSPECS",
+                       "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")
+        and not key.startswith("GIT_TRACE")
     }
     scrubbed.update(
         GIT_TRACE2="0",
@@ -443,7 +445,7 @@ class CanonicalPublicRepository:
         )
         return result
 
-    def default_head(self) -> str | None:
+    def default_head(self, *, expected_branch: str | None = PUBLIC_DEFAULT_BRANCH) -> str | None:
         """Return the verified fork-parent head or read the registered destination's head.
 
         For a registered destination the reply must name the repository, the default branch
@@ -463,7 +465,8 @@ class CanonicalPublicRepository:
                 and "errors" not in body
                 and isinstance(repository["nameWithOwner"], str)
                 and gate.normalize_repository(repository["nameWithOwner"]) == self.repo
-                and branch["name"] == PUBLIC_DEFAULT_BRANCH
+                and isinstance(branch["name"], str) and bool(branch["name"])
+                and (expected_branch is None or branch["name"] == expected_branch)
                 and isinstance(oid, str)
                 and PUBLIC_HEAD.fullmatch(oid) is not None
             )
@@ -782,6 +785,47 @@ def _check_external_update(repository: Repository, remote: str, url: str, dest: 
         raise gate.PublishBlocked("OPSEC: external push requires one current contribution branch.")
 
 
+def _check_withheld_paths(repository: Repository, dest: str, updates: list[tuple[bytes, str, str, str]],
+                          object_format: str) -> None:
+    """Check every introduced commit, even for private pushes and changes reverted before the tip."""
+    restrictions: dict[str, set[str]] = {}
+    for rows in (gate._packaged_catalog(), gate.catalog()):
+        for row in rows.values():
+            if paths := row.get("withheld_paths"):
+                for slug in (row["github"], row.get("alternate_github")):
+                    if slug:
+                        restrictions.setdefault(gate.normalize_repository(slug), set()).update(paths)
+    if not restrictions or not updates:
+        return
+    names = {dest, *(destination(url) for key, url in repository.config() if key == "remote.origin.url" and url)}
+    protected = {path for name in names for path in restrictions.get(name, ())}
+    if not protected:
+        return
+    grafted, shallow = repository.layout(object_format)
+    if grafted or shallow:
+        raise gate.PublishBlocked("OPSEC: cannot verify withheld paths without complete history; push refused.")
+    default = None
+    for local, current, _, previous in updates:
+        if local == DELETE:
+            continue
+        # A new ref has no advertised parent. Only the registered destination's
+        # known history can be excluded, never a caller-controlled tracking ref.
+        base = previous
+        if not previous.strip("0"):
+            if default is None and dest in restrictions:
+                default = CanonicalPublicRepository(dest, dict(os.environ)).default_head(expected_branch=None)
+            if not default:
+                raise gate.PublishBlocked("OPSEC: cannot establish base for withheld paths; push refused.")
+            base = default
+        changed = repository.raw(
+            "log", "--format=", "--name-only", "-z", "--root", "--full-history", "--diff-merges=separate",
+            "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+            f"{current}^{{commit}}", f"^{base}^{{commit}}", "--", *(f":(top,literal){p}" for p in sorted(protected)),
+        )
+        if changed:
+            raise gate.PublishBlocked("OPSEC: a pushed commit touches a withheld path; push refused.")
+
+
 def scan_push(
     arguments: list[str],
     data: bytes,
@@ -814,6 +858,7 @@ def scan_push(
     reason = environment.get(gate.OVERRIDE, "")
     dest = destination(url)
     _check_external_update(repository, remote, url, dest, updates)
+    _check_withheld_paths(repository, dest, updates, object_format)
     if gate.is_private(dest):
         if trusted_route(repository, remote, url):
             return  # Nothing public is sent, so the override is neither used nor claimed.

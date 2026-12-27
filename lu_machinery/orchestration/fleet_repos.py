@@ -41,6 +41,7 @@ from lu_machinery.common.git_credentials import (
     SelectorState,
     active_slug,
     load_selector,
+    private_name_pattern,
     repository_registry,
     verify_authenticated_repository,
 )
@@ -98,6 +99,7 @@ class FleetRepo:
     review_risk: str | None = None
     verdict_recorder: bool = False
     trackers: Mapping[str, int] = dataclass_field(default_factory=dict, hash=False)
+    withheld_paths: tuple[str, ...] = ()
 
     @property
     def owner(self) -> str:
@@ -213,10 +215,21 @@ def parse_monitor_project(block: object, registry_order: int) -> MonitorProject 
 def monitor_declarations(path: Path) -> dict[str, object]:
     """Presentation is live. Credential and settlement identities remain pinned."""
     from lu_machinery.config_layer.loader import is_packaged_config, read_runtime_yaml
+    from lu_machinery.opsec.prepublish import normalize_for_scan
 
-    rows = read_runtime_yaml(path)["repos"] if is_packaged_config(path) else repository_registry(path)
-    return {key: body.get("monitor", {"visible": False}) for key, body in rows.items()
-            if "monitor" in body or body.get("external")}
+    rows = repository_registry(path)
+    if is_packaged_config(path):
+        rows = rows | read_runtime_yaml(path)["repos"]
+    declarations = {key: body.get("monitor", {"visible": False}) for key, body in rows.items()
+                    if "monitor" in body or body.get("external")}
+    pattern = private_name_pattern()
+    if pattern:
+        for key, block in declarations.items():
+            if isinstance(block, dict) and any(
+                pattern.search(normalize_for_scan(str(block.get(field, "")))) for field in ("key", "name")
+            ):
+                declarations[key] = {"visible": False}
+    return declarations
 
 
 class MissingFleetCheckout(FleetRepoError):
@@ -253,6 +266,14 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
         repos_raw = repository_registry(cfg_path)
     except (ValueError, OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop on Python 3.12
         raise FleetRepoError(f"fleet_repos catalog unreadable: {cfg_path} ({type(exc).__name__}: {exc})") from exc
+    return parse_fleet_rows(repos_raw, product_slug=learn_ukrainian_slug())
+
+
+def parse_fleet_rows(repos_raw: Mapping[str, dict[str, Any]], *, product_slug: str | None) -> dict[str, FleetRepo]:
+    """Check individual rows, including a private fragment before it can enter the shared cache.
+
+    Only the complete catalog has a default and a product identity.
+    """
     out: dict[str, FleetRepo] = {}
     defaults = 0
     for key, body in repos_raw.items():
@@ -297,7 +318,7 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
         if type(transfer_complete) is not bool or (transfer_complete and alternate_github is None):
             raise FleetRepoError(f"fleet_repos[{key!r}].transfer_complete must be a boolean and requires an alternate slug when true")
         # A row carrying the Learn Ukrainian slug declares both product files: it never gets consumer defaults.
-        if learn_ukrainian_slug().lower() in {github.lower(), str(alternate_github).lower()}:
+        if product_slug and product_slug.lower() in {github.lower(), str(alternate_github).lower()}:
             for field in _PRODUCT_FILE_CANONICAL:
                 if field not in product_files:
                     raise FleetRepoError(f"fleet_repos[{key!r}].{field} is required for Learn Ukrainian")
@@ -319,9 +340,10 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
             credits_map=credits_map,
             transfer_complete=transfer_complete,
             trackers=validated_trackers(key, body.get("trackers", {})),
+            withheld_paths=tuple(body.get("withheld_paths", ())),
             **product_files,
         )
-    if defaults != 1:
+    if product_slug is not None and defaults != 1:
         raise FleetRepoError("fleet_repos must mark exactly one default repo")
     return out
 
@@ -383,7 +405,7 @@ def canonical_repo_key(key: str, repos: Mapping[str, FleetRepo] | None = None) -
     catalog = repos if repos is not None else load_fleet_repos()
     if any(not isinstance(candidate, str) or not candidate.isascii() or not candidate.strip() for candidate in catalog):
         raise FleetRepoError("fleet_repos catalog contains non-ASCII key")
-    known = ", ".join(sorted(catalog))
+    known = ", ".join(sorted(key for key, row in catalog.items() if row.authorized_visibility != "private"))
     if not isinstance(key, str) or not key.isascii() or not key.strip():
         raise FleetRepoError(f"unknown --repo ''; allowlisted: {known}")
     if key in catalog:
