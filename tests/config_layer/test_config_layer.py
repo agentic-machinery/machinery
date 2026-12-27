@@ -69,10 +69,11 @@ def test_deep_merge_overrides_leaf_preserves_siblings_and_tracks_sources(tmp_pat
     assert res.data["subscription_pools"]["claude:a"]["deplete_within_hours"] == 120
     # Unchanged siblings remain packaged defaults.
     assert res.data["subscription_pools"]["claude:a"]["window_hours"] == 168
-    assert res.data["subscription_pools"]["claude:b"]["deplete_within_hours"] == 84
+    assert res.data["subscription_pools"]["claude:b"]["window_hours"] == 168
+    assert "deplete_within_hours" not in res.data["subscription_pools"]["claude:b"]
     assert res.sources["subscription_pools.claude:a.deplete_within_hours"] == "override:pool_pace.yaml"
     assert res.sources["subscription_pools.claude:a.window_hours"] == PACKAGED_SOURCE
-    assert res.sources["subscription_pools.claude:b.deplete_within_hours"] == PACKAGED_SOURCE
+    assert res.sources["subscription_pools.claude:b.window_hours"] == PACKAGED_SOURCE
 
 
 def test_live_reload_reflects_edits_without_restart(tmp_path: Path) -> None:

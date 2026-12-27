@@ -837,7 +837,7 @@ def test_an_early_reset_ends_the_drain_deadline() -> None:
     """Defect class: a deadline set to spend the old allowance also paces the allowance an early reset gave.
 
     Nine hours before the deadline the account is reset by hand. The full allowance until that deadline
-    would be 10.8 points an hour; its own target, 84 hours after the reset, allows 1.2.
+    would be 10.8 points an hour; its own weekly target, 100 hours after the reset, allows 1.0.
     """
     start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
     anchor, deadline = start + timedelta(hours=100), start + timedelta(hours=9.25)
@@ -849,12 +849,12 @@ def test_an_early_reset_ends_the_drain_deadline() -> None:
     after = _claude_a(start, 0.0, anchor, plan, readings)
     assert (after["target_reason"], after["target_source"], after["spend_allowed"]) == ("reset", "model", True)
     assert (before["drain_deadline_at"], after["drain_deadline_at"]) == ("2026-12-24T17:15:00Z", None)
-    assert after["required_burn_pct_per_hour"] == pytest.approx(100 / 84)
+    assert after["required_burn_pct_per_hour"] == pytest.approx(100 / 100)
     # It stays ended while the new allowance is used, and past the old deadline.
     for hours, used in ((2, 12.0), (12, 20.0)):
         later = _claude_a(start + timedelta(hours=hours), used, anchor, plan, readings)
         assert (later["target_reason"], later["spend_allowed"]) == ("reset", True)
-        assert later["required_burn_pct_per_hour"] == pytest.approx((100 - used) / (84 - hours))
+        assert later["required_burn_pct_per_hour"] == pytest.approx((100 - used) / (100 - hours))
 
     # A deadline set for the new allowance says so with ``after``; one that began before the reset does not.
     now, new = start + timedelta(hours=2), {"deadline": (start + timedelta(hours=40)).isoformat()}

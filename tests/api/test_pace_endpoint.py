@@ -551,11 +551,17 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
 
 
 def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_path, monkeypatch, even_use):
-    """Defect class (F2): deplete_within_hours: 84 in shipped pool_pace.yaml causes a runs_dry
-    Claude row to emit positive headroom_pp_per_h and +N workers alongside 'Runs dry before reset'."""
+    """Defect class (F2): an earlier deplete_within_hours target causes a runs_dry Claude row to emit
+    positive headroom_pp_per_h and +N workers alongside 'Runs dry before reset'; shipped Claude pools
+    target their full weekly reset (#3584)."""
+    import copy
+
     shipped_cfg = subscriptions.read_pace_config()
-    assert shipped_cfg["subscription_pools"]["claude:a"]["deplete_within_hours"] == 84
-    assert shipped_cfg["subscription_pools"]["claude:b"]["deplete_within_hours"] == 84
+    assert shipped_cfg["subscription_pools"]["claude:a"]["deplete_within_hours"] is None
+    assert shipped_cfg["subscription_pools"]["claude:b"]["deplete_within_hours"] is None
+    cfg_84 = copy.deepcopy(shipped_cfg)
+    cfg_84["subscription_pools"]["claude:a"]["deplete_within_hours"] = 84
+    cfg_84["subscription_pools"]["claude:b"]["deplete_within_hours"] = 84
 
     # Probe cases from rev-2999-r2:
     # - claude:a: 45% used 60h into 168h window (108h to reset, 24h to 84h target), 3 workers
@@ -602,13 +608,13 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
         "claude:b": (0.75, 3.0),  # 0.25 pp/h/worker
     })
     snap = subscriptions.subscriptions_snapshot(now=_NOW)
-    states = subscriptions.pool_statuses(snap, config=shipped_cfg, now=_NOW, readings=even_use())
+    states = subscriptions.pool_statuses(snap, config=cfg_84, now=_NOW, readings=even_use())
     pace = state_router.build_pace_snapshot(
         now=_NOW,
         in_flight_by_pool={"claude:a": 3, "claude:b": 3},
         pool_burn=pool_burn,
         snapshot=snap,
-        config=shipped_cfg,
+        config=cfg_84,
         pool_states=states,
     )
     by_pool = {row["pool"]: row for row in pace["accounts"]}
@@ -635,13 +641,13 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
         "used_pct": 70.0, "resets_at": reset_96h, "window_minutes": 10080,
     }
     snap_late = subscriptions.subscriptions_snapshot(now=_NOW)
-    states_late = subscriptions.pool_statuses(snap_late, config=shipped_cfg, now=_NOW, readings=even_use())
+    states_late = subscriptions.pool_statuses(snap_late, config=cfg_84, now=_NOW, readings=even_use())
     pace_late = state_router.build_pace_snapshot(
         now=_NOW,
         in_flight_by_pool={"claude:a": 3},
         pool_burn=pool_burn,
         snapshot=snap_late,
-        config=shipped_cfg,
+        config=cfg_84,
         pool_states=states_late,
     )
     claude_late = {r["pool"]: r for r in pace_late["accounts"]}["claude:a"]
@@ -1519,7 +1525,7 @@ assert.doesNotMatch(staleHtml, /1,250\.5 credits/);
 
 
 def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, *, age_s: float = 0.0,
-                   plans: Any = None) -> tuple[Any, Any]:
+                   plans: Any = None, deplete_within_hours: int | None = None) -> tuple[Any, Any]:
     """Monitor's verdict and pace row for Claude account a, read ``age_s`` ago, whose weekly anchor stays put."""
     read_at = now - timedelta(seconds=age_s)
     row = subscriptions._monitor_account({
@@ -1529,6 +1535,8 @@ def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, 
     snapshot = {"generated_at": _iso(now), "sources": {"usage_cache": {"status": "ok"}},
                 "providers": [{"provider": "claude", "accounts": [{"account": "Claude a", **row}]}]}
     config = subscriptions.read_pace_config()
+    if deplete_within_hours is not None:
+        config["subscription_pools"]["claude:a"]["deplete_within_hours"] = deplete_within_hours
     states = subscriptions.pool_statuses(snapshot, plans=plans or {}, config=config, now=now, readings=readings)
     rows = state_router.build_pace_snapshot(now=now, snapshot=snapshot, config=config, pool_states=states, logins={})
     return states["claude:a"], next(item for item in rows["accounts"] if item["pool"] == "claude:a")
@@ -1562,8 +1570,8 @@ def test_even_pace_after_early_reset_tracks_the_remaining_week_not_the_routing_t
     start = _NOW - timedelta(hours=40)
     anchor = _NOW + timedelta(hours=88)
     for at, used in ((start - timedelta(minutes=10), 92.0), (start, baseline), (_NOW - timedelta(hours=1), 39.0)):
-        _reset_by_hand(at, used, anchor, readings)
-    verdict, row = _reset_by_hand(_NOW, 40.0, anchor, readings)
+        _reset_by_hand(at, used, anchor, readings, deplete_within_hours=84)
+    verdict, row = _reset_by_hand(_NOW, 40.0, anchor, readings, deplete_within_hours=84)
 
     assert verdict["window_start_source"] == "early_reset"
     assert verdict["target_used_pct"] == round(baseline + (100 - baseline) * 40 / 84, 1)
@@ -1603,8 +1611,9 @@ def test_a_restarted_monitor_shows_the_same_row_after_an_early_reset(tmp_path, m
     verdict, row = _reset_by_hand(now, 5.0, anchor, running)
     assert verdict["window_start_source"] == "early_reset"
     assert row["burn_pp_per_h"] == pytest.approx(2.5)
-    assert verdict["target_used_pct"] == pytest.approx(100 * 2 / 84, abs=0.1)
-    assert row["target_used_pct"] == round(100 * (now - reset) / (anchor - reset), 1)
+    expected_even = round(100 * (now - reset) / (anchor - reset), 1)
+    assert verdict["target_used_pct"] == expected_even
+    assert row["target_used_pct"] == expected_even
     assert restarted() == (verdict, row)
     assert _PROCESS_READINGS._history is subscriptions._quota_history  # the process's own readings use it
 
@@ -1617,7 +1626,8 @@ def test_a_stale_reading_does_not_forget_an_early_reset():
         fresh, _row = _reset_by_hand(reset + timedelta(minutes=minutes), used, anchor, readings)
     stale, _row = _reset_by_hand(reset + timedelta(hours=4), 5.0, anchor, readings, age_s=7200)
     assert (stale["status"], stale["stale"]) == ("unknown", True)
-    assert stale["target_at"] == fresh["target_at"] == _iso(reset + timedelta(hours=84))
+    assert stale["window_started_at"] == fresh["window_started_at"] == _iso(reset)
+    assert stale["target_at"] == fresh["target_at"] == _iso(anchor)
 
 
 @pytest.mark.parametrize(("minutes", "status", "reason"), [
