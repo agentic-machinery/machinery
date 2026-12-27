@@ -39,6 +39,7 @@ from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.config_layer import ConfigLayerError, load_config_data
 from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import store, worker
+from lu_machinery.fleet import regenerable_output
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
 from lu_machinery.hygiene.batch_state_retention import RETENTION_LIST, load_holds
 from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
@@ -370,6 +371,7 @@ class KeepSet:
     receipts: set[tuple[str, str]] = field(default_factory=set)
     stats: set[tuple[str, str]] = field(default_factory=set)
     holds: list[tuple[str, ...]] = field(default_factory=list)
+    published_roots: regenerable_output.PublishedArtifactRoots = field(default_factory=regenerable_output.PublishedArtifactRoots)
     withheld: str = "none"
     withheld_error: str = "none"
 
@@ -449,6 +451,7 @@ def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
         keep.holds = [entry["parts"][1:] for entry in load_holds(RETENTION_LIST) if entry["parts"][0] == "tasks"]
         source = "model_stats"
         keep.stats = _stats_runs(task_root, apply=apply)
+        keep.published_roots = regenerable_output.PublishedArtifactRoots.discover(repos, state_anchor=task_root.parent.parent)
     except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError, release_pause.ReleasePauseError,
             task_lifecycle.LifecycleError) as error:
         keep.withheld, keep.withheld_error = source, _error_code(error)
@@ -479,6 +482,7 @@ class Entry:
     newest: str | None = None
     compress_eligible: bool = False
     compress_reason: str = "not_applicable"
+    artifact_fingerprint: tuple[tuple[str, tuple[int, ...]], ...] | None = None
 
     @property
     def path(self) -> Path:
@@ -773,6 +777,8 @@ def _apply_family(
                     if (mount is None or fd_mount_id(child) != mount or held.st_dev != os.fstat(fd).st_dev
                             or _entry_identity(held) != _entry_identity(entry.info)):
                         raise ValueError("task tree changed or crossed a mount")
+                    if entry.artifact_fingerprint is not None and regenerable_output.artifact_tree_fingerprint(child, device=held.st_dev, mount_id=mount) != entry.artifact_fingerprint:
+                        raise ValueError("artifact tree changed under lock")
                     _rmtree_fd(child, device=held.st_dev, mount_id=mount)
                     _rmdir_held(fd, entry.name, held_fd=child, held_st=held)
             else:
@@ -863,6 +869,7 @@ def sweep(
     task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None,
     inputs_cutoff: float | None = None, compress_cutoff: float | None = None,
     compress: bool = False, compress_min_bytes: int | None = None,
+    published_roots: regenerable_output.PublishedArtifactRoots | None = None,
 ) -> SweepResult:
     """Use one plan for preview and apply, checking the complete collision history."""
     if not task_root.is_absolute():
@@ -893,6 +900,7 @@ def sweep(
         tasks_fd = os.open(task_root, _DIR_FLAGS)
         roots.callback(os.close, tasks_fd)
         keep = _keep_set(task_root, apply=apply)
+        artifact_roots = keep.published_roots if published_roots is None else published_roots
         fds = {"": tasks_fd}
         for parent in (ARCHIVE_DIR_NAME, "logs"):
             if (child := _open_child(tasks_fd, parent, roots)) is not None:
@@ -981,11 +989,21 @@ def sweep(
                                     hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
                             elif hold is None:
                                 hold = check_orphan(entry)
-                            # The task's deliverables. Nothing here can tell whether they were published, so
-                            # no age removes them (#3080); every receipt lists them with their size.
+                            # Non-empty .artifacts/ stays held unless every entry inside is proven published or reproducible (#3080, #3198).
+                            eligible_reason = "past_floor"
                             if hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
-                                hold = "task_deliverable"
-                            entry.state, entry.reason = ("held", hold) if hold else ("eligible", "past_floor")
+                                root_mount = fd_mount_id(fds[entry.parent])
+                                proof = regenerable_output.prove_reclaimable_artifacts(
+                                    fds[entry.parent], entry.name, task_root / entry.path, roots=artifact_roots,
+                                    expected_dev=os.fstat(fds[entry.parent]).st_dev, expected_mount=root_mount,
+                                ) if root_mount is not None else None
+                                if proof and proof.reclaimable:
+                                    eligible_reason, entry.artifact_fingerprint = proof.reason, proof.fingerprint
+                                else:
+                                    hold = proof.reason if proof else "artifact_proof_failed"
+                            elif hold is None and entry.kind == ".artifacts":
+                                entry.artifact_fingerprint = ()
+                            entry.state, entry.reason = ("held", hold) if hold else ("eligible", eligible_reason)
                         if entry.state == "held" and _is_raw_stream_log(entry):
                             c_hold = reason
                             if c_hold is None and records:
