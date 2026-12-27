@@ -546,7 +546,7 @@ def deferred(before: dict, after: dict, today: date, warnings: list[str]) -> set
 
 def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
            errors: list[str], warnings: list[str], today: date,
-           trailer: tuple[str, bool, bool] | None = None) -> dict:
+           trailer: tuple[str, bool, bool] | None = None, *, warn_legacy: bool = False) -> dict:
     @lru_cache(maxsize=128)
     def document(tree: Tree, path: str) -> str:
         return tree.read(path).decode()
@@ -607,11 +607,13 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
                 f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
     if waived or explained:
         warnings.append(f"Reviewer must confirm Doc-Impact: {reason}.")
+    # Only the two reminders for parts already uncovered on the base can be advisory.
+    legacy = warnings if warn_legacy else errors
     additions: dict[str, set[str]] = {}
     for path in sorted(changed):
         if path in gaps:
             if not waived and path not in allowed and gaps[path] in old:
-                errors.append(f"Document the changed part {gaps[path]} in {SETTINGS} or explain Doc-Impact for {path}.")
+                legacy.append(f"Document the changed part {gaps[path]} in {SETTINGS} or explain Doc-Impact for {path}.")
             continue
         direct = mappings.get(path, [])
         nearby = [doc for k, docs in mappings.items() if k.endswith("/") and matches(path, k) for doc in docs]
@@ -622,7 +624,7 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
             moved = path not in head.files and any(p in mappings for p in successors(path))
             if unit in old and not moved and not direct and not waived and path not in allowed and not any(satisfied(doc) for doc in nearby):
-                errors.append(f"Update the document for {unit} and map it in {SETTINGS}.")
+                legacy.append(f"Update the document for {unit} and map it in {SETTINGS}.")
         if not direct and nearby:
             warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")
         for doc in direct:
@@ -643,7 +645,7 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
     return {"base": len(old), "head": len(new)}
 
 
-def check(base: Tree, head: Tree) -> tuple[list[str], list[str], dict]:
+def check(base: Tree, head: Tree, *, warn_legacy: bool = False) -> tuple[list[str], list[str], dict]:
     registered = bool(base.entries(REGISTER))
     old = decisions(base) if registered else {}
     new = decisions(head) if registered or head.entries(REGISTER) else {}
@@ -706,7 +708,8 @@ def check(base: Tree, head: Tree) -> tuple[list[str], list[str], dict]:
         if key not in replacements and not preserved(key, value, candidate.get(key)):
             source = f"{WORKFLOWS}/{key.split(':')[1]}.json" if key.startswith(("step:", "workflow:")) else SETTINGS
             errors.append(f"Restore {key} in {source} or link its replacement in {REGISTER}.")
-    counts = impact(base, head, before, after, flows, errors, warnings, today, trailer=trailer)
+    counts = impact(base, head, before, after, flows, errors, warnings, today,
+                    trailer=trailer, warn_legacy=warn_legacy)
     return errors, warnings, counts
 
 
@@ -716,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
                     "Use in pull requests with the base checker, never to inspect uncommitted edits.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example:
-  .venv/bin/python -m lu_machinery.docs.policy --base origin/main --json
+  .venv/bin/python -m lu_machinery.docs.policy --base origin/main --warn-legacy --json
   .venv/bin/python -m lu_machinery.docs.policy --table guide
   .venv/bin/python -m lu_machinery.docs.policy --table guide --write
 Outputs: errors and warnings on stdout, no repository writes unless --write is set.
@@ -725,6 +728,9 @@ Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--base", help="Trusted base commit, e.g. origin/main or its pinned SHA.")
+    parser.add_argument("--warn-legacy", action="store_true",
+                        help="With --base, warn on changes to already unmapped parts (default: fail). "
+                             "New gaps and exact document ties still block.")
     mode.add_argument("--table", help="Print or rewrite the generated Markdown for a workflow kind, e.g. guide.")
     parser.add_argument("--write", action="store_true",
                         help="Rewrite mapped documents under tables.<kind> in place from Git's index (only with --table).")
@@ -732,6 +738,8 @@ Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
     parser.add_argument("--repo", type=Path, default=Path("."), help="Git root, e.g. . (default current directory).")
     parser.add_argument("--json", action="store_true", help="Emit errors and warnings as JSON (default plain text).")
     args = parser.parse_args(argv)
+    if args.warn_legacy and args.base is None:
+        parser.error("--warn-legacy requires --base")
     if args.write and args.table is None:
         parser.error("--write requires --table")
     if args.write and args.head is not None:
@@ -757,7 +765,7 @@ Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
             print(json.dumps({"markdown": markdown}) if args.json else markdown)
             return 0
         head = Tree.resolve(args.repo, head_ref)
-        errors, warnings, counts = check(Tree.resolve(args.repo, args.base), head)
+        errors, warnings, counts = check(Tree.resolve(args.repo, args.base), head, warn_legacy=args.warn_legacy)
         status = int(bool(errors))
     except ValueError as exc:
         errors, warnings, status = [str(exc)], [], 1
