@@ -426,7 +426,8 @@ def test_every_pull_request_is_read_when_a_pass_has_time_for_one(tmp_path: Path)
 class SlowTransport:
     """The real client on a GitHub that takes 0.42 s for each request, as measured on the service (#3198).
 
-    ``hangs`` maps a pull request to the request that never answers; ``unreadable`` ones refuse their comments.
+    ``hangs`` maps a pull request to the request that never answers; the ``unreadable`` one refuses its comments.
+    ``rows`` and ``fresh`` change a pull request in the snapshot and in a later read, ``answers`` a whole reply.
     """
 
     workflow_runs = range(11)  # one head's check rows come from this many Actions runs
@@ -434,6 +435,10 @@ class SlowTransport:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, numbers: range, *, hangs: dict[int, str], unreadable: int = 0) -> None:
         self.now, self.ends = 0.0, float("inf")
         self.numbers, self.hangs, self.unreadable = numbers, hangs, unreadable
+        self.comment_seconds, self.approved = 0.42, set(hangs)
+        self.rows: dict[int, dict[str, Any]] = {}
+        self.fresh: dict[int, dict[str, Any]] = {}
+        self.answers: dict[str, Any] = {}
         self.sent: list[tuple[str, int, float]] = []
         monkeypatch.setattr(keeper, "request_run", self.request_run)
         monkeypatch.setattr(keeper, "time_limit", self.time_limit)
@@ -464,22 +469,25 @@ class SlowTransport:
         self.sent.append((verb, number // 100 if verb == "read-run" else number, self.now))
         # An enqueue is many requests of the publisher, so no single request limit ends it.
         limit = float("inf") if verb == "pr-merge" else kwargs["timeout"]
-        took = limit if self.hangs.get(number) == verb else 0.42
+        # The snapshot is two requests: the open list and one query, measured at 6 s, for the queue and merge states.
+        usual = {"read-queue-snapshot": 6.42, "read-comments": self.comment_seconds}.get(verb, 0.42)
+        took = limit if self.hangs.get(number) == verb else usual
         if self.now + took >= self.ends or took >= limit:
             self.now = min(self.now + took, self.ends)
             raise subprocess.TimeoutExpired("gh", took)
         self.now += took
-        if verb == "read-comments" and number == self.unreadable:
+        answer = self.answers.get(verb) or self.answer(verb, number)
+        if answer is None or (verb == "read-comments" and number == self.unreadable):
             return subprocess.CompletedProcess([], 1, "", "HTTP 502")
-        return subprocess.CompletedProcess([], 0, json.dumps(self.answer(verb, number)), "")
+        return subprocess.CompletedProcess([], 0, json.dumps(answer), "")
 
     def answer(self, verb: str, number: int) -> Any:
         head, suite = f"{number:040x}", {"id": 5}
         rows = {
             "pr list": [{"baseRefName": "main"}],
             "read-identity": {"login": "driver"},
-            # Only the ones that hang are approved; the others wait for a review and stay open.
-            "read-comments": [[recorded("APPROVED", "2026-09-23T12:00:00.000001+00:00", head)] if number in self.hangs else []],
+            # The others wait for a review and stay open.
+            "read-comments": [[recorded("APPROVED", "2026-09-23T12:00:00.000001+00:00", head)] if number in self.approved else []],
             "read-pr-files": [[{"filename": "scripts/tool.py", "status": "modified", "additions": 1, "deletions": 0}]],
             "read-checks": {"total_count": len(self.workflow_runs), "check_runs": [
                 {**checks(head)[0], "name": "CI Gate" if run == 0 else f"job {run}",
@@ -490,12 +498,14 @@ class SlowTransport:
             "read-timeline": [[]], "read-labels": [[]],
         }
         if verb == "read-queue-snapshot":
-            nodes = [pr(number=n, id=f"PR_{n}", headRefOid=f"{n:040x}") for n in reversed(self.numbers)]
+            nodes = [
+                pr(number=n, id=f"PR_{n}", headRefOid=f"{n:040x}", **self.rows.get(n, {})) for n in reversed(self.numbers)
+            ]
             return {"data": {"rateLimit": {"remaining": 5000, "cost": 1}, "repository": {
                 "q0": {}, "pullRequests": {"nodes": nodes, "totalCount": len(nodes), "pageInfo": {"hasNextPage": False}}}}}
         if verb == "pr view":
-            return {**pr(number=number, headRefOid=head), "state": "OPEN"}
-        return rows[verb]
+            return {**pr(number=number, headRefOid=head), "state": "OPEN", **self.fresh.get(number, {})}
+        return rows.get(verb)
 
     def pass_(self, path: Path) -> tuple[float, list[str]]:
         """One service run and its start: it has RUN_SECONDS, and the timer starts the next one on a full minute."""
@@ -527,6 +537,50 @@ def test_every_pull_request_is_read_within_half_an_hour_beside_slow_ones(
         assert read == set(range(1, 81)), f"not read in the half hour from {start} s"
     assert {line.split()[0] for line in printed if " slow: " in line} == {f"#{number}" for number in hangs}
     assert min(longest.values()) > 2 * keeper.TURN_SECONDS  # each also had a run of its own
+
+
+@pytest.mark.parametrize("case", ["held", "red", "armed-since", "left"])
+def test_a_slow_queued_pull_request_is_still_removed_or_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Defect class: the share of a run ends before a blocked PR leaves the queue or its queue exit is reported (#3198)."""
+    fake = SlowTransport(monkeypatch, range(7, 8), hangs={})
+    fake.approved, fake.comment_seconds = {7}, 22.42  # two such reads end at 45 s
+    path, head = tmp_path / "state.json", f"{7:040x}"
+    path.write_text(json.dumps({"queued": {"7": head} if case == "left" else {}}))
+    if case != "left":
+        fake.answers["pr-dequeue"] = {"data": {"dequeuePullRequest": {"clientMutationId": None}}}
+        fake.rows[7] = {"isInMergeQueue": case != "armed-since"}
+    if case == "held":
+        fake.fresh[7] = {"title": "[hold] A change"}
+    elif case != "left":
+        fake.answers["read-checks"] = {"total_count": 2, "check_runs": checks(head, "failure")}
+    if case == "armed-since":
+        fake.fresh[7] = {"autoMergeRequest": {"enabledAt": "2026-09-24T00:00:00Z"}}
+        fake.answers["pr-disarm"] = {"ok": True}
+    fake.answers["pr-comment"] = {"ok": True}
+
+    _started, lines = fake.pass_(path)
+
+    state = json.loads(path.read_text())
+    if case == "left":
+        assert list(state["ejection_alerts"]) == [f"7:{head}"]
+    else:
+        assert any(line.startswith("#7 revoked: ") for line in lines), lines
+    assert fake.now > keeper.TURN_SECONDS and "#7 slow: needs more than 45 s of a run" in lines
+    assert state["slow"] == ({"7": ""} if case == "armed-since" else {})
+
+
+def test_the_share_of_a_run_does_not_end_between_an_enqueue_and_its_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a PR is queued, its share ends, and the keeper never records that it must watch it (#3198)."""
+    SlowTransport(monkeypatch, range(7, 8), hangs={}).answers["pr-merge"] = {"ok": True}
+    gh = keeper.GitHub(tmp_path, "o/r")
+    for enqueue in (lambda: gh.enqueue(7, HEAD_A), lambda: gh.re_enqueue(7, HEAD_A, 5)):
+        gh.turn_ends = 45.0
+        enqueue()
+        assert gh.turn_ends is None
 
 
 def test_an_ordinary_pull_request_costs_one_read_of_each_workflow_run(

@@ -56,7 +56,6 @@ from urllib.parse import quote, quote_plus, urlencode, urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_usage, json_depth
-from lu_machinery.common.pr_hold import on_hold
 from lu_machinery.common.repo_root import configured_host_state_root, machinery_path, state_root
 
 # Deepest JSON this module reads (json_depth): request and response bodies.
@@ -5079,6 +5078,21 @@ def queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         return _queue_read(operation, repo, fields, env=env, cwd=cwd, **kwargs)
 
 
+# What the REST reads also give; a state only GraphQL knows stays unknown.
+_MERGE_STATES = frozenset({"CLEAN", "BLOCKED", "BEHIND", "DIRTY", "UNSTABLE", "DRAFT"})
+
+
+def _only_pull_requests_failed(response, aliases):
+    """Whether each error of a queue snapshot names one pull request; that one is unknown, the others are read."""
+    if response.error != "github_graphql_error" or response.reason != "graphql_errors" or response.status != 200:
+        return False
+    paths = [entry.get("path") for entry in _graphql_errors(response.value)]
+    return all(
+        isinstance(path, list) and len(path) > 1 and path[0] == "repository" and str(path[1]) in aliases
+        for path in paths
+    )
+
+
 def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
     client = GitHubClient(env=env, cwd=cwd)
     timeout = kwargs.get("timeout") or 30
@@ -5103,25 +5117,9 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         if ordinary.error:
             return _result_process(["github", operation], ordinary, {}, kwargs)
         rows = ordinary.value
-        for row in rows:
-            # The merge state costs one read per pull request; no draft or held one can merge (#3379).
-            if row["isDraft"] is True or on_hold(row) is True:
-                continue
-            detail = _read_command(
-                client,
-                "pr",
-                "view",
-                {"--repo": [repo], "--json": [",".join((*row, "mergeStateStatus"))]},
-                [str(row["number"])],
-                timeout=timeout,
-                fresh=True,
-            )
-            if detail.error:
-                return _result_process(["github", operation], detail, {}, kwargs)
-            observations.append(detail)
-            row.update(detail.value)
+        # One query answers for every pull request: a request for each would cost the keeper its run (#3198).
         selections = "__typename " + " ".join(
-            f"p{r['number']}:pullRequest(number:{r['number']}){{isInMergeQueue autoMergeRequest{{enabledAt}}}}"
+            f"p{r['number']}:pullRequest(number:{r['number']}){{isInMergeQueue mergeStateStatus autoMergeRequest{{enabledAt}}}}"
             for r in rows
         )
         selections += " " + " ".join(
@@ -5136,7 +5134,7 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         response = client.request(
             "POST", "graphql", payload={"query": query, "variables": {"owner": owner, "name": name}}, timeout=timeout
         )
-        if response.error:
+        if response.error and not _only_pull_requests_failed(response, {f"p{r['number']}" for r in rows}):
             return _result_process(["github", operation], response, {}, kwargs)
         observations.append(response)
         data = response.value.get("data")
@@ -5145,10 +5143,13 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         repository = data["repository"]
         for row in rows:
             membership = repository.pop(f"p{row['number']}", None)
-            row["isInMergeQueue"] = membership.get("isInMergeQueue") if isinstance(membership, dict) else None
-            row["autoMergeRequest"] = membership.get("autoMergeRequest") if isinstance(membership, dict) else None
+            membership = membership if isinstance(membership, dict) else {}
+            row["isInMergeQueue"] = membership.get("isInMergeQueue")
+            row["autoMergeRequest"] = membership.get("autoMergeRequest")
+            state = membership.get("mergeStateStatus")
+            row["mergeStateStatus"] = state if state in _MERGE_STATES else "UNKNOWN"
         repository["pullRequests"] = {"totalCount": len(rows), "pageInfo": {"hasNextPage": False}, "nodes": rows}
-        value = response.value
+        value = {"data": data}
     elif operation == "queue-status":
         # These are internal REST facts, including the derived merged
         # boolean; they are not a gh --json command vocabulary.

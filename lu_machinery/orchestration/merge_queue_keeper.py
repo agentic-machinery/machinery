@@ -483,6 +483,7 @@ class GitHub:
         branch whose merge queue was turned off is refused instead of squash-merged directly.
         """
         self.call(Request("pr-merge", repo=self.repository, number=number, match_head=head, expect_queue="true"))
+        self.turn_ends = None  # queued now: the proof of its membership is not cut short
         return self.queue_jump
 
     def direct_merge(self, number: int, head: str) -> None:
@@ -501,6 +502,7 @@ class GitHub:
                 recovery_run_id=recovery_run_id,
             )
         )
+        self.turn_ends = None
         return self.queue_jump
 
     def branch_head(self, branch: str) -> str:
@@ -1154,7 +1156,7 @@ def _run_verify_gate(
     return True, areas, ""
 
 
-def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> bool:
+def _exit_unreported(previous: Mapping[str, Any], number: object, head: object) -> bool:
     """Whether the keeper still owes PR ``number`` a queue-exit report or a removal comment."""
     key = f"{number}:{head}"
     return (
@@ -1175,13 +1177,12 @@ def _reading_order(rows: Sequence[dict[str, Any]], resume_at: object) -> list[di
     return [row for _number, row in sorted(numbered, key=lambda item: (item[0] > resume_at, -item[0]))]
 
 
-def _whole_run_for(slow: Mapping[str, str], open_numbers: Collection[str], observed: str) -> str | None:
+def _whole_run_for(slow: Mapping[str, str], last: str, open_numbers: Collection[str], observed: str) -> str | None:
     """The slow pull request this run belongs to: the one that waited longest, or None when none is due.
 
-    ``slow`` maps each to the time of its last whole run, or to "" when it had none.
+    ``slow`` maps each to the time of its last whole run, or to "" when it had none; ``last`` is that of any.
     """
-    due = (datetime.fromisoformat(observed) - timedelta(seconds=WHOLE_RUN_SECONDS)).isoformat()
-    if not slow or max(slow.values()) > due:
+    if last > (datetime.fromisoformat(observed) - timedelta(seconds=WHOLE_RUN_SECONDS)).isoformat():
         return None
     return min((number for number in slow if number in open_numbers), key=lambda number: slow[number], default=None)
 
@@ -1519,7 +1520,7 @@ def _load(path: Path) -> dict[str, Any]:
         )
         or not isinstance(data.get("base_ci_alerts", {}), dict)
         or not isinstance(data.get("slow", {}), dict)
-        or not all(isinstance(value, str) for value in data.get("slow", {}).values())
+        or not all(isinstance(value, str) for value in (*data.get("slow", {}).values(), data.get("whole_run_at", "")))
         or not isinstance(data.get("report_heads", {}), dict)
         or not all(
             isinstance(k, str) and parse_ascii_positive_int(k) is not None and isinstance(v, str) and SHA.fullmatch(v)
@@ -3400,23 +3401,35 @@ def run(
     resume_at: int | None = None  # the first pull request this pass had no time to read
     read = 0
     slow: dict[str, str] = dict(previous.get("slow", {}))
-    whole = _whole_run_for(slow, open_numbers, observed) if apply else None
+    whole = _whole_run_for(slow, previous.get("whole_run_at", ""), open_numbers, observed) if apply else None
+    if whole is not None:
+        previous["whole_run_at"] = observed
 
     def turns() -> Iterator[dict[str, Any]]:
-        """Each pull request with its share of the run; the one that owns this run comes first and has all of it."""
+        """Each pull request with its share of the run; the one that owns this run comes first and has no share.
+
+        Nor has one that is queued or armed, or that owes a queue-exit report: a removal from the queue and that
+        report never wait for another run.
+        """
         rows = _reading_order(snap["prs"], previous.get("resume_at"))
         for pr in sorted(rows, key=lambda row: str(row.get("number")) != whole):
             key, began, read_before = str(pr.get("number")), clock(), read
+            guarded = (
+                pr.get("isInMergeQueue") is not False or _auto_merge_armed(pr)
+                or _exit_unreported(previous, pr.get("number"), pr.get("headRefOid"))
+            )
             left = RUN_SECONDS - (began - started)
-            gh.turn_ends = time.monotonic() + (left if key == whole else min(TURN_SECONDS, left)) if apply else None
+            gh.turn_ends = time.monotonic() + min(TURN_SECONDS, left) if apply and not guarded and key != whole else None
             yield pr
             if not apply or (read == read_before and key != whole):
                 continue
-            if read > read_before and clock() - began >= TURN_SECONDS:
+            over = read > read_before and clock() - began >= TURN_SECONDS
+            if over:
+                lines.append(f"#{key} slow: needs more than {TURN_SECONDS} s of a run")
+            if over and not guarded:
                 slow[key] = observed if key == whole else slow.get(key, "")
-                lines.append(f"#{key} slow: needs more than {TURN_SECONDS} s; it gets a whole run in its turn")
             else:
-                slow.pop(key, None)  # in time, or not read at all because it is a draft or held
+                slow.pop(key, None)  # in time, never stopped, or not read at all because it is a draft or held
         gh.turn_ends = None
 
     for pr in turns():
@@ -3980,6 +3993,8 @@ def run(
                 current = gh.current(number)
             except KeeperError:
                 current = {}
+            if _auto_merge_armed(current):
+                gh.turn_ends = None  # armed since the snapshot: a disarm below must not wait for another run
             if current.get("state") == "MERGED":
                 # GitHub takes a merged PR out of the queue: the exit is the landing, not an ejection.
                 queued_now.pop(key, None)
@@ -4573,7 +4588,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that needs more than {TURN_SECONDS} s is stopped and printed as slow. One slow PR at a time gets a whole run, at most every {WHOLE_RUN_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that needs more than {TURN_SECONDS} s is printed as slow and stopped, unless it is queued, armed or\nowes a queue-exit report. One stopped PR at a time gets a whole run, at most every {WHOLE_RUN_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
