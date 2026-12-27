@@ -295,6 +295,7 @@ def _parse_review_loop_envelope(text: str) -> dict[str, Any]:
     block = blocks[0]
     if (
         block.level != 0
+        or block.map is None
         or block.info.strip() not in {"", "json"}
         or not _closes_code_fence(lines[block.map[1] - 1], block.markup)
     ):
