@@ -720,7 +720,7 @@ def pr_paths(files, *, include_notes=False):
     pages = {}
     # CI diffs without rename detection. Removing a recording or a record also changes its page.
     for path in integration_sweep.pr_file_paths(files):
-        refs = [*changed_paths([path]), *recorded([{"filename": path}])]
+        refs = [*changed_paths([path], set()), *recorded([{"filename": path}])]
         if match := re.fullmatch(r"plans/a1-course/lessons/(lesson-\d+)/receipt\.json", path):
             refs.append(f"a1/{match[1]}")
         # CI checks open conditions on editorial notes and post-publication records.
@@ -740,6 +740,15 @@ def pr_paths(files, *, include_notes=False):
                 raise ValueError
             pages.setdefault(page, []).append(path)
     return pages
+
+
+def pr_targets(files, get, head):
+    """Use the same edition exceptions in the PR command and at enqueue."""
+    paths = pr_paths(files)
+    retired = deleted_pages(files, get, head)
+    targets = paths.keys() - retired
+    metadata = {page for page in targets if all(path.startswith("site/page-versions/") for path in paths[page])}
+    return targets, metadata, retired
 
 
 def changed_paths(paths, metadata=None):
@@ -975,10 +984,8 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
             if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
                 raise ValueError
-            metadata = set()
-            records = set(pr_paths(files))
-            pages = sorted({*changed(files, metadata), *records} - deleted_pages(files, get, head))
-            rows = list(target(get, head, pages, (args.pr, head), metadata=metadata - records))
+            pages, metadata, _ = pr_targets(files, get, head)
+            rows = list(target(get, head, sorted(pages), (args.pr, head), metadata=metadata))
         for row in rows:
             print(row)
         return max((row.code for row in rows), default=0)

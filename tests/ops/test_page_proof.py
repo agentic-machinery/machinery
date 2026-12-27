@@ -1156,3 +1156,39 @@ def test_removing_a_story_cannot_hide_a_surviving_course_or_block_a_retired_unve
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
     assert bool(proof.publication(None, None, None)) == course
     assert proof.main(["--pr", "42"]) == int(course)
+
+
+@pytest.mark.parametrize(("case", "refused"), [
+    ("damaged", True), ("removed", True), ("release", True), ("baseline", False), ("retired", False),
+    ("with note", True), ("with receipt", True),
+])
+def test_enqueue_and_pr_agree_on_unproved_editions_and_retired_pages(site, case, refused, monkeypatch):
+    """Enqueue must not skip index-only edits, demand fresh readings for 0.9 or block a retired route."""
+    from lu_machinery.ops import page_conditions
+
+    root, _, api = site
+    index = f"site/page-versions/{PAGE}/index.json"
+    files = [{"filename": index, "status": "modified"}]
+    key = f"contents/{index}?ref={HEAD}"
+    if case in {"damaged", "with note"}:
+        api[key] = {"content": base64.b64encode(b"{").decode()}
+        if case == "with note":
+            files.append({"filename": f"plans/teacher-reads/live-checks/{PAGE}.json", "status": "added"})
+    elif case in {"removed", "retired"}:
+        files[0]["status"] = "removed"
+        del api[key]
+        if case == "retired":
+            files.append({"filename": PATH, "status": "removed"})
+            del api[f"contents/{PATH}?ref={HEAD}"]
+    elif case in {"baseline", "with receipt"}:
+        data = json.loads((root / index).read_bytes())
+        data["selected"]["version"] = "0.9"
+        api[key] = {"content": base64.b64encode(json.dumps(data).encode()).decode()}
+        if case == "with receipt":
+            files.append({"filename": SOUND, "status": "modified"})
+    api["pulls/42"]["changed_files"] = len(files)
+    api["pulls/42/files?per_page=100&page=1"] = files
+    monkeypatch.setattr(page_conditions, "_conditions", lambda *_: [])
+    assert proof.main(["--pr", "42"]) == int(refused)
+    result = page_conditions.check(42, HEAD, (files, [], "seat"), None, None, {})
+    assert bool(result) == refused, result

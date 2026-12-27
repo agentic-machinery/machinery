@@ -128,6 +128,9 @@ def check(number, head, evidence, reader, cwd, env):
                  if page.split("/")[0] in proof.NEW_WORKFLOWS}
         if not pages:
             return None
+        targets, metadata, retired = proof.pr_targets(files, get, head)
+        for page in retired:
+            pages.pop(page, None)
         label = ", ".join(sorted(pages))
         step = "page proof"
         read = proof.contents(get, head)
@@ -135,8 +138,8 @@ def check(number, head, evidence, reader, cwd, env):
             if proof.hidden(page, read, strict=True):
                 print(proof.Step(page, proof.HIDDEN, 0, ""), file=sys.stderr)
                 del pages[page]
-        targets = sorted(pages.keys() & proof.pr_paths(files).keys())
-        for row in proof.target(get, head, targets, (number, head), read=read, review_data=(comments, login)):
+        for row in proof.target(get, head, sorted(pages.keys() & targets), (number, head),
+                                metadata=metadata, read=read, review_data=(comments, login)):
             if row.code:
                 repair = "restore access and retry" if row.code == 2 else "correct the record or repeat this step"
                 failures.append(f"{' '.join(str(row).splitlines())} — {repair}")
