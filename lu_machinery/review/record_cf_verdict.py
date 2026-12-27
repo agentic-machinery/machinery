@@ -342,7 +342,8 @@ _SECURITY_MENTION = re.compile(r"(?i)security[_\- ]+verdict")
 _SECURITY_VERDICT = re.compile(
     r"(?i)\*{0,2}security(?:"
     r" *[_\-][_\- ]*verdict\*{0,2}\s*[:\u2014\u2013\-=]?|"
-    r" +verdict\*{0,2}\s*(?:[:\u2014\u2013\-=]|(?=\*{0,2}(?:PASS|FAIL|BLOCK|REJECT|UNKNOWN|INCOMPLETE)))"
+    r" +verdict\*{0,2}\s*(?:[:\u2014\u2013\-=]|(?=(?:is\s+)?[`*]*(?:NOT\s+)?"
+    r"(?:PASS|FAIL|BLOCK(?:ED)?|REJECT|UNKNOWN|INCOMPLETE|CHANGES_REQUESTED|REQUEST_CHANGES|UNCERTAIN|DENIED)\b))"
     r")\s*"
 )
 _SECURITY_PASS = re.compile(r"(?i)\*{0,2}PASS\*{0,2}\.?\s*(?:\n|$)")

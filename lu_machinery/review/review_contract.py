@@ -2554,7 +2554,7 @@ def captured_sources_events(
 
 def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
     """Never let an unhandled container present an excerpt that no receipt or frozen item will check."""
-    reserved = {"sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
+    reserved = {"claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
                 "source_conflict", "unsupported_by_source"}
     pending: list[Any] = [{key: value for key, value in row.items() if key not in allowed}]
     seen: set[int] = set()
@@ -2578,14 +2578,25 @@ def validate_ukrainian_reply_claims(
 ) -> tuple[str, ClaimsValidationResult]:
     """Check declared evidence at draft, settlement and publication, never infer citations from prose."""
     import yaml
+    from markdown_it import MarkdownIt
 
     from lu_machinery.review.verdict_parser import load_findings_json
 
-    tagged = [(name, body) for name in ("ukrainian-item-judgments", "yaml", "yml", "json")
-              for body in _fenced(reply, name)]
+    tagged: list[tuple[str, str, list[int] | None]] = []
+    for token in MarkdownIt("commonmark").parse(reply):
+        if token.type != "fence":
+            continue
+        name = token.info.strip().lower()
+        if name in {"ukrainian-item-judgments", "yaml", "yml", "json"}:
+            tagged.append((name, token.content, token.map))
+        elif token.content.lstrip().startswith("{"):
+            tagged.append(("json", token.content, token.map))
+    # A verdict header can precede a bare review object.
+    if not tagged and (start := re.search(r"(?m)^[ \t]*\{", reply)):
+        tagged.append(("json", reply[start.start():], None))
     if len(tagged) > 1:
         raise ContractError("CLAIM_PAYLOAD_COUNT: expected one review payload")
-    tag, body = tagged[0] if tagged else (None, reply)
+    tag, body, span = tagged[0] if tagged else (None, reply, None)
     json_body = tag in {"ukrainian-item-judgments", "json"} or (not tag and body.lstrip().startswith("{"))
     try:
         payload = load_findings_json(body) if json_body else yaml.safe_load(body)
@@ -2599,18 +2610,22 @@ def validate_ukrainian_reply_claims(
             raise ContractError("CLAIM_PAYLOAD_MALFORMED: expected a review object")
         return reply, ClaimsValidationResult(0, 0, 0, ())
     rows = payload.get("items", [])
-    if not isinstance(rows, list):
-        raise ContractError("CLAIM_PAYLOAD_MALFORMED: items must be a list")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ContractError("CLAIM_PAYLOAD_MALFORMED: items must be a list of mappings")
     # Claims are checked per finding mapping; any other envelope would yield zero claims.
     findings = payload.get("findings", [])
     if not isinstance(findings, list) or not all(isinstance(finding, Mapping) for finding in findings):
         raise ContractError("CLAIM_PAYLOAD_MALFORMED: findings must be a list of mappings")
-    _check_evidence_fields(payload, {"sources", "evidence", "broadened_searches", "items", "findings"})
+    _check_evidence_fields(payload, {"claim", "sources", "evidence", "broadened_searches", "items", "findings"})
     for row in rows:
         if isinstance(row, dict):
-            _check_evidence_fields(row, {"sources", "evidence", "quote", "quotes"})
+            _check_evidence_fields(row, {"claim", "sources", "evidence", "quote", "quotes"})
     for finding in findings:
-        _check_evidence_fields(finding, {"sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
+        _check_evidence_fields(finding, {"claim", "sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
+        for key, allowed in (("source_conflict", {"a", "b"}), ("unsupported_by_source", {"searches"})):
+            nested = finding.get(key)
+            if isinstance(nested, dict):
+                _check_evidence_fields(nested, allowed)
     sanitized, result = validate_item_claims(
         payload, ledger_path=ledger_path, binding=binding, tool_events=tool_events,
     )
@@ -2618,10 +2633,11 @@ def validate_ukrainian_reply_claims(
         return reply, result
     rendered = (json.dumps(sanitized, ensure_ascii=False, indent=2) if json_body
                 else yaml.safe_dump(sanitized, allow_unicode=True, sort_keys=False).rstrip())
-    if not tag:
-        return rendered + "\n", result
-    pattern = rf"^```{tag}[ \t]*\n.*?\n```[ \t]*$"
-    return re.sub(pattern, lambda _: f"```{tag}\n{rendered}\n```", reply, count=1, flags=re.M | re.S), result
+    if span is None:
+        return reply.removesuffix(body) + rendered + "\n", result
+    lines = reply.splitlines(keepends=True)
+    lines[span[0]:span[1]] = [f"```{tag}\n{rendered}\n```\n"]
+    return "".join(lines), result
 
 
 def check_ukrainian_draft(
@@ -2764,7 +2780,9 @@ def validate_item_claims(
             if not isinstance(excerpts, list) or not all(isinstance(part, str) for part in excerpts):
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: sources must be text or a list of excerpts")
             fields.extend(("sources", part) for part in excerpts)
-        if isinstance(row.get("claim"), str):
+        if "claim" in row:
+            if not isinstance(row["claim"], str):
+                raise ContractError("CLAIM_PAYLOAD_MALFORMED: claim must be text")
             fields.append(("claim", row["claim"]))
         for claim_field, text in fields:
             sources = claim_field == "sources"

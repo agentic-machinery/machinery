@@ -5291,6 +5291,12 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     def render():
         return outside + "VERDICT: APPROVE\n```" + tag + "\n" + json.dumps(payload) + "\n```\n"
 
+    if reply_format == "non-row-item":
+        from lu_machinery.review.review_contract import ContractError
+
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(render())
+        payload = {"items": [{"notes": claim}]}
     _, prose = validate_ukrainian_reply_claims(render())
     assert prose.claims_total == 0
     if reply_format in {"items", "nested", "top-notes", "prose"}:
@@ -7645,11 +7651,15 @@ def test_security_verdict_in_ordinary_prose_is_neither_a_signoff_nor_a_veto():
     """#3800, PRs 3505 and 3549. A noun phrase is not a second security declaration."""
     for note, critical in [
         ("It does not fail the security verdict.", True),
+        ("The security verdict passed on the prior head.", True),
         ("No security verdict line is given.", False),
     ]:
         reply = attested_approval(note, attestation=recorder.SECURITY_ATTESTATION if critical else None)
         recorder._require_security_approval(reply, critical=critical, critical_seat=True, inherited=())
-        for conflict in ("SECURITY_VERDICT: FAIL", "security verdict FAIL", "Security verdict — BLOCKED"):
+        for conflict in (
+            "SECURITY_VERDICT: FAIL", "security verdict FAIL", "Security verdict — BLOCKED",
+            "Security verdict is FAIL", "Security verdict CHANGES_REQUESTED", "Security verdict `DENIED`",
+        ):
             with pytest.raises(recorder.RecordError, match="SECURITY_APPROVAL_REFUSED"):
                 recorder._require_security_approval(
                     attested_approval(note + "\n" + conflict), critical=critical, critical_seat=True, inherited=(),
@@ -7664,9 +7674,24 @@ def test_misplaced_excerpt_cannot_bypass_the_evidence_fields():
 
     for malformed in (
         {"quote": "Contents, page 274"},
+        {"claim": ["verify_words found fake"]},
+        {"summary": {"claim": "verify_words found fake"}},
+        {"items": [[{"sources": "Contents, page 274"}]]},
+        {"findings": [{"source_conflict": {"extra": {"sources": "Contents, page 274"}}}]},
         {"summary": {"sources": "Contents, page 274"}},
         {"findings": [{"source_conflict.a": {"quote": "Contents, page 274"}}]},
     ):
         reply = "VERDICT: APPROVE\n```json\n" + json.dumps(malformed) + "\n```"
         with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
             validate_ukrainian_reply_claims(reply)
+
+
+@pytest.mark.parametrize("fence", ["", "```", "~~~~json", "  ```JSON", "````json"])
+def test_alternative_fences_cannot_hide_a_fabricated_excerpt(fence):
+    from lu_machinery.review.review_contract import validate_ukrainian_reply_claims
+
+    body = json.dumps({"sources": "Contents, page 274"})
+    if fence:
+        body = f"{fence}\n{body}\n{fence.lower().removesuffix('json')}"
+    _, checked = validate_ukrainian_reply_claims("VERDICT: APPROVE\n" + body)
+    assert checked.claims_unsupported > 0
