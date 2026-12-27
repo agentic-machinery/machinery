@@ -9,6 +9,8 @@ Once origin/main contains the baseline, the committed rows may only shrink.
 Before that first landing there is no predecessor; the baseline must still
 equal the census, so a row the census does not report fails.
 
+Also reject trap fixtures that can miss a signal and in-process native hooks
+whose fixtures leave the process environment exposed to the next test.
 For Python -c children, check direct JSON writes to paths the test waits
 on by existence. Child sleeps and code built with exec stay outside this
 structural scan. ``tests.wait_helpers`` is the
@@ -32,6 +34,7 @@ import argparse
 import ast
 import hashlib
 import json
+import re
 import runpy
 import subprocess
 import sys
@@ -62,6 +65,10 @@ _WAIT_FIX = (
     "or an Event or subprocess wait with a bounded timeout"
 )
 _HINTS = {
+    "hook-environment": "the in-process hook can set keys outside monkeypatch. "
+                        "Yield the binding inside with patch.dict(os.environ) to restore all keys.",
+    "signal-window": "a signal after readiness can leave the shell blocked before its trap runs. "
+                     "Bound the read with -t or arrange an explicit wake after signalling.",
     "partial-json": "a child creates the JSON file before finishing its write. "
                     "Write a sibling temporary file and replace the watched path atomically.",
     "sleep": f"time.sleep or asyncio.sleep hides a wait; {_WAIT_FIX}",
@@ -171,10 +178,50 @@ def _json_outputs(command: ast.expr, scripts: dict[str, str]) -> Iterator[str]:
             yield ast.unparse(arg)
 
 
+_TRAP_READ = re.compile(
+    r"(?m)^[ \t]*trap\s+[^\n]+\n[ \t]*(?:printf|echo)\s+[^\n]*>[^\n]+\n"
+    r"[ \t]*(?:IFS=[ \t]+)?read[ \t]+(?:-r[ \t]+)?\w+[ \t]*<[ \t]*[\"']?\$[\w{]"
+)
+
+
+def _unprotected(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.AST]:
+    """Stay in one function, excluding blocks that restore the whole environment."""
+    def walk(node: ast.AST) -> Iterator[ast.AST]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.With):
+            for item in node.items:
+                context = item.context_expr
+                if (isinstance(context, ast.Call) and context.args
+                        and ast.unparse(context.func) in {"patch.dict", "mock.patch.dict", "unittest.mock.patch.dict"}
+                        and ast.unparse(context.args[0]) == "os.environ"):
+                    return
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child)
+
+    for stmt in function.body:
+        yield from walk(stmt)
+
+
+def _hook_fixtures(tree: ast.Module) -> set[str]:
+    """Only a protected yield keeps the environment snapshot active during the test."""
+    return {
+        fn.name for fn in tree.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(ast.unparse(d).split("(")[0] in {"pytest.fixture", "fixture"} for d in fn.decorator_list)
+        and any(isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] == "installed_hook_env"
+                for n in ast.walk(fn))
+        and (not any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(fn))
+             or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in _unprotected(fn)))
+    }
+
+
 class _Scanner(ast.NodeVisitor):
     """Collect sleep calls, flaky marks, loose xfails, and rerun options in one module."""
 
-    def __init__(self) -> None:
+    def __init__(self, hook_fixtures: set[str], signal_tests: bool) -> None:
+        self._hook_fixtures = hook_fixtures
+        self._signal_tests = signal_tests
         self._stack = ["<module>"]
         self._bindings: list[dict[str, str]] = [{}]
         self._scripts: list[dict[str, str]] = [{}]
@@ -288,6 +335,22 @@ class _Scanner(ast.NodeVisitor):
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         qual = self._child_scope(node.name)
+        if self._hook_fixtures and self._hook_fixtures.intersection(arg.arg for arg in (*node.args.args, *node.args.kwonlyargs)):
+            for call in _unprotected(node):
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "main"
+                        and call.args and "--agy-hook" in _const_strings(call.args[0])):
+                    self._add("hook-environment", qual, call)
+        if self._signal_tests and any(isinstance(n, ast.Attribute) and n.attr == "send_signal" for n in ast.walk(node)):
+            for n in ast.walk(node):
+                if isinstance(n, ast.JoinedStr):
+                    script = "".join(str(v.value) if isinstance(v, ast.Constant) else "{}" for v in n.values)
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    script = n.value
+                else:
+                    continue
+                if _TRAP_READ.search(script):
+                    self._add("signal-window", qual, n)
+                    break
         for deco in node.decorator_list:
             self._record_mark(deco, qual)
             self.visit(deco)
@@ -421,7 +484,8 @@ def _scan_source(source: str, rel: str) -> tuple[list[WaitFinding], str | None]:
         tree = ast.parse(source, filename=rel)
     except SyntaxError as exc:
         return [], f"{rel}: cannot parse: {exc}"
-    scanner = _Scanner()
+    fixtures = _hook_fixtures(tree) if "installed_hook_env" in source and "--agy-hook" in source else set()
+    scanner = _Scanner(fixtures, "send_signal" in source and "trap " in source)
     try:
         scanner.visit(tree)
     except RecursionError:

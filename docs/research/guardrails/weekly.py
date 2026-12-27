@@ -1,4 +1,4 @@
-"""Recount the JSON readiness rule against confirmed incidents, without executing old code."""
+"""Recount the fixture rules against confirmed incidents, without executing old code."""
 
 import argparse
 import hashlib
@@ -22,14 +22,16 @@ def touched(commit: str) -> set[str]:
     return set(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit, "--", "tests").split("\0"))
 
 
-def markers(commit: str, path: str) -> set[str]:
+def markers(commit: str, path: str) -> set[tuple[str, str]]:
     text = git("show", f"{commit}:{path}")
-    if not all(token in text for token in ("write_text", "argv", "exists")):
+    if not any(all(token in text for token in tokens) for tokens in (
+        ("write_text", "argv", "exists"), ("installed_hook_env", "--agy-hook"), ("trap ", "send_signal"),
+    )):
         return set()
     rows, error = _scan_source(text, path)
     if error:
         raise ValueError(error)
-    return {row.scope for row in rows if row.kind == "partial-json"}
+    return {(row.kind, row.scope) for row in rows if row.kind in {"partial-json", "hook-environment", "signal-window"}}
 
 
 def caught(case: dict) -> bool:
