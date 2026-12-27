@@ -18,6 +18,7 @@ import zipfile
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1503,7 +1504,9 @@ def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_pat
     if cause == "load, cleanup fails":  # the driver names what a person has to repair
         stopped = subprocess.CompletedProcess([], code, capsys.readouterr().out, "")
         assert "mounts unread" in release_advance._cut_failure(stopped)
-    assert scratch.path.exists() is (code == 1)  # a failure keeps its evidence
+    assert scratch.path.exists() is (cause == "load, cleanup fails")
+    archived = tmp_path / "state/lu-release-cut/evidence" / scratch.invocation_id / "cut.log"
+    assert archived.is_file() is (code == 1 and cause != "load, cleanup fails")
     assert (hold.read_bytes() if hold.exists() else None) == held_before
     tags = subprocess.run(["git", "-C", cut.machinery_remote, "tag", "--list"], check=True, capture_output=True, text=True,
                           timeout=30)
@@ -2105,8 +2108,30 @@ def test_successful_default_work_is_removed_and_log_archived(monkeypatch, tmp_pa
     assert "fixture release complete" in logs[0].read_text()
 
 
-def test_release_cut_leaves_its_temporary_build_workdir_behind_after_it_ends(monkeypatch, tmp_path):
-    """Defect class: release cut leaves its temporary build workdir behind after it ends."""
+@pytest.mark.parametrize("pressure", ["disk", "memory"])
+def test_cut_defers_before_cloning_when_only_the_canary_would_fit(monkeypatch, tmp_path, pressure):
+    """A cut must budget its own build alongside the canary and check route memory before cloning."""
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    primary = _host(monkeypatch, tmp_path, Path(sys.executable))
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "tasks").mkdir()
+    gib = 2**30
+    used = 87 if pressure == "disk" else 50
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(used=used * gib, free=(100 - used) * gib))
+    # The registered checkout is empty. The standalone canary fits even on the tighter disk.
+    assert contract_canary._space_refusal(tmp_path, primary, os.environ) is None
+    if pressure == "memory":
+        calm = admission.probe_memory_pressure()
+        monkeypatch.setattr(admission, "probe_memory_pressure", lambda: replace(calm, avg10=99.0, avg60=99.0))
+    monkeypatch.setattr(Cut, "preflight", lambda cut: pytest.fail("started the clone before checking capacity"))
+    assert main(["cut", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]) == release_cut.EXIT_NOT_ADMITTED
+    assert not list(task_scratch.task_scratch_namespace(tmp_path / "state").iterdir())
+
+
+def test_failed_cut_keeps_only_evidence_and_removes_its_build(monkeypatch, tmp_path):
+    """A failed cut must retain its receipts and log without retaining sealed builds or following links."""
     _host(monkeypatch, tmp_path, Path(sys.executable))
     home = tmp_path / "home"
     home.mkdir()
@@ -2117,27 +2142,29 @@ def test_release_cut_leaves_its_temporary_build_workdir_behind_after_it_ends(mon
 
     def fail(cut):
         workdirs.append(cut.work)
-        (cut.work / "build-artifact").write_text("failed build", encoding="utf-8")
+        (cut.work / "markers.log").write_text("marker")
+        receipt = cut.work / "github-proof-receipt-7/release-proof-receipt.json"
+        receipt.parent.mkdir()
+        receipt.write_text("proof")
+        sealed = cut.work / "accept/node"
+        sealed.mkdir(parents=True)
+        (sealed / "build-artifact").write_text("failed build")
+        sealed.chmod(0o555)
+        (cut.work / "venv-link").symlink_to(outside)
         raise CutError("fixture failure")
 
+    outside = tmp_path / "outside"
+    outside.write_text("keep", encoding="utf-8")
     monkeypatch.setattr(release_cut, "execute", fail)
     assert main(["cut", "--dry-run", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]) == 1
     (failed_work,) = workdirs
     assert not list(home.glob(".lu-release-cut-*"))
     assert failed_work.is_relative_to(state)
-    assert (failed_work / "build-artifact").read_text(encoding="utf-8") == "failed build"
-    outside = tmp_path / "outside"
-    outside.write_text("keep", encoding="utf-8")
-    (failed_work / "venv-link").symlink_to(outside)
-
-    now = time.time()
-    monkeypatch.setattr(task_scratch, "owner_alive", lambda pid, _start: False if pid == os.getpid() else None)
-    fresh = task_scratch.recover_orphans(root=state, now=now, apply=True, min_free_gb=0)
-    assert fresh["preserved_by_reason"] == {"too_young": 1}
-    expired = task_scratch.recover_orphans(
-        root=state, now=now + task_scratch.DEFAULT_MIN_AGE_S + 1, apply=True, min_free_gb=0,
-    )
-    assert expired["reaped"] == 1
+    evidence = state / "lu-release-cut/evidence" / failed_work.parent.name
+    assert "fixture failure" in (evidence / "cut.log").read_text()
+    assert (evidence / "markers.log").read_text() == "marker"
+    assert (evidence / "github-proof-receipt-7/release-proof-receipt.json").read_text() == "proof"
+    assert {p.name for p in evidence.iterdir()} == {"cut.log", "markers.log", "github-proof-receipt-7"}
     assert not failed_work.parent.exists()
     assert outside.read_text(encoding="utf-8") == "keep"
 
@@ -2146,6 +2173,64 @@ def test_release_cut_leaves_its_temporary_build_workdir_behind_after_it_ends(mon
     assert workdirs == [failed_work]
     assert not list(home.glob(".lu-release-cut-*"))
     assert not list(task_scratch.task_scratch_namespace(state).iterdir())
+
+
+def test_next_cut_reclaims_only_old_preserved_cuts_with_dead_owners(monkeypatch, tmp_path):
+    """Startup must reclaim dead cuts before the disk probe and leave live, young and unrelated leases alone."""
+    _host(monkeypatch, tmp_path, Path(sys.executable))
+    state = tmp_path / "state"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    old = time.time() - 3601
+    monkeypatch.setattr(task_scratch, "owner_alive", lambda pid, start: None if pid == 999998 else pid == os.getpid())
+
+    def previous(pid, *, task="lu-release-cut", preserved=True, aged=True):
+        scratch = task_scratch.allocate(task, root=state)
+        scratch.lease["owner"]["pid"] = pid
+        (scratch.payload_dir / "cut.log").write_text("last step")
+        (scratch.payload_dir / "product").mkdir()
+        (scratch.payload_dir / "product/build").write_text("discard")
+        if preserved:
+            scratch.preserve()
+        else:
+            scratch._close()
+        if aged:
+            for path in [scratch.path, *scratch.path.rglob("*")]:
+                os.utime(path, (old, old))
+        return scratch.path
+
+    dead = previous(999999)
+    keep = [previous(os.getpid()), previous(999998), previous(999999, aged=False), previous(999999, preserved=False),
+            previous(999999, task="other")]
+
+    def execute(cut):
+        assert not dead.exists()
+        assert (state / "lu-release-cut/evidence" / dead.name / "cut.log").read_text() == "last step"
+        assert all((path / "scratch/product/build").read_text() == "discard" for path in keep)
+        return 0
+
+    monkeypatch.setattr(release_cut, "execute", execute)
+    assert main(["cut", "--dry-run", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]) == 0
+
+
+def test_failed_explicit_work_preserves_caller_home_and_never_follows_a_receipt_link(monkeypatch, tmp_path):
+    """Caller-managed cuts can leave huge outputs or follow a receipt link into a different directory."""
+    _host(monkeypatch, tmp_path, Path(sys.executable))
+    work = tmp_path / "work"
+    (work / "home").mkdir(parents=True)
+    sentinel = work / "home/keep"
+    sentinel.write_text("caller data")
+
+    def fail(cut):
+        (work / "ci-evidence").symlink_to(work / "home", target_is_directory=True)
+        (work / "home/ci-gate-evidence.json").write_text("outside")
+        (work / "product").mkdir()
+        raise CutError("fixture failure")
+
+    monkeypatch.setattr(release_cut, "execute", fail)
+    assert main(["cut", "--dry-run", "--no-alert", "--work", str(work), "--x-agent", "claude/claude-opus-5-5"]) == 1
+    assert {p.name for p in work.iterdir()} == {"evidence", "home"}
+    assert {p.name for p in (work / "evidence").iterdir()} == {"cut.log"}
+    assert sentinel.read_text() == "caller data"
 
 
 # prepare_node_dependencies, in the accept interpreter: parents, the 0755 prefix, then the contract copies.
@@ -2227,7 +2312,7 @@ def test_failure_alert_is_published_from_the_primary_checkout(monkeypatch, tmp_p
 
     monkeypatch.setattr(release_cut, "execute", execute)
     assert main(["cut", "--dry-run", "--x-agent", "claude/claude-opus-5-5"]) == 1
-    assert len(list(task_scratch.task_scratch_namespace(tmp_path / "state").glob("*/scratch/cut.log"))) == 1
+    assert len(list((tmp_path / "state/lu-release-cut/evidence").glob("*/cut.log"))) == 1
     assert "alert to claude-cto failed" not in capsys.readouterr().err
     toplevel, argv, body = record.read_text(encoding="utf-8").split("\n", 2)
     assert Path(toplevel).resolve() == primary.resolve()

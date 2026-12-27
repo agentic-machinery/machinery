@@ -57,7 +57,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1182,12 +1182,16 @@ def recover_orphans(
     min_age_s: float = DEFAULT_MIN_AGE_S,
     pressure_min_age_s: float = DEFAULT_PRESSURE_MIN_AGE_S,
     min_free_gb: float | None = None,
+    preserved_task_id: str | None = None,
+    before_remove: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Inventory the managed namespace and reclaim provably orphaned entries.
 
     Dry-run (the default) is mutation-free. Every non-reclaimed entry is
     reported with the guard that preserved it. ``min_free_gb`` defaults to
-    ``scratch_min_free_gb()``.
+    ``scratch_min_free_gb()``. A caller may restrict recovery to its own
+    preserved leases and export evidence from the payload under the exclusive
+    lease lock. An export error preserves the invocation.
     """
     current = time.time() if now is None else now
     if min_free_gb is None:
@@ -1245,6 +1249,8 @@ def recover_orphans(
         with os.scandir(ns_fd) as it:
             names = sorted(entry.name for entry in it)
         for name in names:
+            if preserved_task_id is not None and not name.startswith(f"{_sanitize_task_id(preserved_task_id)}."):
+                continue
             result["candidates"] += 1
             _recover_one(
                 ns_fd,
@@ -1258,6 +1264,8 @@ def recover_orphans(
                 ns_dev=ns_fst.st_dev,
                 ns_mount=ns_mount,
                 namespace=namespace,
+                preserved_task_id=preserved_task_id,
+                before_remove=before_remove,
             )
     finally:
         os.close(ns_fd)
@@ -1291,6 +1299,8 @@ def _recover_one(
     ns_dev: int,
     ns_mount: int,
     namespace: Path,
+    preserved_task_id: str | None = None,
+    before_remove: Callable[[Path], None] | None = None,
 ) -> None:
     if name.startswith(".") and name.endswith(".tmp"):
         _preserve(entries, name, None, "namespace_temp_file")
@@ -1367,6 +1377,13 @@ def _recover_one(
             if lease is None or lease["invocation_id"] != name:
                 _preserve(entries, name, task_id, "malformed_metadata")
                 return
+            if preserved_task_id is not None and (
+                lease["task_id"] != preserved_task_id or lease["state"] != "preserved"
+                or lease["uid"] != os.geteuid()
+                or (lease["dir"]["dev"], lease["dir"]["ino"]) != (inv_st.st_dev, inv_st.st_ino)
+            ):
+                _preserve(entries, name, task_id, "not_matching_preserved_lease")
+                return
             dead, reason = _owner_dead(lease, boot=boot)
             if not dead:
                 _preserve(entries, name, task_id, reason)
@@ -1400,10 +1417,12 @@ def _recover_one(
                 )
                 return
             try:
+                if before_remove is not None:
+                    before_remove(namespace / name / PAYLOAD_DIRNAME)
                 _remove_invocation_dir(
                     ns_fd, name, namespace=namespace, expected_dev=inv_st.st_dev, expected_ino=inv_st.st_ino
                 )
-            except (ContainmentError, OSError) as exc:
+            except (TaskScratchError, OSError) as exc:
                 result["errors"] += 1
                 entries.append(
                     RecoveryEntry(

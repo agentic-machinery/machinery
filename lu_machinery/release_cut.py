@@ -72,6 +72,10 @@ _X_AGENT = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*/[A-Za-z0-9._-]+")
 _X_AGENT_EXAMPLE = "claude/claude-opus-5-6"
 # The contract canary's outer deadline before its admission wait: route run (1200 s), settlement and cleanup.
 _CANARY_ALLOWANCE_S = 2400
+# The 3.3 GB failed cut on 27 December still had consumer checks to run. Allow
+# for the clones, wheelhouse, parallel Node copies and disposable consumer venv.
+_CUT_SCRATCH_BYTES = 4 * 2**30
+_CUT_TASK_ID = "lu-release-cut"
 # Product affected-test execution timeout is kept strictly separate from test-slot queue wait (#2915).
 PRODUCT_TESTS_EXEC_TIMEOUT_S = 1800
 SLOT_WAIT_ATTEMPT_TIMEOUT_S = 300.0
@@ -3043,6 +3047,25 @@ class Cut:
             accounts_path = Path(temporary) / ACCOUNTS_CONFIG
             accounts_path.write_text(self.git(clone, "show", f"{self.head}:{config_path}"), encoding="utf-8")
             return canary_plan(source, accounts_path=accounts_path, env=canary_environment(env) or env)
+
+    def check_capacity(self, source: Path) -> None:
+        """Check before cloning. Preflight still checks the exact candidate's route plan."""
+        from lu_machinery.review import contract_canary
+
+        home = Path.home()
+        runs_canary = not self.dry_run and not self.skip_canary_preflight
+        shared = runs_canary and home.stat().st_dev == self.work.stat().st_dev
+        if not shared:
+            refused = contract_canary.disk_refusal(self.work, _CUT_SCRATCH_BYTES)
+            if refused:
+                raise CutNotAdmittedError(refused)
+        if runs_canary:
+            refused = contract_canary._space_refusal(
+                home, source, self.env(), additional_bytes=_CUT_SCRATCH_BYTES if shared else 0,
+            )
+            if refused:
+                raise CutNotAdmittedError(refused)
+            self.canary_admission(contract_canary._RUN_MODELS)
 
     def canary_admission(self, plan: Mapping[str, object] | None) -> None:
         """Refuse before any build when dispatch admission cannot start every canary route together now.
@@ -6078,12 +6101,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "      --wheelhouse wheelhouse --consumer-lock consumer.lock\n"
         "  .venv/bin/python -m lu_machinery.release_cut check-changelog\n"
         "Outputs: step lines on stdout. Successful default cuts and post-release runs archive cut.log in XDG\n"
-        "state and remove work. Failed and interrupted default runs keep work under the configured state root\n"
-        "until scheduled scratch recovery expires it. Use --work to keep caller-managed outputs.\n"
+        "state and remove work. Failed cuts keep logs and receipts under lu-release-cut/evidence in the\n"
+        "configured state root, or under --work/evidence for caller-managed work.\n"
         "Exit codes: 0 released, skipped as unchanged, dry run passed, consumer collection passed, adoption\n"
         "snapshot refreshed or not configured, or changelog check passed; 1 refused or failed (cut and\n"
-        "post-release alert claude-cto); 2 invalid input; 4 the contract canary cannot be admitted now (load, memory\n"
-        "or another release's hold; nothing built, no work directory kept; retry later); 75 deferred (host test\n"
+        "post-release alert claude-cto); 2 invalid input; 4 the cut cannot be admitted now (disk, load, memory\n"
+        "or another release's hold; nothing built, no managed work directory kept; retry later); 75 deferred (host test\n"
         "slots busy; retry later).\n"
         "Related: docs/release.md#cut-a-release.",
     )
@@ -6560,6 +6583,78 @@ def _bound_interpreters() -> tuple[Path, Path] | None:
     return context.products[context.default_product].python, context.runtime.python
 
 
+def _archive_failure(work: Path, destination: Path) -> None:
+    """Keep only files the cut writes as evidence. Never descend into a checkout or follow a link."""
+    task_scratch._verify_private_dir(work, what="release work")
+    destination.mkdir(mode=0o700)
+    files = [work / name for name in ("cut.log", "markers.log", "product-affected.xml", "product-key-tests.xml")]
+    for folder in work.iterdir():
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            continue
+        if folder.name == "ci-evidence":
+            files.append(folder / "ci-gate-evidence.json")
+        elif re.fullmatch(r"github-proof-receipt-[0-9]+", folder.name):
+            files.append(folder / f"{release_proofs.RECEIPT_ARTIFACT}.json")
+        elif folder.name == "release-reviews":
+            files.extend(folder.glob("*.closeout.json"))
+    for source in files:
+        try:
+            info = source.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        target = destination / source.relative_to(work)
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        # Both directories are on the same filesystem. Even on a full disk the log
+        # need not be copied, and a failed export leaves the source intact.
+        os.link(source, target, follow_symlinks=False)
+    print(f"release evidence: {destination}")
+
+
+def _archive_managed_failure(work: Path) -> None:
+    root = work.parents[2]
+    archive = root / _CUT_TASK_ID
+    for folder in (archive, archive / "evidence"):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        task_scratch._verify_private_dir(folder, what="release evidence directory")
+    destination = archive / "evidence" / work.parent.name
+    if destination.exists():
+        # A previous export may have succeeded before removal failed. Never replace it.
+        destination = destination.with_name(f"{destination.name}-{secrets.token_hex(6)}")
+    _archive_failure(work, destination)
+
+
+def _recover_old_cuts(root: Path) -> None:
+    # Even under pressure the newest write must be strictly more than an hour old.
+    age = math.nextafter(3600.0, math.inf)
+    report = task_scratch.recover_orphans(
+        root=root, apply=True, preserved_task_id=_CUT_TASK_ID, min_age_s=age, pressure_min_age_s=age,
+        before_remove=_archive_managed_failure,
+    )
+    for entry in report["entries"]:
+        if entry["action"] == "error":
+            raise task_scratch.TaskScratchError(f"recovery of {entry['name']} failed: {entry['reason']}")
+
+
+def _discard_caller_work(work: Path, *, keep_home: bool) -> None:
+    """Only for a validated --work. Leave the caller's directory and any pre-existing home."""
+    fd = os.open(work, task_scratch._DIR_OPEN_FLAGS)
+    try:
+        for name in os.listdir(fd):
+            if name == "evidence" or (name == "home" and keep_home):
+                continue
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                task_scratch._remove_invocation_dir(
+                    fd, name, namespace=work, expected_dev=info.st_dev, expected_ino=info.st_ino,
+                )
+            else:
+                os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 def _run(args: argparse.Namespace) -> int:
     from lu_machinery.common.git_credentials import SelectorError, active_slug
     from lu_machinery.common.repo_root import MachineryConfigError, primary_root, project_interpreter, state_root
@@ -6606,7 +6701,10 @@ def _run(args: argparse.Namespace) -> int:
         return 1
     with ExitStack() as cleanup:
         try:
-            scratch = None if args.work is not None else task_scratch.allocate("lu-release-cut", root=state_root().resolve())
+            root = state_root().resolve()
+            if args.command in ("cut", "pre-cut"):
+                _recover_old_cuts(root)
+            scratch = None if args.work is not None else task_scratch.allocate(_CUT_TASK_ID, root=root)
         except (MachineryConfigError, OSError, task_scratch.TaskScratchError) as exc:
             print(f"release cut refused: cannot allocate work directory: {exc}", file=sys.stderr)
             return 1
@@ -6614,9 +6712,10 @@ def _run(args: argparse.Namespace) -> int:
             cleanup.callback(scratch.preserve)
         work = scratch.payload_dir if scratch is not None else args.work.absolute()
         work.mkdir(parents=True, exist_ok=True)
-        if any(path.name != "home" for path in work.iterdir()):
+        if work.is_symlink() or any(path.name != "home" or path.is_symlink() for path in work.iterdir()):
             print(f"--work {work} must be empty", file=sys.stderr)
             return 2
+        keep_home = (work / "home").exists()
         for name in ("home", "tmp"):
             (work / name).mkdir(exist_ok=True)
         cut = Cut(work=work, dry_run=dry_run,
@@ -6639,16 +6738,10 @@ def _run(args: argparse.Namespace) -> int:
                   skip_canary_preflight=bool(args.command == "pre-cut" and skip_canary),
                   cut_lock_path=getattr(args, "cut_lock_path", None))
         cut.say(f"work directory {work}")
-        name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
-        if name and email:
-            cut.git_identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
-        if selector is not None:
-            # The step line and the archived cut.log both name the release's repository selector.
-            line = "fleet_repo_selector: " + json.dumps(selector.receipt(machinery.get("key")), sort_keys=True)
-            cut.say(line)
-            with (work / "cut.log").open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
-        return _finish_cut(cut, args.command, scratch, args=args)
+        selector_line = ("fleet_repo_selector: " + json.dumps(selector.receipt(machinery.get("key")), sort_keys=True)
+                         if selector is not None else "")
+        return _finish_cut(cut, args.command, scratch, args=args, checkout=machinery_checkout,
+                           selector_line=selector_line, keep_home=keep_home)
 
 
 def _finish_cut(
@@ -6657,12 +6750,24 @@ def _finish_cut(
     scratch: task_scratch.TaskScratch | None,
     *,
     args: argparse.Namespace | None = None,
+    checkout: Path | None = None,
+    selector_line: str = "",
+    keep_home: bool = False,
 ) -> int:
     work = cut.work
     # One alert key per attempt: a redelivery of this attempt's alert deduplicates, while a later attempt
     # failing at the same head and step still reports (cut097: idempotency_key_reused_with_different_payload).
     attempt = secrets.token_hex(6)
     try:
+        if checkout is not None:
+            if command in ("cut", "pre-cut"):
+                cut.check_capacity(checkout)
+            name, email = (cut.git(checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
+            if name and email:
+                cut.git_identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
+        if selector_line:
+            cut.say(selector_line)
+            cut._append_cut_log(selector_line)
         if command == "post-release":
             result = open_post_release(cut)
         elif command == "pre-cut":
@@ -6674,28 +6779,6 @@ def _finish_cut(
             )
         else:
             result = execute(cut)
-    except CutDeferredError as exc:
-        failed_step = cut.step
-        cause = f"{failed_step}: {exc}"
-        cut.say(f"DEFERRED at {cause}")
-        cut.say("release-cut deferred: " + json.dumps(exc.deferred.to_dict(), sort_keys=True))
-        if cut.tag_pushed and not cut.dry_run:
-            try:
-                cleanup = cut.clean_up(failed_step)
-            except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-                cleanup = f"remote state unreadable ({error}); nothing withdrawn"
-            cut.say(f"cleanup: {cleanup}")
-            cause += f"; {cleanup}"
-        try:
-            cut.alert_cto(
-                f"release-cut DEFERRED ({'dry run' if cut.dry_run else 'cut'}) at {cause}\n"
-                f"blocking holder(s): {exc.deferred.holder_summary()}\n"
-                f"main {cut.head or 'unknown'}; work directory {work} (cut.log).",
-                f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}-deferred-{attempt}",
-            )
-        except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
-            print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
-        return test_slots.EXIT_REFUSED
     except CutNotAdmittedError as exc:
         cut.say(f"DEFERRED at {cut.step}: {exc}")
         try:
@@ -6704,17 +6787,25 @@ def _finish_cut(
                           f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{cut.step}-deferred-{attempt}")
         except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
             print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
-        if scratch is not None:
-            try:
+        try:
+            if scratch is not None:
                 scratch.remove()
-            except (OSError, task_scratch.TaskScratchError) as cleanup_exc:
-                cut.say(f"FAILED at work cleanup of a refused cut: {cleanup_exc}; work directory: {work}")
-                return 1  # another try would leave another directory
+            elif checkout is not None:
+                _discard_caller_work(work, keep_home=keep_home)
+        except (OSError, task_scratch.TaskScratchError) as cleanup_exc:
+            cut.say(f"FAILED at work cleanup of a refused cut: {cleanup_exc}; work directory: {work}")
+            return 1  # another try would leave another directory
         return EXIT_NOT_ADMITTED
-    except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+    except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError, KeyboardInterrupt) as exc:
         failed_step = cut.step
         cause = f"{failed_step}: {exc}"
-        cut.say(f"FAILED at {cause}")
+        deferred = isinstance(exc, CutDeferredError)
+        status = "DEFERRED" if deferred else "FAILED"
+        cut.say(f"{status} at {cause}")
+        holders = ""
+        if isinstance(exc, CutDeferredError):
+            cut.say("release-cut deferred: " + json.dumps(exc.deferred.to_dict(), sort_keys=True))
+            holders = f"blocking holder(s): {exc.deferred.holder_summary()}\n"
         if cut.tag_pushed and not cut.dry_run:
             try:
                 cleanup = cut.clean_up(failed_step)
@@ -6722,13 +6813,31 @@ def _finish_cut(
                 cleanup = f"remote state unreadable ({error}); nothing withdrawn"
             cut.say(f"cleanup: {cleanup}")
             cause += f"; {cleanup}"
+        evidence = work / "evidence"
+        if scratch is not None:
+            evidence = scratch.namespace.parent / _CUT_TASK_ID / "evidence" / scratch.invocation_id
         try:
-            cut.alert_cto(f"release-cut FAILED ({'dry run' if cut.dry_run else 'cut'}) at {cause}\n"
-                          f"main {cut.head or 'unknown'}; work directory {work} (cut.log).",
-                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}-{attempt}")
-        except (CutError, OSError, subprocess.SubprocessError) as exc:
-            print(f"alert to {ALERT_RECIPIENT} failed: {exc}", file=sys.stderr)
-        return 1
+            cut.alert_cto(f"release-cut {status} ({'dry run' if cut.dry_run else 'cut'}) at {cause}\n"
+                          f"{holders}main {cut.head or 'unknown'}; evidence directory {evidence} (cut.log).",
+                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}-"
+                          f"{'deferred-' if deferred else ''}{attempt}")
+        except (CutError, OSError, subprocess.SubprocessError) as alert_exc:
+            print(f"alert to {ALERT_RECIPIENT} failed: {alert_exc}", file=sys.stderr)
+        try:
+            cut._append_cut_log(f"{status} at {cause}")
+            if scratch is not None:
+                scratch.verify_identity()
+                _archive_managed_failure(work)
+                scratch.remove()
+            elif checkout is not None:
+                _archive_failure(work, evidence)
+                _discard_caller_work(work, keep_home=keep_home)
+        except (OSError, task_scratch.TaskScratchError) as cleanup_exc:
+            cut.say(f"FAILED at work cleanup: {cleanup_exc}; work directory: {work}")
+            deferred = False
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        return test_slots.EXIT_REFUSED if deferred else 1
     if result == 0 and scratch is not None:
         try:
             state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "lu-release-cut"
