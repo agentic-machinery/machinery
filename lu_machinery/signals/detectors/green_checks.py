@@ -158,7 +158,11 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
     # A worker can outlive the main case. Bind the assignment to its committed start intent.
     intents: dict[str, str] = {}
     claims: dict[tuple[str, str], str] = {}
+    runs: dict[str, tuple[int, int]] = {}
     for row in rows:
+        meta = row["metadata"] or {}
+        if row["event"] == "acted" and row["reason_code"] == "repair_started" and "run" in meta:
+            runs[row["case_id"]] = (meta["run"], meta["attempt"])
         if not row["subject"].startswith("main:"):
             continue
         key = row["case_id"]
@@ -167,6 +171,8 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
         elif row["event"] == "acted" and row["reason_code"] == "repair_started" and key in intents:
             claims[row["subject"].split(":")[1], intents[key]] = row["metadata"]["owner"]
     readings = scan(now, _collect, (case.subject for case in previous))
-    if readings and all(r.reason_code == "check_unavailable" for r in readings):
-        return DetectorOutput(spec.id, tuple(readings), source_unknown=True, unknown_reason="check_unavailable")
+    assigned = {c.subject: runs[c.case_id] for c in previous if c.case_id in runs}
+    for reading in readings:
+        if reading.subject in assigned:
+            reading.detail["assigned_run"] = assigned[reading.subject]
     return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts, claims)))

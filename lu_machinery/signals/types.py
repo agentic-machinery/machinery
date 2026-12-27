@@ -298,6 +298,7 @@ class CaseState:
     last_reason_code: str | None = None
     pending_intent_key: str | None = None
     observed_metric_name: str | None = None
+    admission_holds: int = 0
 
     def failed_attempts_for_stage(self, stage: int, *, since: datetime | None = None) -> int:
         if since is not None:

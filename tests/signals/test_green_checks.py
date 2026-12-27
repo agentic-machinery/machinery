@@ -319,3 +319,83 @@ def test_blind_detector_alerts_coordinator_once_without_start_or_false_recovery(
                           owner_notifier=owner, heartbeat_fn=lambda: (True, "ok"))
         assert result.unknown_sources == 1 and not result.circuits_tripped
     assert [row["recipient"] for row in fleet.sent] == ["claude-cto"] and not owner.sent
+
+
+def test_last_refused_start_hands_off_to_coordinator_instead_of_silent_exhaustion(monkeypatch):
+    from tests.ops.test_green_checks import incident
+
+    spec = _slice1_registry(SIGNAL).signals[0]
+    case = replace(incident("main:public"), owner="cto", action_attempts=spec.limits.attempts - 1)
+    row = SignalReading(case.subject, ReadingStatus.BREACHED, "check_failed", HEAD)
+    monkeypatch.setattr(repairs, "launch", lambda *args: HandlerOutcome("refused", "no_verified_files"))
+    fleet = _FakeFleetNotifier()
+    result = repairs.repair(spec=spec, case=case, reading=row, fleet_notifier=fleet,
+                            operation_key=f"{SIGNAL}:{case.occurrence_id}:act:a{spec.limits.attempts}")
+    assert [message["recipient"] for message in fleet.sent] == ["claude-cto"]
+    assert result.evidence_ref and case.case_ref in fleet.sent[0]["body"]
+
+
+def test_settled_nightly_waits_for_a_different_run_and_partial_loss_alerts_once(
+        signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    from lu_machinery.ops import page_runner
+    from tests.ops.test_green_checks import run
+
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    monkeypatch.setattr(page_runner, "_found", lambda batch, name: {"task_id": name, "status": "done"})
+    fleet, owner = _FakeFleetNotifier(), _FakeOwnerNotifier()
+    started = []
+
+    def launch(case, reading):
+        name = repairs.task_name(case)
+        started.append(reading.detail["run"])
+        return HandlerOutcome("acted", "repair_started", evidence_ref=name, metadata={"owner": name})
+
+    monkeypatch.setattr(repairs, "launch", launch)
+    now = datetime.now(UTC)
+    rows = [checks._unknown("main:machinery"), checks._unknown("pr:machinery")]
+    monkeypatch.setattr(checks, "_collect", lambda key: rows if key == "machinery" else [])
+    for minute, number in ((0, 41), (30, 41), (1440, 42)):
+        rows[2:] = checks.workflows("machinery", "nightly", [run(number, "failure")])
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda minute=minute: now + timedelta(minutes=minute), fleet_notifier=fleet,
+                          owner_notifier=owner, heartbeat_fn=lambda: (True, "ok"))
+        assert not result.circuits_tripped
+    assert started == [41, 42]
+    assert [row["recipient"] for row in fleet.sent] == ["claude-cto"] and not owner.sent
+    assert result.unknown_sources == 1
+
+
+def test_admission_holds_keep_cooldown_but_do_not_exhaust_the_only_repair(
+        signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    row = SignalReading("main:public", ReadingStatus.BREACHED, "check_failed", HEAD)
+    monkeypatch.setattr(checks, "_collect", lambda key: [row] if key == "public" else [])
+    fleet = _FakeFleetNotifier()
+    started = []
+    calls = []
+
+    def launch(case, reading):
+        name = repairs.task_name(case)
+        calls.append(name)
+        if len(calls) <= 12:
+            return HandlerOutcome("refused", "admission_held")
+        started.append(name)
+        return HandlerOutcome("acted", "repair_started", evidence_ref=name, metadata={"owner": name})
+
+    monkeypatch.setattr(repairs, "launch", launch)
+    now = datetime.now(UTC)
+    for seconds in (0, 1, *range(300, 3601, 300)):
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda seconds=seconds: now + timedelta(seconds=seconds),
+                          fleet_notifier=fleet, owner_notifier=_FakeOwnerNotifier(), heartbeat_fn=lambda: (True, "ok"))
+        assert not result.circuits_tripped
+    assert started == [calls[0]] and len(set(calls)) == 1
+    with connect() as conn:
+        case, = ledger.list_open_cases(conn, signal_id=SIGNAL)
+        assert case.action_attempts == 1 and case.last_acted_at == now + timedelta(hours=1)

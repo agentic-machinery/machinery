@@ -801,8 +801,14 @@ the handler checks the queue and task record before submitting that ID again. A 
 worker ID requires a settled predecessor. Missing evidence of settlement holds takeover.
 The page shows an unassigned incident as waiting. A PR writer who receives a message
 uses no worker slot. A live main repair also covers a failed publication or scheduled
-run at its original commit, even after main moves. A complete loss of check visibility
-opens one source incident for the coordinator. Pending checks alone do not trigger it.
+run at its original commit, even after main moves. Loss of a repository or a check source
+opens one source incident for the coordinator. Unaffected checks keep running. Pending
+checks alone do not trigger an incident.
+
+A confirmed admission hold preserves cooldown without spending a repair attempt.
+A final refusal at the attempt limit goes to the coordinator for takeover. A completed
+nightly or publication repair waits for a newer run or attempt before another start.
+The old failed run stays visible until fresh evidence shows recovery.
 
 For a repair, identify the first bad change from the log or JUnit. Preserve all checks.
 A failed node or incomplete evidence rules out a retry. Only proven runner loss or a

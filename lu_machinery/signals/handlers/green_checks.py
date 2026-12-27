@@ -95,9 +95,19 @@ def repair(*, spec: SignalSpec, case: CaseState, reading: SignalReading, operati
                          "Restore observation and verify the next tick.", "observer_unavailable")
         if not re.fullmatch("[0-9a-f]{40}", reading.evidence_ref or ""):
             return HandlerOutcome("refused", "invalid_repair_intent")
-        return _route(case, reading, fleet_notifier)
+        outcome = _route(case, reading, fleet_notifier)
     except _UNAVAILABLE:
-        return HandlerOutcome("refused", "repair_evidence_unavailable")
+        outcome = HandlerOutcome("refused", "repair_evidence_unavailable")
+    if (outcome.status == "refused" and outcome.reason_code != "admission_held"
+            and case.action_attempts + 1 >= spec.limits.attempts):
+        return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1],
+                     f"{case.case_ref} {case.subject} remains red since {case.first_observed_at.isoformat()}. "
+                     f"Repair limit reached ({outcome.reason_code}). Reconcile custody and take over.",
+                     "repair_handoff")
+    if outcome.reason_code == "repair_started" and "run" in reading.detail:
+        return replace(outcome, metadata={**outcome.metadata, "run": reading.detail["run"],
+                                          "attempt": reading.detail["attempt"]})
+    return outcome
 
 
 def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifier) -> HandlerOutcome:
@@ -109,7 +119,7 @@ def _route(case: CaseState, reading: SignalReading, fleet_notifier: FleetNotifie
                        f"{ACTIONS[report.need]} See the private checks page.")
             return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1], message, "person_needed")
         if _assigned(case) and case.owner not in active_repairs(set()):
-            if not _ended(case):
+            if not _ended(case, reading):
                 return HandlerOutcome("refused", "settlement_unknown")
             if kind != "pr":
                 return launch(case, reading)
@@ -140,9 +150,15 @@ def _assigned(case: CaseState) -> bool:
     return bool(case.owner and case.owner.startswith(f"green-{case.occurrence_id}"))
 
 
-def _ended(case: CaseState) -> bool:
+def _ended(case: CaseState, reading: SignalReading) -> bool:
     record = page_runner._found(batch_state_dir(), str(case.owner))
-    return bool(record and "status" in record and page_runner._settled(record))
+    if not record or "status" not in record or not page_runner._settled(record):
+        return False
+    if record["status"] == "done" and "run" in reading.detail:
+        current = (reading.detail["run"], reading.detail["attempt"])
+        assigned: tuple[int, int] = reading.detail.get("assigned_run", current)
+        return current > assigned
+    return True
 
 
 def task_name(case: CaseState) -> str:
@@ -173,7 +189,7 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
 
     def priority(row: SignalReading) -> tuple[bool, int, str]:
         prior = cases.get(row.subject)
-        return not row.subject.startswith("main:"), prior.action_attempts if prior else 0, row.subject
+        return not row.subject.startswith("main:"), prior.action_attempts + prior.admission_holds if prior else 0, row.subject
 
     for reading in sorted(readings, key=priority):
         if reading.status != ReadingStatus.BREACHED:
@@ -194,7 +210,7 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
                 allowed = case.last_reason_code != "person_needed"
             elif _assigned(case) and case.owner not in active:
                 try:
-                    allowed = needs_slot = _ended(case)
+                    allowed = needs_slot = _ended(case, reading)
                 except _UNAVAILABLE:
                     allowed = False
             elif reading.subject.startswith("main:"):
@@ -320,6 +336,6 @@ def launch(case: CaseState, reading: SignalReading) -> HandlerOutcome:
         result = run_command([*args, "--brief", str(brief), "--", *extra], cwd=batch)
     if result.returncode == 0 or page_runner._found(batch, task):
         return assigned
-    if result.returncode == 3:
+    if result.returncode == 3 or "owned_path_overlap_refused:" in result.stderr:
         return HandlerOutcome("refused", "admission_held")
     return HandlerOutcome("refused", "start_unconfirmed")

@@ -673,6 +673,14 @@ def run_tick(
                     unknown_sources += 1
                     output = _with_unreadable_source(output, open_cases)
 
+                elif spec.handler == CHECK_HANDLER and any(
+                    r.reason_code == "check_unavailable" and r.subject.count(":") == 1 for r in output.readings
+                ):
+                    # Keep healthy sources actionable when only part of the forge cannot be read.
+                    unknown_sources += 1
+                    blind = SignalReading("_source", ReadingStatus.BREACHED, "source_unreadable", observed_at=now)
+                    output = replace(output, readings=(*output.readings, blind))
+
                 # UNKNOWN is NEVER CLEAR: keep all open cases open, take no action,
                 # and (F11) reset pre-opening hysteresis streaks so non-consecutive breaches cannot open a case.
                 if output.source_unknown or all(r.status is ReadingStatus.UNKNOWN for r in output.readings):
@@ -924,7 +932,8 @@ def run_tick(
                             deadline_hit = True
                             notes.append(f"tick_deadline_exceeded_before_handler:{spec.id}:{subject}")
                             break
-                        op_key = f"{spec.id}:{case.occurrence_id}:{eff_mode}:a{case.action_attempts + 1}"
+                        operation = case.action_attempts + case.admission_holds + 1
+                        op_key = f"{spec.id}:{case.occurrence_id}:{eff_mode}:a{operation}"
                         intent_id = claim_operation_intent(
                             conn,
                             case_id=case.case_id,
@@ -937,7 +946,7 @@ def run_tick(
                             reason_code=f"intent_{eff_mode}",
                             operation_key=op_key,
                             evidence_ref=reading.evidence_ref,
-                            metadata={"mode": eff_mode, "attempt": case.action_attempts + 1},
+                            metadata={"mode": eff_mode, "attempt": operation},
                             occurred_at=now,
                         )
                         # Commit intent BEFORE running handler (write-before-act + F7 short transaction).
