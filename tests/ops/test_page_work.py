@@ -10,7 +10,6 @@ import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +20,7 @@ from lu_machinery.ops import page_proof as proof
 from lu_machinery.ops import page_runner as runner
 from lu_machinery.ops import page_work as work
 from lu_machinery.orchestration.process_identity import CommandResult
+from lu_machinery.review import record_cf_verdict
 
 PAGE, PUBLIC = "life/example", "bio/example"
 IDS = [f"{n:08x}" for n in range(1, 7)]
@@ -46,9 +46,8 @@ class Site:
         self.without = set()  # Heads on which the commit of the records is missing.
         self.clock = datetime.now(UTC) - timedelta(hours=1)
         self.checks = [{"id": 1, "status": "completed", "conclusion": "success"}]
-        self.proved, self.standing = [], SimpleNamespace(state="unknown", ukrainian_seats=())  # What GitHub holds without our own reviews.
-        monkeypatch.setattr(work.closeout_cli, "load_pull_request_comments", lambda *_: ([], "owner"))
-        monkeypatch.setattr(work.integration_sweep, "lookup_verdict", lambda *_, **__: self.standing)
+        self.proved, self.standing = [], []  # What GitHub holds without our own reviews.
+        monkeypatch.setattr(work.closeout_cli, "load_pull_request_comments", lambda *_: (self.standing, "owner"))
         self.rows, self.questions, self.recorded, self.label, self.settled = [], [], "recorded", None, []
         monkeypatch.setattr(work.Work, "settle", lambda _, name, _nonce: self.settled.append(self.part(name)))
         monkeypatch.setattr(proof, "target", lambda _get, _head, pages, _pr: self.proved.append(pages) or self.rows or [proof.Step(p, proof.HIDDEN, 0, "") for p in pages])
@@ -826,12 +825,22 @@ def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
     assert site.entry("life/other")["reason"] == "Ready. The last steps of the pull request stand at bio/example"
 
 
-@pytest.mark.parametrize("state, seats, asked, reason", [
-    ("APPROVED", ("openai",), [], work.FINISHED), ("needs-seat", ("openai",), ["review-gemini-1"], work.FINISHED),
-    ("needs-seat", (), ["review-gemini-1", "review-gpt-1"], work.FINISHED), ("CHANGES_REQUESTED", (), [], "A review on GitHub does not approve this commit")])
-def test_approval_that_somebody_else_ordered_is_not_paid_for_again(site, state, seats, asked, reason):
-    """Defect class: a second review of one commit by the same company, or one next to a standing objection."""
-    site.standing = SimpleNamespace(state=state, ukrainian_seats=seats)
+def posted(verdict, family, head="1"):
+    """A review as the recorder writes it to GitHub."""
+    model = {"openai": "gpt-6.2-sol", "google": "gemini-4-neon-high"}[family]
+    body = record_cf_verdict.build_comment(
+        sha=head * 40, task_id=f"else-{family}", started="2026-12-26T12:00:00.000001+00:00", verdict=verdict, model=model, family=family,
+        reply=f"VERDICT: {verdict}", review_profile="ukrainian", sources_mcp_call_count=3, author_models=["claude-opus-5-6"])
+    return {"body": body, "user": {"login": "owner"}, "author_association": "OWNER", "html_url": f"https://github.com/x/y/pull/7#issuecomment-{len(family)}",
+            "created_at": "2026-12-26T13:00:00Z", "updated_at": "2026-12-26T13:00:00Z"}
+
+
+@pytest.mark.parametrize("words, asked, reason", [
+    ({"openai": "APPROVED", "google": "APPROVED"}, [], work.FINISHED), ({}, ["review-gemini-1", "review-gpt-1"], work.FINISHED),
+    ({"openai": "APPROVED", "google": "CHANGES_REQUESTED"}, [], "A review on GitHub does not approve this commit")])
+def test_approval_that_somebody_else_ordered_is_not_paid_for_again(site, words, asked, reason):
+    """Defect class: a second review of an approved commit, or one next to a standing objection."""
+    site.standing = [posted(verdict, family) for family, verdict in words.items()]
     site.push(agents=["claude/one"], whole=["gemini", "claude"], open=[])
     site.complete()
     assert sorted(reviews(site)) == asked and site.entry()["reason"] == reason
@@ -843,7 +852,7 @@ def test_approval_that_a_person_recorded_later_frees_the_page(site):
     site.push(whole=["gpt", "claude"], open=[])
     site.complete()
     assert site.entry()["state"] == "stopped"
-    site.standing = SimpleNamespace(state="APPROVED", ukrainian_seats=("openai",))
+    site.standing = [posted("APPROVED", family) for family in ("openai", "google")]
     site.run()
     assert site.entry()["state"] == "done" and len(reviews(site)) == 1
 

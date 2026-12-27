@@ -923,10 +923,10 @@ class Work(runner.Runner):
         needed = [f"review-{_FAMILIES[seat]}" for seat in seats]
         if not known.issuperset(needed):  # The merge queue reads GitHub, so an approval that somebody else ordered counts there too.
             comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), proof.SITE, pull["number"])
-            standing = integration_sweep.lookup_verdict(comments, head, login, learner_content=True)
-            if standing.state in integration_sweep.REJECTED:
+            refused = integration_sweep.contributing_ukrainian_chunks(comments, head, login)["refused"]
+            if refused in integration_sweep.REJECTED:
                 raise NeedsDecision("A review on GitHub does not approve this commit")
-            known |= set(needed) if standing.state == "APPROVED" else {f"review-{_FAMILIES[seat]}" for seat in standing.ukrainian_seats}
+            known |= set() if refused else set(needed)
         if lost := [attempt["task_id"] for part, attempt in said.items() if part not in known]:
             raise NeedsDecision(f"{lost[0]} approves the pull request, but its approval is not on GitHub")
         return [{"step": REVIEW, "part": part, "family": part.removeprefix("review-"), "author": authors[-1]} for part in needed if part not in known]
