@@ -207,6 +207,7 @@ def test_invented_steps_cannot_be_proved_by_consistent_page_history(site, capsys
 
 @pytest.mark.parametrize("case", [
     "two", "repeated task", "unlabelled", "unindexed", "missing", "changed", "duplicate", "broken", "prose", "private prose",
+    "unlabelled private prose", "unlabelled private blank", "unlabelled missing", "stale prompt", "stale result",
 ])
 def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, case):
     """A complete reply can be refused, or a missing, altered, repeated or unreadable answer can disappear."""
@@ -214,31 +215,42 @@ def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, c
     first, last = record["response"].splitlines()
     extra = json.dumps(dict(json.loads(first), must=[], part="second"))
     reply = f"{first}\n{extra}\n"
-    if case in {"prose", "private prose"}:
+    if case.endswith("prose"):
         reply = f"{first}\nI checked the second part too.\n"
     elif case == "broken":
         reply = f'{first}\n  {{"part":\n'
     elif case == "duplicate":
         reply = f"{first}\n{first}\n"
-    elif case in {"two", "repeated task", "unlabelled", "unindexed", "changed"}:
+    elif case not in {"missing", "unlabelled missing"}:
         recorded = extra.replace("second", "secoNd") if case == "changed" else extra
         record.update(response=f"{first}\n{recorded}\n{last}")
         if case == "repeated task":
             record["task"].insert(0, "first")
-        if case in {"unlabelled", "unindexed"}:
-            del record["task"]
-        if case == "unindexed":
-            (root / "page-history" / f"{PAGE}.json").unlink()
+        if case == "unlabelled private blank" or case.startswith("stale"):
+            reply = f"{first}\n\n{extra}\n"
+    if case.startswith(("unlabelled", "stale")) or case == "unindexed":
+        del record["task"]
+        (root / "page-history" / f"{PAGE}.json").unlink()
     record["response_sha256"] = sha(record["response"])
     write(root / RECORD, record)
     task = root / "tasks/first"
     task.with_suffix(".result").write_text(reply)
     run = json.loads(task.with_suffix(".json").read_text())
-    write(task.with_suffix(".json"), dict(run, result_sha256=sha(reply), ticket_source_private=case == "private prose"))
+    run.update(result_sha256=sha(reply), ticket_source_private="private" in case)
+    write(task.with_suffix(".json"), run)
+    if case.startswith("stale"):
+        stale = dict(run, task_id="earlier", run_nonce="older", result_sha256=sha("earlier"))
+        write(root / "tasks/earlier.json", stale)
+        if case == "stale result":
+            (root / "tasks/earlier.prompt").write_bytes(task.with_suffix(".prompt").read_bytes())
+        page_history.record_settled(stale, root)
+    if case.startswith(("unlabelled", "stale")):
+        page_history.record_settled(run, root)
+        page_history.record_settled(json.loads((root / "tasks/last.json").read_text()), root)
 
     code = proof.main(["--page", PAGE])
     output = capsys.readouterr().out
-    if case in {"missing", "changed", "duplicate", "broken"}:
+    if case in {"missing", "changed", "duplicate", "broken", "unlabelled missing"}:
         assert code == 1 and "teacher_read  missing" in output
         assert "line 2" in output
         if case != "broken":
@@ -248,7 +260,7 @@ def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, c
         assert output.count("teacher_read  proved") == output.count("teacher_reread  proved") == 1
         if case == "prose":
             assert "additional text: I checked the second part too." in output
-        if case == "private prose":
+        if "private" in case:
             assert "I checked" not in output
         texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
         assert publish(texts, [PATH]) is None
@@ -257,7 +269,7 @@ def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, c
         assert first_proof["step"] == "teacher_read"
         if case == "prose":
             assert first_proof["additional text"] == "I checked the second part too."
-        if case == "private prose":
+        if "private" in case:
             assert "I checked" not in repr(history)
 
 

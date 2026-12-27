@@ -142,12 +142,12 @@ def teacher_reply(result: bytes, expected: list[bytes]) -> tuple[int, str, str |
             page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
         except page_state.Invalid:
             if line.lstrip().startswith(("{", "[", '"')):
-                return 0, "", f"unreadable JSON on reply line {number}"
+                return count, "", f"unreadable JSON on reply line {number}"
             notes.append(line)
             continue
         raw = line.encode()
         if count == len(expected) or raw != expected[count]:
-            return 0, "", f"reply line {number} ({digest(raw)}) missing or changed in record"
+            return count, "", f"reply line {number} ({digest(raw)}) missing or changed in record"
         count += 1
     if not count:
         return 0, "", "no JSON answer"
@@ -206,11 +206,13 @@ class Runs:
             for path in self.results.get(size, []):
                 if digest(store.read_regular_bytes(path)) in hashes:
                     yield path.with_suffix(".json")
-        # A page's own history can locate an unlabelled reply whose full hash includes more lines.
+        # Private history deliberately omits the model and hash. An ID is only a locator.
         if teacher_model:
             for row in self.history["tasks"]:
-                if (row.get("result_sha256") and row["result_sha256"] not in hashes and row.get("task_id")
-                        and canonical_model_id(row.get("model")) == canonical_model_id(teacher_model)):
+                if not row.get("task_id") or row.get("status") != "done":
+                    continue
+                if row.get("private") or (row.get("result_sha256") and row["result_sha256"] not in hashes
+                                          and canonical_model_id(row.get("model")) == canonical_model_id(teacher_model)):
                     yield from self.candidates(row["task_id"], answer)
 
     def finished(self, run):
@@ -265,6 +267,8 @@ class Runs:
 
     def find(self, step, name, *, model=None, fp=None, answer=None, nonce=None, at=None, sound=None):
         reason = "no matching run"
+        reply_fault, longest_prefix = None, -1
+        missing_file = False
         teacher_lines = answer if isinstance(answer, list) else None
         for path in self.candidates(name, answer, teacher_model=model if teacher_lines else None):
             try:
@@ -287,12 +291,20 @@ class Runs:
             if at and not times[0] <= at <= times[1]:
                 reason = "outside run time"
                 continue
-            if fp is not None:
-                prompt = store.read_regular_bytes(self.root / path.with_suffix(".prompt").name)
-                if digest(prompt) != run.get("prompt_sha256") or not mentions(prompt.decode(), fp):
-                    reason = "page fingerprint absent from input"
-                    continue
-            result = store.read_regular_bytes(path.with_suffix(".result"))
+            try:
+                if fp is not None:
+                    prompt = store.read_regular_bytes(self.root / path.with_suffix(".prompt").name)
+                    if digest(prompt) != run.get("prompt_sha256") or not mentions(prompt.decode(), fp):
+                        reason = "page fingerprint absent from input"
+                        continue
+                result = store.read_regular_bytes(path.with_suffix(".result"))
+            except FileNotFoundError:
+                # Superseded records and old history entries may lack either file.
+                # Keep searching, but never prove a run without its own files.
+                if teacher_lines is None:
+                    raise
+                missing_file = True
+                continue
             if digest(result) != run.get("result_sha256"):
                 reason = "result hash differs"
                 continue
@@ -303,7 +315,8 @@ class Runs:
             if teacher_lines is not None:
                 count, text, fault = teacher_reply(result, teacher_lines)
                 if fault:
-                    reason = fault
+                    if count > longest_prefix:
+                        reply_fault, longest_prefix = fault, count
                     continue
                 if text:
                     cleaned = page_history.clean_text(text)[0] if emit.record_visibility(run) == emit.PUBLIC else None
@@ -313,7 +326,9 @@ class Runs:
                 continue
             self.used.add(key)
             return Step(self.page, step, 0, run_name(run), run, span=times, answer_count=count, additional_text=note)
-        return Step(self.page, step, 1, reason)
+        if missing_file and not reply_fault:
+            return Step(self.page, step, 2, "cannot read evidence")
+        return Step(self.page, step, 1, reply_fault or reason)
 
 
 def readings(page, rec, runs, required):
