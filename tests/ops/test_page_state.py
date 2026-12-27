@@ -1,0 +1,65 @@
+"""The lesson repository's own record forms count, and a malformed field never does.
+
+The values come from the records of lessons corrected in December 2026.
+"""
+
+import pytest
+
+from lu_machinery.ops import page_state
+
+PAGE = "hist/sofia-walls"
+CHECK = {
+    "page": PAGE, "date": "2026-12-27", "checker": "gemini-4-neon", "wrote": ["gpt-6-3-astra", "claude-opus-5-6"],
+    "read": 3, "of": 577, "text": "409cbb71", "ids": "8c188403 84598091 e6d1caf9", "faults": [],
+}
+MUST = {
+    "place": "24", "issue": "The term has no explanation.", "status": "repaired",
+    "proof": "The lesson now explains the term.", "excerpt_counts": [[1, 1], [1, 1]],
+}
+
+
+def source(**change):
+    page_state.record("source_check", {"page": PAGE, "sentences": {"1": CHECK["ids"]}, "checks": [{**CHECK, **change}]}, PAGE, {})
+
+
+def finding(**change):
+    page_state.record("teacher_read", {"page": PAGE, "must": [{**MUST, **change}]}, PAGE, {})
+
+
+@pytest.mark.parametrize("change", [{}, {"ids": "f0366494"}, {"ids": "8c188403 8c188403"}])
+def test_source_check_that_names_its_page_and_sentences_is_read(change):
+    """Fault: a good comparison was refused because it lists what it compared. A repeated sentence has one id."""
+    source(**change)
+
+
+def test_source_check_from_before_the_sentences_were_kept_is_read():
+    """Fault: requiring the new fields would refuse every public page with an older comparison."""
+    old = {k: v for k, v in CHECK.items() if k not in {"page", "ids"}}
+    page_state.record("source_check", {"page": PAGE, "checks": [old]}, PAGE, {})
+
+
+@pytest.mark.parametrize("change", [
+    {"page": "hist/kyiv-1240"}, {"page": None}, {"ids": ""}, {"ids": None}, {"ids": ["8c188403"]},
+    {"ids": "8c188403,84598091"}, {"ids": "8c18840"}, {"ids": "8c188403\n"}, {"id": "8c188403"},
+])
+def test_source_check_for_another_page_or_with_malformed_sentences_is_refused(change):
+    """Fault: a comparison of another page, broken sentence ids or an unknown field counts as evidence."""
+    with pytest.raises(page_state.Invalid):
+        source(**change)
+
+
+@pytest.mark.parametrize("counts", [[[1, 1], [1, 1]], [[0, 1], [1, 1]]])
+def test_finding_that_quotes_several_pieces_is_read(counts):
+    """Fault: a repaired finding was refused because its quote has one count for each piece."""
+    finding(excerpt_counts=counts)
+
+
+@pytest.mark.parametrize("change", [
+    {"excerpt_counts": counts} for counts in (
+        None, [], {}, [[1, 1]], [[1, 1], 1], [[1, 1], [1]], [[1, 1], [0, 0]], [[1, 1], [1, -1]], [[1, 1], [1, True]], [[1, 1], [1, "1"]],
+    )
+] + [{"excerpts": [[1, 1], [1, 1]]}])
+def test_finding_with_malformed_counts_or_an_unknown_field_is_refused(change):
+    """Fault: counts that the lesson repository cannot have written, or an unknown field, count as evidence."""
+    with pytest.raises(page_state.Invalid):
+        finding(**change)

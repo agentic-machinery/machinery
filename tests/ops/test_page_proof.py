@@ -1337,6 +1337,54 @@ def test_pre_repair_plan_binds_only_the_leading_parts_and_never_the_rereading(si
     assert "teacher_read  missing" in capsys.readouterr().out
 
 
+# Forms of the readings of hist/chornobyl-1986 and hist/granite-1990: a text, its plan, and the task that read it.
+MIDDLE, LATER = ("sha256-v2-b64:" + c * 43 for c in "yk")
+
+
+@pytest.mark.parametrize(("middle", "fault"), [
+    ([(MIDDLE, "new")], None),
+    ([(MIDDLE, "new"), (LATER, "new")], None),
+    ([(MIDDLE, "old")], "model, plan or tutor differs"),
+    ([(OLD, "new")], "model, plan or tutor differs"),
+    ([(MIDDLE, "new"), (OLD, "old")], "wrong page version"),
+    ([(NEW, "new"), (MIDDLE, "new")], "wrong page version"),
+    ([(None, "new")], "wrong page version"),
+    (["no final text", (MIDDLE, "new")], "wrong page version"),
+    (["no run", (MIDDLE, "new")], "no matching run"),
+    (["late run", (MIDDLE, "new")], "reading out of order"),
+])
+def test_rereading_of_a_text_between_repairs_is_proved_against_its_own_plan(site, capsys, middle, fault):
+    """Fault: an honest extra rereading is refused, or it hides a gap, a wrong plan or an unread final text."""
+    root, record, _ = site
+    case = middle.pop(0) if isinstance(middle[0], str) else None
+    packet = "The original plan."
+    plans = {"old": sha(packet), "new": record["plan_sha256"]}
+    first, last = map(json.loads, record["response"].splitlines())
+    first["plan_sha256"] = plans["old"]
+    between = [dict(last, fingerprint=fp, plan_sha256=plans[plan]) for fp, plan in middle]
+    names = ["first", *(f"middle-{n}" for n in range(len(between))), "last"]
+    answers = [first, *between, last]
+    if case == "no final text":
+        names, answers = names[:-1], answers[:-1]
+    tasks = root / "tasks"
+    for n, (name, answer) in enumerate(zip(names, answers, strict=True)):
+        if name == "middle-0" and case == "no run":
+            continue
+        minute = 10 if name == "middle-0" and case == "late run" else 2 + n
+        if name == "last":
+            minute = 6
+        prompt = f"Check {PAGE} {answer['fingerprint']}"
+        run = json.loads((tasks / "first.json").read_text())
+        write(tasks / f"{name}.json", dict(run, task_id=name, run_nonce=f"nonce-{name}", started_at=stamp(minute), finished_at=stamp(minute + 1),
+                                           prompt_sha256=sha(prompt), result_sha256=sha(json.dumps(answer))))
+        (tasks / f"{name}.prompt").write_text(prompt)
+        (tasks / f"{name}.result").write_text(json.dumps(answer))
+    response = "\n".join(map(json.dumps, answers))
+    write(root / RECORD, dict(record, before_plan=packet, task=names, response=response, response_sha256=sha(response)))
+    code, out = proof.main(["--page", PAGE]), capsys.readouterr().out
+    assert (code, fault is None or f"missing  {fault}" in out) == (int(fault is not None), True), out
+
+
 def test_duplicate_run_status_cannot_turn_a_failed_reading_into_a_pass(site, capsys):
     root, _, _ = site
     path = root / "tasks/first.json"
