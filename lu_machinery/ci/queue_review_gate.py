@@ -122,7 +122,7 @@ class Member:
     position: int
     head: str
     enqueued_at: datetime
-    is_cross_repository: object
+    cross_repository: object
 
 
 @dataclass(frozen=True)
@@ -441,7 +441,7 @@ def member_tier(member: Member, *, repository: str | None = None) -> str:
             diff_file_rows(Path.cwd(), member.squash.parent, member.squash.sha),
             repository=repository,
         )
-        return landing_review(tier, is_cross_repository=member.is_cross_repository).tier
+        return landing_review(tier, is_cross_repository=member.cross_repository).tier
     except ImportError as error:
         return f"unreadable ({type(error).__name__}: {error.name})"
     except (OSError, ValueError, subprocess.SubprocessError) as error:
