@@ -69,13 +69,15 @@ streams:
     epics: [4274]
   curriculum-upgrade:
     title: "Curriculum upgrade machinery — pipeline upgrade mode, lessons.yaml, per-lesson gates, MDX assembler"
-    epics: [7994]
+    # #7994 reached GitHub's 100 sub-issue limit. New issues use #14793.
+    epics: [7994, 14793]
   seminars-folk:
     title: "FOLK track re-research + rebuild"
     epics: [2836]
   seminars-bio:
     title: "BIO track readiness + builds"
-    epics: [4431, 4215]  # #4215 closed; #4431 remains the audit root
+    # #4431 reached GitHub's 100 sub-issue limit. New issues use #14792.
+    epics: [4431, 4215, 14792]
     closed_epics: [4215]
   seminars-cross:
     title: "Cross-seminar gates (reading links, self-convergence)"
