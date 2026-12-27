@@ -282,7 +282,7 @@ def collect(a):
         if not oldest or oldest[:19] > a.since:
             sys.exit(f"telemetry_window_incomplete: oldest retained {scope} event {oldest or 'none'} is after --since {a.since}")
         events += [e for e in retained if e.get("event_type") == "review.round" and inw(e["ts"])]
-    listing = json.loads(run(PY, "-I", "-m", "lu_machinery.dispatch", "list", "--all"))
+    listing = json.loads(run(PY, "-I", "-m", "lu_machinery.dispatch", "list", "--full", "--all"))
     names = {name(r) for r in listing if lane(r)}  # lane identities, whenever they were dispatched
     store = [r for r in listing if (lane(r) or r.get("repo") in KD_REPOS) and inw(when(r))]
     # GitHub ranges include both ends, so every GitHub row is filtered again with the half-open window.

@@ -9,6 +9,25 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.168"></a>
+## [0.1.168] - 2026-12-27
+
+### Added
+
+- Compress settled task logs at settlement and update readers ([#3859](https://github.com/agentic-machinery/machinery/pull/3859))
+- Supplement disk census from existing state-root textfile (#3198) ([#3861](https://github.com/agentic-machinery/machinery/pull/3861))
+- Warn active hygiene owner before 80% disk across hosts ([#3863](https://github.com/agentic-machinery/machinery/pull/3863))
+
+### Changed
+
+- Fleet Owners panel, Brief summary, and PR #3856 P2 fixes ([#3862](https://github.com/agentic-machinery/machinery/pull/3862))
+
+### Fixed
+
+- Align job_routing table with P2 and wait cleanly when over line ([#3860](https://github.com/agentic-machinery/machinery/pull/3860))
+- Accept sentence findings and list all missing teacher answers ([#3866](https://github.com/agentic-machinery/machinery/pull/3866))
+- Balance main and peer by room with burst spreading ([#3858](https://github.com/agentic-machinery/machinery/pull/3858))
+
 <a id="v0.1.167"></a>
 ## [0.1.167] - 2026-12-27
 
@@ -4149,7 +4168,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.167...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.168...HEAD
+[0.1.168]: https://github.com/agentic-machinery/machinery/compare/v0.1.167...v0.1.168
 [0.1.167]: https://github.com/agentic-machinery/machinery/compare/v0.1.166...v0.1.167
 [0.1.166]: https://github.com/agentic-machinery/machinery/compare/v0.1.165...v0.1.166
 [0.1.165]: https://github.com/agentic-machinery/machinery/compare/v0.1.164...v0.1.165

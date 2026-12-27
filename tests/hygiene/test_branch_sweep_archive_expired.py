@@ -1689,3 +1689,110 @@ def test_production_batch_response_precedes_local_guard_reads(
     assert len(queries) == 1
     assert {name: ref_sha(repo, name) for name in heads} == heads
     assert all(not found[name].local_deleted for name in heads)
+
+
+@pytest.fixture
+def remote_guards(monkeypatch, repo):
+    (repo / "batch_state/tasks").mkdir(parents=True, exist_ok=True)
+    snapshot = {"defaultBranchRef": {"name": "main"}, "keep": {"text": "main\n", "isTruncated": False},
+                "pullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
+    monkeypatch.setattr(sweep.reaper, "_github_owner_repo", lambda _: ("owner", "repo"))
+
+    def read(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, json.dumps({"data": {"repository": snapshot}}), "")
+
+    monkeypatch.setattr(sweep.github_client, "run", read)
+    return snapshot
+
+
+def test_salvage_receipt_restores_remote_offline_without_touching_divergent_local(repo, remote_guards, monkeypatch):
+    name = "salvage/old"
+    tip = commit_unique(repo, name, days=14)
+    publish(repo, name)
+    local = move_head(repo, name)
+    young = commit_unique(repo, "salvage/young", days=13)
+    publish(repo, "salvage/young")
+    config = repo.parent / "settings"
+    config.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(config))
+    settings = config / "branch_sweep.yaml"
+    settings.write_text("salvage_after_days: 21\n")
+    assert by_name(run(repo))[name].classification == "report-only"
+    settings.unlink()
+    assert by_name(run(repo))[name].classification == "archive-salvage"
+    assert not receipt_rows(repo) and remote_sha(repo, name) == tip
+    result = by_name(run(repo, apply=True))[name]
+    assert result.remote_deleted and not result.local_deleted and ref_sha(repo, name) == local
+    assert not git(repo, "ls-remote", "--heads", "origin", name)
+    assert remote_sha(repo, "salvage/young") == young
+    row, = receipt_rows(repo)
+    empty = repo.parent / "offline"
+    git(repo, "init", "--bare", str(empty))
+    git(empty, *shlex.split(str(row["restore"]))[1:])
+    assert ref_sha(empty, name) == tip
+
+
+@pytest.mark.parametrize("change", [
+    "head", "base", "truncated", "keep", "active", "held", "worktree", "moved", "damage",
+    "publish_branch", "review_branch", "worktree_base_ref",
+])
+def test_salvage_late_veto_after_receipt_keeps_remote(repo, remote_guards, monkeypatch, change):
+    name = "salvage/task"
+    tip = commit_unique(repo, name, days=20)
+    publish(repo, name)
+    original = sweep._write_archive_receipts
+
+    def intervene(*args, **kwargs):
+        original(*args, **kwargs)
+        if change in {"head", "base"}:
+            row = {"headRefName": "other", "baseRefName": "main"}
+            row[f"{change}RefName"] = name
+            remote_guards["pullRequests"]["nodes"].append(row)
+        elif change == "truncated":
+            remote_guards["pullRequests"]["pageInfo"]["hasNextPage"] = True
+        elif change == "keep":
+            remote_guards["keep"]["text"] = name
+        elif change == "damage":
+            kwargs["bundle_path"].write_bytes(b"damaged after receipt")
+        elif change.endswith(("_branch", "_ref")):
+            target = f"refs/remotes/origin/{name}" if change == "worktree_base_ref" else name
+            task = {"task_id": "other", "worktree_branch": "codex/other", "status": "running", change: target}
+            (repo / "batch_state/tasks/other.json").write_text(json.dumps(task))
+        elif change in {"active", "held"}:
+            tasks = repo / "batch_state/tasks"
+            if change == "held":
+                tasks /= "archive"
+            tasks.mkdir(exist_ok=True)
+            task = dict(task_id="task", status="running" if change == "active" else "failed",
+                        worktree_retention_hold=change == "held")
+            (tasks / "task.json").write_text(json.dumps(task))
+        elif change == "worktree":
+            git(repo, "worktree", "add", str(repo.parent / "occupied"), name)
+        else:
+            move_head(repo, name)
+            publish(repo, name)
+
+    monkeypatch.setattr(sweep, "_write_archive_receipts", intervene)
+    assert not by_name(run(repo, apply=True))[name].remote_deleted
+    assert receipt_rows(repo)[0]["sha"] == tip
+    assert remote_sha(repo, name) == ref_sha(repo, name)
+
+
+def test_salvage_failed_verification_never_reaches_push(repo, remote_guards, monkeypatch):
+    name = "salvage/broken"
+    tip = commit_unique(repo, name, days=30)
+    publish(repo, name)
+    original = sweep._git
+    damaged = []
+
+    def damage(root, *args, **kwargs):
+        if args[:2] == ("bundle", "verify"):
+            Path(args[2]).write_bytes(b"damaged")
+            damaged.append(args[2])
+        assert args[0] != "push"
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", damage)
+    item = by_name(run(repo, apply=True))[name]
+    assert damaged and not item.remote_deleted and not receipt_rows(repo)
+    assert remote_sha(repo, name) == tip

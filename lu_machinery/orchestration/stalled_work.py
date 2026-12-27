@@ -81,6 +81,17 @@ _TURN_LEASE_RECOVERY_ADVICE = (
     "(RemoteEpicClient.release / host_admission.release_turn; see docs/runbooks/session-supervisor.md; "
     "never unfenced session_supervisor release --force)."
 )
+# Every task-record field a report reads after loading, here or in the helpers it calls. ``auto_finalize`` and
+# ``review`` are kept in part (kept_fields). A field missing here reads as absent, so add each new one.
+RECORD_FIELDS = (
+    "task_id", "run_nonce", "status", "mode", "initiator", "pr",
+    "started_at", "finished_at", "duration_s",
+    "repository", "repository_id", "repo",
+    "worktree_branch", "worktree_path", "worktree_disposition", "review_branch",
+    "worktree_base_sha", "final_branch_head_commit", "commits_ahead",
+    "turn_lease",  # dispatcher.host_admission.TURN_LEASE_KEY
+    "scope_runtime_max_s", "scope_stop_timeout_s", "hard_timeout",
+)
 # A persistent scan error stays in the journal without a line on every keeper minute.
 _SUMMARY = timedelta(hours=1)
 _CHECKPOINT_KEYS = frozenset({"report", "route", "github_backoff_until"})
@@ -180,6 +191,20 @@ def owner(record: dict[str, Any], lanes: dict[str, str]) -> str:
     return lanes.get(initiator, "claude-cto") if isinstance(initiator, str) else "claude-cto"
 
 
+def kept_fields(record: dict[str, Any]) -> dict[str, Any]:
+    """The part of a task record a report reads, so a scan never holds whole records.
+
+    A record is about 17 KB of JSON and a scan keeps thousands of them until it ends. Whole, they outgrow the
+    memory limit of the service, which then spends its run on swapping (#3198).
+    """
+    kept = {key: record[key] for key in RECORD_FIELDS if key in record}
+    if isinstance(finalize := record.get("auto_finalize"), dict):
+        kept["auto_finalize"] = {"commit_sha": finalize.get("commit_sha")}
+    if record.get("review"):
+        kept["review"] = True
+    return kept
+
+
 def abandoned(record: dict[str, Any]) -> bool:
     receipt = record.get("worktree_abandon")
     return record.get("status") == "terminal_abandon" or (
@@ -243,7 +268,7 @@ def load_records(
         age = stale._record_age_days(record, stat.st_mtime_ns, now)
         # Keep live claims of any age; they still suppress duplicate repair work.
         if not abandoned(record) and (status not in TERMINAL or 0 <= age < MAX_AGE_DAYS):
-            records.append(stale.Candidate(path, stat.st_mtime_ns, record, age))
+            records.append(stale.Candidate(path, stat.st_mtime_ns, kept_fields(record), age))
     return records, errors
 
 

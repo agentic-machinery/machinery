@@ -261,7 +261,7 @@ def test_admission_scan_leaves_a_dead_record_the_writer_refuses_and_reports_only
     assert decision.to_record()["swept_crashed"] == ["worker-dead"]
     assert "; 1 record(s) marked crashed: worker-dead;" in decision.summary()
     assert "; 2 record(s) dead pid, not counted: " in decision.summary()
-    assert cli.main(["list"]) == 0  # list heals every record before it filters
+    assert cli.main(["list", "--full"]) == 0  # list heals every record before it filters
     listed = capsys.readouterr()
     rows = {row["task_id"]: row for row in json.loads(listed.out, parse_constant=pytest.fail)}  # strict JSON
     assert {task_id: row["status"] for task_id, row in rows.items()} == {

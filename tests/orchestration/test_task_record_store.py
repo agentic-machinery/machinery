@@ -771,7 +771,8 @@ def test_dispatch_list_streams_one_record_at_a_time_and_heals_active_status_quer
     or status-filtered list misses active-to-crashed healing or non-finite sanitization."""
     import weakref
 
-    from lu_machinery.dispatcher import cli, store as dispatch_store
+    from lu_machinery.dispatcher import cli
+    from lu_machinery.dispatcher import store as dispatch_store
 
     tasks = tmp_path / "tasks"
     tasks.mkdir()
@@ -805,7 +806,7 @@ def test_dispatch_list_streams_one_record_at_a_time_and_heals_active_status_quer
     os.utime(nan_path, old_ts)
 
     # Status query for crashed must still observe and heal an expired spawning record.
-    assert cli.main(["list", "--status", "crashed"]) == 0
+    assert cli.main(["list", "--full", "--status", "crashed"]) == 0
     crashed_out = capsys.readouterr().out
     crashed_rows = json.loads(crashed_out)
     assert [r["task_id"] for r in crashed_rows] == ["expired-spawn"]
@@ -813,7 +814,7 @@ def test_dispatch_list_streams_one_record_at_a_time_and_heals_active_status_quer
     assert crashed_out == json.dumps(crashed_rows, indent=2) + "\n"
 
     # Empty status query outputs exact "[]\n".
-    assert cli.main(["list", "--status", "timeout"]) == 0
+    assert cli.main(["list", "--full", "--status", "timeout"]) == 0
     assert capsys.readouterr().out == "[]\n"
 
     # Full list streams without retaining all parsed or observed records simultaneously and sanitizes NaN.
@@ -830,7 +831,7 @@ def test_dispatch_list_streams_one_record_at_a_time_and_heals_active_status_quer
         return observed
 
     monkeypatch.setattr(cli, "_observe_listed", tracking_observe)
-    assert cli.main(["list"]) == 0
+    assert cli.main(["list", "--full"]) == 0
     captured = capsys.readouterr()
     all_rows = json.loads(captured.out, parse_constant=pytest.fail)
     assert len(all_rows) == 15

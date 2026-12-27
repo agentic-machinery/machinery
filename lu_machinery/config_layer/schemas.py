@@ -2162,9 +2162,18 @@ def _validate_path_grants(data: Any, file_path: Path) -> None:
                 _fail(file_path, f"{prefix}.suffix", "expected .md, .py, .test.ts or .test.tsx")
 
 
+def _validate_branch_sweep(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "salvage_after_days"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "branch-sweep.v1":
+        _fail(file_path, "schema_version", "expected branch-sweep.v1")
+    _require_int(root["salvage_after_days"], file_path, "salvage_after_days", min_val=1)
+
+
 def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    keys = frozenset({"schema_version", "compression"})
+    keys = frozenset({"schema_version", "compression", "task_storage"})
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     if root["schema_version"] != "task-log-retention.v1":
         _fail(file_path, "schema_version", "expected task-log-retention.v1")
@@ -2173,6 +2182,9 @@ def _validate_task_log_retention(data: Any, file_path: Path) -> None:
     _check_keys(compression, file_path, "compression", required=comp_keys, allowed=comp_keys)
     _require_number(compression["min_age_days"], file_path, "compression.min_age_days", min_val=1)
     _require_int(compression["min_bytes"], file_path, "compression.min_bytes", min_val=0)
+    task_storage = _require_dict(root["task_storage"], file_path, "task_storage")
+    _check_keys(task_storage, file_path, "task_storage", required=frozenset({"limit_bytes"}), allowed=frozenset({"limit_bytes"}))
+    _require_int(task_storage["limit_bytes"], file_path, "task_storage.limit_bytes", min_val=1)
 
 
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
@@ -2184,6 +2196,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "agent_runtime_failover.yaml": _validate_agent_runtime_failover,
     "area_assignments.yaml": _validate_area_assignments,
     "backup-allowlist.json": _validate_backup_allowlist,
+    "branch_sweep.yaml": _validate_branch_sweep,
     "brief_clauses.yaml": _validate_brief_clauses,
     "code_owners.yaml": _validate_code_owners,
     "context_profiles.yaml": _validate_context_profiles,
@@ -2325,6 +2338,8 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
         for index, row in enumerate(merged["pins"]):
             if row.get("cli_health") != original_pins[row["name"]].get("cli_health"):
                 _fail(path, f"pins[{index}].cli_health", "CLI commands are pinned to the installed package")
+    elif name == "branch_sweep.yaml" and merged["salvage_after_days"] < base["salvage_after_days"]:
+        _fail(path, "salvage_after_days", "cannot shorten packaged salvage retention")
     elif name == "task_log_retention.yaml":
         base_age = base["compression"]["min_age_days"]
         if merged["compression"]["min_age_days"] < base_age:
@@ -2333,6 +2348,9 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
                 "compression.min_age_days",
                 f"runtime override cannot lower compression age floor below packaged {base_age}",
             )
+        base_limit = base["task_storage"]["limit_bytes"]
+        if merged["task_storage"]["limit_bytes"] > base_limit:
+            _fail(path, "task_storage.limit_bytes", f"runtime override cannot raise storage limit above packaged {base_limit}")
     elif name == "signals.yaml":
         base_signals = {
             row["id"]: row

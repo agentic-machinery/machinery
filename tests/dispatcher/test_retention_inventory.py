@@ -615,4 +615,58 @@ def salvage_product_linter(sandbox):
     run_git(sandbox.repo, "commit", "-m", "product linter fixture")
     run_git(sandbox.repo, "push", "origin", "main")
 
+
+def test_live_task_storage_deduplicates_shared_storage_and_exposes_incomplete(tmp_path, monkeypatch):
+    """Defect class (#3198 AC-03): live task storage double-counts shared hardlinks, blows recursion on deep trees, skips boundary scratch, mutates live permissions, or hides incomplete measurements."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
+    from lu_machinery.dispatcher import environment, scratch
+
+    monkeypatch.delenv(CONFIG_DIR_ENV, raising=False)
+    assert scratch.storage_limit_bytes() == 2 * 1024**3
+    (bad_cfg := tmp_path / "bad_cfg").mkdir(mode=0o700)
+    for body, key in (("task_storage: {limit_bytes: 0}\n", "task_storage.limit_bytes"), ("task_storage: {limit_bytes: true}\n", "task_storage.limit_bytes"), ("task_storage: {limit_bytes: 4294967296}\n", "task_storage.limit_bytes"), ("task_storage: {limit_bytes: 1024, extra: 1}\n", "task_storage.extra")):
+        (bad_cfg / "task_log_retention.yaml").write_text(body)
+        with pytest.raises(ConfigOverrideError) as exc:
+            load_config("task_log_retention.yaml", override_dir=bad_cfg)
+        assert exc.value.key_path == key
+    base, tasks, outside, sroot = tmp_path / "scratch", tmp_path / "tasks", tmp_path / "outside", tmp_path / "sroot"
+    for d in (base, tasks / "logs", tasks / "live1.artifacts", outside, sroot / "write-boundary-ro1" / "tmp"):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(sroot))
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    rec = {"schema_version": 2, "task_id": "live1", "run_nonce": "a" * 32, "status": "running", "mode": "workspace-write", "task_scratch": scratch.create("live1"), "log_paths": {"stdout": str(tasks / "logs" / "live1.stdout.log")}}
+    for fn, obj in (("live1.json", rec), ("ro1.json", {"schema_version": 2, "task_id": "ro1", "run_nonce": "d" * 32, "status": "running", "mode": "read-only", "agent": "claude"}), ("done1.json", {**rec, "task_id": "done1", "status": "done"})):
+        (tasks / fn).write_text(json.dumps(obj))
+    (tasks / "broken.json").write_text("{")
+    sdir, adir = base / "live1", tasks / "live1.artifacts"
+    for p, data in ((sdir / "own.bin", b"s" * 24576), (outside / "cache.bin", b"c" * 32768), (tasks / "logs" / "live1.stdout.log", b"l" * 16384), (sroot / "write-boundary-ro1" / "tmp" / "blob.bin", b"r" * 40960)):
+        p.write_bytes(data)
+    os.link(sdir / "own.bin", adir / "hardlink-copy.bin")
+    os.link(outside / "cache.bin", sdir / "shared-cache.bin")
+    (sdir / "ext-link").symlink_to(outside / "cache.bin")
+    (locked := sdir / "locked").mkdir()
+    (locked / "hidden.bin").write_bytes(b"h" * 8192)
+    locked.chmod(0o000)
+    try:
+        report = scratch.measure_running_tasks(tasks_root=tasks, limit_bytes=32768)
+        assert os.stat(locked).st_mode & 0o777 == 0o000
+    finally:
+        locked.chmod(0o700)
+    by_id = {r["task_id"]: r for r in report["tasks"]}
+    row, (own_b, log_b, cache_b) = by_id["live1"], (p.stat().st_blocks * 512 for p in (sdir / "own.bin", tasks / "logs" / "live1.stdout.log", outside / "cache.bin"))
+    assert not report["complete"] and "unreadable_task_record:broken.json" in report["errors"] and set(by_id) == {"live1", "ro1"}
+    assert row["over_limit"] and not row["complete"] and "scratch:unreadable" in row["incomplete"] and row["shared_bytes"] == cache_b and row["logs_bytes"] == log_b and row["artifacts_bytes"] < own_b <= row["scratch_bytes"] and row["total_bytes"] < own_b * 2 + log_b + cache_b and by_id["ro1"]["over_limit"] and by_id["ro1"]["scratch_bytes"] >= 40960 and by_id["ro1"]["complete"]
+    deep = sdir
+    try:
+        for _ in range(1100):
+            (deep := deep / "d").mkdir()
+        assert {r["task_id"]: r for r in scratch.measure_running_tasks(tasks_root=tasks, limit_bytes=32768)["tasks"]}["live1"]["over_limit"]
+    finally:
+        while deep != sdir:
+            deep.rmdir()
+            deep = deep.parent
+    monkeypatch.setattr(scratch.task_scratch, "mount_points", lambda: None)
+    assert "scratch:mount_info_unavailable" in {r["task_id"]: r for r in scratch.measure_running_tasks(tasks_root=tasks, limit_bytes=32768)["tasks"]}["live1"]["incomplete"]
+
 pytestmark = [pytest.mark.usefixtures('configured_roots')]
