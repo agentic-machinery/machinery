@@ -278,7 +278,7 @@ def parse_settings(raw: object) -> Settings:
             cat_name = _name(cat["name"], "category name")
             if cat_name == UNCLASSIFIED or any(c.name == cat_name for c in categories):
                 raise SettingsError("category names must be unique and not 'unclassified'")
-            if not isinstance(cat["paths"], list) or not cat["paths"]:
+            if not isinstance(cat["paths"], list) or (not cat["paths"] and cat_name != "worker_scratch"):
                 raise SettingsError("category paths must be a non-empty list")
             paths = tuple(_absolute(p, "category path") for p in cat["paths"])
             for path in paths:
@@ -608,7 +608,14 @@ def _resolve_roots(
 
     for index, category in enumerate(fs.categories):
         cat_state_roots = dict(category.state_roots)
-        for configured in category.paths:
+        paths = category.paths
+        if category.name == "worker_scratch":
+            from lu_machinery.hygiene.tmp_sweep import agy_brains, agy_scratch_paths
+            try:
+                paths += tuple(str(p) for brain in agy_brains() if _inside(str(brain), fs.path) for p in agy_scratch_paths(brain))
+            except (OSError, ValueError):
+                categories[index].unreadable_paths += 1
+        for configured in paths:
             *parents, name = _components(os.path.relpath(configured, fs.path))  # settings keep it below
             try:
                 parent_fd = _open_dir(parents, root_fd)
@@ -814,6 +821,7 @@ def _category_summary(c: CategoryResult, used: int | None, now: float) -> dict[s
     figures = c.complete
     return {
         "category": c.name,
+        **({"program": "lu_machinery.hygiene.tmp_sweep"} if c.name == "worker_scratch" else {}),
         "bytes": round(c.bytes) if figures else None,
         "share": round(c.bytes / used, 4) if figures and used else None,
         "items": c.items if figures else None,

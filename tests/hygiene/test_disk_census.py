@@ -636,3 +636,18 @@ def test_settings_refuse_invalid_state_root_mappings_and_allow_inner_state_root(
         assert cats["outer_cat"].unreadable_dirs == 0
     finally:
         (fs / "outer" / "inner").chmod(0o700)
+
+
+def test_worker_scratch_does_not_charge_transcripts(tmp_path, monkeypatch):
+    from lu_machinery.hygiene import tmp_sweep
+    brain = tmp_path / "brain"
+    work = brain / "session" / "scratch"
+    _write(work / "copy", 8192)
+    _write(work.parent / "transcript", 4096)
+    monkeypatch.setattr(tmp_sweep, "agy_brains", lambda: [brain])
+    settings = disk_census.parse_settings({"schema": disk_census.SETTINGS_SCHEMA, "server": "host-teacher",
+        "prom_out": str(tmp_path / "out.prom"), "filesystems": [{"name": "root", "path": str(tmp_path),
+        "categories": [{"name": "worker_scratch", "paths": [], "retention_days": 1}]}]})
+    [result] = disk_census.run_census(settings, statvfs=_statvfs(_allocated(tmp_path)))
+    row = disk_census._category_summary(_by_name(result)["worker_scratch"], None, 0)
+    assert row["bytes"] == _allocated(work) and row["program"] == "lu_machinery.hygiene.tmp_sweep"

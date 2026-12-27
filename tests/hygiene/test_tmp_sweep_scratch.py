@@ -892,3 +892,65 @@ def test_git_recovery_guards_and_14d_cto_saved_scratch_retention(scratch, tmp_pa
         (d / fn).write_text(body)
     early, later = [sweep.expire_recovery_dir(recovery, now=time.time() + days * DAY, retention_s=sweep.RECOVERY_RETENTION_S, tasks=inv, references=[], process_complete=True, repo_root=tmp_path, apply=True) for days in (9, 16)]
     assert any(r["reason"] == "purge_recovery_incomplete" for r in scratch.run(apply=True, recovery_dir=recovery)["rows"]) and (early["expired_entries"], later["expired_entries"], legacy_cto.exists(), legacy_bad.is_dir(), later["by_reason"]["recovery_unverified_content"]) == (0, 1, False, True, 1) and early["by_reason"]["recovery_within_window"] >= 1
+
+
+@pytest.mark.parametrize("guard", ["active", "resume", "worktree", "link", "holder", "unknown", "save"])
+def test_agy_scratch_protects_session_and_saves_unique_files(scratch, tmp_path, monkeypatch, guard):
+    """A session must never lose a working copy on resume or an ignored or loose download on purge."""
+    home, second = tmp_path / "home", tmp_path / "home" / "other"
+    second.mkdir(mode=0o700, parents=True)
+    bindings = tmp_path / "accounts"
+    bindings.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(second)}}}))
+    bindings.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", str(bindings))
+    sid = "abcd1234-1234-1234-1234-123456789012"
+    for base in (home, second):
+        app = base / ".gemini" / "antigravity-cli"
+        folder = app / "brain" / sid / "scratch"
+        folder.mkdir(parents=True)
+        (folder / "lesson.png").write_bytes(b"unique")
+        (folder.parent / "notes").write_text("keep")
+        (app / "conversations").mkdir()
+        conversation = app / "conversations" / (sid + ".pb")
+        conversation.touch()
+    if guard == "link":
+        folder.rename(tmp_path / "target")
+        folder.symlink_to(tmp_path / "target")
+    if guard == "worktree":
+        monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {folder / "checkout"})
+    if guard == "holder":
+        monkeypatch.setattr(sweep, "process_snapshot", lambda: ([(52, conversation)], True))
+    if guard == "active":
+        (scratch.tasks / "job.json").write_text(json.dumps({"task_id": "job", "agent": "agy", "status": "running"}))
+        (scratch.tasks / "job.log").write_text("conversation=" + sid)
+    if guard == "unknown":
+        os.utime(conversation, (scratch.now - 18 * 3600,) * 2)
+    if guard == "resume":
+        original = sweep.move_entry
+
+        def resume(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == folder:
+                os.utime(conversation, (scratch.now,) * 2)
+            return result
+        monkeypatch.setattr(sweep, "move_entry", resume)
+    if guard == "save":
+        _mkrepo(folder / "repo", ".gitignore", "*.txt\n")
+        (folder / "repo" / "source.txt").write_text("unique source")
+    options = dict(agy=True, recovery_dir=tmp_path / "saved")
+    dry = scratch.run(**options)["agy_scratch"]
+    assert folder.exists() and dry["count"] == (0 if guard == "active" else 2 if guard in {"save", "resume"} else 1)
+    report = scratch.run(**options, apply=True)
+    assert report["errors"] == 0 and conversation.exists() and (folder.parent / "notes").exists()
+    if guard != "save":
+        assert folder.is_symlink() == (guard == "link") and (folder / "lesson.png").read_bytes() == b"unique"
+        return
+    assert dry["count"] == 2 and dry["gb"] > 0 and not folder.exists()
+    monkeypatch.setattr(sweep.time, "time", lambda: scratch.now + 3600)
+    assert scratch.run(**options, apply=True)["agy_scratch"]["purged"] == 2
+    contents = {}
+    for archive in options["recovery_dir"].rglob("*.tgz"):
+        with tarfile.open(archive) as tar:
+            contents.update({m.name: tar.extractfile(m).read() for m in tar if m.isfile()})
+    assert contents["lesson.png"] == b"unique" and contents["source.txt"] == b"unique source"
