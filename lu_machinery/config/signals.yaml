@@ -730,8 +730,14 @@ signals:
       - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}
       - {kind: ui_predicate, ref: "index.html:renderBriefDelivered"}
       - {kind: ui_predicate, ref: "index.html:renderRepoStatus"}
-      - {kind: ui_predicate, ref: "index.html:coordinatorRowCells"}
-      - {kind: ui_predicate, ref: "index.html:renderCoordinators"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefOwners"}
+      - {kind: ui_predicate, ref: "fleet.html:ownerStateOf"}
+      - {kind: ui_predicate, ref: "fleet.html:ownerLandedCell"}
+      - {kind: ui_predicate, ref: "fleet.html:ownerNeedsCell"}
+      - {kind: ui_predicate, ref: "fleet.html:ownerWorkersCell"}
+      - {kind: ui_predicate, ref: "fleet.html:ownerRowCells"}
+      - {kind: ui_predicate, ref: "fleet.html:renderOwners"}
+      - {kind: ui_predicate, ref: "fleet.html:renderOwnerLedger"}
       - {kind: ui_predicate, ref: "model-stats.html:writeRow"}
       - {kind: ui_predicate, ref: "model-stats.html:reviewRow"}
       - {kind: ui_predicate, ref: "model-stats.html:neverStarted"}

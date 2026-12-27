@@ -1172,12 +1172,12 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Daily Monitor brief: needs your answer, the agents working now, the tasks that finished and failed, blocked work, limits running out, 24h delivered work, and one-line "
-        "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
+        "Daily Monitor brief: needs your answer, the agents working now, the tasks that finished and failed, blocked work, limits running out, 24h delivered work, one-line "
+        "machinery trouble and one-line area-owner counts linking to /fleet#owners above folded Alerts, Disk, Tools and Repository main CI / live workers detail "
         "tables.",
         "GET /api/monitor/brief/v1, /api/state/pace/v1 and /api/ai-accounts/v1 for the account table, "
         "and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
-        "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, "
+        "on-demand folded detail reads from GET /api/ops/v1/alerts, "
         "/api/ops/v1/disk and /api/ops/v1/tool-readiness when opened or reporting a problem.",
         "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
         "readings stale without reload while preserving focus, selection, scroll and opened disclosures.",
@@ -1241,13 +1241,16 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "fleet.html",
         "/fleet",
-        "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
+        "Fleet: area owners first (plain area names, current owner and model, time window, state, Needs attention banner, "
+        "live workers, landed today, needs, next, folded resting areas, and on-demand per-area ownership ledger), then "
+        "agents at work (plain-English role, project, model, account, running time, optional open-PR title "
         "and status, and server reporting distinguishing fresh, stale, and missing Infra reports), then "
         "recently finished dispatches, owner-computer reports, external coordinators and the cloud sessions our tools started; "
         "folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",
-        "GET /api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
+        "GET /api/session-streams/v1/coordinators (and on-demand /api/session-streams/v1/coordinators/{id} for the area ledger), "
+        "/api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
         "/api/fleet/seats?view=own-computers, optional /api/git/pull-requests, "
         "and on-demand /api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
         "HTTP reads every 30 seconds for live panels. Load and polling make zero transcript requests. "

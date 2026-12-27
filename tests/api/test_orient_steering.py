@@ -1112,10 +1112,14 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     ]
     # Sentence-boundary cut: ends cleanly at "default." without "The…".
     assert items[0]["detail"] == "not running"
+    assert items[0]["url"] == "/fleet#owners"
     assert items[1]["detail"] == "Step-four #2796 AC-02 asks for a configured 4,000-character default."
     assert items[6]["detail"] == "late report (overdue)"
     assert items[7]["count"] == 2
     assert brief["blocked"]["total"] == 9  # 7 individual + 2 collapsed dep PRs
+    assert brief["blocked"]["sources"]["coordinators"]["owners"] == {
+        "working": 1, "waiting": 0, "attention": 2, "unowned": 0, "resting": 0, "unknown": 1, "total": 4,
+    }
     # Telemetry without work_health must stay unknown rather than inventing a second count.
     assert brief["machinery"]["failures"]["state"] == "unknown"
     assert brief["machinery"]["failures"]["failed_work"] is None

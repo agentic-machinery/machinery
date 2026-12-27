@@ -565,7 +565,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         return found
 
     live = live_regions(index_page)
-    for panel in ("brief-running", "brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk", "tools"):
+    for panel in ("brief-running", "brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "disk", "tools"):
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
@@ -574,7 +574,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     }
     assert "Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now." in subs_page
     live = live_regions((dashboards / "fleet.html").read_text())
-    for panel in ("workers", "recent", "outside", "decisions", "comms", "seats"):
+    for panel in ("owners", "workers", "recent", "outside", "decisions", "comms", "seats"):
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "comms.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
@@ -1434,35 +1434,14 @@ const partialEmpty = renderBriefBlocked({
 assert.match(partialEmpty, /No blocked work in readable sources\./);
 assert.doesNotMatch(partialEmpty, /Nothing blocked\./);
 
-// Folded Coordinators shows those that run, need attention or cannot be read; the ended ones and their last work stay folded.
-const realNow = Date.now, frozenNow = realNow();
-Date.now = () => frozenNow;
-const coordHtml = renderCoordinators({
-  registry_available: true, reporting_policy_available: true,
-  coordinators: [
-    {name: 'Machinery', coordinator: 'codex', model: 'gpt-6.2-sol', state: 'missing', attention: true, report_state: 'ok'},
-    {name: 'Atlas', coordinator: 'claude', state: 'running', roster_state: 'assigned', attention: false, report_state: 'none', task: 'Reads the plan'},
-    {name: 'Corpus', state: 'unknown', roster_state: 'unreadable', attention: false},
-    {name: 'Core', coordinator: 'claude', state: 'missing', roster_state: 'ended', attention: false, report_state: 'reported',
-     last_report_at: new Date(Date.now() - 7200e3).toISOString(), task: 'Old <work>', blocker: 'Old blocker'},
-    {name: 'Devops', state: 'missing', roster_state: 'resting', attention: false, report_state: 'none'},
-  ],
+// Brief replaces the folded Coordinators table with one summary line linked to /fleet#owners.
+const ownersLine = renderBriefOwners({
+  state: 'fresh', age_s: 5, bound_s: 300,
+  owners: {working: 2, waiting: 1, attention: 1, unowned: 1, resting: 1, unknown: 0, total: 6},
 });
-const [coordVisible, coordHidden] = coordHtml.split('<details class="brief-subfold"');
-assert.match(coordVisible, /Machinery[\s\S]*Atlas[\s\S]*Reads the plan[\s\S]*Corpus[\s\S]*Unknown/);
-assert.doesNotMatch(coordVisible, /Core|Devops|Old/);
-assert.match(coordHidden, /2 not running: last work/);
-assert.match(coordHidden, /Core[\s\S]*Ended[\s\S]*2h 0m ago[\s\S]*Old &lt;work&gt;[\s\S]*Devops[\s\S]*No run recorded/);
-assert.doesNotMatch(coordHidden, /Old blocker|Missing/);
-// The turn ended but another source could not be read: the row stays in the list, and its old work is not told as current.
-const endedUnread = renderCoordinators({registry_available: true, reporting_policy_available: true, coordinators: [
-  {name: 'Core', state: 'finished', roster_state: 'unreadable', attention: false, task: 'Old work', blocker: 'Old blocker'},
-  {name: 'Atlas', state: 'missing', roster_state: 'unreadable', attention: false, task: 'Failed work', blocker: 'Old blocker'},
-  {name: 'Corpus', state: 'missing', roster_state: 'ended', attention: true, task: 'Lost work', blocker: 'Its blocker'}]});
-assert.match(endedUnread, /None\. Last work: Old work[\s\S]*None\. Last work: Failed work/);
-assert.match(endedUnread, /<br>Lost work<br>Blocker: Its blocker/);
-assert.doesNotMatch(endedUnread, /Old blocker/);
-Date.now = realNow;
+assert.match(ownersLine, /<strong>3<\/strong> working.*1<\/strong> needs attention.*1<\/strong> without owner.*1 resting/);
+assert.match(ownersLine, /href="\/fleet#owners"/);
+assert.match(renderBriefOwners({state: 'unknown', reason: 'unavailable'}), /unknown.*unavailable/);
 """)
 
 

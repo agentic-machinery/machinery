@@ -204,8 +204,8 @@ def test_snapshot_freshness_decides_the_shown_live_count() -> None:
 def test_fleet_leads_with_workers_folds_quiet_sections_and_excludes_missing_reporters() -> None:
     """Defect class: Fleet buries active workers below empty tables or counts a missing reporter as zero."""
     html_text = (machinery_path("api/dashboards/fleet.html")).read_text(encoding="utf-8")
-    order = [html_text.index(f'id="{sid}"') for sid in ("fleet", "finished", "decisions", "comms", "seats")]
-    assert order == sorted(order), "Fleet must open with workers, then finished, then decisions/comms/seats"
+    order = [html_text.index(f'id="{sid}"') for sid in ("owners", "fleet", "finished", "decisions", "comms", "seats")]
+    assert order == sorted(order), "Fleet must open with owners, then workers, finished, decisions/comms/seats"
 
     out = subprocess.run(
         ["node", "-e", """
@@ -674,3 +674,86 @@ process.stdout.write(JSON.stringify({count: allRendered[0].length, urls: allRend
         css_text,
         re.DOTALL,
     ), "machinery.css must preserve compact static mobile header rule at <=640px"
+
+
+def test_fleet_owners_panel_attention_unowned_resting_and_ledger() -> None:
+    """Defect class (#3853): Fleet buries owners, hides silent/ended-without-successor attention rows, exposes resting areas unfolded, drops unowned areas, or injects HTML in owner/ledger text."""
+    out = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("fleet.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
+const api = new Function("Machinery", script + "\\nreturn {renderOwners, renderOwnerLedger, renderChips};")(machinery);
+const payload = {
+  registry_available: true, reporting_policy_available: true,
+  coordinators: [
+    {
+      id: "epic:7994", name: "A1 lessons", answers_for: "Build A1", owner_state: "works", state: "running",
+      roster_state: "assigned", owner_label: "claude", coordinator: "claude", model: "claude-opus-5-6",
+      since_at: "2026-12-27T08:00:00Z", until_at: "2026-12-27T18:00:00Z",
+      workers: [{agent: "agy", model: "gemini-4-neon-high", state: "running"}],
+      results_24h: {status: "ok", merged_prs_count: 3, merged_prs: [{name: "PR #9", url: "https://github.com/o/r/pull/9"}]},
+      landed: "3 today", need: "Check <img src=x> gate", next: "turn-a1-lead2",
+      goal: {title: "Build A1", ticket: "o/r#7994", url: "https://github.com/o/r/issues/7994"},
+    },
+    {
+      id: "area:routing", name: "Model routing", answers_for: "Models and servers", owner_state: "waits",
+      state: "running", roster_state: "assigned", owner_label: "CTO", coordinator: "claude", model: "claude-opus-5-6",
+      workers: [{agent: "codex", state: "running"}], results_24h: {status: "ok", merged_prs_count: 0, merged_prs: []},
+      goal: {title: "Models", ticket: "o/r#3584", url: "javascript:alert(1)"},
+    },
+    {
+      id: "epic:5703", name: "Disk hygiene", owner_state: "silent", state: "running",
+      roster_state: "assigned", owner_label: "codex", attention: true, attention_reason: "report_overdue",
+      report_state: "overdue", need: "Need disk approval",
+    },
+    {
+      id: "epic:11254", name: "Machinery", owner_state: "ended_without_successor", state: "missing",
+      roster_state: "ended", attention: true, attention_reason: "ended_without_successor",
+      ended_at: "2026-12-27T09:00:00Z",
+    },
+    {
+      id: "epic:4431", name: "History and lives", owner_state: "unowned", state: "missing",
+      roster_state: "unowned", attention: false,
+    },
+    {
+      id: "epic:2836", name: "Folk stories", owner_state: "resting", state: "missing",
+      roster_state: "resting", resting: true, attention: false,
+    },
+  ],
+};
+const ownersHtml = api.renderOwners(payload);
+const unavailHtml = api.renderOwners({registry_available: false, coordinators: []});
+const chipsHtml = api.renderChips({owners: payload});
+const ledgerHtml = api.renderOwnerLedger({
+  coordinator: {id: "epic:7994", name: "A1 lessons", answers_for: "Build A1"},
+  ledger: {
+    entries: [{
+      owner: "claude", model: "claude-opus-5-6", state: "done",
+      started_at: "2026-12-26T08:00:00Z", ended_at: "2026-12-26T18:00:00Z",
+      handover: "Handed to <script>bad</script> lead1",
+      landed: [{name: "PR #9", url: "https://github.com/o/r/pull/9"}],
+      open_points: ["PR #12 dirty"],
+    }],
+    open_points: [{kind: "owner_wait", summary: "Waiting on gate"}],
+    sources: {sessions: "ok", tasks: "ok", reports: "ok", waits: "ok"},
+  },
+});
+process.stdout.write(JSON.stringify({ownersHtml, unavailHtml, chipsHtml, ledgerHtml}));
+"""],
+        cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    data = json.loads(out)
+    visible, _, resting = data["ownersHtml"].partition("<details")
+    assert "Needs attention" in visible and "Disk hygiene" in visible and "Machinery" in visible
+    assert "Silent" in visible and "Ended without a successor" in visible
+    assert "A1 lessons" in visible and "turn-a1-lead2" in visible and "3 today" in visible
+    assert "No owner" in visible and "History and lives" in visible
+    assert "Folk stories" not in visible and "Folk stories" in resting and "1 resting area" in resting
+    assert "&lt;img src=x&gt;" in visible and "<img" not in visible and "javascript:" not in visible
+    assert "unavailable" in data["unavailHtml"].lower()
+    assert "owners need attention" in data["chipsHtml"] and ">2<" in data["chipsHtml"]
+    assert "claude-opus-5-6" in data["ledgerHtml"] and "&lt;script&gt;bad&lt;/script&gt;" in data["ledgerHtml"]
+    assert "<script>" not in data["ledgerHtml"] and "javascript:" not in data["ledgerHtml"]
+    assert "PR #9" in data["ledgerHtml"] and "PR #12 dirty" in data["ledgerHtml"] and "Waiting on gate" in data["ledgerHtml"]

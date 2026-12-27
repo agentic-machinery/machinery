@@ -658,24 +658,41 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
             "reporting_policy_unavailable" if data.get("reporting_policy_available") is not True else "coordinators_unavailable")
         return _brief_src("coordinators", None, bound, now, reason=reason), [], True
     meta, items = _brief_src("coordinators", None, bound, now, age_s=age), []
+    counts = {"working": 0, "waiting": 0, "attention": 0, "unowned": 0, "resting": 0, "unknown": 0, "total": 0}
     for row in data.get("coordinators") or []:
         if not isinstance(row, Mapping):
             continue
+        counts["total"] += 1
+        os_val = row.get("owner_state")
+        if row.get("attention") is True:
+            counts["attention"] += 1
+        elif os_val == "works" or (os_val is None and row.get("state") == "running"):
+            counts["working"] += 1
+        elif os_val == "waits" or (os_val is None and row.get("state") == "waiting"):
+            counts["waiting"] += 1
+        elif os_val == "unowned":
+            counts["unowned"] += 1
+        elif row.get("resting") is True or os_val == "resting":
+            counts["resting"] += 1
+        else:
+            counts["unknown"] += 1
         name, blocker = _clean_text(row.get("name"), readers, max_len=64) or "Coordinator", _clean_text(row.get("blocker"), readers, max_len=90)
         # What a coordinator reported before it ended blocks nobody any more.
         has_blocker = bool(row.get("roster_state") == "assigned" and blocker and blocker.lower() != "none reported" and blocker not in wait_whats)
         is_missing = row.get("state") == "missing"
         is_overdue = row.get("report_state") == "overdue"
+        is_ended_no_succ = row.get("attention_reason") == "ended_without_successor"
         if row.get("attention") is not True and not has_blocker:
             continue
-        late_only = not is_missing and not has_blocker and is_overdue
-        details = [*([ "not running"] if is_missing else []),
+        late_only = not is_missing and not is_ended_no_succ and not has_blocker and is_overdue
+        details = [*([ "ended without a successor"] if is_ended_no_succ else ["not running"] if is_missing else []),
                    *(["late report (overdue)" if late_only else "report overdue"] if is_overdue else []),
                    *([blocker] if has_blocker and blocker else [])]
-        who = "CTO / launcher" if is_missing else (f"{name} coordinator" if name != "CTO" else "CTO")
+        who = "CTO / launcher" if (is_missing or is_ended_no_succ) else (f"{name} coordinator" if name != "CTO" else "CTO")
         items.append({"_tier": 5 if late_only else 1, "kind": "coordinator", "source": "coordinators", "title": name, "who": who,
-                      "detail": " · ".join(details) or "needs attention", "url": "/machinery#coordinators",
+                      "detail": " · ".join(details) or "needs attention", "url": "/fleet#owners",
                       "project_name": None, "since": _stamp(row.get("last_report_at"))})
+    meta["owners"] = counts
     return meta, items, bool(items) or meta["state"] != "fresh"
 
 
@@ -1201,7 +1218,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})
     disk = safe("disk", lambda: _brief_disk(ctx, readers, now), {"bound_s": 120, "problem": None, "summary": None, "url": "/machinery#disk"})
     untrusted = [{"label": lbl, "source": src.get("source"), "state": src.get("state"), "reason": src.get("reason"), "url": url}
-                 for lbl, src, url in (("Running agents", running, "#brief-running"), ("Owner waits", needs, "#owner-waits"), ("Coordinators", coord_meta, "/machinery#coordinators"), ("Sign-ins", login_meta, "/subscriptions"),
+                 for lbl, src, url in (("Running agents", running, "#brief-running"), ("Owner waits", needs, "#owner-waits"), ("Owners", coord_meta, "/fleet#owners"), ("Sign-ins", login_meta, "/subscriptions"),
                                        ("Pull requests", pr_meta, "/pull-requests"), ("Planning", plan_meta, "/projects"), ("Limits", limits, "/subscriptions"),
                                        ("Delivered history", _map(delivered.get("sources")).get("milestones_history") or delivered, "/projects"),
                                        ("Journal", _map(delivered.get("sources")).get("journal") or delivered, "/journal"),

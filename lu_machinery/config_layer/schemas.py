@@ -165,7 +165,7 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
             _require_bool(row["resting"], file_path, f"{path}.resting")
         if "owner" in row and _require_str(row["owner"], file_path, f"{path}.owner") not in {"cto", "none"}:
             _fail(file_path, f"{path}.owner", "must be 'cto' or 'none'")
-        _require_int(row.get("silence_minutes", 180), file_path, f"{path}.silence_minutes", min_val=1, max_val=1440)
+        _require_int(row.get("silence_minutes", 60), file_path, f"{path}.silence_minutes", min_val=1, max_val=1440)
 
     required = frozenset({"epic", "name", "milestone"})
     seen: set[int] = set()

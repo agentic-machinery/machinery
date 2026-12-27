@@ -547,7 +547,6 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/ai-accounts/v1",
             "/api/journal",
             "/api/ops/v1/alerts",
-            "/api/session-streams/v1/coordinators",
             "/api/ops/v1/disk",
             "/api/ops/v1/tool-readiness",
         },
@@ -561,6 +560,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         },
         "ai-accounts.html": {"/api/ai-accounts/v1"},
         "fleet.html": {
+            "/api/session-streams/v1/coordinators",
             "/api/fleet/workers/v1",
             "/api/delegate/active",
             "/api/delegate/recent",
@@ -1082,18 +1082,19 @@ void staleReading;
     assert.equal(prFetchCount, 1);
     assert.match(document.getElementById('workers-content').innerHTML, /CI green/);
     fakeNow += 11000;
-    fleetClock.PANELS[0].onTick();
+    const workersPanel = fleetClock.PANELS.find(p => p.id === 'workers');
+    workersPanel.onTick();
     assert.equal(prFetchCount, 1, 'F1: a wall-clock step makes no API request');
     assert.match(document.getElementById('workers-content').innerHTML, /CI green/, 'F1: a wall-clock step does not expire the snapshot');
     monoNow += 11000;
-    fleetClock.PANELS[0].onTick();
+    workersPanel.onTick();
     assert.equal(prFetchCount, 1, 'F1: monotonic expiry makes no API request');
     const tickedFleet = document.getElementById('workers-content').innerHTML;
     assert.doesNotMatch(tickedFleet, /CI green/, 'F1: monotonic elapsed clears CI green once 210s bound passes');
     assert.doesNotMatch(tickedFleet, /queued 1/, 'F1: monotonic elapsed clears queued 1 once 210s bound passes');
     assert.match(tickedFleet, /#42/);
     monoNow -= 20000;
-    fleetClock.PANELS[0].onTick();
+    workersPanel.onTick();
     const rolledFleet = document.getElementById('workers-content').innerHTML;
     assert.doesNotMatch(rolledFleet, /CI green/, 'F1: rolling the monotonic clock back does not freshen an expired snapshot');
     assert.doesNotMatch(rolledFleet, /queued 1/);
@@ -1357,7 +1358,7 @@ assert.match(M.prChips(partial, '/pull-requests', 'fresh', 125).join(''), /cover
 
 
 def test_overview_coordinators_put_attention_first_and_escape_status_text():
-    """Defect class: the Overview hides missing seats, or coordinator text or links inject HTML."""
+    """Defect class (#3853): Brief keeps folded Coordinators instead of a one-line link to /fleet#owners, or Fleet Owners hides missing/silent seats or injects HTML."""
     import subprocess
 
     from lu_machinery.common.repo_root import machinery_path
@@ -1367,34 +1368,50 @@ def test_overview_coordinators_put_attention_first_and_escape_status_text():
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const M = require(process.argv[1]);
-const page = fs.readFileSync(process.argv[2], 'utf8');
-assert.match(page, /id="coordinators-content"/);
-assert.match(page, /coordinators:.*\/api\/session-streams\/v1\/coordinators/);
-const inline = page.split('<script>')[1].split('</script>')[0];
-const functions = inline.slice(0, inline.indexOf('\nconst FOLD_PANELS = {'));
-const render = new Function('Machinery', functions + '\nreturn renderCoordinators;')(M);
-const markup = render({registry_available: true, coordinators: [
-  {name: 'Active stream', state: 'running', task: '<img src=x>', workers: [{agent: 'codex', state: 'running'}],
-   milestone: {name: 'Launch', url: 'https://github.com/example/project/issues/1'}},
-  {name: 'Completed stream', state: 'finished', pull_requests_complete: false,
-   pull_requests: [{name: 'PR #8', url: 'javascript:alert(1)'}]},
-  {name: 'Complete read', pull_requests: [], pull_requests_complete: true},
-  {name: 'Missing stream', state: 'missing', attention: true, report_state: 'none'},
+const indexPage = fs.readFileSync(process.argv[2], 'utf8');
+assert.match(indexPage, /id="brief-owners"/);
+assert.doesNotMatch(indexPage, /id="coordinators-content"/);
+const idxInline = indexPage.split('<script>')[1].split('</script>')[0];
+const idxFns = idxInline.slice(0, idxInline.indexOf('\nconst FOLD_PANELS = {'));
+const renderBriefOwners = new Function('Machinery', idxFns + '\nreturn renderBriefOwners;')(M);
+const oneLine = renderBriefOwners({
+  state: 'fresh', age_s: 5, bound_s: 300,
+  owners: {working: 2, waiting: 1, attention: 1, unowned: 1, resting: 1, unknown: 0, total: 6},
+});
+assert.match(oneLine, /Owners:/);
+assert.match(oneLine, /<strong>3<\/strong> working/);
+assert.match(oneLine, /<strong class="bad">1<\/strong> needs attention/);
+assert.match(oneLine, /<strong class="warn">1<\/strong> without owner/);
+assert.match(oneLine, /href="\/fleet#owners"/);
+assert.match(renderBriefOwners({state: 'unknown', reason: 'unavailable'}), /unknown.*unavailable/);
+
+const fleetPage = fs.readFileSync(process.argv[3], 'utf8');
+assert.match(fleetPage, /id="owners-content"/);
+assert.match(fleetPage, /\/api\/session-streams\/v1\/coordinators/);
+const fleetInline = fleetPage.split('<script src="/machinery.js"></script>')[1].split('<script>')[1].split('</script>')[0];
+const fleetFns = fleetInline.slice(0, fleetInline.indexOf('\nconst runner ='));
+const renderOwners = new Function('Machinery', fleetFns + '\nreturn renderOwners;')(M);
+const markup = renderOwners({registry_available: true, coordinators: [
+  {id: 'epic:1', name: 'Active stream', owner_state: 'works', state: 'running', need: '<img src=x>',
+   workers: [{agent: 'codex', state: 'running'}],
+   goal: {title: 'Launch', ticket: 'example/project#1', url: 'https://github.com/example/project/issues/1'}},
+  {id: 'epic:2', name: 'Resting stream', owner_state: 'resting', resting: true, state: 'missing', roster_state: 'resting',
+   pull_requests_complete: false, pull_requests: [{name: 'PR #8', url: 'javascript:alert(1)'}]},
+  {id: 'epic:3', name: 'Missing stream', owner_state: 'ended_without_successor', state: 'missing',
+   attention: true, attention_reason: 'ended_without_successor', report_state: 'none'},
 ]});
-assert.ok(markup.indexOf('Missing stream') < markup.indexOf('Active stream'));
-assert.match(markup, /class="bad".*Not running/);
-assert.match(markup, /Finished/);
-assert.match(markup, /No report yet/);
-assert.match(markup, /&lt;img src=x&gt;/);
-assert.match(markup, /href="https:\/\/github\.com\/example\/project\/issues\/1"/);
-assert.match(markup, /Open PRs: PR #8 \(some repositories unknown\)/);
-assert.match(markup, /Open PRs: Unknown/);
-assert.match(markup, /Open PRs: None/);
+const [visible, resting] = markup.split('<details');
+assert.ok(visible.indexOf('Missing stream') < visible.indexOf('Active stream'));
+assert.match(visible, /Needs attention/);
+assert.match(visible, /class="owner-state is-ended_without_successor bad".*Ended without a successor/);
+assert.match(visible, /&lt;img src=x&gt;/);
+assert.match(visible, /href="https:\/\/github\.com\/example\/project\/issues\/1"/);
+assert.match(resting, /Resting stream/);
 assert.doesNotMatch(markup, /<img|javascript:/);
-assert.match(render({registry_available: false, coordinators: []}), /roster unavailable/);
+assert.match(renderOwners({registry_available: false, coordinators: []}), /unavailable/i);
 """
     ran = subprocess.run(
-        ["node", "-e", script, str(dashboards / "machinery.js"), str(dashboards / "index.html")],
+        ["node", "-e", script, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "fleet.html")],
         check=False,
         capture_output=True,
         text=True,

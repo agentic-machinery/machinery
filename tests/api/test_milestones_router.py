@@ -1233,9 +1233,9 @@ const samples = {
   index: () => [renderChips({running: {total: 1, state: "fresh"}, blocked: {total: 1}}),
     rows.map(r => Machinery.renderOwnerWait({...r, blocks: {public: r.issues}})).join(""),
     renderBriefMachinery({failures: {reporting_faults: 1, log_complete: false}}),
-    renderBriefOwnerOrders({age_s: 0, total_unproven: 2, items: rows.map(r => ({...r, issues: {public: r.issues}}))}),
-    renderCoordinators({coordinators: rows.map(r => ({name: r.task_id, milestone: r.issues[0]}))})],
-  fleet: () => [renderChips({workers: {}, comms: {}, seats: {}})],
+    renderBriefOwnerOrders({age_s: 0, total_unproven: 2, items: rows.map(r => ({...r, issues: {public: r.issues}}))})],
+  fleet: () => [renderChips({owners: {}, workers: {}, comms: {}, seats: {}}),
+    renderOwners({registry_available: true, coordinators: rows.map(r => ({id: r.task_id, name: r.task_id, milestone: r.issues[0]}))})],
   "pull-requests": () => [prChips({status: "ok"}).join("")],
   pages: () => {
     useRepository("ex/kd");
