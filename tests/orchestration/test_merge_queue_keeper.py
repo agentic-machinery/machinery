@@ -6,7 +6,7 @@ import contextlib
 import json
 import subprocess
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -429,12 +429,14 @@ class SlowTransport:
     workflow_runs = range(11)  # one head's check rows come from this many Actions runs
 
     def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, numbers: range, *, hangs: dict[int, str], queued: bool = False, unreadable: int = 0
+        self, monkeypatch: pytest.MonkeyPatch, numbers: range, *, hangs: dict[int, str], queued: Collection[int] = (),
+        unreadable: int = 0,
     ) -> None:
         self.now, self.ends = 0.0, float("inf")
         self.numbers, self.hangs, self.unreadable = numbers, hangs, unreadable
-        self.queued = set(hangs) if queued else set()
-        self.listed = self.workflow_runs  # the ones the list of a head's runs has
+        self.queued = queued
+        self.listed: range | None = self.workflow_runs  # the ones the list of a head's runs has; None is no answer
+        self.conclusion = "success"
         self.sent: list[tuple[str, int, float]] = []
         monkeypatch.setattr(keeper, "request_run", self.request_run)
         monkeypatch.setattr(keeper, "_emit_ci_result", lambda *_args: "written")
@@ -461,7 +463,7 @@ class SlowTransport:
             self.now = min(self.now + took, self.ends)
             raise subprocess.TimeoutExpired("gh", took)
         self.now += took
-        if verb == "read-comments" and number == self.unreadable:
+        if (verb == "read-comments" and number == self.unreadable) or (verb == "read-head-runs" and self.listed is None):
             return subprocess.CompletedProcess([], 1, "", "HTTP 502")
         return subprocess.CompletedProcess([], 0, json.dumps(self.answer(verb, number)), "")
 
@@ -485,13 +487,14 @@ class SlowTransport:
             "read-comments": [[approval] if number in self.hangs else []],
             "read-pr-files": [[{"filename": "scripts/tool.py", "status": "modified", "additions": 1, "deletions": 0}]],
             "read-checks": {"total_count": len(self.workflow_runs), "check_runs": [
-                {**checks(head)[0], "name": "CI Gate" if run == 0 else f"job {run}",
+                {**checks(head, self.conclusion)[0], "name": "CI Gate" if run == 0 else f"job {run}",
                  "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": 5},
                  "details_url": f"https://github.com/unit/public/actions/runs/{number * 100 + run}/job/1"}
                 for run in self.workflow_runs]},
-            "read-head-runs": [{"workflow_runs": [self.run_row(number * 100 + run) for run in self.listed]}],
+            "read-head-runs": [{"workflow_runs": [self.run_row(number * 100 + run) for run in self.listed or ()]}],
             "read-run": self.run_row(number),
-            "read-timeline": [[]], "read-labels": [[]],
+            "read-timeline": [[]], "read-labels": [[]], "pr-comment": {"ok": True},
+            "pr-dequeue": {"data": {"dequeuePullRequest": {"clientMutationId": None}}},
         }[verb]
 
     def pass_(self, path: Path) -> tuple[float, list[str]]:
@@ -506,13 +509,14 @@ class SlowTransport:
 @pytest.mark.parametrize(
     ("hangs", "queued"),
     [
-        ({14: "pr-merge", 30: "read-comments", 45: "pr-merge", 60: "pr-merge", 75: "pr-merge"}, False),
-        (dict.fromkeys(range(76, 81), "read-comments"), True),
+        ({14: "pr-merge", 30: "read-comments", 45: "pr-merge", 60: "pr-merge", 75: "pr-merge"}, ()),
+        (dict.fromkeys(range(76, 81), "read-comments"), range(76, 81)),
+        (dict.fromkeys(range(77, 81), "pr-merge") | dict.fromkeys(range(74, 77), "read-comments"), range(74, 77)),
     ],
-    ids=["enqueues", "queued"],
+    ids=["enqueues", "queued", "both-first"],
 )
 def test_every_pull_request_is_read_within_half_an_hour_beside_slow_ones(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hangs: dict[int, str], queued: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hangs: dict[int, str], queued: Collection[int]
 ) -> None:
     """Defect class: PRs whose publication proof or reads never end use up the runs, and the others wait (#3198)."""
     fake = SlowTransport(monkeypatch, range(1, 81), hangs=hangs, queued=queued, unreadable=20)
@@ -530,6 +534,27 @@ def test_every_pull_request_is_read_within_half_an_hour_beside_slow_ones(
     assert own == {number for number, verb in hangs.items() if verb == "pr-merge"}
 
 
+def test_new_slow_enqueues_do_not_keep_the_oldest_from_its_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: each new slow PR starts the wait of all again, so the oldest is never tried a second time (#3198)."""
+    fake = SlowTransport(monkeypatch, range(1, 81), hangs={80: "pr-merge"})
+    for number in range(81, 88):  # a new slow one with every third run
+        for _ in range(3):
+            fake.pass_(tmp_path / "state.json")
+        fake.numbers = range(1, number + 1)
+        fake.hangs[number] = "pr-merge"
+    assert sum(verb == "pr-merge" and number == 80 for verb, number, _at in fake.sent) >= 2
+
+
+def test_a_failed_list_of_workflow_runs_does_not_keep_a_red_head_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: CI is unknown, and a red head stays queued, when only the list of its runs fails (#3198)."""
+    fake = SlowTransport(monkeypatch, range(7, 8), hangs={7: "never"}, queued=[7])
+    fake.listed, fake.conclusion = None, "failure"
+    _started, lines = fake.pass_(tmp_path / "state.json")
+    assert "#7 revoked: CI-red-CI Gate" in lines
+
+
 @pytest.mark.parametrize("unlisted", [0, 2])
 def test_an_ordinary_pull_request_costs_one_request_for_all_its_workflow_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unlisted: int
@@ -544,11 +569,11 @@ def test_an_ordinary_pull_request_costs_one_request_for_all_its_workflow_runs(
     assert verbs.count("read-checks") == 2 and verbs.count("read-comments") == 2  # the evidence itself is read fresh
 
 
-@pytest.mark.parametrize("slow", [["7"], {"7": 5}])
-def test_a_malformed_slow_list_refuses_the_state(tmp_path: Path, slow: Any) -> None:
+@pytest.mark.parametrize("damage", [{"slow": ["7"]}, {"slow": {"7": 5}}, {"slow_turn_at": 5}])
+def test_a_malformed_slow_list_refuses_the_state(tmp_path: Path, damage: dict[str, Any]) -> None:
     """Defect class: a damaged list of slow pull requests ends every pass with a crash (#3198)."""
     path = tmp_path / "state.json"
-    path.write_text(json.dumps({"queued": {}, "slow": slow}))
+    path.write_text(json.dumps({"queued": {}, **damage}))
     with pytest.raises(keeper.KeeperError, match="keeper state malformed"):
         keeper._load(path)
 
