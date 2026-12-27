@@ -1454,7 +1454,7 @@ def test_cli_recovers_old_spawn_without_process(sandbox, command):
     path = sandbox.tasks / "old-spawn.json"
     path.write_text(json.dumps(dict(schema_version=2, task_id="old-spawn", run_nonce="old-nonce",
                                    status="spawning", pid=None, started_at="2026-01-01T00:00:00Z")))
-    args = {"list": ["list"], "status": ["status", "old-spawn"],
+    args = {"list": ["list", "--full"], "status": ["status", "old-spawn"],
             "wait": ["wait", "old-spawn", "--run-nonce", "old-nonce", "--timeout", "0.1"],
             "list-active": ["list", "--status", "spawning"]}[command]
     response = json.loads(sandbox.cli(*args, expected=1 if command == "wait" else 0).stdout)

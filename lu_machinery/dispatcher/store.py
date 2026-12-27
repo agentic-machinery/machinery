@@ -39,6 +39,7 @@ from lu_machinery.orchestration.task_record_store import (
     locate_task_record,  # noqa: F401 - re-exported: dispatcher.checks reads store.locate_task_record
     misnamed_record_refusal,
     parse_task_record,
+    parse_utc_timestamp,
     read_regular_bytes,
     read_task_record_bytes,
     record_json,
@@ -1464,21 +1465,8 @@ _DRIVER_STATE_TIMEOUT_S = 30
 HANDOFF_NOTE_FUTURE_SKEW_SECONDS = 30.0
 
 
-# An ISO-8601 UTC date-time as now() (+00:00) or Monitor (Z) writes it: ASCII digits, a T separator, at most
-# microseconds. datetime.fromisoformat alone also accepts other separators and forms.
-_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
 # Driver-state Postgres export formats created_utc with either a space or T separator.
 _DRIVER_STATE_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
-
-
-def parse_utc_timestamp(value: object) -> datetime | None:
-    """``value`` as an aware UTC datetime when it is exactly such a timestamp, else None."""
-    if not isinstance(value, str) or not _UTC_TIMESTAMP.fullmatch(value):
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:  # a field out of range, such as month 13
-        return None
 
 
 # Covers a clock set back during a run, a peer's clock, and the setup between creating the tree and started_at.
@@ -2088,6 +2076,14 @@ def abort_relayed_dispatch(
         return None
 
 
+def in_list_window(status: object, started: object, finished: object, cutoff: datetime) -> bool:
+    """Only a known terminal status and a proven old timestamp can exclude a run."""
+    if not isinstance(status, str) or status not in TERMINAL:
+        return True
+    when = parse_utc_timestamp(finished or started)
+    return when is None or when >= cutoff
+
+
 def iter_tasks(
     status: str | None = None,
     include_archive: bool = False,
@@ -2098,9 +2094,13 @@ def iter_tasks(
     match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
     match_record: Callable[[dict], bool] | None = None,
     match_index: Callable[[TaskIndexRow], bool] | None = None,
+    list_since: datetime | None = None,
     not_before: float | None = None,
 ) -> Iterator[dict]:
     """Stream matching task records without holding the whole store in memory.
+
+    Only the CLI passes list_since. Settled hits can then be ListedTask projections.
+    The CLI still observes and applies the window to every complete record.
 
     When ``status``, ``statuses`` or ``match_index`` is given, settled non-active regular files
     whose stat signature matches the sorted index are filtered without opening their payloads.
@@ -2111,7 +2111,7 @@ def iter_tasks(
         rec_status = record.get("status")
         if status is not None and rec_status != status:
             return False
-        if statuses is not None and rec_status not in statuses:
+        if statuses is not None and (not isinstance(rec_status, str) or rec_status not in statuses):
             return False
         return match_record is None or match_record(record)
 
@@ -2152,7 +2152,7 @@ def iter_tasks(
             except OSError:
                 pass  # the scan reports it
         use_indexed = (
-            (status is not None or statuses is not None or match_index is not None)
+            (status is not None or statuses is not None or match_index is not None or list_since is not None)
             and collector_task_batch(root) is None
         )
         if use_indexed:
@@ -2163,12 +2163,14 @@ def iter_tasks(
                 status=status,
                 statuses=statuses,
                 match_index=match_index,
+                list_window=(TERMINAL, list_since.isoformat(timespec="microseconds")) if list_since else None,
                 not_before=not_before,
                 on_error=refuse_unlisted if strict else None,
                 parse_record=parse_task_record,
             ):
                 if matches(record):
-                    record["result_file"] = relocated_result_file(path, record.get("result_file"))
+                    if list_since is None or "result_file" in record:
+                        record["result_file"] = relocated_result_file(path, record.get("result_file"))
                     yield record
             return
         relocated = set()
