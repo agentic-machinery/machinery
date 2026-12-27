@@ -349,6 +349,8 @@ scratch path longer than 72 bytes refuses the launch, since a Unix socket
 below `TMPDIR` must fit the kernel's 107-byte limit. A refusal or failure is
 recorded and never fails settlement.
 
+Each running task has a fixed 2 GiB storage limit (`task_storage.limit_bytes` in `lu_machinery/config/task_log_retention.yaml`) across scratch, artifacts and logs on either host. `scheduled_worktree_cleanup.py` measures live tasks read-only (deduplicating hardlinks, excluding shared storage, exposing incomplete measurements) and in `--apply` alerts the active hygiene owner on overruns without touching live output or recovery.
+
 ### Listening sockets
 
 A listening Unix socket never appears as a path in `/proc/<pid>/fd`, only as

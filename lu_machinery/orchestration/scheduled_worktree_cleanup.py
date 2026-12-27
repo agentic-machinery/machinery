@@ -48,6 +48,7 @@ from datetime import UTC, datetime
 from operator import attrgetter
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 _IMPORT_ROOT = str(Path(__file__).resolve().parents[2])
 if _IMPORT_ROOT not in sys.path:
@@ -2531,6 +2532,12 @@ def build_public_summary(
         public_payload["home_session_retention"] = receipt["home_session_retention"]
     if "claude_session_scratch" in receipt:
         public_payload["claude_session_scratch"] = receipt["claude_session_scratch"]["summary"]
+    if "task_storage" in receipt:
+        ts = receipt["task_storage"]
+        public_payload["task_storage"] = {
+            "limit_bytes": ts.get("limit_bytes"), "running_tasks": len(ts.get("tasks", [])), "overruns": len(ts.get("overruns", [])),
+            "incomplete": len(ts.get("incomplete_tasks", [])), "complete": bool(ts.get("complete", False)), "alert_errors": (receipt.get("task_storage_alert") or {}).get("errors", 0),
+        }
     if "batch_state_retention" in receipt:
         public_payload["batch_state_retention"] = [
             {
@@ -2577,6 +2584,61 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
             entry["apply"] = plan_retention(batch_state, apply=True, apply_snapshots=False)
         reports.append(entry)
     return reports
+
+
+TASK_STORAGE_ALERT_STATE_NAME = "task-storage-overrun-alert.json"
+
+
+def task_storage_report(*, tasks_root: Path | None = None, hands_root: Path | None = None, limit_bytes: int | None = None) -> dict[str, Any]:
+    """Measure running tasks' scratch, artifacts and logs on this host without mutating live files."""
+    from lu_machinery.common.task_store_paths import tasks_dir
+    from lu_machinery.dispatcher import scratch
+    try:
+        return scratch.measure_running_tasks(tasks_root=tasks_root or tasks_dir(), hands_root=hands_root or (state_root() / "hands"), limit_bytes=limit_bytes)
+    except (ValueError, OSError) as exc:
+        return {"limit_bytes": None, "host": None, "complete": False, "errors": [f"task_storage_unavailable:{type(exc).__name__}"], "tasks": [], "overruns": [], "incomplete_tasks": []}
+
+
+def _task_storage_alert_message(report: dict[str, Any], overruns: list[dict[str, Any]], now: str, owner: disk_watermark_alert.OwnerRoute, recipients: tuple[str, ...]) -> str:
+    mib = lambda v: f"{v / 1048576.0:.1f} MiB"  # noqa: E731
+    host, limit = report.get("host") or "local", int(report.get("limit_bytes") or 0)
+    who = owner.recipient if owner.active_hygiene_owner else f"{owner.recipient} (fallback: {owner.reason})"
+    lines = [f"[{backup_failure_alert.SENDER}] Running task storage overrun on host {host} at {now} (limit {mib(limit)} / {limit} B).", f"Owner: {who} | Routed to: {', '.join(recipients)}"]
+    for r in overruns:
+        sh = f"; shared excluded: {mib(r['shared_bytes'])}" if r.get("shared_bytes") else ""
+        inc = f"; INCOMPLETE: {', '.join(r['incomplete'])} (lower bound)" if r.get("incomplete") else ""
+        lines.append(f"- {r['task_id']} ({r['source']}, {r['status']}): {mib(r['total_bytes'])} ({r['total_bytes']} B) > {mib(limit)}; scratch={mib(r['scratch_bytes'])} artifacts={mib(r['artifacts_bytes'])} logs={mib(r['logs_bytes'])} (largest: {r['largest_category']}{sh}){inc}")
+    if other := [r["task_id"] for r in report.get("incomplete_tasks", []) if not r.get("over_limit") and isinstance(r.get("task_id"), str)]:
+        lines.append(f"Note: {len(other)} other running task(s) had incomplete measurements: {', '.join(other)}.")
+    lines.append(f"Act: `python -m lu_machinery.dispatch status {overruns[0]['task_id']}` or `cancel {overruns[0]['task_id']}`. Live output and recovery are untouched. Change-only until usage drops below the limit.")
+    return "\n".join(lines) + "\n"
+
+
+def task_storage_alert_report(state_dir: Path, report: dict[str, Any], *, project_root: Path | None = None, owner_resolver: Callable[[], disk_watermark_alert.OwnerRoute] | None = None, publish_to: disk_watermark_alert.RecipientPublisher | None = None, now: str | None = None) -> dict[str, Any]:
+    """Send a change-only actionable Fleet Comms overrun report to the active hygiene owner (#3198 AC-03)."""
+    root, state_path = (project_root or state_root()), state_dir / TASK_STORAGE_ALERT_STATE_NAME
+    send = publish_to or disk_watermark_alert.fleet_comms_publisher(root)
+    try:
+        with backup_failure_alert.state_lock(state_path):
+            disk_watermark_alert._finish_pending(state_path, send)
+            raw = backup_failure_alert.read_state(state_path).get("reported")
+            reported: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+            overruns = [r for r in report.get("overruns", []) if isinstance(r, dict) and isinstance(r.get("task_id"), str)]
+            key_for = lambda r: f"{r['task_id']}:{r.get('run_nonce') or ''}"  # noqa: E731
+            keep_keys = {key_for(r) for r in overruns} | {key_for(r) for r in report.get("incomplete_tasks", []) if isinstance(r, dict) and isinstance(r.get("task_id"), str)}
+            kept = dict(reported) if report.get("errors") else {k: v for k, v in reported.items() if k in keep_keys}
+            if not (new_overruns := [r for r in overruns if key_for(r) not in kept]):
+                if kept != reported:
+                    backup_failure_alert.write_state(state_path, {"reported": kept}) if kept else backup_failure_alert.clear_state(state_path)
+                return {"detail": "no new running task storage overruns", "errors": 0, "reported": 0, "active_overruns": len(overruns), "recipients": []}
+            stamp, owner = now or backup_failure_alert.utc_now(), owner_resolver() if owner_resolver is not None else disk_watermark_alert.resolve_hygiene_owner(root)
+            recips = (owner.recipient,)
+            next_rep = {**kept, **{key_for(r): {"since_utc": stamp, "total_bytes": r["total_bytes"]} for r in new_overruns}}
+            delivered = disk_watermark_alert._publish_transition(state_path, send, _task_storage_alert_message(report, new_overruns, stamp, owner, recips), f"lu-task-storage-overrun:{uuid4().hex}", {"reported": next_rep, "recipients": list(recips)}, recips)
+            return {"detail": f"reported {len(new_overruns)} running task storage overrun(s) to {', '.join(delivered)}", "errors": 0, "reported": len(new_overruns), "active_overruns": len(overruns), "recipients": list(delivered)}
+    except (ValueError, backup_failure_alert.AlertError, OSError) as exc:
+        detail = "state I/O failed; retry retains the publication identity" if isinstance(exc, OSError) else str(exc)
+        return {"detail": f"task storage alert failed: {detail}", "errors": 1, "reported": 0, "active_overruns": len(report.get("overruns", [])), "recipients": []}
 
 
 def disk_watermark_alert_report(state_dir: Path) -> dict[str, Any]:
@@ -2626,7 +2688,13 @@ def main(argv: list[str] | None = None) -> int:
         apply=bool(args.apply),
     )
     receipt["summary"]["errors"] += receipt["claude_session_scratch"]["summary"]["errors"]
+    receipt["task_storage"] = task_storage_report()
+    receipt["summary"]["errors"] += len(receipt["task_storage"].get("errors", []))
     if args.apply:
+        receipt["task_storage_alert"] = task_storage_alert_report(args.alert_state_dir.expanduser(), receipt["task_storage"])
+        receipt["summary"]["errors"] += receipt["task_storage_alert"]["errors"]
+        if receipt["task_storage_alert"]["errors"]:
+            sys.stderr.write(f"{receipt['task_storage_alert']['detail']}\n")
         receipt["disk_watermark_alert"] = disk_watermark_alert_report(args.alert_state_dir.expanduser())
         receipt["summary"]["errors"] += receipt["disk_watermark_alert"]["errors"]
         if receipt["disk_watermark_alert"]["errors"]:
