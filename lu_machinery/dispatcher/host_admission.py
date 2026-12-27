@@ -371,12 +371,16 @@ def _recent_starts_by_server(
                 record = json_depth.loads(path.read_bytes(), max_depth=_RECENT_START_JSON_MAX_DEPTH)
             except (OSError, ValueError, RecursionError):
                 continue
-            if not isinstance(record, dict) or record.get("status") in store.TERMINAL:
+            if not isinstance(record, dict):
+                continue
+            status = record.get("status")
+            if not isinstance(status, str) or status in store.TERMINAL:
                 continue
             started_raw = record.get("started_at") or record.get("created_at")
             if isinstance(started_raw, str):
-                with contextlib.suppress(ValueError):
-                    if datetime.fromisoformat(started_raw.replace("Z", "+00:00")).timestamp() < cutoff:
+                with contextlib.suppress(ValueError, OverflowError):
+                    parsed = datetime.fromisoformat(started_raw.replace("Z", "+00:00"))
+                    if parsed.tzinfo is not None and parsed.timestamp() < cutoff:
                         continue
             placed = record.get("placement")
             target = record.get("server") or (placed.get("server") if isinstance(placed, dict) else None) or placement.MAIN
