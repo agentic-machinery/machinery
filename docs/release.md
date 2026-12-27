@@ -784,9 +784,11 @@ does these steps in order:
 11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
-    the new tag. Review can start while CI runs on the same head. A failed
-    check, an unreadable check result or a changed head stops dispatch.
-    A pending or missing gate blocks both enqueue and a same-head retry. For
+    the new tag. Adoption and post-release reviews start only after CI Gate
+    succeeds on the current head. A failed check, an unreadable check result
+    or a changed head stops dispatch. A pending or missing gate defers both
+    the first attempt and any retry. The review's own pending status cannot
+    block its start. Enqueue still checks the full rollup. For
     product adoption PRs, `start_release_pr_review` routes to Neon
     (`gemini-4-neon-high` via `--agent agy --agy-account b`) instead of Sol
     (`codex:b`) whenever the resolver marks that seat eligible, preserving
@@ -796,7 +798,7 @@ does these steps in order:
     pin carries a fixed reason identifying the review resolver as the source
     of the selection.
 12. **Hand off to `release_cut advance`.** Once the release is promoted, the
-    adopt PR is marked ready, and its review is dispatched,
+    adopt PR is marked ready, and its review is waiting for CI, dispatched,
     reused or unnecessary (approved or trivial), `release_cut cut` removes
     rebuildable scratch, exits 0, and releases `release-cut.lock` immediately.
     It does not block on `complete_adoption_review()`, does not open a
@@ -806,7 +808,8 @@ does these steps in order:
     the promoted release.
 13. **Advance adoption, post-release PR, and canary-first rollout.**
     `release_cut advance` ([runbook](runbooks/release-advance.md)) owns Stage
-    1 -> Stage 2 -> Stage 3 progression: it records the settled adoption
+    1 -> Stage 2 -> Stage 3 progression: it dispatches any deferred review
+    once CI succeeds on that head, records the settled adoption
     review, queues the adoption PR once exact-head approval is recorded and
     CI Gate is green, and waits for it to merge. Only after the adoption PR is
     `MERGED` does `release_cut advance` verify the merged adoption commit's
@@ -817,9 +820,12 @@ does these steps in order:
     updates `.github/workflows/product-consumer.pin` to the verified merged
     adoption commit whose `uv.lock` pins the release wheel (unless machinery
     `main` moved the pin since the release tag), refreshes `uv.lock`, records
-    `claude-cto` decision custody in `pr_ownership`, and starts its
-    resolver-picked review of record alongside CI.
-    The brief gives the exact head, marks incomplete CI as pending, and includes the published
+    `claude-cto` decision custody in `pr_ownership`, and follows the same
+    review sequence as adoption. For either PR, a finding-free reply with
+    `overall.review_complete: false` publishes no verdict. On the same green
+    head, `advance` orders one more review automatically. A second incomplete
+    attempt stops advancement and sends one notice identifying the PR and head.
+    The brief gives the exact head and CI result and includes the published
     wheel URL and SHA-256 for adoption, and the merged adoption PR and
     commit when the product pin changes. Once both PRs are
     `MERGED` and product `main`'s `uv.lock` pins the verified wheel:
@@ -861,9 +867,11 @@ per immutable head (re-invoking on an unchanged head with an active or
 recordable review dispatches nothing); and starts a fresh review with updated
 custody when the PR head moves. Without `--x-agent`, it derives the author
 model from the PR's committed branch facts. It prints one JSON receipt on
-stdout and exits 0 on success or 1 on refusal. A `waiting_ci` receipt means a same-head retry or
-an older dispatcher is waiting for CI. No reviewer started. For a manual retry, invoke the command
-again after CI succeeds. Use `--expected-head <sha>` to refuse a moved head.
+stdout. It exits 0 on success, 1 on refusal, 2 on invalid input, 3 for
+`waiting_ci` and 75 for deferred admission. Exit 3 or 75 means no reviewer
+started. For adoption and post-release PRs, leave the next check to
+`advance`. A rehearsal pin can still start its first review alongside CI.
+Use `--expected-head <sha>` to refuse a moved head.
 
 To finish an interrupted adoption review, use the task ID and run nonce
 from the original dispatch in `cut.log` or the dispatch receipt. Run the

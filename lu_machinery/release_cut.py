@@ -11,7 +11,7 @@ adoption branch and consumes no version, so a paired dry run before every cut is
 (``--dry-run`` stays opt-in). Only then does it tag main's HEAD, publish a GitHub
 pre-release with downloaded-asset SHA-256 verification, open the product's draft adopt PR
 with lock verification against the downloaded wheel, promote the release to Latest, mark
-the adopt PR ready and dispatch its review alongside CI, then release ``release-cut.lock`` so
+the adopt PR ready and hand off its review pending green CI, then release ``release-cut.lock`` so
 ``release_cut advance`` (``lu_machinery/release_advance.py``) finishes adoption and opens
 the post-release PR only after the adopt PR is merged. Any failure stops the run and
 alerts ``claude-cto`` through Fleet Comms. Published files are never replaced and a tag
@@ -319,6 +319,8 @@ class CutNotAdmittedError(CutError):
 
 # The exit code of a CutNotAdmittedError. Not 75: that cut waited for test slots after its build.
 EXIT_NOT_ADMITTED = 4
+# dispatch-review started no task because CI is not green yet.
+EXIT_WAITING_CI = 3
 # The dispatch_admission.LimitFailure limits that pass by themselves. Any other refusal, or none named, needs a person.
 _PASSING_LIMITS = frozenset({"load", "memory_pressure", "worker_memory_pool", "release_hold"})
 
@@ -4840,7 +4842,9 @@ class Cut:
             )
         except release_advance.AdvanceError as exc:
             raise CutError(f"RELEASE_REVIEW_CI_REFUSED: {exc}") from None
-        if waiting and prior_attempts:
+        # Settlement can publish immediately. Only the separate rehearsal pin may
+        # start its first review in parallel with CI.
+        if waiting and (resolved_kind != "rehearsal-pin" or prior_attempts):
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
@@ -6231,8 +6235,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo public --pr 42 --resume TASK NONCE\n"
         "Outputs: JSON custody and dispatch receipt. Resume also publishes the verdict and commit status.\n"
-        "Exit codes: 0 dispatched, waiting for CI, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input,\n"
-        "  75 deferred by dispatch admission (no task started; retry later).\n"
+        "Exit codes: 0 dispatched, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input,\n"
+        "  3 waiting for CI, 75 deferred by dispatch admission (no task started; retry later).\n"
         "Related: docs/release.md#cut-a-release.",
     )
     review_cmd.add_argument("--repo", required=True,
@@ -6476,6 +6480,8 @@ def _dispatch_review(args: argparse.Namespace) -> int:
             print(f"dispatch-review failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(asdict(outcome), sort_keys=True))
+        if outcome.review_status == "waiting_ci":
+            return EXIT_WAITING_CI
         return int(args.resume is not None and outcome.verdict != "APPROVED")
 
     if args.work is not None:

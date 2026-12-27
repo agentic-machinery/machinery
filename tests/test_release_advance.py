@@ -2853,8 +2853,8 @@ def test_interrupted_main_rollout_stays_blocked_when_disabled_and_rolls_main_bac
 
 @pytest.mark.parametrize("post", [False, True])
 @pytest.mark.parametrize("ci", ["missing", "pending", "green", "red"])
-def test_review_overlaps_ci_but_never_queues_without_a_green_gate(tmp_path: Path, post: bool, ci: str) -> None:
-    """A pending gate must not serialize review, and a red gate must still prevent dispatch."""
+def test_release_review_never_starts_or_queues_without_a_green_gate(tmp_path: Path, post: bool, ci: str) -> None:
+    """A missing or pending gate must not spend a review attempt or strand the next green head."""
     ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
     ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
         _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED" if post else "OPEN")
@@ -2874,9 +2874,16 @@ def test_review_overlaps_ci_but_never_queues_without_a_green_gate(tmp_path: Path
         assert (report.status, report.step) == ("stopped", f"{stage}_ci")
         assert not any(event == "dispatch_review" for event, _ in ports.events)
         return
+    if ci != "green":
+        assert (report.status, report.step) == ("waiting", f"{stage}_ci")
+        assert ports.events == []
+        ports.rollups[key] = _green_rollup(head)
+        report = _advance_at_stage(ports, tmp_path, stage)
     assert (report.status, report.step) == ("advanced", f"{stage}_dispatch_review")
     assert [event for event, _ in ports.events] == ["dispatch_review"]
     if ci != "green":
+        # Checks can restart after dispatch. Approval alone still cannot enqueue.
+        ports.rollups[key] = _pending_rollup(head)
         ports.comments[key] = [_approved_comment(sha=head, task="early-review")]
         waiting = _advance_at_stage(ports, tmp_path, stage)
         assert (waiting.status, waiting.step) == ("waiting", f"{stage}_ci")
@@ -2968,7 +2975,11 @@ def test_incomplete_release_attempt_neither_loops_nor_masks_same_head_verdict(tm
         ports.task_root, task_id="unfinished", repository=PRODUCT_REPO, pr_number=14041,
         branch=branch, head=head, reply_override=json.dumps(payload),
     )
-    assert _advance_at_stage(ports, tmp_path, "second").status == "stopped"
+    stopped = _advance_at_stage(ports, tmp_path, "second")
+    assert stopped.status == "stopped" and stopped.notified
+    assert "14041" in ports.messages[-1][1] and head[:12] in ports.messages[-1][1]
+    _advance_at_stage(ports, tmp_path, "second")
+    assert len(ports.messages) == 1
     assert sum(event == "dispatch_review" for event, _ in ports.events) == 1
 
 
@@ -2982,12 +2993,19 @@ def test_ci_rerun_at_dispatch_never_strands_head_or_accepts_unbound_receipt(tmp_
     live = _live_ports(tmp_path / "live")
     monkeypatch.setattr(ports, "dispatch_review", live.dispatch_review)
     receipt = {"head": head, "review_status": "waiting_ci"}
+    code = 3
 
     def run(cmd, **kwargs):
         assert cmd[cmd.index("--expected-head") + 1] == head
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(receipt), "")
+        return subprocess.CompletedProcess(cmd, code, json.dumps(receipt), "")
 
     monkeypatch.setattr(live, "_run", run)
+    assert _advance_at_stage(ports, tmp_path, "race").status == "waiting"
+    receipt["review_status"] = "dispatched"
+    with pytest.raises(release_advance.AdvanceStopError):
+        live.dispatch_review("public", 14041, "adopt", head)
+    code = 0  # An older command can return the same waiting receipt with success.
+    receipt["review_status"] = "waiting_ci"
     assert _advance_at_stage(ports, tmp_path, "race").status == "waiting"
     receipt["review_status"] = "dispatched"
     assert _advance_at_stage(ports, tmp_path, "race").step == "adopt_dispatch_review"
@@ -3135,6 +3153,9 @@ def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Pa
     )
     ports.qstatus[pr_key], ports.rollups[pr_key] = _qstatus(head), _pending_rollup(head)
     if early != "none":
+        # A check can be rerun and fail after the original green dispatch.
+        assert _advance_after(ports, tmp_path, 0).step == f"{stage}_ci"
+        ports.rollups[pr_key] = _green_rollup(head)
         assert _advance_after(ports, tmp_path, 0).step == f"{stage}_dispatch_review"
         ports.runs[(*pr_key, list_key[1])] = [_write_review_task(
             ports.task_root, task_id="early", repository=pr_key[0], pr_number=pr_key[1], branch=list_key[1],
