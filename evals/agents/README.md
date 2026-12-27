@@ -45,7 +45,15 @@ for the selected change. Do not inspect individual holdout results while choosin
 
 Each JSON receipt contains input, grader and runner digests, the trial index, time, requested
 model and effort, CLI version, usage, nominal cost, action trace and grade. Nominal cost is the
-CLI estimate. The exit code indicates trial validity. Use the table to assess model quality.
+CLI estimate. The replay program's exit code indicates trial validity. Use the table to assess model quality.
+
+In a checkout with test dependencies, `.venv/bin/python -m pytest -q tests/evals/test_agent_replay.py`
+runs the standalone tests and the offline receipt checks used in CI. When a trial
+reaches the configured turn limit, the runner records `subtype=error_max_turns` and scores
+the actions logged up to that point. A complete sequence can pass without a final text reply.
+An incomplete sequence still counts toward the trial total. Other execution errors invalidate
+the trial. A missing version on a failed launch counts once. Different CLI versions among
+otherwise valid trials invalidate the comparison for the whole case.
 
 A case enters the score if **one specific historical failure** appears in a strict majority of
 at least five valid baseline trials. With five trials, two different mistakes occurring twice
