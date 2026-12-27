@@ -633,12 +633,12 @@ function renderCloudSessions(cloud) {
 
 const OWNERS_URL = "/api/session-streams/v1/coordinators";
 const OWNER_STATE_META = {
-  works: ["Works", "ok"], waits: ["Waits", "ok"], silent: ["Silent > 3 h", "bad"],
+  works: ["Works", "ok"], waits: ["Waits", "ok"], silent: ["Silent (overdue)", "bad"],
   ended_without_successor: ["Ended without a successor", "bad"], missing: ["Not running", "bad"],
   unowned: ["No owner", "warn"], resting: ["Resting", "muted"], unknown: ["Unknown", "warn"],
 };
 const ATTENTION_REASON_WORDS = {
-  report_overdue: "Silent for more than three hours", ended_without_successor: "Ended without a successor",
+  report_overdue: "Silent past reporting limit", ended_without_successor: "Ended without a successor",
   supervisor_dead: "Process died without a successor", missing: "Not running",
 };
 const GITHUB_ITEM_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/[1-9]\d*$/;
@@ -664,11 +664,14 @@ function ownerStateOf(row) {
 function ownerLandedCell(row) {
   const parts = [], res = row.results_24h;
   const merged = Array.isArray(res?.merged_prs) ? res.merged_prs.map(pr => ownerGitHubLink(pr, "pull", "PR")) : [];
-  if (merged.length) parts.push(merged.join(", "));
-  else if (res && res.status !== "unknown" && res.merged_prs_count > 0) parts.push(`${res.merged_prs_count} merged`);
+  const totalMerged = typeof res?.merged_prs_count === "number" ? res.merged_prs_count : 0;
+  if (merged.length) parts.push(merged.join(", ") + (totalMerged > merged.length ? ` (+${totalMerged - merged.length} other)` : ""));
+  else if (res && res.status !== "unknown" && totalMerged > 0) parts.push(`${totalMerged} merged`);
   if (row.landed) parts.push(escapeHtml(row.landed));
   const openPrs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => ownerGitHubLink(pr, "pull", "PR")) : [];
-  if (openPrs.length) parts.push(`<span class="muted">Open: ${openPrs.join(", ")}</span>`);
+  if (openPrs.length) parts.push(`<span class="muted">Open: ${openPrs.join(", ")}${row.pull_requests_complete === false ? " (incomplete)" : ""}</span>`);
+  else if (row.pull_requests_complete === false) parts.push('<span class="warn">Open PRs: unknown</span>');
+  if (res && (res.status === "partial" || res.complete === false)) parts.push('<span class="warn">24h results incomplete</span>');
   return parts.length ? td(parts.join("<br>")) : text(res?.status === "unknown" && !row.landed ? "Unknown" : "None", "muted");
 }
 
@@ -681,8 +684,10 @@ function ownerNeedsCell(row) {
 
 function ownerWorkersCell(row) {
   if (!Array.isArray(row.workers)) return text(row.owner_kind === "cto" && row.id === "cto" ? "—" : "Unknown", "muted");
-  if (!row.workers.length) return text("None", "muted");
-  return td(row.workers.map(w => escapeHtml(`${displayAgent(w.agent) || "Agent"}${w.model ? ` · ${w.model}` : ""}${w.job ? ` (${w.job})` : ""}`)).join("<br>"));
+  if (!row.workers.length) return row.workers_complete === false ? text("Unknown (incomplete)", "warn") : text("None", "muted");
+  const lines = row.workers.map(w => escapeHtml(`${displayAgent(w.agent) || "Agent"}${w.model ? ` · ${w.model}` : ""}${w.job ? ` (${w.job})` : ""}`));
+  if (row.workers_complete === false) lines.push('<span class="warn">Incomplete</span>');
+  return td(lines.join("<br>"));
 }
 
 function ownerRowCells(row) {
@@ -738,6 +743,11 @@ function renderOwnerLedger(detail) {
     + (entries.length ? table(["Owner & model", "State", "Start", "End", "Hand-over", "Landed changes", "Open points"], entries, true) : '<p class="muted">No earlier owners recorded in available sources.</p>');
 }
 
+function syncOwnerExpanded(ownerId) {
+  const sec = typeof document === "object" && document?.getElementById ? document.getElementById("owners") : null;
+  for (const b of sec?.querySelectorAll?.("button[data-owner-id]") || []) b.setAttribute?.("aria-expanded", String(b.dataset?.ownerId === ownerId));
+}
+
 async function openOwnerLedger(ownerId, {silent = false} = {}) {
   const box = typeof document === "object" && document?.getElementById ? document.getElementById("owner-ledger") : null;
   if (!box || typeof ownerId !== "string" || !ownerId) return;
@@ -747,7 +757,7 @@ async function openOwnerLedger(ownerId, {silent = false} = {}) {
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
   activeOwnerLedgerCtrl = ctrl;
   box.hidden = false;
-  if (!silent) box.innerHTML = `<p class="muted">Loading ledger for ${escapeHtml(ownerId)}…</p>`;
+  if (!silent) { syncOwnerExpanded(ownerId); box.innerHTML = `<p class="muted">Loading ledger for ${escapeHtml(ownerId)}…</p>`; box.scrollIntoView?.({behavior: "smooth", block: "nearest"}); }
   try {
     const resp = await fetch(`${OWNERS_URL}/${encodeURIComponent(ownerId)}`, {cache: "no-store", headers: {Accept: "application/json"}, ...(ctrl ? {signal: ctrl.signal} : {})});
     if (seq !== ownerLedgerSeq || ownerId !== selectedOwnerId) return;
@@ -774,6 +784,7 @@ function bindOwnersPanel() {
     if (btn?.dataset?.ownerId) { void openOwnerLedger(btn.dataset.ownerId); return; }
     if (event.target?.closest?.("#owner-ledger-close")) {
       selectedOwnerId = null;
+      syncOwnerExpanded(null);
       const box = document.getElementById("owner-ledger");
       if (box) { box.hidden = true; box.innerHTML = ""; }
     }

@@ -1294,3 +1294,11 @@ def test_pr3856_carried_p2_fixes_cleared_reports_open_pr_newest_sessions_and_sta
     a1_ledger = local.get("/api/session-streams/v1/coordinators/epic:7994").json()["ledger"]
     newest_iso = (now - timedelta(hours=10)).isoformat().replace("+00:00", "Z")
     assert any(e["source"] == "lease" and e["started_at"] == newest_iso for e in a1_ledger["entries"])
+
+    # 3. F1: a native driver lease (no dispatch turn) released without a successor must report ended_without_successor + attention, never resting.
+    monkeypatch.setattr(store, "list_remote_projections", lambda: [
+        {"stream_id": "epic:7994", "holder_harness": "claude-cli", "holder_agent": "claude", "holder_instance_id": "nat-1", "expires_at": t_end, "state": "released"},
+    ])
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {}, "tasks": [], "coordinator_active": []}, 5.0)))
+    nat_rows = {r["id"]: r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert nat_rows["epic:7994"]["owner_state"] == "ended_without_successor" and nat_rows["epic:7994"]["attention"] is True and nat_rows["epic:7994"]["resting"] is False

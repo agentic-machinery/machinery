@@ -1382,6 +1382,7 @@ assert.match(oneLine, /Owners:/);
 assert.match(oneLine, /<strong>3<\/strong> working/);
 assert.match(oneLine, /<strong class="bad">1<\/strong> needs attention/);
 assert.match(oneLine, /<strong class="warn">1<\/strong> without owner/);
+assert.match(oneLine, /1 resting/);
 assert.match(oneLine, /href="\/fleet#owners"/);
 assert.match(renderBriefOwners({state: 'unknown', reason: 'unavailable'}), /unknown.*unavailable/);
 

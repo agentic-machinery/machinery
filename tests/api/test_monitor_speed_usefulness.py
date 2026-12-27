@@ -1434,14 +1434,18 @@ const partialEmpty = renderBriefBlocked({
 assert.match(partialEmpty, /No blocked work in readable sources\./);
 assert.doesNotMatch(partialEmpty, /Nothing blocked\./);
 
-// Brief replaces the folded Coordinators table with one summary line linked to /fleet#owners.
-const ownersLine = renderBriefOwners({
+// Brief owners summary surfaces unknown owners in warning tone (never false '0 working') and marks stale readings.
+const unkOnly = renderBriefOwners({
   state: 'fresh', age_s: 5, bound_s: 300,
-  owners: {working: 2, waiting: 1, attention: 1, unowned: 1, resting: 1, unknown: 0, total: 6},
+  owners: {working: 0, waiting: 0, attention: 0, unowned: 0, resting: 0, unknown: 7, total: 7},
 });
-assert.match(ownersLine, /<strong>3<\/strong> working.*1<\/strong> needs attention.*1<\/strong> without owner.*1 resting/);
-assert.match(ownersLine, /href="\/fleet#owners"/);
-assert.match(renderBriefOwners({state: 'unknown', reason: 'unavailable'}), /unknown.*unavailable/);
+assert.match(unkOnly, /<strong class="warn">7<\/strong> unknown/);
+assert.doesNotMatch(unkOnly, /0<\/strong> working/);
+const staleMixed = renderBriefOwners({
+  state: 'stale', age_s: 400, bound_s: 300,
+  owners: {working: 2, waiting: 0, attention: 1, unowned: 0, resting: 0, unknown: 3, total: 6},
+});
+assert.match(staleMixed, /<strong>2<\/strong> working.*<strong class="warn">3<\/strong> unknown.*\(stale\)/);
 """)
 
 

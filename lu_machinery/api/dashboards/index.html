@@ -835,10 +835,10 @@ function renderBriefOwners(src, reading = null, now = Date.now()) {
   if (st.state === "unknown" || !c || typeof c !== "object") {
     return `<span class="brief-machinery-title">Owners:</span> <span class="warn">unknown (${escapeHtml(plainReason(st.reason) || "unavailable")})</span> · ${link}`;
   }
-  const bits = [];
-  const live = (c.working || 0) + (c.waiting || 0);
-  bits.push(`<strong>${live}</strong> working`);
+  const bits = [], live = (c.working || 0) + (c.waiting || 0), unk = c.unknown || 0;
+  if (live > 0 || !unk) bits.push(`<strong>${live}</strong> working`);
   if (c.attention > 0) bits.push(`<strong class="bad">${c.attention}</strong> ${c.attention === 1 ? "needs" : "need"} attention`);
+  if (unk > 0) bits.push(`<strong class="warn">${unk}</strong> unknown`);
   if (c.unowned > 0) bits.push(`<strong class="warn">${c.unowned}</strong> without owner`);
   if (c.resting > 0) bits.push(`${c.resting} resting`);
   const stale = st.state === "stale" ? ' <span class="warn">(stale)</span>' : "";

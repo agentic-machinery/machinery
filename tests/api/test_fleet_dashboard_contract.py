@@ -749,6 +749,7 @@ process.stdout.write(JSON.stringify({ownersHtml, unavailHtml, chipsHtml, ledgerH
     assert "Needs attention" in visible and "Disk hygiene" in visible and "Machinery" in visible
     assert "Silent" in visible and "Ended without a successor" in visible
     assert "A1 lessons" in visible and "turn-a1-lead2" in visible and "3 today" in visible
+    assert "+2 other" in visible  # F4: unlinked/private merged PR count never silently dropped
     assert "No owner" in visible and "History and lives" in visible
     assert "Folk stories" not in visible and "Folk stories" in resting and "1 resting area" in resting
     assert "&lt;img src=x&gt;" in visible and "<img" not in visible and "javascript:" not in visible
@@ -757,3 +758,18 @@ process.stdout.write(JSON.stringify({ownersHtml, unavailHtml, chipsHtml, ledgerH
     assert "claude-opus-5-6" in data["ledgerHtml"] and "&lt;script&gt;bad&lt;/script&gt;" in data["ledgerHtml"]
     assert "<script>" not in data["ledgerHtml"] and "javascript:" not in data["ledgerHtml"]
     assert "PR #9" in data["ledgerHtml"] and "PR #12 dirty" in data["ledgerHtml"] and "Waiting on gate" in data["ledgerHtml"]
+    # F4: partial 24h results and incomplete workers/PRs must not render as definite None.
+    partial_html = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs"), machinery = require("./machinery.js");
+const script = fs.readFileSync("fleet.html", "utf8").split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
+const {renderOwners} = new Function("Machinery", script + "\\nreturn {renderOwners};")(machinery);
+process.stdout.write(renderOwners({registry_available: true, reporting_policy_available: true, coordinators: [{
+  id: "epic:99", name: "Partial area", owner_state: "works", state: "running",
+  workers: [], workers_complete: false, pull_requests: [], pull_requests_complete: false,
+  results_24h: {status: "partial", complete: false, merged_prs_count: 0, merged_prs: [], unverifiable_merged_prs: 2},
+}]}));
+"""],
+        cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    assert "Unknown (incomplete)" in partial_html and "24h results incomplete" in partial_html and "Open PRs: unknown" in partial_html
