@@ -487,7 +487,9 @@ records the branch, tip SHA, evidence kind, evidence detail, and UTC time. It
 does not by itself claim that the deletion succeeded. While GitHub still has
 the object, `git fetch origin <tip-sha>` recovers it.
 
-For `archive-closed-pr`, the latest same-repository PR must have closed unmerged
+Count `archive-closed-pr` decisions in the dry run separately from `archive-salvage`.
+Both use the same setting, but only the latter uses the commit date. For a closed
+branch the latest same-repository PR must have closed unmerged
 more than `salvage_after_days` ago (default 14 in `branch_sweep.yaml`, extend only).
 Missing dates, forks, `rescue/*`, a different local tip or an ambiguous latest close
 keep the branch. Both the recorded head and `refs/pull/<number>/head` must match
