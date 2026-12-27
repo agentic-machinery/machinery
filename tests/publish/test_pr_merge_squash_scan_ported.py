@@ -532,6 +532,8 @@ def test_carbon_debt_labels_only_release_gated_missing_reviews(synthetic_opsec, 
             )
             return subprocess.CompletedProcess(args, 1 if failed_label else 0, "", "")
         if args[:4] == ["gh", "api", "--method", "GET"]:
+            if args[4].endswith("/pulls/1"):
+                return subprocess.CompletedProcess(args, 0, json.dumps({"number": 1, "head": {"sha": HEAD}, "changed_files": 1}), "")
             if "/pulls/1/files" in args[4]:
                 return subprocess.CompletedProcess(args, 0, json.dumps([[{
                     "filename": "lu_machinery/publish/github.py", "status": "modified",

@@ -21,7 +21,7 @@ import yaml
 
 from lu_machinery.api import page_history, page_life
 from lu_machinery.api.page_life import _sha256_bytes as digest
-from lu_machinery.common import json_depth
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration import task_record_store as store
@@ -444,7 +444,7 @@ def sound_check(page, rec, runs, receipt):
     return runs.find("sound", run["runner"], nonce=run["run_id"], at=at, sound=rec["sound_sha256"])
 
 
-def head_review(page, runs, get, path, pr, target_sha):
+def head_review(page, runs, get, path, pr, target_sha, review_data=None):
     step = "ukrainian_review"
     if pr is None:
         ok, commits, _ = page_life.collect_git_file_index(product_root(), [path])
@@ -459,7 +459,7 @@ def head_review(page, runs, get, path, pr, target_sha):
             return [Step(page, step, 1, "changed since review")]
         pr = pull["number"], pull["head"]["sha"]
     number, head = pr
-    comments, login = closeout_cli.load_pull_request_comments(Path.cwd(), SITE, number)
+    comments, login = review_data or closeout_cli.load_pull_request_comments(Path.cwd(), SITE, number)
     approval = integration_sweep.contributing_ukrainian_chunks(comments, head, login)
     if reason := approval["refused"]:
         return [Step(page, step, 2 if reason in integration_sweep.UNKNOWN_REASONS else 1, "no final approval")]
@@ -546,7 +546,7 @@ def form_only_repair(page, alias, read, base):
     return mdx_published(before) and exercise_form(before) == exercise_form(after)
 
 
-def prove(page, read, get, pr=None, target_sha=None, public=None):
+def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
@@ -612,7 +612,9 @@ def prove(page, read, get, pr=None, target_sha=None, public=None):
             if owner := read(path(step, "plans/teacher-reads/owner-reads/{kind}/{slug}.json")):
                 yield owner_read(page, owner, get)
         step = "ukrainian_review"
-        yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha)
+        yield from head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data)
+    except github_client.GitHubRateLimited:
+        raise
     except UNKNOWN:
         yield Step(page, step, 2, "cannot read evidence")
 
@@ -626,6 +628,33 @@ def recorded(files):
     found = (re.fullmatch(r"(?:plans/teacher-reads(?:/owner-reads)?|site/src/data/source-checks)/([^/]+/[^/]+)\.json", f["filename"])
              for f in files)
     return {match[1] for match in found if match and page_life.parse_page_ref(match[1])}
+
+
+def pr_paths(files, *, include_notes=False):
+    """Group the PR's changes by page, including evidence-only edits that deploy ignores."""
+    pages = {}
+    # CI diffs without rename detection. Removing a recording or a record also changes its page.
+    for path in integration_sweep.pr_file_paths(files):
+        refs = [*changed_paths([path]), *recorded([{"filename": path}])]
+        if match := re.fullmatch(r"plans/a1-course/lessons/(lesson-\d+)/receipt\.json", path):
+            refs.append(f"a1/{match[1]}")
+        # CI checks open conditions on editorial notes and post-publication records.
+        # These alone do not change the text or the evidence used by publication.
+        if not refs and not include_notes:
+            continue
+        for pattern, replacement in (
+            (r"plans/a1-course/lessons/(lesson-\d+)/edit-notes\.md", r"a1/\1"),
+            (r"plans/bio-drafts/([^/]+)/(?:changes|additions)\.md", r"bio/\1"),
+            (r"plans/history-drafts/([^/]+)/(?:changes|additions)\.md", r"hist/\1"),
+            (r"(?:plans/teacher-reads/live-checks|site/src/data/language-checks)/((?:bio|hist|a1)/[^/]+)\.json", r"\1"),
+        ):
+            if match := re.fullmatch(pattern, path):
+                refs.append(match.expand(replacement))
+        for page in refs:
+            if not page_life.parse_page_ref(page):
+                raise ValueError
+            pages.setdefault(page, []).append(path)
+    return pages
 
 
 def changed_paths(paths):
@@ -657,19 +686,24 @@ def github(reader, cwd, env):
             if is_not_found_result(result):
                 return None
             raise OSError
-        return json_depth.loads(result.stdout, max_depth=page_life._MAX_JSON_DEPTH)
+        value = json_depth.loads(result.stdout, max_depth=page_life._MAX_JSON_DEPTH)
+        if value is None:  # Only an actual 404 establishes absence (including for hidden pages).
+            raise ValueError
+        return value
 
     return get
 
 
-def hidden(page, read):
+def hidden(page, read, *, strict=False):
     """Only a readable false hides a page. Anything else counts as public."""
     kind, slug = page.split("/")
     try:
         # A course page at the same address stays readable, whatever the switch says.
-        return kind in SWITCH and read(SWITCH[kind].format(slug))["published"] is False and all(
+        return kind in SWITCH and (read(SWITCH[kind].format(slug)) or {}).get("published") is False and all(
             read.raw(f"site/src/content/docs/{page}{suffix}") is None for suffix in (".md", ".mdx"))
     except UNKNOWN:
+        if strict:
+            raise
         return False
 
 
@@ -717,14 +751,14 @@ def public_reader(get):
     return Reader(fetch)
 
 
-def target(get, head, pages, pr=None, public=None):
-    read = contents(get, head)
+def target(get, head, pages, pr=None, public=None, *, read=None, review_data=None):
+    read = read or contents(get, head)
     base = public if public is not None else public_reader(get)
     for page in pages:
-        if hidden(page, read):
+        if hidden(page, read, strict=pr is not None):
             yield Step(page, HIDDEN, 0, "")
         else:
-            yield from prove(page, read, get, pr, head, base)
+            yield from prove(page, read, get, pr, head, base, review_data)
 
 
 def comparison(get, base, head):
@@ -825,7 +859,7 @@ Related: docs/runbooks/publish-lesson-site.md, #3701""")
                 files.extend(get(f"pulls/{args.pr}/files?per_page=100&page={n}"))
             if len(files) != pr["changed_files"] or head != get(f"pulls/{args.pr}")["head"]["sha"]:
                 raise ValueError
-            rows = list(target(get, head, sorted({*changed(files), *recorded(files)}), (args.pr, head)))
+            rows = list(target(get, head, sorted(pr_paths(files)), (args.pr, head)))
         for row in rows:
             print(row)
         return max((row.code for row in rows), default=0)

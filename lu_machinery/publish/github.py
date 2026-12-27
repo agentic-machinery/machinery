@@ -824,6 +824,7 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
         not isinstance(configured_recorder_login, str) or not re.fullmatch(r"\S+", configured_recorder_login)
     ):
         raise gate.PublishBlocked("OPSEC: merge refused: the repository's verdict_recorder_login is invalid.")
+    reading_sources = True
     try:
         documents = []
         for operation, selectors in (("comments", {"number": number}), ("pr-files", {"number": number}), ("identity", {})):
@@ -845,17 +846,21 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
         repo_ref = entry[0].repo.key if entry is not None else _github_slug_or_none(dest)
         file_rows = [item for page in files for item in page]
         paths = pr_file_paths(file_rows)
+        reading_sources = False
         tier = classify_pr_files(file_rows, repository=repo_ref)
         # A review run on a Trivial head is held to Low's non-author rule.
         low_tier = tier in {"trivial", "low"}
         content = changes_learner_content(paths, repository=repo_ref)
-        verdict = lookup_verdict(
-            [item for page in pages for item in page], head, verdict_login, learner_content=content, low_tier=low_tier,
-        )
+        comments = [item for page in pages for item in page]
+        verdict = lookup_verdict(comments, head, verdict_login, learner_content=content, low_tier=low_tier)
         state = verdict.state
     except github_client.GitHubRateLimited:
         raise
     except Exception as exc:
+        if reading_sources:
+            raise gate.PublishBlocked(
+                f"PR #{number}  review evidence unknown ({type(exc).__name__}) — refresh files, comments and identity"
+            ) from None
         raise gate.PublishBlocked(
             f"OPSEC: merge refused: review seats unverifiable ({type(exc).__name__})."
         ) from None
@@ -910,7 +915,18 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
             ) from None
         if any(DEFAULT_STATUS_CONTEXT in (row.get("name"), row.get("context")) for row in rows):
             raise gate.PublishBlocked("OPSEC: merge refused: this head's review status has no verdict record.")
-    return None
+    return file_rows, comments, login
+
+
+def _require_enqueue_conditions(repo, number, head, evidence, reader, cwd, environment):
+    """Use the same fresh, paginated reads for the review gate and both enqueue routes."""
+    from lu_machinery.ops import page_proof
+
+    if repo.lower() == page_proof.SITE.lower():
+        from lu_machinery.ops import page_conditions
+
+        if refusal := page_conditions.check(number, head, evidence, reader, cwd, environment):
+            raise gate.PublishBlocked(refusal)
 
 
 def _keeper_custody_blocks_worker_recovery(dest: str, number: int, environment: dict[str, str]) -> None:
@@ -7455,9 +7471,13 @@ def publish(
             if verb == "repo-fork":
                 argv += ["--jq", ".html_url"]
         if verb == "pr-merge":
-            _refuse_incomplete_seats(
+            evidence_rows = _refuse_incomplete_seats(
                 dest, fields["number"], fields["match_head"], readiness_runner, cwd, environment,
             )
+            if recovery_queue and not already_queued:
+                _require_enqueue_conditions(
+                    gh_repo, fields["number"], fields["match_head"], evidence_rows, readiness_runner, cwd, environment,
+                )
         if verb == "run-force-cancel":
             _require_force_cancel_eligible(dest, gh_repo, fields["number"], readiness_runner, cwd, environment)
         # A stop can arrive while GitHub checks the head, review or queue. Refuse before spending a recovery.
@@ -7480,7 +7500,7 @@ def publish(
                         environment=environment,
                         match_head=head,
                     )
-                    _refuse_incomplete_seats(dest, number, head, readiness_runner, cwd, environment)
+                    evidence_rows = _refuse_incomplete_seats(dest, number, head, readiness_runner, cwd, environment)
                     default = _squash_text(
                         gh_repo,
                         {"number": number, "match_head": head},
@@ -7531,6 +7551,7 @@ def publish(
                         raise
                     except Exception:
                         print("queue-jump: priority evidence unreadable; enqueuing without jump", file=sys.stderr)
+                    _require_enqueue_conditions(gh_repo, number, head, evidence_rows, readiness_runner, cwd, environment)
                     _require_landing_inbox()
                     recovery.consume(path, dest, number, head, action, evidence)
                     enqueue_payload = temp / "enqueue.json"
