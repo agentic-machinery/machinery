@@ -246,6 +246,8 @@ def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tu
                     for key in present:
                         if key not in supplied:
                             merged[key] = parsed[key]
+                            if key == "landed":
+                                merged["landed_at"] = panel_values.isoformat_z(at)
                             supplied.add(key)
                 if _REPORT_FIELDS.issubset(supplied):
                     break
@@ -815,6 +817,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
             continue
         liveness = "dead" if obs == "dead" else ("alive" if (cto and state == "running") or obs == "alive" else "not_applicable" if state in {"finished", "missing"} else "unknown")
         at, report = _last_report(ctx, turn, now) if turn else (None if state == "missing" else "unknown", None)
+        landed_at = report.get("landed_at", at) if report else None
         age_anchor = panel_values.parse_iso_datetime(at if at != "unknown" else None)
         if age_anchor is None and turn is not None:
             if state == "finished":
@@ -881,7 +884,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
             "milestone": {"name": spec["milestone"], "url": f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None} if "milestone" in spec else None,
             "task": report["moving"] if report and owner_view else None,
             "blocker": (report["stuck"] or "None reported") if report and owner_view else None,
-            "landed": report.get("landed") if report and at and at.startswith(now.date().isoformat()) else None,
+            "landed": report.get("landed") if report and landed_at and landed_at.startswith(now.date().isoformat()) else None,
             "need": report.get("need") if report and owner_view else None,
             "workers": worker_rows if w_vis else None,
             "report_state": "not_applicable" if cto else "overdue" if overdue else "unknown" if at == "unknown" else "none" if at is None else "reported",

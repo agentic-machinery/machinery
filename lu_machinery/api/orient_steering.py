@@ -660,7 +660,8 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
     meta, items = _brief_src("coordinators", None, bound, now, age_s=age), []
     counts = {"working": 0, "waiting": 0, "attention": 0, "unowned": 0, "resting": 0, "unknown": 0, "total": 0}
     for row in data.get("coordinators") or []:
-        if not isinstance(row, Mapping):
+        # External registrations have no local turn to monitor in the brief.
+        if not isinstance(row, Mapping) or row.get("owner_state") == "external":
             continue
         counts["total"] += 1
         os_val = row.get("owner_state")

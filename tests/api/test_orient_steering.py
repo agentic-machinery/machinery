@@ -1034,7 +1034,7 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
 def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(tmp_path, monkeypatch, clean_caches):
     """Defect class: routine dependency PRs or late-report coordinators outrank real blockers, blocker prose cuts
     mid-sentence, a coordinator that ended still blocks with its old words, or brief invents a work-failure count when
-    Telemetry work_health is absent."""
+    Telemetry work_health is absent. External registrations must not trigger unknown local owner warnings."""
     from fastapi.responses import JSONResponse
 
     from lu_machinery.api import config as api_config
@@ -1068,6 +1068,7 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
         {"registry_available": True, "reporting_policy_available": True, "coordinators": [
             {"name": "A1 lessons", "state": "running", "attention": True, "report_state": "overdue", "blocker": None},
+            {"name": "Offsite", "state": "external", "owner_state": "external", "attention": False},
             {"name": "Ended", "state": "missing", "roster_state": "ended", "attention": False, "blocker": "An old blocker"},
             {"name": "CTO", "state": "missing", "roster_state": "ended", "attention": True, "blocker": "Another old blocker"},
             {"name": "Machinery", "state": "running", "roster_state": "assigned", "attention": False, "report_state": "ok",

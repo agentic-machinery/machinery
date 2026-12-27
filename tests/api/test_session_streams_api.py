@@ -1126,6 +1126,7 @@ def test_free_text_report_extracts_labelled_fields_without_guessing_or_leaking(m
     assert at == (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
     assert payload == {
         "landed": "PR #101 merged.", "moving": "Running checks.", "stuck": "",
+        "landed_at": (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z"),
         "need": "CTO decision on A1 retry cap.", "next": "Hand over to next A1 lead.",
     }
     # Unlabelled prose alone is never guessed as landed or needs.
@@ -1332,7 +1333,7 @@ def test_owner_message_keeps_contact_without_guessing_and_three_lines_clear_old_
     monkeypatch.setattr(coordinators, "_plane_root", lambda _: plane)
     read = coordinators._read_connection
     monkeypatch.setattr(coordinators, "_read_connection", lambda c: read(c, plane_root=plane))
-    now = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    now = datetime(2026, 12, 27, 0, 30, tzinfo=UTC)
     monkeypatch.setattr(coordinators, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda _tz: now)}))
     start = now - timedelta(hours=5)
     turn = {"task_id": "lead", "started_at": start.isoformat(), "status": "running", "run_nonce": "run",
@@ -1364,7 +1365,12 @@ def test_owner_message_keeps_contact_without_guessing_and_three_lines_clear_old_
         assert contact["owner_state"] == "works" and contact["model"] == turn["model"]
         assert contact["next"] is None and contact["last_report_at"] is None
         assert "Personal" not in str(contact)
-        send(8, "Needs: approval")
+        # A partial report after midnight must not re-date the prior day's finished work.
+        send(40, "Finished today: Prior batch\nNext: Review drills\nStuck: None")
+        send(8, "Next: Review exercises")
+        rollover = row()
+        assert rollover["next"] == "Review exercises" and rollover["landed"] is None
+        send(7.5, "Needs: approval")
         send(7, "Finished today: Checked lessons\nNext: Review drills\nStuck: None")
         send(6, "Next: /unsafe/location")
         status = row()
@@ -1399,7 +1405,8 @@ def test_private_external_area_never_in_public_roster_and_cto_only_once(monkeypa
 def test_daily_merges_exclude_yesterday_and_unrelated_ambiguity(monkeypatch, tmp_path):
     """A rolling window credits yesterday, or unrelated CTO work hides verified current-day results."""
     ctx = fixture_context(tmp_path)
-    now = datetime.now(UTC)
+    now = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    monkeypatch.setattr(coordinators, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda _tz: now)}))
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     repo = "example/public"
     turn = {"task_id": "lead", "run_nonce": "current", "orchestrator": {"stream": "epic:1"}, "status": "running"}
