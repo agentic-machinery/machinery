@@ -131,6 +131,14 @@ Use account a up before its reset and close account b:
   | `only_eligible` | no other account could take the work |
 
   `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
-  dispatcher keeps its default account, and no account is named. `budget_stale` and
+  dispatcher keeps its default account, and no account is named. Resets within one hour
+  count as equal so `largest_deficit` breaks ties; when every eligible non-reserved sibling
+  is `too_fast`, the least overspent sibling wins. Reviews (`for_review=True`) are never
+  held by the even line. Optional per-account overrides (`account_pace_overrides.json` in
+  the state root, or `$LU_ACCOUNT_PACE_OVERRIDES`) may specify an announced earlier reset
+  (`announced_reset_at`, `announced_target_pct` reached two hours before it) and outside
+  work (`outside_points`, `outside_until`, optional `outside_used_at_start` to shrink as usage
+  rises); both are merged once into Monitor's served routing budget, expire automatically, and
+  never open a paid route. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.

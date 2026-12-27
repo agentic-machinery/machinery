@@ -313,7 +313,7 @@ _WOULD_EXPIRE = _dec27_row("b", 60.0, 40.0 / 20.7 - 0.869, 20.7)  # deficit +0.8
     pytest.param(_TOO_FAST, _WOULD_EXPIRE, ("too_fast", "too_slow"), "b", "sibling_too_fast", id="recorded-27-december"),
     pytest.param(_TOO_FAST, _dec27_row("b", 60.0, 40.0 / 80.0, 80.0), ("too_fast", "ok"), "b", "sibling_too_fast",
                  id="sibling-on-pace-outside-its-window"),
-    pytest.param(_TOO_FAST, _dec27_row("b", 60.0, 3.0, 20.7), ("too_fast", "too_fast"), "a", "full_speed_window",
+    pytest.param(_TOO_FAST, _dec27_row("b", 60.0, 3.0, 20.7), ("too_fast", "too_fast"), "a", "largest_deficit",
                  id="all-too-fast"),
     pytest.param(_dec27_row("a", 70.0, 1.0, 15.0), _WOULD_EXPIRE, ("too_slow", "too_slow"), "a", "full_speed_window",
                  id="none-too-fast"),
@@ -537,3 +537,167 @@ def test_an_account_that_would_expire_is_not_held_by_its_even_line() -> None:
         served = state_router._public_routing_budget({"generated_at": _iso(now), "pools": {"claude:a": row}})
         starts[fallback] = dispatch_admission._meter_line("claude:a", served, now)["starts_at"]
     assert starts == {False: "2026-12-26T02:00:00Z", True: None}
+
+
+def _row(agent: str, acct: str, used: float, burn: float | None, hours: float, *, elapsed_h: float | None = None, **extra: Any) -> dict[str, Any]:
+    reset = _DEC27 + timedelta(hours=hours)
+    start = (_DEC27 - timedelta(hours=elapsed_h)) if elapsed_h is not None else (reset - timedelta(hours=168.0))
+    req = (100.0 - used) / hours
+    return {
+        "route": {"agent": agent, "account": acct}, "status": "cool", "target_model": "rolling",
+        "used_pct": used, "window_started_at": _iso(start), "weekly_resets_at": _iso(reset),
+        "required_burn_pct_per_hour": req, "burn_pct_per_hour": burn, "burn_3h_pct_per_hour": burn,
+        "pace_deficit_pct_per_hour": None if burn is None else req - burn, **extra,
+    }
+
+
+@pytest.mark.parametrize(("agent", "default", "pools", "for_review", "expected"), [
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 78, 1.25, 21.6), "claude:b": _row("claude", "b", 67, 0.42, 36.6)},
+                 False, ("b", "pace", "sibling_too_fast"), id="dec27-claude-too-fast-vs-too-slow"),
+    pytest.param("codex", "sub", {"codex:a": _row("codex", "sub", 52, 6.60, 157.25), "codex:b": _row("codex", "b-sub", 49, 5.66, 157.25 + 21 / 3600)},
+                 False, ("b-sub", "pace", "largest_deficit"), id="dec27-codex-21s-apart-both-too-fast"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 85, 2.50, 15.0), "claude:b": _row("claude", "b", 60, 2.15, 21.0)},
+                 False, ("b", "pace", "largest_deficit"), id="both-too-fast-6h-apart-least-overspent"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, 0.50, 100.0), "claude:b": _row("claude", "b", 20, 0.20, 100.5)},
+                 False, ("b", "pace", "largest_deficit"), id="resets-30m-apart-equal-deadline"),
+    pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 55, 0.37, 120.0), "agy:gemini:b": _row("agy", "b", 35, 1.50, 90.0)},
+                 True, ("a", "pace", "sibling_too_fast"), id="review-ignores-even-line-relieves-too-fast"),
+    pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 55, 0.37, 120.0), "agy:gemini:b": _row("agy", "b", 35, 1.50, 90.0)},
+                 False, ("b", "pace", "default_ahead_of_line"), id="ordinary-respects-even-line"),
+    pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 30, 0.50, 120.0), "agy:gemini:b": _row("agy", "b", 20, 0.50, 80.0, reserved_for_reviews=True)},
+                 True, ("b", "pace", "earliest_reset"), id="review-uses-reserved-account"),
+    pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 30, 0.50, 120.0), "agy:gemini:b": _row("agy", "b", 20, 0.50, 80.0, reserved_for_reviews=True)},
+                 False, ("a", "pace", "sibling_kept_for_reviews"), id="ordinary-skips-reserved-account"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 75, 0.50, 40.0, outside_points=30.0, outside_until=_iso(_DEC27 + timedelta(hours=8))), "claude:b": _row("claude", "b", 40, 0.50, 60.0)},
+                 False, ("b", "pace", "default_ahead_of_line"), id="outside-project-shifts-work-to-sibling"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, 0.50, 40.0, outside_points=30.0, outside_until=_iso(_DEC27 - timedelta(minutes=1))), "claude:b": _row("claude", "b", 40, 0.50, 60.0)},
+                 False, ("a", "pace", "earliest_reset"), id="outside-project-auto-expires"),
+    pytest.param("codex", "sub", {"codex:a": _row("codex", "sub", 40, 5.0, 157.0, elapsed_h=10.0, announced_reset_at=_iso(_DEC27 + timedelta(hours=12)), announced_target_pct=95.0), "codex:b": _row("codex", "b-sub", 5, 0.58, 157.0, elapsed_h=10.0)},
+                 False, ("sub", "pace", "earliest_reset"), id="announced-earlier-reset-wins-deadline"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, None, 80.0), "claude:b": _row("claude", "b", 40, 0.5, 90.0)},
+                 False, ("a", "default", "pace_unknown:a"), id="missing-reading-fails-closed-to-default"),
+])
+def test_account_choice_recorded_scenarios_table(
+    agent: str, default: str, pools: dict[str, dict[str, Any]], for_review: bool, expected: tuple[str, str, str],
+) -> None:
+    """Defect class (#3584): account choice regresses on recorded multi-account scenarios."""
+    budget = {
+        "generated_at": _iso(_DEC27), "pools": pools,
+        "credit_pools": {f"{agent}:a:api_credit": {"route": {"agent": agent, "account": "api"}, "use": "dispatch", "status": "cool", "pace_deficit_pct_per_hour": 5.0}},
+    }
+    choice = pool_pace.choose(agent, default, budget, lambda lbl: "api_key_label" if lbl == "api" else None,
+                              now=_DEC27, for_review=for_review)
+    assert (choice["chosen"], choice["source"], choice["reason"]) == expected
+    assert choice["chosen"] != "api"
+
+
+def test_local_overrides_flow_through_served_budget_to_admission_verdicts_and_choice(tmp_path, monkeypatch) -> None:
+    """Defect class (#3584): overrides only reach choose() while Monitor verdicts and admission hold work."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    now = datetime(2026, 12, 27, 9, 17, tzinfo=UTC)
+    ann, weekly_reset = now + timedelta(hours=12, minutes=43), now + timedelta(hours=157)
+    cfg, override_file = subscriptions.read_pace_config(), tmp_path / "account_pace_overrides.json"
+    monkeypatch.setenv(pool_pace.LOCAL_OVERRIDES_ENV, str(override_file))
+
+    def served(at: datetime) -> tuple[str | None, bool, dict[str, Any]]:
+        acct = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(at),
+            "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(weekly_reset), "window_minutes": 10080}}}, at, provider="codex")
+        snap = {"generated_at": _iso(at), "stale_after_s": subscriptions.STALE_AFTER_S,
+                "providers": [{"provider": "codex", "label": "Codex", "accounts": [{"account": "Codex b", **acct}]}]}
+        st = subscriptions.pool_statuses(snap, plans={}, now=at, config=cfg)
+        pv = state_router._pool_view({"subscriptions": snap, "pools": st}, {}, now=at)
+        pub = state_router._public_routing_budget({"generated_at": _iso(at), "pools": pv})
+        return dispatch_admission._meter_line("codex:b", pub, at)["starts_at"], pv["codex:b"]["held_by_line"], pub["pools"]["codex:b"]
+
+    assert served(now)[0] is not None  # without file: 40% at 11h into 168h week is held
+    override_file.write_text(
+        f'{{"codex:b": {{"announced_reset_at": "{_iso(ann)}", "announced_target_pct": 95.0, '
+        f'"outside_points": 20.0, "outside_used_at_start": 25.0, "outside_until": "{_iso(now + timedelta(hours=4))}"}}}}',
+        encoding="utf-8",
+    )
+    starts, held, row = served(now)
+    assert starts is None and held is False and row["announced_reset_at"] == _iso(ann)
+    # 15 of 20 outside points already spent (40 - 25) -> only 5 remain reserved on the served row.
+    assert row["outside_points"] == pytest.approx(5.0)
+    assert pool_pace._active_outside_points(row, weekly_reset, now, raw_used=40.0) == pytest.approx(5.0)
+    # After the announced reset time, the override expires and admission holds again.
+    after_starts, after_held, after_row = served(ann + timedelta(minutes=1))
+    assert after_starts is not None and after_held is True and "announced_reset_at" not in after_row
+    override_file.write_text("{corrupt", encoding="utf-8")
+    assert pool_pace.load_local_overrides(override_file) == {}
+
+
+def test_override_faults_and_edge_cases_fail_closed(tmp_path, monkeypatch) -> None:
+    """Defect classes (rev-3852-r1): scalar overflow, naive window_resets_at fail-open, 99% partial-outside
+    false used_up, fully reserved sibling false fallback, and watch/choose ranking divergence."""
+    now = datetime(2026, 12, 27, 9, 17, tzinfo=UTC)
+    reset_a, reset_b = now + timedelta(hours=30), now + timedelta(hours=60)
+    cfg, ov = subscriptions.read_pace_config(), tmp_path / "ov.json"
+    monkeypatch.setenv(pool_pace.LOCAL_OVERRIDES_ENV, str(ov))
+    a_acct = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {"weekly": {"used_pct": 85.0, "resets_at": _iso(reset_a), "window_minutes": 10080}}}, now, provider="claude")
+    b_acct = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(reset_b), "window_minutes": 10080}}}, now, provider="claude")
+    snap = {"generated_at": _iso(now), "stale_after_s": subscriptions.STALE_AFTER_S,
+            "providers": [{"provider": "claude", "label": "Claude", "accounts": [
+                {"account": "Claude a", **a_acct}, {"account": "Claude b", **b_acct}]}]}
+
+    # 1. Overflowing scalars, overflowing timezone conversion, tiny target_pct, and naive window_resets_at must never crash or apply.
+    ov.write_text(
+        f'{{"claude:a": {{"outside_points": {"1" + "0" * 310}, "outside_until": "{_iso(now + timedelta(hours=4))}", '
+        f'"announced_reset_at": "9999-12-31T23:59:59-01:00"}}, '
+        f'"claude:b": {{"outside_points": 20.0, "outside_until": "{_iso(now + timedelta(hours=4))}", "window_resets_at": "2026-12-29T21:17:00"}}}}',
+        encoding="utf-8",
+    )
+    st = subscriptions.pool_statuses(snap, plans={}, now=now, config=cfg)
+    assert "outside_points" not in st["claude:a"] and "announced_reset_at" not in st["claude:a"]
+    assert "outside_points" not in st["claude:b"]  # naive window_resets_at fails closed
+    # Tiny announced_target_pct bounds ramp ratio instead of raising OverflowError in _even_line.
+    ov.write_text(f'{{"claude:a": {{"announced_reset_at": "{_iso(now + timedelta(hours=10))}", "announced_target_pct": 1e-8}}}}', encoding="utf-8")
+    assert subscriptions.pool_statuses(snap, plans={}, now=now, config=cfg)["claude:a"]["held_by_line"] is True
+
+    # 2. Fully reserved sibling (60 left, 60 reserved) must NOT grant 36h full-speed fallback to claude:a at T-30h.
+    ov.write_text(f'{{"claude:b": {{"outside_points": 60.0, "outside_until": "{_iso(now + timedelta(hours=8))}"}}}}', encoding="utf-8")
+    st_res = subscriptions.pool_statuses(snap, plans={}, now=now, config=cfg)
+    assert st_res["claude:a"]["has_fallback"] is False and st_res["claude:a"]["full_speed"] is False
+
+    # 3. Partial outside reservation at 99% used with ok burn must report too_fast, never used_up.
+    row99 = _row("claude", "a", 99.0, 0.1, 10.0, outside_points=0.5, outside_until=_iso(now + timedelta(hours=6)))
+    assert pool_pace.account_verdict(row99, _DEC27)["verdict"] == "too_fast"
+
+    # 4. Announced-reset opening time above target_pct stays identical before and after ramp_end.
+    ann_reset = now + timedelta(hours=10)
+    r98 = _row("claude", "a", 98.0, 0.0, 60.0, announced_reset_at=_iso(ann_reset), announced_target_pct=95.0)
+    assert pool_pace.line(r98, now)["starts_at"] == pool_pace.line(r98, ann_reset - timedelta(hours=2))["starts_at"] == "2026-12-27T18:10:20Z"
+
+    # 5. account_watch.tick(dry_run=True) and pool_pace.choose() agree on served budgets with active overrides.
+    from lu_machinery.fleet import account_watch as aw
+
+    brief = tmp_path / "standby.md"
+    brief.write_text("# Standby\n", encoding="utf-8")
+    digest = aw.sha256_file(brief)
+    monkeypatch.setattr(aw, "_default_dispatch", lambda _cmd: (0, f'{{"worklist_brief_sha256": "{digest}"}}'))
+    for case, h_a, h_b, ov_json, want in (
+        ("outside", 18, 20, f'{{"claude:a": {{"outside_points": 56.0, "outside_until": "{_iso(now + timedelta(hours=8))}"}}}}', "b"),
+        ("announced", 30, 40, f'{{"claude:b": {{"announced_reset_at": "{_iso(now + timedelta(hours=12))}"}}}}', "a"),
+    ):
+        ov.write_text(ov_json, encoding="utf-8")
+        ra = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+            "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(now + timedelta(hours=h_a)), "window_minutes": 10080}}}, now, provider="claude")
+        rb = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+            "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(now + timedelta(hours=h_b)), "window_minutes": 10080}}}, now, provider="claude")
+        sn = {"generated_at": _iso(now), "stale_after_s": subscriptions.STALE_AFTER_S,
+              "providers": [{"provider": "claude", "label": "Claude", "accounts": [{"account": "Claude a", **ra}, {"account": "Claude b", **rb}]}]}
+        rds = subscriptions.PaceReadings(lambda p, r1=now + timedelta(hours=h_a), r2=now + timedelta(hours=h_b): [
+            (39.0, r1 if p == "claude:a" else r2, now - timedelta(hours=2)), (40.0, r1 if p == "claude:a" else r2, now)])
+        st_c = subscriptions.pool_statuses(sn, plans={}, now=now, config=cfg, readings=rds)
+        pub = state_router._public_routing_budget({"generated_at": _iso(now), "pools": state_router._pool_view({"subscriptions": sn, "pools": st_c}, {}, now=now)})
+        assert pool_pace.choose("claude", "a", pub, lambda _: None, now=now)["chosen"] == want, case
+        sd = tmp_path / f"aw-{case}"
+        aw.enqueue_item(sd, {"item_id": f"it-{case}", "repo": "machinery", "agent": "claude", "model": "claude-opus-5-6",
+            "mode": "read-only", "brief_path": str(brief), "brief_sha256": digest, "max_duration_s": 600,
+            "owner_coordinator": "claude-infra", "issue_ref": "agentic-machinery/machinery#3584", "track": "machinery",
+            "job_kind": "advice", "expires_at": _iso(now + timedelta(hours=50)), "owned_paths": []}, now=now)
+        rep = aw.tick(budget=pub, config=cfg, history_path=tmp_path / "none.jsonl", state_dir=sd, now=now, dry_run=True, notify_fn=lambda *_: True)
+        assert rep["pools"][f"claude:{want}"]["action"] == "would_dispatch", (case, rep["pools"])

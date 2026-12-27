@@ -1049,15 +1049,21 @@ def tick(
             report["pools"][pool] = {**fc, "action": "observe", "reason": "no_eligible_standby_job"}
 
         # Rank accounts only *within* an entry. Use the same signed pace and reset tie-breaks as dispatch.
-        def rank(pool: str, behind: set[str]) -> tuple:
+        def rank(pool: str, behind: set[str], buckets: dict[str, int], all_fast: bool,
+                 eff: dict[str, tuple[bool, float | None, dt.datetime | None, float | None]],
+                 use_eff_fs: bool) -> tuple:
             fc = report["pools"][pool]
+            full_speed, deficit, reset, room = eff[pool]
+            meter_reset = _moment(fc["window_resets_at"])
             return pool_pace.rank_key(
-                fc["final_day"],
-                _number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0,
-                _moment(fc["window_resets_at"]),
-                fc["remaining_pct"],
+                full_speed if use_eff_fs else fc["final_day"],
+                deficit if deficit is not None else (_number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0),
+                reset if reset is not None else meter_reset,
+                room if room is not None else fc["remaining_pct"],
                 reserved=pool_pace.is_review_reserved(pool, pools_map[pool]),
                 too_fast=pool in behind,
+                reset_bucket=buckets.get(pool),
+                all_too_fast=all_fast,
             )
 
         # A refusal ends with its allowance window, or when the entry leaves the list.
@@ -1080,9 +1086,24 @@ def tick(
                 continue
             pools = [pool for pool in eligible
                      if pool_matches_item(pool, item) and f"{pool}:{_entry_key(raw)}" not in refusals]
+            eff = {
+                p: pool_pace.effective_rank_inputs(
+                    pools_map[p], now, has_fallback=bool(verdicts[p].get("has_fallback")), verdict=verdicts[p])
+                for p in pools
+            }
             behind = pool_pace.giving_way({
-                pool: (verdicts[pool]["verdict"], report["pools"][pool]["remaining_pct"]) for pool in pools})
-            for pool in sorted(pools, key=lambda name: rank(name, behind)):
+                p: (verdicts[p]["verdict"], eff[p][3] if eff[p][3] is not None else report["pools"][p]["remaining_pct"])
+                for p in pools})
+            buckets = pool_pace.reset_buckets({
+                p: eff[p][2] if eff[p][2] is not None else _moment(report["pools"][p]["window_resets_at"])
+                for p in pools})
+            non_reserved = [p for p in pools if not pool_pace.is_review_reserved(p, pools_map[p])]
+            all_fast = len(non_reserved) >= 2 and all(verdicts[p]["verdict"] == "too_fast" for p in non_reserved)
+            use_eff_fs = any(
+                pools_map[p].get("announced_reset_at") is not None or pools_map[p].get("outside_points") is not None
+                for p in pools
+            )
+            for pool in sorted(pools, key=lambda name: rank(name, behind, buckets, all_fast, eff, use_eff_fs)):
                 fc = report["pools"][pool]
                 elapsed = time.monotonic() - began
                 at = now + dt.timedelta(seconds=elapsed)

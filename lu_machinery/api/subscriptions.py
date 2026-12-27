@@ -2161,6 +2161,7 @@ def pool_statuses(
     statuses = {pool: pool_status(_dict(rows.get(account)), pool=pool, plans=plans, now=now, model=models.get(pool),
                                   readings=readings, thresholds=thresholds)
                 for account, pool in pool_ids.items()}
+    pool_pace.apply_local_overrides(statuses, now)
     _judge_pools(statuses, now)
     return statuses
 
