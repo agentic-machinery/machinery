@@ -570,13 +570,16 @@ class _Collector:
         outer_guards: list[bool] = []
         for raw_seg, blank_seg, operator in segments:
             conditional = guarded and not chain_passed
-            # A separator inside a conditional group still depends on the outer guard.
+            # One segment can open or close several nested groups before its separator.
             for word in blank_seg.split():
-                if word != "{":
+                if word == "{":
+                    outer_guards.append(guarded)
+                elif outer_guards and word == "}":
+                    guarded = outer_guards.pop()
+                else:
+                    if outer_guards and word.startswith(("}>", "}<")):
+                        guarded = outer_guards.pop()
                     break
-                outer_guards.append(guarded)
-            if outer_guards and re.match(r"^}(?:\s|[<>]|$)", blank_seg):
-                guarded = outer_guards.pop()
             if operator in {"(", "$("}:
                 outer_guards.append(guarded)
             elif operator == ")" and outer_guards:
