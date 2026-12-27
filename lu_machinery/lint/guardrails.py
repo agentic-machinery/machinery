@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 RULES = {
+    "branch-reading": "a branch or language hint alone triggers review. Keep routing hints out of review flags.",
+    "release-liveness": "a dead owner can block new starts. Record owner_identity and release on proven death.",
     "scratch-retention": "a name prefix cannot prove a socket or FIFO exists. Check the entry mode with stat.",
     "root-binding": "an inherited marker can discard an explicit root. Validate the configured root directly.",
 }
@@ -35,16 +37,69 @@ def _marker(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith("_ROOT_DERIVED")
 
 
+def _call_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name):
+            return node.func.id
+        if isinstance(node.func, ast.Attribute):
+            return node.func.attr
+    return None
+
+
+def _routing_is_review(node: ast.If) -> bool:
+    """A target or routing hint alone must not satisfy the review flag disjunction."""
+    for term in ast.walk(node.test):
+        if _call_name(term) != "any" or not isinstance(term, ast.Call) or not term.args:
+            continue
+        flags = term.args[0]
+        if not isinstance(flags, (ast.List, ast.Tuple, ast.Set)):
+            continue
+        attrs = {item.attr for item in flags.elts if isinstance(item, ast.Attribute)}
+        if attrs & {"branch", "language_lane"} and attrs & {"review_mode", "risk", "review_profile"}:
+            return any(_call_name(n) == "check_branch_author_families" for stmt in node.body for n in ast.walk(stmt))
+    return False
+
+
+def _missing_identity(node: ast.Dict) -> bool:
+    fields = {k.value: v for k, v in zip(node.keys, node.values, strict=True) if isinstance(k, ast.Constant)}
+    schema = fields.get("schema")
+    return (isinstance(schema, ast.Name) and schema.id == "RELEASE_HOLD_SCHEMA"
+            and "pid" in fields and "owner_identity" not in fields)
+
+
+def _unfenced_refusals(node: ast.FunctionDef) -> Iterator[int]:
+    """A positive dead-owner check must let admission proceed before an active-hold refusal."""
+    for stmt in node.body:
+        if isinstance(stmt, ast.If):
+            tests = stmt.test.values if isinstance(stmt.test, ast.BoolOp) and isinstance(stmt.test.op, ast.Or) else [stmt.test]
+            if (any(_call_name(test) == "_release_hold_owner_dead" for test in tests)
+                    and stmt.body and isinstance(stmt.body[0], ast.Return)
+                    and isinstance(stmt.body[0].value, ast.Constant) and stmt.body[0].value.value is None):
+                return
+        if isinstance(stmt, ast.Return) and any(isinstance(n, ast.Name) and n.id == "RELEASE_HOLD_ACTIVE"
+                                                for n in ast.walk(stmt)):
+            yield stmt.lineno
+
+
 def scan(source: str) -> Iterator[tuple[int, str]]:
     """Yield the line and rule of each finding without executing the input."""
     roots = "_ROOT_DERIVED" in source
     endpoints = "startswith" in source and ("S_ISSOCK" in source or "S_ISFIFO" in source)
-    if not (roots or endpoints):
+    reviews = "check_branch_author_families" in source
+    holds = "RELEASE_HOLD_SCHEMA" in source or "RELEASE_HOLD_ACTIVE" in source
+    if not (roots or endpoints or reviews or holds):
         return
     tree = ast.parse(source)
     markers = {target.id for node in tree.body if isinstance(node, ast.Assign) and _marker(node.value)
                for target in node.targets if isinstance(target, ast.Name)}
     for node in ast.walk(tree):
+        if reviews and isinstance(node, ast.If) and _routing_is_review(node):
+            yield node.lineno, "branch-reading"
+        if holds and isinstance(node, ast.Dict) and _missing_identity(node):
+            yield node.lineno, "release-liveness"
+        if holds and isinstance(node, ast.FunctionDef):
+            for line in _unfenced_refusals(node):
+                yield line, "release-liveness"
         if endpoints and isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and _prefix_or_type(node):
             yield node.lineno, "scratch-retention"
         if (roots and isinstance(node, ast.Compare) and any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops)

@@ -68,7 +68,7 @@ _HINTS = {
     "hook-environment": "the in-process hook can set keys outside monkeypatch. "
                         "Yield the binding inside with patch.dict(os.environ) to restore all keys.",
     "signal-window": "a signal after readiness can leave the shell blocked before its trap runs. "
-                     "Bound the read with -t or arrange an explicit wake after signalling.",
+                     "Bound the shell read with -t.",
     "partial-json": "a child creates the JSON file before finishing its write. "
                     "Write a sibling temporary file and replace the watched path atomically.",
     "sleep": f"time.sleep or asyncio.sleep hides a wait; {_WAIT_FIX}",
@@ -689,8 +689,9 @@ def load_entries(path: Path) -> list[WaitFinding]:
 
 
 def write_baseline(path: Path, entries: Sequence[WaitFinding]) -> None:
-    if any(entry.kind == "partial-json" for entry in entries):
-        raise ValueError(_HINTS["partial-json"])
+    for entry in entries:
+        if entry.kind not in _KINDS:
+            raise ValueError(_HINTS.get(entry.kind, f"Unknown test wait kind: {entry.kind}"))
     payload = {
         "schema": SCHEMA,
         "entries": [

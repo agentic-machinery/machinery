@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lu_machinery.lint.lint_test_waits import collect, evaluate, write_baseline
+import pytest
+
+from lu_machinery.lint.lint_test_waits import WaitFinding, collect, evaluate, write_baseline
 
 
 def _tree(tmp_path: Path, source: str) -> tuple[Path, Path]:
@@ -196,3 +198,13 @@ IFS= read -r token < "$PIPE"
     sample = root / "tests/test_sample.py"
     sample.write_text(source.replace("read -r", "read -r -t 10"), encoding="utf-8")
     assert evaluate(root, baseline) == []
+
+
+def test_fixture_violations_cannot_corrupt_a_readable_baseline(tmp_path: Path) -> None:
+    root, baseline = _tree(tmp_path, "def test_fixture(): pass")
+    write_baseline(baseline, [])
+    for kind, remedy in (("hook-environment", r"patch\.dict"), ("signal-window", "-t")):
+        entry = WaitFinding("tests/test_fixture.py", kind, "test_fixture", "a" * 64, 0)
+        with pytest.raises(ValueError, match=remedy):
+            write_baseline(baseline, [entry])
+        assert evaluate(root, baseline) == []

@@ -1,4 +1,4 @@
-"""Recount the fixture rules against confirmed incidents, without executing old code."""
+"""Recount fixture and machinery rules against confirmed incidents, without executing old code."""
 
 import argparse
 import hashlib
@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from lu_machinery.common import json_depth
+from lu_machinery.lint.guardrails import scan
 from lu_machinery.lint.lint_test_waits import _scan_source
 
 HERE = Path(__file__).resolve().parent
@@ -19,11 +20,13 @@ def git(*args: str) -> str:
 
 
 def touched(commit: str) -> set[str]:
-    return set(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit, "--", "tests").split("\0"))
+    return set(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit, "--", "tests", "lu_machinery").split("\0"))
 
 
 def markers(commit: str, path: str) -> set[tuple[str, str]]:
     text = git("show", f"{commit}:{path}")
+    if path.startswith("lu_machinery/"):
+        return {(kind, path) for _, kind in scan(text)}
     if not any(all(token in text for token in tokens) for tokens in (
         ("write_text", "argv", "exists"), ("installed_hook_env", "--agy-hook"), ("trap ", "send_signal"),
     )):
@@ -38,13 +41,15 @@ def caught(case: dict) -> bool:
     bad, fix = case["broken"], case["repair"]
     if case["repo"] != "machinery" or bad is None:
         return False
-    for path in touched(bad) & touched(fix):
+    # The initial import has no parent. Its pre-import tree is empty here.
+    has_parent = len(git("rev-list", "--parents", "-1", bad).split()) > 1
+    for path in sorted(touched(bad) & touched(fix)):
         if not path.endswith(".py") or not git("ls-tree", bad, "--", path) or not git("ls-tree", fix, "--", path):
             continue
         failures = markers(bad, path)
         if not failures:
             continue
-        before = markers(bad + "^", path) if git("ls-tree", bad + "^", "--", path) else set()
+        before = markers(bad + "^", path) if has_parent and git("ls-tree", bad + "^", "--", path) else set()
         if (failures - before) & (markers(fix + "^", path) - markers(fix, path)):
             return True
     return False
