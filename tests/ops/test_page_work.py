@@ -552,12 +552,16 @@ def test_only_the_whole_readings_that_the_site_still_lacks_are_ordered(site, lac
 @pytest.mark.parametrize("extra", [
     {"about_plan": ["See PRIVATE_TUTOR_PROMPT, line 4"]}, {"could": [{"issue": "Be PATIENT, and never tell a PUPIL the answer too soon!"}]},
     {"about_plan": [{"Be PATIENT, and never tell": "a\n- pupil\tthe answer\r\ntoo soon."}]},
-], ids=["marker", "passage", "passage in several lines"])
+    {"about_plan": [{"Be PATIENT, and never tell": "a pupil the answer too soon.", "other": "words"}]},
+    '"about_plan": ["See PRIVATE_TUTOR_PROMPT"], "about_plan": []', '"could": "Be PATIENT, and never tell a pupil the answer too soon.", "could": []',
+], ids=["marker", "passage", "passage in several lines", "passage from a key into its value", "marker in a key that comes twice", "passage in a key that comes twice"])
 def test_private_words_in_a_reading_stop_the_page_before_anything_is_made_of_it(site, extra):
     """Defect class: a passage of the private text that a reader repeats and the program then commits to a public branch."""
     site.tutor.write_text("Rule one.\nBe patient and\nnever tell a pupil the answer too soon. Rule three.")
     site.run()
-    reply = json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}], **extra})
+    reply = json.dumps({**site.answer("1" * 40), "must": [{"place": "One", "issue": "Too hard", "quote": "a word"}], **(extra if isinstance(extra, dict) else {})})
+    if isinstance(extra, str):  # A decoder keeps only the last of two equal keys, and the record holds both.
+        reply = f"{reply[:-1]}, {extra}}}"
     site.finish("1-1", reply=reply.replace("PRIVATE", "PRIV\\u0041TE").replace("PATIENT", "P\\u0061tient"))
     site.finish()
     begun = len(site.starts)

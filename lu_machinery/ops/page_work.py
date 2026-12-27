@@ -342,15 +342,18 @@ def _ids(row: Row) -> list[str]:
     return re.findall(r"[^\s,]+", str(row.get("id")))
 
 
-def _strings(value: object) -> Iterator[str]:
-    """Every text inside a decoded answer, as it reads without the escapes of JSON."""
-    if isinstance(value, dict):
-        value = [*value, *value.values()]
-    if isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
-    elif isinstance(value, str):
-        yield value
+def _plain(raw: str) -> str:
+    """An answer as a person reads it in the record: every character stays in its place, only the escapes of JSON are resolved.
+
+    A decoder would drop the first of two equal keys and change the order, and the record holds the answer as it came.
+    """
+    def letters(found: re.Match[str]) -> str:
+        try:
+            return str(_json(f'"{found[0]}"'))
+        except ValueError:
+            return found[0]
+
+    return re.sub(r"(?:\\u[0-9a-fA-F]{4})+|\\.", letters, raw)
 
 
 def repair_order(page: str, pull: Row, points: Sequence[Row], task_id: str) -> tuple[str, list[str]]:
@@ -715,10 +718,11 @@ class Work(runner.Runner):
 
     def _private(self, attempt: Row) -> bool:
         """Whether an answer repeats the private text, from which nothing may reach a brief, a command or a record."""
-        said = "\n".join(_strings(self._reply(attempt)))
+        raw = self._answer(attempt)
+        said = _plain(raw)
         words = re.findall(r"\w+", said.casefold())
         private = f" {' '.join(re.findall(r'\w+', self.private.read_text(encoding='utf-8').casefold()))} "
-        return history.looks_private(said) or history.looks_private(self._answer(attempt)) or any(
+        return history.looks_private(said) or history.looks_private(raw) or any(
             f" {' '.join(words[n:n + _COPIED])} " in private for n in range(len(words) - _COPIED + 1))
 
     def _teacher_form(self, attempt: Row) -> bool:
