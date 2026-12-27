@@ -14,6 +14,7 @@ from starlette.requests import Request
 
 from lu_machinery.api.telemetry_router import _caller
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.signals.detectors import monitor_reports
 from lu_machinery.signals.loop import TickSummary, run_tick
 from lu_machinery.signals.notify import FleetCommsNotifier
 from lu_machinery.telemetry.query import PUBLIC_CALLER, TRUSTED_CALLER
@@ -32,9 +33,12 @@ def test_other_report_cannot_mask_a_stopped_job_or_clear_it_with_an_empty_or_wro
     plane = tmp_path / "plane"
     fleet, owner = FleetCommsNotifier(plane_root=plane), _FakeOwnerNotifier()
     now = datetime.now(UTC)
-    fault = "stopped"
+    fault = "publishing"
+    elapsed = 0.0
+    monkeypatch.setattr(monitor_reports, "monotonic", lambda: elapsed, raising=False)
 
     def respond(_opener: Any, req: urllib.request.Request, **_kwargs: Any) -> io.BytesIO:
+        nonlocal elapsed
         if req.selector == "/api/health":
             health = {"status": "ok", "checked_at": now.isoformat(), "snapshots": {"collector_heartbeat": {"age_s": 0}}}
             return io.BytesIO(json.dumps(health).encode())
@@ -49,6 +53,12 @@ def test_other_report_cannot_mask_a_stopped_job_or_clear_it_with_an_empty_or_wro
         if broken and fault == "stopped" and caller is PUBLIC_CALLER:
             raise urllib.error.HTTPError(req.full_url, 503, "visibility_unconfirmed", None, None)
         age = 1318 if broken and fault == "stopped" else 14
+        if fault == "publishing":
+            # A new public report appears one second into a two-second trusted read.
+            if caller is TRUSTED_CALLER:
+                elapsed = 2.0
+            else:
+                age = -1
         scopes = caller.scopes
         if broken and fault == "wrong-scope":
             scopes = PUBLIC_CALLER.scopes if caller is TRUSTED_CALLER else TRUSTED_CALLER.scopes
@@ -70,6 +80,10 @@ def test_other_report_cannot_mask_a_stopped_job_or_clear_it_with_an_empty_or_wro
             fleet_notifier=fleet, owner_notifier=owner, now_fn=lambda: now, heartbeat_fn=lambda: (True, "ok"),
         )
 
+    # A publication between reads must not open a stale case for one tick.
+    fresh = tick()
+    assert fresh.status == "ok" and fresh.cases_opened == fresh.escalations_sent == 0
+    fault = "stopped"
     assert tick().escalations_sent == 1
     with AuthorityService(root=plane) as service:
         lease = service.claim_next_delivery("codex-monitor", "test-reader")
