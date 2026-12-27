@@ -204,6 +204,15 @@ already applied. It never falls back to host roots. General temporary
 directories keep top-level hard-link protection and save unpublished Git work
 before quarantine; older entries without `git_checked` keep `purge_git_metadata`.
 
+### Antigravity session scratch
+
+The hourly default-root pass also checks each configured AGY home's `brain/<session>/scratch`.
+Run `tmp_sweep --unattributed-scratch --summary` without `--apply` for `agy_scratch.count` and `gb`.
+Allow 12 quiet hours after settled work, 24 without attribution. Conversation and transcript
+activity protects the session. Their seven-day rule stays unchanged. Loose and Git-ignored
+files join the verified 14-day recovery above with a member list. Purge follows next run.
+For disk census add `{"name":"worker_scratch","paths":[],"retention_days":1}` on the homes' filesystem.
+
 ### Other scratch
 
 `tmp_sweep` considers only direct children of the temp root. With
