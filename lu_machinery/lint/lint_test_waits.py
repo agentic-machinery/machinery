@@ -435,7 +435,7 @@ class _Scanner(ast.NodeVisitor):
                 and observed.slice.value == "timeout"
                 and isinstance(expected, ast.Call) and self.resolve(expected.func) == "pytest.approx"
                 and expected.args and isinstance(expected.args[0], ast.Constant)
-                and isinstance(expected.args[0].value, (int, float))
+                and isinstance(expected.args[0].value, (int, float)) and not isinstance(expected.args[0].value, bool)
                 and 0 < expected.args[0].value < self._timeouts[-1]):
             self._add("timeout-budget", self._scope(), node)
         self.generic_visit(node)
@@ -443,7 +443,7 @@ class _Scanner(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         for kw in node.keywords:
             if (kw.arg == "timeout_s" and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, (int, float))):
+                    and isinstance(kw.value.value, (int, float)) and not isinstance(kw.value.value, bool)):
                 self._timeouts[-1] = kw.value.value
         resolved = self.resolve(node.func)
         if node.args and resolved == "subprocess.Popen":

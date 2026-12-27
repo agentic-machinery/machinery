@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,6 +24,11 @@ def touched(commit: str) -> set[str]:
     return set(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit, "--", "tests", "lu_machinery").split("\0"))
 
 
+@cache
+def date_exceptions() -> set[lint_test_dates.DateFinding]:
+    return set(lint_test_dates.load_entries(HERE.parents[2] / lint_test_dates.BASELINE_PATH))
+
+
 def markers(commit: str, path: str) -> set[tuple[str, str]]:
     text = git("show", f"{commit}:{path}")
     if path.startswith("lu_machinery/"):
@@ -30,20 +36,19 @@ def markers(commit: str, path: str) -> set[tuple[str, str]]:
     hits = set()
     if any(all(token in text for token in tokens) for tokens in (
         ("write_text", "argv", "exists"), ("installed_hook_env", "--agy-hook"), ("trap ", "send_signal"),
-        ("timeout_s", "approx"), ("sleep",),
+        ("timeout_s", "approx"),
     )):
         waits, error = lint_test_waits._scan_source(text, path)
         if error:
             raise ValueError(error)
-        allowed = set(lint_test_waits.load_entries(lint_test_waits.BASELINE_PATH))
         for wait in waits:
-            if wait.kind in {"partial-json", "hook-environment", "signal-window", "timeout-budget", "timer-poll"} and wait not in allowed:
+            if wait.kind in {"partial-json", "hook-environment", "signal-window", "timeout-budget"}:
                 hits.add((wait.kind, wait.scope))
     if "20" in text and "=" in text:
         dates, error = lint_test_dates._scan_source(text, path)
         if error:
             raise ValueError(error)
-        fixed = set(lint_test_dates.load_entries(lint_test_dates.BASELINE_PATH))
+        fixed = date_exceptions()
         hits.update((date.kind, date.scope) for date in dates if date.kind == "query-param" and date not in fixed)
     return hits
 
@@ -61,7 +66,10 @@ def caught(case: dict) -> bool:
         if not failures:
             continue
         before = markers(bad + "^", path) if has_parent and git("ls-tree", bad + "^", "--", path) else set()
-        if (failures - before) & (markers(fix + "^", path) - markers(fix, path)):
+        # Moving a violation to another helper in this file is not a repair.
+        remaining = {kind for kind, _ in markers(fix, path)}
+        candidates = (failures - before) & markers(fix + "^", path)
+        if any(kind not in remaining for kind, _ in candidates):
             return True
     return False
 

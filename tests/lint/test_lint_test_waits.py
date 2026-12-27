@@ -226,5 +226,7 @@ def test_remaining():
     assert evaluate(root, baseline) == []
     sample.write_text(source.replace('seen["timeout"]', 'seen["price"]'))
     assert evaluate(root, baseline) == []
+    sample.write_text(source.replace("approx(2.0", "approx(True"))
+    assert evaluate(root, baseline) == []
     sample.write_text(source.replace('request(timeout_s=30)', 'request(timeout_s=2)'))
     assert evaluate(root, baseline) == []
