@@ -15,7 +15,7 @@ from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
 from lu_machinery.signals import ledger
 from lu_machinery.signals.detectors.stalls import GraphQL, _graphql
 from lu_machinery.signals.detectors.telemetry import DEFAULT_HTTP_TIMEOUT_S
-from lu_machinery.signals.types import DetectorOutput, ReadingStatus, SignalReading, SignalSpec
+from lu_machinery.signals.types import CaseState, DetectorOutput, ReadingStatus, SignalReading, SignalSpec
 
 # A publication can still be broken after main moves. Follow each workflow independently.
 PUBLICATIONS = {
@@ -50,7 +50,7 @@ def _reading(subject: str, sha: str, state: str | None, **detail: Any) -> Signal
     if state in _RED:
         return SignalReading(subject, ReadingStatus.BREACHED, "check_failed", evidence_ref=sha,
                              detail={"conclusion": state, **detail})
-    return SignalReading(subject, ReadingStatus.UNKNOWN, "check_pending")
+    return SignalReading(subject, ReadingStatus.UNKNOWN, "check_pending", evidence_ref=sha, detail=detail)
 
 
 def heads(repo: str, slug: str, graphql: GraphQL) -> list[SignalReading]:
@@ -154,22 +154,32 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
 
     with ledger.connect_ledger() as conn:
         rows = ledger.fetch_action_rows(conn, signal_id=spec.id)
-    previous = [c for c in ledger.reconstruct_cases_from_rows(rows).values() if c.status != "resolved"]
+    cases = ledger.reconstruct_cases_from_rows(rows)
+    previous = [c for c in cases.values() if c.status != "resolved"]
     # A worker can outlive the main case. Bind the assignment to its committed start intent.
     intents: dict[str, str] = {}
-    claims: dict[tuple[str, str], tuple[str, dict[str, list[int]]]] = {}
+    claims: dict[tuple[str, str], tuple[CaseState, str, dict[str, list[int]]]] = {}
+    workflow_owners: dict[tuple[str, str], set[str]] = {}
     history: dict[str, dict[str, Any]] = {}
     open_ids = {c.case_id: c for c in previous}
     for row in rows:
         key = row["case_id"]
         if row["event"] == "intent":
             intents[key] = row["evidence_ref"]
+        meta = row["metadata"] or {}
+        if row["reason_code"] == "workflow_covered":
+            claim = claims.get((row["subject"].split(":")[1], row["evidence_ref"]))
+            if claim and claim[1] == meta["worker"]:
+                claim[2].update(meta["workflows"])
         if row["event"] != "acted":
             continue
-        meta = row["metadata"] or {}
         started = row["reason_code"] == "repair_started"
-        if started and row["subject"].startswith("main:") and key in intents:
-            claims[row["subject"].split(":")[1], intents[key]] = (meta["owner"], meta.get("workflows", {}))
+        if started and key in intents:
+            kind, repo, *_ = row["subject"].split(":")
+            if kind == "main":
+                claims[repo, intents[key]] = (cases[key], meta["owner"], dict(meta.get("workflows", {})))
+            elif kind in {"nightly", "publication"}:
+                workflow_owners.setdefault((repo, intents[key]), set()).add(meta["owner"])
         case = open_ids.get(key)
         if case and meta.get("owner") == case.owner:
             detail = history.setdefault(case.subject, {"sent": set()})
@@ -183,9 +193,15 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
     for main in readings:
         if main.subject.startswith("main:") and main.status == ReadingStatus.BREACHED:
             repo = main.subject.split(":")[1]
+            main.detail["workflow_owners"] = workflow_owners.get((repo, str(main.evidence_ref)), set())
             main.detail["workflows"] = {
                 r.subject: [r.detail["run"], r.detail["attempt"]] for r in readings
                 if r.subject.startswith((f"nightly:{repo}:", f"publication:{repo}:"))
-                and r.status == ReadingStatus.BREACHED and r.evidence_ref == main.evidence_ref and "run" in r.detail
+                and r.status != ReadingStatus.CLEAR and r.evidence_ref == main.evidence_ref and "run" in r.detail
+            }
+            main.detail["matching_workers"] = {
+                c.owner for c in previous if c.owner and c.subject in main.detail["workflows"]
+                and c.owner in main.detail["workflow_owners"]
+                and history.get(c.subject, {}).get("assigned_run") == tuple(main.detail["workflows"][c.subject])
             }
     return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts, claims)))

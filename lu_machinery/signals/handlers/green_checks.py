@@ -139,6 +139,15 @@ def decision(case: CaseState | None, reading: SignalReading, active: set[str],
                 if kind in {"main", "pr"} and "repair_handoff" not in sent:
                     return "handoff", None
                 return "wait", None
+    if kind == "main" and (not case or not _assigned(case)):
+        for worker in reading.detail.get("matching_workers", ()):
+            if worker in active:
+                return "wait", None
+            settlement = _settlement(worker)
+            if settlement == "unknown":
+                return "wait", None
+            if settlement == "clean":
+                return ("wait" if "repair_handoff" in sent else "handoff"), None
     if kind == "pr":
         pr = reading.detail["pr"]
         owner = author(repo, pr)
@@ -209,9 +218,11 @@ def task_name(case: CaseState) -> str:
 
 
 def ready(readings: list[SignalReading], previous: list[CaseState],
-          attempts: int | None = None, claims: dict[tuple[str, str], tuple[str, dict[str, list[int]]]] | None = None) -> list[SignalReading]:
+          attempts: int | None = None,
+          claims: dict[tuple[str, str], tuple[CaseState, str, dict[str, list[int]]]] | None = None,
+          ) -> list[SignalReading]:
     """Reserve places in the order the loop processes cases. Waiting does not consume an attempt."""
-    if not any(r.status == ReadingStatus.BREACHED for r in readings):
+    if not any(r.status == ReadingStatus.BREACHED or (claims and "run" in r.detail) for r in readings):
         return readings
     cases = {c.subject: c for c in previous}
     result = []
@@ -230,16 +241,22 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
         return not row.subject.startswith("main:"), prior.action_attempts + prior.admission_holds if prior else 0, row.subject
 
     for reading in sorted(readings, key=priority):
+        kind, repo, *_ = reading.subject.split(":")
+        head = (repo, str(reading.evidence_ref))
+        claim = (claims or {}).get(head)
+        if claim and claim[1] in active and "run" in reading.detail and reading.subject not in claim[2]:
+            # The first matching run can surface after assignment, even after main has moved.
+            reading.detail["cover"] = (claim[0], claim[1])
         if reading.status != ReadingStatus.BREACHED:
             result.append(reading)
             continue
-        kind, repo, *_ = reading.subject.split(":")
-        head = (repo, str(reading.evidence_ref))
+        if kind == "main" and active.intersection(reading.detail.get("workflow_owners", ())):
+            result.append(replace(reading, actionable=False))
+            continue
         if kind in {"nightly", "publication"}:
             covered = head in red_main
-            claim = (claims or {}).get(head)
             if claim:
-                owner, workflows = claim
+                _, owner, workflows = claim
                 try:
                     settlement = "unknown" if owner in active else _settlement(owner)
                 except _UNAVAILABLE:

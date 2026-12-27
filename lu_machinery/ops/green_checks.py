@@ -103,7 +103,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(UTC)
     try:
         with ledger.connect_ledger() as conn:
-            cases = list(ledger.reconstruct_cases_from_rows(ledger.fetch_action_rows(conn, signal_id=SIGNAL)).values())
+            # A coverage receipt can follow resolution. It does not extend main downtime.
+            rows = ledger.fetch_action_rows(conn, signal_id=SIGNAL)
+            cases = list(ledger.reconstruct_cases_from_rows(
+                [r for r in rows if r.get("reason_code") != "workflow_covered"]).values())
     except ledger.LedgerUnavailableError:
         parser.exit(1, "Cannot read the Signals ledger. Check status is unknown.\n")
     until = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)

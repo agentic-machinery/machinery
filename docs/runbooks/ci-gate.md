@@ -821,8 +821,11 @@ The old failed run stays visible until fresh evidence shows recovery.
 | Asked a person and settled | Wait | Wait | Resolve | Assign | Wait | Assign |
 | Attempts spent and no live worker | Hand off once | Wait | Resolve | Hand off once | Hand off once | Hand off once |
 
-A main assignment records the scheduled and publication failures it covers. After
-clean settlement the same failed runs stay covered, even when main moves. A new
+A main assignment records scheduled and publication runs on the same commit, including
+runs still in progress. The loop records runs that first appear while that worker is
+active. These receipts do not extend main downtime. If the workflow worker started
+first, it holds the main assignment for that commit. After clean settlement the same
+failed runs stay covered, even when main moves. A new
 attempt, run or commit gets a fresh decision. A request to a person covers only
 the failure that prompted it.
 

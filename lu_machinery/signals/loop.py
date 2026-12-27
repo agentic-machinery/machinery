@@ -669,6 +669,19 @@ def run_tick(
                 prefix = f"{spec.id}::"
                 ladder = registry.stall_ladder if spec.level == "stalled" else None
                 due_stalls: list[_DueStall] = []
+                if spec.handler == CHECK_HANDLER:
+                    for reading in output.readings:
+                        if cover := reading.detail.get("cover"):
+                            primary, worker = cover
+                            run = [reading.detail["run"], reading.detail["attempt"]]
+                            append_action(
+                                conn, case_id=primary.case_id, case_ref=primary.case_ref, signal_id=spec.id,
+                                subject=primary.subject, occurrence_id=primary.occurrence_id, event="verified",
+                                actor="signal-loop", registry_version=registry.version_sha256,
+                                reason_code="workflow_covered", evidence_ref=reading.evidence_ref,
+                                metadata={"worker": worker, "workflows": {reading.subject: run}}, occurred_at=now,
+                            )
+                    conn.commit()
                 if (ladder is not None or spec.handler == CHECK_HANDLER) and output.source_unknown:
                     unknown_sources += 1
                     output = _with_unreadable_source(output, open_cases)

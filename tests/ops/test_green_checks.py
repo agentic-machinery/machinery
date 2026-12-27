@@ -117,3 +117,20 @@ def test_unassigned_incident_does_not_name_the_default_lane_as_a_repair_worker()
     from lu_machinery.ops.green_checks import Diagnosis, page
     html = page([incident("main:public", owner="cto")], NOW, lambda c: Diagnosis())
     assert "waiting" in html and ">cto<" not in html
+
+
+def test_late_workflow_coverage_does_not_extend_resolved_main_downtime(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    from lu_machinery.ops import green_checks as report
+
+    now = datetime.now(UTC)
+    end = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
+    rows = [dict(case_id="id", case_ref="SIG-A12345678901", occurrence_id="occ", signal_id=report.SIGNAL,
+                 subject="main:public", event=event, reason_code=reason, occurred_at=end - timedelta(minutes=ago))
+            for ago, event, reason in [(25, "observed", "check_failed"), (10, "resolved", "verified_clear"),
+                                       (5, "verified", "workflow_covered")]]
+    monkeypatch.setattr(report.ledger, "connect_ledger", lambda: nullcontext(None))
+    monkeypatch.setattr(report.ledger, "fetch_action_rows", lambda conn, signal_id: rows)
+    assert report.main(["--weekly"]) == 0
+    assert "900 repository-seconds" in capsys.readouterr().out

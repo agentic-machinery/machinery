@@ -513,3 +513,61 @@ def test_same_red_branch_after_clean_exit_hands_off_once_then_new_head_gets_succ
                           owner_notifier=_FakeOwnerNotifier(), heartbeat_fn=lambda: (True, "ok"))
         assert not result.circuits_tripped
     assert starts == [HEAD, "c" * 40] and [row["recipient"] for row in fleet.sent] == ["claude-cto"]
+
+
+@pytest.mark.parametrize("first", ["in_progress", "rest_late", "main_pending", "graphql_late", "after_main", "reverse_clean"])
+def test_one_worker_for_either_arrival_order_of_a_main_and_workflow_failure(
+        first, signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    from lu_machinery.ops import page_runner
+    from tests.ops.test_green_checks import run
+
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    live = set()
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: live)
+    monkeypatch.setattr(repairs, "diagnosis", lambda case: Diagnosis())
+    monkeypatch.setattr(page_runner, "_found", lambda batch, name: {"task_id": name, "status": "done"})
+    opened = []
+    monkeypatch.setattr(checks, "_collect", lambda key: opened if key == "public" else [])
+    fleet = _FakeFleetNotifier()
+    starts = []
+
+    def launch(case, reading):
+        name = repairs.task_name(case)
+        starts.append(case.subject)
+        live.add(name)
+        return HandlerOutcome("acted", "repair_started", evidence_ref=name, metadata={"owner": name})
+
+    monkeypatch.setattr(repairs, "launch", launch)
+    now = datetime.now(UTC)
+    main = SignalReading("main:public", ReadingStatus.BREACHED, "check_failed", HEAD)
+    job = dict(run(41, "failure"), head_sha=HEAD)
+    failed, = checks.workflows("public", "nightly", [job])
+    pending, = checks.workflows("public", "nightly", [dict(job, status="in_progress", conclusion=None)])
+    for minute in (0, 5, 20, 25, 30):
+        opened[:] = [main, failed]
+        if minute == 0:
+            if first == "in_progress":
+                opened[1] = pending
+            elif first in {"rest_late", "after_main"}:
+                opened[1] = checks._unknown("nightly:public")
+            elif first == "graphql_late":
+                opened[0] = checks._unknown("main:public")
+            else:
+                opened[0] = replace(main, status=ReadingStatus.UNKNOWN)
+        if minute >= 20 or (minute == 5 and first == "after_main"):
+            opened[0] = replace(main, status=ReadingStatus.CLEAR, evidence_ref="c" * 40)
+        if first == "after_main" and minute == 5:
+            opened[1] = pending
+        if minute == 25:
+            live.clear()
+            if first == "reverse_clean":
+                opened[0] = main
+        if minute == 30:
+            opened[1] = replace(failed, detail={"run": 42, "attempt": 1})
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda minute=minute: now + timedelta(minutes=minute), fleet_notifier=fleet,
+                          owner_notifier=_FakeOwnerNotifier(), heartbeat_fn=lambda: (True, "ok"))
+        assert not result.circuits_tripped
+        assert len(starts) == (2 if minute == 30 else 1)
