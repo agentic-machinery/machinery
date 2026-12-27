@@ -1060,7 +1060,9 @@ def contributing_ukrainian_chunks(
         learner_content=learner_content,
     )
     if verdict.state != "APPROVED":
-        return {"refused": verdict.reason or verdict.state, "author_models": (), "author_families": (), "seats": ()}
+        # ``approved`` names the families whose approval stands while another one is still missing.
+        return {"refused": verdict.reason or verdict.state, "author_models": (), "author_families": (), "seats": (),
+                "approved": verdict.ukrainian_seats}
     if not isinstance(comments, Sequence) or isinstance(comments, (str, bytes)):
         return {"refused": COMMENTS_UNAVAILABLE, "author_models": (), "author_families": (), "seats": ()}
 
