@@ -516,20 +516,23 @@ def test_inputs_age_setting_and_strict_boundary(
     assert next(entry.reason for entry in result.entries if entry.name == inputs.name) == "task_too_recent"
 
 
-def test_refusal_expires_only_without_a_requested_name_or_evidence(
+def test_random_id_refusals_expire_but_own_id_and_started_runs_keep_normal_age(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Defect class: anonymous refusals accumulate or named, recent, referenced or launched runs expire early."""
+    """Defect class: named refusals accumulate or a queued task with a UUID-like name expires early."""
     from lu_machinery.config_layer import CONFIG_DIR_ENV
+    from lu_machinery.dispatcher import queue
     from lu_machinery.dispatcher.types import StartRefusal
 
     tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
     paths = {}
-    for label in ("expired", "named", "fresh", "referenced", "result", "log", "artifacts", "launched", "fresh_lock"):
+    for label in ("expired", "named", "fresh", "referenced", "result", "log", "artifacts", "launched", "started",
+                  "legacy", "fresh_lock"):
         when = now - timedelta(hours=12 if label == "fresh" else 25)
         monkeypatch.setattr(store, "now", when.isoformat)
         before = set(tasks.glob("*.json"))
-        store.record_admission_refusal("caller" if label == "named" else None, "agy", {}, StartRefusal.CAPACITY)
+        requested = None if label in {"expired", "fresh_lock", "launched"} else "caller"
+        store.record_admission_refusal(requested, "agy", {}, StartRefusal.CAPACITY)
         path, = set(tasks.glob("*.json")) - before
         paths[label] = path
         if label != "fresh_lock":
@@ -539,10 +542,23 @@ def test_refusal_expires_only_without_a_requested_name_or_evidence(
     paths["artifacts"].with_suffix(".artifacts").mkdir()
     launched = paths["launched"]
     launched.write_text(json.dumps(dict(json.loads(launched.read_text()), pid=101)))
+    started = paths["started"]
+    started.write_text(json.dumps(dict(json.loads(started.read_text()), pid=102, launch_mode="scope", process_start=42)))
+    legacy = json.loads(paths["legacy"].read_text())
+    del legacy["requested_task_id"]
+    paths["legacy"].write_text(json.dumps(legacy))
+    own = "b" * 32
+    queue._record_unstarted({
+        "task_id": own, "run_nonce": "a" * 32, "agent": "agy", "model": None, "mode": "read-only",
+        "repo": "fixture", "pr": None, "pinned_head": None, "queued_at": when.isoformat(),
+        "never_started_reason": StartRefusal.CAPACITY, "refusal_reason": None,
+    }, "failed", "capacity")
+    paths["own"] = tasks / f"{own}.json"
+    os.utime(paths["own"].with_suffix(".json.lock"), (when.timestamp(),) * 2)
     monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {paths["referenced"].stem})
     _seed_stats(tasks)
     assert task_log_retention.main([]) == 0
-    assert _summary(capsys)["refused_entries"] == "3"
+    assert _summary(capsys)["refused_entries"] == "5"
     assert all(path.exists() for path in paths.values())
     assert task_log_retention.main(["--apply"]) == 0
     assert _summary(capsys)["deleted_entries"] == "0"
@@ -559,8 +575,42 @@ def test_refusal_expires_only_without_a_requested_name_or_evidence(
     override.write_text("retire_refusals: true\n")
     assert task_log_retention.main(["--apply"]) == 0
     for label, path in paths.items():
-        assert path.exists() == (label not in {"expired", "fresh_lock"})
-        assert path.with_suffix(".json.lock").exists() == (label != "expired")
+        assert path.exists() == (label not in {"expired", "named", "fresh_lock"})
+        assert path.with_suffix(".json.lock").exists() == (label not in {"expired", "named"})
+
+
+def test_requested_name_holds_protect_refusal_and_lock_even_past_normal_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: either expiry path drops a refusal whose requested name is still held."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    tasks, archive, _, hold_list, now, old = _setup_store(tmp_path, monkeypatch)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    (tmp_path / "task_log_retention.yaml").write_text("retire_refusals: true\n")
+    for days in (2, 31):
+        when = now - timedelta(days=days)
+        monkeypatch.setattr(store, "now", when.isoformat)
+        for requested in ("on-hold", "handoff", "branch", "retained", "pr-owner"):
+            store.record_admission_refusal(requested, "agy", {}, StartRefusal.CAPACITY)
+    paths = list(tasks.glob("*.json"))
+    assert len(paths) == 10
+    for path in paths:
+        os.utime(path.with_suffix(".json.lock"), (old.timestamp(),) * 2)
+    hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [
+        {"path": "batch_state/tasks/on-hold.json", "reason": "evidence"},
+    ]}))
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: {"handoff"})
+    monkeypatch.setattr(task_log_retention, "fetch_open_prs", lambda _slug: [{"number": 7, "headRefName": "agy/branch"}])
+    _write_record(archive, "retained", old=old, worktree_retention_hold=True)
+    _write_record(tasks, "pr-owner", old=old, pr=7)
+    _seed_stats(tasks)
+    assert task_log_retention.main([]) == 0
+    assert _summary(capsys)["eligible_entries"] == "0"
+    assert task_log_retention.main(["--apply"]) == 0
+    for path in paths:
+        assert path.exists() and path.with_suffix(".json.lock").exists(), path.stem
 
 
 def test_orphan_lock_expires_only_after_other_process_releases_it(

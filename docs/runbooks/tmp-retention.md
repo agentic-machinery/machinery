@@ -815,17 +815,21 @@ seven-day payload floor (`--min-age-days`, minimum 7) and unheld.
 #### Refused starts and idle locks (#3198)
 
 The report previews the rollout. `refused_entries` counts records and locks
-for unnamed refusals. `orphan_locks` counts idle locks with no record in
+for refusals stored under a fresh random ID. A record and its eligible lock
+count as two entries. `orphan_locks` counts idle locks with no record in
 either store. Both counts are included in `eligible_entries`. The setting
 `refused_age_days` in `task_log_retention.yaml` defaults to one day from
 `finished_at` for records and from modification time for locks.
 
-The dispatcher generates a random ID even for named requests. Early expiry
-requires an explicit null `requested_task_id`, a typed pre-start refusal,
-proof of settlement and a model-stats row. A named request, a missing field,
-other runs, sidecars or an open reference keep the usual rules. The sweep
-checks the locked history, removes the record first and keeps fresh, busy,
-nonempty or linked locks. A later pass can finish an interrupted unlink.
+Early expiry requires a typed pre-start refusal, proof of settlement and a
+model-stats row. `requested_task_id` must be null or a valid task name
+different from the stored ID. A missing field, a record under its own name,
+launch evidence, other runs or sidecars keep the usual rules.
+
+A hold, active handoff or open pull request for either ID protects the
+refusal even past the normal record age. The sweep checks the locked history,
+removes the record first and keeps fresh, busy, nonempty or linked locks.
+A later pass can finish an interrupted unlink.
 
 Keep `retire_refusals: false` until every host runs the writer that rechecks
 the lock inode after acquiring it and all older writers have exited. A writer

@@ -43,7 +43,13 @@ from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet import regenerable_output
 from lu_machinery.fleet.pr_owner_check import fetch_open_prs
 from lu_machinery.hygiene.batch_state_retention import RETENTION_LIST, load_holds
-from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
+from lu_machinery.orchestration import (
+    dispatch_admission,
+    fleet_repos,
+    issue_stream_audit,
+    release_pause,
+    task_lifecycle,
+)
 from lu_machinery.orchestration.dead_worker_state import worker_liveness
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.task_record_store import (
@@ -135,11 +141,15 @@ def _record_names(names: list[str], task_id: str) -> tuple[str, ...]:
     return candidate_task_record_names(task_id, names[bisect_left(names, task_id + "."):bisect_left(names, task_id + "/")])
 
 
-def _record_settlement(record: dict, latest_cutoff: float) -> tuple[str | None, datetime | None]:
+def _retention_hold(record: dict) -> str | None:
     if store.retention_hold_error(record):
-        return "retention_hold_invalid", None
-    if record.get("worktree_retention_hold") is True:
-        return "retention_hold", None
+        return "retention_hold_invalid"
+    return "retention_hold" if record.get("worktree_retention_hold") is True else None
+
+
+def _record_settlement(record: dict, latest_cutoff: float) -> tuple[str | None, datetime | None]:
+    if reason := _retention_hold(record):
+        return reason, None
     status = record.get("status")
     if not isinstance(status, str) or status not in store.TERMINAL:
         return "task_not_settled", None
@@ -652,7 +662,7 @@ def _family_hold(task_id: str, entries: list[Entry], keep: KeepSet) -> bool:
 
 
 def _history(
-    task_id: str, parents: list[tuple[str, int, list[str]]], entries: list[Entry], latest_cutoff: float,
+    task_id: str, parents: list[tuple[str, int, list[str]]], entries: list[Entry], latest_cutoff: float, keep: KeepSet,
 ) -> tuple[str | None, dict[tuple[str, str], tuple[dict, str]], datetime | None]:
     """Distinguish a locked, empty history from an unreadable or changed family."""
     records: dict[tuple[str, str], tuple[dict, str]] = {}
@@ -676,6 +686,9 @@ def _history(
             if (parent, name) not in known:
                 return "task_record_changed", {}, None
             reason, finished = _record_settlement(record, latest_cutoff)
+            # The ordinary record floor must respect the same holds as early retirement.
+            if not reason and _random_id_refusal(record) and (requested := record["requested_task_id"]):
+                reason = _requested_hold(requested, parents, keep)
             if reason:
                 return reason, {}, None
             assert finished is not None
@@ -686,18 +699,42 @@ def _history(
     return None, records, newest
 
 
-def _anonymous_refusal(record: dict) -> bool:
-    # store.record_admission_refusal allocates a fresh ID even for named requests.
-    # Only an explicit null distinguishes an unnamed request from a legacy record.
+def _requested_hold(requested: str, parents: list[tuple[str, int, list[str]]], keep: KeepSet) -> str | None:
+    if _family_hold(requested, [], keep):
+        return "batch_state_hold"
+    if reason := keep.reference_reason(requested):
+        return reason
+    # A retry under the requested name may carry a hold or identify a PR by number alone.
+    for _, fd, names in parents:
+        for name in _record_names(names, requested):
+            try:
+                record, _ = _read_record(fd, name)
+            except (OSError, ValueError):
+                return "task_record_unknown"
+            if record is None or not _task_id(record.get("task_id")) or record["task_id"] not in _record_ids(name):
+                return "task_record_unknown"
+            if record["task_id"] != requested:
+                continue
+            if reason := _retention_hold(record):
+                return reason
+            if keep._record_has_open_pr(record):
+                return "open_pr"
+    return None
+
+
+def _random_id_refusal(record: dict) -> bool:
+    # Queue refusals use the task's own name, which can itself look like a UUID.
     reason = record.get("never_started_reason")
+    requested = record.get("requested_task_id")
     return (
         record.get("schema_version") == 2 and record.get("status") == "failed"
         and _RUN_NONCE.fullmatch(record["task_id"]) is not None
-        and "requested_task_id" in record and record["requested_task_id"] is None
+        and "requested_task_id" in record
+        and (requested is None or (_task_id(requested) and requested != record["task_id"]))
         and isinstance(reason, str) and reason in StartRefusal
         and all(record.get(key) is None for key in (
-            "process_start", "returncode", "usage", "result_file", "result_sha256", "worktree_path",
-            "prompt_file", "review_attempt", "task_inputs", "launch_unit", "launch_cgroup",
+            *dispatch_admission.NEVER_STARTED_LAUNCH_FIELDS, "returncode", "usage", "result_file", "result_sha256",
+            "worktree_path", "prompt_file", "review_attempt", "task_inputs",
         ))
     )
 
@@ -711,7 +748,7 @@ def _retire(
         if len(records) != 1 or newest.timestamp() > floor or _recorded_hold(task_id, records, keep, too_recent=False):
             return
         record, _ = next(iter(records.values()))
-        if not _anonymous_refusal(record) or any(entry.kind not in {_LOCK, _RECORD} for entry in family):
+        if not _random_id_refusal(record) or any(entry.kind not in {_LOCK, _RECORD} for entry in family):
             return
         # Cover unrecognized sidecars and files published between inventory and lock acquisition.
         for parent, _, names in parents:
@@ -1018,7 +1055,7 @@ def sweep(
                             input_floor if has_inputs else cutoff,
                             compress_floor if has_raw_logs else cutoff,
                         )
-                        reason, records, newest = _history(task_id, parents, family, latest_cutoff)
+                        reason, records, newest = _history(task_id, parents, family, latest_cutoff, keep)
                     payload_hold = inputs_hold = compress_hold = None
                     old_anchors = False
                     if newest is not None:
