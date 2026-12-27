@@ -6,10 +6,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Start | 229 | 187 | **416** | 0 | 0 | 0 | 416 |
 | 25 December | 178 | 26 | **204** | 38 | 13 | 14 | 218 |
-| 26 December | 167 | 26 | **193** | 49 | 13 | 40 | 233 |
+| 26 December | 167 | 26 | **193** | 49 | 13 | 44 | 237 |
 
 - **What counts:** something we have that is wrong, half finished, doubled or unused. New lessons, pages and functions are planned work and do not count. On the start day 379 tickets were open in four repositories; 150 of them are planned work, stream roots or this card.
-- **Original debt left** counts the same 416 entries every day. On 26 December, 79 M, 21 L, 10 K and 57 I tickets remained. The previous total of 218 included 14 later entries. Of those 218, 207 remain on the list. The 26 additions below bring the combined count to 233.
+- **Original debt left** counts the same 416 entries every day. On 26 December, 79 M, 21 L, 10 K and 57 I tickets remained. The previous total of 218 included 14 later entries. Of those 218, 207 remain on the list. The 30 additions below bring the combined count to 237.
 - **An item leaves the list** when its ticket is closed with proof, or when its open points move into another ticket. A line keeps its number. A fault that keeps coming back leaves after three days without it.
 - **Letters:** M is machinery (111 at the start), L is learn-ukrainian (37), K is kube-dojo (22), I is the private repository (59, described only there).
 - **Size and risk:** S is one small pull request, M is a few, L needs a plan. Risk is the damage a wrong repair can do.
@@ -93,7 +93,7 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 
 ## Found since the start
 
-The 26 December count adds nine defects from open tickets and 17 findings marked “carried, ticket pending” in the bodies of 266 pull requests merged between the cutoffs. Each defect counts once across its repair tickets. The review of M3724 led to M3727, counted only as a ticket. The debt lead tracks the checks below with claude-cto.
+The 26 December count adds nine defects from open tickets and 21 review findings. Of 18 findings marked “carried, ticket pending” in 266 merged pull requests, 17 still lacked a ticket. Four more came from a superseded pull request and a closed ticket. Each defect counts once across its repair tickets. The review of M3724 led to M3727, counted only as a ticket. The debt lead tracks the checks below with claude-cto.
 
 | Entries | What | Who |
 | ---: | --- | --- |
@@ -104,6 +104,8 @@ The 26 December count adds nine defects from open tickets and 17 findings marked
 | 6 | Small review notes: machinery 3552, 3565, 3582; Learn Ukrainian 14581, 14584; private 2421 | debt lead |
 | 9 | 26 Dec. Lost traces, false alerts, blocked publication and slow starts (M3688, M3727, M3733, M3759). Exercises and checkout timeouts (L14692 including L14731, L14702 including L14732, L14744). Lesson commands (K5020). I2456. | Existing ticket owners. Check M3759 and L14744 over three days. |
 | 17 | 26 Dec. Review findings in M3619 (2), M3639, M3648, M3754 (2), L14585, L14740, L14745, K5008, K5015, K5021, K5033 and four private findings. | claude-cto and debt lead to check against main |
+| 3 | L14644 carried F3, F6 and F7 from [PR 14623](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14623). Check how the collectors identify themselves, respond to refusals and save earlier results when a batch stops. | claude-cto with the Sources team |
+| 1 | M3003 met its three criteria. [F14 from PR 3295](https://github.com/agentic-machinery/machinery/pull/3295) remains open after [PR 3641](https://github.com/agentic-machinery/machinery/pull/3641). A Sources response can repeat the query and make it look like independent evidence. | claude-cto with the Sources team |
 
 **The 11 closed tickets** were [M2914](https://github.com/agentic-machinery/machinery/issues/2914), [M3003](https://github.com/agentic-machinery/machinery/issues/3003), [M3098](https://github.com/agentic-machinery/machinery/issues/3098), [M3222](https://github.com/agentic-machinery/machinery/issues/3222), [M3321](https://github.com/agentic-machinery/machinery/issues/3321), [M3323](https://github.com/agentic-machinery/machinery/issues/3323), [M3481](https://github.com/agentic-machinery/machinery/issues/3481), [L13291](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13291), [L13628](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13628), [L13923](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13923), [K4882](https://github.com/kube-dojo/kube-dojo.github.io/issues/4882).
 
