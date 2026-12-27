@@ -7,7 +7,9 @@ Before publication, run page proof on the main server with the product checkout 
 .venv/bin/python -I -m lu_machinery.ops.page_proof --pr 14689
 ```
 
-Exit 0 proves all steps. Exit 1 names missing work. Exit 2 means unknown. Neither command publishes.
+Exit 0 means the checks that apply passed. Hidden pages and unchanged public pages getting their first 0.9 index
+do not owe fresh readings. Exit 1 names missing work. Exit 2 means evidence could not be verified.
+Neither diagnostic command publishes or records a release decision.
 
 Before enqueue, `pr-merge` checks changed A1 lessons, lives, history lessons and their records at the reviewed head.
 It runs the site's teacher conditions on the PR, linked tickets, comments and reviews and requires the same proof as `--pr`.
@@ -20,11 +22,20 @@ Include page, step and fingerprint in review briefs. Post the exact reply and ke
 For sound, use the dispatch task ID as runner and its nonce as run ID. Include `Sound run: <run_id> <sound_sha256>` on a line
 in the sound answer and final verdict. Record independent Ukrainian approval on the final PR head.
 
+When a repair changes the plan, save its exact original text in `before_plan`. Only the leading answers
+for `before_fingerprint` use that digest. The rereading must match the current text and plan.
+
+An independent Ukrainian approval on the exact PR head can serve as the final reading if the record claims
+neither a final link nor a final timestamp. After merge the publisher verifies the corresponding merged PR
+and checks for later changes. A supplied link must still pass its own checks. The separate Ukrainian check
+remains required where the workflow calls for it.
+
 ## What counts as a reading
 
 - **Time.** `teacher_read` (or `recorded_at`), `teacher_reread` and `source_check` are the time of a run, from its start to ten
   minutes after its end. A refusal names the real end. Correct the time in the record. The time of a verdict or an
-  owner reading is the creation time of its GitHub comment, posted by a member of the project.
+  owner reading is the creation time of its GitHub comment. An owner reading requires the owner’s own comment,
+  matching page and text, and the same recordings when the approval names them.
 - **Source readings of lives and history lessons.** Send the output of the site's `source:order` as the brief, unchanged. The
   page line and sentence numbers in it bind the run to the page and its text. Record the answer on the day the run ends
   or the next. Every sentence of the page needs an answer from a finished run by the named model. Each whole reading needs one too.
@@ -51,6 +62,17 @@ complete order for the recorded whole source readings: all 31 public lives and 1
 
 A page that was never public gets no exception. If a recorded source reading has no finished run, print the whole page with
 `source:order -- <page> --all`, have it read and record the answer. The earlier entry can stay. It neither counts nor blocks.
+
+## Reading the result
+
+The Monitor and publisher check the version index against all inputs to the selected edition, including audio.
+A missing, unreadable, stale or malformed index cannot establish a release. A step that depends on a run for a new
+edition stays unconfirmed until the publisher checks the same revision. A saved verdict cannot repair a damaged
+local receipt. The Monitor keeps the live check visible after publication. It is never a prerequisite for release.
+
+A draft can collect proof for promotion. Promote it in the lesson repository before deployment. An index-only
+change does not schedule readers. If the comparison is unavailable because the checkout lags main, synchronize
+the checkout and check the same revision again.
 
 ## Publish
 
