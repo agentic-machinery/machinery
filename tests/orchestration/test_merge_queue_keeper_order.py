@@ -21,6 +21,7 @@ from tests.orchestration.test_merge_queue_keeper import (
 
 
 def test_ready_heads_behind_a_full_pass_enter_the_queue_after_queue_work(tmp_path: Path) -> None:
+    """Defect class: the backlog consumes a full run before any ready head is read."""
     class Backlog(SlowGitHub):
         def comments(self, number):
             approval = super().comments(number)
@@ -39,12 +40,24 @@ def test_ready_heads_behind_a_full_pass_enter_the_queue_after_queue_work(tmp_pat
 
 
 def test_newly_green_head_gets_its_turn_even_when_already_read(tmp_path: Path) -> None:
+    """Defect class: prior reads keep newly green heads waiting until the rotation ends."""
     fake = SlowGitHub(range(1, 91), seconds=1)
     fake.rows[90]["mergeStateStatus"] = "DIRTY"
     path = tmp_path / "state.json"
     assert fake.pass_(path)[0][0] == 90 and not fake.rows[90]["isInMergeQueue"]
     fake.rows[90]["mergeStateStatus"] = "CLEAN"
     assert fake.pass_(path)[0][0] == 90 and fake.rows[90]["isInMergeQueue"]
+
+
+@pytest.mark.parametrize("blocked", [{"isDraft": True}, {"title": "[hold] pending"}])
+def test_blocked_oldest_retry_cannot_starve_the_next_slow_head(tmp_path: Path, blocked: dict) -> None:
+    """Defect class: a skipped draft or held PR monopolizes every slow enqueue turn."""
+    fake = SlowGitHub(range(1, 3))
+    fake.rows[1].update(blocked)
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"queued": {}, "slow": {"1": "2026-09-24T00:00:00Z", "2": "2026-09-24T00:05:00Z"}}))
+    assert fake.pass_(path)[0] == [2]
+    assert fake.pass_(path)[0] == [2] and fake.rows[2]["isInMergeQueue"]
 
 
 @pytest.mark.parametrize(("reason", "refused"), [
@@ -58,6 +71,7 @@ def test_newly_green_head_gets_its_turn_even_when_already_read(tmp_path: Path) -
 def test_refusals_do_not_count_as_outages_and_repeat_faults_never_go_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], reason: str, refused: bool,
 ) -> None:
+    """Defect class: refusals trip the outage alarm while the journal hides real repeat faults."""
     fake = FakeGitHub()
     client = keeper.GitHub(tmp_path, fake.repository)
 

@@ -3521,6 +3521,7 @@ def run(
             # No evidence could let this PR in, so none is read (#3379). A recorded approval stays on
             # record for the pass that reads the PR again.
             served.pop(key, None)
+            slow.pop(key, None)  # a blocked PR must yield its retry slot
             if key in previous.get("approved", {}):
                 approved_now[key] = previous["approved"][key]
             lines.append(
