@@ -256,3 +256,66 @@ def test_only_confirmed_settlement_allows_successor_and_no_revert_to_dead_worker
     assert len(started) == 1 and started[0] != case.owner and not fleet.sent
     record.update(status="running")
     assert not repairs.ready([replace(row, observed_at=NOW)], [case])[0].actionable
+
+
+def test_moved_main_cannot_double_start_publication_or_lose_capacity_to_informed_authors(
+        signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    live = {"writer1", "writer2", "writer3"}
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: {t for t in live if t.startswith("green-") or t in owners})
+    monkeypatch.setattr(repairs, "author", lambda repo, pr: f"writer{pr['number']}")
+    fleet = _FakeFleetNotifier()
+    main = SignalReading("main:public", ReadingStatus.BREACHED, "check_failed", HEAD)
+    deploy = replace(main, subject="publication:public:23")
+    opened = [replace(main, subject=f"pr:public:{i}", detail={"pr": {"number": i}}) for i in (1, 2, 3)]
+    monkeypatch.setattr(checks, "_collect", lambda key: opened if key == "public" else [])
+    started = []
+
+    def launch(case, reading):
+        name = repairs.task_name(case)
+        live.add(name)
+        started.append(case.subject)
+        return HandlerOutcome("acted", "repair_started", evidence_ref=name, metadata={"owner": name})
+
+    monkeypatch.setattr(repairs, "launch", launch)
+    now = datetime.now(UTC)
+
+    def tick(minutes):
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda: now + timedelta(minutes=minutes), fleet_notifier=fleet,
+                          owner_notifier=_FakeOwnerNotifier(), heartbeat_fn=lambda: (True, "ok"))
+        assert result.status == "ok" and not result.circuits_tripped
+
+    tick(0)
+    assert {row["recipient"] for row in fleet.sent} == live
+    opened.extend([main, deploy])
+    tick(5)
+    assert started == ["main:public"]
+    opened[-2] = replace(main, status=ReadingStatus.UNKNOWN, evidence_ref=None)
+    tick(10)
+    opened[-2] = replace(main, status=ReadingStatus.CLEAR, evidence_ref="c" * 40)
+    tick(15)
+    tick(20)
+    assert started == ["main:public"]
+
+
+def test_blind_detector_alerts_coordinator_once_without_start_or_false_recovery(
+        signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    fleet, owner = _FakeFleetNotifier(), _FakeOwnerNotifier()
+    now = datetime.now(UTC)
+
+    def offline(repo):
+        raise TimeoutError
+
+    monkeypatch.setattr(checks, "_collect", offline)
+    for minute in (0, 5):
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect,
+                          now_fn=lambda minute=minute: now + timedelta(minutes=minute), fleet_notifier=fleet,
+                          owner_notifier=owner, heartbeat_fn=lambda: (True, "ok"))
+        assert result.unknown_sources == 1 and not result.circuits_tripped
+    assert [row["recipient"] for row in fleet.sent] == ["claude-cto"] and not owner.sent

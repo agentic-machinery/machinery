@@ -799,7 +799,10 @@ A delivery receipt confirms an assignment. The incident stays open until a fresh
 passes or the PR closes. An unconfirmed start keeps the same task ID. On the next tick
 the handler checks the queue and task record before submitting that ID again. A new
 worker ID requires a settled predecessor. Missing evidence of settlement holds takeover.
-The page shows an unassigned incident as waiting.
+The page shows an unassigned incident as waiting. A PR writer who receives a message
+uses no worker slot. A live main repair also covers a failed publication or scheduled
+run at its original commit, even after main moves. A complete loss of check visibility
+opens one source incident for the coordinator. Pending checks alone do not trigger it.
 
 For a repair, identify the first bad change from the log or JUnit. Preserve all checks.
 A failed node or incomplete evidence rules out a retry. Only proven runner loss or a

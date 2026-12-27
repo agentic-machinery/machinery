@@ -50,7 +50,7 @@ def _reading(subject: str, sha: str, state: str | None, **detail: Any) -> Signal
     if state in _RED:
         return SignalReading(subject, ReadingStatus.BREACHED, "check_failed", evidence_ref=sha,
                              detail={"conclusion": state, **detail})
-    return _unknown(subject)
+    return SignalReading(subject, ReadingStatus.UNKNOWN, "check_pending")
 
 
 def heads(repo: str, slug: str, graphql: GraphQL) -> list[SignalReading]:
@@ -141,6 +141,8 @@ def scan(now: datetime, collect: Callable[[str], list[SignalReading]], previous:
             except _UNAVAILABLE:
                 rows[f"source:{key}"] = _unknown(f"source:{key}")
     for subject in previous:
+        if subject == "_source":
+            continue
         kind, repo, *_ = subject.split(":")
         if kind != "pr" or f"source:{repo}" in rows or f"pr:{repo}" in rows:
             rows.setdefault(subject, _unknown(subject))
@@ -151,6 +153,20 @@ def detect_green_checks(spec: SignalSpec, *, now: datetime, thresholds: Mapping[
     from lu_machinery.signals.handlers.green_checks import ready
 
     with ledger.connect_ledger() as conn:
-        previous = ledger.list_open_cases(conn, signal_id=spec.id)
+        rows = ledger.fetch_action_rows(conn, signal_id=spec.id)
+    previous = [c for c in ledger.reconstruct_cases_from_rows(rows).values() if c.status != "resolved"]
+    # A worker can outlive the main case. Bind the assignment to its committed start intent.
+    intents: dict[str, str] = {}
+    claims: dict[tuple[str, str], str] = {}
+    for row in rows:
+        if not row["subject"].startswith("main:"):
+            continue
+        key = row["case_id"]
+        if row["event"] == "intent":
+            intents[key] = row["evidence_ref"]
+        elif row["event"] == "acted" and row["reason_code"] == "repair_started" and key in intents:
+            claims[row["subject"].split(":")[1], intents[key]] = row["metadata"]["owner"]
     readings = scan(now, _collect, (case.subject for case in previous))
-    return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts)))
+    if readings and all(r.reason_code == "check_unavailable" for r in readings):
+        return DetectorOutput(spec.id, tuple(readings), source_unknown=True, unknown_reason="check_unavailable")
+    return DetectorOutput(spec.id, tuple(ready(readings, previous, spec.limits.attempts, claims)))

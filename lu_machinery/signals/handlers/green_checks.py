@@ -86,9 +86,15 @@ def repair(*, spec: SignalSpec, case: CaseState, reading: SignalReading, operati
     """Called under the Signals tick lock, after the durable operation intent was committed."""
     if (not reading.actionable or spec.id != SIGNAL or spec.mode != "act" or case.signal_id != SIGNAL or case.subject != reading.subject
             or not operation_key.startswith(f"{SIGNAL}:{case.occurrence_id}:act:")
-            or reading.status != ReadingStatus.BREACHED or not re.fullmatch("[0-9a-f]{40}", reading.evidence_ref or "")):
+            or reading.status != ReadingStatus.BREACHED):
         return HandlerOutcome("refused", "invalid_repair_intent")
     try:
+        if case.subject == "_source" and reading.reason_code == "source_unreadable":
+            return _send(fleet_notifier, case, resolve_lane_recipient("cto")[1],
+                         f"{case.case_ref} GitHub checks unavailable since {case.first_observed_at.isoformat()}. "
+                         "Restore observation and verify the next tick.", "observer_unavailable")
+        if not re.fullmatch("[0-9a-f]{40}", reading.evidence_ref or ""):
+            return HandlerOutcome("refused", "invalid_repair_intent")
         return _route(case, reading, fleet_notifier)
     except _UNAVAILABLE:
         return HandlerOutcome("refused", "repair_evidence_unavailable")
@@ -149,7 +155,7 @@ def task_name(case: CaseState) -> str:
 
 
 def ready(readings: list[SignalReading], previous: list[CaseState],
-          attempts: int | None = None) -> list[SignalReading]:
+          attempts: int | None = None, claims: dict[tuple[str, str], str] | None = None) -> list[SignalReading]:
     """Reserve places in the order the loop processes cases. Waiting does not consume an attempt."""
     if not any(r.status == ReadingStatus.BREACHED for r in readings):
         return readings
@@ -163,7 +169,8 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
     # One main rollup can include the same failed publish or scheduled check. Its repair covers that head.
     red_main = {(r.subject.split(":")[1], r.evidence_ref) for r in readings
                 if r.subject.startswith("main:") and r.status == ReadingStatus.BREACHED}
-    remaining = MAX_REPAIRS - len(active)
+    remaining = MAX_REPAIRS - sum(task.startswith("green-") for task in active)
+
     def priority(row: SignalReading) -> tuple[bool, int, str]:
         prior = cases.get(row.subject)
         return not row.subject.startswith("main:"), prior.action_attempts if prior else 0, row.subject
@@ -173,7 +180,8 @@ def ready(readings: list[SignalReading], previous: list[CaseState],
             result.append(reading)
             continue
         kind, repo, *_ = reading.subject.split(":")
-        if kind in {"nightly", "publication"} and (repo, reading.evidence_ref) in red_main:
+        head = (repo, str(reading.evidence_ref))
+        if kind in {"nightly", "publication"} and (head in red_main or (claims or {}).get(head) in active):
             result.append(replace(reading, actionable=False))
             continue
         case = cases.get(reading.subject)

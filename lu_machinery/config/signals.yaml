@@ -98,6 +98,7 @@ signals:
     surfaces:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_failed"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_passed"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_pending"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.green_checks:check_unavailable"}
 
   - id: regular-prompts-calendar

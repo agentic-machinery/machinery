@@ -669,7 +669,7 @@ def run_tick(
                 prefix = f"{spec.id}::"
                 ladder = registry.stall_ladder if spec.level == "stalled" else None
                 due_stalls: list[_DueStall] = []
-                if ladder is not None and output.source_unknown:
+                if (ladder is not None or spec.handler == CHECK_HANDLER) and output.source_unknown:
                     unknown_sources += 1
                     output = _with_unreadable_source(output, open_cases)
 
@@ -909,6 +909,7 @@ def run_tick(
                     if (
                         eff_mode in {"propose", "act"}
                         and reading.actionable
+                        and not (spec.handler == CHECK_HANDLER and subject == "_source" and case.last_acted_at)
                         and (spec.mode != "act" or eff_mode == "act")
                         and case.status == "open"
                         and spec.egress_owner == "signal-loop"
