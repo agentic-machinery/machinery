@@ -283,7 +283,7 @@ def test_startup_cold_read_answers_typed_503_within_the_request_timeout(monkeypa
 
     async def scenario():
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
             try:
                 async with _saturated_executor():
                     started = asyncio.get_running_loop().time()
@@ -413,7 +413,7 @@ def test_monitor_startup_serves_measured_routing_budget_on_first_read(monkeypatc
         async def first_read():
             async with main._lifespan(app):
                 transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
                     return await client.get("/api/state/routing-budget")
 
         read = asyncio.create_task(first_read())
@@ -507,7 +507,7 @@ def test_monitor_startup_warms_routing_budget_before_contending_background_warme
         try:
             async with main._lifespan(app):
                 transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
                     response = await client.get("/api/state/routing-budget")
         finally:
             release_warmer.set()
