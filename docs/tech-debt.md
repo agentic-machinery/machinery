@@ -7,6 +7,7 @@
 | Start | 229 | 187 | **416** | 0 | 0 | 0 | 416 |
 | 25 December | 178 | 26 | **204** | 38 | 13 | 14 | 218 |
 | 26 December | 167 | 26 | **193** | 49 | 13 | 44 | 237 |
+| 27 December | 167 | 26 | **193** | 49 | 13 | 51 | 244 |
 
 - **What counts:** something we have that is wrong, half finished, doubled or unused. New lessons, pages and functions are planned work and do not count. On the start day 379 tickets were open in four repositories; 150 of them are planned work, stream roots or this card.
 - **Original debt left** counts the same 416 entries every day. On 26 December, 79 M, 21 L, 10 K and 57 I tickets remained. The previous total of 218 included 14 later entries. Of those 218, 207 remain on the list. The 30 additions below bring the combined count to 237.
@@ -108,6 +109,26 @@ The 26 December count adds nine defects from open tickets and 21 review findings
 | 1 | M3003 met its three criteria. [F14 from PR 3295](https://github.com/agentic-machinery/machinery/pull/3295) remains open after [PR 3641](https://github.com/agentic-machinery/machinery/pull/3641). A Sources response can repeat the query and make it look like independent evidence. | claude-cto with the Sources team |
 
 **The 11 closed tickets** were [M2914](https://github.com/agentic-machinery/machinery/issues/2914), [M3003](https://github.com/agentic-machinery/machinery/issues/3003), [M3098](https://github.com/agentic-machinery/machinery/issues/3098), [M3222](https://github.com/agentic-machinery/machinery/issues/3222), [M3321](https://github.com/agentic-machinery/machinery/issues/3321), [M3323](https://github.com/agentic-machinery/machinery/issues/3323), [M3481](https://github.com/agentic-machinery/machinery/issues/3481), [L13291](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13291), [L13628](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13628), [L13923](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/13923), [K4882](https://github.com/kube-dojo/kube-dojo.github.io/issues/4882).
+
+### 27 December 2026, 20:00 UTC
+
+The four repositories had **395 open issues**, including planned work, in the debt lead’s GitHub observation at 20:00 UTC. The original debt cohort still has 167 tickets (79 M, 21 L, 10 K and 57 I) and 26 review findings, or **193 of the original 416**. Three tickets closed as not planned without a verified transfer and remain in the cohort. There were zero verified original deductions against the target of 15. The cumulative counts are 49 completed with proof and 13 transferred. The debt lead owns the three transfer checks and the identification of the 26 original findings. Recurring faults require three clean days before they leave the list.
+
+Two of the 44 later items left the list. [M3688](https://github.com/agentic-machinery/machinery/issues/3688) closed as completed after [PR 3793](https://github.com/agentic-machinery/machinery/pull/3793). [M3552 F4](https://github.com/agentic-machinery/machinery/pull/3552) was repaired in [PR 3809](https://github.com/agentic-machinery/machinery/pull/3809). The debt lead’s held-out checks observed zero runs where zero were expected and one where one was expected. Nine additions leave 51 later items and 244 total.
+
+| Added | Open cause at the cutoff | Who |
+| ---: | --- | --- |
+| 1 | A recorded approval for the wrong lesson keeps a publication head blocked after a valid approval for the right lesson arrives. [Publication report](https://github.com/agentic-machinery/machinery/issues/3170#issuecomment-8128291350) | Debt lead |
+| 1 | Named artifacts from a running task are only returned automatically at settlement, leaving a dependent lead waiting for files. [Artifact transfer report](https://github.com/agentic-machinery/machinery/issues/3170#issuecomment-8128365173) | Debt lead to check the existing `handback` path |
+| 1 | An installed copy of a daily maintenance program can differ from its version in Git. Private aggregate receipt at 19:43 UTC. The existing [M3539](https://github.com/agentic-machinery/machinery/issues/3539) covers programs with no versioned copy. | Debt lead |
+| 1 | The Fleet Owners page can leave a lead’s next action and blocker empty because its reader excludes ordinary lead messages. [M3891](https://github.com/agentic-machinery/machinery/issues/3891#issuecomment-8127860004) | claude-cto |
+| 1 | Status can refuse a parent when its queued helper ends before starting. This is the same open cause in [M3797 AC-02](https://github.com/agentic-machinery/machinery/issues/3797) and [PR 3807 F2](https://github.com/agentic-machinery/machinery/pull/3807). | claude-cto |
+| 1 | A role check can block publication of the course entrance because the entrance record omits the writer and editor fields required on lesson records. [PR 3833 F1](https://github.com/agentic-machinery/machinery/pull/3833) | claude-cto |
+| 1 | An earlier failed reading run can cause a saved answer to be reported as missing and hide the original failure from the publisher. [PR 3866 F1](https://github.com/agentic-machinery/machinery/pull/3866#issuecomment-8121108212) | claude-cto |
+| 1 | Existing lessons play joined recording fragments or part of an answer where a learner needs to hear the whole utterance. [L14882](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14882) | Debt lead with the A1 lead |
+| 1 | The replacement audio checker includes silent or unreadable takes in its reference level, which can make it reject a healthy recording. [L14770 F1](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14770#issuecomment-8106466750) | claude-cto |
+
+The public scan covered the window after 26 December 20:00 through 27 December 20:00 UTC. It checked 52 new issues and screened 216 merged PR bodies for carried notes. The initial classification covered those 52 issues and eight review notes. Each addition has a concrete cause, evidence and an accountable owner. Planned work, duplicates and fixes supported by the cutoff stay outside the addition count. [L14806](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/14806) fixed the promotion check’s missing trusted base. One conditional record-program P3 has no observed live trigger. Four candidates remain withheld pending proof of distinct or current behavior. Additional carried-note mentions and private evidence beyond the receipts remain open coverage for the debt lead.
 
 ## Private repository
 
