@@ -32,9 +32,14 @@ subscription pool whose pace is unknown. So does having no eligible route (``non
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
+
+from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 
 SCHEMA = "account-choice.v1"
 # The routing-budget snapshot is cached by Monitor; older than this, its pace is not current.
@@ -53,6 +58,15 @@ EARLY_RUNOUT_TOLERANCE_S = 3600.0  # not-a-parameter: runs out >1h before reset
 _MAX_ETA_S = 400 * 86400.0  # not-a-parameter: beyond any monthly or weekly window
 # Operator order 2026-12-24: further ahead of its even line than this, an account takes no ordinary new work.
 LINE_TOLERANCE_PCT = 1.0  # not-a-parameter: one step of the meters, which report whole points
+# Owner rule 2026-12-27 (#3584): resets within one hour count as equal; announced resets target 95% at T-2h.
+RESET_TIE_WINDOW_S = 3600.0  # not-a-parameter: equal-deadline cluster window (#3584)
+ANNOUNCED_RESET_RESERVE_HOURS = 2.0  # not-a-parameter: target reached 2h before announced reset (#3584)
+DEFAULT_ANNOUNCED_TARGET_PCT = 95.0  # not-a-parameter: remaining 5% stays for reviews until reset (#3584)
+LOCAL_OVERRIDES_ENV = "LU_ACCOUNT_PACE_OVERRIDES"
+_OVERRIDE_RESET_TOLERANCE_S = 300.0  # not-a-parameter: window_resets_at match tolerance
+_OVERRIDE_KEYS = frozenset({
+    "announced_reset_at", "announced_target_pct", "outside_points", "outside_until", "window_resets_at",
+})
 
 VERDICTS = ("ok", "too_fast", "too_slow", "used_up", "unknown")
 VERDICT_LABELS: dict[str, str] = {
@@ -189,12 +203,71 @@ def _pool_inputs(row: Mapping[str, Any]) -> dict[str, Any]:
     return {field: row.get(field) for field in _POOL_FIELDS if field in row}
 
 
+def load_local_overrides(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read optional per-account announced-reset and outside-work overrides. Missing or invalid returns ``{}``."""
+    if path is None:
+        if (env_val := os.environ.get(LOCAL_OVERRIDES_ENV)) is not None:
+            if not env_val.strip():
+                return {}
+            path = Path(env_val)
+        else:
+            try:
+                root = configured_state_root()
+            except MachineryConfigError:
+                return {}
+            if root is None:
+                return {}
+            path = root / "account_pace_overrides.json"
+    try:
+        raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=16)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        pool: {k: v for k, v in entry.items() if k in _OVERRIDE_KEYS}
+        for pool, entry in raw.items()
+        if isinstance(pool, str) and isinstance(entry, Mapping)
+    }
+
+
+def _window_matches(row: Mapping[str, Any], reset: datetime | None) -> bool:
+    bound = _moment(row.get("window_resets_at"))
+    return bound is None or reset is None or abs((bound - reset).total_seconds()) <= _OVERRIDE_RESET_TOLERANCE_S
+
+
+def _active_announced_reset(row: Mapping[str, Any], reset: datetime | None, now: datetime) -> tuple[datetime, float] | None:
+    """Return ``(announced_reset_at, target_pct_2h_before)`` when an announced earlier reset is active."""
+    ann = _moment(row.get("announced_reset_at"))
+    if ann is None or now >= ann or (reset is not None and ann >= reset) or not _window_matches(row, reset):
+        return None
+    target = _number(row.get("announced_target_pct"))
+    return ann, (target if target is not None and 0.0 < target <= 100.0 else DEFAULT_ANNOUNCED_TARGET_PCT)
+
+
+def _active_outside_points(row: Mapping[str, Any], reset: datetime | None, now: datetime) -> float:
+    """Percentage points currently reserved for outside work; expires at ``outside_until`` or the reset."""
+    points, until = _number(row.get("outside_points")), _moment(row.get("outside_until"))
+    if points is None or until is None or not 0.0 < points <= 100.0 or not _window_matches(row, reset):
+        return 0.0
+    return points if now < (min(until, reset) if reset is not None else until) else 0.0
+
+
+def _merge_override(row: Mapping[str, Any], override: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not override:
+        return row
+    return {**row, **{k: v for k, v in override.items() if k in _OVERRIDE_KEYS and k not in row}}
+
+
 def _pool_reset(row: Mapping[str, Any], now: datetime) -> datetime | None:
+    base: datetime | None = None
     for field in ("weekly_resets_at", "resets_at", "target_at"):
         moment = _moment(row.get(field))
         if moment is not None and moment > now:
-            return moment
-    return None
+            base = moment
+            break
+    announced = _active_announced_reset(row, base, now)
+    return announced[0] if announced is not None else base
 
 
 def _used(row: Mapping[str, Any]) -> float | None:
@@ -203,9 +276,14 @@ def _used(row: Mapping[str, Any]) -> float | None:
     return _number(row.get("used_pct")) if exact is None else exact
 
 
-def _pool_room(row: Mapping[str, Any]) -> float | None:
+def _pool_room(row: Mapping[str, Any], now: datetime | None = None) -> float | None:
     used = _used(row)
-    return 100.0 - used if used is not None and 0.0 <= used <= 100.0 else None
+    if used is None or not 0.0 <= used <= 100.0:
+        return None
+    if now is not None:
+        reset = _moment(row.get("weekly_resets_at") or row.get("resets_at"))
+        used = min(100.0, used + _active_outside_points(row, reset, now))
+    return 100.0 - used
 
 
 def _usable_fallback(row: Mapping[str, Any], now: datetime) -> bool:
@@ -274,15 +352,32 @@ def _even_line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | No
     """
     if row.get("spend_down") is True:
         return {"starts_at": None}
-    used, start = _used(row), _moment(row.get("window_started_at"))
+    raw_used, start = _used(row), _moment(row.get("window_started_at"))
     reset = _moment(row.get("weekly_resets_at"))
     deadline = _moment(row.get("drain_deadline_at"))
-    if row.get("status") == "unknown" or used is None:
+    if row.get("status") == "unknown" or raw_used is None:
         return {"unknown": str(row.get("pace_reason") or "no_reading"), "starts_at": None}
-    if used == 0 and reset is None:
-        return {"used_pct": used, "line_pct": 0.0, "starts_at": None}
+    if raw_used == 0 and reset is None:
+        return {"used_pct": raw_used, "line_pct": 0.0, "starts_at": None}
     if start is None or reset is None or not start <= now < reset:
         return {"unknown": "no_window", "starts_at": None}
+    used = min(100.0, raw_used + _active_outside_points(row, reset, now))
+    announced = _active_announced_reset(row, reset, now)
+    if announced is not None:
+        ann_reset, target_pct = announced
+        ramp_end = ann_reset - timedelta(hours=ANNOUNCED_RESET_RESERVE_HOURS)
+        if ramp_end > start:
+            if now < ramp_end:
+                line_pct = round(target_pct * min(1.0, (now - start) / (ramp_end - start)), 1)
+                opens = start + (ramp_end - start) * ((used - LINE_TOLERANCE_PCT) / target_pct)
+            else:
+                tail = max(0.5, 99.5 - target_pct)
+                line_pct = round(min(99.5, target_pct + tail * ((now - ramp_end) / (ann_reset - ramp_end))), 1)
+                opens = ramp_end + (ann_reset - ramp_end) * max(0.0, (used - LINE_TOLERANCE_PCT - target_pct) / tail)
+            ann_result: dict[str, Any] = {"used_pct": round(used, 1), "line_pct": line_pct, "starts_at": None}
+            if opens > now:
+                ann_result["starts_at"] = min(opens, ann_reset).isoformat(timespec="seconds").replace("+00:00", "Z")
+            return ann_result
     fallback = bool(row.get("has_fallback")) if has_fallback is None else bool(has_fallback)
     full_speed_hours = FALLBACK_FULL_SPEED_HOURS if fallback else FINAL_DAY_HOURS
     end = deadline if deadline is not None and deadline > start else reset
@@ -404,8 +499,11 @@ def account_verdict(
     even = _even_line(row, now, has_fallback=fallback)
     line_starts_at = even.get("starts_at")
     held_by_line = line_starts_at is not None
-    room = max(0.0, 100.0 - used)
-    full_speed = in_full_speed_window(reset, room, now, has_fallback=fallback)
+    outside_pts = _active_outside_points(row, reset, now)
+    eff_used = min(100.0, used + outside_pts)
+    room = max(0.0, 100.0 - eff_used)
+    announced = _active_announced_reset(row, reset, now)
+    full_speed = announced is None and in_full_speed_window(reset, room, now, has_fallback=fallback)
 
     if burn_pct_per_hour is not None:
         burn = _number(burn_pct_per_hour)
@@ -422,8 +520,10 @@ def account_verdict(
 
     dl = _moment(deadline_at) if deadline_at is not None else _moment(row.get("drain_deadline_at"))
     by_plan = dl is not None and reset is not None and now < dl < reset
-    end = dl if by_plan and dl is not None else reset
-    ends_with = ("plan" if by_plan else "reset") if end is not None else None
+    end: datetime | None = announced[0] if announced is not None else (dl if by_plan and dl is not None else reset)
+    ends_with = (
+        "announced_reset" if announced is not None else (("plan" if by_plan else "reset") if end is not None else None)
+    )
     required = (room * 3600.0 / (end - now).total_seconds()) if (end is not None and end > now) else None
     anchor = read_dt or now
 
@@ -436,6 +536,17 @@ def account_verdict(
             required_burn=required, burn=burn,
             held_by_line=held_by_line, line_starts_at=line_starts_at,
             full_speed=full_speed, ends_with=ends_with, resets_in_s=resets_in_s,
+        )
+    if outside_pts > 0.0 and eff_used >= 100.0:
+        # Outside work never marks the subscription used_up and never opens a paid route.
+        return build(
+            "too_fast", "outside_share_full",
+            used_pct=shown_used, projected_expire_pct=0.0,
+            runs_out_at=_iso(anchor),
+            runs_out_before_reset_s=max(0, round((end - now).total_seconds())) if end is not None else None,
+            required_burn=required, burn=burn,
+            held_by_line=held_by_line, line_starts_at=line_starts_at,
+            full_speed=False, ends_with=ends_with, resets_in_s=resets_in_s,
         )
     if reset is None or end is None:
         return build(
@@ -531,6 +642,20 @@ def giving_way(accounts: Mapping[str, tuple[object, float | None]]) -> set[str]:
     return {name for name, (verdict, _room) in accounts.items() if verdict == "too_fast"}
 
 
+def reset_buckets(resets: Mapping[str, datetime | None]) -> dict[str, int]:
+    """Group resets within ``RESET_TIE_WINDOW_S`` (1h) into equal deadline buckets, seam-free."""
+    ordered = sorted(((dt.timestamp(), name) for name, dt in resets.items() if dt is not None))
+    buckets: dict[str, int] = {}
+    bucket = 0
+    prev_ts: float | None = None
+    for ts, name in ordered:
+        if prev_ts is not None and ts - prev_ts > RESET_TIE_WINDOW_S:
+            bucket += 1
+        buckets[name] = bucket
+        prev_ts = ts
+    return buckets
+
+
 def rank_key(
     full_speed: bool,
     deficit: float,
@@ -539,16 +664,22 @@ def rank_key(
     *,
     reserved: bool = False,
     too_fast: bool = False,
+    reset_bucket: int | None = None,
+    all_too_fast: bool = False,
 ) -> tuple[int, int, tuple[int, float], int, tuple[int, float], float, tuple[int, float]]:
     """Sort key (smaller is preferred): non-reserved, not too fast, full-speed window, room above target, earliest
-    reset, deficit, room. ``too_fast`` is for an account in :func:`giving_way`."""
+    reset (within 1h tied via ``reset_bucket``), deficit, room. When ``all_too_fast`` is true, deadline slots tie so
+    the least overspent sibling (highest deficit) wins."""
     at_target = room is not None and room <= TARGET_LEFT_PCT
+    reset_val = float(reset_bucket) if reset_bucket is not None else (reset.timestamp() if reset is not None else 0.0)
+    reset_slot = (0, 0.0) if all_too_fast else ((0, reset_val) if reset is not None else (1, 0.0))
+    fs_slot = (1, 0.0) if all_too_fast else ((0, reset_val) if full_speed and reset is not None else (1, 0.0))
     return (
         1 if reserved else 0,
         1 if too_fast else 0,
-        (0, reset.timestamp()) if full_speed and reset is not None else (1, 0.0),
+        fs_slot,
         1 if at_target else 0,
-        (0, reset.timestamp()) if reset is not None else (1, 0.0),
+        reset_slot,
         -deficit,
         (0, -room) if room is not None else (1, 0.0),
     )
@@ -562,6 +693,7 @@ def choose(
     *,
     now: datetime | None = None,
     for_review: bool = False,
+    overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The account choice record; ``chosen`` is the label to run on, ``source`` ``pace`` or ``default``.
 
@@ -592,6 +724,7 @@ def choose(
 
     raw_pools = budget.get("pools")
     fallbacks = fallback_siblings(raw_pools, now) if isinstance(raw_pools, Mapping) else {}
+    local_overrides = load_local_overrides() if overrides is None else overrides
 
     ranked: dict[str, tuple[bool, float, datetime | None, float | None, bool]] = {}
     unknown: list[str] = []
@@ -602,10 +735,11 @@ def choose(
         usable: list[tuple[bool, float, datetime | None, float | None, bool]] = []
         pace_unknown = follows_line = False
         sub_reserved = False
-        for kind, pool, row in routes[label]:
+        for kind, pool, raw_row in routes[label]:
+            row = _merge_override(raw_row, local_overrides.get(pool)) if kind == "subscription" else raw_row
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
-            reset, room = _pool_reset(row, now), _pool_room(row)
+            reset, room = _pool_reset(row, now), _pool_room(row, now)
             has_fb = bool(row["has_fallback"]) if isinstance(row.get("has_fallback"), bool) else fallbacks.get(pool, False)
             reserved = (not for_review) and is_review_reserved(pool, row)
             if kind == "subscription":
@@ -614,11 +748,17 @@ def choose(
                 candidate["starts_at"] = even["starts_at"]
                 candidate["has_fallback"] = has_fb
                 candidate["reserved_for_reviews"] = is_review_reserved(pool, row)
-                candidate["verdict"] = account_verdict(
-                    row, now, pool=pool, has_fallback=has_fb,
-                )["verdict"]
+                verdict_info = account_verdict(row, now, pool=pool, has_fallback=has_fb)
+                candidate["verdict"] = verdict_info["verdict"]
+                if (verdict_info.get("required_burn_pct_per_hour") is not None
+                        and verdict_info.get("burn_pct_per_hour") is not None
+                        and (_active_announced_reset(row, _moment(row.get("weekly_resets_at") or row.get("resets_at")), now) is not None
+                             or _active_outside_points(row, _moment(row.get("weekly_resets_at") or row.get("resets_at")), now) > 0)):
+                    deficit = verdict_info["required_burn_pct_per_hour"] - verdict_info["burn_pct_per_hour"]
                 follows_line = row.get("status") == "cool" and "used_pct" in even and even["starts_at"] is None
-            full_speed = kind == "subscription" and in_full_speed_window(reset, room, now, has_fallback=has_fb)
+            full_speed = (kind == "subscription"
+                          and _active_announced_reset(row, _moment(row.get("weekly_resets_at") or row.get("resets_at")), now) is None
+                          and in_full_speed_window(reset, room, now, has_fallback=has_fb))
             if row.get("status") == "near_cap":
                 continue
             if kind == "subscription" and row.get("spend_down") is True:
@@ -653,7 +793,7 @@ def choose(
         candidate["final_day"] = best[0]
         candidate["full_speed"] = best[0]
         candidate["deficit_pct_per_hour"] = best[1] if math.isfinite(best[1]) else None
-    default_waits = (record["candidates"].get(default) or {}).get("starts_at") is not None
+    default_waits = (not for_review) and ((record["candidates"].get(default) or {}).get("starts_at") is not None)
     if default_waits:  # new work would only wait there: an account on its line takes it, its burn measured or not
         ranked.update(on_line)
         if any(record["candidates"][label]["starts_at"] is None for label in ranked):
@@ -662,13 +802,21 @@ def choose(
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
         return keep_default("none_behind_pace")
-    ahead = {label for label in ranked if record["candidates"][label]["starts_at"] is not None}
+    ahead = set() if for_review else {label for label in ranked if record["candidates"][label]["starts_at"] is not None}
     behind = giving_way({label: (record["candidates"][label].get("verdict"), rank[3]) for label, rank in ranked.items()})
+    buckets = reset_buckets({label: rank[2] for label, rank in ranked.items()})
+    non_reserved = [label for label, rank in ranked.items() if not rank[4]]
+    all_too_fast = (len(non_reserved) >= 2
+                    and all(record["candidates"][label].get("verdict") == "too_fast" for label in non_reserved))
 
     def key(label: str) -> tuple[Any, ...]:
         """One place per name in ``CHOICE_RULES``."""
         full_speed, deficit, reset, room, reserved = ranked[label]
-        rank = rank_key(full_speed, deficit, reset, room, reserved=reserved, too_fast=label in behind)
+        rank = rank_key(
+            full_speed, deficit, reset, room,
+            reserved=reserved, too_fast=label in behind,
+            reset_bucket=buckets.get(label), all_too_fast=all_too_fast,
+        )
         return (rank[0], label in ahead, *rank[1:], label != default, label)
 
     chosen, *others = sorted(ranked, key=key)
