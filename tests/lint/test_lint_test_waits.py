@@ -203,8 +203,8 @@ IFS= read -r token < "$PIPE"
 def test_fixture_violations_cannot_corrupt_a_readable_baseline(tmp_path: Path) -> None:
     root, baseline = _tree(tmp_path, "def test_fixture(): pass")
     write_baseline(baseline, [])
-    for kind in ("hook-environment", "signal-window"):
+    for kind, remedy in (("hook-environment", r"patch\.dict"), ("signal-window", "-t")):
         entry = WaitFinding("tests/test_fixture.py", kind, "test_fixture", "a" * 64, 0)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=remedy):
             write_baseline(baseline, [entry])
         assert evaluate(root, baseline) == []
