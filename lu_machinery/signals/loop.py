@@ -907,6 +907,8 @@ def run_tick(
 
                     if (
                         eff_mode in {"propose", "act"}
+                        and reading.actionable
+                        and (spec.mode != "act" or eff_mode == "act")
                         and case.status == "open"
                         and spec.egress_owner == "signal-loop"
                         and actions_executed < registry.max_actions_per_tick

@@ -774,3 +774,35 @@ exceptional action remains the operator's responsibility. One recovery allowance
 PR head is available (one batch of runs counts as one), and reservations are not refunded after a crash or uncertain
 transport. The legacy-table edge case fails closed. These limits remain
 documented residuals, not additional recovery paths.
+
+## Green checks
+
+The five-minute Signals tick reads main and every open PR, including drafts, for the four
+registered projects. It reads scheduled Actions runs and publication separately because
+a new main commit cannot prove either recovered. A pending check, a partial inventory
+or a stale reply cannot resolve a case. A complete PR list can confirm that a PR closed.
+
+The private report comes from the same ledger as `signals status`. Keep its output private.
+
+```sh
+.venv/bin/python -m lu_machinery.ops.green_checks
+.venv/bin/python -m lu_machinery.ops.green_checks --weekly
+```
+
+The first command prints a single HTML page with the current assignments and the Guardrails
+list of repeated confirmed causes. The second prints the last complete Monday-to-Monday UTC
+week. Time runs from first observed failure to observed recovery, clipped to that week.
+Two repositories down for an hour contribute two hours. An incident spanning a boundary
+appears in both weeks. Without an assigned task's diagnosis the cause stays unknown.
+
+For a repair, identify the first bad change from the log or JUnit. Preserve all checks.
+A failed node or incomplete evidence rules out a retry. Only proven runner loss or a
+download failure before tests permits one documented retry on the same head. Count
+attempts already taken by the author or keeper. After 30 minutes on red main, use a
+reviewed revert PR and repair the cause separately. Stop before data loss. PR successors
+accept custody before pushing. Review and CI still apply to the exact head.
+
+Include the case reference and diagnosis in the assigned task's final reply, for example
+`CI report SIG-0123456789AB missing-wheel none`. Reuse the same cause slug across incidents.
+Replace `none` only for `login`, `money`, `content` or `loss` when a person must act.
+Routine failures stay off the operator notification ladder.

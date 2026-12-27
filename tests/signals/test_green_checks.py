@@ -1,0 +1,163 @@
+"""Drive real five-minute Signals ticks against an isolated ledger with stand-in forge and workers."""
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+from lu_machinery.ops.green_checks import SIGNAL, Diagnosis
+from lu_machinery.signals import ledger
+from lu_machinery.signals.detectors import green_checks as checks
+from lu_machinery.signals.handlers import green_checks as repairs
+from lu_machinery.signals.loop import run_tick
+from lu_machinery.signals.types import HandlerOutcome, ReadingStatus, SignalReading
+from tests.signals.test_ledger_postgres import signals_pg  # noqa: F401
+from tests.signals.test_loop_integration import _conn_factory, _FakeFleetNotifier, _FakeOwnerNotifier, _slice1_registry
+from tests.signals.test_stalls import _repo_selector  # noqa: F401
+
+HEAD = "a" * 40
+
+
+def test_repeated_red_ticks_start_once_main_first_and_handoff_only_after_author_exit(
+        signals_pg, tmp_path, monkeypatch):  # noqa: F811
+    registry = _slice1_registry(SIGNAL)
+    connect = _conn_factory(signals_pg["service_dsn"])
+    monkeypatch.setattr(ledger, "connect_ledger", connect)
+    fleet, owner = _FakeFleetNotifier(), _FakeOwnerNotifier()
+    live = {"green-first", "green-second"}
+    started = []
+    opened = {}
+    author = "pr-writer"
+    report = Diagnosis()
+    now = datetime(2026, 12, 27, tzinfo=UTC)
+
+    def launch(case, reading):
+        name = repairs.task_name(case)
+        live.add(name)
+        started.append(case.subject)
+        return HandlerOutcome("acted", "repair_started", metadata={"owner": name})
+
+    monkeypatch.setattr(checks, "_collect", lambda key: opened.get(key, []))
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: live)
+    monkeypatch.setattr(repairs, "diagnosis", lambda case: report if case.subject.startswith("main:") else Diagnosis())
+    monkeypatch.setattr(repairs, "launch", launch)
+    monkeypatch.setattr(repairs, "author", lambda repo, pr: author)
+
+    def tick(minutes, observe=False):
+        result = run_tick(registry, state_dir=tmp_path, conn_factory=connect, observe_only=observe,
+                          now_fn=lambda: now + timedelta(minutes=minutes), fleet_notifier=fleet,
+                          owner_notifier=owner, heartbeat_fn=lambda: (True, "ok"))
+        assert result.status == "ok" and not result.circuits_tripped
+        return result
+
+    main = SignalReading("main:machinery", ReadingStatus.BREACHED, "check_failed", HEAD)
+    pr = SignalReading("pr:public:23", ReadingStatus.BREACHED, "check_failed", HEAD,
+                       detail={"pr": {"isCrossRepository": False}})
+    opened["machinery"] = [replace(main, status=ReadingStatus.CLEAR)]
+    tick(0)
+    assert not started
+    opened.update(machinery=[main], public=[pr])
+    assert tick(5).cases_opened == 2
+    assert started == ["main:machinery"]
+    live.remove("green-first")
+    tick(10, observe=True)
+    assert not fleet.sent
+    tick(15)
+    tick(20)
+    assert [row["recipient"] for row in fleet.sent] == ["pr-writer"]
+    author = None
+    tick(25)
+    tick(30)
+    assert started == ["main:machinery", "pr:public:23"]
+    tick(35)
+    assert fleet.sent[-1]["recipient"].startswith("green-") and len(fleet.sent) == 2
+    report = Diagnosis("runner", "login")
+    tick(40)
+    tick(45)
+    assert [entry["recipient"] for entry in fleet.sent].count("claude-cto") == 1
+    assert len(fleet.sent[-1]["body"].splitlines()) <= 3 and not owner.sent
+    opened.update(machinery=[replace(main, status=ReadingStatus.CLEAR)], public=[])
+    assert tick(50).cases_resolved == 2
+
+
+def test_starter_gets_only_bound_failure_files_and_cannot_rerun_checks(tmp_path, monkeypatch):
+    """Catch wrong-suite grants, directories, forged paths and attempts to bypass admission or repeat CI."""
+    from pathlib import Path
+
+    from lu_machinery import state_paths
+    from lu_machinery.common import github_client
+    from lu_machinery.orchestration import process_identity
+    from lu_machinery.signals.types import CaseState
+
+    slug = repairs.resolve_active_fleet_repo("machinery").active_github
+    workflow = ".github/workflows/test.yml"
+    check = {"id": 41, "head_sha": HEAD, "check_suite": {"id": 61}, "conclusion": "failure",
+             "app": {"id": 15368, "slug": "github-actions"}, "output": {"annotations_count": 4},
+             "details_url": f"https://github.com/{slug}/actions/runs/12/job/41"}
+    run = {"head_sha": HEAD, "id": 12, "workflow_id": 37, "check_suite_id": 61, "head_branch": "main",
+           "status": "completed", "conclusion": "failure", "path": workflow, "run_attempt": 2}
+    files = ("lu_machinery/module.py", "tests/test_module.py", workflow)
+    requests = {
+        f"commits/{HEAD}/check-runs?filter=latest&per_page=100": {"total_count": 1, "check_runs": [check]},
+        "actions/runs/12": run,
+        "check-runs/41": check,
+        "check-runs/41/annotations?per_page=100": [
+            {"annotation_level": "failure", "path": path} for path in
+            ("lu_machinery/module.py", "../secret", "tests", "absent")],
+        f"git/trees/{HEAD}?recursive=1": {"tree": [{"path": p, "mode": "100644"} for p in files]
+                                        + [{"path": "tests", "mode": "040000"}]},
+    }
+
+    def request(self, method, endpoint, **kwargs):
+        assert method == "GET" and kwargs["fresh"]
+        return github_client.Result(value=requests[endpoint.removeprefix(f"repos/{slug}/")])
+
+    started = []
+
+    def start(args, **kwargs):
+        started.append(args)
+        assert Path(args[2]).name == "start-task.py"
+        assert args[args.index("--family") + 1] == "any"
+        assert not any("account" in value or "rerun" in value for value in args)
+        assert {args[i+1] for i, flag in enumerate(args) if flag == "--path"} == set(files)
+        assert "--refuse-on-overlap" in args
+        return process_identity.CommandResult(0, "", "")
+
+    monkeypatch.setattr(github_client.GitHubClient, "request", request)
+    monkeypatch.setattr(state_paths, "batch_state_dir", lambda root=None: tmp_path)
+    monkeypatch.setattr(process_identity, "run_command", start)
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    now = datetime.now(UTC)
+    subject = "main:machinery"
+    case = CaseState("ci", "SIG-123456789012", SIGNAL, subject, "occ-1", "open", now, "observed", now)
+    reading = SignalReading(subject, ReadingStatus.BREACHED, "check_failed", HEAD)
+    assert repairs.launch(case, reading).status == "acted" and len(started) == 1
+    run["check_suite_id"] = 62
+    assert repairs.launch(case, reading).status == "refused" and len(started) == 1
+
+
+def test_unknown_author_is_not_a_takeover_and_ended_author_releases_pr(monkeypatch):
+    import pytest
+
+    from lu_machinery.orchestration import pr_ownership
+
+    pr = {"number": 43, "headRefName": "writer/bug", "headRefOid": HEAD, "isCrossRepository": False}
+    worker = {"task_id": "repairer", "repo": "machinery", "worktree_branch": "writer/bug", "status": "running"}
+    monkeypatch.setattr(pr_ownership, "accepted_handoffs", dict)
+    monkeypatch.setattr(pr_ownership, "_owner_records", lambda *args: [worker])
+    with pytest.raises(ValueError, match="unverified"):
+        repairs.author("machinery", pr)
+    worker["status"] = "done"
+    assert repairs.author("machinery", pr) is None
+
+
+def test_duplicate_deploy_failure_and_unobservable_capacity_never_start_extra_agents(monkeypatch):
+    main = SignalReading("main:public", ReadingStatus.BREACHED, "check_failed", HEAD)
+    publication = replace(main, subject="publication:public:23")
+    monkeypatch.setattr(repairs, "active_repairs", lambda owners: set())
+    assert [r.subject for r in repairs.ready([publication, main], []) if r.actionable] == ["main:public"]
+
+    def unknown(owners):
+        raise OSError
+
+    monkeypatch.setattr(repairs, "active_repairs", unknown)
+    pending = repairs.ready([main], [])
+    assert pending[0].status == ReadingStatus.BREACHED and not pending[0].actionable
