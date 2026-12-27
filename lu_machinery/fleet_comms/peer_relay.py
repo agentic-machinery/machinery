@@ -11,7 +11,8 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
 - ``publish``: ``channel``, ``recipients``, ``idempotency_key``, and optionally ``source``, ``kind``
   (``message`` or ``question``; ``status`` from a coordinator turn), ``conversation_id``, ``in_reply_to``,
   ``correlation_id``; the body comes on stdin. Beyond ``claude-cto`` and the task's dispatcher, a writer
-  needs its run nonce and a live or queued worker recipient. Both releases must support worker mail.
+  needs its run nonce and a live or queued worker or a running orchestrator turn as recipient.
+  An ended turn's refusal names the recipient and, when known, its live successor. Both releases must support worker mail.
   A retry after the recipient ends is refused even if the original send was already stored.
 - ``helper-dispatch``: a bounded read-only helper on this writer's peer, with the brief on stdin.
   ``helper-status`` and ``helper-cancel`` follow this run's own helper. Wait shares the review wait transport.
@@ -79,6 +80,7 @@ MAX_RECIPIENTS = 16
 SSH_TIMEOUT_S = 120.0
 EXIT_REFUSED = 3
 CTO_RECIPIENT = "claude-cto"
+_LIVE_TASK = "live_task"
 _TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 # Names, keys and identifiers: never a leading dash, so none can read as an option.
@@ -639,6 +641,26 @@ def _dispatcher(record: Mapping[str, Any]) -> str | None:
     return value if isinstance(value, str) and _TASK.fullmatch(value) and value != record.get("task_id") else None
 
 
+def _mail_turn_stream(name: str, *, ended: bool = False) -> str | None:
+    """Verify a turn address in the dispatcher store. A task name alone never proves a turn."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+    try:
+        turn = store.read(name, missing_ok=True)
+        if (not turn or turn.get("schema_version") != 2 or turn.get("task_id") != name
+                or turn.get("mode") != "workspace-write"):
+            return None
+        nonce = turn.get("run_nonce")
+        if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+            return None
+        if not ended and (turn.get("status") != "running" or turn.get("settling_at")):
+            return None
+        return orchestrator_stream(turn)
+    except (OSError, ValueError):
+        return None
+
+
 def _worker_mail(request: Mapping[str, Any], record: Mapping[str, Any], recipients: set[str]) -> None:
     """Only direct worker mail can use the additional route. A registered inbox wins any task-id collision."""
     from lu_machinery.agent_identity import STATIC_VALID_AGENTS
@@ -661,8 +683,20 @@ def _worker_mail(request: Mapping[str, Any], record: Mapping[str, Any], recipien
         standing = authority._recipient_standing(name, roster, worker_only=True)
         if standing == "registered" or name in STATIC_VALID_AGENTS or _owner_address(name):
             raise Refused("relay_recipient_refused")
-        if standing != "live_task":
-            raise Refused("relay_recipient_unknown_or_ended")
+        if standing == _LIVE_TASK:
+            continue
+        # worker_only excludes turns. Require positive roster and task evidence before admitting one.
+        if (name != record["task_id"] and standing == "unknown" and _mail_turn_stream(name)
+                and authority._recipient_standing(name, roster) == _LIVE_TASK):
+            continue
+        if standing == "settled_task" and (stream := _mail_turn_stream(name, ended=True)):
+            successor = authority._reporting_turn(name)
+            if (successor != name and _TASK.fullmatch(successor) and successor not in STATIC_VALID_AGENTS
+                    and not _owner_address(successor) and _mail_turn_stream(successor) == stream
+                    and authority._recipient_standing(successor, roster) == _LIVE_TASK):
+                raise Refused("relay_recipient_unknown_or_ended", recipient=name, successor=successor)
+            raise Refused("relay_recipient_unknown_or_ended", recipient=name)
+        raise Refused("relay_recipient_unknown_or_ended")
 
 
 def _owner_address(name: str) -> bool:
