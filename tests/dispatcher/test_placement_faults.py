@@ -3026,3 +3026,75 @@ def test_stop_wakes_a_blocked_waiter_after_sending_the_stop(world: World, watche
     child.terminate()
     assert observed == [False] and watches[0].wake.is_set()
     assert child.wait(timeout=0) == -15
+
+
+@pytest.mark.parametrize(("main_kw", "peer_kw", "origin", "expected_server", "expected_reason", "main_refused"), [
+    pytest.param({"load_per_cpu": 0.2, "disk_used_pct": 92.0}, {"load_per_cpu": 0.4}, None, SERVER, "peer preferred", "disk_full", id="main-disk-90-uses-peer"),
+    pytest.param({"load_per_cpu": 1.3}, {"load_per_cpu": 0.5}, None, SERVER, "peer preferred", "load_above_aim", id="main-load-above-aim-uses-peer"),
+    pytest.param({"load_per_cpu": 0.2, "mem": 1}, {"load_per_cpu": 0.5}, None, SERVER, "peer preferred", "below_memory_floor", id="main-low-memory-uses-peer"),
+    pytest.param({"load_per_cpu": 0.2}, {"load_per_cpu": 0.8}, None, "main", "main has more room", None, id="peer-busier-than-main-picks-main"),
+    pytest.param({"load_per_cpu": 0.3}, {"load_per_cpu": 0.5}, None, SERVER, "peer preferred", None, id="within-anti-flapping-margin-prefers-peer"),
+    pytest.param({"load_per_cpu": 0.2}, {"load_per_cpu": 0.2, "disk_used_pct": 91.0}, None, "main", "main fallback", None, id="peer-disk-full-falls-back-main"),
+    pytest.param({"load_per_cpu": 1.3}, {"load_per_cpu": 0.1, "repositories": frozenset({"https://example/machinery"})}, "https://example/infra-private", "main", "main fallback", None, id="infra-private-stays-main-only"),
+])
+def test_server_choice_balances_by_room_and_keeps_main_only_repos(
+    settings: pl.PlacementSettings, main_kw: dict, peer_kw: dict, origin: str | None,
+    expected_server: str, expected_reason: str, main_refused: str | None,
+) -> None:
+    """Defect class (#3584): placement ignores main room/disk/load or sends main-only repos to a peer."""
+    cls = pl.ClassReserve("review", 2)
+    main = pl.Snapshot("main", 100.0, True, main_kw.get("mem", 16), classes=frozenset({"review"}),
+                       memory_psi_some_avg10=0.0, memory_psi_some_avg60=0.0, memory_psi_age_s=0.0,
+                       load_per_cpu=main_kw.get("load_per_cpu"), disk_used_pct=main_kw.get("disk_used_pct"))
+    peer = pl.Snapshot(SERVER, 100.0, True, peer_kw.get("mem", 16), classes=frozenset({"review"}),
+                       memory_psi_some_avg10=0.0, memory_psi_some_avg60=0.0, memory_psi_age_s=0.0,
+                       load_per_cpu=peer_kw.get("load_per_cpu"), disk_used_pct=peer_kw.get("disk_used_pct"),
+                       repositories=peer_kw.get("repositories"))
+    decision = pl.place(
+        settings, task_class=cls, snapshots=lambda: {"main": main, SERVER: peer}, quarantined=lambda _: False,
+        now=100.0, origin=origin, min_mem_available_bytes=2, max_load_per_cpu=1.0, max_disk_used_pct=90.0,
+    )
+    assert (decision.server, decision.reason) == (expected_server, expected_reason)
+    assert decision.refused.get("main") == main_refused
+
+
+def test_ten_rapid_starts_in_one_minute_spread_evenly_and_count_on_disk(
+    settings: pl.PlacementSettings, tmp_path: Path,
+) -> None:
+    """Defect class (#3584): burst starts all pile onto one server before 1-minute loadavg rises."""
+    import time as time_mod
+    from datetime import UTC, datetime
+
+    from lu_machinery.dispatcher import host_admission
+
+    cls = pl.ClassReserve("review", 2)
+    counts = {"main": 0, SERVER: 0}
+    picks: list[str] = []
+    for _ in range(10):
+        snaps = {
+            name: pl.Snapshot(name, 100.0, True, 16, classes=frozenset({"review"}),
+                              memory_psi_some_avg10=0.0, memory_psi_some_avg60=0.0, memory_psi_age_s=0.0,
+                              load_per_cpu=0.1, disk_used_pct=40.0, recent_starts=counts[name])
+            for name in ("main", SERVER)
+        }
+        chosen = pl.place(settings, task_class=cls, snapshots=lambda s=snaps: s, quarantined=lambda _: False,
+                          now=100.0, min_mem_available_bytes=2, max_load_per_cpu=1.0, max_disk_used_pct=90.0).server
+        picks.append(chosen)
+        counts[chosen] += 1
+    assert counts == {"main": 5, SERVER: 5}
+    assert picks[:4] == [SERVER, "main", SERVER, "main"]
+
+    # Verify host_admission._recent_starts_by_server counts fresh live task files and dedupes charges.
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    now_epoch = time_mod.time()
+    iso_now = datetime.fromtimestamp(now_epoch, tz=UTC).isoformat()
+    (tasks / "t-main.json").write_text(json.dumps({"task_id": "t-main", "status": "running", "server": "main", "created_at": iso_now}))
+    (tasks / "t-done.json").write_text(json.dumps({"task_id": "t-done", "status": "done", "server": "main", "created_at": iso_now}))
+    (tasks / "t-peer.json").write_text(json.dumps({"task_id": "t-peer", "status": "running", "server": SERVER, "created_at": iso_now}))
+    state_dir = pl.state_directory(tasks)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    index = pl.ChargeIndex(state_dir)
+    index.open(pl.Charge(SERVER, "t-peer", "a" * 32, "b" * 24, 1, "boot"))
+    index.open(pl.Charge(SERVER, "t-peer2", "c" * 32, "d" * 24, 1, "boot"))
+    assert host_admission._recent_starts_by_server(tasks, index, now_epoch=now_epoch) == {"main": 1, SERVER: 2}

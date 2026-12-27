@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from lu_machinery.common import admission_memory, test_slots
+from lu_machinery.common import admission_memory, json_depth, test_slots
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
 from lu_machinery.dispatcher.store import RefusalReason
@@ -352,6 +352,82 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
     return decision
 
 
+_RECENT_START_JSON_MAX_DEPTH = 8  # not-a-parameter: task/charge JSON depth bound (#3584)
+
+
+def _recent_starts_by_server(
+    tasks: Path, index: placement.ChargeIndex, *, now_epoch: float, window_s: float = placement.RECENT_START_WINDOW_S,
+) -> dict[str, int]:
+    """Count non-terminal starts launched within ``window_s`` per server so bursts spread before loadavg rises."""
+    cutoff = now_epoch - window_s
+    seen: dict[str, set[str]] = {}
+    try:
+        for path in tasks.iterdir():
+            if path.suffix != ".json" or path.name.startswith("."):
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    continue
+                record = json_depth.loads(path.read_bytes(), max_depth=_RECENT_START_JSON_MAX_DEPTH)
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("status") in store.TERMINAL:
+                continue
+            started_raw = record.get("started_at") or record.get("created_at")
+            if isinstance(started_raw, str):
+                with contextlib.suppress(ValueError):
+                    if datetime.fromisoformat(started_raw.replace("Z", "+00:00")).timestamp() < cutoff:
+                        continue
+            placed = record.get("placement")
+            target = record.get("server") or (placed.get("server") if isinstance(placed, dict) else None) or placement.MAIN
+            if isinstance(target, str):
+                seen.setdefault(target, set()).add(str(record.get("task_id") or path.stem))
+    except OSError:
+        pass
+    try:
+        for server_dir in index.root.iterdir():
+            if not server_dir.is_dir():
+                continue
+            for path in server_dir.iterdir():
+                if path.suffix != ".json" or path.name.startswith("."):
+                    continue
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        continue
+                    charge = json_depth.loads(path.read_bytes(), max_depth=_RECENT_START_JSON_MAX_DEPTH)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if isinstance(charge, dict) and isinstance(charge.get("task_id"), str):
+                    seen.setdefault(server_dir.name, set()).add(charge["task_id"])
+    except OSError:
+        pass
+    return {name: len(ids) for name, ids in seen.items()}
+
+
+def _main_snapshot(recent_starts: int, *, taken_at: float) -> placement.Snapshot | None:
+    """Main server's live load, memory, PSI and disk snapshot for room-based placement."""
+    host = legacy.probe_host()
+    if not host.proc_available or host.mem_available_bytes is None:
+        return None
+    disk = legacy.probe_disk()
+    psi = legacy.probe_memory_pressure()
+    psi_ok = psi.error is None and psi.avg10 is not None and psi.avg60 is not None
+    return placement.Snapshot(
+        placement.MAIN,
+        taken_at,
+        True,
+        host.mem_available_bytes,
+        memory_psi_some_avg10=psi.avg10 if psi_ok else None,
+        memory_psi_some_avg60=psi.avg60 if psi_ok else None,
+        memory_psi_some_avg300=psi.avg300 if psi_ok else None,
+        memory_psi_some_total=psi.total if psi_ok else None,
+        memory_psi_age_s=0.0 if psi_ok else None,
+        load_per_cpu=host.load_per_cpu,
+        disk_used_pct=disk.used_percent,
+        recent_starts=recent_starts,
+    )
+
+
 def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
@@ -398,6 +474,7 @@ def plan_placement(
 
     tasks = tasks_dir()
     index = placement.ChargeIndex(placement.state_directory(tasks))
+    recent_starts = _recent_starts_by_server(tasks, index, now_epoch=time.time())
     snapshots: dict[str, placement.Snapshot | None] = {}
     covered: dict[str, frozenset[str]] = {}
     for name, entry in config.servers.items():
@@ -424,23 +501,29 @@ def plan_placement(
             continue
         if snapshot.hello_ok and not dry_run:
             worker.reconcile_placement(tasks, hands, config.settings)
-        snapshots[name] = snapshot
+        snapshots[name] = replace(snapshot, recent_starts=recent_starts.get(name, 0))
+    now_mono = time.monotonic()
+    if server is None and (main_snap := _main_snapshot(recent_starts.get(placement.MAIN, 0), taken_at=now_mono)) is not None:
+        snapshots[placement.MAIN] = main_snap
     limits = legacy.load_thresholds()
     floor_bytes = int(limits.min_mem_available_gib * 1024**3)
     model, account = _runs_on(job_class.partition(":")[0], model, account)
     decision = placement.place(
         config.settings, task_class=task_class, snapshots=lambda: snapshots,
-        quarantined=index.quarantined, now=time.monotonic(), server=server, requires_sources=requires_sources,
+        quarantined=index.quarantined, now=now_mono, server=server, requires_sources=requires_sources,
         origin=repository, model=model, account=account, awaited=awaited,
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
         min_mem_available_bytes=floor_bytes, max_load_per_cpu=None if forced else limits.max_load_per_cpu,
+        max_disk_used_pct=limits.disk_refuse_used_percent,
     )
     chosen = snapshots.get(decision.server)
     if chosen is None:
         return decision, no_room
     decision = replace(decision, load_per_cpu=chosen.load_per_cpu, max_load_per_cpu=limits.max_load_per_cpu)
+    if decision.server == placement.MAIN:
+        return decision, no_room
     if forced:
         decision = replace(decision, overridden=placement.load_refusal(chosen, limits.max_load_per_cpu))
     return decision, (int(placement.memory_fit(chosen, task_class, floor_bytes)), covered[decision.server])

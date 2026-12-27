@@ -2041,12 +2041,16 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
         code, output = world.dispatch("--server", PEER, "--no-queue")
         assert code == 2 and f"{PEER}: {refused}" in output.err
     world.hands.capabilities = {"load_per_cpu": 1.0}  # at the aim, not above it
+    # With main idle (0.0) and peer at 1.0, automatic placement chooses main; when main is also at 1.0, peer is chosen.
+    assert json.loads(world.dispatch("--dry-run")[1].out)["server"] == placement.MAIN
+    busy_main = dispatch_admission.HostProbe(mem_available_bytes=64 * 1024**3, load1=64.0, cpu_count=64, proc_available=True)
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: busy_main)
     assert json.loads(world.dispatch("--dry-run")[1].out)["server"] == PEER
     plan = json.loads(world.dispatch("--dry-run", "--force-admission", "not needed")[1].out)["placement"]
     assert (plan["server"], plan["overridden"]) == (PEER, None)
     assert (plan["load_per_cpu"], plan["max_load_per_cpu"]) == (1.0, 1.0)
     world.hands.capabilities = {"load_per_cpu": 3.0}
-    code, output = world.dispatch("--force-admission", "urgent repair", task="urgent")
+    code, output = world.dispatch("--server", PEER, "--force-admission", "urgent repair", task="urgent")
     assert code == 0, output.err
     record = store.read("urgent")
     assert (record["server"], record["admission"]["force_reason"]) == (PEER, "urgent repair")

@@ -93,6 +93,9 @@ SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
 _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
+RECENT_START_WINDOW_S = 60.0  # not-a-parameter: 1-minute kernel loadavg lag window (#3584)
+RECENT_START_LOAD_STEP = 0.30  # not-a-parameter: immediate per-start load credit before loadavg rises (#3584)
+SERVER_BALANCE_MARGIN = 0.25  # not-a-parameter: anti-flapping margin preferring peer near equal load (#3584)
 PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode"})
 # Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
 # the start head, and main lands their commits (``worker._land_placed_commits``).
@@ -299,6 +302,8 @@ class Snapshot:
     memory_psi_some_total: int | None = None
     memory_psi_age_s: float | None = None
     load_per_cpu: float | None = None  # None: it did not say
+    disk_used_pct: float | None = None  # None: it did not say
+    recent_starts: int = 0  # starts placed on this server within RECENT_START_WINDOW_S
 
 
 def _hello_names(value: object) -> frozenset[str] | None:
@@ -374,9 +379,25 @@ def load_refusal(snap: Snapshot, max_load_per_cpu: float | None) -> str | None:
     """Why the peer's load holds a new start back (#2798): ``load_unknown`` or ``load_above_aim``. No aim: no check."""
     if max_load_per_cpu is None:
         return None
-    if snap.load_per_cpu is None:
+    if snap.load_per_cpu is None or not math.isfinite(snap.load_per_cpu):
         return "load_unknown"
     return "load_above_aim" if snap.load_per_cpu > max_load_per_cpu else None
+
+
+def disk_refusal(snap: Snapshot, max_disk_used_pct: float | None) -> str | None:
+    """Why a server's disk holds a new start back: ``disk_unknown`` or ``disk_full`` when reported."""
+    if max_disk_used_pct is None or snap.disk_used_pct is None:
+        return None
+    if not math.isfinite(snap.disk_used_pct):
+        return "disk_unknown"
+    return "disk_full" if snap.disk_used_pct >= max_disk_used_pct else None
+
+
+def effective_load(snap: Snapshot) -> float | None:
+    """One-minute load per CPU plus immediate credit for starts launched inside ``RECENT_START_WINDOW_S``."""
+    if snap.load_per_cpu is None or not math.isfinite(snap.load_per_cpu):
+        return None
+    return snap.load_per_cpu + max(0, snap.recent_starts) * RECENT_START_LOAD_STEP
 
 
 @dataclass(frozen=True)
@@ -885,6 +906,7 @@ def place(
     memory_psi_max_age_s: float | None = None,
     min_mem_available_bytes: int = 0,
     max_load_per_cpu: float | None = None,
+    max_disk_used_pct: float | None = None,
     awaited: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
@@ -967,6 +989,8 @@ def place(
             refused[name] = "below_memory_floor"
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
+        elif (disk_why := disk_refusal(snap, max_disk_used_pct)) is not None:
+            refused[name] = disk_why
         elif (over_aim := load_refusal(snap, max_load_per_cpu)) is not None:
             refused[name] = over_aim
         elif snap.weight == "manual_only":
@@ -981,7 +1005,31 @@ def place(
         return Decision(server, "--server", scores, refused)
     eligible_peers = [(name, score) for name, score in scores.items() if name != MAIN]
     if eligible_peers:
-        best_peer = max(eligible_peers, key=lambda item: item[1])[0]
+        main_why: str | None = None
+        if main_snap is not None and (main_snap.load_per_cpu is not None or main_snap.disk_used_pct is not None):
+            if main_snap.memory_psi_some_avg10 is not None:
+                main_why = _snapshot_pressure_refusal(
+                    main_snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
+                )
+            if main_why is None and floor_bytes > 0 and main_snap.free_memory < floor_bytes:
+                main_why = "below_memory_floor"
+            elif main_why is None and fit(main_snap) < 1.0:
+                main_why = "does_not_fit"
+            elif main_why is None and (d_why := disk_refusal(main_snap, max_disk_used_pct)) is not None:
+                main_why = d_why
+            elif main_why is None and main_snap.load_per_cpu is not None:
+                main_why = load_refusal(main_snap, max_load_per_cpu)
+        if main_why is not None:
+            refused[MAIN] = main_why
+        peer_loads = {name: effective_load(cast("Snapshot", taken[name])) for name, _ in eligible_peers}
+        if all(val is not None for val in peer_loads.values()):
+            best_peer = min(eligible_peers, key=lambda item: (cast("float", peer_loads[item[0]]), -item[1], item[0]))[0]
+        else:
+            best_peer = max(eligible_peers, key=lambda item: item[1])[0]
+        main_eff = effective_load(main_snap) if main_snap is not None and main_why is None else None
+        peer_eff = peer_loads[best_peer]
+        if main_eff is not None and peer_eff is not None and peer_eff > main_eff + SERVER_BALANCE_MARGIN:
+            return Decision(MAIN, "main has more room", scores, refused)
         return Decision(best_peer, "peer preferred", scores, refused)
     return Decision(MAIN, "main fallback" if refused else "no peers configured", scores, refused)
 
