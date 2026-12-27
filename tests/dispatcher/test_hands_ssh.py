@@ -2611,3 +2611,27 @@ def test_live_quota_counts_nested_inputs_and_refuses_links(peer, staged_peer, ca
     assert staged_peer.stage() == 2
     assert code in capsys.readouterr().err
     assert list(inputs.iterdir()) == [nested]
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_interrupted_stage_does_not_block_another_source_or_remove_a_launch_input(peer, staged_peer, published):
+    """Either side of the link step can leave a temporary name. Only published bytes consume quota."""
+    launch = f".stage.{'a' * 32}.tmp"
+    spec = json.dumps({"staged_inputs": [{"path": launch}]}).encode()
+    assert peer.launch(1, inputs={"spec": spec})["ok"]
+    inputs = staged_peer.worker_started()
+    inputs.mkdir()
+    temp = inputs / f".stage.{'b' * 32}.tmp"
+    for path in (inputs / launch, temp):
+        path.write_bytes(b"x")
+        path.chmod(0o400)
+    if published:
+        result = inputs / f"prior.{'c' * 32}.result"
+        result.hardlink_to(temp)
+    budget = len(b"finished result\n") + 1 + int(published)
+    peer.host.settings = dataclasses.replace(peer.host.settings, put_quota_bytes=budget)
+    assert staged_peer.stage() == 0
+    assert (inputs / launch).read_bytes() == b"x"
+    assert not temp.exists()
+    if published:
+        assert result.read_bytes() == b"x" and result.stat().st_nlink == 1
