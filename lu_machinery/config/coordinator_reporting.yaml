@@ -3,9 +3,9 @@ schema_version: coordinator-reporting.v1
 context_unknown_alert_seconds: 300
 streams:
   - epic: 11254
-    name: Machinery
-    milestone: Reliable CTO handoffs
-    answers_for: CTO handoffs, dispatch, Monitor and fleet tooling
+    name: Technical debt
+    milestone: Reduce technical debt
+    answers_for: Maintenance of dispatch, Monitor and fleet tooling
     silence_minutes: 180
   - epic: 7994
     name: A1 lessons
@@ -29,6 +29,8 @@ streams:
     answers_for: History and biography lesson readiness and builds
     silence_minutes: 180
     owner: none
+# Private overrides may add external_areas, a list of {id, name, lead, next?}.
+# These registrations appear only in the trusted Owners view. No lease is implied.
 areas:
   - id: routing
     name: Model, account and server routing

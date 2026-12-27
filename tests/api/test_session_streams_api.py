@@ -162,12 +162,13 @@ def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
               "holder_harness": "native", "holder_agent": "claude"}
     attention = attention and (policy or state == "missing")  # only a policy makes a report late
     roster = {"epic:1": {"name": "Expected", "stream_ids": ["epic:1"], **({"silence_minutes": 60} if policy else {})},
-              "epic:2": {"name": "Legacy", "stream_ids": ["epic:2"], "silence_minutes": 60}}
+              "epic:2": {"name": "Legacy", "stream_ids": ["epic:2"], "silence_minutes": 60},
+              "epic:9": {"name": "Duplicate CTO", "stream_ids": ["epic:9"]}}
     monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: roster)
     monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
     monkeypatch.setattr(coordinators, "_store",
-                        lambda ctx: SimpleNamespace(list_remote_projections=lambda: [lease, legacy]))
-    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:2"})
+                        lambda ctx: SimpleNamespace(list_remote_projections=lambda: [lease, legacy, {**legacy, "stream_id": "epic:9"}]))
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda seats, ctx: {"cto": "epic:9"})
 
     def turn_for_lease(ctx, stream, lease):
         if status == "unreadable":
@@ -1322,3 +1323,104 @@ def test_pr3856_carried_p2_fixes_cleared_reports_open_pr_newest_sessions_and_sta
     monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: (_ for _ in ()).throw(coordinators.task_store.TaskRecordError("corrupt")))
     unr_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
     assert unr_rows["epic:7994"]["state"] == "unknown" and unr_rows["epic:7994"]["owner_state"] == "unknown" and unr_rows["epic:7994"]["attention"] is False
+
+
+def test_owner_message_keeps_contact_without_guessing_and_three_lines_clear_old_asks(monkeypatch, tmp_path):
+    """Ordinary messages keep a lead from looking silent without publishing unlabelled or unsafe text."""
+    ctx = fixture_context(tmp_path)
+    plane = tmp_path / "comms"
+    monkeypatch.setattr(coordinators, "_plane_root", lambda _: plane)
+    read = coordinators._read_connection
+    monkeypatch.setattr(coordinators, "_read_connection", lambda c: read(c, plane_root=plane))
+    now = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    monkeypatch.setattr(coordinators, "datetime", type("Clock", (datetime,), {"now": staticmethod(lambda _tz: now)}))
+    start = now - timedelta(hours=5)
+    turn = {"task_id": "lead", "started_at": start.isoformat(), "status": "running", "run_nonce": "run",
+            "model": "gpt-6.2-sol", "resolved_model": "unknown", "liveness": "alive"}
+    lease = {"stream_id": "epic:1", "state": "active", "holder_harness": "dispatch-turn",
+             "holder_agent": "codex", "expires_at": (now + timedelta(hours=1)).isoformat()}
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {
+        "epic:1": {"name": "Area", "stream_ids": ["epic:1"], "silence_minutes": 60}})
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_store", lambda _: SimpleNamespace(list_remote_projections=lambda: [lease]))
+    monkeypatch.setattr(coordinators, "_turn_for_lease", lambda *_: turn)
+    monkeypatch.setattr(coordinators, "_coordinator_tasks", lambda _: ({"lead": turn}, 0))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _: ({}, [], True))
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+
+    def row():
+        return local.get("/api/session-streams/v1/coordinators/epic:1").json()["coordinator"]
+
+    with AuthorityService(root=plane) as service:
+        def send(minutes, body, sender="lead"):
+            service.publish_message(sender=sender, recipients=["claude-cto"], kind="message", body=body,
+                                    created_at=(now - timedelta(minutes=minutes)).isoformat())
+
+        send(301, "Next: Previous turn")
+        send(10, "Next: Other sender", "elsewhere")
+        assert row()["owner_state"] == "silent"
+        send(9, "Personal notes without labels")
+        contact = row()
+        assert contact["owner_state"] == "works" and contact["model"] == turn["model"]
+        assert contact["next"] is None and contact["last_report_at"] is None
+        assert "Personal" not in str(contact)
+        send(8, "Needs: approval")
+        send(7, "Finished today: Checked lessons\nNext: Review drills\nStuck: None")
+        send(6, "Next: /unsafe/location")
+        status = row()
+        assert status["next"] == "Review drills" and status["landed"] == "Checked lessons"
+        assert not status["need"] and status["blocker"] == "None reported" and not status["waits"]
+
+
+def test_private_external_area_never_in_public_roster_and_cto_only_once(monkeypatch, tmp_path):
+    """Private registrations leak to public readers, duplicate CTO streams or display resolved asks."""
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "load_config_data", lambda _: {
+        "streams": [], "external_areas": [{"id": "sample", "name": "Private example", "lead": "Outside lead"}]})
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {
+        "epic:99": {"name": "Duplicate", "stream_ids": ["epic:99", "epic:100"]}})
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda *_: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "_store", lambda _: SimpleNamespace(list_remote_projections=list))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _: ({}, [], True))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _: {"availability": "available", "items": [
+        {"lane": "cto", "what": str(i), "since": f"2026-01-0{i}T00:00:00Z", "resolved_at": "2026-01-10T00:00:00Z" if i == 7 else None}
+        for i in [3, 5, 1, 2, 4, 6, 7]]})
+    app = _client(ctx).app
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    path = "/api/session-streams/v1/coordinators"
+    rows = {r["id"]: r for r in local.get(path).json()["coordinators"]}
+    assert set(rows) == {"cto", "area:sample"}
+    assert rows["area:sample"]["owner_label"] == "Outside lead"
+    assert [w["summary"] for w in rows["cto"]["waits"]] == ["6", "5", "4", "3", "2"]
+    assert local.get(path + "/epic:100").json()["coordinator"]["id"] == "cto"
+    assert TestClient(app).get(path).json()["coordinators"] == [{"name": "CTO", "state": "resting"}]
+
+
+def test_daily_merges_exclude_yesterday_and_unrelated_ambiguity(monkeypatch, tmp_path):
+    """A rolling window credits yesterday, or unrelated CTO work hides verified current-day results."""
+    ctx = fixture_context(tmp_path)
+    now = datetime.now(UTC)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    repo = "example/public"
+    turn = {"task_id": "lead", "run_nonce": "current", "orchestrator": {"stream": "epic:1"}, "status": "running"}
+    worker = {"task_id": "child", "run_nonce": "r", "status": "done", "mode": "workspace-write",
+              "parent_task_id": "lead", "parent_run_nonce": "current", "parent_stream": "epic:1",
+              "finished_at": now.isoformat(), "repository": repo, "delivery_merge_sha": "a" * 40,
+              "delivery_prs": [f"{repo}#1", f"{repo}#2"],
+              "delivery_pr_merged_at": {f"{repo}#1": (midnight - timedelta(seconds=1)).isoformat(),
+                                        f"{repo}#2": midnight.isoformat()}}
+    other = {"task_id": "other", "run_nonce": "x", "initiator": "claude-cto", "status": "done", "finished_at": now.isoformat()}
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: {"epic:1": {"name": "Area", "stream_ids": ["epic:1"]}})
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _: ({"public": repo}, [], True))
+    monkeypatch.setattr(coordinators, "_store", lambda _: SimpleNamespace(list_remote_projections=list))
+    records = [turn, worker, other]
+    monkeypatch.setattr(coordinators, "_stored_inventory", lambda *a, **k: (records, True, 0))
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    path = "/api/session-streams/v1/coordinators/epic:1"
+    result = local.get(path).json()["coordinator"]["results_today"]
+    assert result["complete"] and result["merged_prs_count"] == 1
+    assert [pr["name"] for pr in result["merged_prs"]] == ["PR #2"]
+    worker["parent_run_nonce"] = "stale"
+    broken = local.get(path).json()["coordinator"]["results_today"]
+    assert not broken["complete"] and broken["reason"] and broken["merged_prs_count"] == 0
