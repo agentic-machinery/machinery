@@ -45,18 +45,18 @@ from urllib.parse import urlsplit
 # Executed by the hook as a file, so imports do not depend on the hook's cwd.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.opsec import prepublish as gate
 
 # The hooks directory the shim pins; chain runs the caller's own hook of a name.
 HOOKS = Path(__file__).resolve().parent / "push_hooks"
-COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Hex length of an object id per repository object format.
 ID_LENGTH = {"sha1": 40, "sha256": 64}
 # The local ref Git names for a deletion, whose local id is all zeros.
 DELETE = b"(delete)"
 # The canonical public repository's default branch and the id form GitHub reports for its head.
 PUBLIC_DEFAULT_BRANCH = "main"
-PUBLIC_HEAD = re.compile(r"[0-9a-f]{40}")
+PUBLIC_HEAD = COMMIT_ID
 # Timeout for the typed public repository reads.
 API_TIMEOUT = 10
 # Seconds the whole scan may take before the push is refused; LU_OPSEC_PUSH_SCAN_TIMEOUT overrides it.
@@ -447,7 +447,7 @@ class CanonicalPublicRepository:
         """Return the verified fork-parent head or read the registered destination's head.
 
         For a registered destination the reply must name the repository, the default branch
-        by its expected name, and a 40-character lowercase hex commit id, with
+        by its expected name, and a full lowercase hex commit id, with
         no GraphQL errors.
         """
         if self._fork_parent_head is not None:
@@ -728,7 +728,8 @@ def public_history(repository: Repository, client, object_format: str) -> tuple[
     excludes nothing.
     """
     head = client.default_head() if client is not None else None
-    if head is None:
+    # A full SHA-1 could resolve as an abbreviation in a SHA-256 object store.
+    if head is None or len(head) != ID_LENGTH[object_format]:
         return None, "unavailable"
     # cat-file -t reads the stored type without rehashing, so altered bytes report unverified, not absent.
     if repository.run("cat-file", "-t", head).stdout.strip() != b"commit":

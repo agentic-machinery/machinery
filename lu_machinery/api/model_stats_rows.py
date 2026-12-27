@@ -60,6 +60,7 @@ from typing import Any, BinaryIO, cast
 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import COMMIT_ID, is_commit_id
 from lu_machinery.common.git_credentials import _is_valid_slug as _is_selector_slug
 from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record, tasks_dir
 from lu_machinery.config_layer.loader import config_cache_key
@@ -141,7 +142,7 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}\Z")
 # so a path cannot pass as a model name.
 _MODEL_LABEL = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._:\-]{0,63})?\Z")
-_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+_SHA = COMMIT_ID
 _RUN_NONCE = re.compile(r"[0-9a-f]{32}\Z")
 # The dispatcher's task-id grammar (dispatcher.store.record_path); a legacy record's id is not checked on read.
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -1973,7 +1974,7 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
     if require_run_binding and (not has_head or (kind == "label" and _OUTCOME_REVIEWER_MODEL not in entry)):
         return False
     if has_head and not (
-        isinstance(entry["head"], str) and _GIT_HEAD_SHA.fullmatch(entry["head"]) is not None
+        is_commit_id(entry["head"])
         and timestamp(entry["started_at"]) is not None
     ):
         return False
@@ -2004,7 +2005,7 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         return (
             isinstance(entry["outcome"], str) and entry["outcome"] in RESOLUTION_OUTCOMES
             and valid_task_id(entry["resolved_by"]) and entry["resolved_by"] != entry["task_id"]
-            and isinstance(entry["resolved_head"], str) and _GIT_HEAD_SHA.fullmatch(entry["resolved_head"]) is not None
+            and is_commit_id(entry["resolved_head"])
             and entry["resolved_head"] != entry["head"]
         )
     evidence, label = entry["evidence_sha256"], entry["label"]

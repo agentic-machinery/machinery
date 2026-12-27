@@ -56,6 +56,7 @@ from urllib.parse import quote, quote_plus, urlencode, urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_usage, json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import configured_host_state_root, machinery_path, state_root
 
 # Deepest JSON this module reads (json_depth): request and response bodies.
@@ -2540,7 +2541,7 @@ def attempt_jobs(client, repo, run_id, attempt, *, timeout=30) -> list[dict]:
 
 def check_runs_all(client, repo, sha, *, timeout=30) -> list[dict]:
     """Every check run on a commit, reruns included (``filter=all``)."""
-    if not re.fullmatch(r"[0-9a-f]{40}", str(sha)):
+    if not is_commit_id(sha):
         raise ValueError("check runs need a full commit SHA")
     return counted_collection(client, f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100",
                               "check_runs", timeout=timeout)
@@ -2574,7 +2575,7 @@ def check_run_annotations(client, repo, check_run_id, *, timeout=30) -> list[dic
 def compare_commits(client, repo, base, head, *, timeout=30) -> dict:
     """``base...head``: its commits (complete only when GitHub returned ``total_commits`` of them) and files."""
     for sha in (base, head):
-        if not re.fullmatch(r"[0-9a-f]{40}", str(sha)):
+        if not is_commit_id(sha):
             raise ValueError("a comparison needs full commit SHAs")
     value = _current(client, f"repos/{repo}/compare/{base}...{head}", timeout=timeout).value
     if (not isinstance(value, dict) or not isinstance(value.get("commits"), list)

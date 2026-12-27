@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from lu_machinery import cto_safe_mode
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.opsec.prepublish import check_texts, publication_boundary
 from lu_machinery.orchestration.fleet_repos import learn_ukrainian_slug
@@ -83,7 +84,7 @@ def read_extensions(
         number = len(extensions) + 1
         opening, _, rest = body.partition("\nReason: ")
         reason = rest.removesuffix(f"\n\n{_marker(repository, pr)}")
-        named = re.search(r"\nHead: ([0-9a-f]{40})\Z", opening)
+        named = re.search(rf"\nHead: ({COMMIT_ID.pattern})\Z", opening)
         head = named[1] if named else None
         created_at, comment_id = comment.get("created_at"), comment.get("id")
         if (

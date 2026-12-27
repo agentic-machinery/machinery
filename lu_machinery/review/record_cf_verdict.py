@@ -2568,7 +2568,7 @@ def build_comment(
     route: str | None = None,
 ) -> str:
     if not SHA.fullmatch(sha):
-        raise RecordError("reviewed SHA must be a full 40-hex commit SHA")
+        raise RecordError("reviewed SHA must be a full 40-hex or 64-hex lowercase commit SHA")
     if review_mode not in {"cross_family", "red_team"}:
         raise RecordError("unsupported review mode")
     for marker_prefix in (MARKER_PREFIX, REVIEW_ROUND_EXTENSION_MARKER_PREFIX):

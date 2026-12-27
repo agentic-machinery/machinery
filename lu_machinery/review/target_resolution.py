@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import main_checkout_root
 from lu_machinery.orchestration.fleet_repos import (
@@ -70,7 +71,7 @@ _GITHUB_ORIGIN_PATTERNS = (
     re.compile(r"^(?ai:git@github\.com):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?ai:\.git)?/?$"),
     re.compile(r"^(?ai:git://github\.com)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?ai:\.git)?/?$"),
 )
-_FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+_FULL_SHA = COMMIT_ID
 
 PRIVATE_REVIEW_TARGET_UNRESOLVED = (
     "PRIVATE_REVIEW_TARGET_UNRESOLVED: --repo infra-private checkout or target unavailable; "
@@ -463,10 +464,10 @@ def live_canonical_branch_head(repo_root: Path, branch: str, *, repository: str)
         if proc.returncode == 2:
             raise TargetResolutionError("PR_HEAD_BRANCH_MISSING: canonical live branch is absent")
         raise TargetResolutionError(f"canonical live branch lookup failed (exit {proc.returncode})")
-    match = re.fullmatch(r"([0-9a-fA-F]{40})\t" + re.escape(ref) + r"\n", proc.stdout)
-    if match is None or match[1] == "0" * 40:
+    match = re.fullmatch(rf"({COMMIT_ID.pattern})\t" + re.escape(ref) + r"\n", proc.stdout)
+    if match is None or not match[1].strip("0"):
         raise TargetResolutionError("canonical live branch lookup returned an invalid ref")
-    return match[1].lower()
+    return match[1]
 
 
 def resolve_pr_target(repo_root: Path, pr_number: int, *, expected_head_sha: str | None = None) -> ReviewTarget:

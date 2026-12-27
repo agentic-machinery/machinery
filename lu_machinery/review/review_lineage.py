@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.agent_runtime.model_pause import normalize_role
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.guardrails.delegate_ownership import TERMINAL_TASK_STATUSES
 from lu_machinery.opsec.prepublish import normalize_repository
 from lu_machinery.orchestration.fleet_repos import (
@@ -211,12 +212,14 @@ def _require_record_shape(
     if error is not None and type(error) is not str:
         raise invalid("provider_terminal_error", "a string or null")
 
-    for field, width in (
-        ("worktree_base_sha", 40), ("pinned_head", 40), ("result_sha256", 64), ("output_schema_sha256", 64),
-    ):
+    for field in ("worktree_base_sha", "pinned_head"):
         value = record.get(field)
-        if value is not None and (type(value) is not str or len(value) != width or not set(value) <= _LOWER_HEX):
-            raise invalid(field, f"{width} lowercase hexadecimal characters or null")
+        if value is not None and not is_commit_id(value):
+            raise invalid(field, "a full lowercase commit SHA or null")
+    for field in ("result_sha256", "output_schema_sha256"):
+        value = record.get(field)
+        if value is not None and (type(value) is not str or len(value) != 64 or not set(value) <= _LOWER_HEX):
+            raise invalid(field, "64 lowercase hexadecimal characters or null")
 
     for field in ("started_at", "finished_at"):
         value = record.get(field)

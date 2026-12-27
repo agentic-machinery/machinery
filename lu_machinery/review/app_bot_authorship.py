@@ -18,8 +18,10 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
+from lu_machinery.common.commit_id import COMMIT_ID
+
 VERIFIED_APP_BOT = "verified_app_bot"
-_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_SHA = COMMIT_ID
 
 
 @dataclass(frozen=True)

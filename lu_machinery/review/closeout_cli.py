@@ -244,6 +244,8 @@ def _save_state(state_file: Path, state: dict) -> None:
 
 
 def _target_from_dict(data: object) -> ReviewTarget:
+    from lu_machinery.common.commit_id import is_commit_id
+
     if not isinstance(data, dict):
         raise CloseoutStateError("target_must_be_object")
     mode = data.get("mode")
@@ -256,10 +258,7 @@ def _target_from_dict(data: object) -> ReviewTarget:
     base_ref_name = data.get("base_ref_name")
     if mode not in {"local", "commit", "branch", "pr"}:
         raise CloseoutStateError("target_mode_invalid")
-    if not all(
-        value is None or (isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value))
-        for value in (base_sha, head_sha)
-    ):
+    if not all(value is None or is_commit_id(value) for value in (base_sha, head_sha)):
         raise CloseoutStateError("target_sha_invalid")
     if not isinstance(changed_paths, list) or not all(isinstance(path, str) and path for path in changed_paths):
         raise CloseoutStateError("target_changed_paths_invalid")

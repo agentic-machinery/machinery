@@ -35,6 +35,7 @@ from lu_machinery.ci.pr_issue_link import ISSUE_LINK_RE as _ISSUE_LINK_RE
 from lu_machinery.ci.pr_issue_link import _markdown_parser, classify_compare_files, has_inline_card
 from lu_machinery.ci.pr_issue_link import markdown_prose as _markdown_prose
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import COMMIT_ID
 from lu_machinery.common.pr_hold import on_hold
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
 from lu_machinery.common.scratch import ensure_scratch_root
@@ -209,7 +210,9 @@ SCHEMAS = {
 # required flags, booleans and choice options are read from each workflow file.
 # String inputs must have a PATTERNS key. Only the publisher can supply the
 # Pages SHA, and only if the workflow actually requires it.
-_PAGES_COMMIT = {"sha": ("sha", True)}
+# Workflow files and the workspace smoke destination still require case-insensitive SHA-1.
+_WORKFLOW_SHA = re.compile(r"[0-9a-fA-F]{40}")
+_PAGES_COMMIT = {"sha": (_WORKFLOW_SHA, True)}
 _RELEASE_PROOF = "release-proof.yml"
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
 # Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
@@ -272,7 +275,7 @@ _RULESET_WRITABLE = frozenset({
 PATTERNS = {
     "repo": r"(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
     "ref": r"[A-Za-z0-9_][A-Za-z0-9_./-]*",
-    "sha": r"[0-9a-fA-F]{40}",
+    "sha": COMMIT_ID.pattern,
     "node": r"[A-Za-z0-9_=-]+",
     "color": r"[0-9a-fA-F]{6}",
     # A registry alias, or owner/name; issue-transfer resolves either through the registry.
@@ -307,7 +310,7 @@ def _declared_workflow_input(name: object, spec: object) -> tuple[object, bool] 
             return None
         return (("choice", tuple(options)), required)
     if kind == "string" and name in PATTERNS:
-        return (name, required)
+        return (_WORKFLOW_SHA if name == "sha" else name, required)
     return None
 
 
@@ -367,7 +370,7 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
         }
     if workflow == _WORKSPACE_SMOKE:
         # Destination-owned contract. Do not admit expected_head in product YAML.
-        return {"expected_head": ("sha", True)}
+        return {"expected_head": (_WORKFLOW_SHA, True)}
     from lu_machinery.common.repo_root import ProductRootError
     from lu_machinery.common.repo_root import product_root as resolve_product_root
 
@@ -8312,7 +8315,7 @@ def _parse_args(argv):
                     "subject": "Direct squash subject, defaults to GitHub's headline",
                     "body": "Direct squash body text, defaults to GitHub's body",
                     "body_file": "Read the body from a file, e.g. message.md, instead of --body",
-                    "match_head": "Reviewed 40-digit commit SHA, defaults to the current PR head",
+                    "match_head": "Reviewed full commit SHA (40 or 64 lowercase hex digits), defaults to the current PR head",
                 }[key]
             if verb == "pr-merge" and key == "expect_queue":
                 kwargs["help"] = (
@@ -8405,7 +8408,7 @@ def _parse_args(argv):
             "--" + key,
             default=argparse.SUPPRESS,
             help=(
-                f"{key.capitalize()} commit SHA for compare (40 hexadecimal characters); omitted by default"
+                f"{key.capitalize()} commit SHA for compare (40 or 64 lowercase hex digits); omitted by default"
                 if key in {"base", "head"}
                 else "Git ref for code-scanning-alerts (e.g. refs/heads/main); use either --ref or --number"
                 if key == "ref"
