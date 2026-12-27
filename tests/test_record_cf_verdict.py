@@ -5133,6 +5133,34 @@ def test_block_only_ukrainian_reply_records_full_coverage(monkeypatch, tmp_path)
     assert marker.get("void") is None
 
 
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("wrapper", ["<!--\n{}-->\n", "~~~~text\n{}~~~~\n"], ids=["comment", "outer-fence"])
+@pytest.mark.parametrize("other", [
+    '```json\n{"items": [{"quote": "вигадано"}]}\n```\n', '```json\n{"summary": "Good."}\n```\n', "",
+], ids=["quote-elsewhere", "clean-payload", "no-payload"])
+def test_evidence_and_coverage_come_from_the_same_judgment_block(monkeypatch, tmp_path, wrapper, other):
+    """Coverage is read from a block that Markdown hides, while the evidence check reads another payload or none."""
+    from lu_machinery.review.review_contract import build_item_packet, render_item_packet
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    prompt = tmp_path / "brief.md"
+    prompt.write_bytes(render_item_packet(build_item_packet([{"id": "card-a", "text": "привіт"}])).encode())
+    captured_source_trace(tasks, output="Contents, page 17")
+    row = {"id": "card-a", "verdict": "APPROVE", "finding": "none", "quote": "привіт",
+           "sources": "Contents, page 17" if "quote" in other else "Contents, page 274"}
+    block = (
+        "```ukrainian-item-judgments\n"
+        + json.dumps({"schema": "ukrainian-item-judgments.v1", "items": [row]}, ensure_ascii=False) + "\n```\n"
+    )
+    write_task(
+        tasks, reply="VERDICT: APPROVE\n\n" + wrapper.format(block) + "\n" + other, review_profile="ukrainian",
+        sources_mcp_call_count=1, prompt_file=str(prompt), prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(recorder.RecordError, match="CLAIM_PAYLOAD_"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert comments == [] and calls == {"posts": 0, "statuses": 0}
+
+
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_item_judgments_unknown_verdict_leaves_coverage_incomplete(monkeypatch, tmp_path):
@@ -7751,12 +7779,61 @@ def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
             assert not unsupported or stored in json.dumps(checked.dropped_claims)
 
 
-@pytest.mark.parametrize("fence", ["", "```", "~~~~json", "  ```JSON", "````json"])
-def test_alternative_fences_cannot_hide_a_fabricated_excerpt(fence):
+_EXCERPT_FORMS = {
+    # Forms the reader turns into a payload: a genuine excerpt passes and an invented one is counted.
+    "json-fence": ("```json\n{\"sources\": \"%s\"}\n```", True),
+    "json-long-upper-fence": ("  ````JSON\n  {\"sources\": \"%s\"}\n  ````", True),
+    "json-tilde-fence": ("~~~~json\n{\"sources\": \"%s\"}\n~~~~", True),
+    "json-no-label": ("```\n{\"sources\": \"%s\"}\n```", True),
+    "json-bare": ("{\"sources\": \"%s\"}", True),
+    "yaml-fence": ("```yaml\nsources: '%s'\n```", True),
+    "yaml-label-with-title": ("```yaml title=review\nsources: '%s'\n```", True),
+    "yaml-no-label": ("```\nsummary: Good.\nsources: '%s'\n```", True),
+    "yaml-text-label": ("```text\nsources: '%s'\n```", True),
+    "yaml-untagged": ("summary: Good.\nsources: '%s'", True),
+    "yaml-markdown-wrapper": ("````markdown\n```yaml\nsources: '%s'\n```\n````", True),
+    # Forms with no readable payload that holds the field: refused with a typed reason, whatever the excerpt.
+    "yaml-unparseable-line": ("summary: checked: fine\nsources: '%s'", False),
+    "yaml-impossible-date": ("reviewed: 2026-02-30\nsources: '%s'", False),
+    "yaml-unparseable-no-label": ("```\nsummary: checked: fine\nsources: '%s'\n```", False),
+    "field-beside-payload": ("sources: '%s'\n\n```json\n{\"summary\": \"Good.\"}\n```", False),
+    "list-of-mappings": ("```\n- {id: a, sources: '%s'}\n```", False),
+    "json-in-comment": ("Good.\n\n<!-- {\"id\": \"a\", \"sources\": \"%s\"} -->", False),
+    "markdown-list": ("Good: yes: no.\n\n- **sources**: %s", False),
+    "ordered-pairs": ("```yaml\nnotes: !!pairs [sources: '%s']\n```", False),
+    "yaml-comment": ("```yaml\nsummary: Good.  # sources: '%s'\n```", False),
+    "yaml-repeated-key": ("```yaml\nsources: '%s'\nsources: 'Contents, page 17'\n```", False),
+    "two-yaml-documents": ("```yaml\nsummary: Good.\n---\nsources: '%s'\n```", False),
+    "nested-in-summary": ("```json\n{\"summary\": {\"sources\": \"%s\"}}\n```", False),
+}
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("form", _EXCERPT_FORMS)
+def test_every_reply_form_checks_or_refuses_a_declared_excerpt(monkeypatch, tmp_path, form):
+    """#3800 rounds 1 to 5: an approval was published with an invented excerpt because one reader missed its form."""
+    template, readable = _EXCERPT_FORMS[form]
+    for excerpt in ("Contents, page 17", "Contents, page 274"):
+        root = tmp_path / excerpt[-3:].strip()
+        tasks, comments, calls = setup_record(monkeypatch, root)
+        captured_source_trace(tasks, tool="search_text", output="Contents, page 17")
+        write_task(tasks, reply="VERDICT: APPROVE\n" + template % excerpt, review_profile="ukrainian", sources_mcp_call_count=1)
+        if readable and excerpt == "Contents, page 17":
+            assert recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=root / "locks")["verdict"] == "APPROVED"
+            continue
+        with pytest.raises(recorder.RecordError, match="claim_not_in_captured_output" if readable else "CLAIM_PAYLOAD_"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=root / "locks")
+        assert comments == [] and calls == {"posts": 0, "statuses": 0}
+
+
+@pytest.mark.parametrize("prose", [
+    "The sources agree: page 17 lists the word.", "Sources: the textbook and the dictionary.",
+    "```\nThe word is attested.\n```", "- Finding: none.\n- Evidence: read the whole page.",
+])
+def test_ordinary_prose_declares_no_evidence_field(prose):
+    """A plain reply that only talks about sources or evidence was refused for its wording."""
     from lu_machinery.review.review_contract import validate_ukrainian_reply_claims
 
-    body = json.dumps({"sources": "Contents, page 274"})
-    if fence:
-        body = f"{fence}\n{body}\n{fence.lower().removesuffix('json')}"
-    _, checked = validate_ukrainian_reply_claims("VERDICT: APPROVE\n" + body)
-    assert checked.claims_unsupported > 0
+    reply = "VERDICT: APPROVE\n\n" + prose
+    text, checked = validate_ukrainian_reply_claims(reply)
+    assert (text, checked.claims_total) == (reply, 0)

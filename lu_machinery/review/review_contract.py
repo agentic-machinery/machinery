@@ -1398,6 +1398,7 @@ def verify_review(
 # A chunked Ukrainian review. The tool builds the packet; the reviewer returns judgments only.
 PACKET_SCHEMA = "ukrainian-item-packet.v1"
 JUDGMENT_SCHEMA = "ukrainian-item-judgments.v1"
+JUDGMENT_FENCE = "ukrainian-item-judgments"
 MAX_CHUNK_ROWS = 250
 _JUDGMENT_KEYS = frozenset({"id", "verdict", "finding", "sources"})
 _UKRAINIAN_JUDGMENT_KEYS = frozenset({"id", "verdict", "finding", "sources", "evidence", "_approval_void"})
@@ -2556,10 +2557,18 @@ def captured_sources_events(
 _CONTAINERS = (dict, list, tuple, set)
 
 
+_EVIDENCE_FIELDS = frozenset({
+    "claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
+    "source_conflict", "unsupported_by_source",
+})
+# A field name as a key: first on its line behind any list or emphasis marks, or right after a quote mark or brace.
+_DECLARED_FIELD = re.compile(
+    r"(?m)(?:^(?:[^\w\n]|_)*(?:\d+[.)](?:[^\w\n]|_)*)?|[{\"'])(?:" + "|".join(sorted(_EVIDENCE_FIELDS)) + r")(?:[^\w:]|_)*:"
+)
+
+
 def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
     """Never let an unhandled container present an excerpt that no receipt or frozen item will check."""
-    reserved = {"claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
-                "source_conflict", "unsupported_by_source"}
     pending: list[Any] = [{key: value for key, value in row.items() if key not in allowed}]
     seen: set[int] = set()
     while pending:
@@ -2568,7 +2577,7 @@ def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
             continue
         seen.add(id(value))
         if isinstance(value, dict):
-            if misplaced := reserved.intersection(value):
+            if misplaced := _EVIDENCE_FIELDS.intersection(value):
                 raise ContractError(f"CLAIM_PAYLOAD_MALFORMED: misplaced evidence field {min(misplaced)}")
             pending.extend(value.values())
         elif isinstance(value, list):
@@ -2577,44 +2586,121 @@ def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
             raise ContractError("CLAIM_PAYLOAD_MALFORMED: ordered pairs are not review fields")
 
 
+@dataclass(frozen=True)
+class _ReplyPayload:
+    """One structured block of a reply, with the text around it."""
+
+    tag: str  # "" for a bare object or a reply that is YAML as a whole
+    body: str
+    before: str = ""
+    after: str = ""
+
+    @property
+    def is_json(self) -> bool:
+        return self.tag in {JUDGMENT_FENCE, "json"} or (not self.tag and self.body.lstrip().startswith("{"))
+
+    def load(self) -> Any:
+        """The parsed value. A repeated key is refused in both formats: its first value would go unread."""
+        import yaml
+
+        from lu_machinery.orchestration.preparation_evidence import UniqueKeyLoader
+        from lu_machinery.review.verdict_parser import load_findings_json
+
+        try:
+            if self.is_json:
+                return load_findings_json(self.body)
+            loader = UniqueKeyLoader(self.body)
+            try:
+                return loader.get_single_data()
+            finally:
+                loader.dispose()
+        # YAML scalars can also fail while they are built, for example an impossible date or an empty number.
+        except (yaml.YAMLError, ValueError, TypeError, AttributeError, LookupError, ArithmeticError, RecursionError) as exc:
+            raise ContractError("CLAIM_PAYLOAD_MALFORMED: review payload is not readable") from exc
+
+    def unread(self) -> str:
+        """What the parsed value does not hold: the text around the block, and YAML comments."""
+        comments = [] if self.is_json else re.findall(r"(?m)(?:^|[ \t])#.*", self.body)
+        return "\n".join([self.before, self.after, *comments])
+
+    def render(self, value: Any) -> str:
+        import yaml
+
+        if self.is_json:
+            text = json.dumps(value, ensure_ascii=False, indent=2)
+        else:
+            text = yaml.safe_dump(value, allow_unicode=True, sort_keys=False).rstrip()
+        return self.before + (f"```{self.tag}\n{text}\n```\n" if self.tag else text + "\n") + self.after
+
+
+def _declares_evidence(value: Any) -> bool:
+    try:
+        _check_evidence_fields({"": value}, set())
+    except ContractError:
+        return True
+    return False
+
+
+def _reply_payloads(reply: str) -> list[_ReplyPayload]:
+    """The only reader of a reply's structure. Claims, item quotes and item coverage all use what it returns."""
+    from markdown_it import MarkdownIt
+
+    text = reply.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    found: list[_ReplyPayload] = []
+    for token in MarkdownIt("commonmark").parse(text):
+        if token.type != "fence" or token.map is None:
+            continue
+        before = "".join(line + "\n" for line in lines[:token.map[0]])
+        after = "\n".join(lines[token.map[1]:])
+        name = (token.info.lower().split() or [""])[0]
+        if name in {"markdown", "md"}:
+            # A wrapped reply: the block inside is the payload, and the text beside it is still read.
+            found.extend(
+                _ReplyPayload(inner.tag, inner.body, before + inner.before, inner.after + after)
+                for inner in _reply_payloads(token.content) if inner.tag
+            )
+            continue
+        if name not in {JUDGMENT_FENCE, "json", "yaml", "yml"}:
+            name = "json" if token.content.lstrip().startswith("{") else "yaml"
+            if name == "yaml":
+                try:
+                    if not _declares_evidence(_ReplyPayload(name, token.content).load()):
+                        continue
+                except ContractError:
+                    continue
+        found.append(_ReplyPayload(name, token.content, before, after))
+    if found:
+        return found
+    # A verdict header can precede a bare review object.
+    if start := re.search(r"(?m)^[ \t]*\{", text):
+        return [_ReplyPayload("", text[start.start():], text[:start.start()])]
+    whole = _ReplyPayload("", text)
+    try:
+        return [whole] if isinstance(whole.load(), dict) else []
+    except ContractError:
+        # Legacy unstructured replies have a verdict line followed by ordinary Markdown.
+        return []
+
+
 def validate_ukrainian_reply_claims(
     reply: str, *, ledger_path: Path | None = None,
     binding: Mapping[str, Any] | None = None,
     tool_events: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, ClaimsValidationResult]:
     """Check declared evidence at draft, settlement and publication, never infer citations from prose."""
-    import yaml
-    from markdown_it import MarkdownIt
-
-    from lu_machinery.review.verdict_parser import load_findings_json
-
-    tagged: list[tuple[str, str, list[int] | None]] = []
-    for token in MarkdownIt("commonmark").parse(reply):
-        if token.type != "fence":
-            continue
-        name = token.info.strip().lower()
-        if name in {"ukrainian-item-judgments", "yaml", "yml", "json"}:
-            tagged.append((name, token.content, token.map))
-        elif token.content.lstrip().startswith("{"):
-            tagged.append(("json", token.content, token.map))
-    # A verdict header can precede a bare review object.
-    if not tagged and (start := re.search(r"(?m)^[ \t]*\{", reply)):
-        tagged.append(("json", reply[start.start():], None))
-    if len(tagged) > 1:
+    payloads = _reply_payloads(reply)
+    if len(payloads) > 1:
         raise ContractError("CLAIM_PAYLOAD_COUNT: expected one review payload")
-    tag, body, span = tagged[0] if tagged else (None, reply, None)
-    json_body = tag in {"ukrainian-item-judgments", "json"} or (not tag and body.lstrip().startswith("{"))
-    try:
-        payload = load_findings_json(body) if json_body else yaml.safe_load(body)
-    except Exception as exc:
-        # Legacy unstructured replies have a verdict line followed by ordinary Markdown.
-        if tag or json_body:
-            raise ContractError("CLAIM_PAYLOAD_MALFORMED: review payload is not readable") from exc
-        payload = None
-    if not isinstance(payload, dict):
-        if tag or json_body:
-            raise ContractError("CLAIM_PAYLOAD_MALFORMED: expected a review object")
+    # Fail closed for every form the reader does not know: a declared field must be in the payload it returned.
+    if _DECLARED_FIELD.search(payloads[0].unread() if payloads else reply):
+        raise ContractError("CLAIM_PAYLOAD_MALFORMED: an evidence field is declared outside the review payload")
+    if not payloads:
         return reply, ClaimsValidationResult(0, 0, 0, ())
+    block = payloads[0]
+    payload = block.load()
+    if not isinstance(payload, dict):
+        raise ContractError("CLAIM_PAYLOAD_MALFORMED: expected a review object")
     rows = payload.get("items", [])
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ContractError("CLAIM_PAYLOAD_MALFORMED: items must be a list of mappings")
@@ -2629,7 +2715,7 @@ def validate_ukrainian_reply_claims(
             spans = _quote_spans({key: row[key] for key in _QUOTE_KEYS & set(row) if row[key] is not None})
             if spans is None:
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: quote must be text and quotes a list of text")
-            if any(spans) and not reply_has_item_judgments(reply):
+            if any(spans) and block.tag != JUDGMENT_FENCE:
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: an item quote needs the item judgments of a frozen packet")
     for finding in findings:
         _check_evidence_fields(finding, {"claim", "sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
@@ -2642,13 +2728,7 @@ def validate_ukrainian_reply_claims(
     )
     if not result.claims_unsupported:
         return reply, result
-    rendered = (json.dumps(sanitized, ensure_ascii=False, indent=2) if json_body
-                else yaml.safe_dump(sanitized, allow_unicode=True, sort_keys=False).rstrip())
-    if span is None:
-        return reply.removesuffix(body) + rendered + "\n", result
-    lines = reply.splitlines(keepends=True)
-    lines[span[0]:span[1]] = [f"```{tag}\n{rendered}\n```\n"]
-    return "".join(lines), result
+    return block.render(sanitized), result
 
 
 def check_ukrainian_draft(
@@ -3331,13 +3411,13 @@ def judge_item_reply(
     a literal substring. On an approval that mismatch voids the chunk. It does not erase a
     rejection verdict.
     """
-    bodies = _fenced(reply, "ukrainian-item-judgments")
-    if len(bodies) != 1:
+    blocks = [block for block in _reply_payloads(reply) if block.tag == JUDGMENT_FENCE]
+    if len(blocks) != 1:
         raise ContractError("ITEM_JUDGMENTS_MISSING: a declared item denominator needs one judgment block")
     try:
-        payload = json_depth.loads(bodies[0], max_depth=_JSON_MAX_DEPTH)
-    except json.JSONDecodeError as exc:
-        raise ContractError(f"ITEM_JUDGMENTS_MALFORMED: {exc.msg}") from None
+        payload = blocks[0].load()
+    except ContractError:
+        raise ContractError("ITEM_JUDGMENTS_MALFORMED: the judgment block is not readable") from None
     if not isinstance(payload, dict) or payload.get("schema") != JUDGMENT_SCHEMA:
         raise ContractError("ITEM_JUDGMENTS_MALFORMED: judgments schema is required")
     rows = payload.get("items")
@@ -3382,13 +3462,7 @@ def judge_item_reply(
         if verdict != "UNKNOWN" and not row.get("_approval_void"):
             judged.append(item_id)
         verdicts.append(verdict)
-    outside = re.sub(
-        r"^```ukrainian-item-judgments[ \t]*\n.*?\n```[ \t]*\n?",
-        "",
-        reply,
-        count=1,
-        flags=re.M | re.S,
-    )
+    outside = blocks[0].before + "\n" + blocks[0].after
     item_texts = tuple(frozen.values())
     if any(all(span not in text for text in item_texts) for span in _presented_quotes(outside)):
         quote_bad = True
