@@ -485,3 +485,45 @@ def test_oversized_file_under_an_audit_sidecar_name_is_preserved(checkout):
     fixtures.artifact(checkout, name, b"x" * (patterns.AUDIT_REFRESH_STATE_MAX_BYTES + 1))
     assert not patterns.is_regenerable_ignored_path(name, worktree=repo, tracked=set())
     assert output._ignored_output_files(repo, primary, {}) == [name]
+
+
+def test_prove_reclaimable_artifacts_publication_proof_and_fail_closed(tmp_path):
+    """Defect class: ended-task artifact proof misclassifies dirty builds, bare/dirty clones, audio stores, or unsafe links."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+
+    def write(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    repo = tmp_path / "repos/fixture"
+    write(repo / "site/src/data/a1/lessons/l1.json", b'{"id":"l1"}\n')
+    for cmd in (["git", "init", "-b", "main"], ["git", "add", "."], ["git", "-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "pub"]):
+        repo_fixtures._run(cmd, cwd=repo)
+    pub_sha = repo_fixtures._run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+    repo_fixtures._run(["git", "update-ref", "refs/remotes/origin/main", pub_sha], cwd=repo)
+    audio_store = tmp_path / "audio_store"
+    write(audio_store / "pronunciation/word.opus", b"OggS" + b"\x02" * 1600)
+    roots, art = patterns.PublishedArtifactRoots(repos=(("fixture", repo),), audio_roots=(audio_store,)), tmp_path / "tasks"
+    art.mkdir()
+    pfd = os.open(art, os.O_RDONLY | os.O_DIRECTORY)
+    dev, mount = os.fstat(pfd).st_dev, fd_mount_id(pfd)
+    assert mount is not None
+    try:
+        def check(name, records=None):
+            return patterns.prove_reclaimable_artifacts(pfd, name, art / name, roots=roots, records=records, expected_dev=dev, expected_mount=mount)
+        write(art / "p.artifacts/site/dist/a1.html", b"<h1>repro</h1>")
+        assert check("p.artifacts", {("", "p.json"): ({"head_sha": pub_sha, "worktree_dirty_on_exit": False}, "d")}).reason == "published_pages"
+        assert not check("p.artifacts", {("", "p.json"): ({"head_sha": pub_sha, "worktree_dirty_on_exit": True}, "d")}).reclaimable
+        write(art / "a.artifacts/audio/pronunciation/word.opus", b"OggS" + b"\x02" * 1600)
+        assert check("a.artifacts").reason == "published_audio"
+        repo_fixtures._run(["git", "clone", "--bare", str(repo), str(art / "r.artifacts/bare.git")], cwd=tmp_path)
+        assert check("r.artifacts").reason == "published_repositories"
+        (art / "sym.artifacts").mkdir()
+        (art / "sym.artifacts/link.json").symlink_to(repo / "site/src/data/a1/lessons/l1.json")
+        assert check("sym.artifacts") == patterns.ArtifactProof(False, "artifact_proof_failed")
+        dirty = art / "dirty.artifacts/clone"
+        repo_fixtures._run(["git", "clone", str(repo), str(dirty)], cwd=tmp_path)
+        write(dirty / "untracked.txt", b"keep\n")
+        assert check("dirty.artifacts") == patterns.ArtifactProof(False, "task_deliverable")
+    finally:
+        os.close(pfd)

@@ -706,3 +706,241 @@ def _matches_regenerable_pattern(
         and not _DATABASE_SUFFIXES.intersection(suffix.casefold() for suffix in relative.suffixes)
         and _SITE_BUILD_OUTPUT.fullmatch(relative.as_posix()) is not None
     )
+
+
+AUDIO_ARTIFACT_SUFFIXES = frozenset({".mp3", ".wav", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac"})
+_PLACED_WRAPPER_RE = re.compile(r"placed-[a-f0-9]{32}\Z")
+_GIT_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+_GIT_BUNDLE_HEADERS = (b"# v2 git bundle\n", b"# v3 git bundle\n")
+_BARE_GIT_ENTRIES = frozenset({"HEAD", "config", "description", "hooks", "info", "objects", "refs", "packed-refs", "branches", "shallow"})
+_ARTIFACT_GIT_TIMEOUT_S = 30  # not-a-parameter: local read-only git probe bound
+_ARTIFACT_HASH_CHUNK = 1024 * 1024  # not-a-parameter: streaming SHA-256 buffer size
+
+
+@dataclass(frozen=True)
+class ArtifactProof:
+    """Publication or reproducibility verdict for an ended task's ``.artifacts`` tree."""
+    reclaimable: bool
+    reason: str
+    classes: tuple[str, ...] = ()
+    fingerprint: tuple[tuple[str, tuple[int, ...]], ...] = ()
+
+
+@dataclass
+class PublishedArtifactRoots:
+    """Trusted published repository checkouts and audio roots for one retention sweep."""
+    repos: tuple[tuple[str, Path], ...] = ()
+    audio_roots: tuple[Path, ...] = ()
+    _cache: dict[tuple[Any, ...], Any] = field(default_factory=dict)
+
+    @classmethod
+    def discover(cls, repos: Mapping[str, Any], *, state_anchor: Path) -> PublishedArtifactRoots:
+        from lu_machinery.orchestration import fleet_repos
+        found, seen = [], set()
+        for key, row in sorted(repos.items()):
+            with contextlib.suppress(fleet_repos.FleetRepoError, OSError, ValueError):
+                _, co = fleet_repos.resolve_fleet_repo(key, primary_root=state_anchor, repos=repos, require_checkout=True)
+                if not co.is_symlink() and co.is_dir() and (co / ".git").exists() and not (co / ".git").is_symlink() and (res := co.resolve()) not in seen:
+                    seen.add(res)
+                    found.append((getattr(row, "local_name", res.name), res))
+        return cls(repos=tuple(found))
+
+    @staticmethod
+    def _git(cwd: Path, args: list[str], *, stat_integrity: bool = False) -> subprocess.CompletedProcess[bytes]:
+        from lu_machinery.orchestration import worktree_artifacts as artifacts
+        return artifacts.safe_git(args, cwd=cwd, env=artifacts._safe_git_env(), capture_output=True, check=False, stat_integrity=stat_integrity, timeout=_ARTIFACT_GIT_TIMEOUT_S)
+
+    def published_ref(self, repo: Path) -> str | None:
+        if (key := ("ref", repo)) not in self._cache:
+            cands = ["refs/remotes/origin/main"]
+            if (sym := self._git(repo, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])).returncode == 0 and (t := sym.stdout.decode("utf-8", "strict").strip()).startswith("refs/remotes/origin/"):
+                cands.append(t)
+            self._cache[key] = next((c for c in cands if self._git(repo, ["rev-parse", "--verify", "--quiet", f"{c}^{{commit}}"]).returncode == 0), None)
+        ref: str | None = self._cache[key]
+        return ref
+
+    def commit_published_in(self, oid: str) -> Path | None:
+        if _GIT_OID_RE.fullmatch(oid):
+            for _, repo in self.repos:
+                if (ref := self.published_ref(repo)) is not None:
+                    if (k := ("anc", repo, oid)) not in self._cache:
+                        self._cache[k] = self._git(repo, ["merge-base", "--is-ancestor", oid, ref]).returncode == 0
+                    if self._cache[k]:
+                        return repo
+        return None
+
+    def blob_digest(self, repo: Path, rel_posix: str) -> tuple[int, str] | None:
+        if (k := ("blob", repo, rel_posix)) in self._cache:
+            cached: tuple[int, str] | None = self._cache[k]
+            return cached
+        if (ref := self.published_ref(repo)) is None:
+            self._cache[k] = None
+            return None
+        tree = self._git(repo, ["ls-tree", "-z", ref, "--", rel_posix])
+        meta, _, entry_path = (tree.stdout.split(b"\0", 1)[0] if tree.returncode == 0 else b"").partition(b"\t")
+        parts = meta.split(b" ")
+        if len(parts) != 3 or parts[0] not in {b"100644", b"100755"} or parts[1] != b"blob" or entry_path.decode("utf-8", "surrogateescape") != rel_posix:
+            self._cache[k] = None
+            return None
+        if (blob := self._git(repo, ["cat-file", "blob", parts[2].decode("ascii")])).returncode != 0:
+            raise OSError("published blob unreadable")
+        res = (len(blob.stdout), hashlib.sha256(blob.stdout).hexdigest())
+        self._cache[k] = res
+        return res
+
+    def prove_bundle(self, parent_fd: int, name: str, path: Path) -> str | None:
+        if not self.repos:
+            return "task_deliverable"
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd), "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not stat.S_ISREG(before.st_mode) or not any(fh.read(32).startswith(h) for h in _GIT_BUNDLE_HEADERS):
+                return "artifact_proof_failed"
+        proc = self._git(self.repos[0][1], ["bundle", "list-heads", str(path)])
+        if _file_identity(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != _file_identity(before) or proc.returncode != 0:
+            return "artifact_proof_failed"
+        lines = proc.stdout.decode("utf-8", "strict").splitlines()
+        oids = [p[0] for ln in lines if len(p := ln.split()) == 2 and _GIT_OID_RE.fullmatch(p[0])]
+        return "artifact_proof_failed" if not lines or len(oids) != len(lines) else (None if all(self.commit_published_in(o) for o in oids) else "task_deliverable")
+
+    def prove_git_repo(self, dir_path: Path, *, bare: bool) -> str | None:
+        if not self.repos:
+            return "task_deliverable"
+        from lu_machinery.orchestration import worktree_artifacts as artifacts
+        cfg = artifacts._read_preserved_bytes(dir_path / ("config" if bare else ".git/config"), root=dir_path)
+        if cfg.file_type != "regular" or any(p.search(cfg.payload.decode("utf-8", "strict")) for p in (artifacts._CONFIG_INDIRECTION_RE, artifacts._DANGEROUS_CONFIG_RE, artifacts._REDIRECTED_WORKTREE_RE)):
+            return "artifact_proof_failed"
+        if (stash := self._git(dir_path, ["rev-parse", "--verify", "--quiet", "refs/stash"])).returncode != 1:
+            return "task_deliverable" if stash.returncode == 0 else "artifact_proof_failed"
+        if not bare:
+            st = self._git(dir_path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], stat_integrity=True)
+            if st.returncode != 0 or st.stdout:
+                return "artifact_proof_failed" if st.returncode != 0 else "task_deliverable"
+            if ignored := artifacts._git_paths(dir_path, "--others", "--ignored", "--exclude-standard"):
+                tracked, ignored_set, dep_locks = set(artifacts._git_paths(dir_path, "--cached")), set(ignored), dict[str, bool]()
+                pins = committed_release_pins(dir_path, tracked)
+                if any(not artifacts.is_disposable_path(Path(p), worktree=dir_path) and not is_regenerable_ignored_path(p, worktree=dir_path, tracked=tracked, ignored=ignored_set, release_pins=pins, dependency_locks=dep_locks) for p in ignored):
+                    return "task_deliverable"
+        head = self._git(dir_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        refs = self._git(dir_path, ["for-each-ref", "--format=%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)", "refs/heads", "refs/tags", "refs/notes"])
+        if head.returncode != 0 or refs.returncode != 0:
+            return "artifact_proof_failed"
+        oids = {head.stdout.decode("ascii").strip(), *(ln.strip() for ln in refs.stdout.decode("ascii").splitlines() if ln)}
+        return "artifact_proof_failed" if not oids or any(not _GIT_OID_RE.fullmatch(o) for o in oids) else (None if all(self.commit_published_in(o) for o in oids) else "task_deliverable")
+
+    def prove_file(self, rel: Path, digest: tuple[int, str], *, landed_repos: set[Path], repo_hint: str | None) -> str | None:
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            return None
+        repos = [repo for name, repo in self.repos if repo_hint is None or name == repo_hint]
+        if rel.suffix.casefold() in AUDIO_ARTIFACT_SUFFIXES:
+            cands = [rel, *([Path("site/public") / rel] if rel.parts[0] == "audio" else [Path("site") / rel] if rel.parts[:2] == ("public", "audio") else [])]
+            extra = [Path(*rel.parts[1:])] if rel.parts[0] == "audio" and len(rel.parts) > 1 else [Path(*rel.parts[3:])] if rel.parts[:3] == ("site", "public", "audio") and len(rel.parts) > 3 else []
+            return "audio" if (any(self.blob_digest(r, c.as_posix()) == digest or (c.parts[:3] == ("site", "public", "audio") and _matches_release_pin(r, c, digest)) for r in repos for c in cands)
+                               or any(_matches_release_pin(ar, c, digest) for ar in self.audio_roots for c in (rel, *extra))) else None
+        cands, is_db = [rel, *([Path("site") / rel] if rel.parts[0] in {"dist", "public"} else [])], bool(_DATABASE_SUFFIXES.intersection(s.casefold() for s in rel.suffixes))
+        for repo in repos:
+            for cand in cands:
+                posix = cand.as_posix()
+                if self.blob_digest(repo, posix) == digest:
+                    return "pages" if cand.parts[0] == "site" else "repositories"
+                if is_db:
+                    continue
+                is_build, is_rel = bool(_SITE_BUILD_OUTPUT.fullmatch(posix)), bool(_RELEASE_OUTPUT.fullmatch(posix))
+                if ((is_build or is_rel) and _matches_release_pin(repo, cand, digest)) or (repo in landed_repos and is_build and (repo / "site").is_dir()):
+                    return "pages"
+                if is_rel:
+                    if (pk := ("pins", repo)) not in self._cache:
+                        from lu_machinery.orchestration import worktree_artifacts as artifacts
+                        self._cache[pk] = committed_release_pins(repo, set(artifacts._git_paths(repo, "--cached")))
+                    if self._cache[pk].get(posix) == digest:
+                        return "pages"
+        return None
+
+
+def artifact_tree_fingerprint(dir_fd: int, *, device: int, mount_id: int, prefix: str = "") -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """Descriptor-safe tree identity snapshot; refuses links, special files and mounts."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+    rows: list[tuple[str, tuple[int, ...]]] = []
+    for name in sorted(os.listdir(dir_fd)):
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if info.st_dev != device or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError("unsafe_artifact_entry")
+        rel = f"{prefix}/{name}" if prefix else name
+        rows.append((rel, _file_identity(info)))
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                if _file_identity(os.fstat(child)) != _file_identity(info) or fd_mount_id(child) != mount_id:
+                    raise ValueError("unsafe_artifact_entry")
+                rows.extend(artifact_tree_fingerprint(child, device=device, mount_id=mount_id, prefix=rel))
+            finally:
+                os.close(child)
+    return tuple(rows)
+
+
+def prove_reclaimable_artifacts(
+    parent_fd: int, name: str, path: Path, *, roots: PublishedArtifactRoots,
+    records: Mapping[Any, tuple[dict[str, Any], str]] | None = None, expected_dev: int, expected_mount: int,
+) -> ArtifactProof:
+    """Prove every file in an ended task's ``.artifacts`` duplicates published or reproducible content."""
+    from lu_machinery.common.task_scratch import fd_mount_id
+    from lu_machinery.orchestration import worktree_artifacts as artifacts
+    try:
+        root_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError:
+        return ArtifactProof(False, "artifact_proof_failed")
+    try:
+        if os.fstat(root_fd).st_dev != expected_dev or fd_mount_id(root_fd) != expected_mount:
+            return ArtifactProof(False, "artifact_proof_failed")
+        if not (fp_before := artifact_tree_fingerprint(root_fd, device=expected_dev, mount_id=expected_mount)):
+            return ArtifactProof(True, "past_floor", (), fp_before)
+        if not roots.repos and not roots.audio_roots:
+            return ArtifactProof(False, "task_deliverable")
+        landed = {repo for rec, _ in (records or {}).values() if rec.get("worktree_dirty_on_exit") is False
+                  for k in ("head_sha", "merge_sha") if isinstance(sha := rec.get(k), str) and (repo := roots.commit_published_in(sha)) is not None}
+        repo_names, classes = {local_name for local_name, _ in roots.repos}, set()
+
+        def walk(cur_fd: int, cur_path: Path, rel_parts: tuple[str, ...], repo_hint: str | None) -> str | None:
+            for child in sorted(os.listdir(cur_fd)):
+                info, cpath = os.stat(child, dir_fd=cur_fd, follow_symlinks=False), cur_path / child
+                if stat.S_ISDIR(info.st_mode):
+                    sub_fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                    try:
+                        names = set(os.listdir(sub_fd))
+                        bare = (False if ".git" in names and stat.S_ISDIR(os.stat(".git", dir_fd=sub_fd, follow_symlinks=False).st_mode)
+                                else True if {"HEAD", "objects", "refs", "config"} <= names <= _BARE_GIT_ENTRIES and (cfg := artifacts._read_preserved_bytes(cpath / "config", root=cpath)).file_type == "regular" and re.search(rb"(?mi)^\s*bare\s*=\s*true\b", cfg.payload)
+                                else None)
+                        if bare is not None:
+                            if hold := roots.prove_git_repo(cpath, bare=bare):
+                                return hold
+                            classes.add("repositories")
+                        elif hold := walk(sub_fd, cpath,
+                                          () if not rel_parts and repo_hint is None and (_PLACED_WRAPPER_RE.fullmatch(child) or child in repo_names) else (*rel_parts, child),
+                                          child if not rel_parts and repo_hint is None and child in repo_names else repo_hint):
+                            return hold
+                    finally:
+                        os.close(sub_fd)
+                elif child.endswith(".bundle"):
+                    if hold := roots.prove_bundle(cur_fd, child, cpath):
+                        return hold
+                    classes.add("repositories")
+                else:
+                    with os.fdopen(os.open(child, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd), "rb") as fh:
+                        h, sz = hashlib.sha256(), 0
+                        while chunk := fh.read(_ARTIFACT_HASH_CHUNK):
+                            sz += len(chunk)
+                            h.update(chunk)
+                    if (cls := roots.prove_file(Path(*rel_parts, child), (sz, h.hexdigest()), landed_repos=landed, repo_hint=repo_hint)) is None:
+                        return "task_deliverable"
+                    classes.add(cls)
+            return None
+
+        if (hold := walk(root_fd, path, (), None)) or not classes:
+            return ArtifactProof(False, hold or "task_deliverable")
+        if (fp_after := artifact_tree_fingerprint(root_fd, device=expected_dev, mount_id=expected_mount)) != fp_before:
+            return ArtifactProof(False, "artifact_proof_failed")
+        ordered = tuple(sorted(classes))
+        return ArtifactProof(True, f"published_{ordered[0]}" if len(ordered) == 1 else "published_artifacts", ordered, fp_after)
+    except (OSError, ValueError, RecursionError, ComponentOpenError, subprocess.SubprocessError):
+        return ArtifactProof(False, "artifact_proof_failed")
+    finally:
+        os.close(root_fd)
