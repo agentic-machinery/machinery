@@ -585,8 +585,7 @@ def _check_live_quota(inputs_fd: int, available: int, spec: Path) -> None:
         raise error
 
     try:
-        # A stopped writer can leave either a partial file or a second link to a published result.
-        # Launch inputs may legitimately have the same spelling, so consult the original manifest first.
+        # A launch input can have the same name as a stopped writer’s leftover file or link.
         names = os.listdir(inputs_fd)
         temps = {name for name in names if _STAGE_TEMP_RE.fullmatch(name)}
         if temps:

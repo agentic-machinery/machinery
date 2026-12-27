@@ -2619,8 +2619,7 @@ def test_interrupted_stage_does_not_block_another_source_or_remove_a_launch_inpu
     launch = f".stage.{'a' * 32}.tmp"
     spec = json.dumps({"staged_inputs": [{"path": launch}]}).encode()
     assert peer.launch(1, inputs={"spec": spec})["ok"]
-    inputs = staged_peer.worker_started()
-    inputs.mkdir()
+    (inputs := staged_peer.worker_started()).mkdir()
     temp = inputs / f".stage.{'b' * 32}.tmp"
     for path in (inputs / launch, temp):
         path.write_bytes(b"x")
@@ -2628,8 +2627,7 @@ def test_interrupted_stage_does_not_block_another_source_or_remove_a_launch_inpu
     if published:
         result = inputs / f"prior.{'c' * 32}.result"
         result.hardlink_to(temp)
-    budget = len(b"finished result\n") + 1 + int(published)
-    peer.host.settings = dataclasses.replace(peer.host.settings, put_quota_bytes=budget)
+    peer.host.settings = dataclasses.replace(peer.host.settings, put_quota_bytes=len(b"finished result\n") + 1 + published)
     assert staged_peer.stage() == 0
     assert (inputs / launch).read_bytes() == b"x"
     assert not temp.exists()
