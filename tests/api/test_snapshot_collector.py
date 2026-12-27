@@ -3141,6 +3141,50 @@ def test_interrupted_refresh_waits_for_enough_sends_to_finish(
         state_helpers.cache_invalidate()
 
 
+def test_planning_recovers_when_its_own_rolling_budget_reopens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: planning retries too early with a single slot or waits an extra hour after both slots reopen."""
+    ctx = fixture_context(tmp_path)
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now)
+    budget = planning._HourlyBudget(2)
+    monkeypatch.setattr(planning, "_CORE_BUDGET", budget)
+    monkeypatch.setattr(planning, "collect_meters", lambda: None)
+    collector = SnapshotCollector(ctx, specs=(), include_metrics=False)
+    monkeypatch.setattr(collector, "_github_core_refusal", lambda: None)
+    key = state_helpers.ctx_scoped_ttl_key(ctx, "planning", "issues", ctx.roots)
+    previous = planning.IssueSnapshot(frozenset(), {}, {}, {}, frozenset(), 0, forge_reads={"core": 2})
+    state_helpers.cache_set(key, previous)
+    now += 360
+    assert budget.admit()
+    now += 120
+    assert budget.admit()
+    now += 120
+    attempts = []
+
+    def collect():
+        attempts.append(now)
+        reads = sum(budget.admit() for _ in range(2))
+        return planning.IssueSnapshot(frozenset(), {}, {}, {}, frozenset(), 0,
+                                      forge_reads={"core": reads, "core_refused": 2 - reads})
+
+    monkeypatch.setattr(planning, "collect_issues", collect)
+    try:
+        collector._prep_planning()
+        now += 3360
+        collector._prep_planning()
+        assert len(attempts) == 1
+        now += 120
+        collector._prep_planning()
+        assert len(attempts) == 2
+        updated = state_helpers.cache_get_stored(key)
+        assert updated is not None and isinstance(updated[0], planning.IssueSnapshot)
+        assert updated[0].forge_reads["core"] == 2
+    finally:
+        collector.close()
+        state_helpers.cache_invalidate()
+
+
 @pytest.mark.usefixtures("public_registry")
 def test_snapshot_collector_conditional_etag_revalidation_does_not_charge_core_budget(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

@@ -127,6 +127,8 @@ class IssueSnapshot:
 class _HourlyBudget:
     """A rolling one-hour send ceiling shared by every collection in this process."""
 
+    _window_s = timedelta(hours=1).total_seconds()  # not-a-parameter: convert the hourly unit to seconds
+
     def __init__(self, per_hour: int) -> None:
         self.per_hour = per_hour
         self._sent: deque[float] = deque()
@@ -135,12 +137,18 @@ class _HourlyBudget:
     def admit(self) -> bool:
         now = time.monotonic()
         with self._lock:
-            while self._sent and now - self._sent[0] >= 3600.0:
+            while self._sent and now - self._sent[0] >= self._window_s:
                 self._sent.popleft()
             if len(self._sent) >= self.per_hour:
                 return False
             self._sent.append(now)
             return True
+
+    def retry_at(self, needed: int) -> float:
+        """Monotonic time when enough existing sends will have expired for the next collection."""
+        with self._lock:
+            missing = len(self._sent) + min(needed, self.per_hour) - self.per_hour
+            return self._sent[missing - 1] + self._window_s if missing > 0 else 0.0
 
 
 _CORE_BUDGET = _HourlyBudget(CORE_SENDS_PER_HOUR)

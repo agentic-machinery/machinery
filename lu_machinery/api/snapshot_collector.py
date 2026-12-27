@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import ctypes
 import logging
+import math
 import multiprocessing
 import os
 import resource
@@ -143,8 +144,6 @@ SNAPSHOT_COLLECTOR_CORE_FLOOR_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR"
 DEFAULT_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR: int = _COLLECTOR["core_sends_per_hour"]
 DEFAULT_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR = github_client.DEFAULT_BACKGROUND_CORE_FLOOR
 SNAPSHOT_COLLECTOR_CORE_WINDOW_S = github_client.DEFAULT_CALLER_WINDOW_SECONDS
-# One core GET every 120 s. Allow for scheduling drift within a rolling hour.
-_RELEASE_CORE_RESERVE = 40
 
 
 class _BackgroundBudget(github_client.CallerBudget):
@@ -723,8 +722,12 @@ class SnapshotCollector:
         )
         self.github_caller_budget = self._release_budget
         cap = self._release_budget.max_core_calls
-        if cap is not None and any(spec.key == "releases:v1:p1" for spec in self.specs):
-            self.github_caller_budget = _BackgroundBudget(self._release_budget, max(0, cap - _RELEASE_CORE_RESERVE))
+        releases = next((spec for spec in self.specs if spec.key == "releases:v1:p1"), None)
+        if cap is not None and releases is not None:
+            # One core GET per refresh. Allow a late send followed by an early one.
+            spacing = releases.interval_s - releases.timeout_s
+            reserve = math.ceil(self._release_budget.window_seconds / (spacing if spacing > 0 else releases.interval_s))
+            self.github_caller_budget = _BackgroundBudget(self._release_budget, max(0, cap - reserve))
         self._github_client_factory = github_client_factory
         self._retry_cost: dict[str, int] = {}
         self._planning_retry_at = 0.0
@@ -941,11 +944,11 @@ class SnapshotCollector:
             before = budget.refusal_count()
             fresh = collect()
             planning_refused = isinstance(fresh, planning.IssueSnapshot) and fresh.forge_reads.get("core_refused")
-            if planning_refused:
-                # Planning counts even conditional 304s against its own rolling hour.
-                self._planning_retry_at = time.monotonic() + SNAPSHOT_COLLECTOR_CORE_WINDOW_S
             if planning_refused or budget.refusal_count() > before:
                 cost = max(required, self._core_reads(fresh), self._core_reads(stored[0]) if stored else 0)
+                if planning_refused:
+                    # Planning counts even conditional 304s against its own rolling hour.
+                    self._planning_retry_at = planning._CORE_BUDGET.retry_at(max(1, cost))
                 if budget.max_core_calls is not None:
                     self._retry_cost[key] = min(cost, budget.max_core_calls)
                 raise _BudgetYielded
