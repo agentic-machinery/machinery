@@ -2621,8 +2621,19 @@ class _ReplyPayload:
         except (yaml.YAMLError, ValueError, TypeError, AttributeError, LookupError, ArithmeticError, RecursionError) as exc:
             raise ContractError("CLAIM_PAYLOAD_MALFORMED: review payload is not readable") from exc
 
+    @property
+    def judgments(self) -> bool:
+        """Whether these are item judgments, by their label or, under another label, by their schema name."""
+        if self.tag == JUDGMENT_FENCE:
+            return True
+        try:
+            value = self.load()
+        except ContractError:
+            return False
+        return isinstance(value, dict) and value.get("schema") == JUDGMENT_SCHEMA
+
     def unread(self) -> str:
-        """What the parsed value does not hold: the text around the block, and YAML comments."""
+        """What the parsed value does not hold: the text around the block, and YAML comments and directives."""
         import yaml
 
         gaps: list[str] = []
@@ -2634,8 +2645,9 @@ class _ReplyPayload:
                     start = (self.body + "\n").index("\n", start)
                 gaps.append(self.body[end:start])
                 end = token.end_mark.index
-        comments = [] if self.json_body else re.findall(r"#.*", "\n".join([*gaps, self.body[end:]]))
-        return "\n".join([self.before, self.after, *comments])
+        notes = [] if self.json_body else re.findall(r"(?m)#.*|^%.*", "\n".join([*gaps, self.body[end:]]))
+        # The parameters of a directive are read as a line of their own.
+        return "\n".join([self.before, self.after, *(re.sub(r"^(%\S*)\s", r"\1\n", note) for note in notes)])
 
     def render(self, value: Any) -> str:
         import yaml
@@ -2729,7 +2741,7 @@ def validate_ukrainian_reply_claims(
             spans = _quote_spans({key: row[key] for key in _QUOTE_KEYS & set(row) if row[key] is not None})
             if spans is None:
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: quote must be text and quotes a list of text")
-            if any(spans) and block.tag != JUDGMENT_FENCE:
+            if any(spans) and not block.judgments:
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: an item quote needs the item judgments of a frozen packet")
     for finding in findings:
         _check_evidence_fields(finding, {"claim", "sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
@@ -3340,7 +3352,7 @@ def load_frozen_item_packet(task: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def reply_has_item_judgments(reply: str) -> bool:
-    return any(block.tag == JUDGMENT_FENCE for block in _reply_payloads(reply))
+    return any(block.judgments for block in _reply_payloads(reply))
 
 
 # Opener to the marks that can close it. An apostrophe between two letters is part of
@@ -3425,7 +3437,7 @@ def judge_item_reply(
     a literal substring. On an approval that mismatch voids the chunk. It does not erase a
     rejection verdict.
     """
-    blocks = [block for block in _reply_payloads(reply) if block.tag == JUDGMENT_FENCE]
+    blocks = [block for block in _reply_payloads(reply) if block.judgments]
     if len(blocks) != 1:
         raise ContractError("ITEM_JUDGMENTS_MISSING: a declared item denominator needs one judgment block")
     try:

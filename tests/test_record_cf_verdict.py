@@ -7750,13 +7750,14 @@ def test_item_quote_needs_the_frozen_item_judge():
 @pytest.mark.parametrize(("opening", "closing"), [
     ("```ukrainian-item-judgments", "```"), ("~~~ukrainian-item-judgments", "~~~"),
     ("``` ukrainian-item-judgments", "```"), ("```Ukrainian-Item-Judgments", "```"),
-    ("````markdown\n```ukrainian-item-judgments", "```\n````"),
-], ids=["plain", "tilde", "space", "upper-case", "wrapped"])
-def test_item_judgments_without_a_frozen_packet_are_refused(monkeypatch, tmp_path, opening, closing):
-    """An invented item quote was published because the recorder knew only one spelling of the judgment fence."""
+    ("````markdown\n```ukrainian-item-judgments", "```\n````"), ("```json", "```"), ("```text", "```"), ("", ""),
+], ids=["plain", "tilde", "space", "upper-case", "wrapped", "json-label", "other-label", "bare"])
+@pytest.mark.parametrize("quote", [{"quote": "вигадано"}, {}], ids=["quote", "no-quote"])
+def test_item_judgments_without_a_frozen_packet_are_refused(monkeypatch, tmp_path, opening, closing, quote):
+    """Item judgments that no packet covers were published because their label was not the one spelling known."""
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     captured_source_trace(tasks)
-    row = {"id": "card-a", "verdict": "APPROVE", "finding": "none", "sources": "none", "quote": "вигадано"}
+    row = {"id": "card-a", "verdict": "APPROVE", "finding": "none", "sources": "none", **quote}
     body = json.dumps({"schema": "ukrainian-item-judgments.v1", "items": [row]}, ensure_ascii=False)
     write_task(tasks, reply=f"VERDICT: APPROVE\n{opening}\n{body}\n{closing}\n", review_profile="ukrainian",
                sources_mcp_call_count=1)
@@ -7824,6 +7825,8 @@ _EXCERPT_FORMS = {
     "markdown-list": ("Good: yes: no.\n\n- **sources**: %s", False),
     "ordered-pairs": ("```yaml\nnotes: !!pairs [sources: '%s']\n```", False),
     "yaml-comment": ("```yaml\nsummary: Good.  # sources: '%s'\n```", False),
+    "yaml-directive": ("```yaml\n%%note sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-directive-name": ("```yaml\n%%sources: '%s'\n---\nsummary: Good.\n```", False),
     "yaml-comment-after-block-mark": ("```yaml\nsummary: |  # sources: '%s'\n  Good.\n```", False),
     "yaml-comment-after-block": ("```yaml\nsummary: |\n  Good.\n# sources: '%s'\n```", False),
     "none-continued": ("Good: yes: no.\n\nsources: none\n  '%s'", False),
