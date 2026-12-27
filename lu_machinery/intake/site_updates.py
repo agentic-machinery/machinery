@@ -36,6 +36,7 @@ from lu_machinery.intake.kubedojo import (
 from lu_machinery.intake.models import IntakeItem
 from lu_machinery.intake.persist import default_state_dir, publish_fleet_message
 from lu_machinery.orchestration import fleet_repos, issue_stream_audit
+from lu_machinery.orchestration.integration_sweep import TRUSTED_ASSOCIATIONS
 from lu_machinery.orchestration.postmerge_criteria import acceptance_items, item_assignment
 from lu_machinery.orchestration.validate_fleet_taxonomy import load_validated_assignments
 from lu_machinery.publish import github as publisher
@@ -334,15 +335,20 @@ def _read_api(path: str, *fields: str) -> Any:
 
 
 def _find_issues(slug: str, subject: Subject) -> list[dict[str, Any]]:
-    """Return the issues, open and closed, whose body carries the update key."""
+    """Return trusted issues, open and closed, whose body carries the update key."""
     found = _read_api("search/issues", "-f", f'q=repo:{slug} is:issue in:body "site-update:{subject.key}"')
     # The search index lags, so an immediate second run also needs the newest issues.
     newest = _read_api(f"repos/{slug}/issues", "-f", "state=all")
     if not isinstance(found, dict) or found.get("incomplete_results") is not False or not isinstance(newest, list):
         raise ValueError("GitHub returned an incomplete or unexpected issue list")
     rows = {issue["number"]: issue for issue in (*found["items"], *newest) if "pull_request" not in issue}
-    # The search ignores punctuation, so confirm the exact key.
-    return [issue for issue in rows.values() if _key_line(subject) in (issue["body"] or "")]
+    # Prefer the newest association and body when the search index lags.
+    return [
+        issue for issue in rows.values()
+        if isinstance(association := issue.get("author_association"), str)
+        and association in TRUSTED_ASSOCIATIONS
+        and _key_line(subject) in (issue["body"] or "")
+    ]
 
 
 def _publish(verb: str, **fields: Any) -> str:

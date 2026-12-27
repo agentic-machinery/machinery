@@ -104,6 +104,7 @@ class FakeGitHub:
             out = f"https://github.com/{fields['repo']}/issues/{number}\n"
             self.issues.append({
                 "number": number, "state": "open", "repo": fields["repo"], "body": fields["body"],
+                "author_association": "MEMBER",
                 "html_url": out.strip(), "parent_issue_url": "epic" if "parent" in fields else None,
             })
         elif verb == "issue-edit":
@@ -183,6 +184,26 @@ def test_replay_files_one_issue_per_change_and_nothing_for_other_news(
     assert [(recipient, key) for recipient, key, _ in sent] == [
         ("claude-kube-dojo", "site-update-kube-dojo-1"), ("claude-kube-dojo", "site-update-kube-dojo-2"),
     ]
+
+
+@pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", None, ["OWNER"]])
+@pytest.mark.parametrize("state", ["open", "closed"])
+def test_only_trusted_site_cards_count_for_replay(
+    github: FakeGitHub, checkouts: dict[str, Path], association: object, state: str,
+) -> None:
+    """Defect class: inconsistent author trust checks across open and closed site cards on replay."""
+    _run([BLOG], checkouts)
+    original = github.issues[0]
+    original["state"] = state
+    if association is None:
+        del original["author_association"]
+    else:
+        original["author_association"] = association
+    github.writes.clear()
+    report, sent = _run([BLOG], checkouts)
+    assert github.verbs() == ["issue-create", "issue-link"]
+    assert report["issues"][0]["url"] == github.issues[1]["html_url"]
+    assert sent[0][1] == "site-update-kube-dojo-2"
 
 
 def test_second_run_writes_nothing_and_later_news_updates_the_open_issue(
@@ -268,7 +289,7 @@ def test_reused_issue_gets_a_due_date_once_and_keeps_its_own_text(
     )
     github.issues.append({
         "number": 1, "state": "open", "repo": KD, "body": own, "html_url": "https://github.com/x/1",
-        "parent_issue_url": "epic",
+        "parent_issue_url": "epic", "author_association": "COLLABORATOR",
     })
 
     def dues() -> dict[str, str | None]:
