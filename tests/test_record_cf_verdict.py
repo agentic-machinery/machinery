@@ -7746,6 +7746,25 @@ def test_item_quote_needs_the_frozen_item_judge():
         assert check(tag, row).claims_unsupported == 0
 
 
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize(("opening", "closing"), [
+    ("```ukrainian-item-judgments", "```"), ("~~~ukrainian-item-judgments", "~~~"),
+    ("``` ukrainian-item-judgments", "```"), ("```Ukrainian-Item-Judgments", "```"),
+    ("````markdown\n```ukrainian-item-judgments", "```\n````"),
+], ids=["plain", "tilde", "space", "upper-case", "wrapped"])
+def test_item_judgments_without_a_frozen_packet_are_refused(monkeypatch, tmp_path, opening, closing):
+    """An invented item quote was published because the recorder knew only one spelling of the judgment fence."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    captured_source_trace(tasks)
+    row = {"id": "card-a", "verdict": "APPROVE", "finding": "none", "sources": "none", "quote": "вигадано"}
+    body = json.dumps({"schema": "ukrainian-item-judgments.v1", "items": [row]}, ensure_ascii=False)
+    write_task(tasks, reply=f"VERDICT: APPROVE\n{opening}\n{body}\n{closing}\n", review_profile="ukrainian",
+               sources_mcp_call_count=1)
+    with pytest.raises(recorder.RecordError, match="ITEM_JUDGMENTS_WITHOUT_DENOMINATOR"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert comments == [] and calls == {"posts": 0, "statuses": 0}
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher")
 @pytest.mark.parametrize("field", ["category", "outcome"])
 def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
@@ -7792,6 +7811,9 @@ _EXCERPT_FORMS = {
     "yaml-text-label": ("```text\nsources: '%s'\n```", True),
     "yaml-untagged": ("summary: Good.\nsources: '%s'", True),
     "yaml-markdown-wrapper": ("````markdown\n```yaml\nsources: '%s'\n```\n````", True),
+    "yaml-heading-in-summary": (
+        "```yaml\nsummary: |  # checked twice\n  ## evidence: dictionaries checked\n  # quote: read\nsources: '%s'\n```", True),
+    "yaml-heading-in-quoted-text": ("```yaml\nsummary: 'One # sources: two'\nsources: '%s'\n```", True),
     # Forms with no readable payload that holds the field: refused with a typed reason, whatever the excerpt.
     "yaml-unparseable-line": ("summary: checked: fine\nsources: '%s'", False),
     "yaml-impossible-date": ("reviewed: 2026-02-30\nsources: '%s'", False),
@@ -7802,6 +7824,11 @@ _EXCERPT_FORMS = {
     "markdown-list": ("Good: yes: no.\n\n- **sources**: %s", False),
     "ordered-pairs": ("```yaml\nnotes: !!pairs [sources: '%s']\n```", False),
     "yaml-comment": ("```yaml\nsummary: Good.  # sources: '%s'\n```", False),
+    "yaml-comment-after-block-mark": ("```yaml\nsummary: |  # sources: '%s'\n  Good.\n```", False),
+    "yaml-comment-after-block": ("```yaml\nsummary: |\n  Good.\n# sources: '%s'\n```", False),
+    "none-continued": ("Good: yes: no.\n\nsources: none\n  '%s'", False),
+    "inline-mapping-in-prose": ("Good: yes: no.\n\n- {id: a, sources: '%s'}", False),
+    "inline-mapping-after-brace": ("Good: yes: no.\n\n- {id: {b: c}, sources: '%s'}", False),
     "yaml-repeated-key": ("```yaml\nsources: '%s'\nsources: 'Contents, page 17'\n```", False),
     "two-yaml-documents": ("```yaml\nsummary: Good.\n---\nsources: '%s'\n```", False),
     "nested-in-summary": ("```json\n{\"summary\": {\"sources\": \"%s\"}}\n```", False),
@@ -7829,6 +7856,7 @@ def test_every_reply_form_checks_or_refuses_a_declared_excerpt(monkeypatch, tmp_
 @pytest.mark.parametrize("prose", [
     "The sources agree: page 17 lists the word.", "Sources: the textbook and the dictionary.",
     "```\nThe word is attested.\n```", "- Finding: none.\n- Evidence: read the whole page.",
+    "- sources: none\n- **evidence**: `none`.",
 ])
 def test_ordinary_prose_declares_no_evidence_field(prose):
     """A plain reply that only talks about sources or evidence was refused for its wording."""

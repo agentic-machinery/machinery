@@ -2561,9 +2561,12 @@ _EVIDENCE_FIELDS = frozenset({
     "claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
     "source_conflict", "unsupported_by_source",
 })
-# A field name as a key: first on its line behind any list or emphasis marks, or right after a quote mark or brace.
+# A field name as a key: first on its line behind any list or emphasis marks, right after a quote mark or brace, or
+# after a comma in an inline mapping. The value ``none`` alone, with no
+# indented line that continues it, declares nothing.
 _DECLARED_FIELD = re.compile(
-    r"(?m)(?:^(?:[^\w\n]|_)*(?:\d+[.)](?:[^\w\n]|_)*)?|[{\"'])(?:" + "|".join(sorted(_EVIDENCE_FIELDS)) + r")(?:[^\w:]|_)*:"
+    r"(?m)(?:^(?:[^\w\n]|_)*(?:\d+[.)](?:[^\w\n]|_)*)?|[{\"']|[{}][^{}\n]*,[ \t]*)"
+    r"(?:" + "|".join(sorted(_EVIDENCE_FIELDS)) + r")(?:[^\w:]|_)*:(?![ \t*_\"'`]*none[ \t*_\"'`.,}]*$(?!\n[ \t]+\S))"
 )
 
 
@@ -2620,7 +2623,18 @@ class _ReplyPayload:
 
     def unread(self) -> str:
         """What the parsed value does not hold: the text around the block, and YAML comments."""
-        comments = [] if self.json_body else re.findall(r"(?m)(?:^|[ \t])#.*", self.body)
+        import yaml
+
+        gaps: list[str] = []
+        end = 0
+        for token in () if self.json_body else yaml.scan(self.body):
+            if isinstance(token, yaml.ScalarToken):
+                start = token.start_mark.index
+                if token.style in {"|", ">"}:  # a comment can follow the block mark on its own line
+                    start = (self.body + "\n").index("\n", start)
+                gaps.append(self.body[end:start])
+                end = token.end_mark.index
+        comments = [] if self.json_body else re.findall(r"#.*", "\n".join([*gaps, self.body[end:]]))
         return "\n".join([self.before, self.after, *comments])
 
     def render(self, value: Any) -> str:
@@ -2692,13 +2706,13 @@ def validate_ukrainian_reply_claims(
     payloads = _reply_payloads(reply)
     if len(payloads) > 1:
         raise ContractError("CLAIM_PAYLOAD_COUNT: expected one review payload")
-    # Fail closed for every form the reader does not know: a declared field must be in the payload it returned.
+    # Fail closed for forms the reader does not know: a field declared as a key must be in the payload it returned.
+    payload = payloads[0].load() if payloads else None
     if _DECLARED_FIELD.search(payloads[0].unread() if payloads else reply):
         raise ContractError("CLAIM_PAYLOAD_MALFORMED: an evidence field is declared outside the review payload")
     if not payloads:
         return reply, ClaimsValidationResult(0, 0, 0, ())
     block = payloads[0]
-    payload = block.load()
     if not isinstance(payload, dict):
         raise ContractError("CLAIM_PAYLOAD_MALFORMED: expected a review object")
     rows = payload.get("items", [])
@@ -3326,7 +3340,7 @@ def load_frozen_item_packet(task: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def reply_has_item_judgments(reply: str) -> bool:
-    return "```ukrainian-item-judgments" in reply
+    return any(block.tag == JUDGMENT_FENCE for block in _reply_payloads(reply))
 
 
 # Opener to the marks that can close it. An apostrophe between two letters is part of
