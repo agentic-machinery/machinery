@@ -176,7 +176,7 @@ def run_postmerge_criteria(pr_number: int, *, apply: bool = False) -> dict:
             capture_output=True, text=True, check=True, timeout=60,
         ).stdout, max_depth=512)
         if not any(
-            marker in (comment.get("body") or "") and comment.get("author_association") in TRUSTED_ASSOCIATIONS
+            marker in (comment.get("body") or "") and str(comment.get("author_association")) in TRUSTED_ASSOCIATIONS
             for page in pages for comment in page
         ):
             publish(

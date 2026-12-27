@@ -105,7 +105,7 @@ def _read_review(issue: int | None, from_stdin: bool, review_file: Path | None) 
     if issue is None:
         raise SystemExit("one of --from-stdin, --review-file, or --issue is required")
     data = json_depth.loads(_run(["gh", "issue", "view", str(issue), "--json", "comments"]), max_depth=512)
-    comments = [c for c in data.get("comments") or [] if c.get("authorAssociation") in TRUSTED_ASSOCIATIONS]
+    comments = [c for c in data.get("comments") or [] if str(c.get("authorAssociation")) in TRUSTED_ASSOCIATIONS]
     return comments[-1]["body"] if comments else ""
 
 
