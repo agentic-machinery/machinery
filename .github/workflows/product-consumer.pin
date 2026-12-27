@@ -12,8 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-27 by release cut v0.1.162 (verified merged adoption commit for learn-ukrainian/learn-ukrainian.github.io#14798; uv.lock verified).
-commit a59c618eddec54e6aa7f91545c18aea9adeeae65
+# Pinned 2026-12-27 for learn-ukrainian/learn-ukrainian.github.io#14799 after the v0.1.162 adoption in #14798.
+commit 0dd1642bcc07a6ab5286f380d7cd7bbae0a1f4a2
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
