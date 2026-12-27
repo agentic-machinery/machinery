@@ -2596,7 +2596,7 @@ class _ReplyPayload:
     after: str = ""
 
     @property
-    def is_json(self) -> bool:
+    def json_body(self) -> bool:
         return self.tag in {JUDGMENT_FENCE, "json"} or (not self.tag and self.body.lstrip().startswith("{"))
 
     def load(self) -> Any:
@@ -2607,7 +2607,7 @@ class _ReplyPayload:
         from lu_machinery.review.verdict_parser import load_findings_json
 
         try:
-            if self.is_json:
+            if self.json_body:
                 return load_findings_json(self.body)
             loader = UniqueKeyLoader(self.body)
             try:
@@ -2620,13 +2620,13 @@ class _ReplyPayload:
 
     def unread(self) -> str:
         """What the parsed value does not hold: the text around the block, and YAML comments."""
-        comments = [] if self.is_json else re.findall(r"(?m)(?:^|[ \t])#.*", self.body)
+        comments = [] if self.json_body else re.findall(r"(?m)(?:^|[ \t])#.*", self.body)
         return "\n".join([self.before, self.after, *comments])
 
     def render(self, value: Any) -> str:
         import yaml
 
-        if self.is_json:
+        if self.json_body:
             text = json.dumps(value, ensure_ascii=False, indent=2)
         else:
             text = yaml.safe_dump(value, allow_unicode=True, sort_keys=False).rstrip()
