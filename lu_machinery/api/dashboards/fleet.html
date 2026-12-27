@@ -662,6 +662,7 @@ function ownerStateOf(row) {
 }
 
 function ownerLandedCell(row) {
+  if (row.owner_kind === "cto" && row.id === "cto" && !row.landed) return text("—", "muted");
   const parts = [], res = row.results_24h;
   const merged = Array.isArray(res?.merged_prs) ? res.merged_prs.map(pr => ownerGitHubLink(pr, "pull", "PR")) : [];
   const totalMerged = typeof res?.merged_prs_count === "number" ? res.merged_prs_count : 0;

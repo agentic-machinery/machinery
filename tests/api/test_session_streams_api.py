@@ -1295,10 +1295,30 @@ def test_pr3856_carried_p2_fixes_cleared_reports_open_pr_newest_sessions_and_sta
     newest_iso = (now - timedelta(hours=10)).isoformat().replace("+00:00", "Z")
     assert any(e["source"] == "lease" and e["started_at"] == newest_iso for e in a1_ledger["entries"])
 
-    # 3. F1: a native driver lease (no dispatch turn) released without a successor must report ended_without_successor + attention, never resting.
-    monkeypatch.setattr(store, "list_remote_projections", lambda: [
-        {"stream_id": "epic:7994", "holder_harness": "claude-cli", "holder_agent": "claude", "holder_instance_id": "nat-1", "expires_at": t_end, "state": "released"},
-    ])
+    # 3. F1 & F7: a native driver lease (TTL-expired OR released in the real store) without a successor reports ended_without_successor + attention; an unreadable dispatch-turn lease stays unknown without attention.
+    monkeypatch.undo()
+    ctx_nat = fixture_context(tmp_path / "native_ttl")
+    nat_store = ctx_nat.stores.session_streams_store
+    nat_h = LeaseHolder("claude", "claude-cli", "nat-ttl", process_id=2001)
+    lr_ttl, _ = nat_store.claim_remote_session(stream_id="epic:7994", holder=nat_h, lineage_id="lin-ttl", ttl_seconds=600, session_id="sess-ttl", lease_id="lease-ttl", now=now - timedelta(hours=2))
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
     monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {}, "tasks": [], "coordinator_active": []}, 5.0)))
-    nat_rows = {r["id"]: r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
-    assert nat_rows["epic:7994"]["owner_state"] == "ended_without_successor" and nat_rows["epic:7994"]["attention"] is True and nat_rows["epic:7994"]["resting"] is False
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [], "incomplete": False, "unreadable": 0}}, 5.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": mach_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (None, None))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+    nat_local = TestClient(_client(ctx_nat).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    ttl_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert ttl_rows["epic:7994"]["owner_state"] == "ended_without_successor" and ttl_rows["epic:7994"]["roster_state"] == "ended" and ttl_rows["epic:7994"]["attention"] is True and ttl_rows["epic:7994"]["resting"] is False
+    nat_store.release_remote_session(lr_ttl, now=now - timedelta(hours=1))
+    rel_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert rel_rows["epic:7994"]["owner_state"] == "ended_without_successor" and rel_rows["epic:7994"]["roster_state"] == "ended" and rel_rows["epic:7994"]["attention"] is True
+    # F7: released dispatch-turn lease with unreadable task record stays unknown, not ended_without_successor.
+    monkeypatch.setattr(nat_store, "list_remote_projections", lambda: [
+        {"stream_id": "epic:7994", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-broken", "holder_instance_id": "nb1", "expires_at": t_end, "state": "released"},
+    ])
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: (_ for _ in ()).throw(coordinators.task_store.TaskRecordError("corrupt")))
+    unr_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert unr_rows["epic:7994"]["state"] == "unknown" and unr_rows["epic:7994"]["owner_state"] == "unknown" and unr_rows["epic:7994"]["attention"] is False

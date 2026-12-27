@@ -768,8 +768,15 @@ process.stdout.write(renderOwners({registry_available: true, reporting_policy_av
   id: "epic:99", name: "Partial area", owner_state: "works", state: "running",
   workers: [], workers_complete: false, pull_requests: [], pull_requests_complete: false,
   results_24h: {status: "partial", complete: false, merged_prs_count: 0, merged_prs: [], unverifiable_merged_prs: 2},
+}, {
+  id: "cto", name: "CTO", owner_kind: "cto", owner_state: "works", state: "running",
+  workers: null, pull_requests: null, pull_requests_complete: false,
+  results_24h: {status: "unknown", complete: false, merged_prs_count: null, merged_prs: null},
 }]}));
 """],
         cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
     ).stdout
     assert "Unknown (incomplete)" in partial_html and "24h results incomplete" in partial_html and "Open PRs: unknown" in partial_html
+    # F8: CTO row shows a plain dash rather than spurious incomplete-data warnings.
+    cto_row = partial_html.split('data-owner-id="cto"')[1].split("</tr>")[0]
+    assert "24h results incomplete" not in cto_row and "Open PRs: unknown" not in cto_row
