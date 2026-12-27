@@ -603,16 +603,13 @@ _TREE_PEAK_FACTOR = 2
 _VENV_ALLOWANCE = 512 * 2**20
 
 
-def _space_refusal(home: Path, source: Path, env: Mapping[str, str]) -> str | None:
+def _space_refusal(home: Path, source: Path, env: Mapping[str, str], *, additional_bytes: int = 0) -> str | None:
     """Why the work directory's file system cannot take this run, or None.
 
     A run that would leave the file system at or above the dispatch admission's refuse level
     (``df`` percent used) would stop every dispatch on the host, so it never starts. The need
     is estimated from the registered checkout's current tree; an unreadable disk refuses.
     """
-    from lu_machinery.orchestration.dispatch_admission import load_thresholds, read_disk
-
-    limit = load_thresholds().disk_refuse_used_percent
     listing = _invoke(["git", "-C", str(source), "ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"],
                       cwd=home, env=env).stdout
     tree = 0
@@ -621,12 +618,20 @@ def _space_refusal(home: Path, source: Path, env: Mapping[str, str]) -> str | No
         if kind == "blob":
             tree += int(size)
     need = _TREE_PEAK_FACTOR * tree + _VENV_ALLOWANCE
+    return disk_refusal(home, need + additional_bytes, label="combined cut and canary" if additional_bytes else "canary")
+
+
+def disk_refusal(home: Path, need: int, *, label: str = "cut") -> str | None:
+    """Apply the canary's projected disk limit to the bytes sharing one filesystem."""
+    from lu_machinery.orchestration.dispatch_admission import load_thresholds, read_disk
+
+    limit = load_thresholds().disk_refuse_used_percent
     disk = read_disk(home, shutil.disk_usage)
     if disk.used_bytes is None or disk.free_bytes is None:
         return f"cannot read free space under {home}: {disk.text()}"
     after = 100.0 * (disk.used_bytes + need) / (disk.used_bytes + disk.free_bytes)
     if after >= limit:
-        return (f"refusing to start: the canary needs about {need / 2**30:.1f} GiB under {home}, which would "
+        return (f"refusing to start: the {label} needs about {need / 2**30:.1f} GiB under {home}, which would "
                 f"take its file system from {disk.text()} to {after:.1f}% used; dispatch admission refuses "
                 f"at {limit:g}%. Free space first.")
     return None

@@ -39,13 +39,36 @@ window `advance` already approved. If the cut's own preflight still skips (for e
 already released), the slot is recorded as `cut_skipped`, not as a started cut, and nothing is
 sent.
 
-**A preflight refused for a passing reason waits.** When dispatch admission cannot start the contract
-canary now (load above the limit, high memory pressure, no room in the shared pool, or another
-release's hold), the cut exits 4: nothing is built, no version is used and its work directory is removed.
+**Capacity checks run before cloning.** At the start of `cut` and `pre-cut`, the runner first
+checks the managed scratch leases for earlier cuts. It reclaims only preserved `lu-release-cut`
+leases whose newest write is more than an hour old, with an exclusive lock and proof that the owner
+and any recorded child group are gone. Live, locked, recent and uncertain leases stay in place.
+
+The runner budgets 4 GiB for the cut's clones, build and acceptance checks. A live canary adds its
+own checkout, image and environment estimate. When home and work share a filesystem the runner
+checks their combined peak against the dispatch refusal threshold. On separate filesystems it
+checks each where the bytes will land. It also checks the canary routes' shared memory and load
+admission before cloning. The early check reserves for a live canary before the candidate head is
+known, so it can defer a cut that would later reuse verified receipts. Preflight checks the
+candidate's actual route plan before building.
+
+**A preflight refused for a passing reason waits.** If the projected disk use reaches the refusal
+threshold, or dispatch admission defers the canary for load, memory pressure, shared pool capacity
+or another release's hold, the cut exits 4. Nothing is built, no version is used and managed work
+is removed.
 `advance` records the slot as `waiting` with the reason and the number of tries, sends nothing, and tries
 again on every run until the window closes. Then the window stops with one alert that names both. If that
 version is released by hand meanwhile, the slot becomes `cut_skipped` and nothing is sent. A work
 directory that cannot be removed ends the window at once.
+
+**Failure evidence.** After a failure or a test-slot deferral, look under
+`lu-release-cut/evidence/<invocation>/` in the configured machinery state root, or under
+`<work>/evidence/` with `--work`. The cut prints the directory and retains `cut.log`,
+`markers.log`, the product JUnit reports and the CI, GitHub proof and review receipts that exist.
+For post-release recovery it also keeps the exact PR body as `post-release-body.md`.
+It removes the remaining scratch after saving the evidence. A caller's pre-existing `home` in
+`--work` is kept. Recovery of an old preserved cut uses the same evidence selection. If export or
+removal fails, the cut reports the error and returns 1.
 
 Any other cut that fails, or is stopped at its one-hour limit, halts the window at once and alerts
 `claude-cto` once (`step: scheduled_cut_start`); the state and the alert keep the cut's exit code,

@@ -334,13 +334,15 @@ primary checkout's Fleet plane. By default, the command creates a managed work
 directory under `task-scratch/` in the configured machinery state root. On
 success, it removes that directory after copying `cut.log` to
 `${XDG_STATE_HOME:-~/.local/state}/lu-release-cut/<version-or-head>-<UTC>.log`.
-This includes successful dry runs and post-release runs. Use `--work` to keep
-the work directory and its outputs; a successful cut still removes its named
-rebuildable scratch entries there. Failed and interrupted default runs keep
-their work directory for diagnosis. Scheduled scratch recovery can remove it
-after it verifies the lease owner has exited and the most recent write is at
-least two hours old, or 30 minutes old under disk pressure. If archiving or
-removal fails, the command reports the work path and returns 1. The command adds
+This includes successful dry runs and post-release runs. With `--work`, success
+keeps the caller's outputs after removing named rebuildable scratch. On failure
+or test-slot deferral, the cut keeps only the log, markers, product test reports
+and receipts in `lu-release-cut/evidence/<invocation>/` under the machinery state
+root, or in `<work>/evidence/` with `--work`. It preserves a caller's existing
+`home` directory. A capacity refusal exits 4 before the build and removes work.
+The [advance runbook](runbooks/release-advance.md) covers capacity checks and
+recovery of old preserved cuts. If archiving or removal fails, the command
+reports the work path and returns 1. The command adds
 022 to the caller's umask for the whole run, so nothing it creates is group- or
 other-writable and Node admission accepts the prefix it provisions. `cut` and
 `post-release` require `--x-agent <agent>/<task-or-seat>`. The value is the
@@ -898,16 +900,15 @@ ends with the `--x-agent` trailer.
 
 `post-release` opens the post-release PR for the newest tag on `main`. It
 keeps a changelog section that already exists, which covers a release cut by
-hand. When resuming `post-release` after a cut whose adopt PR has not yet been
-installed on the host, run it with the failed cut's preserved clean-install
-interpreter (the command printed in the cleanup notice, which also carries
-`LU_PYTHON` for custom interpreters on unbound hosts; omit `LU_PYTHON` on a
-bound host unless it matches the bound machinery runtime interpreter) or from
-the machinery checkout so `pr-create` uses the released publisher:
+hand. After confirming adoption merged, resume `post-release` with a verified
+interpreter for the released version outside the cut's work directory, or from
+the machinery checkout at the released head. For a custom interpreter on an
+unbound host, set `LU_PYTHON` to the product interpreter. On a bound host,
+omit it unless it matches the bound machinery runtime interpreter.
 
 ```bash
 LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
-  "$WORK/accept/bin/python" -I -m lu_machinery.release_cut post-release \
+  "$RELEASE_PYTHON" -I -m lu_machinery.release_cut post-release \
   --x-agent claude/claude-opus-5-5
 
 PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
@@ -918,19 +919,20 @@ PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIM
 If `post-release` fails on `git push` (for example, because an earlier failed
 cut already pushed `release/start-<next>` before `pr-create` failed), it fails
 closed without reusing or force-updating the remote branch and preserves the PR
-body at `$WORK/post-release-body.md`:
+body as the recovery receipt `post-release-body.md` in the printed evidence
+directory. Verify the pushed commit on `release/start-<next>` and confirm no
+open PR exists before opening one manually.
 
-- From an installed venv (including a cut's `$WORK/accept/bin/python -I`), it
+- From an installed venv outside the cut's work directory, it
   prints the exact isolated `lu_machinery.publish pr-create` command to open
   the PR manually after verifying the already pushed commit and confirming no
   open PR exists.
-- From a source checkout, it omits a copy-paste command and prints the branch
+- From a source checkout or a disposable cut environment, it prints the branch
   name, preserved body path, and manual arguments (`--repo`, `--title`,
   `--body-file`, `--base main`, `--head`, and `--milestone` when configured).
   Verify the pushed commit on `release/start-<next>`, confirm no open PR exists,
   and run `lu_machinery.publish pr-create` with those arguments from an isolated
-  interpreter holding the verified released `lu-machinery` wheel: reuse the
-  prior cut's `$WORK/accept/bin/python -I` if present, or otherwise install the
+  interpreter holding the verified released `lu-machinery` wheel. If needed, install the
   verified released wheelhouse offline (`pip install --no-index --require-hashes`)
   into a fresh temporary venv and run `<temp-venv>/bin/python -I -m lu_machinery.publish pr-create`
   with `LU_PRIMARY_REPO_ROOT="$MACHINERY"` and `LU_PRODUCT_ROOT="$PRIMARY"` set.
