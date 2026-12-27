@@ -7680,10 +7680,45 @@ def test_misplaced_excerpt_cannot_bypass_the_evidence_fields():
         {"findings": [{"source_conflict": {"extra": {"sources": "Contents, page 274"}}}]},
         {"summary": {"sources": "Contents, page 274"}},
         {"findings": [{"source_conflict.a": {"quote": "Contents, page 274"}}]},
+        {"items": [{"quote": {"evidence": "Contents, page 274"}}]},
+        {"items": [{"quotes": [{"sources": "Contents, page 274"}]}]},
+        {"items": [{"quotes": {"sources": "Contents, page 274"}}]},
     ):
         reply = "VERDICT: APPROVE\n```json\n" + json.dumps(malformed) + "\n```"
         with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
             validate_ukrainian_reply_claims(reply)
+    for pairs in ("!!pairs [evidence: page 274]", "!!omap [note: {evidence: page 274}]"):
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nnotes: {pairs}\n```")
+    for honest in ({"quote": "вода", "quotes": ["вода"]}, {"quote": None, "quotes": None}):
+        _, checked = validate_ukrainian_reply_claims(
+            "VERDICT: APPROVE\n```json\n" + json.dumps({"items": [honest]}) + "\n```"
+        )
+        assert checked.claims_unsupported == 0
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.parametrize("field", ["category", "outcome"])
+def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
+    """A supported receipt whose category or outcome holds a second, invented excerpt that nothing verifies."""
+    from lu_machinery.review.review_contract import validate_ukrainian_reply_claims
+
+    events = [{"receipt_id": "1", "tool": "search_text", "arguments": {"query": "index"}, "result": "Contents, page 17"}]
+    receipt = {"receipt_id": "1", "quote": "Contents, page 17"}
+    for metadata, unsupported in (("verified", 0), (None, 0), ({"evidence": "Contents, page 274"}, 1), (["Contents, page 274"], 1)):
+        claim = {**receipt, field: metadata}
+        for payload in (
+            {"items": [{"evidence": [claim]}]},
+            {"evidence": claim},
+            {"broadened_searches": [claim]},
+            {"findings": [{"evidence": [claim]}]},
+            {"findings": [{"source_conflict": {"a": claim}}]},
+            {"findings": [{"unsupported_by_source": {"searches": [claim]}}]},
+        ):
+            _, checked = validate_ukrainian_reply_claims(
+                "VERDICT: APPROVE\n```json\n" + json.dumps(payload) + "\n```", tool_events=events,
+            )
+            assert checked.claims_unsupported == unsupported, payload
 
 
 @pytest.mark.parametrize("fence", ["", "```", "~~~~json", "  ```JSON", "````json"])

@@ -2569,6 +2569,8 @@ def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
+        elif isinstance(value, tuple):  # YAML !!omap and !!pairs carry field names as plain values
+            raise ContractError("CLAIM_PAYLOAD_MALFORMED: ordered pairs are not review fields")
 
 
 def validate_ukrainian_reply_claims(
@@ -2620,6 +2622,9 @@ def validate_ukrainian_reply_claims(
     for row in rows:
         if isinstance(row, dict):
             _check_evidence_fields(row, {"claim", "sources", "evidence", "quote", "quotes"})
+            # null presents nothing; the item judge still decides what it means for coverage.
+            if _quote_spans({key: row[key] for key in _QUOTE_KEYS & set(row) if row[key] is not None}) is None:
+                raise ContractError("CLAIM_PAYLOAD_MALFORMED: quote must be text and quotes a list of text")
     for finding in findings:
         _check_evidence_fields(finding, {"claim", "sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
         for key, allowed in (("source_conflict", {"a", "b"}), ("unsupported_by_source", {"searches"})):
@@ -2849,7 +2854,10 @@ def validate_item_claims(
             return False, "malformed_claim"
         receipt = claim.get("receipt") or claim.get("receipt_id")
         quote = claim.get("quote")
-        claim_keys = set(claim) - {"category", "outcome"}
+        metadata = {"category", "outcome"}
+        if any(not isinstance(claim[key], (str, type(None))) for key in metadata & set(claim)):
+            return False, "malformed_claim"
+        claim_keys = set(claim) - metadata
 
         has_quote = "quote" in claim
         allowed = ({"receipt", "quote"}, {"receipt_id", "quote"})
