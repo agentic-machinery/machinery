@@ -3484,7 +3484,7 @@ _ROUTING_NUMBERS = frozenset({
     "required_burn_weekly_pct_per_hour", "burn_3h_pct_per_hour", "projected_expire_pct", "weekly_expected_used_pct",
     "burn_pct_per_hour", "cto_reserve_pct", "owner_reserve_pct", "pace_deficit_pct_per_hour", "extra_workers", "balance", "amount",
     "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
-    "formal_review_consecutive_failures",
+    "formal_review_consecutive_failures", "announced_target_pct", "outside_points",
 })
 _ROUTING_FLAGS = frozenset({
     "healthy", "formal_review_healthy", "eligible", "active", "promo_active", "stale", "will_last_to_reset", "deficit",
@@ -3502,6 +3502,7 @@ _ROUTING_TIMES = frozenset({
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
     "target_at", "drain_deadline_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until", "meter_read_at",
+    "announced_reset_at", "outside_until",
 })
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",

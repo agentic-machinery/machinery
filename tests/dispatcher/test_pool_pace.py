@@ -551,38 +551,34 @@ def _row(agent: str, acct: str, used: float, burn: float | None, hours: float, *
     }
 
 
-@pytest.mark.parametrize(("agent", "default", "pools", "for_review", "overrides", "expected"), [
+@pytest.mark.parametrize(("agent", "default", "pools", "for_review", "expected"), [
     pytest.param("claude", "a", {"claude:a": _row("claude", "a", 78, 1.25, 21.6), "claude:b": _row("claude", "b", 67, 0.42, 36.6)},
-                 False, {}, ("b", "pace", "sibling_too_fast"), id="dec27-claude-too-fast-vs-too-slow"),
+                 False, ("b", "pace", "sibling_too_fast"), id="dec27-claude-too-fast-vs-too-slow"),
     pytest.param("codex", "sub", {"codex:a": _row("codex", "sub", 52, 6.60, 157.25), "codex:b": _row("codex", "b-sub", 49, 5.66, 157.25 + 21 / 3600)},
-                 False, {}, ("b-sub", "pace", "largest_deficit"), id="dec27-codex-21s-apart-both-too-fast"),
+                 False, ("b-sub", "pace", "largest_deficit"), id="dec27-codex-21s-apart-both-too-fast"),
     pytest.param("claude", "a", {"claude:a": _row("claude", "a", 85, 2.50, 15.0), "claude:b": _row("claude", "b", 60, 2.15, 21.0)},
-                 False, {}, ("b", "pace", "largest_deficit"), id="both-too-fast-6h-apart-least-overspent"),
+                 False, ("b", "pace", "largest_deficit"), id="both-too-fast-6h-apart-least-overspent"),
     pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, 0.50, 100.0), "claude:b": _row("claude", "b", 20, 0.20, 100.5)},
-                 False, {}, ("b", "pace", "largest_deficit"), id="resets-30m-apart-equal-deadline"),
+                 False, ("b", "pace", "largest_deficit"), id="resets-30m-apart-equal-deadline"),
     pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 55, 0.37, 120.0), "agy:gemini:b": _row("agy", "b", 35, 1.50, 90.0)},
-                 True, {}, ("a", "pace", "sibling_too_fast"), id="review-ignores-even-line-relieves-too-fast"),
+                 True, ("a", "pace", "sibling_too_fast"), id="review-ignores-even-line-relieves-too-fast"),
     pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 55, 0.37, 120.0), "agy:gemini:b": _row("agy", "b", 35, 1.50, 90.0)},
-                 False, {}, ("b", "pace", "default_ahead_of_line"), id="ordinary-respects-even-line"),
+                 False, ("b", "pace", "default_ahead_of_line"), id="ordinary-respects-even-line"),
     pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 30, 0.50, 120.0), "agy:gemini:b": _row("agy", "b", 20, 0.50, 80.0, reserved_for_reviews=True)},
-                 True, {}, ("b", "pace", "earliest_reset"), id="review-uses-reserved-account"),
+                 True, ("b", "pace", "earliest_reset"), id="review-uses-reserved-account"),
     pytest.param("agy", "a", {"agy:gemini": _row("agy", "a", 30, 0.50, 120.0), "agy:gemini:b": _row("agy", "b", 20, 0.50, 80.0, reserved_for_reviews=True)},
-                 False, {}, ("a", "pace", "sibling_kept_for_reviews"), id="ordinary-skips-reserved-account"),
-    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 75, 0.50, 40.0), "claude:b": _row("claude", "b", 40, 0.50, 60.0)},
-                 False, {"claude:a": {"outside_points": 30.0, "outside_until": _iso(_DEC27 + timedelta(hours=8))}},
-                 ("b", "pace", "default_ahead_of_line"), id="outside-project-shifts-work-to-sibling"),
-    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, 0.50, 40.0), "claude:b": _row("claude", "b", 40, 0.50, 60.0)},
-                 False, {"claude:a": {"outside_points": 30.0, "outside_until": _iso(_DEC27 - timedelta(minutes=1))}},
-                 ("a", "pace", "earliest_reset"), id="outside-project-auto-expires"),
-    pytest.param("codex", "sub", {"codex:a": _row("codex", "sub", 40, 5.0, 157.0, elapsed_h=10.0), "codex:b": _row("codex", "b-sub", 5, 0.58, 157.0, elapsed_h=10.0)},
-                 False, {"codex:a": {"announced_reset_at": _iso(_DEC27 + timedelta(hours=12)), "announced_target_pct": 95.0}},
-                 ("sub", "pace", "earliest_reset"), id="announced-earlier-reset-wins-deadline"),
+                 False, ("a", "pace", "sibling_kept_for_reviews"), id="ordinary-skips-reserved-account"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 75, 0.50, 40.0, outside_points=30.0, outside_until=_iso(_DEC27 + timedelta(hours=8))), "claude:b": _row("claude", "b", 40, 0.50, 60.0)},
+                 False, ("b", "pace", "default_ahead_of_line"), id="outside-project-shifts-work-to-sibling"),
+    pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, 0.50, 40.0, outside_points=30.0, outside_until=_iso(_DEC27 - timedelta(minutes=1))), "claude:b": _row("claude", "b", 40, 0.50, 60.0)},
+                 False, ("a", "pace", "earliest_reset"), id="outside-project-auto-expires"),
+    pytest.param("codex", "sub", {"codex:a": _row("codex", "sub", 40, 5.0, 157.0, elapsed_h=10.0, announced_reset_at=_iso(_DEC27 + timedelta(hours=12)), announced_target_pct=95.0), "codex:b": _row("codex", "b-sub", 5, 0.58, 157.0, elapsed_h=10.0)},
+                 False, ("sub", "pace", "earliest_reset"), id="announced-earlier-reset-wins-deadline"),
     pytest.param("claude", "a", {"claude:a": _row("claude", "a", 40, None, 80.0), "claude:b": _row("claude", "b", 40, 0.5, 90.0)},
-                 False, {}, ("a", "default", "pace_unknown:a"), id="missing-reading-fails-closed-to-default"),
+                 False, ("a", "default", "pace_unknown:a"), id="missing-reading-fails-closed-to-default"),
 ])
 def test_account_choice_recorded_scenarios_table(
-    agent: str, default: str, pools: dict[str, dict[str, Any]], for_review: bool,
-    overrides: dict[str, dict[str, Any]], expected: tuple[str, str, str],
+    agent: str, default: str, pools: dict[str, dict[str, Any]], for_review: bool, expected: tuple[str, str, str],
 ) -> None:
     """Defect class (#3584): account choice regresses on recorded multi-account scenarios."""
     budget = {
@@ -590,31 +586,43 @@ def test_account_choice_recorded_scenarios_table(
         "credit_pools": {f"{agent}:a:api_credit": {"route": {"agent": agent, "account": "api"}, "use": "dispatch", "status": "cool", "pace_deficit_pct_per_hour": 5.0}},
     }
     choice = pool_pace.choose(agent, default, budget, lambda lbl: "api_key_label" if lbl == "api" else None,
-                              now=_DEC27, for_review=for_review, overrides=overrides)
+                              now=_DEC27, for_review=for_review)
     assert (choice["chosen"], choice["source"], choice["reason"]) == expected
     assert choice["chosen"] != "api"
 
 
-def test_announced_reset_and_outside_work_file_expire_and_never_mark_used_up(tmp_path) -> None:
-    """Defect class (#3584): announced reset ignores 95% T-2h target, outside points mark subscription used_up, or corrupt file crashes."""
-    override_file = tmp_path / "account_pace_overrides.json"
-    ann = _DEC27 + timedelta(hours=10)
+def test_local_overrides_flow_through_served_budget_to_admission_verdicts_and_choice(tmp_path, monkeypatch) -> None:
+    """Defect class (#3584): overrides only reach choose() while Monitor verdicts and admission hold work."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    now = datetime(2026, 12, 27, 9, 17, tzinfo=UTC)
+    ann, weekly_reset = now + timedelta(hours=12, minutes=43), now + timedelta(hours=157)
+    cfg, override_file = subscriptions.read_pace_config(), tmp_path / "account_pace_overrides.json"
+    monkeypatch.setenv(pool_pace.LOCAL_OVERRIDES_ENV, str(override_file))
+
+    def served(at: datetime) -> tuple[str | None, bool, dict[str, Any]]:
+        acct = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(at),
+            "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(weekly_reset), "window_minutes": 10080}}}, at, provider="codex")
+        snap = {"generated_at": _iso(at), "stale_after_s": subscriptions.STALE_AFTER_S,
+                "providers": [{"provider": "codex", "label": "Codex", "accounts": [{"account": "Codex b", **acct}]}]}
+        st = subscriptions.pool_statuses(snap, plans={}, now=at, config=cfg)
+        pv = state_router._pool_view({"subscriptions": snap, "pools": st}, {}, now=at)
+        pub = state_router._public_routing_budget({"generated_at": _iso(at), "pools": pv})
+        return dispatch_admission._meter_line("codex:b", pub, at)["starts_at"], pv["codex:b"]["held_by_line"], pub["pools"]["codex:b"]
+
+    assert served(now)[0] is not None  # without file: 40% at 11h into 168h week is held
     override_file.write_text(
-        f'{{"codex:a": {{"announced_reset_at": "{_iso(ann)}", "announced_target_pct": 95.0}}, '
-        f'"claude:a": {{"outside_points": 30.0, "outside_until": "{_iso(_DEC27 + timedelta(hours=4))}"}}}}',
+        f'{{"codex:b": {{"announced_reset_at": "{_iso(ann)}", "announced_target_pct": 95.0, '
+        f'"outside_points": 20.0, "outside_used_at_start": 25.0, "outside_until": "{_iso(now + timedelta(hours=4))}"}}}}',
         encoding="utf-8",
     )
-    loaded = pool_pace.load_local_overrides(override_file)
-    codex_row = {**_row("codex", "sub", 75.0, 2.5, 150.0, elapsed_h=12.0), **loaded["codex:a"]}
-    v_ann = pool_pace.account_verdict(codex_row, _DEC27, pool="codex:a")
-    assert v_ann["ends_with"] == "announced_reset" and v_ann["verdict"] == "ok"
-    assert pool_pace.line(codex_row, _DEC27)["starts_at"] is not None  # 75% exceeds 95%-by-T-2h ramp (57%)
-    assert pool_pace.account_verdict(codex_row, ann + timedelta(minutes=1), pool="codex:a")["ends_with"] == "reset"
-
-    claude_row = {**_row("claude", "a", 75.0, 0.5, 40.0), **loaded["claude:a"]}
-    v_out = pool_pace.account_verdict(claude_row, _DEC27, pool="claude:a")
-    assert v_out["verdict"] == "too_fast" and v_out["reason"] == "outside_share_full"  # never used_up
-
+    starts, held, row = served(now)
+    assert starts is None and held is False and row["announced_reset_at"] == _iso(ann)
+    # 15 of 20 outside points already spent (40 - 25) -> only 5 remain reserved on the served row.
+    assert row["outside_points"] == pytest.approx(5.0)
+    assert pool_pace._active_outside_points(row, weekly_reset, now, raw_used=40.0) == pytest.approx(5.0)
+    # After the announced reset time, the override expires and admission holds again.
+    after_starts, after_held, after_row = served(ann + timedelta(minutes=1))
+    assert after_starts is not None and after_held is True and "announced_reset_at" not in after_row
     override_file.write_text("{corrupt", encoding="utf-8")
     assert pool_pace.load_local_overrides(override_file) == {}
-    assert pool_pace.load_local_overrides(tmp_path / "missing.json") == {}

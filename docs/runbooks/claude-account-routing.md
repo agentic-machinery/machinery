@@ -137,7 +137,8 @@ Use account a up before its reset and close account b:
   held by the even line. Optional per-account overrides (`account_pace_overrides.json` in
   the state root, or `$LU_ACCOUNT_PACE_OVERRIDES`) may specify an announced earlier reset
   (`announced_reset_at`, `announced_target_pct` reached two hours before it) and outside
-  work (`outside_points`, `outside_until`); both expire automatically and never open a paid
-  route. `budget_stale` and
+  work (`outside_points`, `outside_until`, optional `outside_used_at_start` to shrink as usage
+  rises); both are merged once into Monitor's served routing budget, expire automatically, and
+  never open a paid route. `budget_stale` and
   `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
   the default account could not be resolved.

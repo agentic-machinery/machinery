@@ -67,7 +67,8 @@ _OVERRIDE_RESET_TOLERANCE_S = 300.0  # not-a-parameter: window_resets_at match t
 _OVERRIDES_MAX_DEPTH = 16  # not-a-parameter: JSON parser depth bound for local override file
 _ANNOUNCED_RESET_CAP_PCT = 99.5  # not-a-parameter: final-2h announced-reset ceiling (#3584)
 _OVERRIDE_KEYS = frozenset({
-    "announced_reset_at", "announced_target_pct", "outside_points", "outside_until", "window_resets_at",
+    "announced_reset_at", "announced_target_pct", "outside_points", "outside_until",
+    "outside_used_at_start", "used_at_start", "window_resets_at",
 })
 
 VERDICTS = ("ok", "too_fast", "too_slow", "used_up", "unknown")
@@ -88,7 +89,8 @@ CHOICE_REASONS = frozenset({*CHOICE_RULES, "only_eligible", "default_ahead_of_li
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour", "burn_3h_pct_per_hour",
                 "pace_deficit_pct_per_hour", "in_flight", "extra_workers",
-                "spend_down", "credit_balance", "headroom_source", "reserved_for_reviews", "has_fallback")
+                "spend_down", "credit_balance", "headroom_source", "reserved_for_reviews", "has_fallback",
+                "announced_reset_at", "announced_target_pct", "outside_points", "outside_until")
 
 
 def _number(value: object) -> float | None:
@@ -209,28 +211,23 @@ def load_local_overrides(path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Read optional per-account announced-reset and outside-work overrides. Missing or invalid returns ``{}``."""
     if path is None:
         if (env_val := os.environ.get(LOCAL_OVERRIDES_ENV)) is not None:
-            if not env_val.strip():
-                return {}
-            path = Path(env_val)
+            path = Path(env_val) if env_val.strip() else None
         else:
             try:
                 root = configured_state_root()
             except MachineryConfigError:
-                return {}
-            if root is None:
-                return {}
-            path = root / "account_pace_overrides.json"
+                root = None
+            path = root / "account_pace_overrides.json" if root is not None else None
+        if path is None:
+            return {}
     try:
         raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_OVERRIDES_MAX_DEPTH)
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(raw, Mapping):
         return {}
-    return {
-        pool: {k: v for k, v in entry.items() if k in _OVERRIDE_KEYS}
-        for pool, entry in raw.items()
-        if isinstance(pool, str) and isinstance(entry, Mapping)
-    }
+    return {pool: {k: v for k, v in entry.items() if k in _OVERRIDE_KEYS}
+            for pool, entry in raw.items() if isinstance(pool, str) and isinstance(entry, Mapping)}
 
 
 def _window_matches(row: Mapping[str, Any], reset: datetime | None) -> bool:
@@ -247,18 +244,34 @@ def _active_announced_reset(row: Mapping[str, Any], reset: datetime | None, now:
     return ann, (target if target is not None and 0.0 < target <= 100.0 else DEFAULT_ANNOUNCED_TARGET_PCT)
 
 
-def _active_outside_points(row: Mapping[str, Any], reset: datetime | None, now: datetime) -> float:
-    """Percentage points currently reserved for outside work; expires at ``outside_until`` or the reset."""
+def _active_outside_points(
+    row: Mapping[str, Any], reset: datetime | None, now: datetime, raw_used: float | None = None,
+) -> float:
+    """Remaining percentage points reserved for outside work; expires at ``outside_until`` or the reset."""
     points, until = _number(row.get("outside_points")), _moment(row.get("outside_until"))
-    if points is None or until is None or not 0.0 < points <= 100.0 or not _window_matches(row, reset):
+    if (points is None or until is None or not 0.0 < points <= 100.0 or not _window_matches(row, reset)
+            or now >= (min(until, reset) if reset is not None else until)):
         return 0.0
-    return points if now < (min(until, reset) if reset is not None else until) else 0.0
+    used = _used(row) if raw_used is None else raw_used
+    start_used = _number(row.get("outside_used_at_start") if "outside_used_at_start" in row else row.get("used_at_start"))
+    if used is not None and start_used is not None and 0.0 <= start_used <= 100.0:
+        return max(0.0, points - max(0.0, used - start_used))
+    return points
 
 
-def _merge_override(row: Mapping[str, Any], override: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    if not override:
-        return row
-    return {**row, **{k: v for k, v in override.items() if k in _OVERRIDE_KEYS and k not in row}}
+def apply_local_overrides(statuses: dict[str, dict[str, Any]], now: datetime, *, path: Path | None = None) -> None:
+    """Merge active announced-reset and outside-work overrides into Monitor's pool rows once."""
+    for pool, entry in load_local_overrides(path).items():
+        if not isinstance(state := statuses.get(pool), dict):
+            continue
+        reset = _moment(state.get("weekly_resets_at") or state.get("resets_at"))
+        merged = {**state, **entry}
+        if (ann := _active_announced_reset(merged, reset, now)) is not None:
+            state["announced_reset_at"], state["announced_target_pct"] = _iso(ann[0]), ann[1]
+        if (rem := _active_outside_points(merged, reset, now)) > 0.0:
+            state["outside_points"] = round(rem, 1)
+            if (until := _moment(entry.get("outside_until"))) is not None:
+                state["outside_until"] = _iso(until)
 
 
 def _pool_reset(row: Mapping[str, Any], now: datetime) -> datetime | None:
@@ -284,7 +297,7 @@ def _pool_room(row: Mapping[str, Any], now: datetime | None = None) -> float | N
         return None
     if now is not None:
         reset = _moment(row.get("weekly_resets_at") or row.get("resets_at"))
-        used = min(100.0, used + _active_outside_points(row, reset, now))
+        used = min(100.0, used + _active_outside_points(row, reset, now, raw_used=used))
     return 100.0 - used
 
 
@@ -363,7 +376,7 @@ def _even_line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | No
         return {"used_pct": raw_used, "line_pct": 0.0, "starts_at": None}
     if start is None or reset is None or not start <= now < reset:
         return {"unknown": "no_window", "starts_at": None}
-    used = min(100.0, raw_used + _active_outside_points(row, reset, now))
+    used = min(100.0, raw_used + _active_outside_points(row, reset, now, raw_used=raw_used))
     announced = _active_announced_reset(row, reset, now)
     if announced is not None:
         ann_reset, target_pct = announced
@@ -501,7 +514,7 @@ def account_verdict(
     even = _even_line(row, now, has_fallback=fallback)
     line_starts_at = even.get("starts_at")
     held_by_line = line_starts_at is not None
-    outside_pts = _active_outside_points(row, reset, now)
+    outside_pts = _active_outside_points(row, reset, now, raw_used=used)
     eff_used = min(100.0, used + outside_pts)
     room = max(0.0, 100.0 - eff_used)
     announced = _active_announced_reset(row, reset, now)
@@ -695,7 +708,6 @@ def choose(
     *,
     now: datetime | None = None,
     for_review: bool = False,
-    overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The account choice record; ``chosen`` is the label to run on, ``source`` ``pace`` or ``default``.
 
@@ -726,7 +738,6 @@ def choose(
 
     raw_pools = budget.get("pools")
     fallbacks = fallback_siblings(raw_pools, now) if isinstance(raw_pools, Mapping) else {}
-    local_overrides = load_local_overrides() if overrides is None else overrides
 
     ranked: dict[str, tuple[bool, float, datetime | None, float | None, bool]] = {}
     unknown: list[str] = []
@@ -737,11 +748,14 @@ def choose(
         usable: list[tuple[bool, float, datetime | None, float | None, bool]] = []
         pace_unknown = follows_line = False
         sub_reserved = False
-        for kind, pool, raw_row in routes[label]:
-            row = _merge_override(raw_row, local_overrides.get(pool)) if kind == "subscription" else raw_row
+        for kind, pool, row in routes[label]:
             candidate["pools"][pool] = {"kind": kind, **_pool_inputs(row)}
             deficit = _number(row.get("pace_deficit_pct_per_hour"))
-            reset, room = _pool_reset(row, now), _pool_room(row, now)
+            base_reset = _moment(row.get("weekly_resets_at") or row.get("resets_at"))
+            announced = _active_announced_reset(row, base_reset, now) if kind == "subscription" else None
+            outside_pts = _active_outside_points(row, base_reset, now) if kind == "subscription" else 0.0
+            reset = announced[0] if announced is not None else _pool_reset(row, now)
+            room = _pool_room(row, now)
             has_fb = bool(row["has_fallback"]) if isinstance(row.get("has_fallback"), bool) else fallbacks.get(pool, False)
             reserved = (not for_review) and is_review_reserved(pool, row)
             if kind == "subscription":
@@ -752,15 +766,12 @@ def choose(
                 candidate["reserved_for_reviews"] = is_review_reserved(pool, row)
                 verdict_info = account_verdict(row, now, pool=pool, has_fallback=has_fb)
                 candidate["verdict"] = verdict_info["verdict"]
-                if (verdict_info.get("required_burn_pct_per_hour") is not None
-                        and verdict_info.get("burn_pct_per_hour") is not None
-                        and (_active_announced_reset(row, _moment(row.get("weekly_resets_at") or row.get("resets_at")), now) is not None
-                             or _active_outside_points(row, _moment(row.get("weekly_resets_at") or row.get("resets_at")), now) > 0)):
+                if ((announced is not None or outside_pts > 0.0)
+                        and verdict_info.get("required_burn_pct_per_hour") is not None
+                        and verdict_info.get("burn_pct_per_hour") is not None):
                     deficit = verdict_info["required_burn_pct_per_hour"] - verdict_info["burn_pct_per_hour"]
                 follows_line = row.get("status") == "cool" and "used_pct" in even and even["starts_at"] is None
-            full_speed = (kind == "subscription"
-                          and _active_announced_reset(row, _moment(row.get("weekly_resets_at") or row.get("resets_at")), now) is None
-                          and in_full_speed_window(reset, room, now, has_fallback=has_fb))
+            full_speed = kind == "subscription" and announced is None and in_full_speed_window(reset, room, now, has_fallback=has_fb)
             if row.get("status") == "near_cap":
                 continue
             if kind == "subscription" and row.get("spend_down") is True:
