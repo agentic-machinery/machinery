@@ -34,7 +34,7 @@ NC='\033[0m'
 # ---------------------------------------------------------------------------
 if ! curl -s --max-time 2 "$API/api/state/summary" > /dev/null 2>&1; then
     echo -e "${RED}Monitoring API not running at $API${NC}"
-    echo "Start it:  the project interpreter -m uvicorn ${MACHINERY_PKG}.api.main:app --host 0.0.0.0 --port 8765 --reload &"
+    echo "Start it:  the project interpreter -m uvicorn ${MACHINERY_PKG}.api.main:app --host 127.0.0.1 --port 8765 --reload &"
     exit 1
 fi
 

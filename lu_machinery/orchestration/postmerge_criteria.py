@@ -18,6 +18,7 @@ from lu_machinery.common import github_client, json_depth
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.orchestration import task_lifecycle
 from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, parse_ascii_positive_int
+from lu_machinery.orchestration.integration_sweep import TRUSTED_ASSOCIATIONS
 from lu_machinery.publish.github import publish, read
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -174,7 +175,10 @@ def run_postmerge_criteria(pr_number: int, *, apply: bool = False) -> dict:
             "comments", repo=repository, number=number, paginate=True, slurp=True,
             capture_output=True, text=True, check=True, timeout=60,
         ).stdout, max_depth=512)
-        if not any(marker in (comment.get("body") or "") for page in pages for comment in page):
+        if not any(
+            marker in (comment.get("body") or "") and str(comment.get("author_association")) in TRUSTED_ASSOCIATIONS
+            for page in pages for comment in page
+        ):
             publish(
                 "issue-comment", repo=repository, number=number, body=f"{marker}\n{content}",
                 capture_output=True, text=True, check=True, timeout=60,

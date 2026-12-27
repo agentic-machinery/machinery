@@ -51,6 +51,7 @@ from lu_machinery.common.task_store_paths import (
     write_path_argument,
 )
 from lu_machinery.opsec.prepublish import publication_cli
+from lu_machinery.orchestration.integration_sweep import TRUSTED_ASSOCIATIONS
 from lu_machinery.publish.github import Request, request_run
 from lu_machinery.review.evidence import build_target_manifest
 from lu_machinery.review.review_contract import (
@@ -104,7 +105,7 @@ def _read_review(issue: int | None, from_stdin: bool, review_file: Path | None) 
     if issue is None:
         raise SystemExit("one of --from-stdin, --review-file, or --issue is required")
     data = json_depth.loads(_run(["gh", "issue", "view", str(issue), "--json", "comments"]), max_depth=512)
-    comments = data.get("comments") or []
+    comments = [c for c in data.get("comments") or [] if str(c.get("authorAssociation")) in TRUSTED_ASSOCIATIONS]
     return comments[-1]["body"] if comments else ""
 
 
@@ -238,7 +239,7 @@ Related: docs/review-protocol.md; lu_machinery/schemas/code-review-findings.v1.s
 """,
     )
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--issue", type=int, help="Read latest issue comment as review JSON")
+    source.add_argument("--issue", type=int, help="Read the latest issue comment by a project member as review JSON")
     source.add_argument("--from-stdin", action="store_true", help="Read review JSON from stdin")
     source.add_argument(
         "--review-file",
