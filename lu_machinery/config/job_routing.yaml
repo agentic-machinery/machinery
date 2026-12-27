@@ -12,10 +12,8 @@ routes:
   claude-sonnet-5-6: {agent: claude, effort: high}
   claude-haiku-5-5: {agent: claude, effort: high}
   gemini-4-neon: {agent: agy, effort: high}
-  gemini-helium: {agent: agy, effort: medium}
 credit_preference: {models: [gpt-6.2-sol, gpt-6.3-astra], pool: "codex:a"}
-pool_limits:
-  - {model: gpt-6.3-astra, while: over_pace, only: [ukrainian_writing, council]}
+pool_limits: []
 jobs:
   coordinator:
     tiers: [[gpt-6.2-sol, claude-opus-5-6, gemini-4-neon]]
@@ -24,33 +22,33 @@ jobs:
     tiers: [[gpt-6.3-astra, claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   machinery_security_code:
-    # #2699: no fallback when Astra is unavailable.
+    # #2699: no fallback when Astra is unavailable; wait if over line.
     tiers: [[gpt-6.3-astra]]
     modes: [workspace-write]
   security_code:
-    tiers: [[gpt-6.3-astra, claude-opus-5-6, gemini-4-neon]]
+    tiers: [[gpt-6.3-astra, claude-opus-5-6, gpt-6.2-sol, gemini-4-neon]]
     modes: [workspace-write]
   everyday_code:
-    tiers: [[gpt-6.2-sol, gemini-helium, claude-opus-5-6]]
+    tiers: [[gpt-6.2-sol, gpt-6.3-astra, claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   bounded_code:
-    tiers: [[gemini-helium, gpt-6.2-sol, claude-sonnet-5-6, claude-haiku-5-5]]
+    tiers: [[gpt-6-luna, claude-sonnet-5-6, gpt-6.2-sol, claude-haiku-5-5]]
     modes: [workspace-write, read-only]
   fact_gathering:
-    tiers: [[gemini-helium, claude-haiku-5-5, gpt-6-luna]]
+    tiers: [[claude-haiku-5-5, gpt-6-luna]]
     modes: [read-only]
   mechanical:
-    tiers: [[gemini-helium, claude-haiku-5-5]]
+    tiers: [[claude-haiku-5-5, gpt-6.2-sol]]
     modes: [workspace-write, read-only]
   ukrainian_writing:
-    tiers: [[gpt-6.3-astra]]
+    tiers: [[gemini-4-neon, gpt-6.3-astra, gpt-6.2-sol], [claude-opus-5-6]]
     modes: [workspace-write]
   ukrainian_review:
-    tiers: [[gemini-4-neon, claude-opus-5-6]]
+    tiers: [[gemini-4-neon, gpt-6.2-sol, claude-opus-5-6]]
     modes: [read-only]
     review: ukrainian
   advice:
-    tiers: [[claude-opus-5-6, gemini-4-neon]]
+    tiers: [[claude-opus-5-6, gpt-6.3-astra], [gpt-6.2-sol]]
     modes: [read-only]
   council:
     tiers: [[gpt-6.3-astra, claude-opus-5-6, gemini-4-neon]]
@@ -72,5 +70,5 @@ jobs:
     modes: [read-only]
     review: any
   kubedojo_research:
-    tiers: [[claude-opus-5-6, gemini-4-neon]]
+    tiers: [[claude-opus-5-6, gpt-6.2-sol]]
     modes: [read-only]

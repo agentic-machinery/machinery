@@ -78,7 +78,9 @@ def _pool(agent: str, model: str, label: str | None) -> str | None:
     return meter_pool(meter) if meter else None
 
 
-def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: datetime) -> dict:
+def _account(
+    kind: str, model: str, table: dict, budget: Mapping | None, now: datetime, *, for_review: bool = False,
+) -> dict:
     """Rank providers by their best measured subscription deficit. Within a provider
     keep the existing account order, including last-day resets.
     """
@@ -109,15 +111,19 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
                 return "pool_limit"
         return None
 
-    paced = {} if funded else pool_pace.choose(agent, default, budget, exclude, now=now)
+    paced = {} if funded else pool_pace.choose(agent, default, budget, exclude, now=now, for_review=for_review)
     candidates = paced.get("candidates") or {default: {"excluded": exclude(default)}}
     accounts = {}
     for label, candidate in candidates.items():
         pool = _pool(agent, model, label)
         if pool is None:
             continue
-        accounts[pool] = {"excluded": candidate["excluded"],
-                          "deficit_pct_per_hour": pool_pace.measured_deficit(rows.get(label))}
+        accounts[pool] = {
+            "excluded": candidate["excluded"],
+            "deficit_pct_per_hour": pool_pace.measured_deficit(rows.get(label)),
+            "starts_at": None if for_review else candidate.get("starts_at"),
+            "verdict": candidate.get("verdict"),
+        }
     eligible = [pool for pool, item in accounts.items() if item["excluded"] in (None, "pace_unknown")]
     chosen = _pool(agent, model, paced.get("chosen", default))
     if chosen not in eligible:
@@ -131,12 +137,19 @@ def _account(kind: str, model: str, table: dict, budget: Mapping | None, now: da
     reason = "funded_preference" if funded else paced["reason"]
     return {"pool": chosen, "pools": accounts, "excluded": None if chosen else "no_eligible_account",
             "account_reason": reason.partition(":")[0],
-            "deficit_pct_per_hour": score}
+            "deficit_pct_per_hour": score,
+            "starts_at": selected.get("starts_at"),
+            "verdict": selected.get("verdict")}
 
 
 def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, author_model: str | None = None,
            named_model: str | None = None, now: datetime | None = None) -> dict:
-    """A missing reading ranks last and cannot lift a pool limit. Row order breaks ties."""
+    """A missing reading ranks last and cannot lift a pool limit. Row order breaks ties.
+
+    Across families, candidates within their even line and not ``too_fast`` outrank ones ahead of
+    their line or ``too_fast``. When every allowed model in a tier is ahead of its even line, wait
+    with ``wait_over_line`` rather than failing ``no_eligible_model`` or dropping to a weaker tier.
+    """
     now = now or datetime.now(UTC)
     # Only subscription accounts compete here. API credits can even share an account label.
     if budget is not None and "credit_pools" in budget:
@@ -146,8 +159,9 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
                               "budget_current": pool_pace.is_current(budget, now)}
     if "via" in job:
         return dict(result, reason=job["via"])
+    for_review = bool(job.get("review"))
     author = _identity("claude", author_model, catalog) if author_model else None
-    if job.get("review") and not author:
+    if for_review and not author:
         return dict(result, reason="author_family_unknown")
     for number, tier in enumerate(job["tiers"], start=1):
         ranked = []
@@ -157,18 +171,28 @@ def choose(kind: str, table: dict, catalog: dict, budget: Mapping | None, *, aut
                 excluded = "not_routable"
             elif job.get("pick") == "named" and model != named_model:
                 excluded = "not_named"
-            elif job.get("review") and catalog["models"][model]["family"] == catalog["models"][author]["family"]:
+            elif for_review and catalog["models"][model]["family"] == catalog["models"][author]["family"]:
                 excluded = "author_family"
             if excluded:
                 result["candidates"][model] = {"excluded": excluded}
                 continue
-            account = _account(kind, model, table, budget, now)
+            account = _account(kind, model, table, budget, now, for_review=for_review)
             result["candidates"][model] = account
             if account["pool"] is not None:
                 deficit = account["deficit_pct_per_hour"]
-                ranked.append((-deficit if deficit is not None else float("inf"), order, model, account["pool"]))
+                over_line = (not for_review) and account.get("starts_at") is not None
+                ranked.append((
+                    1 if over_line else 0,
+                    -deficit if deficit is not None else float("inf"),
+                    order,
+                    model,
+                    account["pool"],
+                    account.get("starts_at"),
+                ))
         if ranked:
-            score, _, model, pool = min(ranked)
+            held_line, score, _, model, pool, starts_at = min(ranked)
+            if held_line:
+                return dict(result, model=model, pool=pool, reason="wait_over_line", wait_until=starts_at, tier=number)
             reason = ("named_member" if job.get("pick") == "named" else "only_eligible" if len(ranked) == 1
                       else "row_order_pace_unknown" if score == float("inf") else "furthest_behind_pace")
             return dict(result, model=model, pool=pool, reason=reason, tier=number)

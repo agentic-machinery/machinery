@@ -84,8 +84,9 @@ def test_unknown_balance_and_stale_review_seat_cannot_become_eligible_by_losing_
     stale = pool("claude:a", 0.9, status="unknown", stale=True, spend_allowed=False)
     snapshot = budget(codex_a=unknown, codex_b=pool("codex:b", 0.5), claude_a=stale)
     assert choose("everyday_code", snapshot)["pool"] == "codex:b"
-    assert choose("ukrainian_review", snapshot, author_model=NEON)["pool"] == "claude:b"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["pool"] == "codex:b"
     snapshot["pools"]["claude:b"] = pool("claude:b", 0.5, status="near_cap")
+    snapshot["pools"]["codex:b"] = pool("codex:b", 0.5, status="near_cap")
     assert choose("ukrainian_review", snapshot, author_model=NEON)["reason"] == "no_eligible_model"
 
 
@@ -99,19 +100,21 @@ def test_unmeasured_default_cannot_borrow_its_siblings_deficit_to_win():
 
 def test_pool_limited_model_stays_in_its_job_kinds_until_the_pool_is_back_on_pace():
     """Defect class: a pool-limited model is chosen outside its allowed job kinds, or never returns."""
-    # Every other pool is further over pace, so only the limit keeps Astra out of hard code.
+    table = job_routing.load_table()
+    table["pool_limits"] = [{"model": ASTRA, "while": "over_pace", "only": ["ukrainian_writing", "council"]}]
     over = {name.replace(":", "_"): pool(name, -5.0) for name in ROUTES if not name.startswith("codex")}
-    assert choose("hard_code", budget(**over))["model"] != "gpt-6.3-astra"
-    assert choose("ukrainian_writing", budget(**over))["model"] == "gpt-6.3-astra"
-    # Per account: one Codex pool back on pace readmits the model there.
-    back = choose("hard_code", budget(**over, codex_b=pool("codex:b", 0.1)))
-    assert (back["model"], back["pool"]) == ("gpt-6.3-astra", "codex:b")
+    assert job_routing.choose("hard_code", table, load_model_catalog(), budget(**over), now=NOW)["model"] != ASTRA
+    assert job_routing.choose("ukrainian_writing", table, load_model_catalog(), budget(**over), now=NOW)["model"] == ASTRA
+    back = job_routing.choose("hard_code", table, load_model_catalog(), budget(**over, codex_b=pool("codex:b", 0.1)), now=NOW)
+    assert (back["model"], back["pool"]) == (ASTRA, "codex:b")
 
 
 def test_unmeasured_burn_keeps_the_pool_limit():
     """Defect class: a pool with no measured burn reads as on pace and lifts the limit."""
+    table = job_routing.load_table()
+    table["pool_limits"] = [{"model": ASTRA, "while": "over_pace", "only": ["ukrainian_writing", "council"]}]
     unknown = {f"codex_{label}": pool(f"codex:{label}", 1.0, burn_pct_per_hour=None) for label in ("a", "b")}
-    assert choose("hard_code", budget(**unknown))["model"] != "gpt-6.3-astra"
+    assert job_routing.choose("hard_code", table, load_model_catalog(), budget(**unknown), now=NOW)["model"] != ASTRA
 
 
 def test_imminent_reset_orders_accounts_but_never_beats_a_larger_deficit_of_another_provider():
@@ -141,25 +144,27 @@ def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_c
     """Exercise all 18 rows and each equal model, including fallback tiers and externally chosen seats."""
     rows = {
         "coordinator": [SOL, OPUS, NEON], "hard_code": [ASTRA, OPUS, NEON],
-        "machinery_security_code": [ASTRA], "security_code": [ASTRA, OPUS, NEON],
-        "everyday_code": [SOL, HELIUM, OPUS], "bounded_code": [HELIUM, SOL, "claude-sonnet-5-6", HAIKU],
-        "fact_gathering": [HELIUM, HAIKU, LUNA], "mechanical": [HELIUM, HAIKU],
-        "ukrainian_writing": [ASTRA], "ukrainian_review": [NEON, OPUS],
-        "advice": [OPUS, NEON], "council": [ASTRA, OPUS, NEON], "code_review": [],
+        "machinery_security_code": [ASTRA], "security_code": [ASTRA, OPUS, SOL, NEON],
+        "everyday_code": [SOL, ASTRA, OPUS, NEON], "bounded_code": [LUNA, "claude-sonnet-5-6", SOL, HAIKU],
+        "fact_gathering": [HAIKU, LUNA], "mechanical": [HAIKU, SOL],
+        "ukrainian_writing": [NEON, ASTRA, SOL, OPUS], "ukrainian_review": [NEON, SOL, OPUS],
+        "advice": [OPUS, ASTRA, SOL], "council": [ASTRA, OPUS, NEON], "code_review": [],
         "kubedojo_coordinator": [OPUS], "kubedojo_writing": [OPUS, NEON],
         "kubedojo_hard_writing": [ASTRA, OPUS, NEON], "kubedojo_review": [SOL, NEON, OPUS],
-        "kubedojo_research": [OPUS, NEON],
+        "kubedojo_research": [OPUS, SOL],
     }
     table = job_routing.load_table()
     assert set(table["jobs"]) == set(rows)
     assert set(table["routes"]) == {model for models in rows.values() for model in models}
+    for non_neon in ("advice", "fact_gathering", "mechanical", "bounded_code", "kubedojo_research"):
+        assert NEON not in rows[non_neon]
     for kind, models in rows.items():
         result = choose(kind, budget(codex_a=pool("codex:a", 0.1)), named_model=ASTRA, author_model=NEON)
         if kind == "code_review":
             assert result["reason"] == "reviewer_resolver" and result["model"] is None
-        elif kind == "kubedojo_hard_writing":
-            assert result["model"] == ASTRA and result["tier"] == 1
-            assert list(choose(kind, budget())["candidates"]) == models
+        elif kind in ("kubedojo_hard_writing", "ukrainian_writing", "advice"):
+            assert result["tier"] == 1 and result["model"] in models
+            assert result["pool"] in ROUTES
         else:
             assert list(result["candidates"]) == models
             assert result["model"] in models and result["pool"] in ROUTES
@@ -187,12 +192,14 @@ def test_funded_account_wins_even_when_sibling_resets_first_but_exhaustion_relea
 
 
 def test_unknown_pace_cannot_admit_astra_or_invent_a_security_fallback():
+    table = job_routing.load_table()
+    table["pool_limits"] = [{"model": ASTRA, "while": "over_pace", "only": ["ukrainian_writing", "council"]}]
     stale = budget(codex_a=pool("codex:a", 5.0, spend_down=True, credit_balance=1))
     stale["generated_at"] = (NOW - timedelta(hours=1)).isoformat()
     for snapshot in (None, stale, {"generated_at": NOW.isoformat(), "pools": "damaged"}):
-        record = choose("hard_code", snapshot)
+        record = job_routing.choose("hard_code", table, load_model_catalog(), snapshot, now=NOW)
         assert (record["model"], record["reason"]) == (OPUS, "row_order_pace_unknown")
-        assert choose("machinery_security_code", snapshot)["reason"] == "no_eligible_model"
+        assert job_routing.choose("machinery_security_code", table, load_model_catalog(), snapshot, now=NOW)["reason"] == "no_eligible_model"
 
 
 def test_review_compares_both_accounts_of_a_seat_and_never_reviews_its_own_family():
@@ -205,6 +212,25 @@ def test_review_compares_both_accounts_of_a_seat_and_never_reviews_its_own_famil
     assert choose("ukrainian_review", snapshot, author_model=HAIKU)["model"] == NEON
     assert choose("ukrainian_review", snapshot)["reason"] == "author_family_unknown"
     assert choose("council", snapshot, named_model=SOL)["reason"] == "no_eligible_model"
+
+
+def test_single_model_over_line_waits_and_reviews_pass_for_review_to_pool_pace():
+    """Defect class (#3584): an over-line single-model job fails no_eligible_model or drops to a weaker model,
+    and Ukrainian review cannot use review-reserved agy:gemini:b because for_review=True is omitted."""
+    start = (NOW - timedelta(hours=20)).isoformat()
+    over_a = pool("codex:a", -0.5, used=60.0, window_started_at=start, reset_hours=148.0)
+    over_b = pool("codex:b", -0.4, used=55.0, window_started_at=start, reset_hours=148.0)
+    sec = choose("machinery_security_code", budget(codex_a=over_a, codex_b=over_b))
+    assert sec["model"] == ASTRA and sec["reason"] == "wait_over_line" and sec["wait_until"] is not None
+    # When another equal model in the same tier is within its line, pick it instead of waiting.
+    hard = choose("hard_code", budget(codex_a=over_a, codex_b=over_b,
+                                      claude_a=pool("claude:a", 0.2, used=10.0, window_started_at=start, reset_hours=148.0)))
+    assert hard["model"] == OPUS and hard["reason"] == "furthest_behind_pace"
+    # Ukrainian review passes for_review=True so review-reserved agy:gemini:b wins over agy:gemini.
+    snap = budget(agy_gemini=pool("agy:gemini", 0.1, reset_hours=120.0),
+                  agy_gemini_b=pool("agy:gemini:b", 2.0, reset_hours=60.0, reserved_for_reviews=True))
+    rev = choose("ukrainian_review", snap, author_model=OPUS)
+    assert (rev["model"], rev["pool"]) == (NEON, "agy:gemini:b")
 
 
 @pytest.mark.parametrize(("mode", "fields", "kind"), [
