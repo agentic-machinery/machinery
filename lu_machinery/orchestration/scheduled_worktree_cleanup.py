@@ -2633,11 +2633,11 @@ def _storage_key(row: dict[str, Any]) -> str:
 
 def _read_notices(path: Path) -> dict[str, Any]:
     try:
-        state = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=8)
+        state = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=8)  # not-a-parameter: bounds the fixed inbox record format
     except FileNotFoundError:
         return {}
     if not isinstance(state, dict) or any(
-        not isinstance(v, dict) or not isinstance(v.get("total_bytes"), int)
+        not isinstance(v, dict) or not isinstance(n := v.get("total_bytes"), int) or isinstance(n, bool) or n <= 0
         or disk_watermark_alert._parse_utc(v.get("since_utc")) is None
         or ("pending" in v and not (isinstance(v["pending"], list) and len(v["pending"]) == 2
                                     and all(isinstance(s, str) and s for s in v["pending"])))
@@ -2653,7 +2653,7 @@ def _due_notices(report: dict[str, Any], notices: dict[str, Any], stamp: str) ->
         last = notices.get(_storage_key(row), {})
         since = disk_watermark_alert._parse_utc(last.get("since_utc"))
         if ("pending" in last or since is None or row["total_bytes"] >= 2 * last["total_bytes"]
-                or (datetime.fromisoformat(stamp) - since).total_seconds() >= 3 * 3600):
+                or (datetime.fromisoformat(stamp) - since).total_seconds() >= 3 * 3600):  # not-a-parameter: fixed reminder contract in #3198 AC-2
             due.append(row)
     return due
 
