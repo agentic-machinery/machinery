@@ -122,6 +122,40 @@ def site(tmp_path, monkeypatch):
     return tmp_path, record, api
 
 
+def test_print_only_sentence_does_not_block_language_or_sound_proof(site, capsys):
+    """The course check's in_print entry used to invalidate both checks on the same receipt."""
+    root, _, _ = site
+    workflow = root / "plans/workflow/a1.json"
+    plan = json.loads(workflow.read_text())
+    plan["steps"].append({
+        "id": "auto_checks", "required_for_publish": True,
+        "proof": {"kind": "a1_receipt", "path": SOUND},
+    })
+    write(workflow, plan)
+
+    # The course check fixture from learn-ukrainian/learn-ukrainian.github.io#14843, with the site's recorded clip.
+    receipt = json.loads((root / SOUND).read_text())
+    receipt.update(
+        ukrainian={
+            "sha256": "21d5f2da812e9d6acd3880a06aab802ec09658eefda645e670dee38372b8ae3f",
+            "words": {
+                "кіт": {"lemmas": ["кіт"], "stress": []},
+                "це": {"lemmas": ["це"], "stress": []},
+                "вихід": {"lemmas": ["вихід"], "stress": ["ви́хід"]},
+            },
+            "russianisms": [], "phrases": [],
+        },
+        links={},
+        sound_recorded_at=stamp(1),
+        in_print={"Це ви́хід.": "joined"},
+    )
+    write(root / SOUND, receipt)
+    assert proof.main(["--page", PAGE]) == 0
+    output = capsys.readouterr().out
+    assert f"{PAGE}  auto_checks  proved" in output
+    assert f"{PAGE}  sound  proved" in output
+
+
 @pytest.mark.parametrize(("fault", "step"), [
     ("invented task", "teacher_read"), ("failed", "teacher_read"), ("model", "teacher_read"),
     ("copied input", "teacher_read"), ("copied answer", "teacher_read"), ("altered hash", "teacher_read"),

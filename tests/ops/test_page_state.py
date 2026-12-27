@@ -101,6 +101,22 @@ def test_new_acoustic_measurements_do_not_invalidate_or_replace_clip_evidence():
                 page_state.record(kind, {"sound": {"intro.mp3": clip | bad}}, "a1/lesson-02", {})
 
 
+@pytest.mark.parametrize("kind", ["a1_receipt", "a1_sound"])
+def test_print_only_entries_require_a_sentence_and_a_reason(kind):
+    """A malformed exemption or unrelated new field must not count as an A1 receipt."""
+    page = "a1/lesson-07"
+    sentence = "Це ви́хід."
+    valid = {"in_print": {sentence: "joined"}}
+    page_state.record(kind, {}, page, {})
+    page_state.record(kind, valid, page, {})
+    for bad in (None, [], sentence, {"": "joined"}, {" ": "joined"}, {1: "joined"},
+                {sentence: ""}, {sentence: " "}, {sentence: None}, {sentence: True}, {sentence: ["joined"]}):
+        with pytest.raises(page_state.Invalid):
+            page_state.record(kind, {"in_print": bad}, page, {})
+    with pytest.raises(page_state.Invalid):
+        page_state.record(kind, {**valid, "other": {}}, page, {})
+
+
 def test_added_gloss_requires_new_words_absent_from_both_original_texts():
     """Keeping a quotation and adding an explanation is a repair only when both prior counts are zero."""
     finding(added="new gloss", added_before=[0, 0])
