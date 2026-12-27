@@ -608,7 +608,12 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
     the effective config directory, host-binding directory, or selector directory: anything not validated is
     simply absent. Any overlap that cannot be projected safely is refused fail-closed with a typed reason.
     """
-    from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
+    from lu_machinery.common.git_credentials import (
+        SELECTOR_ENV,
+        SelectorError,
+        private_registry_projection,
+        trusted_selector_bytes,
+    )
     from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError
     from lu_machinery.dispatcher import placement
 
@@ -752,6 +757,14 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
         # When the selector or explicit binding is co-located directly inside config_dir (accepted by both
         # host readers), combine validated config entries with the authoritative validated bytes.
         merged = dict(config_entries)
+        # Bound writers run publication checks here. Generic read-only workers never receive this file.
+        try:
+            registry = private_registry_projection(config_dir)
+        except (ValueError, OSError):
+            raise Refused("config_override_unprojectable: private_registry") from None
+        if registry.keys() & overlays.get(config_dir, ({}, ""))[0].keys():
+            raise Refused("config_override_unprojectable: path_collision")
+        merged.update(registry)
         if config_dir in overlays:
             merged.update(overlays[config_dir][0])
         overlays[config_dir] = (merged, "config_override_unprojectable: overlay_conflict")

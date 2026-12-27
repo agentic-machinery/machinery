@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -10,12 +12,14 @@ import yaml
 from lu_machinery import host_context
 from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import git_credentials
+from lu_machinery.config_layer import loader
 from lu_machinery.dispatcher import agy_sandbox, git
 from lu_machinery.opsec import git_push
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration import fleet_repos as fleet
 from lu_machinery.orchestration.merge_queue_keeper import GitHub
 from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_agy_sandbox_host_binding import _bwrap_usable
 from tests.dispatcher.test_real_run import World
 from tests.opsec_fixtures import synthetic_opsec as synthetic_opsec
 
@@ -120,6 +124,73 @@ def test_runtime_override_projection_never_copies_private_registry_to_workers(re
     assert files == (("settings.yaml", b"{}"),)
 
 
+def test_bound_writer_receives_installed_withholding_rules_in_readonly_projection(registry, monkeypatch):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    monkeypatch.setattr(loader, "resolve_override_dir", lambda **kw: (registry.parent, True))
+    argv, descriptors, _ = agy_sandbox._plan_host_projections({"LU_CONFIG_DIR": str(registry.parent)})
+    try:
+        mounts = {argv[i + 2]: int(argv[i + 1]) for i, op in enumerate(argv) if op == "--ro-bind-data"}
+        assert str(registry) in mounts
+        data = yaml.safe_load(os.read(mounts[str(registry)], 4096))
+        assert data["repos"]["fernkey"]["withheld_paths"] == ["records/raw"]
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
+def test_bound_writer_cannot_promote_an_override_to_installed_registry(registry, monkeypatch):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", registry.parent.parent / "absent")
+    monkeypatch.setattr(loader, "_default_config_dir", lambda: registry.parent.parent / "unconfigured")
+    with pytest.raises(agy_sandbox.Refused, match="config_override_unprojectable"):
+        agy_sandbox._plan_host_projections({"LU_CONFIG_DIR": str(registry.parent)})
+
+
+def test_bound_worker_cannot_write_projected_private_registry(registry, monkeypatch):
+    if not _bwrap_usable():
+        if os.environ.get("CI", "").lower() == "true":
+            pytest.fail("the worker registry boundary needs bubblewrap on CI")
+        pytest.skip("requires a working bubblewrap namespace")
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    monkeypatch.setattr(loader, "resolve_override_dir", lambda **kw: (registry.parent, True))
+    argv, descriptors, _ = agy_sandbox._plan_host_projections({"LU_CONFIG_DIR": str(registry.parent)})
+    probe = """
+import errno, os, sys
+with open(sys.argv[1]) as stream:
+    assert 'fernkey' in stream.read()
+try:
+    os.close(os.open(sys.argv[1], os.O_WRONLY))
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES)
+else:
+    raise SystemExit('registry writable')
+assert os.statvfs(sys.argv[1]).f_flag & os.ST_RDONLY
+"""
+    try:
+        subprocess.run(["bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--unshare-pid", *argv,
+                        "--", sys.executable, "-I", "-c", probe, str(registry)],
+                       pass_fds=descriptors, timeout=30, check=True)
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("readonly", [True, False])
+def test_projected_binding_trusts_only_its_readonly_registry(registry, monkeypatch, readonly):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    source = registry.parent.parent / "host.v1.json"
+    source.write_text(json.dumps({"schema": host_context.SCHEMA, "config_dir": str(registry.parent)}))
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", source)
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(source))
+    monkeypatch.setenv("LU_CONFIG_DIR", str(source.parent))
+    monkeypatch.setattr(os, "statvfs", lambda p: SimpleNamespace(f_flag=os.ST_RDONLY if readonly or p == source else 0))
+    if readonly:
+        assert gate._packaged_catalog()["fernkey"]["withheld_paths"] == ["records/raw"]
+    else:
+        with pytest.raises(gate.PublishBlocked):
+            gate._packaged_catalog()
+
+
 @pytest.mark.parametrize("binding", [True, False])
 def test_readonly_projected_settings_without_registry_keep_publication_available(tmp_path, monkeypatch, binding):
     source = tmp_path / "host.v1.json"
@@ -132,6 +203,21 @@ def test_readonly_projected_settings_without_registry_keep_publication_available
         monkeypatch.setenv(host_context.CONTEXT_ENV, str(source))
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     assert gate._packaged_catalog()
+
+
+@pytest.mark.parametrize("kind", ["missing", "writable", "symlink"])
+def test_absent_file_cannot_mask_unavailable_or_untrusted_config_directory(registry, kind):
+    directory = registry.parent
+    if kind == "writable":
+        directory.chmod(0o777)
+    else:
+        directory.rmdir()
+        if kind == "symlink":
+            directory.symlink_to(directory.parent)
+    with pytest.raises(fleet.FleetRepoError, match="private registry"):
+        fleet.load_fleet_repos()
+    with pytest.raises(gate.PublishBlocked):
+        gate.catalog()
 
 
 def test_public_monitor_label_cannot_disclose_a_private_project(registry):

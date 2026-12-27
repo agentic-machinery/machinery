@@ -317,7 +317,22 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
     return with_private_repositories(validated_repository_rows(repos))
 
 
-def _private_rows(*, installed: bool) -> dict[str, dict[str, Any]]:
+_PRIVATE_REGISTRY = ".fleet_repos.private.yaml"
+
+
+def private_registry_projection(directory: Path) -> dict[str, bytes]:
+    """Only the bound write launcher projects validated installed rows. Omit source comments."""
+    try:
+        (directory / _PRIVATE_REGISTRY).lstat()
+    except FileNotFoundError:
+        return {}
+    rows = _private_rows(installed=True, projection_dir=directory)
+    if not rows:
+        raise ValueError("private registry unavailable for projection")
+    return {_PRIVATE_REGISTRY: yaml.safe_dump({"repos": rows}).encode()}
+
+
+def _private_rows(*, installed: bool, projection_dir: Path | None = None) -> dict[str, dict[str, Any]]:
     """Use the host config trust checks, never its replace/deep-merge semantics.
 
     Only the installed binding can grant a private publication exemption. A
@@ -326,26 +341,32 @@ def _private_rows(*, installed: bool) -> dict[str, dict[str, Any]]:
     from lu_machinery import host_context
     from lu_machinery.config_layer import loader
 
-    # Both config projections omit dotfiles. Never copy host identities into worker settings.
-    filename = ".fleet_repos.private.yaml"
+    # Resolve a projected installation against its verified binding alone, never an ambient override.
+    filename = _PRIVATE_REGISTRY
+    binding: dict[str, str] = {}
     if installed and os.environ.get(host_context.CONTEXT_ENV) == str(host_context.DEFAULT_PATH):
         from lu_machinery.dispatcher.write_boundary import _agy_projected_host_binding
 
         if _agy_projected_host_binding(os.environ):
-            return {}  # No host-only authority in a projected user namespace.
+            binding[host_context.CONTEXT_ENV] = str(host_context.DEFAULT_PATH)
     try:
-        directory, allow_user = loader.resolve_override_dir(env={} if installed else None)
+        directory, allow_user = loader.resolve_override_dir(env=binding if installed else None)
+        if projection_dir is not None and projection_dir != directory:
+            raise ValueError
         if directory is None:
             return {}
-        # A projected directory without the file need not have root-owned ancestors.
-        try:
-            (directory / filename).lstat()
-        except FileNotFoundError:
-            return {}
+        # A read-only projection of the default directory has the namespace user's uid.
+        projected = binding or (not allow_user and directory.lstat().st_uid == os.geteuid() != 0)
+        if projected:
+            if directory.lstat().st_uid != os.geteuid() or not os.statvfs(directory).f_flag & os.ST_RDONLY:
+                raise ValueError
+            allow_user = True
         with loader._override_directory(directory, allow_user) as fd:
             if fd is None:
                 raise ValueError
             data = loader._read_file_below(fd, directory, filename, allow_current_user=allow_user)
+            if projected and data is not None and not os.statvfs(directory / filename).f_flag & os.ST_RDONLY:
+                raise ValueError
     except (OSError, ValueError):
         raise ValueError("private registry unavailable or untrusted") from None
     if data is None:
