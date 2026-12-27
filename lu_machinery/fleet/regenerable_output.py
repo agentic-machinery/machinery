@@ -731,7 +731,10 @@ class PublishedArtifactRoots:
     """Trusted published repository checkouts and audio roots for one retention sweep."""
     repos: tuple[tuple[str, Path], ...] = ()
     audio_roots: tuple[Path, ...] = ()
-    _cache: dict[tuple[Any, ...], Any] = field(default_factory=dict)
+    _refs: dict[Path, str | None] = field(default_factory=dict)
+    _anc: dict[tuple[Path, str], bool] = field(default_factory=dict)
+    _blobs: dict[tuple[Path, str], tuple[int, str] | None] = field(default_factory=dict)
+    _pins: dict[Path, dict[str, tuple[int, str]]] = field(default_factory=dict)
 
     @classmethod
     def discover(cls, repos: Mapping[str, Any], *, state_anchor: Path) -> PublishedArtifactRoots:
@@ -751,42 +754,36 @@ class PublishedArtifactRoots:
         return artifacts.safe_git(args, cwd=cwd, env=artifacts._safe_git_env(), capture_output=True, check=False, stat_integrity=stat_integrity, timeout=_ARTIFACT_GIT_TIMEOUT_S)
 
     def published_ref(self, repo: Path) -> str | None:
-        if (key := ("ref", repo)) not in self._cache:
+        if repo not in self._refs:
             cands = ["refs/remotes/origin/main"]
             if (sym := self._git(repo, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])).returncode == 0 and (t := sym.stdout.decode("utf-8", "strict").strip()).startswith("refs/remotes/origin/"):
                 cands.append(t)
-            self._cache[key] = next((c for c in cands if self._git(repo, ["rev-parse", "--verify", "--quiet", f"{c}^{{commit}}"]).returncode == 0), None)
-        ref: str | None = self._cache[key]
-        return ref
+            self._refs[repo] = next((c for c in cands if self._git(repo, ["rev-parse", "--verify", "--quiet", f"{c}^{{commit}}"]).returncode == 0), None)
+        return self._refs[repo]
 
     def commit_published_in(self, oid: str) -> Path | None:
         if _GIT_OID_RE.fullmatch(oid):
             for _, repo in self.repos:
                 if (ref := self.published_ref(repo)) is not None:
-                    if (k := ("anc", repo, oid)) not in self._cache:
-                        self._cache[k] = self._git(repo, ["merge-base", "--is-ancestor", oid, ref]).returncode == 0
-                    if self._cache[k]:
+                    if (k := (repo, oid)) not in self._anc:
+                        self._anc[k] = self._git(repo, ["merge-base", "--is-ancestor", oid, ref]).returncode == 0
+                    if self._anc[k]:
                         return repo
         return None
 
     def blob_digest(self, repo: Path, rel_posix: str) -> tuple[int, str] | None:
-        if (k := ("blob", repo, rel_posix)) in self._cache:
-            cached: tuple[int, str] | None = self._cache[k]
-            return cached
+        if (k := (repo, rel_posix)) in self._blobs:
+            return self._blobs[k]
         if (ref := self.published_ref(repo)) is None:
-            self._cache[k] = None
-            return None
+            return self._blobs.setdefault(k, None)
         tree = self._git(repo, ["ls-tree", "-z", ref, "--", rel_posix])
         meta, _, entry_path = (tree.stdout.split(b"\0", 1)[0] if tree.returncode == 0 else b"").partition(b"\t")
         parts = meta.split(b" ")
         if len(parts) != 3 or parts[0] not in {b"100644", b"100755"} or parts[1] != b"blob" or entry_path.decode("utf-8", "surrogateescape") != rel_posix:
-            self._cache[k] = None
-            return None
+            return self._blobs.setdefault(k, None)
         if (blob := self._git(repo, ["cat-file", "blob", parts[2].decode("ascii")])).returncode != 0:
             raise OSError("published blob unreadable")
-        res = (len(blob.stdout), hashlib.sha256(blob.stdout).hexdigest())
-        self._cache[k] = res
-        return res
+        return self._blobs.setdefault(k, (len(blob.stdout), hashlib.sha256(blob.stdout).hexdigest()))
 
     def prove_bundle(self, parent_fd: int, name: str, path: Path) -> str | None:
         if not self.repos:
@@ -806,28 +803,40 @@ class PublishedArtifactRoots:
         if not self.repos:
             return "task_deliverable"
         from lu_machinery.orchestration import worktree_artifacts as artifacts
-        cfg = artifacts._read_preserved_bytes(dir_path / ("config" if bare else ".git/config"), root=dir_path)
+        git_dir = dir_path if bare else dir_path / ".git"
+        if os.path.lexists(git_dir / "commondir"):
+            return "artifact_proof_failed"
+        if os.path.lexists(git_dir / "worktrees"):
+            return "task_deliverable"
+        cfg = artifacts._read_preserved_bytes(git_dir / "config", root=dir_path)
         if cfg.file_type != "regular" or any(p.search(cfg.payload.decode("utf-8", "strict")) for p in (artifacts._CONFIG_INDIRECTION_RE, artifacts._DANGEROUS_CONFIG_RE, artifacts._REDIRECTED_WORKTREE_RE)):
             return "artifact_proof_failed"
         if (stash := self._git(dir_path, ["rev-parse", "--verify", "--quiet", "refs/stash"])).returncode != 1:
             return "task_deliverable" if stash.returncode == 0 else "artifact_proof_failed"
         if not bare:
-            st = self._git(dir_path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], stat_integrity=True)
-            if st.returncode != 0 or st.stdout:
-                return "artifact_proof_failed" if st.returncode != 0 else "task_deliverable"
+            st, ls_v = self._git(dir_path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], stat_integrity=True), self._git(dir_path, ["ls-files", "--stage", "-v", "-z"])
+            if st.returncode != 0 or ls_v.returncode != 0:
+                return "artifact_proof_failed"
+            if st.stdout or any(e[:1].islower() or e[:1] == b"S" or e[2:8] == b"160000" for e in ls_v.stdout.split(b"\0") if e):
+                return "task_deliverable"
             if ignored := artifacts._git_paths(dir_path, "--others", "--ignored", "--exclude-standard"):
                 tracked, ignored_set, dep_locks = set(artifacts._git_paths(dir_path, "--cached")), set(ignored), dict[str, bool]()
                 pins = committed_release_pins(dir_path, tracked)
                 if any(not artifacts.is_disposable_path(Path(p), worktree=dir_path) and not is_regenerable_ignored_path(p, worktree=dir_path, tracked=tracked, ignored=ignored_set, release_pins=pins, dependency_locks=dep_locks) for p in ignored):
                     return "task_deliverable"
         head = self._git(dir_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        refs = self._git(dir_path, ["for-each-ref", "--format=%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)", "refs/heads", "refs/tags", "refs/notes"])
-        if head.returncode != 0 or refs.returncode != 0:
+        refs = self._git(dir_path, ["for-each-ref", "--format=%(refname)%09%(symref)%09%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)"])
+        reflog = self._git(dir_path, ["rev-list", "--no-walk=unsorted", "HEAD", "--reflog"])
+        if head.returncode or refs.returncode or reflog.returncode:
             return "artifact_proof_failed"
-        oids = {head.stdout.decode("ascii").strip(), *(ln.strip() for ln in refs.stdout.decode("ascii").splitlines() if ln)}
+        rows = [ln.split("\t") for ln in refs.stdout.decode("utf-8", "strict").splitlines() if ln]
+        ref_names = {r[0] for r in rows if len(r) == 3}
+        if len(ref_names) != len(rows) or any(r[1] and r[1] not in ref_names for r in rows):
+            return "artifact_proof_failed"
+        oids = {head.stdout.decode("ascii").strip(), *(r[2] for r in rows if not r[1]), *(ln.strip() for ln in reflog.stdout.decode("ascii").splitlines() if ln)}
         return "artifact_proof_failed" if not oids or any(not _GIT_OID_RE.fullmatch(o) for o in oids) else (None if all(self.commit_published_in(o) for o in oids) else "task_deliverable")
 
-    def prove_file(self, rel: Path, digest: tuple[int, str], *, landed_repos: set[Path], repo_hint: str | None) -> str | None:
+    def prove_file(self, rel: Path, digest: tuple[int, str], *, repo_hint: str | None) -> str | None:
         if rel.is_absolute() or ".." in rel.parts or not rel.parts:
             return None
         repos = [repo for name, repo in self.repos if repo_hint is None or name == repo_hint]
@@ -842,16 +851,13 @@ class PublishedArtifactRoots:
                 posix = cand.as_posix()
                 if self.blob_digest(repo, posix) == digest:
                     return "pages" if cand.parts[0] == "site" else "repositories"
-                if is_db:
-                    continue
-                is_build, is_rel = bool(_SITE_BUILD_OUTPUT.fullmatch(posix)), bool(_RELEASE_OUTPUT.fullmatch(posix))
-                if ((is_build or is_rel) and _matches_release_pin(repo, cand, digest)) or (repo in landed_repos and is_build and (repo / "site").is_dir()):
+                if not is_db and ((_SITE_BUILD_OUTPUT.fullmatch(posix) or _RELEASE_OUTPUT.fullmatch(posix)) and _matches_release_pin(repo, cand, digest)):
                     return "pages"
-                if is_rel:
-                    if (pk := ("pins", repo)) not in self._cache:
+                if not is_db and _RELEASE_OUTPUT.fullmatch(posix):
+                    if repo not in self._pins:
                         from lu_machinery.orchestration import worktree_artifacts as artifacts
-                        self._cache[pk] = committed_release_pins(repo, set(artifacts._git_paths(repo, "--cached")))
-                    if self._cache[pk].get(posix) == digest:
+                        self._pins[repo] = committed_release_pins(repo, set(artifacts._git_paths(repo, "--cached")))
+                    if self._pins[repo].get(posix) == digest:
                         return "pages"
         return None
 
@@ -877,26 +883,19 @@ def artifact_tree_fingerprint(dir_fd: int, *, device: int, mount_id: int, prefix
     return tuple(rows)
 
 
-def prove_reclaimable_artifacts(
-    parent_fd: int, name: str, path: Path, *, roots: PublishedArtifactRoots,
-    records: Mapping[Any, tuple[dict[str, Any], str]] | None = None, expected_dev: int, expected_mount: int,
-) -> ArtifactProof:
+def prove_reclaimable_artifacts(parent_fd: int, name: str, path: Path, *, roots: PublishedArtifactRoots, expected_dev: int, expected_mount: int) -> ArtifactProof:
     """Prove every file in an ended task's ``.artifacts`` duplicates published or reproducible content."""
     from lu_machinery.common.task_scratch import fd_mount_id
     from lu_machinery.orchestration import worktree_artifacts as artifacts
+    root_fd: int | None = None
     try:
         root_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError:
-        return ArtifactProof(False, "artifact_proof_failed")
-    try:
         if os.fstat(root_fd).st_dev != expected_dev or fd_mount_id(root_fd) != expected_mount:
             return ArtifactProof(False, "artifact_proof_failed")
         if not (fp_before := artifact_tree_fingerprint(root_fd, device=expected_dev, mount_id=expected_mount)):
             return ArtifactProof(True, "past_floor", (), fp_before)
         if not roots.repos and not roots.audio_roots:
             return ArtifactProof(False, "task_deliverable")
-        landed = {repo for rec, _ in (records or {}).values() if rec.get("worktree_dirty_on_exit") is False
-                  for k in ("head_sha", "merge_sha") if isinstance(sha := rec.get(k), str) and (repo := roots.commit_published_in(sha)) is not None}
         repo_names, classes = {local_name for local_name, _ in roots.repos}, set()
 
         def walk(cur_fd: int, cur_path: Path, rel_parts: tuple[str, ...], repo_hint: str | None) -> str | None:
@@ -913,9 +912,7 @@ def prove_reclaimable_artifacts(
                             if hold := roots.prove_git_repo(cpath, bare=bare):
                                 return hold
                             classes.add("repositories")
-                        elif hold := walk(sub_fd, cpath,
-                                          () if not rel_parts and repo_hint is None and (_PLACED_WRAPPER_RE.fullmatch(child) or child in repo_names) else (*rel_parts, child),
-                                          child if not rel_parts and repo_hint is None and child in repo_names else repo_hint):
+                        elif hold := walk(sub_fd, cpath, () if not rel_parts and repo_hint is None and (_PLACED_WRAPPER_RE.fullmatch(child) or child in repo_names) else (*rel_parts, child), child if not rel_parts and repo_hint is None and child in repo_names else repo_hint):
                             return hold
                     finally:
                         os.close(sub_fd)
@@ -929,7 +926,7 @@ def prove_reclaimable_artifacts(
                         while chunk := fh.read(_ARTIFACT_HASH_CHUNK):
                             sz += len(chunk)
                             h.update(chunk)
-                    if (cls := roots.prove_file(Path(*rel_parts, child), (sz, h.hexdigest()), landed_repos=landed, repo_hint=repo_hint)) is None:
+                    if (cls := roots.prove_file(Path(*rel_parts, child), (sz, h.hexdigest()), repo_hint=repo_hint)) is None:
                         return "task_deliverable"
                     classes.add(cls)
             return None
@@ -943,4 +940,5 @@ def prove_reclaimable_artifacts(
     except (OSError, ValueError, RecursionError, ComponentOpenError, subprocess.SubprocessError):
         return ArtifactProof(False, "artifact_proof_failed")
     finally:
-        os.close(root_fd)
+        if root_fd is not None:
+            os.close(root_fd)

@@ -995,7 +995,7 @@ def sweep(
                                 root_mount = fd_mount_id(fds[entry.parent])
                                 proof = regenerable_output.prove_reclaimable_artifacts(
                                     fds[entry.parent], entry.name, task_root / entry.path, roots=artifact_roots,
-                                    records=records, expected_dev=os.fstat(fds[entry.parent]).st_dev, expected_mount=root_mount,
+                                    expected_dev=os.fstat(fds[entry.parent]).st_dev, expected_mount=root_mount,
                                 ) if root_mount is not None else None
                                 if proof and proof.reclaimable:
                                     eligible_reason, entry.artifact_fingerprint = proof.reason, proof.fingerprint

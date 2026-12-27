@@ -2128,7 +2128,7 @@ def test_expired_gz_with_orphan_hardlink_tmp_deletes_in_one_pass(
 def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Defect class (#3198 AC-03): ended-task published artifacts leak space, or unique/held/ambiguous deliverables vanish."""
+    """Defect class (#3198 AC-03): ended-task published artifacts leak space, or unique/held/ambiguous/remote-ref deliverables vanish."""
     import subprocess as sp
 
     def write(path: Path, data: bytes) -> Path:
@@ -2139,8 +2139,7 @@ def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
     tasks, _, _, hold_list, now, _ = _setup_store(tmp_path, monkeypatch)
     old, repos_dir = now - timedelta(days=10), tmp_path / "repos"
     repo, page_b, audio_b, pron_b = repos_dir / "fixture", b'{"lesson":1}\n', b"ID3" + b"\x07" * 2048, b"OggS" + b"\x09" * 2048
-    for rel, data in ((".gitignore", b"site/dist/\nsite/public/audio/pronunciation/\n"),
-                      ("site/src/data/a1/lessons/l1.json", page_b), ("site/public/audio/a1/lesson-01/hi.mp3", audio_b)):
+    for rel, data in ((".gitignore", b"site/dist/\nsite/public/audio/pronunciation/\n"), ("site/src/data/a1/lessons/l1.json", page_b), ("site/public/audio/a1/lesson-01/hi.mp3", audio_b)):
         write(repo / rel, data)
     git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     def git(args: list[str], cwd: Path = repo) -> str:
@@ -2149,8 +2148,8 @@ def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
         git(cmd)
     pub_sha = git(["rev-parse", "HEAD"])
     git(["update-ref", "refs/remotes/origin/main", pub_sha])
-    for rel, data in (("site/dist/index.html", b"<html>pub</html>"), ("site/public/audio/pronunciation/word.opus", pron_b)):
-        write(repo / rel, data)
+    write(repo / "site/dist/index.html", b"<html>pub</html>")
+    write(repo / "site/public/audio/pronunciation/word.opus", pron_b)
     monkeypatch.setenv("LU_REPOS_ROOT", str(repos_dir))
     _write_record(tasks, "pub-repo", old=old)
     (tasks / "pub-repo.artifacts").mkdir()
@@ -2160,9 +2159,9 @@ def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
     for p in (orphan_f, *list(orphan_f.parents)[:6]):
         os.utime(p, (old.timestamp(), old.timestamp()))
     for tid, files, extra in (
-        ("pub-page", [(f"placed-{'a' * 32}/site/src/data/a1/lessons/l1.json", page_b), (f"placed-{'a' * 32}/site/dist/repro.html", b"<html>repro</html>")], {"head_sha": pub_sha, "worktree_dirty_on_exit": False}),
+        ("pub-page", [(f"placed-{'a' * 32}/site/src/data/a1/lessons/l1.json", page_b), (f"placed-{'a' * 32}/site/dist/index.html", b"<html>pub</html>")], {"head_sha": pub_sha, "worktree_dirty_on_exit": False}),
         ("pub-audio", [("site/public/audio/a1/lesson-01/hi.mp3", audio_b), ("audio/pronunciation/word.opus", pron_b)], {}),
-        ("keep-unique", [("design.md", b"only copy\n")], {}),
+        ("keep-unique", [("dist/report.md", b"only copy\n")], {"head_sha": pub_sha, "worktree_dirty_on_exit": False}),
         ("keep-mixed", [("site/public/audio/a1/lesson-01/hi.mp3", audio_b), ("notes.md", b"unpublished\n")], {}),
         ("keep-pr", [("site/public/audio/a1/lesson-01/hi.mp3", audio_b)], {"pr": 99, "repository": "org/repo", "repository_id": "org/repo"}),
         ("keep-batch", [("site/dist/index.html", b"<html>pub</html>")], {}),
@@ -2175,22 +2174,24 @@ def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
     unmerged = tmp_path / "unmerged_src"
     git(["clone", str(repo), str(unmerged)], tmp_path)
     write(unmerged / "draft.txt", b"draft\n")
-    for cmd in (["add", "draft.txt"], ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "unmerged"]):
+    for cmd in (["checkout", "-b", "work"], ["add", "draft.txt"], ["-c", "user.name=F", "-c", "user.email=f@e.invalid", "commit", "-m", "unmerged"], ["checkout", "main"]):
         git(cmd, unmerged)
-    _write_record(tasks, "keep-unmerged", old=old)
-    (tasks / "keep-unmerged.artifacts").mkdir()
-    git(["bundle", "create", str(tasks / "keep-unmerged.artifacts/unfinished.bundle"), "HEAD"], unmerged)
+    for tid in ("keep-unmerged", "keep-remote"):
+        _write_record(tasks, tid, old=old)
+        (tasks / f"{tid}.artifacts").mkdir()
+    git(["bundle", "create", str(tasks / "keep-unmerged.artifacts/unfinished.bundle"), "work"], unmerged)
+    git(["clone", str(unmerged), str(tasks / "keep-remote.artifacts/clone")], tmp_path)
     monkeypatch.setattr(task_log_retention, "fetch_open_prs", lambda _slug: [{"number": 99, "headRefName": "pr-99"}])
     hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [{"path": "batch_state/tasks/keep-batch.artifacts", "reason": "hold"}]}))
     _seed_stats(tasks)
     reclaimed = [tasks / f"{t}.artifacts" for t in ("pub-page", "pub-repo", "pub-audio", "orphan-audio")]
-    preserved = [tasks / f"{t}.artifacts" for t in ("keep-unique", "keep-mixed", "keep-unmerged", "keep-pr", "keep-batch", "keep-corrupt", "keep-toctou")]
+    preserved = [tasks / f"{t}.artifacts" for t in ("keep-unique", "keep-mixed", "keep-unmerged", "keep-remote", "keep-pr", "keep-batch", "keep-corrupt", "keep-toctou")]
     receipt = tmp_path / "artifacts-dry-run.json"
     assert task_log_retention.main(["--receipt", str(receipt), "--code-sha", "d" * 40]) == 0
     dry = _summary(capsys)
     assert dry["mode"] == "report" and dry["deleted_entries"] == "0" and int(dry["eligible_allocated_bytes"]) > 0
     rows = {r["path"]: (r["state"], r["reason"]) for r in json.loads(receipt.read_text())["entries"]}
-    expected = {"pub-page": ("eligible", "published_pages"), "pub-repo": ("eligible", "published_repositories"), "pub-audio": ("eligible", "published_audio"), "orphan-audio": ("eligible", "published_audio"), "keep-unique": ("held", "task_deliverable"), "keep-mixed": ("held", "task_deliverable"), "keep-unmerged": ("held", "task_deliverable"), "keep-pr": ("held", "open_pr"), "keep-batch": ("held", "batch_state_hold"), "keep-corrupt": ("held", "artifact_proof_failed")}
+    expected = {"pub-page": ("eligible", "published_pages"), "pub-repo": ("eligible", "published_repositories"), "pub-audio": ("eligible", "published_audio"), "orphan-audio": ("eligible", "published_audio"), "keep-unique": ("held", "task_deliverable"), "keep-mixed": ("held", "task_deliverable"), "keep-unmerged": ("held", "task_deliverable"), "keep-remote": ("held", "task_deliverable"), "keep-pr": ("held", "open_pr"), "keep-batch": ("held", "batch_state_hold"), "keep-corrupt": ("held", "artifact_proof_failed")}
     assert {k: rows[f"{k}.artifacts"] for k in expected} == expected and all(p.is_dir() for p in (*reclaimed, *preserved))
     real_apply = task_log_retention._apply_family
     def mutate_toctou(entries, records, fds, **kwargs):
@@ -2207,6 +2208,6 @@ def test_ended_artifacts_reclaim_published_preserve_unique_and_are_idempotent(
     assert task_log_retention.main(["--apply"]) == 0
     repeat = _summary(capsys)
     assert repeat["deleted_entries"] == "0" and repeat["eligible_entries"] == "0" and repeat["errors"] == "0"
-    assert (tasks / "keep-unique.artifacts/design.md").read_text() == "only copy\n" and (tasks / "keep-mixed.artifacts/notes.md").read_text() == "unpublished\n"
+    assert (tasks / "keep-unique.artifacts/dist/report.md").read_text() == "only copy\n" and (tasks / "keep-mixed.artifacts/notes.md").read_text() == "unpublished\n"
 
 
