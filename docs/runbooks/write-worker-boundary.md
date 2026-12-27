@@ -157,9 +157,10 @@ The broker never passes these on. Each has its own code and creates nothing:
 
 The brief crosses as text of at most 64 KiB. The host opens no path that the worker names.
 
-A worker on a second server gets `relay_helper_placed_unsupported`. Its launcher's broker answers only for test
-slots, and main's relay starts nothing but reviews for a writer. Serving helpers there would give every worker on
-that server a new right to start tasks on main. Its coordinator starts the helper instead.
+A writer on a second server can request a read-only helper through its launch broker. Main verifies the
+writer's run and follow-up allowance, counts queued helpers against that allowance and sends the helper
+to the same server. Use the returned task ID and run nonce to [wait for the sealed reply](placement.md#read-only-helpers-of-a-placed-writer).
+Upgrade both releases before using this route.
 
 These checks bound what the broker does for a worker. They do not confine the worker: this route has no write
 boundary (see [Routes](#routes)), so it runs with the dispatching user's file rights, the task store included.

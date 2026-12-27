@@ -579,6 +579,27 @@ def _write_staged_file(inputs_fd: int, filename: str, data: bytes) -> Literal["s
             os.unlink(tmp_name, dir_fd=inputs_fd)
 
 
+def _check_live_quota(inputs_fd: int, available: int) -> None:
+    """Count the mounted tree under the peer launch lock, including nested launch inputs, without following links."""
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    try:
+        for _, directories, files, fd in os.fwalk(".", dir_fd=inputs_fd, onerror=unreadable):
+            for name in directories:
+                if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise _refuse("unsafe_target_inputs_dir")
+            for name in files:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise _refuse("unsafe_target_inputs_dir")
+                available -= info.st_size
+    except OSError as exc:
+        raise _refuse("unsafe_target_inputs_dir") from exc
+    if available < 0:
+        raise _refuse("staged_inputs_too_large")
+
+
 def stage_into_inputs(
     target_task_id: str,
     items: Sequence[VerifiedTaskResult],
@@ -587,6 +608,7 @@ def stage_into_inputs(
     create_dir: bool = True,
     repo_root: Path | None = None,
     extra_existing: int = 0,
+    live_quota_bytes: int | None = None,
     before_write: Callable[[], None] | None = None,
 ) -> tuple[list[tuple[VerifiedTaskResult, Path, Literal["staged", "unchanged"]]], bool]:
     """Stage verified results read-only into ``<tasks_root>/<target_task_id>.inputs/``."""
@@ -632,10 +654,13 @@ def stage_into_inputs(
                     statuses[item.filename] = "unchanged"
                 else:
                     new_items.append(item)
-            if new_items and extra_existing + len(existing_names) + len(new_items) > agy_sandbox.MAX_INPUTS:
-                raise _refuse(f"more than {agy_sandbox.MAX_INPUTS} inputs")
-            if new_items and len(existing_names) + len(new_items) > placement.MAX_STAGED_FILES:
-                raise _refuse("too_many_staged_inputs")
+            if new_items and live_quota_bytes is not None:
+                _check_live_quota(inputs_fd, live_quota_bytes - sum(len(item.data) for item in new_items))
+            elif new_items:
+                if extra_existing + len(existing_names) + len(new_items) > agy_sandbox.MAX_INPUTS:
+                    raise _refuse(f"more than {agy_sandbox.MAX_INPUTS} inputs")
+                if len(existing_names) + len(new_items) > placement.MAX_STAGED_FILES:
+                    raise _refuse("too_many_staged_inputs")
 
             if before_write is not None:
                 before_write()

@@ -2416,7 +2416,7 @@ def test_a_repeat_completes_an_interrupted_hand_over_and_keeps_other_links(peer,
     ("end_mark_fails_meanwhile", "target_task_not_running"),
     ("fenced", "target_task_not_running"),
     ("replaced", "target_task_not_running"), ("settled_meanwhile", "target_task_not_running"),
-    ("unmounted", "target_inputs_not_mounted"), ("full", "more_than_8_inputs"),
+    ("unmounted", "target_inputs_not_mounted"), ("full", "staged_inputs_too_large"),
     ("tampered", "digest"), ("private", "private_source_unsupported"),
     ("old_release", "target_server_release_too_old"), ("unreachable", "target_server_unreachable"),
     ("no_answer", "target_server_no_answer"),
@@ -2426,10 +2426,10 @@ def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatc
     without the request is accepted, or main records an input that the worker never got, or main waits for a silent peer
     as long as the relay waits for main, so that a coordinator never reads the refusal."""
     assert peer.launch(1, inputs={})["ok"]
-    bound = json.dumps([{"mount": f"/in/{index}"} for index in range(8)])
+    if case == "full":
+        peer.host.settings = dataclasses.replace(peer.host.settings, put_quota_bytes=1)
     inputs = staged_peer.worker_started(**{"unmounted": {"mode": "read-only"},
-                                           "provider_ended": {"settling_at": "2026-12-24T00:00:00Z"},
-                                           "full": {"options": {"inputs": bound}}}.get(case, {}))
+                                           "provider_ended": {"settling_at": "2026-12-24T00:00:00Z"}}.get(case, {}))
     record = staged_peer.tasks / f"{TASK}.json"
     ssh = hands_ssh._run
 
@@ -2568,3 +2568,46 @@ def test_only_a_complete_watch_change_reply_wakes_the_waiter(monkeypatch) -> Non
         assert not thread.is_alive() and cancel is watch.cancel
         assert request == {"v": 1, "verb": "watch", "h": H, "n": 2}
         assert (watch.wake.is_set(), watch.expired.is_set()) == (wake, renew), data
+
+
+def test_live_peer_accepts_ninth_result_but_refuses_byte_overflow(peer, staged_peer, capsys):
+    """The launch input cap must not strand later handovers. Replaying a receipt must not spend bytes twice."""
+    assert peer.launch(1, inputs={})["ok"]
+    inputs = staged_peer.worker_started()
+    peer.host.settings = dataclasses.replace(peer.host.settings, put_quota_bytes=18)
+
+    def send(index):
+        source = f"answer-{index}"
+        _write_task(staged_peer.tasks, source, run_nonce="b" * 32, result_bytes=b"ok")
+        return cli.main(["stage-result", source, "--run-nonce", "b" * 32, "--to", TASK])
+
+    for index in range(9):
+        assert send(index) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "staged"
+    assert send(8) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "unchanged"
+    assert send(9) == 2
+    assert "staged_inputs_too_large" in capsys.readouterr().err
+    assert len(list(inputs.iterdir())) == 9
+    assert len(json.loads((staged_peer.tasks / f"{TASK}.json").read_text())["task_inputs"]) == 9
+
+
+@pytest.mark.parametrize(("entry", "code"), [
+    ("nested", "staged_inputs_too_large"),
+    ("file_link", "unsafe_target_inputs_dir"),
+    ("dir_link", "unsafe_target_inputs_dir"),
+])
+def test_live_quota_counts_nested_inputs_and_refuses_links(peer, staged_peer, capsys, entry, code):
+    """Nested launch files must spend the budget and links must never lead staging outside this task."""
+    assert peer.launch(1, inputs={})["ok"]
+    inputs = staged_peer.worker_started()
+    nested = inputs / "launch"
+    nested.mkdir(parents=True)
+    spec = nested / "spec"
+    spec.write_bytes(b"x")
+    if entry != "nested":
+        (nested / "link").symlink_to(spec if entry == "file_link" else inputs.parent)
+    peer.host.settings = dataclasses.replace(peer.host.settings, put_quota_bytes=len(b"finished result\n"))
+    assert staged_peer.stage() == 2
+    assert code in capsys.readouterr().err
+    assert list(inputs.iterdir()) == [nested]
