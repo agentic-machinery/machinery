@@ -299,8 +299,20 @@ Object.defineProperty(globalThis, 'sessionStorage', {value: {
   getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)
 }});
 globalThis.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); throw new Error('answer lost'); };
-const open = orders => confirmRequest(page('lesson-01', {orders}), {dataset: {action:'redo', key:'write'}}, () => {});
-open([]);
+let answered;
+Machinery.fetchJson = () => new Promise(done => { answered = () => done({data: {preview: null}}); });
+const open = async orders => {
+  confirmRequest(page('lesson-01', {orders}), {dataset: {action:'redo', key:'write'}}, () => {});
+  // Defect class: an order sent before the reader could see what it starts.
+  assert.equal(send.disabled, true);
+  await send.onclick({});
+  assert.equal(sent.length, before);
+  answered();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(send.disabled, false);
+};
+let before = 0;
+await open([]);
 assert.equal(sent.length, 0);
 await send.onclick({});
 await send.onclick({});
@@ -308,7 +320,8 @@ assert.equal(sent.length, 2);
 assert.equal(sent[0].request_id, sent[1].request_id);
 cancel.onclick();
 // After reloading, the receipt confirms that the first order was withdrawn.
-open([{...sent[0], stop: 'withdrawn'}]);
+before = 2;
+await open([{...sent[0], stop: 'withdrawn'}]);
 await send.onclick({});
 assert.notEqual(sent[2].request_id, sent[0].request_id);
 """)
@@ -319,7 +332,7 @@ def test_the_window_names_the_steps_that_follow_and_never_an_unknown_figure_as_z
     _run(tmp_path, r"""
 const line = {}, asked = [];
 const item = page('lesson-01');
-const told = {steps: ['write', 'sound'], stops_at: 'publish', reason: 'Waiting for a decision at publish', may_repeat: ['write'],
+const told = {steps: ['write', 'sound'], private: ['sound'], stops_at: 'publish', reason: 'Waiting for a decision at publish', may_repeat: ['write'],
   seconds: 1500, weekly_points: {'claude-b': 3.2, 'codex-a': 1}};
 const answer = preview => { Machinery.fetchJson = async url => { asked.push(url); return {data: {orders: [], preview}}; }; };
 answer({repair: {...told, steps: []}, redo: {write: told}});
@@ -329,6 +342,12 @@ const [one, two] = item.steps.map(stepName);
 assert.ok(line.textContent.includes(`${one} → ${two}.`) && line.textContent.includes('Waiting for a decision at publish'));
 assert.match(line.textContent, /25 min\..*3\.2% of the weekly allowance of claude-b and 1% .*codex-a/);
 assert.match(line.textContent, new RegExp(`can also repeat ${one}`));
+assert.ok(line.textContent.includes(`${two} starts only when its private text is in place.`));
+answer({redo: {write: {...told, weekly_points: {'claude-b': 0}}}});
+await tellSteps(item, 'redo', 'write', line);
+assert.match(line.textContent, /no measurable part of the weekly allowance of claude-b/);
+assert.doesNotMatch(line.textContent, /0%/);
+answer({repair: {...told, steps: []}, redo: {write: told}});
 await tellSteps(item, 'repair', undefined, line);
 assert.match(line.textContent, /No step starts by itself/);
 assert.doesNotMatch(line.textContent, /min|allowance/);
@@ -336,9 +355,10 @@ answer({redo: {write: {...told, seconds: null, weekly_points: null}}});
 await tellSteps(item, 'redo', 'write', line);
 assert.match(line.textContent, /How long they take is unknown.*allowance they use is unknown/);
 assert.doesNotMatch(line.textContent, /0 min|0%/);
-for (const broken of [() => answer(null), () => { Machinery.fetchJson = async () => { throw new Error(); }; }]) {
+for (const broken of [() => answer(null), () => { Machinery.fetchJson = async () => { throw new Error(); }; },
+  () => { Machinery.fetchJson = () => new Promise(() => {}); }]) {
   broken();
-  await tellSteps(item, 'redo', 'write', line);
+  await tellSteps(item, 'redo', 'write', line, 20);
   assert.match(line.textContent, /not known/);
 }
 """)

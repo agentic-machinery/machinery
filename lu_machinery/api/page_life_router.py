@@ -237,7 +237,8 @@ def _request_page(ctx: MonitorContext, page: str) -> dict[str, Any]:
     data = snapshot["pages"].get(page)
     if not isinstance(data, dict):
         raise page_life.RequestRefused(404, "page_not_found")
-    return data
+    whole: dict[str, Any] = page_life._unpacked(data, snapshot.get("shared", []))  # The stored copy keeps what many pages share once.
+    return whole
 
 
 def _told(ctx: MonitorContext, page: str) -> dict[str, Any] | None:

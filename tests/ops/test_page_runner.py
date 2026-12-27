@@ -270,7 +270,7 @@ def test_the_preview_names_the_steps_that_really_start_and_where_the_run_stops(t
     told = runner.preview(page, timer.batch, timer.runs())
     assert told["redo"]["source_check"] == {
         "steps": [key for _, key in timer.starts], "stops_at": "publish", "reason": timer.runs()[-1]["reason"],
-        "may_repeat": ["source_check"], "seconds": 32, "weekly_points": {"example": 4}}
+        "may_repeat": ["source_check"], "private": ["teacher_read"], "seconds": 32, "weekly_points": {"example": 4}}
     assert page["steps"][0]["id"] not in told["redo"]
     assert told["repair"]["stops_at"] == timer.runs()[-1]["steps"][0]
 
