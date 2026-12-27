@@ -29,11 +29,10 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from stat import S_ISREG
 from typing import Any, Literal, TypeGuard
 
 from lu_machinery import config
-from lu_machinery.common import json_depth, user_config
+from lu_machinery.common import json_depth, task_log_io, user_config
 from lu_machinery.common.jsonl import jsonl_lines
 
 
@@ -408,19 +407,13 @@ def provider_error_events(record: dict) -> Iterator[dict[str, Any]]:
     task_id = record["task_id"]
     path = record_path(task_id).parent / "logs" / f"{task_id}.stdout.log"
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not S_ISREG(info.st_mode):
-                raise ValueError("provider_log_not_regular")
-            start = max(0, info.st_size - limit)
-            at_line_start = True
-            if start:
-                stream.seek(start - 1)
-                at_line_start = stream.read(1) == b"\n"
-            tail = stream.read(limit)
-    except FileNotFoundError:
-        return  # Tasks that never started have no provider log.
+        tail, at_line_start = task_log_io.read_task_log_tail(
+            path,
+            limit,
+            not_before=task_log_io.run_not_before(record),
+        )
+    except (FileNotFoundError, task_log_io.StaleTaskLogError):
+        return  # Tasks that never started (or only have a stale prior-run compressed log) have no provider log.
     if not at_line_start:
         tail = tail.partition(b"\n")[2]
     for line in jsonl_lines(tail.decode("utf-8", errors="replace")):

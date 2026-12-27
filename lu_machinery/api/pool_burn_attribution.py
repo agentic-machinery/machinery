@@ -33,7 +33,7 @@ from lu_machinery.agent_identity import normalize_seat
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, codex_account_home
 from lu_machinery.api import model_stats_rows, panel_values
 from lu_machinery.api.telemetry.transcript_tokens import codex_rollout_paths
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.fleet import quota_history
@@ -60,6 +60,7 @@ _DEADLINE_SLACK_S, _DEFAULT_DEADLINE_S = 900.0, 86400.0
 _PASS_BYTES = 512 * 1024 * 1024
 _MAX_LINE_BYTES = 16 * 1024 * 1024
 _MAX_TASK_ROWS = 300
+_SKIP_CHUNK_BYTES = 65536  # not-a-parameter: streaming skip buffer size for compressed session resume
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _LANE_RE = re.compile(r"epic:[1-9][0-9]{0,9}")
 _LOG = logging.getLogger(__name__)
@@ -233,32 +234,78 @@ class _Session:
     requests: dict[object, Counts] = field(default_factory=dict)
     points: list[tuple[datetime, Counts]] = field(default_factory=list)
 
-    def read(self, harness: str, limit: int, now: datetime) -> int:
+    def read(self, harness: str, limit: int, now: datetime, *, not_before: datetime | None = None) -> int:
         """Read appended whole lines up to ``limit`` bytes; return the bytes read."""
         assert self.path is not None
         marker, parse = _READERS[harness]
         self.complete = False
-        with self.path.open("rb") as handle:
-            info = os.fstat(handle.fileno())
-            inode = (info.st_dev, info.st_ino)
-            if inode != self.inode or info.st_size < self.offset:
-                self.inode, self.offset, self.total = inode, 0, _ZERO
-                self.requests.clear()
-                self.points.clear()
-            handle.seek(self.offset)
-            start, written = self.offset, datetime.fromtimestamp(info.st_mtime, UTC)
-            for line in _whole_lines(handle):
-                self.offset += len(line)
-                if marker in line and (request := _parse(line, parse)) is not None:
-                    self._add(request, request.at or written)
-                if self.offset - start >= limit:
-                    break
-            else:
-                self.complete = True
+        try:
+            with self.path.open("rb") as handle:
+                info = os.fstat(handle.fileno())
+                inode = (info.st_dev, info.st_ino)
+                if inode != self.inode or info.st_size < self.offset:
+                    self.inode, self.offset, self.total = inode, 0, _ZERO
+                    self.requests.clear()
+                    self.points.clear()
+                handle.seek(self.offset)
+                start, written = self.offset, datetime.fromtimestamp(info.st_mtime, UTC)
+                for line in _whole_lines(handle):
+                    self.offset += len(line)
+                    if marker in line and (request := _parse(line, parse)) is not None:
+                        self._add(request, request.at or written)
+                    if self.offset - start >= limit:
+                        break
+                else:
+                    self.complete = True
+            consumed = self.offset - start
+        except FileNotFoundError:
+            # A >1h run that settled and compressed to .gz inside the window is read through task_log_io.
+            # When this session already read bytes from the live raw log, preserve its timestamped points
+            # and skip the first self.offset decompressed bytes instead of discarding the baseline (#3859 F2).
+            with task_log_io.open_task_log(
+                self.path, max_bytes=self.offset + limit, allow_truncate=True, not_before=not_before,
+            ) as stream:
+                compressed_key = (-1, stream.mtime_ns)
+                if self.inode == compressed_key:
+                    self.complete = True
+                    return 0
+                written = datetime.fromtimestamp(stream.mtime_ns / 1_000_000_000, UTC)
+                skip = self.offset
+                short_stream = False
+                while skip > 0:
+                    discarded = stream.read(min(skip, _SKIP_CHUNK_BYTES))
+                    if not discarded:
+                        short_stream = True
+                        break
+                    skip -= len(discarded)
+                if not short_stream:
+                    start = self.offset
+                    for line in _whole_lines(stream):
+                        self.offset += len(line)
+                        if marker in line and (request := _parse(line, parse)) is not None:
+                            self._add(request, request.at or written)
+                    self.complete = not stream.truncated
+                    self.inode = compressed_key if self.complete else None
+                    consumed = max(0, self.offset - start)
+                else:
+                    # Compressed log is shorter than prior raw offset (replaced/reused file): reset cleanly.
+                    self.offset, self.total = 0, _ZERO
+                    self.requests.clear()
+                    self.points.clear()
+                    with task_log_io.open_task_log(
+                        self.path, max_bytes=limit, allow_truncate=True, not_before=not_before,
+                    ) as fresh:
+                        for line in _whole_lines(fresh):
+                            self.offset += len(line)
+                            if marker in line and (request := _parse(line, parse)) is not None:
+                                self._add(request, request.at or written)
+                        self.complete = not fresh.truncated
+                        self.inode = compressed_key if self.complete else None
+                        consumed = fresh.bytes_read
         horizon = now - 2 * _CONSUMER_WINDOW
         while len(self.points) > 1 and self.points[1][0] <= horizon:
             self.points.pop(0)
-        return self.offset - start
+        return consumed
 
     def _add(self, request: _Request, at: datetime) -> None:
         if request.key is None:
@@ -297,7 +344,12 @@ def _session_path(record: Mapping[str, Any], harness: str) -> Path | None:
     # ``codex exec --json`` reports usage only when the turn ends. Its first event names the thread, whose
     # rollout file in the account's home has the live counters.
     try:
-        with open(stdout, "rb") as handle:
+        with task_log_io.open_task_log(
+            Path(stdout),
+            max_bytes=20 * 65536,  # not-a-parameter: 20 header lines * 64 KiB readline bound
+            allow_truncate=True,
+            not_before=task_log_io.run_not_before(record),
+        ) as handle:
             head = [handle.readline(65536) for _ in range(20)]
         threads = {event.get("thread_id") for line in head if b'"thread.started"' in line
                    and isinstance(event := json_depth.loads(line, max_depth=32), dict)}
@@ -331,7 +383,7 @@ class SessionReader:
                 try:
                     session.path = session.path or _session_path(record, harness)
                     if session.path is not None and budget > 0:
-                        budget -= session.read(harness, budget, now)
+                        budget -= session.read(harness, budget, now, not_before=task_log_io.run_not_before(record))
                 except OSError:
                     session.path = None
                 kept[_run(record)] = session

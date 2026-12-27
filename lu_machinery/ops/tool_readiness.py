@@ -38,7 +38,7 @@ from typing import Any, NamedTuple
 
 from lu_machinery import config_layer
 from lu_machinery.api.opsec_scan import scan_text
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.orchestration.process_identity import CommandResult, run_command
@@ -644,8 +644,13 @@ def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: 
 
 
 def _log_calls(record: Mapping[str, Any]) -> list[Call]:
-    with Path(str(record["log_paths"]["stdout"])).open("rb") as handle:
-        return list(tool_calls(jsonl_lines(handle.read(_MAX_LOG_BYTES).decode("utf-8", errors="replace"))))
+    data, _ = task_log_io.read_task_log_bytes(
+        Path(str(record["log_paths"]["stdout"])),
+        max_bytes=_MAX_LOG_BYTES,
+        allow_truncate=True,
+        not_before=task_log_io.run_not_before(record),
+    )
+    return list(tool_calls(jsonl_lines(data.decode("utf-8", errors="replace"))))
 
 
 def _refusal(launched: CommandResult) -> str:
