@@ -252,9 +252,11 @@ def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, c
     output = capsys.readouterr().out
     if case in {"missing", "changed", "duplicate", "broken", "unlabelled missing"}:
         assert code == 1 and "teacher_read  missing" in output
-        assert "line 2" in output
-        if case != "broken":
-            assert sha(first if case == "duplicate" else extra) in output
+        if case == "broken":
+            assert "reply line 2" in output and "first" in output
+        else:
+            expected_sha = sha(first if case == "duplicate" else extra)
+            assert f"answer {expected_sha} of run first is missing in the record" in output
     else:
         assert code == 0, output
         assert output.count("teacher_read  proved") == output.count("teacher_reread  proved") == 1
@@ -299,8 +301,79 @@ def test_unrelated_page_runs_cannot_mask_first_answer_failure(site, publish, cap
         steps = page_history.read(root, PAGE)["publication"]["steps"]
         assert steps["teacher_read"] == "unknown" and steps.get("teacher_repairs") != "missing"
     else:
-        assert code == 1 and "teacher_read  missing" in output and "reply line 1" in output
-        assert ("unreadable JSON" if fault == "broken" else sha(reply)) in output
+        assert code == 1 and "teacher_read  missing" in output
+        if fault == "broken":
+            assert "unreadable JSON on reply line 1" in output and "first" in output
+        else:
+            assert f"answer {sha(reply)} of run first is missing in the record" in output
+
+
+@pytest.mark.parametrize("case", [
+    "settled", "settled with place", "changed", "missing", "final repaired", "blank proof", "blank sentence",
+])
+def test_sentence_finding_counts_as_one_issue_and_refuses_changed_or_missing_text(site, capsys, case):
+    """Defect class: plain-sentence MUST findings crashed on point['place'] or failed without naming the text."""
+    root, record, _ = site
+    first, last = (json.loads(line) for line in record["response"].splitlines())
+    sentence = "Exercise 4 uses 'де' before teaching it."
+    (last if case == "final repaired" else first)["must"].append("   " if case == "blank sentence" else sentence)
+    first_line, last_line = json.dumps(first), json.dumps(last)
+    for name, line in (("first", first_line), ("last", last_line)):
+        path = root / f"tasks/{name}"
+        path.with_suffix(".result").write_text(line)
+        write(path.with_suffix(".json"), dict(json.loads(path.with_suffix(".json").read_text()), result_sha256=sha(line)))
+    entry = {"issue": sentence.replace("before", "without") if case == "changed" else sentence,
+             "status": "repaired", "proof": "   " if case == "blank proof" else "taught earlier"}
+    if case == "settled with place":
+        entry["place"] = "Exercise 4"
+    if case != "missing":
+        record["must"].append(entry)
+    record.update(response=f"{first_line}\n{last_line}", response_sha256=sha(f"{first_line}\n{last_line}"), must_count=2)
+    write(root / RECORD, record)
+    code, output = proof.main(["--page", PAGE]), capsys.readouterr().out
+    if case in {"settled", "settled with place"}:
+        assert code == 0 and "teacher_repairs  proved  2 settled" in output
+    elif case == "blank sentence":
+        assert code == 1 and "invalid reading answer" in output
+    else:
+        assert code == 1 and "teacher_repairs  missing" in output
+        assert case not in {"changed", "missing"} or sentence in output
+
+
+@pytest.mark.parametrize("mode", ["unlabelled unindexed", "named", "private"])
+def test_missing_answers_name_run_and_digest_without_task_and_list_all_at_once(site, publish, capsys, mode):
+    """Defect class: unlabelled multi-answer runs reported missing fingerprint and stopped after the first omission."""
+    root, record, _ = site
+    first, last = record["response"].splitlines()
+    second, m1, m2, m3 = (json.dumps(dict(json.loads(first), must=[], part=p)) for p in ("p2", "m1", "m2", "m3"))
+    m4 = json.dumps(dict(json.loads(last), must=[], part="m4"))
+    for name, n, fp, reply, priv in [
+        ("first", 2, OLD, f"{first}\n{m1}\n{m2}\n", mode == "private"),
+        ("second", 3, OLD, f"{second}\n{m3}\n", False), ("last", 6, NEW, f"{last}\n{m4}\n", False),
+    ]:
+        prompt = f"Check {PAGE} {fp}"
+        write(root / f"tasks/{name}.json", dict(
+            task_id=name, status="done", run_nonce=f"nonce-{name}", repo="public", model=MODEL,
+            page=None if mode == "unlabelled unindexed" else PAGE, started_at=stamp(n), finished_at=stamp(n + 1),
+            result_sha256=sha(reply), prompt_sha256=sha(prompt), ticket_source_private=priv))
+        (root / f"tasks/{name}.prompt").write_text(prompt)
+        (root / f"tasks/{name}.result").write_text(reply)
+    record.update(response=f"{first}\n{second}\n{last}", response_sha256=sha(f"{first}\n{second}\n{last}"))
+    if mode == "named":
+        record["task"] = ["first", "second", "last"]
+    else:
+        del record["task"]
+        (root / "page-history" / f"{PAGE}.json").unlink()
+        page_history.record_settled(json.loads((root / "tasks/last.json").read_text()), root)
+    write(root / RECORD, record)
+    code, output = proof.main(["--page", PAGE]), capsys.readouterr().out
+    assert code == 1 and "page fingerprint absent from input" not in output
+    who = "private run" if mode == "private" else "first"
+    expected = [f"answer {sha(m)} of run {run} is missing in the record" for m, run in ((m1, who), (m2, who), (m3, "second"), (m4, "last"))]
+    texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+    refusal = publish(texts, [PATH]) or ""
+    assert all(line in output and line in refusal for line in expected)
+    assert mode != "private" or "of run first " not in output
 
 
 def test_two_answers_from_one_run_cannot_supply_a_reread(site):
