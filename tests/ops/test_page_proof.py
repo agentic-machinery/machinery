@@ -1290,6 +1290,9 @@ def test_unlinked_final_read_uses_only_independent_review_for_this_head(site, pu
     write(root / RECORD, record)
     files = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
     api["pulls/42"]["merged_at"] = stamp(12)
+    comment = closeout_cli.load_pull_request_comments(root, proof.SITE, 42)[0][0]
+    comment["body"] = comment["body"].replace(
+        "<!-- cf-verdict", f"<details><summary>Reviewer's reply</summary>\n\nSound run: nonce-sound {record['sound_sha256']}\n\n</details>\n\n<!-- cf-verdict")
     assert publish(files, [PATH]) is None
     assert page_history.read(root, PAGE)["publication"]["steps"]["final_read"] == "proved"
     api["pulls/42"]["changed_files"] = 1
@@ -1362,3 +1365,70 @@ def test_a_version_with_an_empty_or_multiple_sentence_description_cannot_be_publ
     write(index, data)
     assert proof.main(["--page", PAGE]) == 1
     assert "version  missing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["writer", "no sound", "early owner", "late reading", "valid"])
+def test_a_head_verdict_binds_authors_audio_and_owner_time_even_without_local_telemetry(tmp_path, monkeypatch, fault):
+    """The same head must never skip final checks or lose a valid owner approval in the Monitor."""
+    from tests.ops import test_page_truth as truth
+
+    env = truth._make_base_env(tmp_path, "unlinked", "bio_release" if fault == "writer" else "a1_release")
+    teacher = env.repo / f"plans/teacher-reads/{env.page}.json"
+    record = json.loads(teacher.read_bytes())
+    del record["verdicts"]["final_read"], record["step_timestamps"]["final_read"]
+    if fault == "writer":
+        record["writer"] = truth._REVIEWER_MODEL
+    if fault not in {"writer", "no sound"}:
+        env.pr_comments[0]["body"] = env.pr_comments[0]["body"].replace(
+            "<!-- cf-verdict", f"<details><summary>Reviewer's reply</summary>\n\nSound run: nonce-sound {record['sound_sha256']}\n\n</details>\n\n<!-- cf-verdict")
+    if fault == "late reading":
+        record["step_timestamps"]["teacher_reread"] = stamp(11)
+    if fault == "early owner":
+        owner = env.repo / f"plans/teacher-reads/owner-reads/{env.page}.json"
+        env.api["issues/comments/12"]["created_at"] = stamp(10)
+        write(owner, dict(json.loads(owner.read_bytes()), recorded_at=stamp(10)))
+    write(teacher, record)
+    env.api["pulls/42"]["merged_at"] = stamp(13)
+    env.head_sha = truth._git_commit(env.repo, "Unlinked final review (#42)")
+    result = truth._evaluate_env(env, monkeypatch)
+    assert result["proof_may_publish"] == (fault == "valid"), result["proof_failures"]
+    assert result["history_release"]["ready"] == (fault == "valid"), result["history_release"]
+
+
+@pytest.mark.parametrize("fault, step", [
+    ("earlier repair", "teacher_repairs"), ("about_plan", "teacher_read"), ("answer", "teacher_read"),
+    ("sentences", "source_check"), ("new title", "language_check"), ("flat dictionary", "language_check"),
+])
+def test_unusable_records_and_a_stale_dictionary_check_never_count_as_current(tmp_path, monkeypatch, fault, step):
+    """A bad record is missing, a valid legacy dictionary stays usable and recorded_at orders the first reading."""
+    from tests.ops import test_page_truth as truth
+
+    env = truth._make_base_env(tmp_path, "stale", "bio_release")
+    teacher = env.repo / f"plans/teacher-reads/{env.page}.json"
+    record = json.loads(teacher.read_bytes())
+    if fault == "earlier repair":
+        del record["step_timestamps"]["teacher_read"]
+        record["step_timestamps"]["teacher_repairs"] = stamp(3)
+    elif fault == "about_plan":
+        record["about_plan"] = None
+    elif fault == "answer":
+        record.update(response="123", response_sha256=sha("123"))
+    elif fault == "sentences":
+        path = env.repo / f"site/src/data/source-checks/{env.page}.json"
+        write(path, dict(json.loads(path.read_bytes()), sentences=[]))
+    elif fault == "new title":
+        path = env.repo / f"site/src/data/bio/entries/{env.slug}/entry.json"
+        write(path, dict(json.loads(path.read_bytes()), title="Changed title"))
+        index = env.repo / f"site/page-versions/{env.page}/index.json"
+        edition = json.loads(index.read_bytes())
+        edition["selected"]["sha256"] = truth._version_fingerprint(env.repo, env.page)
+        write(index, edition)
+    else:
+        folder = env.repo / "site/src/data/language-checks"
+        path = folder / f"{env.page}.json"
+        write(path, {**json.loads(path.read_bytes()), "not in VESUM": {"term": {}}})
+        write(folder / "accepted.json", {"term": "accepted"})
+    write(teacher, record)
+    env.head_sha = truth._git_commit(env.repo, "Review (#42)", when=stamp(14))
+    result = truth._evaluate_env(env, monkeypatch)
+    assert result["proof_steps"][step] == ("proved" if fault == "flat dictionary" else "missing"), result["proof_failures"]

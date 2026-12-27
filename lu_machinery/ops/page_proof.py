@@ -72,6 +72,7 @@ class Step:
     code: int
     reason: str
     run: dict[str, Any] | None = None
+    approved_at: str | None = None
 
     @property
     def outcome(self):
@@ -259,6 +260,8 @@ def readings(page, rec, runs, required):
         return
     lines = [line for line in response.split("\n") if line.strip()]
     answers = [page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH) for line in lines]
+    if not all(isinstance(answer, dict) and isinstance(answer.get("must"), list) for answer in answers):
+        raise page_state.Invalid("invalid reading answer")
     fp = rec["fingerprint"]
     before = rec.get("before_fingerprint", fp)
     if not answers or answers[0].get("fingerprint") != before or answers[-1].get("fingerprint") != fp:
@@ -336,11 +339,8 @@ def source_check(page, rec, claim, runs, needed, public):
     What readers already had at the last publication was accepted then. Only the rest needs a run.
     """
     step = "source_check"
-    present = set(" ".join((rec or {}).get("sentences", {}).values()).split())
     if rec is None and public == {}:
         return wrong_time(page, step, claim, []) or [Step(page, step, 0, "nothing claimed, public before this check and record still to come")]
-    if not present or rec.get("page") != page:
-        return [Step(page, step, 1, "page record")]
     for evidence in (rec, public):
         if evidence:
             page_state.record("source_check", evidence, page, {})
@@ -348,6 +348,9 @@ def source_check(page, rec, claim, runs, needed, public):
                 raise page_state.Invalid("wrong page on source check")
             if any(not page_state.settled(f) for c in evidence["checks"] for f in c.get("faults", [])):
                 raise page_state.Invalid("unresolved source fault")
+    present = set(" ".join((rec or {}).get("sentences", {}).values()).split())
+    if not present or rec.get("page") != page:
+        return [Step(page, step, 1, "page record")]
     checks = [(check, page_state.day(check["date"])) for check in rec["checks"]]
     found = list(runs.comparisons({day - timedelta(days=n) for _, day in checks for n in range(3)}))
     known = set(" ".join((public or {}).get("sentences", {}).values()).split())
@@ -412,7 +415,7 @@ def posted(link, get):
     return None
 
 
-def owner_read(page, rec, get, teacher, spec, base, path, sound_path):
+def owner_read(page, rec, get, teacher, spec, base, path, sound_path, *, head_time=None):
     page_state.record("owner_read", rec, page, spec)
     if (page_life._fingerprint(rec.get("fingerprint")) != page_life._fingerprint(teacher.get("fingerprint"))
             or not page_life._valid_plan_fp_fields(rec)):
@@ -420,7 +423,7 @@ def owner_read(page, rec, get, teacher, spec, base, path, sound_path):
     if "sound_sha256" in rec and (not page_life._normalize_digest(rec["sound_sha256"])
             or page_life._normalize_digest(rec["sound_sha256"]) != page_life._normalize_digest(teacher.get("sound_sha256"))):
         raise page_state.Invalid("approval is for another recording")
-    final = teacher.get("step_timestamps", {}).get("final_read")
+    final = head_time or teacher.get("step_timestamps", {}).get("final_read")
     if (final and page_state.timestamp(rec["recorded_at"]) <= page_state.timestamp(final)
             and not approval_matches_base(page, rec, base, path, sound_path)):
         raise page_state.Invalid("approval predates final reading")
@@ -482,15 +485,20 @@ def sound_check(page, rec, runs, receipt):
     return runs.find("sound", run["runner"], nonce=run["run_id"], at=at, sound=rec["sound_sha256"])
 
 
-def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, final_on_head=False):
+def at_checkout(target_sha):
+    root = product_root()
+    return not target_sha or not (root / ".git").exists() or subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=root, env=sanitized_git_env(), text=True,
+        timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, check=False,
+    ).stdout.strip() == target_sha
+
+
+def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, final_record=None):
     step = "ukrainian_review"
     if pr is None:
         # A local path's last change belongs to HEAD. Resolve it at the actual target if the clone lags.
         root = product_root()
-        remote = target_sha and (root / ".git").exists() and subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"], cwd=root, env=sanitized_git_env(), capture_output=True,
-            text=True, timeout=page_life._GIT_TIMEOUT_S, check=False,
-        ).stdout.strip() != target_sha
+        remote = not at_checkout(target_sha)
         if remote:
             sha = get(f"commits?sha={target_sha}&path={path}&per_page=1")[0]["sha"]
             if not SHA.fullmatch(sha):
@@ -501,7 +509,7 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, fina
                 raise OSError
             sha = commits[path]["sha"]
         pull = next((p for p in get(f"commits/{sha}/pulls")
-                     if p["merge_commit_sha"] == sha and (not final_on_head or p.get("merged_at"))), None)
+                     if p["merge_commit_sha"] == sha and (not final_record or p.get("merged_at"))), None)
         if not pull:
             return [Step(page, step, 1, "no matching publication PR")]
         if remote:
@@ -523,11 +531,25 @@ def head_review(page, runs, get, path, pr, target_sha, review_data=None, *, fina
         return [Step(page, step, 2 if reason in integration_sweep.UNKNOWN_REASONS else 1, "no final approval")]
     rows = []
     for seat in approval["seats"]:
+        if final_record and seat["family"] in {
+            concrete_family(final_record.get(role), what=role) for role in ("writer", "editor")
+        }:
+            return [Step(page, step, 1, "final reviewer wrote or edited the page")]
         for chunk in seat["chunks"]:
             row = runs.find(step, chunk["task"], model=chunk["model"])
             if row.run and (row.run.get("worktree_base_sha") != head or
                             page_life._parse_utc_ts(row.run["started_at"]) != page_life._parse_utc_ts(chunk["started"])):
                 row = Step(page, step, 1, "wrong reviewed head")
+            if final_record and row.run:
+                comment = next(c for c in comments if isinstance(c, dict)
+                               and integration_sweep._comment_page_url(c) == chunk["comment_url"])
+                at = comment.get("created_at") or comment.get("createdAt")
+                if page_state.timestamp(at) < page_life._parse_utc_ts(chunk["started"]).replace(microsecond=0):
+                    return [Step(page, step, 1, "approval predates the review")]
+                sound = final_record.get("sound_check_run")
+                if sound and f"Sound run: {sound['run_id']} {final_record['sound_sha256']}" not in comment["body"].splitlines():
+                    return [Step(page, step, 1, "sound run unconfirmed")]
+                row.approved_at = at
             rows.append(row)
     return rows or [Step(page, step, 1, "no review run")]
 
@@ -657,7 +679,23 @@ def version(page, read, get, head):
     return Step(page, "version", 0, edition["selected"]["version"])
 
 
-def local_steps(page, read, required):
+def language_current(page, path, read, get, target_sha):
+    """Compare the exact learner text with the page at the dictionary receipt's commit."""
+    kind, slug = page.split("/")
+    story = SWITCH[kind].format(slug)
+    root = product_root()
+    if not at_checkout(target_sha):
+        sha = get(f"commits?sha={target_sha}&path={path}&per_page=1")[0]["sha"]
+        previous = contents(get, sha).raw(story)
+        return bool(previous and page_state.same_words(previous, read.raw(story), max_depth=page_life._MAX_JSON_DEPTH))
+    ok, commits, _ = page_life.collect_git_file_index(root, [path])
+    if not ok or path not in commits:
+        raise OSError
+    return page_state.unchanged_words(root, story, commits[path]["sha"], read.raw(story),
+                                      timeout=page_life._GIT_TIMEOUT_S, max_depth=page_life._MAX_JSON_DEPTH)
+
+
+def local_steps(page, read, required, get, target_sha):
     """Check workflow evidence not covered by the run, comment and review readers."""
     kind, slug = page.split("/")
     for sid, original in required.items():
@@ -692,7 +730,9 @@ def local_steps(page, read, required):
                             or section.get("russianisms")):
                         raise page_state.Invalid("missing or unresolved language checks")
                 else:
-                    accepted = (read("site/src/data/language-checks/accepted.json") or {}).get("words", {})
+                    if not language_current(page, paths[0], read, get, target_sha):
+                        raise page_state.Invalid("text changed after dictionary check")
+                    accepted = page_state.accepted_words(read("site/src/data/language-checks/accepted.json"))
                     for word, fact in data.get("not in VESUM", {}).items():
                         if not page_life._word_accepted(word, fact, accepted):
                             raise page_state.Invalid("unresolved language finding")
@@ -761,14 +801,9 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             if page_life.predates_requirement(published, steps.get("teacher_reread", {}).get("required_since")):
                 del required["teacher_reread"]
         times = {key: page_state.timestamp(value) for key, value in rec.get("step_timestamps", {}).items()}
+        if "recorded_at" in rec:
+            times.setdefault("teacher_read", page_state.timestamp(rec["recorded_at"]))
         unchanged = page_state.unchanged_reading(rec, max_depth=page_life._MAX_JSON_DEPTH)
-        for sid, spec in steps.items():
-            if sid not in required or sid not in times or sid == "owner_read":
-                continue
-            for dep in page_state.predecessors(sid, spec.get("needs", []), unchanged):
-                if (dep in times and times[sid] <= times[dep]
-                        and not page_state.repeated_after_repair(list(steps.values()), sid, dep, times)):
-                    yield Step(page, sid, 1, f"does not follow {dep}")
         runs = Runs(batch_state_dir(), page)
         yield from readings(page, rec, runs, required)
         # Linking a review of this very head would change the head. Only an unclaimed final
@@ -793,20 +828,33 @@ def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=No
             was_public = (base(SWITCH[kind].format(slug)) or {}).get("published") is True
             public_sources = (base(path(step, SOURCES)) or {}) if was_public else None
             yield from source_check(page, sources, rec.get("step_timestamps", {}).get(step), runs, needed, public_sources)
+        step = "final_read" if final_on_head else "ukrainian_review"
+        reviews = head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data,
+                              final_record=rec if final_on_head else None)
+        head_time = max((row.approved_at for row in reviews if row.approved_at), default=None)
+        if head_time:
+            times["final_read"] = page_state.timestamp(head_time)
+        for sid, spec in steps.items():
+            if sid not in required or sid not in times or sid == "owner_read":
+                continue
+            for dep in page_state.predecessors(sid, spec.get("needs", []), unchanged):
+                if (dep in times and times[sid] <= times[dep]
+                        and not page_state.repeated_after_repair(list(steps.values()), sid, dep, times)):
+                    yield Step(page, sid, 1, f"does not follow {dep}")
+        if final_on_head:
+            for row in reviews:
+                yield Step(page, "final_read", row.code, row.reason)
         if "owner_read" in required:
             step = "owner_read"
             question = rec.get("owner_question") is True or any(
                 isinstance(q, str) and q.strip() for q in rec.get("about_plan", []))
             if page_state.needs_owner(steps[step], slug, question):
                 owner_path = path(step, "plans/teacher-reads/owner-reads/{kind}/{slug}.json")
-                yield owner_read(page, read(owner_path), get, rec, required[step], base, owner_path, sound_path)
+                yield owner_read(page, read(owner_path), get, rec, required[step], base, owner_path, sound_path,
+                                 head_time=head_time)
         if page_state.VERSIONED.fullmatch(page):
-            yield from local_steps(page, read, required)
-        step = "ukrainian_review"
-        for row in head_review(page, runs, get, path("teacher_read", RECORD), pr, target_sha, review_data,
-                               final_on_head=final_on_head):
-            if final_on_head:
-                yield Step(page, "final_read", row.code, row.reason)
+            yield from local_steps(page, read, required, get, target_sha)
+        for row in reviews:
             if "review_of_record" in required:
                 row.step = "review_of_record"
             yield row

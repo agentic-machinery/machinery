@@ -3056,7 +3056,9 @@ def _bind_receipts(
                 ev["when"] = ev["proof"]["commit_date"]
         times[sid] = moment
         needs_time = pkind in {"owner_read", "live_check"} or bool(sounds.intersection(needs))
-        if needs_time and (moment is None or not needs or any(times.get(n) is None for n in needs)):
+        if needs_time and (moment is None or not needs or any(
+            times.get(n) is None and not (n == "final_read" and ev.get("final_order_checked")) for n in needs
+        )):
             ev.update(proved=False, has_record=True, outdated=True, reason="unverifiable_time",
                       explanation="The recorded times cannot establish the order of the required steps.")
             continue
@@ -4094,11 +4096,7 @@ def collect_page_life_snapshot(
     accepted_words: set[str] = set()
     accepted_path = _resolve_under(root, "site/src/data/language-checks/accepted.json")
     if accepted_path is not None and accepted_path.is_file():
-        acc = _read_json_file(accepted_path)
-        if isinstance(acc, dict):
-            nested = acc.get("words")
-            source_map = nested if isinstance(nested, dict) else acc
-            accepted_words = {k for k in source_map if isinstance(k, str)}
+        accepted_words = page_state.accepted_words(_read_json_file(accepted_path))
 
     # Cache waiting lists keyed by repo-relative path.
     waiting_lists: dict[str, dict[str, str]] = {}

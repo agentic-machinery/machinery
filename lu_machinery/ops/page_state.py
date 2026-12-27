@@ -224,6 +224,9 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
                 raise Invalid("original plan requires a different original fingerprint")
         if "date" in data:
             day(data["date"])
+        questions = data.get("about_plan", [])
+        if not isinstance(questions, list) or not all(isinstance(item, str) for item in questions):
+            raise Invalid("invalid plan questions")
         times = data.get("step_timestamps", {})
         if not isinstance(times, dict) or not isinstance(data.get("must", []), list):
             raise Invalid("invalid step times or findings")
@@ -235,6 +238,9 @@ def record(kind: str, data: Any, page: str, spec: Mapping[str, Any]) -> None:
             fields(item, "place issue quote proof status before_count correct_before")
     elif kind == "source_check":
         fields(body, "page sentences checks")
+        sentences = data.get("sentences", {})
+        if not isinstance(sentences, dict) or not all(isinstance(v, str) for v in sentences.values()):
+            raise Invalid("invalid source sentences")
         if not isinstance(data.get("checks"), list):
             raise Invalid("missing source checks")
         for check in data["checks"]:
@@ -292,6 +298,9 @@ def combine(step: Mapping[str, Any], ev: dict[str, Any], checked: Mapping[str, A
     sid = step["id"]
     kind = step["proof"]["kind"]
     gate = checked["steps"].get(sid)
+    if kind == "owner_read" and gate == "proved" and checked["steps"].get("final_read") == "proved":
+        # The publisher compared the two comments at this exact head, including unlinked final readings.
+        ev["final_order_checked"] = True
     if gate == "proved" and kind == "github_verdict":
         ev.update(proved=True, has_record=True, unknown=False, reason=None, explanation="Confirmed at this revision.")
     elif gate in ("missing", "unknown"):
@@ -322,13 +331,14 @@ def complete(check: Mapping[str, Any]) -> bool:
                 and check["read"] == check["of"] and check.get("checker") not in check.get("wrote", ()))
 
 
-def unchanged_words(
-    root: Path, rel: str, commit: str, current: Path | None, *, timeout: float, max_depth: int,
-) -> bool:
-    """A later metadata edit need not invalidate an earlier dictionary check."""
-    if current is None or not re.fullmatch("[a-f0-9]{40}", commit):
-        return False
+def accepted_words(data: Any) -> set[str]:
+    if not isinstance(data, dict):
+        return set()
+    nested = data.get("words")
+    return set(nested if isinstance(nested, dict) else data)
 
+
+def same_words(prior: bytes, current: bytes, *, max_depth: int) -> bool:
     def text(raw: bytes) -> Any:
         data = decode(raw, max_depth=max_depth)
         if not isinstance(data, dict):
@@ -336,11 +346,21 @@ def unchanged_words(
         # No learner text is read from the references or publication switches.
         return {k: v for k, v in data.items() if k not in {"published", "updated", "evidenceRefs", "citation_note"}}
 
+    return bool(text(prior) == text(current))
+
+
+def unchanged_words(
+    root: Path, rel: str, commit: str, current: Path | bytes | None, *, timeout: float, max_depth: int,
+) -> bool:
+    """A later metadata edit need not invalidate an earlier dictionary check."""
+    if current is None or not re.fullmatch("[a-f0-9]{40}", commit):
+        return False
+
     try:
         prior = subprocess.check_output(
             ["git", "show", f"{commit}:{rel}"], cwd=root, env=sanitized_git_env(), timeout=timeout, stderr=subprocess.DEVNULL,
         )
-        return bool(text(prior) == text(current.read_bytes()))
+        return same_words(prior, current.read_bytes() if isinstance(current, Path) else current, max_depth=max_depth)
     except (OSError, Invalid, subprocess.SubprocessError):
         return False
 
