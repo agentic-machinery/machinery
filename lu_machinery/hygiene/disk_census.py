@@ -78,10 +78,8 @@ SUMMARY_SCHEMA = "disk-census.summary.v1"
 SETTINGS_ENV = "LU_DISK_CENSUS_SETTINGS"
 SETTINGS_NAME = "disk-census.json"
 SETTINGS_MAX_BYTES = 64 * 1024
-STATE_ROOT_PROM_MAX_BYTES = 256 * 1024
-DEFAULT_STATE_ROOT_MAX_AGE_S = 3600.0
-_STATE_ROOT_CLOCK_SKEW_S = 60.0
-_STATE_ROOT_MAX_BYTES = 2**63
+_STATE_ROOT_CLOCK_SKEW_S = 60.0  # not-a-parameter: integer-second scrape timestamp clock-skew guard
+_STATE_ROOT_MAX_BYTES = 2**63  # not-a-parameter: 64-bit integer bound for Prometheus byte gauges
 _STATE_ROOT_USED_METRIC = "lu_state_root_used_bytes"
 _STATE_ROOT_OK_METRIC = "lu_state_root_collect_ok"
 _STATE_ROOT_SCRAPED_METRIC = "lu_state_root_textfile_scraped_unixtime"
@@ -144,7 +142,7 @@ class Settings:
     time_budget_s: float
     filesystems: tuple[FilesystemSettings, ...]
     state_root_prom: str | None = None
-    state_root_max_age_s: float = DEFAULT_STATE_ROOT_MAX_AGE_S
+    state_root_max_age_s: float | None = None
 
 
 @dataclass
@@ -250,9 +248,10 @@ def parse_settings(raw: object) -> Settings:
     raw_sr_max_age = top.get("state_root_max_age_s")
     if raw_sr_max_age is not None and state_root_prom is None:
         raise SettingsError("state_root_max_age_s requires state_root_prom")
+    if state_root_prom is not None and raw_sr_max_age is None:
+        raise SettingsError("state_root_prom requires state_root_max_age_s")
     state_root_max_age_s = (
-        DEFAULT_STATE_ROOT_MAX_AGE_S if raw_sr_max_age is None
-        else _positive_number(raw_sr_max_age, "state_root_max_age_s")
+        None if raw_sr_max_age is None else _positive_number(raw_sr_max_age, "state_root_max_age_s")
     )
     budget = _positive_number(top.get("time_budget_s", DEFAULT_TIME_BUDGET_S), "time_budget_s")
     if not isinstance(top["filesystems"], list) or not top["filesystems"]:
@@ -409,10 +408,10 @@ def _load_state_root_usage(path_str: str, *, now: float, max_age_s: float) -> di
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid not in {os.geteuid(), 0} or info.st_mode & 0o022:
                 return None
-            data = stream.read(STATE_ROOT_PROM_MAX_BYTES + 1)
+            data = stream.read(SETTINGS_MAX_BYTES + 1)
     except OSError:
         return None
-    if len(data) > STATE_ROOT_PROM_MAX_BYTES:
+    if len(data) > SETTINGS_MAX_BYTES:
         return None
     try:
         text = data.decode("utf-8")
@@ -796,7 +795,7 @@ def run_census(
     deadline = clock() + settings.time_budget_s
     read_vfs = os.statvfs if statvfs is None else statvfs
     state_root_usage = (
-        None if settings.state_root_prom is None
+        None if settings.state_root_prom is None or settings.state_root_max_age_s is None
         else _load_state_root_usage(settings.state_root_prom, now=wall, max_age_s=settings.state_root_max_age_s)
     )
     return [

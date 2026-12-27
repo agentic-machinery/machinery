@@ -505,6 +505,7 @@ def test_state_root_does_not_bypass_symlink_or_mount_guards(tmp_path: Path, monk
         "server": "host-peer",
         "prom_out": str(tmp_path / "out.prom"),
         "state_root_prom": str(state_prom),
+        "state_root_max_age_s": 300,
         "filesystems": [{
             "name": "root",
             "path": str(fs),
@@ -542,6 +543,7 @@ def test_settings_refuse_invalid_state_root_mappings_and_allow_inner_state_root(
         "server": "host-peer",
         "prom_out": str(out_prom),
         "state_root_prom": str(state_prom),
+        "state_root_max_age_s": 300,
     }
 
     def fs_with(*categories: dict, extra: dict | None = None) -> dict:
@@ -568,6 +570,14 @@ def test_settings_refuse_invalid_state_root_mappings_and_allow_inner_state_root(
             "server": "host-peer",
             "prom_out": str(out_prom),
             "state_root_max_age_s": 60,
+            "filesystems": [{"name": "root", "path": str(tmp_path), "categories": []}],
+        },
+        # state_root_prom without state_root_max_age_s
+        {
+            "schema": disk_census.SETTINGS_SCHEMA,
+            "server": "host-peer",
+            "prom_out": str(out_prom),
+            "state_root_prom": str(state_prom),
             "filesystems": [{"name": "root", "path": str(tmp_path), "categories": []}],
         },
         # state_root_prom equals prom_out or is not .prom
