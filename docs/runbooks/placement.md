@@ -131,8 +131,12 @@ Running work is never stopped.
 `--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
 the task record under `admission.force_reason`, with `admission.forced` true when the start
 needed it (`placement.overridden` names the peer's load refusal). The load counts everything on
-the server, CI jobs included. It follows a start with a delay, so several starts within a minute
-can still lift it above the aim.
+the server, CI jobs included. When both main and an eligible peer have headroom (memory, PSI, disk
+below `disk_refuse_used_percent`, and load at or below the aim), automatic placement compares
+effective load (`load_per_cpu + recent_starts * 0.30` for starts launched in the last 60 seconds)
+with a 0.25 anti-flapping margin preferring the peer near equal load, so bursts spread evenly
+across both servers before the one-minute load average reacts while main-only repositories stay on
+main.
 
 The peer also reports the model IDs in its own model catalog, runtime overlay included and
 retired models left out, and the account labels bound to a directory it has. It sends labels only, never a

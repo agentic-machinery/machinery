@@ -594,6 +594,73 @@ def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world,
     assert (store.read("small")["server"], store.read("small")["placement"]["refused"]) == ("main", {PEER: "queue_order"})
 
 
+@pytest.mark.parametrize(
+    ("cause", "expected_reason"),
+    [
+        ("worker_memory_pool", "worker_memory_pool"),
+        ("class_reserve_pool", "worker_memory_pool"),
+        ("memory_pressure_unknown", "host_reading"),
+        ("queue_order", "queue_order"),
+    ],
+)
+def test_automatic_placement_moves_to_peer_when_main_is_unavailable(world, monkeypatch, cause, expected_reason):
+    """Defect class (#3584 R1, R2): main with a full worker memory pool (default or agent-class reserve),
+    unreadable memory PSI, or an earlier main-only queued ticket still beats a busier eligible peer and then
+    fails or cuts ahead on main."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    hello = world.hands.hello()
+    # Peer is busier than main's load (0.8 vs 0.1) so it would normally lose to main unless main is excluded.
+    monkeypatch.setattr(world.hands, "hello", lambda: {**hello, "load1": 6.4, "cpu_count": 8})
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=64 * 1024**3, load1=0.8, cpu_count=8, proc_available=True))
+    if cause == "worker_memory_pool":
+        monkeypatch.setattr(
+            dispatch_admission,
+            "probe_pool",
+            lambda reserve_gib: dispatch_admission.pool_headroom.PoolCheck(
+                reserve_bytes=int(reserve_gib * 1024**3),
+                memory=dispatch_admission.pool_headroom.SliceMemory(
+                    current=int(3.95 * 1024**3), file_cache=0, high=4 * 1024**3, max=4 * 1024**3,
+                ),
+            ),
+        )
+    elif cause == "class_reserve_pool":
+        # 2.6 GiB headroom fits the 2.5 GiB default reserve but overflows codex:read-only's 3.0 GiB class reserve.
+        monkeypatch.setenv("DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB", json.dumps({"codex:read-only": 3.0}))
+        monkeypatch.setattr(
+            dispatch_admission,
+            "probe_pool",
+            lambda reserve_gib: dispatch_admission.pool_headroom.PoolCheck(
+                reserve_bytes=int(reserve_gib * 1024**3),
+                memory=dispatch_admission.pool_headroom.SliceMemory(
+                    current=int(1.4 * 1024**3), file_cache=0, high=4 * 1024**3, max=4 * 1024**3,
+                ),
+            ),
+        )
+    elif cause == "memory_pressure_unknown":
+        monkeypatch.setattr(
+            dispatch_admission,
+            "probe_memory_pressure",
+            lambda: dispatch_admission.MemoryPressureSample(error="unreadable"),
+        )
+    else:
+        with monkeypatch.context() as blocked:
+            blocked.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+                mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+            world.hands.cannot_run = "placed_site_deps_invalid"
+            q_code, q_out = world.dispatch(task="waits-main", initialize_process=True)
+            assert q_code == 0 and "queued at position 1" in q_out.err, q_out.err
+        world.hands.cannot_run = None
+    code, output = world.dispatch("--prompt", "Route to peer.", task="placed-peer", initialize_process=True)
+    assert code == 0, output.err
+    rec = store.read("placed-peer")
+    assert rec["server"] == PEER
+    assert rec["placement"]["refused"]["main"] == expected_reason
+
+
 def test_a_waiting_start_does_not_hold_a_peer_that_refused_its_commit(world, monkeypatch):
     """Defect class (F19): a start waiting for main keeps others off an idle peer that cannot run it (#2996)."""
     world.enable(weight="normal")
@@ -2041,12 +2108,16 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
         code, output = world.dispatch("--server", PEER, "--no-queue")
         assert code == 2 and f"{PEER}: {refused}" in output.err
     world.hands.capabilities = {"load_per_cpu": 1.0}  # at the aim, not above it
+    # With main idle (0.0) and peer at 1.0, automatic placement chooses main; when main is also at 1.0, peer is chosen.
+    assert json.loads(world.dispatch("--dry-run")[1].out)["server"] == placement.MAIN
+    busy_main = dispatch_admission.HostProbe(mem_available_bytes=64 * 1024**3, load1=64.0, cpu_count=64, proc_available=True)
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: busy_main)
     assert json.loads(world.dispatch("--dry-run")[1].out)["server"] == PEER
     plan = json.loads(world.dispatch("--dry-run", "--force-admission", "not needed")[1].out)["placement"]
     assert (plan["server"], plan["overridden"]) == (PEER, None)
     assert (plan["load_per_cpu"], plan["max_load_per_cpu"]) == (1.0, 1.0)
     world.hands.capabilities = {"load_per_cpu": 3.0}
-    code, output = world.dispatch("--force-admission", "urgent repair", task="urgent")
+    code, output = world.dispatch("--server", PEER, "--force-admission", "urgent repair", task="urgent")
     assert code == 0, output.err
     record = store.read("urgent")
     assert (record["server"], record["admission"]["force_reason"]) == (PEER, "urgent repair")
