@@ -17,7 +17,7 @@ import time
 import unicodedata
 import zipfile
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -106,6 +106,14 @@ SLOW_INTERVAL_SECONDS = 300
 READ_SECONDS = 120  # not-a-parameter: leaves the last pull request and the ownership check 50 seconds
 # No GitHub request of an --apply run outlives this many seconds, so the run ends by itself and saves its state.
 RUN_SECONDS = 170  # not-a-parameter: the three minutes a run may take, less ten seconds for local work
+# In one round of all pull requests one enqueue may take the rest of a run; any other is stopped after SLOW_SECONDS. It is
+# tried again only at the start of a run, one per SLOW_ENQUEUE_SECONDS for all, so the others are still read (#3198).
+SLOW_SECONDS = 60  # not-a-parameter: an ordinary pull request needs 5, an enqueue with one or two pages up to 55
+SLOW_ENQUEUE_SECONDS = 900  # not-a-parameter: at most two of the ten runs in half an hour
+# The ci.result events take three requests each. They are written after the reading, up to this second of a run (#3198).
+CI_RESULT_SECONDS = 145  # not-a-parameter: leaves the ownership check 25 seconds
+CI_RESULT_KEEP_SECONDS = 7200  # not-a-parameter: one that cannot be written is given up after two hours
+CI_RESULT_DONE = {"written", "duplicate", "skipped", "pending", "unregistered"}
 PARTIAL_PASS = "merge queue keeper: time budget reached"
 # Timer jitter allowance so a throttled minute timer still runs on the fifth minute.
 INTERVAL_SLACK_SECONDS = 15
@@ -373,17 +381,32 @@ class GitHub:
         ):
             raise KeeperError("check-runs page incomplete")
         repo = self.repository.removeprefix("github.com/")
-        rows = bind_workflow_runs(data["check_runs"], head, repo, self._read_run)
+        located = {actions_run_id(row, repo) for row in data["check_runs"] if isinstance(row, dict)} - {None}
+        if not located <= self._run_reads.keys():
+            with contextlib.suppress(KeeperError):  # the binding below then reads each run by itself
+                self._read_head_runs(head)
+        # The rows are fresh. A run's head, suite and workflow never change, so one read of it binds them all pass.
+        rows = bind_workflow_runs(data["check_runs"], head, repo, self.run)
         if rows is None:
             raise KeeperError("check workflow provenance unknown")
         return rows
+
+    def _read_head_runs(self, head: str) -> None:
+        """Read the Actions runs of ``head`` in one request; ``run`` reads one the list does not have by itself."""
+        pages = self.json(Request("read-head-runs", repo=self.repository, sha=head, paginate=True, slurp=True))
+        if not isinstance(pages, list) or not all(
+            isinstance(page, dict) and isinstance(page.get("workflow_runs"), list) for page in pages
+        ):
+            raise KeeperError("workflow run page incomplete")
+        listed = [run for page in pages for run in page["workflow_runs"] if isinstance(run, dict)]
+        self._run_reads.update({run["id"]: run for run in listed if type(run.get("id")) is int})
 
     def _read_run(self, run_id: int) -> Any:
         self._run_reads[run_id] = self.json(Request("read-run", repo=self.repository, number=run_id))
         return self._run_reads[run_id]
 
     def run(self, run_id: int) -> Any:
-        """The Actions run as the latest ``checks`` binding read it, or a fresh read when no binding has."""
+        """The Actions run as this pass first read it."""
         return self._run_reads[run_id] if run_id in self._run_reads else self._read_run(run_id)
 
     def head_commit_message(self, sha: str) -> str:
@@ -1499,6 +1522,9 @@ def _load(path: Path) -> dict[str, Any]:
             for k, v in data.get("hold_alerts", {}).items()
         )
         or not isinstance(data.get("base_ci_alerts", {}), dict)
+        or not all(isinstance(data.get(name, {}), dict) for name in ("slow", "ci_results"))
+        or not all(isinstance(v, str) for name in ("slow", "ci_results") for v in (*data.get(name, {}).values(), data.get("slow_turn_at", "")))
+        or not all(re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{40}", item) for item in data.get("ci_results", {}))
         or not isinstance(data.get("report_heads", {}), dict)
         or not all(
             isinstance(k, str) and parse_ascii_positive_int(k) is not None and isinstance(v, str) and SHA.fullmatch(v)
@@ -3040,6 +3066,7 @@ def _repeat_kind(line: str) -> str:
         return "error"
     if (
         rest == "remains queued"
+        or rest.startswith("slow: ")
         or rest.startswith("held: ")
         or rest == "armed: requirement unmet"
         or rest == "deferred: direct-land-tick-limit"
@@ -3183,6 +3210,8 @@ def run(
     direct_merged_this_tick = 0
     base_ci_cache: dict[str, tuple[str, str | None, list[int]]] = {}
     ci_seen: dict[str, set[Any]] = {}  # ci.result keys already in the event log, read once per pass
+    # The heads whose ci.result is still to be written, with their check rows; None for one an earlier run left.
+    ci_results: dict[str, list[dict[str, Any]] | None] = dict.fromkeys(previous.get("ci_results", ()))
     observed = datetime.now(UTC).isoformat()
     open_numbers = {str(pr.get("number")) for pr in snap["prs"]}
     # Unknown membership or an incomplete row cannot erase a previously observed queue stay.
@@ -3377,7 +3406,23 @@ def run(
 
     resume_at: int | None = None  # the first pull request this pass had no time to read
     read = 0
-    for pr in _reading_order(snap["prs"], previous.get("resume_at")):
+    slow = {number: last for number, last in previous.get("slow", {}).items() if number in open_numbers}
+    turn = None  # the slow one whose enqueue this run tries first: the one that waited longest, after a whole round
+    now = datetime.fromisoformat(observed)
+    due, expired = ((now - timedelta(seconds=age)).isoformat() for age in (SLOW_ENQUEUE_SECONDS, CI_RESULT_KEEP_SECONDS))
+    if slow and apply and previous.get("round_done", True) is True and previous.get("slow_turn_at", "") <= due:
+        turn = min(slow, key=lambda number: slow[number])
+        del slow[turn]  # put back when it is still slow
+
+    def timed(rows: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        """Each row, and a line that names the pull request when it held the run for long."""
+        for row in rows:
+            began = clock()
+            yield row
+            if clock() - began >= SLOW_SECONDS:
+                lines.append(f"#{row.get('number')} slow: held the run for more than {SLOW_SECONDS} s")
+
+    for pr in timed(sorted(_reading_order(snap["prs"], previous.get("resume_at")), key=lambda row: str(row.get("number")) != turn)):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3451,7 +3496,7 @@ def run(
         except KeeperError:
             check_rows, checks = [], "CI-unknown"
         # Both modes observe this head's CI: the once-only telemetry write is no keeper decision.
-        _emit_ci_result(gh, number, head, check_rows, ci_seen)
+        ci_results[f"{number}:{head}"] = check_rows or ci_results.get(f"{number}:{head}", [])  # one left earlier stays
         if comment_safe and _recorded_approval_for_head(comments, head, verdict_login, low_tier=low_tier):
             approved_before = True
         if approved_before:
@@ -4296,6 +4341,8 @@ def run(
                             )
                         estimated_remaining -= 30
                         reason = "ready"
+            elif reason == "ready" and key in slow:
+                lines.append(f"#{number} slow: its enqueue waits for its turn at the start of a run")
             elif reason == "ready":
                 if mq_custody_error is not None:
                     lines.append(f"#{number} held: {mq_custody_error}")
@@ -4315,8 +4362,26 @@ def run(
                         "head": head, "mode": "queue", "status": "enqueuing", "updated_at": observed,
                     }
                     _save(state_path, previous)
-                jumped = gh.enqueue(number, head)
-                if not gh.membership(number):
+                began, taken = clock(), False
+                limit = RUN_SECONDS - (began - started) - 5  # leaves time to read the membership
+                if key == turn:
+                    previous["slow_turn_at"] = observed
+                elif previous.get("round_done", True) is not True:
+                    limit = min(limit, SLOW_SECONDS)
+                try:
+                    with time_limit(limit):
+                        jumped = gh.enqueue(number, head)
+                except KeeperError:
+                    if clock() - began < min(limit, SLOW_SECONDS) - 1:
+                        raise
+                    slow[key] = observed
+                    jumped, taken = False, gh.membership(number)  # GitHub may have taken it before the stop
+                    if not taken:
+                        raise
+                finally:
+                    if clock() - began >= SLOW_SECONDS:
+                        previous["round_done"] = False
+                if not (taken or gh.membership(number)):
                     after_enqueue = gh.current(number)
                     if _auto_merge_armed(after_enqueue):
                         lines.append(f"#{number} armed")
@@ -4410,7 +4475,10 @@ def run(
         previous["queued"] = queued_now
         previous["approved"] = approved_now
         previous["observed"] = observed
-        previous.pop("resume_at", None)
+        previous["slow"] = slow
+        began_at = previous.pop("resume_at", None)
+        if resume_at is None or (isinstance(began_at, int) and resume_at > began_at):
+            previous["round_done"] = True  # the pass came to the last pull request, and perhaps on from the first
         if resume_at is not None:
             previous["resume_at"] = resume_at
             lines.append(f"{PARTIAL_PASS}, read {read} pull requests; the next run starts at #{resume_at}")
@@ -4512,6 +4580,7 @@ def run(
                 "(rules core P4); a failure with no failing test node is infrastructure."
             ),
         )
+    late = previous["ci_results"] = {item: previous.get("ci_results", {}).get(item, observed) for item in ci_results}
     if apply:
         _save(state_path, previous)
     elif report_state_dirty:
@@ -4523,6 +4592,19 @@ def run(
             cto_outbox=report_outbox_delta,
             report_heads=report_heads_delta,
         )
+    for item, rows_read in ci_results.items():
+        if apply and clock() - started >= CI_RESULT_SECONDS:
+            break
+        since, (item_number, _, item_head) = late.pop(item), item.partition(":")
+        try:
+            result = _emit_ci_result(gh, int(item_number), item_head, gh.checks(item_head) if rows_read is None else rows_read, ci_seen)
+        except (GitHubRateLimited, KeeperError) as exc:
+            result = f"error: {exc}"
+        # An open pull request is read again in the next round; one that an earlier run left may be closed by now.
+        if rows_read is None and since > expired and not set(result.split("; ")) <= CI_RESULT_DONE:
+            late[item] = since  # behind the others, so it keeps none of them waiting
+    if apply and ci_results:
+        _save(state_path, previous)
     return lines, failed
 
 
@@ -4530,7 +4612,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nA PR that held a run for more than {SLOW_SECONDS} s is printed as slow. In one round of all PRs one\nenqueue may take longer; any other is stopped, and tried again only at the start of a run, one every {SLOW_ENQUEUE_SECONDS // 60} minutes.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
