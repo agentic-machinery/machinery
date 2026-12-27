@@ -66,7 +66,7 @@ delivery; it does not authorize another enqueue. Post-merge common closeout
 remains mandatory.
 A repair starts in a fresh managed worktree from the pushed branch.
 Local branch removal uses supported safe cleanup only after its tree is gone
-and publication is proven. Remote branches remain until `MERGED`.
+and publication is proven. For a PR being landed, keep its remote branch until `MERGED`.
 
 ## Safety contract
 
@@ -463,8 +463,8 @@ or unpushed work remains protected.
 
 `lu_machinery.hygiene.branch_sweep` stays a dry run unless `--apply` is passed. A
 merged pull-request head that matches the branch tip, and a tip that is already
-an ancestor of `origin/main`, are still the only ancestry proofs. Any other
-agent or scratch branch is deleted only when one more proof holds: every commit
+an ancestor of `origin/main`, are still the only ancestry proofs. For other
+agent or scratch branches, deletion without an archive requires another proof: every commit
 that is not on `origin/main` has the same `git patch-id --stable` as a commit
 on `origin/main` since the merge base, or the issue named by the branch (or, when
 the name does not name one, by its commit messages) is closed and the merged
@@ -486,6 +486,22 @@ attempt with `remote_deleted`, `local_deleted`, and any error. The first line
 records the branch, tip SHA, evidence kind, evidence detail, and UTC time. It
 does not by itself claim that the deletion succeeded. While GitHub still has
 the object, `git fetch origin <tip-sha>` recovers it.
+
+Count `archive-closed-pr` decisions in the dry run separately from `archive-salvage`.
+Both use the same setting, but only the latter uses the commit date. For a closed
+branch the latest same-repository PR must have closed unmerged
+more than `salvage_after_days` ago (default 14 in `branch_sweep.yaml`, extend only).
+Missing dates, forks, `rescue/*`, a different local tip or an ambiguous latest close
+keep the branch. Both the recorded head and `refs/pull/<number>/head` must match
+the live remote tip. The same guards and full offline bundle procedure below apply.
+The receipt includes `pr_number`. All checks run again before the exact leased
+remote deletion. A local branch stays.
+
+Without an exact merged head, a closed PR with a mismatched tip keeps the branch
+even when ancestry or patch equivalence would otherwise allow deletion. This
+also protects local-only branches. A task may hold a branch under an unrelated
+task ID, so a batch containing closed PR candidates checks every archived task.
+An unreadable record keeps the whole remote batch, including salvage branches.
 
 Refresh tracking refs and count `archive-salvage` decisions in `branch_sweep --json`.
 Remote `salvage/*` tips must exceed `branch_sweep.yaml`'s `salvage_after_days` by
@@ -518,7 +534,7 @@ A bundle leaves the local archive only through the age-out below.
 
 ### Archive purpose, readers and age-out (OO-RETENTION-1102, #12531)
 
-`batch_state/branch-archive/` holds local and remote salvage bundles. It is
+`batch_state/branch-archive/` holds local, salvage and closed PR bundles. It is
 not backed up (`docs/runbooks/data-backup.md`). Writers: `_write_verified_bundle` and
 `_write_archive_receipts` (`lu_machinery/hygiene/branch_sweep.py`) for bundles and
 `stale-local-receipts.jsonl`; `_append_receipt` for `evidence.jsonl`. Readers:

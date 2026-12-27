@@ -3,7 +3,7 @@
 Expired local report-only branches are archived from this same command: one thin
 bundle (history already on origin/main stays out), a receipt line that is re-read
 before use, then one compare-and-delete of those local refs. Expired remote
-salvage heads share a self-contained bundle and use individual exact leases.
+salvage and closed PR heads share a self-contained bundle and use individual exact leases.
 
 Bundles at least 30 days old can then be aged out with ``--age-out-bundles``: copied
 to ``<bulk root>/branch-archive/``, checked by sha256 and ``git bundle verify``, recorded
@@ -41,7 +41,7 @@ from lu_machinery.common.git_context import UnsafeBranchNameError, sanitized_git
 from lu_machinery.common.jsonl import jsonl_lines, physical_lines
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.config_layer import load_config
-from lu_machinery.hygiene.remote_branch_cleanup import KEEP_PATH
+from lu_machinery.hygiene.remote_branch_cleanup import KEEP_PATH, utc_timestamp
 from lu_machinery.orchestration import worktree_git as reaper
 from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 from lu_machinery.orchestration.task_family.git_safety import remote_protected_branches, run_gh
@@ -121,6 +121,7 @@ class Decision:
     local_deleted: bool = False
     evidence_kind: str | None = None
     evidence_detail: str | None = None
+    pr_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1104,7 +1105,7 @@ def _classify(
     if tip is None:
         return decision("report-only", "branch has no readable tip")
     if any(pr.state == "CLOSED" and pr.head_sha == tip for pr in prs):
-        return decision("report-only", "closed unmerged PR head matches branch tip")
+        return decision("report-only", "closed unmerged PR head matches branch tip", evidence_kind="closed-pr")
     if any(pr.state == "MERGED" and pr.head_sha == tip for pr in prs):
         return decision(
             "delete-merged",
@@ -1112,6 +1113,8 @@ def _classify(
             evidence_kind="merged-head",
             evidence_detail="merged PR head matches branch tip",
         )
+    if any(pr.state == "CLOSED" for pr in prs):
+        return decision("report-only", "closed PR head does not match branch tip")
     main = _git(repo, "rev-parse", "--verify", "refs/remotes/origin/main")
     if main.returncode:
         return decision("report-only", "origin/main is unavailable")
@@ -1183,7 +1186,9 @@ def _remote_holds(repo: Path) -> set[str]:
 
 def _remote_archive_blocks(repo: Path, names: set[str], protected: set[str]) -> tuple[set[str], set[str]]:
     blocked = protected | _remote_holds(repo)
-    for path, state in _task_records(repo, salvage={name.removeprefix("salvage/") for name in names}):
+    # A closed PR branch can be held by an archived task with an unrelated ID.
+    tasks = {name.removeprefix("salvage/") for name in names} if all(n.startswith("salvage/") for n in names) else set()
+    for path, state in _task_records(repo, salvage=tasks):
         status = state.get("status")
         held = state.get("worktree_retention_hold", False) is not False
         if held or not isinstance(status, str) or status not in RELEASED_TASK_STATUSES:
@@ -1197,17 +1202,70 @@ def _remote_archive_blocks(repo: Path, names: set[str], protected: set[str]) -> 
     return blocked, {tree.head for tree in trees if tree.detached and tree.head}
 
 
-def _sweep_salvage(
+def _closed_pr(repo: Path, branch: Branch, days: int) -> int | None:
+    """An incomplete branch history blocks only this branch, including during the final check."""
+    try:
+        return _read_closed_pr(repo, branch, days)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _read_closed_pr(repo: Path, branch: Branch, days: int) -> int | None:
+    """Require a unique latest close and the original repository and pull ref."""
+    slug = reaper._github_owner_repo(repo)
+    if not slug:
+        return None
+    query = (
+        f"query{{repository(owner:{json.dumps(slug[0])},name:{json.dumps(slug[1])}){{nameWithOwner "
+        f'ref(qualifiedName:{json.dumps("refs/heads/" + branch.name)}){{branchProtectionRule{{id}} target{{oid}}}} '
+        f"history:pullRequests(headRefName:{json.dumps(branch.name)},first:100){{totalCount pageInfo{{hasNextPage}} "
+        "nodes{number state closedAt headRefName headRefOid headRepository{nameWithOwner}}}}}"
+    )
+    result = run_gh(["api", "graphql", "-f", f"query={query}"], cwd=repo)
+    if result.returncode:
+        return None
+    data = github_client.parse_graphql_envelope(result.stdout)["data"]["repository"]
+    if data["ref"]["branchProtectionRule"] is not None or data["ref"]["target"]["oid"] != branch.remote_sha:
+        return None
+    page = data["history"]
+    rows = page["nodes"]
+    if (not isinstance(rows, list) or not rows or type(page["totalCount"]) is not int
+            or page["totalCount"] != len(rows) or page["pageInfo"]["hasNextPage"] is not False
+            or str(data["nameWithOwner"]).lower() != "/".join(slug).lower()):
+        return None
+    closes: dict[int, datetime] = {}
+    for row in rows:
+        number = row["number"]
+        if (type(number) is not int or number <= 0 or number in closes or row["state"] not in {"CLOSED", "MERGED"}
+                or row["headRefName"] != branch.name or row["headRepository"]["nameWithOwner"] != data["nameWithOwner"]
+                or not SHA_RE.fullmatch(row["headRefOid"])):
+            return None
+        closes[number] = utc_timestamp(row["closedAt"])
+    latest = max(closes.values())
+    last = [row for row in rows if closes[row["number"]] == latest]
+    if (len(last) != 1 or last[0]["state"] != "CLOSED" or last[0]["headRefOid"] != branch.remote_sha
+            or (datetime.now(UTC) - latest).total_seconds() <= days * 86400):
+        return None
+    latest_number: int = last[0]["number"]
+    ref = f"refs/pull/{latest_number}/head"
+    if _checked(repo, "ls-remote", "origin", ref).splitlines() != [f"{branch.remote_sha}\t{ref}"]:
+        return None
+    return latest_number
+
+
+def _sweep_remote(
     repo: Path, decisions: list[Decision], branches: list[Branch], apply: bool,
     protected: set[str], protected_lookup: Callable[[Path], set[str]],
 ) -> None:
-    candidates = {b.name: b for b in branches if b.name.startswith("salvage/") and b.remote_sha}
+    closed = {d.branch for d in decisions if d.evidence_kind == "closed-pr" and not _rescue(d.branch)}
+    candidates = {b.name: b for b in branches if b.remote_sha and (b.name in closed or b.name.startswith("salvage/"))}
     if not candidates:
         return
     indexes = {d.branch: i for i, d in enumerate(decisions)}
     selected: list[tuple[Decision, Branch]] = []
     try:
-        days = load_config("branch_sweep.yaml").data["salvage_after_days"]
+        settings = load_config("branch_sweep.yaml").data
+        days = settings["salvage_after_days"]
         blocked, detached = _remote_archive_blocks(repo, set(candidates), protected)
         for name, branch in candidates.items():
             index = indexes[name]
@@ -1215,6 +1273,15 @@ def _sweep_salvage(
             verdict = replace(decisions[index], age_days=_age(remote))
             if not _valid(name, repo) or name in blocked or branch.remote_sha in detached:
                 decisions[index] = _retain_archive(verdict, "remote archive guard")
+            elif name in closed:
+                number = _closed_pr(repo, branch, days)
+                if number is None or _origin_head(repo, name) != branch.remote_sha:
+                    decisions[index] = _retain_archive(verdict, "closed unmerged PR archive proof unavailable")
+                    continue
+                decisions[index] = replace(
+                    verdict, classification="archive-closed-pr", reason=f"expired closed PR #{number}", pr_number=number
+                )
+                selected.append((decisions[index], remote))
             elif branch.remote_date is None or datetime.now(UTC).timestamp() - branch.remote_date <= days * 86400:
                 decisions[index] = _retain_archive(verdict, "salvage age not proven")
             elif _origin_head(repo, name) != branch.remote_sha:
@@ -1233,17 +1300,25 @@ def _sweep_salvage(
             checksum = _bundle_sha256(bundle)
             _write_archive_receipts(repo, selected, bundle_path=bundle, relative=relative, remote=True)
             for verdict, remote in selected:
-                def veto(branch: Branch = remote) -> bool:
+                def veto(branch: Branch = remote, number: int | None = verdict.pr_number) -> bool:
                     held, tips = _remote_archive_blocks(repo, {branch.name}, protected_lookup(repo))
-                    return (branch.name in held or branch.remote_sha in tips or _bundle_sha256(bundle) != checksum
-                            or load_config("branch_sweep.yaml").data["salvage_after_days"] != days)
+                    if (branch.name in held or branch.remote_sha in tips or _bundle_sha256(bundle) != checksum
+                            or load_config("branch_sweep.yaml").data != settings):
+                        return True
+                    if number is not None:
+                        current = next((b for b in _refs(repo) if b.name == branch.name), None)
+                        if (current is None or current.local_symref or current.local_sha not in (None, branch.remote_sha)
+                                or current.remote_sha != branch.remote_sha
+                                or _closed_pr(repo, branch, days) != number):
+                            return True
+                    return False
 
                 decisions[indexes[remote.name]] = _apply(repo, remote, verdict, veto=veto)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         for name in candidates:
             index = indexes[name]
             if not decisions[index].remote_deleted:
-                decisions[index] = _retain_archive(decisions[index], f"remote archive refused: {exc}")
+                decisions[index] = _retain_archive(decisions[index], f"{decisions[index].reason}, remote archive refused: {exc}")
 
 
 def sweep(
@@ -1340,7 +1415,7 @@ def sweep(
                 classification_snapshot=archive_snapshot,
             )
         if not archive_only and protection_error is None:
-            _sweep_salvage(repo, decisions, branches, apply, set(protected), protected_lookup)
+            _sweep_remote(repo, decisions, branches, apply, set(protected), protected_lookup)
         decisions.extend(_review_bundle_decisions(repo))
         if apply and not archive_only:
             _checked(repo, "fetch", "--prune", "origin")
@@ -1748,7 +1823,7 @@ def _write_archive_receipts(
         offset = info.st_size
     _parse_archive_receipts(_read_from(path, 0) if offset else b"")
     payloads: list[dict[str, object]] = []
-    for _verdict, branch in confirmed:
+    for verdict, branch in confirmed:
         sha = branch.remote_sha if remote else branch.local_sha
         if sha is None:
             raise RuntimeError("archive receipt requires a SHA")
@@ -1767,6 +1842,8 @@ def _write_archive_receipts(
             "sha": sha,
             "sha256": checksum,
         }
+        if verdict.pr_number is not None:
+            payload["pr_number"] = verdict.pr_number
         payloads.append(payload)
         _append_ledger_line(repo, payload, relative=RECEIPT_PATH)
     body = _read_from(path, offset)
@@ -2493,7 +2570,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "List stale agent and scratch branches, including landed work proven by patch-id or a merged pull request.\n"
             "Use after dispatch cleanup. Dry run is the default; --apply deletes proved-safe branches and archives\n"
-            "expired local report-only branches and remote salvage/* (default age over 14 days). Bundles leave the local\n"
+            "expired local report-only branches and remote salvage/* or closed PR heads (over 14 days by default). Bundles leave the local\n"
             "archive only through --age-out-bundles, after a verified copy on the bulk mirror."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,

@@ -219,8 +219,7 @@ voids that enqueue gate and CI; re-establish that gate and CI on the new head (t
 with the task-prescribed interpreter and `-m lu_machinery.publish pr-merge --number <N> --match-head <head>
 --expect-queue <true|false>` after both gates, passing the `isMergeQueueEnabled` reading the gate was checked for
 (`full-send` steps 7 and 8; never `--auto` as a substitute for review). Do **not** pass `--delete-branch` while this repo uses a
-merge queue (head deletion mid-queue can close without landing); delete the remote branch
-only after `MERGED`. Dispatched agents still do NOT self-enable auto-merge or apply merge-automation labels.
+merge queue (head deletion mid-queue can close without landing). Delete a PR branch only after MERGED, except that the sweep may delete only the remote head of a same-repository PR last closed unmerged over 14 days ago after verifying a recovery bundle, recording its location and PR, rechecking all holds, protection, worktrees, tasks, open PR heads and bases and the exact GitHub pull ref, and leasing that exact tip (never `rescue/*`). Dispatched agents still do NOT self-enable auto-merge or apply merge-automation labels.
 `--auto` never bypasses blocking checks (#M-0.5 semantics unchanged).
 Only non-draft PRs with no unresolved BLOCKING finding may enqueue. Pending
 or cancelled required checks fail the gate; never use `--admin` to bypass CI.
@@ -332,7 +331,7 @@ delivery; it does not authorize another enqueue. Post-merge common closeout
 remains mandatory.
 A repair starts in a fresh managed worktree from the pushed branch.
 Local branch removal uses supported safe cleanup only after its tree is gone
-and publication is proven. Remote branches remain until `MERGED`.
+and publication is proven. For a PR being landed, keep its remote branch until `MERGED`.
 
 ### Post-merge cleanup — the single landing and cleanup recipe
 
@@ -349,8 +348,8 @@ PR and that its temporary residue and local and remote branches are gone before
 the next large dispatch. `merge_closeout` keeps the branch-gone proof and removes
 no worktree; a worktree still registered is a residual it reports. A non-zero
 exit or a residual blocks closeout: record its evidence and owner and resolve
-safely, never retry with `--force`. Remote branches may be deleted only after
-`MERGED`; queued is not merged.
+safely, never retry with `--force`. Only `MERGED` authorizes `merge_closeout`
+to delete the PR’s remote branch. A queued PR still needs its head.
 
 At settlement the dispatcher removes each task's own worktree, review trees
 included (read-only trees always; write trees when clean and published on the

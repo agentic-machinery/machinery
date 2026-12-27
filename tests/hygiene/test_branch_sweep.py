@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -13,7 +14,9 @@ import pytest
 from lu_machinery.hygiene import branch_sweep as sweep
 from lu_machinery.orchestration.worktree_git import PullRequestState
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.hygiene import test_branch_sweep_archive_expired as archive
 
+remote_guards = archive.remote_guards
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
@@ -581,3 +584,106 @@ def test_branch_sweep_and_remote_cleanup_refuse_non_ascii_slugs_and_digits():
     evidence = rbc.Evidence("main", "a" * 40, "b" * 40, frozenset(), frozenset(), frozenset())
     with pytest.raises(rbc.Unknown, match="invalid repository identity"):
         rbc.eligible(candidate, evidence, "learn-u\u212arainian/machinery", now)
+
+
+@pytest.fixture
+def closed_branch(repo, remote_guards, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(repo.parent))
+    name = "codex/expired"
+    tip = branch(repo, name, unique=True)
+    git(repo, "push", "origin", f"{tip}:refs/pull/42/head")
+    row = dict(number=42, state="CLOSED", headRefName=name, headRefOid=tip, closedAt=archive._when(15),
+               headRepository={"nameWithOwner": "owner/repo"})
+    # The guards query and the per-branch query use distinct aliases.
+    remote_guards["ref"] = {"branchProtectionRule": None, "target": {"oid": tip}}
+    remote_guards.update(nameWithOwner="owner/repo", history={
+        "nodes": [row, dict(row, number=43, closedAt=archive._when(21), headRefOid="0" * 40)],
+        "totalCount": 2, "pageInfo": {"hasNextPage": False},
+    })
+    return name, tip, {name: [PullRequestState(42, "CLOSED", tip)]}
+
+
+def test_closed_pr_uses_latest_close_and_settings_and_restores_exact_remote_offline(
+    repo, closed_branch, monkeypatch,
+):
+    name, tip, states = closed_branch
+    config = repo.parent / "settings"
+    config.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(config))
+    settings = config / "branch_sweep.yaml"
+    settings.write_text("salvage_after_days: 16\n")
+    assert archive.by_name(archive.run(repo, states=states))[name].classification == "report-only"
+    settings.unlink()
+    assert archive.by_name(archive.run(repo, states=states))[name].classification == "archive-closed-pr"
+    assert not archive.receipt_rows(repo) and archive.remote_sha(repo, name) == tip
+    result = archive.by_name(archive.run(repo, states=states, apply=True))[name]
+    assert result.remote_deleted and not result.local_deleted and archive.ref_sha(repo, name) == tip
+    assert not git(repo, "ls-remote", "--heads", "origin", name)
+    row, = archive.receipt_rows(repo)
+    assert (row["branch"], row["pr_number"], row["sha"]) == (name, 42, tip)
+    empty = repo.parent / "offline"
+    git(repo, "init", "--bare", str(empty))
+    git(empty, *shlex.split(str(row["restore"]))[1:])
+    assert archive.ref_sha(empty, name) == tip
+
+
+@pytest.mark.parametrize("change", [
+    "reopened", "fork", "undated", "recent", "unreadable", "local", "held", "lost-ref", "base", "different-tip",
+])
+def test_closed_pr_late_veto_prevents_deletion(repo, remote_guards, closed_branch, monkeypatch, change):
+    name, tip, states = closed_branch
+    original = sweep._write_archive_receipts
+
+    def intervene(*args, **kwargs):
+        original(*args, **kwargs)
+        row = remote_guards["history"]["nodes"][0]
+        if change == "reopened":
+            row["state"] = "OPEN"
+        elif change == "fork":
+            row["headRepository"]["nameWithOwner"] = "fork/repo"
+        elif change == "undated":
+            remote_guards["history"]["nodes"][1]["closedAt"] = None
+        elif change == "recent":
+            row["closedAt"] = archive._when(13)
+        elif change == "unreadable":
+            del remote_guards["history"]["nodes"]
+        elif change == "local":
+            archive.move_head(repo, name)
+        elif change == "held":
+            tasks = repo / "batch_state/tasks/archive"
+            tasks.mkdir(exist_ok=True)
+            task = dict(task_id="other", status="failed", worktree_retention_hold=True, worktree_branch=name)
+            (tasks / "other.json").write_text(json.dumps(task))
+        elif change == "lost-ref":
+            git(repo, "push", "origin", ":refs/pull/42/head")
+        elif change == "base":
+            remote_guards["pullRequests"]["nodes"].append(dict(headRefName="other", baseRefName=name))
+        else:
+            row["headRefOid"] = "1" * 40
+
+    monkeypatch.setattr(sweep, "_write_archive_receipts", intervene)
+    result = archive.by_name(archive.run(repo, states=states, apply=True))[name]
+    assert archive.receipt_rows(repo)[0]["pr_number"] == 42
+    assert not result.remote_deleted and archive.remote_sha(repo, name) == tip
+
+
+@pytest.mark.parametrize("race", [True, False], ids=["concurrent-push", "failed-bundle"])
+def test_closed_pr_lease_and_bundle_verification_prevent_loss(repo, closed_branch, monkeypatch, race):
+    name, tip, states = closed_branch
+    original = sweep._git
+    hits = []
+
+    def intervene(root, *args, **kwargs):
+        if race and args[0] == "push":
+            assert archive.receipt_rows(repo)[0]["sha"] == tip
+            hits.append(archive.move_head(repo, name))
+            archive.publish(repo, name)
+        elif not race and args[:2] == ("bundle", "verify"):
+            Path(args[2]).write_bytes(b"damaged")
+            hits.append(tip)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(sweep, "_git", intervene)
+    result = archive.by_name(archive.run(repo, states=states, apply=True))[name]
+    assert hits == [archive.remote_sha(repo, name)] and not result.remote_deleted
+    assert bool(archive.receipt_rows(repo)) == race
