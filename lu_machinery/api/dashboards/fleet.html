@@ -722,7 +722,7 @@ function ownerRowCells(row) {
     ? ` · Message ${relative(row.last_contact_at)}` : "";
   const next = row.next || (live ? "Not reported" : null);
   return [
-    td(`${titleHtml} ${issue} <span class="owner-state is-${escapeHtml(st)} ${stTone}">${escapeHtml(stLabel)}</span>${reportNote ? `<div class="owner-sub muted">${escapeHtml(reportNote + contact)}</div>` : ""}`),
+    td(`<span data-entry-id="owner:${escapeHtml(id || row.name || "")}">${titleHtml} ${issue}</span> <span class="owner-state is-${escapeHtml(st)} ${stTone}">${escapeHtml(stLabel)}</span>${reportNote ? `<div class="owner-sub muted">${escapeHtml(reportNote + contact)}</div>` : ""}`),
     td(`${who}${model}<div class="owner-times muted owner-sub">${times.map(escapeHtml).join("<br>")}</div>`),
     ownerWorkersCell(row), ownerLandedCell(row), text(next, row.next ? "" : "muted"), ownerNeedsCell(row),
   ];
