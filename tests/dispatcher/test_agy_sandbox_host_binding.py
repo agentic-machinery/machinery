@@ -1248,7 +1248,6 @@ signal.alarm(90)
 sys.path.insert(0, sys.argv[1])
 from lu_machinery import config_layer, host_context
 from lu_machinery.common import git_credentials
-from lu_machinery.dispatcher import write_boundary
 
 binding = Path(sys.argv[2])
 selector = Path(sys.argv[3])
@@ -1315,7 +1314,7 @@ def snapshot(phase):
         "dev_ino": [st.st_dev, st.st_ino],
         "uid_ok": st.st_uid == os.geteuid(),
         "rdonly": rdonly,
-        "agy_projected": write_boundary._agy_projected_host_binding(os.environ),
+        "agy_projected": host_context.agy_projected_host_binding(os.environ),
         "raw": raw,
         "state_root": str(ctx.state_root),
         "sel_machinery": sel_state.value_for("machinery"),
