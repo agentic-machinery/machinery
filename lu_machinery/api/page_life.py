@@ -23,7 +23,7 @@ import re
 import stat
 import subprocess
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -2358,7 +2358,9 @@ def _evaluate_github_verdict(
     verdicts_by_pr: Mapping[int, list[dict[str, Any]]],
     verdicts_by_page: Mapping[str, list[dict[str, Any]]],
     file_commits: Mapping[str, dict[str, Any]],
+    linked: tuple[int, str] | None = None,
 ) -> dict[str, Any]:
+    """With ``linked`` the page's own record names the approval of this step, and no other one is looked for."""
     # Finding 1: an owner step is done ONLY by a record of the owner's yes, never by an agent review verdict.
     if proof_cfg.get("actor") == "owner":
         rel = _expand_template(str(proof_cfg.get("path") or ""), kind=page_key.split("/", 1)[0], slug=page_key.split("/", 1)[1]) if proof_cfg.get("path") else None
@@ -2412,6 +2414,11 @@ def _evaluate_github_verdict(
                 matched.append(row)
 
     approved = [row for row in matched if row.get("verdict") == "APPROVED"]
+    if linked is not None:
+        # The linked comment repeats a recorded approval or is that record. Its event follows within seconds.
+        limit = _parse_utc_ts(linked[1])
+        approved = [row for row in approved if row.get("pr") == linked[0] and limit
+                    and (moment := _parse_utc_ts(row.get("ts"))) and moment <= limit + _EVENT_AFTER_COMMENT]
     approved.sort(key=lambda r: str(r.get("ts") or ""), reverse=True)
     if not approved:
         return {
@@ -2436,7 +2443,8 @@ def _evaluate_github_verdict(
                 "when": approved[0].get("ts"),
                 "verdicts": matched,
             }
-        page_approved = [row for row in approved if row.get("pr") in page_file_prs]
+        # A pull request can bring new proofs for the same text. The record binds the linked approval to that text.
+        page_approved = [row for row in approved if linked is not None or row.get("pr") in page_file_prs]
         if not page_approved:
             return {
                 "proved": False,
@@ -2477,7 +2485,7 @@ def _evaluate_github_verdict(
             }
         approved = profile_approved
 
-    best = approved[0]
+    best = approved[0] if linked is None else {**approved[0], "ts": linked[1]}
     who = [best["model"]] if isinstance(best.get("model"), str) and best["model"] else []
 
     # Finding 7: if the page file changed in a later PR/commit after this verdict, the verdict is outdated.
@@ -2522,6 +2530,7 @@ def _evaluate_github_verdict(
             "task_id": best.get("task_id"),
         },
         "verdicts": matched,
+        "linked": linked is not None,
     }
 
 
@@ -2992,21 +3001,20 @@ def _repeated_after_repair(
 _EVENT_AFTER_COMMENT = timedelta(seconds=30)  # not-a-parameter: the recorder writes both in one go, the comment first
 
 
-def _first_approval(ev: Mapping[str, Any], sid: str, teachers: Sequence[Mapping[str, Any]]) -> str | None:
-    """The time of the approval that the current reading record names for this step.
+def _linked_approval(sid: str, evaluations: Iterable[Mapping[str, Any]]) -> tuple[int, str] | None:
+    """The pull request and time of the approval that the current reading record names for this step.
 
     Review rounds do not say which text they approved, so the newest one can be a repeat for a new head.
     The record belongs to one text and links one comment for each step, as page_proof.review demands.
     """
-    for teacher in teachers:
-        links, times = teacher.get("verdict_links"), teacher.get("step_timestamps")
-        if not isinstance(links, dict) or not isinstance(times, dict) or teacher.get("page_fingerprint") is None:
+    for ev in evaluations:
+        links, times = ev.get("verdict_links"), ev.get("step_timestamps")
+        if not ev.get("proved") or not isinstance(links, dict) or not isinstance(times, dict) or ev.get("page_fingerprint") is None:
             continue
         link, when = links.get(sid), times.get(sid)
         match = re.fullmatch(r"https://github\.com/[^/\s]+/[^/\s]+/pull/(\d+)#\S+", link) if isinstance(link, str) else None
-        if (match and int(match[1]) == ev["proof"].get("pr") and list(links.values()).count(link) == 1
-                and _receipt_time(when) is not None):
-            return str(when)
+        if match and list(links.values()).count(link) == 1 and _receipt_time(when) is not None:
+            return int(match[1]), str(when)
     return None
 
 
@@ -3033,13 +3041,22 @@ def _bind_receipts(
     applicable = []
     results = []
     times: dict[str, datetime | None] = {}
-    publication = {n for s in steps if s["proof"]["kind"] == "live_check" for n in s["needs"]}
+    # The record of the edition is written after the publication. It says nothing about the text that was looked at.
+    editions = {s["id"]: s["needs"] for s in steps if str(s["proof"].get("path")).startswith("site/page-versions/")}
+    publication = {n for s in steps if s["proof"]["kind"] == "live_check" for n in s["needs"] if n not in editions}
     sound_digests = {ev["sound_digest"] for ev in evaluations if ev.get("sound_digest")}
     sounds = {
         s["id"] for s in steps if s["proof"]["kind"] == "a1_sound"
         or (s["proof"]["kind"] == "a1_receipt" and s["proof"].get("section") == "sound")
     }
     approval_needs: dict[str, list[str]] = {}
+    # These change no text: a repeated approval of the record's text, and repairs when the reading asked for none.
+    # So a reading of that text only has to follow what stands before them.
+    unchanged = {
+        s["id"] for s, ev in zip(steps, evaluations, strict=True)
+        if ev.get("linked") or (s["proof"].get("require_settled") is True and (ev.get("points_summary") or {}).get("repaired") == 0)
+    }
+    before: dict[str, list[str]] = {}
     for step, ev in zip(steps, evaluations, strict=True):
         sid = step["id"]
         pkind = step["proof"]["kind"]
@@ -3051,7 +3068,10 @@ def _bind_receipts(
                 skipped[sid] = step["needs"]
                 continue
         needs = [dep for name in step["needs"] for dep in skipped.get(name, [name])]
+        if pkind == "live_check":
+            needs = list(dict.fromkeys(dep for name in needs for dep in editions.get(name, [name])))
         applicable.append({**step, "needs": needs})
+        before[sid] = [dep for name in needs for dep in (before.get(name, []) if name in unchanged else [name])]
         results.append(ev)
         if not ev.get("proved"):
             continue
@@ -3065,17 +3085,6 @@ def _bind_receipts(
             ev.update(proved=False, outdated=True, reason="invalid_fingerprint",
                       explanation="The teacher reading has no valid fingerprint for this page.")
             continue
-        if pkind == "github_verdict":
-            first = _first_approval(ev, sid, teachers)
-            if first is not None:
-                # The linked comment repeats a recorded approval or is that record. Its event follows within seconds.
-                limit = _parse_utc_ts(first)
-                approvals = [(moment, str(row.get("model") or "")) for row in ev["verdicts"]
-                             if row.get("verdict") == "APPROVED" and row.get("pr") == ev["proof"]["pr"]
-                             and step["proof"].get("profile") in (None, row.get("review_profile"))
-                             and (moment := _parse_utc_ts(row.get("ts"))) and limit and moment <= limit + _EVENT_AFTER_COMMENT]
-                author = max(approvals)[1] if approvals else None
-                ev.update(when=first, who=[author] if author else [])
         # Only the current sound receipt can date a replacement recording.
         if pkind in {"owner_read", "live_check", "github_verdict"}:
             moment = _parse_utc_ts(ev.get("when"))
@@ -3109,7 +3118,7 @@ def _bind_receipts(
         if moment is not None and any(
             (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
             and not _repeated_after_repair(steps, sid, n, {**recorded, **times})
-            for n in [*needs, *(dep for name in needs for dep in approval_needs.get(name, ()))]
+            for n in [*(before[sid] if pkind == "teacher_read" else needs), *(dep for name in needs for dep in approval_needs.get(name, ()))]
         ):
             ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
                       explanation="The check did not follow its required earlier step.")
@@ -4520,6 +4529,7 @@ def collect_page_life_snapshot(
                         verdicts_by_pr={},
                         verdicts_by_page={page_key: page_verdicts},
                         file_commits=file_commits,
+                        linked=_linked_approval(step["id"], raw_evals),
                     )
                 else:
                     ev = {"proved": False, "unknown": True, "reason": f"unsupported_proof_kind:{_safe_text(pkind)}"}
