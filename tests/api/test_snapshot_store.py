@@ -1064,6 +1064,7 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
             "cto": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "cto", "name": "CTO"}},
             "epic:1": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "epic:1", "name": "Primary"}},
             "epic:2": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "epic:2", "name": "CanonicalTwo"}},
+            "area:routing": {"schema_version": "coordinator-detail.v1", "coordinator": {"id": "area:routing", "name": "Model, account and server routing"}},
         },
         "aliases": {"epic:10": "epic:1", "epic:2": "epic:1"},
     }
@@ -1089,6 +1090,11 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
         assert r1.status_code == 200 and r1.headers.get("X-Snapshot-Source") == "store"
         assert r_alias.status_code == 200 and r_alias.json() == r1.json()
         assert r_canon.status_code == 200 and r_canon.json()["coordinator"]["name"] == "CanonicalTwo"
+        r_area = trusted.get("/api/session-streams/v1/coordinators/area:routing")
+        assert r_area.status_code == 200 and r_area.headers.get("X-Snapshot-Source") == "store"
+        assert r_area.json()["coordinator"]["id"] == "area:routing"
+        assert trusted.get("/api/session-streams/v1/coordinators/area:Bad_Slug").status_code == 400
+        assert public.get("/api/session-streams/v1/coordinators/area:routing").status_code == 403
         assert trusted.get("/api/session-streams/v1/coordinators/epic:1", headers={"If-None-Match": r1.headers["ETag"]}).status_code == 304
         assert trusted.get("/api/session-streams/v1/coordinators/epic:9999").status_code == 404
         assert trusted.get("/api/session-streams/v1/coordinators/not-valid").status_code == 400

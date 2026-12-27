@@ -1048,7 +1048,7 @@ _PAGE_LIFE_DETAIL_PREFIX = "/api/state/page/v1/"
 # Served as the ``subscriptions`` section of the stored routing budget: only the collector's process holds the
 # readings that need a sign-in (Claude, AGY b), and the pages read that section.
 _SUBSCRIPTIONS_PATH = "/api/runtime/subscriptions"
-_COORDINATOR_ID_RE = re.compile(r"^(?:cto|epic:[1-9][0-9]*)$")
+_COORDINATOR_ID_RE = re.compile(r"^(?:cto|epic:[1-9][0-9]*|area:[a-z0-9][a-z0-9-]{0,63})$")
 
 
 def _row(key: str) -> dict[str, Any]:

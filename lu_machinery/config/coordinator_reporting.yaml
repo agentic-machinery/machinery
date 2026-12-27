@@ -5,9 +5,42 @@ streams:
   - epic: 11254
     name: Machinery
     milestone: Reliable CTO handoffs
+    answers_for: CTO handoffs, dispatch, Monitor and fleet tooling
+    silence_minutes: 180
   - epic: 7994
     name: A1 lessons
     milestone: Rebuild A1–C2 as 60-minute lessons
+    answers_for: A1 lesson builds, reviews and quality gates
+    silence_minutes: 180
+  - epic: 5703
+    name: Disk, Git and GitHub hygiene
+    milestone: Disk space, stale branches, worktrees and GitHub cleanup
+    answers_for: Disk space, Git branches, worktrees and GitHub cleanup
+    silence_minutes: 180
   - epic: 2836
-    name: Folk, history and biographies
+    name: Folk stories
     milestone: "Folk track: told as stories"
+    answers_for: Folk track stories and narrative rebuild
+    silence_minutes: 180
+    resting: true
+  - epic: 4431
+    name: History and lives
+    milestone: BIO track readiness and builds
+    answers_for: History and biography lesson readiness and builds
+    silence_minutes: 180
+    owner: none
+areas:
+  - id: routing
+    name: Model, account and server routing
+    answers_for: Model choice, account pools and server placement
+    repository: machinery
+    ticket: 3584
+    owner: cto
+    silence_minutes: 180
+  - id: regular-prompts
+    name: Regular prompts
+    answers_for: Scheduled prompts and standing checks
+    repository: machinery
+    ticket: 3729
+    owner: cto
+    silence_minutes: 180

@@ -11,7 +11,7 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -55,6 +55,15 @@ from .runtime_router import local_body_read_access_refusal, local_body_read_refu
 router = APIRouter(tags=["session-streams"])
 
 _REPORT_FIELDS = {"landed", "moving", "stuck", "need"}
+_FREE_TEXT_LABELS = (
+    ("landed", re.compile(r"^(?:landed|delivered|merged)\s*:\s*(.+)$", re.IGNORECASE)),
+    ("moving", re.compile(r"^(?:moving|working|status)\s*:\s*(.+)$", re.IGNORECASE)),
+    ("stuck", re.compile(r"^(?:stuck|blocker|blocked)\s*:\s*(.+)$", re.IGNORECASE)),
+    ("need", re.compile(r"^(?:needs?|question)\s*:\s*(.+)$", re.IGNORECASE)),
+    ("next", re.compile(r"^(?:next|successor)\s*:\s*(.+)$", re.IGNORECASE)),
+)
+_AREA_SLUG_RE, _AREA_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$"), re.compile(r"^area:[a-z0-9][a-z0-9-]{0,63}$")
+_CONFIGURED_OWNERS, _DEFAULT_SILENCE_MINUTES, _LEDGER_MAX_ENTRIES = frozenset({"cto", "none"}), 180, 20
 _TEXT_LINK_OR_PATH = re.compile(r"[/\\%@]|\b[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}\b")
 _CONTROL_ID = re.compile(r"\b(?:[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b", re.IGNORECASE)
 _ACTIVE_STATES = {"spawning", "running"}
@@ -94,23 +103,57 @@ def _coordinator_roster() -> dict[str, dict[str, Any]] | None:
 
 
 def _expected_coordinators(roster: dict[str, dict[str, Any]]) -> bool:
-    """Overlay the reporting policy without manufacturing streams from config."""
+    """Overlay the reporting policy and streamless areas from coordinator_reporting.yaml."""
     anchors = {stream: anchor for anchor, spec in roster.items() for stream in spec["stream_ids"]}
     try:
-        overrides = {}
-        for row in load_config_data("coordinator_reporting.yaml")["streams"]:
-            stream = f"epic:{row['epic']}"
-            anchor = anchors[stream]
-            name, milestone = _report_text(row["name"]), _report_text(row["milestone"])
-            if not name or not milestone or anchor in overrides:
+        policy = load_config_data("coordinator_reporting.yaml")
+        overrides, areas = {}, {}
+        for row in policy["streams"]:
+            stream, anchor = f"epic:{row['epic']}", anchors[f"epic:{row['epic']}"]
+            name, milestone, resting, cfg_owner = _report_text(row["name"]), _report_text(row["milestone"]), row.get("resting", False), row.get("owner")
+            answers_for, next_text = (_report_text(row["answers_for"]) if "answers_for" in row else milestone), (_report_text(row["next"]) if "next" in row else None)
+            if not (name and milestone and answers_for) or anchor in overrides or not isinstance(resting, bool) or ("next" in row and next_text is None) or (cfg_owner is not None and cfg_owner not in _CONFIGURED_OWNERS):
                 return False
-            overrides[anchor] = {"name": name, "milestone": milestone, "milestone_stream": stream,
-                                 "silence_minutes": row.get("silence_minutes", 60)}
+            overrides[anchor] = {"name": name, "milestone": milestone, "answers_for": answers_for, "milestone_stream": stream, "silence_minutes": row.get("silence_minutes", _DEFAULT_SILENCE_MINUTES), "resting": resting, **({"configured_owner": cfg_owner} if cfg_owner is not None else {}), **({"configured_next": next_text} if next_text else {})}
+        for row in policy.get("areas") or ():
+            slug, repo, ticket, owner, resting = row["id"], row["repository"], row["ticket"], row.get("owner", "none"), row.get("resting", False)
+            area_id = f"area:{slug}" if isinstance(slug, str) and _AREA_SLUG_RE.fullmatch(slug) else ""
+            name, answers_for, next_text = _report_text(row["name"]), _report_text(row["answers_for"]), (_report_text(row["next"]) if "next" in row else None)
+            if not (area_id and name and answers_for) or area_id in areas or area_id in roster or not (isinstance(repo, str) and repo) or type(ticket) is not int or ticket < 1 or owner not in _CONFIGURED_OWNERS or not isinstance(resting, bool) or ("next" in row and next_text is None):
+                return False
+            areas[area_id] = {"name": name, "milestone": answers_for, "answers_for": answers_for, "repository": repo, "ticket_number": ticket, "stream_ids": [], "streamless": True, "configured_owner": owner, "resting": resting, "silence_minutes": row.get("silence_minutes", _DEFAULT_SILENCE_MINUTES), **({"configured_next": next_text} if next_text else {})}
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
         return False
     for anchor, override in overrides.items():
         roster[anchor] = {**roster[anchor], **override}
+    roster.update(areas)
     return True
+
+
+def _parse_report_payload(raw: bytes) -> dict[str, str] | None:
+    if raw.lstrip().startswith(b"{"):
+        try:
+            report = json_depth.loads(raw, max_depth=2, object_pairs_hook=_unique_report_keys)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(report, dict) or set(report) != _REPORT_FIELDS | {"schema"} or report["schema"] != "coordinator-report.v1":
+            return None
+        fields = {key: _report_text(report[key]) for key in _REPORT_FIELDS}
+        return {k: v for k, v in fields.items() if v is not None} if all(v is not None for v in fields.values()) else None
+    try:
+        body = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    parsed, matched = {"landed": "", "moving": "", "stuck": "", "need": ""}, False
+    for line in (raw_line.strip().lstrip("-* ").strip() for raw_line in body.splitlines()):
+        for key, pattern in _FREE_TEXT_LABELS:
+            if (m := pattern.match(line)) is not None:
+                if (cleaned := _report_text(m.group(1))) is None:
+                    return None
+                if cleaned and not parsed.get(key):
+                    parsed[key], matched = cleaned, True
+                break
+    return parsed if matched else None
 
 
 def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tuple[str | None, dict[str, str] | None]:
@@ -128,7 +171,7 @@ def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tu
                 """SELECT m.body_artifact_id, m.created_at FROM comms_messages m
                    JOIN authority_deliveries d ON d.message_id = m.message_id
                    JOIN artifacts a ON a.artifact_id = m.body_artifact_id
-                   WHERE m.sender = ? AND m.kind = 'status' AND d.recipient = 'claude-cto'
+                   WHERE m.sender = ? AND m.kind IN ('status', 'report', 'question') AND d.recipient = 'claude-cto'
                      AND d.state IN (SELECT value FROM json_each(?))
                      AND d.created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-1 second')
                      AND a.bytes <= 4096 AND julianday(m.created_at) BETWEEN julianday(?) AND julianday(?)
@@ -138,25 +181,25 @@ def _last_report(ctx: MonitorContext, turn: dict[str, Any], now: datetime) -> tu
             ).fetchall()
         if not candidates:
             return None, None
+        latest_at, merged = None, None
         with ArtifactStore.open_readonly(_plane_root(ctx)) as artifacts:
             for candidate in candidates:
                 at = panel_values.parse_iso_datetime(candidate["created_at"])
                 if at is None or not started <= at <= min(now, finished or now):
                     continue
-                raw = artifacts.read_bytes(candidate["body_artifact_id"])
-                try:
-                    report = json_depth.loads(raw, max_depth=2, object_pairs_hook=_unique_report_keys)
-                except (ValueError, RecursionError):
+                if (parsed := _parse_report_payload(artifacts.read_bytes(candidate["body_artifact_id"]))) is None:
                     continue
-                if (not isinstance(report, dict) or set(report) != _REPORT_FIELDS | {"schema"}
-                        or report["schema"] != "coordinator-report.v1"):
-                    continue
-                fields = {key: _report_text(report[key]) for key in _REPORT_FIELDS}
-                if all(value is not None for value in fields.values()):
-                    return panel_values.isoformat_z(at), {key: value for key, value in fields.items() if value is not None}
+                if merged is None:
+                    latest_at, merged = panel_values.isoformat_z(at), dict(parsed)
+                else:
+                    for key, value in parsed.items():
+                        if value and not merged.get(key):
+                            merged[key] = value
+                if all(merged.get(k) for k in ("landed", "moving", "need")):
+                    break
+        return latest_at, merged
     except (OSError, ValueError, RuntimeError, sqlite3.Error, ArtifactStoreError):
         return "unknown", None
-    return None, None
 
 
 def _unique_report_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -403,7 +446,121 @@ def _pr_delivery_merged_at(task: Mapping[str, Any], pr_key: tuple[str, int]) -> 
     return panel_values.parse_iso_datetime(task.get("delivery_merged_at")) if primary == pr_key else None
 
 
-def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, str], dict[str, str]]:
+def _task_matches_ticket(task: Mapping[str, Any], repo_key: str | None, public_repo: str | None, ticket_num: int) -> bool:
+    raw = task.get("ticket")
+    ref = telemetry_emit.ticket_reference(raw) or (raw.strip() if isinstance(raw, str) else None)
+    targets = {f"{r.lower()}#{ticket_num}" for r in (public_repo, repo_key) if r}
+    return bool(ref and ref != "none" and ref.lower() in targets)
+
+
+def _read_full_turn(ctx: MonitorContext, turn: Mapping[str, Any]) -> Mapping[str, Any]:
+    tid, nonce = turn.get("task_id"), turn.get("run_nonce")
+    if isinstance(tid, str) and isinstance(nonce, str):
+        try:
+            if isinstance(loaded := task_store.read(tid, nonce, missing_ok=True, tasks_root=ctx.roots.resolved_tasks_dir), Mapping) and loaded.get("task_id") == tid and loaded.get("run_nonce") == nonce:
+                return loaded
+        except (OSError, ValueError):
+            pass
+    return turn
+
+
+def _turn_meta(ctx: MonitorContext, turn: Mapping[str, Any], lease: Mapping[str, Any], *, state: str, live: bool, report: Mapping[str, str] | None, spec: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
+    full = _read_full_turn(ctx, turn)
+    since_at, until_at = panel_values.timestamp(full.get("started_at")), None
+    if state in {"running", "waiting"}:
+        ht, sd = full.get("hard_timeout"), panel_values.parse_iso_datetime(full.get("started_at"))
+        until_at = panel_values.isoformat_z(sd + timedelta(seconds=float(ht))) if isinstance(ht, (int, float)) and not isinstance(ht, bool) and ht > 0 and sd is not None else (panel_values.timestamp(lease.get("expires_at")) if live else None)
+    rec = full.get("orchestrator_handoff_receipt")
+    rec_next = next((v for k in ("successor", "next", "summary") if (v := _report_text(rec.get(k)))), None) if isinstance(rec, Mapping) else None
+    return since_at, until_at, (rec_next or (report.get("next") if report else None) or spec.get("configured_next") or None)
+
+
+def _pr_links_from_tasks(records: Sequence[Mapping[str, Any]], slugs: set[str]) -> list[dict[str, str]]:
+    seen = {pr_key: {"name": f"PR #{pr_key[1]}", "url": f"https://github.com/{sl}/pull/{pr_key[1]}"} for rec in records if _public_check(rec, slugs)[0] for pr_key, sl in _delivery_pr_keys(rec) if pr_key[0] in slugs}
+    return list(seen.values())
+
+
+def _build_ledger(
+    ctx: MonitorContext, spec: Mapping[str, Any], *, turns: list[dict[str, Any]], current_turn: dict[str, Any] | None,
+    current_report: tuple[str | None, dict[str, str] | None], deliveries_by_turn: Mapping[tuple[str, str], list[dict[str, Any]]],
+    area_tasks: list[dict[str, Any]], waits: list[dict[str, Any]], waits_avail: bool,
+    hist_avail: bool, hist_complete: bool, slugs: set[str], now: datetime,
+) -> dict[str, Any]:
+    epoch_min = datetime.min.replace(tzinfo=UTC)
+    entries: list[dict[str, Any]] = []
+    reports_state, leases_state = "not_applicable", "not_applicable"
+    if spec.get("streamless"):
+        for rec in sorted(area_tasks, key=lambda r: panel_values.parse_iso_datetime(r.get("started_at")) or epoch_min, reverse=True)[:_LEDGER_MAX_ENTRIES]:
+            entries.append({"owner": panel_values.choice(rec.get("agent"), panel_values.AGENTS) or ("CTO" if spec.get("configured_owner") == "cto" else None), "model": panel_values.model(rec.get("resolved_model") or rec.get("observed_model") or rec.get("model")), "state": rec.get("status"), "started_at": panel_values.timestamp(rec.get("started_at")), "ended_at": panel_values.timestamp(rec.get("finished_at")), "handover": None, "landed": _pr_links_from_tasks([rec], slugs), "landed_summary": None, "open_points": [], "source": "task_record"})
+    else:
+        dedup = {(t["task_id"], t["run_nonce"]): t for t in (*turns, *([current_turn] if current_turn else ())) if isinstance(t.get("task_id"), str) and isinstance(t.get("run_nonce"), str)}
+        ordered = sorted(dedup.values(), key=lambda r: panel_values.parse_iso_datetime(r.get("started_at")) or epoch_min, reverse=True)[:_LEDGER_MAX_ENTRIES]
+        cur_key, saw_rep_ok, saw_rep_err = ((current_turn["task_id"], current_turn["run_nonce"]) if current_turn else None), False, False
+        for idx, t in enumerate(ordered):
+            tkey, full = (t["task_id"], t["run_nonce"]), _read_full_turn(ctx, t)
+            rep_at, rep = current_report if tkey == cur_key else _last_report(ctx, t, now)
+            saw_rep_err, saw_rep_ok, receipt = saw_rep_err or rep_at == "unknown", saw_rep_ok or rep_at != "unknown", full.get("orchestrator_handoff_receipt")
+            handover = (_report_text(receipt.get("summary")) or ("Handoff recorded" if receipt.get("outcome") == "handoff" else _report_text(receipt.get("outcome")))) if isinstance(receipt, Mapping) else ("Followed by next turn" if idx > 0 else None)
+            entries.append({"owner": panel_values.choice(t.get("agent"), panel_values.AGENTS), "model": panel_values.model(t.get("resolved_model") or t.get("observed_model") or t.get("model")), "state": t.get("status"), "started_at": panel_values.timestamp(t.get("started_at")), "ended_at": panel_values.timestamp(t.get("finished_at")) if isinstance(st := t.get("status"), str) and st in RELEASED_TASK_STATUSES else None, "handover": handover, "landed": _pr_links_from_tasks(deliveries_by_turn.get(tkey, ()), slugs), "landed_summary": (rep or {}).get("landed") or None, "open_points": [p for p in ((rep or {}).get("need"), (rep or {}).get("stuck")) if p], "source": "task_record"})
+        reports_state = "unavailable" if saw_rep_err and not saw_rep_ok else "ok" if saw_rep_ok else "none"
+        try:
+            dump = getattr(_store(ctx), "dump_stream", None)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            dump = None
+        if callable(dump):
+            saw_ok, saw_err = False, False
+            sess_entries: list[dict[str, Any]] = []
+            for sid in (s for s in spec.get("stream_ids") or () if isinstance(s, str) and s.startswith("epic:")):
+                try:
+                    dumped, saw_ok = dump(sid), True
+                    ev_by_sess: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+                    for ev in dumped.get("session_events") or ():
+                        if isinstance(ev, Mapping) and isinstance(ev_sid := ev.get("session_id"), str):
+                            ev_by_sess[ev_sid].append(ev)
+                    for s in (r for r in dumped.get("sessions") or () if isinstance(r, Mapping) and isinstance(r.get("session_id"), str)):
+                        evs = ev_by_sess.get(s["session_id"], ())
+                        if not any(e.get("harness") == TURN_HOLDER_HARNESS for e in evs):
+                            sess_entries.append({"owner": panel_values.choice(next((e.get("agent") for e in evs if e.get("agent")), None), panel_values.AGENTS), "model": None, "state": s.get("state"), "started_at": panel_values.timestamp(s.get("opened_at")), "ended_at": panel_values.timestamp(s.get("closed_at")), "handover": next((r for e in reversed(evs) if e.get("to_state") in ("closed", "rolling") and (r := _report_text(e.get("reason")))), None), "landed": [], "landed_summary": None, "open_points": [], "source": "lease"})
+                except NotFoundError:
+                    saw_ok = True
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    saw_err = True
+            leases_state = "unavailable" if saw_err and not saw_ok else "ok" if sess_entries else "none" if saw_ok else "unavailable"
+            entries = sorted([*entries, *sess_entries[:_LEDGER_MAX_ENTRIES]], key=lambda e: panel_values.parse_iso_datetime(e.get("started_at")) or epoch_min, reverse=True)[:_LEDGER_MAX_ENTRIES]
+        else:
+            leases_state = "unavailable"
+    return {"entries": entries, "open_points": [{"summary": w["summary"], "since": w.get("since"), "source": "tracker"} for w in waits if w.get("source") == "owner_wait" and w.get("summary")], "sources": {"leases": leases_state, "task_records": "ok" if hist_avail and hist_complete else "partial" if hist_avail else "unavailable", "reports": reports_state, "tracker": "ok" if waits_avail else "unavailable"}}
+
+
+def _worker_rows_for(items: list[tuple[dict[str, Any], int]], slugs: set[str], now: datetime) -> list[dict[str, Any]]:
+    return [
+        {"agent": panel_values.choice(w.get("agent"), panel_values.AGENTS), "state": w.get("status"), "liveness": panel_values.choice(w.get("liveness"), {"alive", "dead", "unknown"}, "unknown"), "job": f"{role} ({tkt})" if tkt else role, "model": panel_values.model(w.get("resolved_model") or w.get("observed_model") or w.get("model")), "ticket": tkt, "role": role, "depth": depth, "running_s": round((now - sd).total_seconds(), 1) if (sd := panel_values.parse_iso_datetime(w.get("started_at"))) and sd <= now else None}
+        for w, depth in items for tkt in (_public_check(w, slugs)[1],)
+        for role in ("reviewer" if review_typed(dict(w)) else panel_values.choice(w.get("research_role"), _WORKER_ROLES) or ("worker" if isinstance(w.get("mode"), str) and w.get("mode") in WRITE_CAPABLE_MODES else "read_only" if w.get("mode") == "read-only" else "unknown"),)
+    ]
+
+
+def _results_24h_for(deliveries: list[tuple[dict[str, Any], datetime | None]], settled: list[dict[str, Any]], *, slugs: set[str], cutoff_24h: datetime, now: datetime, hist_complete: bool) -> dict[str, Any]:
+    fin_cnt, fail_cnt = 0, 0
+    merged_map: dict[tuple[str, int], dict[str, Any] | None] = {}
+    unv_prs: set[tuple[str, int]] = set()
+    for rec, fin in deliveries:
+        pub_rec = _public_check(rec, slugs)[0]
+        for pr_key, sl_full in _delivery_pr_keys(rec):
+            if pr_key not in merged_map:
+                m_dt = _pr_delivery_merged_at(rec, pr_key)
+                if (m_dt is None and (fin is None or fin >= cutoff_24h)) or (m_dt is not None and m_dt > now):
+                    unv_prs.add(pr_key)
+                elif m_dt is not None and cutoff_24h <= m_dt <= now:
+                    merged_map[pr_key] = {"name": f"PR #{pr_key[1]}", "url": f"https://github.com/{sl_full}/pull/{pr_key[1]}", "merged_at": panel_values.isoformat_z(m_dt)} if (pub_rec and pr_key[0] in slugs) else None
+    for rec in settled:
+        if isinstance(st := rec.get("status"), str) and st in ("done", *_FAILED_JOB_STATUSES):
+            fin_cnt, fail_cnt = fin_cnt + (st == "done"), fail_cnt + (st != "done")
+    res_comp = hist_complete and not unv_prs
+    return {"status": "ok" if res_comp else "partial", "complete": res_comp, "finished_jobs": fin_cnt, "failed_jobs": fail_cnt, "merged_prs_count": len(merged_map), "merged_prs": [v for v in merged_map.values() if v], "unverifiable_merged_prs": len(unv_prs)}
+
+
+def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, str], dict[str, str]]:
     now, epoch_min = datetime.now(UTC), datetime.min.replace(tzinfo=UTC)
     cutoff_24h = now - timedelta(hours=24)
     roster = _coordinator_roster()
@@ -431,6 +588,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
     slugs, owner_waits, ambig_live, ambig_24h = {s.lower() for s in repos.values()}, (stored_owner_waits(ctx) if owner_view else None), 0, 0
     malformed_turns = sum(1 for r in (history_records or ()) if not isinstance(r.get("status"), str) or not r.get("status")) if owner_view else 0
     turns_by_stream, live_by_stream, settled_by_stream, delivery_by_stream, open_prs_by_stream = (defaultdict(list) for _ in range(5))
+    deliveries_by_turn: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     pr_join_complete = True
     if owner_view:
         for rec in (tasks or {}).values():
@@ -453,8 +611,12 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                     ambig_24h += kind == "unknown"
                     if o_stream:
                         settled_by_stream[o_stream].append(rec)
-                if st == "done" and (mode := rec.get("mode")) != "read-only" and not review_typed(dict(rec)) and ((isinstance(mode, str) and mode in WRITE_CAPABLE_MODES) or bool(rec.get("delivery_pr") or rec.get("delivery_prs"))) and isinstance(msha := rec.get("delivery_merge_sha"), str) and _SHA40.fullmatch(msha) and _delivery_pr_keys(rec) and (rec.get("delivery_merged_at") is not None or isinstance(rec.get("delivery_pr_merged_at"), Mapping) or fin is None or fin >= cutoff_24h) and (o_stream := _resolve_owner(rec, by_identity, ctx=ctx)[1]):
-                    delivery_by_stream[o_stream].append((rec, fin))
+                if st == "done" and (mode := rec.get("mode")) != "read-only" and not review_typed(dict(rec)) and ((isinstance(mode, str) and mode in WRITE_CAPABLE_MODES) or bool(rec.get("delivery_pr") or rec.get("delivery_prs"))) and isinstance(msha := rec.get("delivery_merge_sha"), str) and _SHA40.fullmatch(msha) and _delivery_pr_keys(rec) and (rec.get("delivery_merged_at") is not None or isinstance(rec.get("delivery_pr_merged_at"), Mapping) or fin is None or fin >= cutoff_24h):
+                    _, o_stream, o_turn_key, _ = _resolve_owner(rec, by_identity, ctx=ctx)
+                    if o_stream:
+                        delivery_by_stream[o_stream].append((rec, fin))
+                    if o_turn_key:
+                        deliveries_by_turn[o_turn_key].append(rec)
         for pr_task, pr_link in open_prs:
             dk, hb = pr_link.get("_dedupe"), pr_link.get("head_branch")
             if dk is not None and (pr_task.get("mode") == "read-only" or review_typed(dict(pr_task))):
@@ -469,12 +631,51 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                 pr_join_complete = False
 
     rows = []
-    details, raw_aliases = {}, []
+    details: dict[str, dict[str, Any]] = {}
+    raw_aliases = []
     attr_summary = {"complete": tasks is not None and not act_inc and history_records is not None and history_complete and not (act_unr or history_unreadable or malformed_turns or ambig_live or ambig_24h), "unreadable_tasks": act_unr + history_unreadable + malformed_turns, "ambiguous_live_tasks": ambig_live, "ambiguous_24h_tasks": ambig_24h}
     unknown_res = {"status": "unknown", "complete": False, **dict.fromkeys(("finished_jobs", "failed_jobs", "merged_prs_count", "merged_prs", "unverifiable_merged_prs"))}
     waits_avail = isinstance(owner_waits, Mapping) and owner_waits.get("availability") == "available"
+    cto_row: dict[str, Any] | None = None
+    cto_public_state = "unknown"
     for anchor, spec in [(None, cto_spec), *streams.items()]:
         cto = anchor is None
+        is_resting_cfg = bool(spec.get("resting"))
+        if spec.get("streamless") and isinstance(anchor, str):
+            cfg_owner, repository, ticket_num = spec.get("configured_owner", "none"), spec.get("repository"), spec["ticket_number"]
+            state = cto_public_state if cfg_owner == "cto" else ("missing" if leases is not None else "unknown")
+            if not owner_view:
+                if policy_available and (p_st := "live" if state in {"running", "waiting"} else "resting" if state in {"finished", "missing"} else None):
+                    rows.append({"name": spec["name"], "state": p_st})
+                continue
+            public_repo = repos.get(repository) if isinstance(repository, str) else None
+            area_live = [(r, 1) for r in (tasks or {}).values() if r.get("liveness") != "dead" and "orchestrator" not in r and _task_matches_ticket(r, repository, public_repo, ticket_num)]
+            area_hist = [r for r in by_identity.values() if "orchestrator" not in r and _task_matches_ticket(r, repository, public_repo, ticket_num)]
+            area_prs = [lnk for t, lnk in open_prs if _task_matches_ticket(t, repository, public_repo, ticket_num) and t.get("mode") != "read-only" and not review_typed(dict(t))]
+            area_settled = [r for r in area_hist if isinstance(st := r.get("status"), str) and st in RELEASED_TASK_STATUSES and st != "dry_run" and (fin := panel_values.parse_iso_datetime(r.get("finished_at"))) is not None and cutoff_24h <= fin <= now]
+            area_deliveries = [(r, panel_values.parse_iso_datetime(r.get("finished_at"))) for r in area_hist if r.get("status") == "done" and r.get("mode") != "read-only" and not review_typed(dict(r)) and isinstance(ms := r.get("delivery_merge_sha"), str) and _SHA40.fullmatch(ms) and _delivery_pr_keys(r)]
+            lost = cfg_owner == "cto" and state == "missing" and not is_resting_cfg
+            roster_state = "unreadable" if leases is None or tasks is None or state == "unknown" else "assigned" if state in {"running", "waiting"} else "resting" if is_resting_cfg else "unowned"
+            owner_state = "unknown" if roster_state == "unreadable" else "works" if state == "running" else "waits" if state == "waiting" else "ended_without_successor" if lost else "resting" if is_resting_cfg else "unowned"
+            worker_rows = _worker_rows_for(area_live, slugs, now)
+            pr_links = list({i.get("_dedupe") or i.get("url"): {"name": i["name"], "url": i["url"]} for i in area_prs}.values())
+            pr_complete, hist_avail = pr_read_complete and pr_join_complete, history_records is not None
+            hist_complete = hist_avail and history_complete and not (history_unreadable or malformed_turns or ambig_24h)
+            results_24h = _results_24h_for(area_deliveries, area_settled, slugs=slugs, cutoff_24h=cutoff_24h, now=now, hist_complete=hist_complete) if hist_avail else dict(unknown_res)
+            waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in ((owner_waits.get("items") or ()) if waits_avail and isinstance(owner_waits, Mapping) else ()) if isinstance(i, Mapping) and isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") == ticket_num for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())]
+            m_url, goal_tkt = (f"https://github.com/{public_repo}/issues/{ticket_num}" if public_repo else None), (f"{public_repo}#{ticket_num}" if public_repo else None)
+            cto_src = cto_row if cfg_owner == "cto" and cto_row else {}
+            rows.append(row := {
+                "name": spec["name"], "answers_for": spec["answers_for"], "coordinator": cto_src.get("coordinator"), "owner_label": "CTO" if cfg_owner == "cto" else None, "owner_kind": "cto" if cfg_owner == "cto" else "none", "model": cto_src.get("model"),
+                "state": state, "owner_state": owner_state, "resting": owner_state == "resting", "since_at": cto_src.get("since_at"), "until_at": cto_src.get("until_at"), "ended_at": None, "next": spec.get("configured_next"),
+                "attention": lost, "milestone": {"name": spec["milestone"], "url": m_url}, "task": None, "blocker": None, "landed": None, "need": None, "workers": worker_rows if tasks is not None else None,
+                "report_state": "not_applicable", "last_report_at": None, "context_percent": None, "pull_requests": pr_links if pr_links or pr_complete else None, "pull_requests_complete": pr_complete,
+                "id": anchor, "roster_state": roster_state, "liveness": cto_src.get("liveness") or ("not_applicable" if state == "missing" else "unknown"), "attention_reason": "missing" if lost else None, "goal": {"title": spec["answers_for"], "ticket": goal_tkt, "url": m_url},
+                "workers_complete": tasks is not None and not act_inc and ambig_live == 0 and all(w["liveness"] == "alive" for w in worker_rows), "waits": waits, "waits_state": ("waiting" if waits_avail else "partial") if waits else ("none" if waits_avail else "unknown"), "results_24h": results_24h,
+            })
+            ledger = _build_ledger(ctx, spec, turns=[], current_turn=None, current_report=(None, None), deliveries_by_turn=deliveries_by_turn, area_tasks=area_hist, waits=waits, waits_avail=waits_avail, hist_avail=hist_avail, hist_complete=hist_complete, slugs=slugs, now=now) if include_ledger else None
+            details[anchor] = {"schema_version": "coordinator-detail.v1", "registry_available": roster is not None, "reporting_policy_available": policy_available, "coordinator": row, "team": row["workers"], "history_24h": {"window_hours": 24, **results_24h}, **({"ledger": ledger} if ledger is not None else {}), "attribution_summary": attr_summary}
+            continue
         choices = [(stream_id, (leases or {}).get(stream_id, {})) for stream_id in spec["stream_ids"]]
         stream, lease = max(choices, key=lambda pair: (
             _live_lease(pair[1], now), pair[1].get("heartbeat_at") or "",
@@ -509,6 +710,8 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
             state = "missing"
         if not registered and state != "running":
             continue
+        if cto:
+            cto_public_state = state
         if not owner_view:
             if policy_available and (p_st := "live" if state in {"running", "waiting"} else "resting" if state in {"finished", "missing"} else None):
                 rows.append({"name": spec["name"], "state": p_st})
@@ -521,44 +724,25 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                 age_anchor = panel_values.parse_iso_datetime(turn.get("finished_at"))
             elif at is None:
                 age_anchor = panel_values.parse_iso_datetime(turn.get("started_at"))
-        overdue = bool(expected and state == "running" and age_anchor
-                       and now - age_anchor >= timedelta(minutes=spec.get("silence_minutes", 60)))
+        overdue = bool(expected and not is_resting_cfg and state == "running" and age_anchor
+                       and now - age_anchor >= timedelta(minutes=spec.get("silence_minutes", _DEFAULT_SILENCE_MINUTES)))
         if state == "running" and report and re.match(r"^waiting\b", report["moving"], re.IGNORECASE):
             state = "waiting"
         # A seat that ended or rests is over, not missing. Missing is the CTO, who always runs, and a turn whose record
         # still says that it runs while its lease is gone.
         lost = state == "missing" and (cto or status in _ACTIVE_STATES)
-        attention_reason = "supervisor_dead" if obs == "dead" else "missing" if lost else "report_overdue" if overdue else None
         coord_id, cur_key = ("cto" if anchor is None else anchor), ((turn["task_id"], turn["run_nonce"]) if turn else None)
         has_succ = bool(turn and stream and any((t.get("task_id"), t.get("run_nonce")) != cur_key and (panel_values.parse_iso_datetime(t.get("started_at")) or epoch_min) > (panel_values.parse_iso_datetime(turn.get("started_at")) or epoch_min) for t in turns_by_stream.get(stream, ()))) or lease.get("session_state") == "rolling"
         roster_state = "unreadable" if leases is None or tasks is None or state == "unknown" else "assigned" if state in {"running", "waiting"} else "succeeded_by" if has_succ else "ended" if (state == "finished" or turn is not None or lease.get("state") in {"released", "expired"}) else "resting"
+        ended_no_succ = bool(expected and not is_resting_cfg and not cto and roster_state == "ended" and status in (RELEASED_TASK_STATUSES - {"dry_run"}))
+        attention_reason = "supervisor_dead" if obs == "dead" else "missing" if lost else "report_overdue" if overdue else "ended_without_successor" if ended_no_succ else None
+        owner_state = "unknown" if roster_state == "unreadable" else ("silent" if overdue else "waits" if state == "waiting" else "works") if state in {"running", "waiting"} else "ended_without_successor" if (obs == "dead" or lost or ended_no_succ) else "unowned" if (expected and not is_resting_cfg and not cto and roster_state == "resting") else "resting"
         stream_workers = [] if cto else [item for sid in spec["stream_ids"] if sid for item in live_by_stream.get(sid, ())]
-        worker_rows = [
-            {"agent": panel_values.choice(w.get("agent"), panel_values.AGENTS), "state": w.get("status"), "liveness": panel_values.choice(w.get("liveness"), {"alive", "dead", "unknown"}, "unknown"), "job": f"{role} ({tkt})" if tkt else role, "model": panel_values.model(w.get("resolved_model") or w.get("observed_model") or w.get("model")), "ticket": tkt, "role": role, "depth": depth, "running_s": round((now - sd).total_seconds(), 1) if (sd := panel_values.parse_iso_datetime(w.get("started_at"))) and sd <= now else None}
-            for w, depth in stream_workers
-            for tkt in (_public_check(w, slugs)[1],)
-            for role in ("reviewer" if review_typed(dict(w)) else panel_values.choice(w.get("research_role"), _WORKER_ROLES) or ("worker" if isinstance(w.get("mode"), str) and w.get("mode") in WRITE_CAPABLE_MODES else "read_only" if w.get("mode") == "read-only" else "unknown"),)
-        ]
+        worker_rows = _worker_rows_for(stream_workers, slugs, now)
         pr_links = list({item.get("_dedupe") or item.get("url"): {"name": item["name"], "url": item["url"]} for item in ([] if cto else [i for sid in spec["stream_ids"] if sid for i in open_prs_by_stream.get(sid, ())])}.values())
         pr_complete, hist_avail = pr_read_complete and pr_join_complete and not cto and (bool(turn) or (history_records is not None and history_complete)), history_records is not None
-        hist_complete, fin_cnt, fail_cnt = hist_avail and history_complete and not (history_unreadable or malformed_turns or ambig_24h), 0, 0
-        merged_map: dict[tuple[str, int], dict[str, Any] | None] = {}
-        unv_prs: set[tuple[str, int]] = set()
-        if hist_avail and not cto:
-            for rec, fin in [e for sid in spec["stream_ids"] if sid for e in delivery_by_stream.get(sid, ())]:
-                pub_rec = _public_check(rec, slugs)[0]
-                for pr_key, sl_full in _delivery_pr_keys(rec):
-                    if pr_key not in merged_map:
-                        m_dt = _pr_delivery_merged_at(rec, pr_key)
-                        if (m_dt is None and (fin is None or fin >= cutoff_24h)) or (m_dt is not None and m_dt > now):
-                            unv_prs.add(pr_key)
-                        elif m_dt is not None and cutoff_24h <= m_dt <= now:
-                            merged_map[pr_key] = {"name": f"PR #{pr_key[1]}", "url": f"https://github.com/{sl_full}/pull/{pr_key[1]}", "merged_at": panel_values.isoformat_z(m_dt)} if (pub_rec and pr_key[0] in slugs) else None
-            for rec in [e for sid in spec["stream_ids"] if sid for e in settled_by_stream.get(sid, ())]:
-                if isinstance(st := rec.get("status"), str) and st in ("done", *_FAILED_JOB_STATUSES):
-                    fin_cnt, fail_cnt = fin_cnt + (st == "done"), fail_cnt + (st != "done")
-        res_comp = hist_complete and not unv_prs
-        results_24h = {"status": "ok" if res_comp else "partial", "complete": res_comp, "finished_jobs": fin_cnt, "failed_jobs": fail_cnt, "merged_prs_count": len(merged_map), "merged_prs": [v for v in merged_map.values() if v], "unverifiable_merged_prs": len(unv_prs)} if (hist_avail and not cto) else dict(unknown_res)
+        hist_complete = hist_avail and history_complete and not (history_unreadable or malformed_turns or ambig_24h)
+        results_24h = _results_24h_for([e for sid in spec["stream_ids"] if sid for e in delivery_by_stream.get(sid, ())], [e for sid in spec["stream_ids"] if sid for e in settled_by_stream.get(sid, ())], slugs=slugs, cutoff_24h=cutoff_24h, now=now, hist_complete=hist_complete) if (hist_avail and not cto) else dict(unknown_res)
         repository = spec.get("repository")
         public_repo = repos.get(repository) if isinstance(repository, str) else None
         milestone_stream = spec.get("milestone_stream", anchor)
@@ -566,6 +750,11 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
         session_model, context_percent = _context_for_session(ctx, context_session, now)
         if turn:
             context_percent = _context_for_turn(ctx, turn, now)
+            since_at, until_at, next_text = _turn_meta(ctx, turn, lease, state=state, live=live, report=report, spec=spec)
+            ended_at = panel_values.timestamp(turn.get("finished_at")) if status in RELEASED_TASK_STATUSES else None
+        else:
+            since_at, until_at, ended_at, next_text = None, (panel_values.timestamp(lease.get("expires_at")) if live else None), None, spec.get("configured_next")
+        coord_agent = panel_values.choice(lease.get("holder_agent"), panel_values.AGENTS) if live or turn else None
         epics = {int(s[5:]) for s in spec["stream_ids"] if isinstance(s, str) and s.startswith("epic:") and s[5:].isdigit()}
         waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in ((owner_waits.get("items") or ()) if waits_avail and isinstance(owner_waits, Mapping) else ()) if isinstance(i, Mapping) and ((cto and i.get("lane") in {"cto", "claude-cto"}) or (isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") in epics for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())))]
         if report and (wt := report.get("need") or report.get("stuck") or (report["moving"] if re.match(r"^waiting\b", report.get("moving") or "", re.IGNORECASE) else "")):
@@ -575,10 +764,12 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
         m_url, t_tkt, w_vis = (f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None), (_public_check(turn, slugs)[1] if turn else None), tasks is not None and not cto and (turn is not None or bool(stream_workers))
         rows.append(row := {
             "name": spec["name"],
-            "coordinator": panel_values.choice(lease.get("holder_agent"), panel_values.AGENTS) if live or turn else None,
+            "coordinator": coord_agent,
             "model": panel_values.model(turn.get("resolved_model") or turn.get("observed_model") or turn.get("model")) if turn else session_model,
             "state": state,
             "attention": attention_reason is not None,
+            "answers_for": spec.get("answers_for") or spec.get("milestone") or spec["name"], "owner_label": "CTO" if cto else (coord_agent if state in {"running", "waiting"} or turn else None), "owner_kind": "cto" if cto else ("turn" if turn else "driver" if live else "none"),
+            "owner_state": owner_state, "resting": owner_state == "resting", "since_at": since_at, "until_at": until_at, "ended_at": ended_at, "next": next_text,
             "milestone": {"name": spec["milestone"], "url": f"https://github.com/{public_repo}/issues/{milestone_stream[5:]}" if public_repo and milestone_stream else None} if "milestone" in spec else None,
             "task": report["moving"] if report and owner_view else None,
             "blocker": (report["stuck"] or "None reported") if report and owner_view else None,
@@ -594,7 +785,10 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
             "goal": {"title": spec.get("milestone") or spec["name"], "ticket": t_tkt or (f"{public_repo}#{milestone_stream[5:]}" if public_repo and milestone_stream else None), "url": (f"https://github.com/{t_tkt.partition('#')[0]}/issues/{t_tkt.partition('#')[2]}" if t_tkt else None) or m_url},
             "workers_complete": w_vis and not act_inc and ambig_live == 0 and all(w["liveness"] == "alive" for w in worker_rows), "waits": waits, "waits_state": waits_state, "results_24h": results_24h,
         })
-        details[coord_id] = {"schema_version": "coordinator-detail.v1", "registry_available": roster is not None, "reporting_policy_available": policy_available, "coordinator": row, "team": row["workers"], "history_24h": {"window_hours": 24, **results_24h}, "attribution_summary": attr_summary}
+        if cto:
+            cto_row = row
+        ledger = _build_ledger(ctx, spec, turns=[t for sid in spec["stream_ids"] if sid for t in turns_by_stream.get(sid, ())], current_turn=turn, current_report=(at, report), deliveries_by_turn=deliveries_by_turn, area_tasks=[], waits=waits, waits_avail=waits_avail, hist_avail=hist_avail, hist_complete=hist_complete, slugs=slugs, now=now) if include_ledger else None
+        details[coord_id] = {"schema_version": "coordinator-detail.v1", "registry_available": roster is not None, "reporting_policy_available": policy_available, "coordinator": row, "team": row["workers"], "history_24h": {"window_hours": 24, **results_24h}, **({"ledger": ledger} if ledger is not None else {}), "attribution_summary": attr_summary}
         raw_aliases.append((coord_id, [sid for sid in spec["stream_ids"] if isinstance(sid, str) and sid != coord_id]))
 
     aliases = {sid: cid for cid, sids in raw_aliases for sid in sids if sid not in details}
@@ -609,19 +803,19 @@ def coordinator_status(request: Request, ctx: MonitorContext = Depends(get_ctx),
     owner_view = local_body_read_access_refusal(request) is None
     if view == "details" and (refusal := local_body_read_refusal_response(request)) is not None:
         return refusal
-    roster_payload, details, aliases, headers = _build_coordinators(ctx, owner_view=owner_view)
+    roster_payload, details, aliases, headers = _build_coordinators(ctx, owner_view=owner_view, include_ledger=(view == "details"))
     return JSONResponse({"schema_version": "coordinator-details.v1", "details": details, "aliases": aliases} if view == "details" else roster_payload, headers=headers)
 
 
 @router.get("/v1/coordinators/{coordinator_id}")
 def coordinator_detail(coordinator_id: str, request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Trusted Monitor detail for one coordinator's goal, team, 24h results and waits."""
+    """Trusted Monitor detail for one coordinator's goal, team, 24h results, waits and ledger."""
     if (refusal := local_body_read_refusal_response(request)) is not None:
         return refusal
-    canonical = "cto" if coordinator_id == "cto" else _valid_stream_id(coordinator_id) if coordinator_id.startswith("epic:") else None
+    canonical = "cto" if coordinator_id == "cto" else coordinator_id if _AREA_ID_RE.fullmatch(coordinator_id) else _valid_stream_id(coordinator_id) if coordinator_id.startswith("epic:") else None
     if canonical is None:
         raise HTTPException(status_code=400, detail="invalid coordinator id")
-    _, details, aliases, headers = _build_coordinators(ctx, owner_view=True)
+    _, details, aliases, headers = _build_coordinators(ctx, owner_view=True, include_ledger=True)
     if (payload := details.get(canonical) or details.get(aliases.get(canonical, ""))) is None:
         raise HTTPException(status_code=404, detail="coordinator not found")
     return JSONResponse(payload, headers=headers)
