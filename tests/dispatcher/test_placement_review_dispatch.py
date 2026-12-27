@@ -720,6 +720,127 @@ def full_host(monkeypatch):
                                   admission_record={"limits_hit": ["load"]})
 
 
+@pytest.mark.parametrize("outcome", ["available", "queue_off", "busy", "already_queued", "boundary", "ambiguous"])
+def test_late_peer_slot_loss_cannot_drop_or_duplicate_a_relayed_review(
+    round_two, full_host, monkeypatch, capsys, outcome,
+):
+    """#2948: losing the peer's last slot can waste a review, but an uncertain start must never run twice."""
+    from contextlib import contextmanager
+
+    from lu_machinery.dispatcher import agy_sandbox, host_admission, placement, providers, queue
+    from lu_machinery.orchestration import dead_worker_state
+
+    peer = placement.Decision("test-peer", "automatic", {"test-peer": 1.0})
+    monkeypatch.setattr(host_admission, "plan_placement", lambda server, **kw: (
+        (placement.Decision("main", "main"), (0, frozenset())) if server == "main" else (peer, (0, frozenset()))))
+    monkeypatch.setattr(host_admission, "confirm_placement", lambda decision, **kw: decision)
+    monkeypatch.setattr(agy_sandbox, "public_repository", lambda slug: True)
+    monkeypatch.setattr(git, "verification_origin", lambda repo: "fixture")
+    monkeypatch.setattr(git, "canonical_origins", lambda info: ["fixture"])
+    monkeypatch.setattr(git, "_git", lambda *_a, **_kw: HEAD)
+    checks, reservations, starts = [], [], []
+    if outcome == "queue_off":
+        monkeypatch.setattr(queue, "enabled", lambda: False)
+    original = host_admission.reserve
+    commands, real_main = [], cli.main
+    monkeypatch.setattr(cli, "main", lambda argv, **kw: commands.append(argv) or real_main(argv, **kw))
+
+    # An unpinned account would move to b on the next try.
+    def choose(args, agent, *rest):
+        args.claude_account = args.claude_account or ("b" if checks else "a")
+        return {"source": "pace", "chosen": args.claude_account}
+
+    monkeypatch.setattr(cli, "choose_account", choose)
+
+    budget_lock = git.review_budget_lock
+    in_budget = False
+
+    @contextmanager
+    def track_budget(*args, **kwargs):
+        nonlocal in_budget
+        with budget_lock(*args, **kwargs):
+            in_budget = True
+            try:
+                yield
+            finally:
+                in_budget = False
+
+    monkeypatch.setattr(git, "review_budget_lock", track_budget)
+
+    def check(mode, *, spec, placed=False, **kw):
+        assert not in_budget, "an admission scan may lock other records, outside the review lock"
+        checks.append((placed, spec.task_id, spec.model, spec.claude_account, spec.options["pinned_head"], mode))
+        if not placed and outcome in {"busy", "already_queued"} and len(checks) == 2:
+            raise full_host
+        return SimpleNamespace(admitted=True, meter=None)
+
+    @contextmanager
+    def reserve(*args, placement_decision, **kwargs):
+        assert in_budget, "recheck the round under lock before either reservation"
+        reservations.append((placement_decision.server, kwargs.get("run_nonce")))
+        if placement_decision.server != "main":
+            if outcome == "ambiguous":
+                raise placement.PlacementError("placement_server_ineligible", "test-peer: reply lost")
+            placement.reserve_slot(round_two.tasks, "test-peer", 0, args[0], CHILD_NONCE, lambda: pytest.fail("held"))
+        with original(*args, **kwargs) as hold:
+            yield hold
+
+    monkeypatch.setattr(host_admission, "check", check)
+    monkeypatch.setattr(host_admission, "reserve", reserve)
+    monkeypatch.setattr(worker, "start", lambda spec, record, *a, **k: starts.append(record))
+    if outcome == "boundary":
+        monkeypatch.setattr(providers, "read_only_refusal", lambda agent, env=None: "local boundary unavailable" if env is not None else None)
+
+    def retry(ticket):
+        monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+        monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: SimpleNamespace(admitted=True))
+        monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Round 2 review brief.")))
+        monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+        monkeypatch.chdir(round_two.repo_root)
+        return real_main(commands[0], initialize_process=True)
+
+    def refuse_initial(*args, **kwargs):
+        raise full_host
+
+    if outcome == "already_queued":
+        monkeypatch.setattr(host_admission, "check", refuse_initial)
+    request = round_two.request
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Round 2 review brief."))
+    output = capsys.readouterr()
+    if outcome == "already_queued":
+        assert code == 0 and not reservations
+        [waiting] = queue.tickets()
+        monkeypatch.setattr(host_admission, "check", check)
+        assert retry(waiting) == os.EX_TEMPFAIL
+    identity = ("review-round-2", "claude-opus-5-6", "a", HEAD, "read-only")
+    peer_attempt = ("test-peer", waiting["run_nonce"] if outcome == "already_queued" else None)
+    assert checks[:1] == [(True, *identity)], output
+    if outcome in {"ambiguous", "boundary"}:
+        assert code != 0 and not starts and not queue.tickets()
+        assert reservations == [peer_attempt] and len(checks) == 1
+        assert ("placement_server_ineligible" if outcome == "ambiguous" else "read_only_boundary") in output.out
+        return
+    assert code == 0 and checks == [(True, *identity), (False, *identity)], output
+    main_nonce = None
+    if outcome in {"busy", "already_queued"}:
+        [ticket] = queue.tickets()
+        main_nonce = ticket["run_nonce"]
+        assert not starts and reservations == [peer_attempt]
+        assert ticket["servers"] == ["main"] and ticket["writer_run"] == NONCE
+        assert output.out.split() == [identity[0], ticket["run_nonce"]]
+        capsys.readouterr()
+        assert retry(ticket) == 0
+        assert checks[2:] == [(False, *identity)]
+    assert reservations == [peer_attempt, ("main", main_nonce)]
+    [record] = starts
+    assert record["server"] == record["placement"]["server"] == "main"
+    if outcome == "available":
+        assert record["placement"]["refused"] == {"test-peer": "does_not_fit"}
+    assert "placement_prepare" not in record and record["pr"] == 17
+    assert round_two.before_launch == [f"review-round-2\n{CHILD_NONCE}\n"]
+
+
 @pytest.mark.parametrize("change, answer", [
     ({}, None),
     ({"status": "done"}, "queued_review_writer_ended"),

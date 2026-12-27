@@ -1124,6 +1124,10 @@ def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None])
         raise
 
 
+class PeerSlotLost(PlacementError):
+    """The locked capacity check failed before a charge, hold or launch could exist."""
+
+
 def reserve_slot(tasks: Path, server: str, room: int, task_id: str, nonce: str, hold: Callable[[], None],
                  covered: frozenset[str] = frozenset()) -> None:
     """Called under the main admission lock, with no network calls.
@@ -1139,7 +1143,7 @@ def reserve_slot(tasks: Path, server: str, room: int, task_id: str, nonce: str, 
         raise PlacementError("placement_server_ineligible", f"{server}: quarantined")
     opened = {index._path(server, charge.task_id, charge.nonce).name for charge in index.entries(server)}
     if len(opened - covered) >= room:
-        raise PlacementError("placement_server_ineligible", f"{server}: does_not_fit")
+        raise PeerSlotLost("placement_server_ineligible", f"{server}: does_not_fit")
     pid = os.getpid()
     start = _identity(pid)
     if not start:
