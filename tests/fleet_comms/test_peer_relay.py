@@ -974,6 +974,43 @@ def _write_coordinator(tasks_fn, *, task_id=COORD_TASK, nonce=COORD_NONCE, statu
     return tasks_fn(task_id, status=status, server=server, **base)
 
 
+@pytest.mark.parametrize("state", ["running", "ended", "handed-off"])
+def test_placed_worker_question_reaches_only_the_addressed_live_turn(
+    plane, tasks, ssh, tmp_path, monkeypatch, capsys, state,
+):
+    """Worker-only admission loses questions to leads, or a stale address silently redirects a fanout."""
+    from lu_machinery.dispatcher import lineage, ownership, store
+
+    tasks(TASK, run_nonce="e" * 32)
+    _write_coordinator(tasks, server=None, status="running" if state == "running" else "done")
+    if state == "handed-off":
+        successor = _write_coordinator(tasks, task_id="turn-next", nonce="d" * 32, server=None)
+        lineage.record_adoption(store.read(COORD_TASK), {"task_id": successor, "run_nonce": "d" * 32})
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto")
+    body = "Which item comes first?"
+    code = main(["channel", "publish", "cto", body, "--sender", TASK, "--kind", "question",
+                 "--recipient", "claude-cto", "--recipient", COORD_TASK, "--idempotency-key", "ask-lead"])
+    result = json.loads(capsys.readouterr().out)
+    if state != "running":
+        assert code == EXIT_ERROR and published_count(plane) == 0
+        assert result["error"] == "relay_recipient_unknown_or_ended"
+        assert result.get("successor") == ("turn-next" if state == "handed-off" else None)
+        assert result["recipient"] == COORD_TASK
+        return
+
+    assert code == EXIT_OK, result
+    with AuthorityService(root=plane) as service:
+        worker = f"{COORD_TASK}-{COORD_NONCE}"
+        lease = service.claim_next_delivery(COORD_TASK, worker)
+        assert lease is not None
+        message = service.get_message(lease.delivery.message_id)
+        assert (message.sender, message.kind) == (TASK, "question")
+        assert service.read_delivery_body(lease.delivery.delivery_id, worker_id=worker, fence_token=lease.fence_token) == body
+
+
 @pytest.mark.parametrize("verb", ["review-resolve", "turn-review-resolve"])
 def test_resolution_skips_a_lost_reader_but_serves_a_full_pipe(tasks, tmp_path, monkeypatch, verb):
     """A disconnected peer wastes a selection, or backpressure or request EOF loses a live peer's answer."""
