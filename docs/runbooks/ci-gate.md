@@ -198,6 +198,20 @@ GitHub tests a change again when one ahead of it drops out. The queue tests two 
 run also delays the changes behind it. Shorten the longest job first: `gh run view <run id>` of a
 `merge_group` run shows it.
 
+## Tied documents in machinery
+
+The required PR planner in `.github/workflows/tests.yml` runs the trusted
+base's [documentation policy](../knowledge/docs-as-code.md) on the proposed
+merge after the size check. It reuses that check's extracted base package.
+Keep full history for commit trailers. A missing checker or unreadable Git
+input fails the job. Inspect the step's JSON errors for the path to fix.
+
+Update the named guide in the same PR, or explain unchanged behaviour with
+a single `Doc-Impact: none (<reason>)` commit trailer for independent review.
+The planner uses `--warn-legacy` for pre-existing gaps. An uncovered new part
+still needs a mapping. See the [adoption guide](../knowledge/docs-as-code-adoption.md)
+to run the check in another repository.
+
 ## Pull request size
 
 In machinery, `Plan PR pytest shards` measures each pull request before it plans the shards. The budget, the

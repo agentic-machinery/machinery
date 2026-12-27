@@ -135,6 +135,17 @@ jobs:
           PYTHONPATH="$base_tree" "$RUNNER_TEMP/test-venv/bin/python" -P -m lu_machinery.ci.pr_size_warning \
             --repo "$GITHUB_WORKSPACE" --enforce
 
+      # The size check above extracted lu_machinery from BASE_SHA. Keep the
+      # checkout off the import path and escape legacy runner commands in
+      # contributor-controlled paths and trailers without masking the exit.
+      - name: Check tied documents
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$RUNNER_TEMP/base-size-check" "$RUNNER_TEMP/test-venv/bin/python" -P -m lu_machinery.docs.policy \
+            --repo "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$GITHUB_SHA" --warn-legacy --json | sed 's/#/\\u0023/g'
+
       - name: Select pull request tests
         id: plan
         env:
