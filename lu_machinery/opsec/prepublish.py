@@ -186,7 +186,7 @@ def _catalog_path() -> Path:
     return config_path("fleet_repos", default=default)
 
 
-def _load_catalog_from_path(path: Path) -> dict:
+def _load_catalog_from_path(path: Path, *, installed: bool = False) -> dict:
     import yaml
 
     class UniqueLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
@@ -208,19 +208,23 @@ def _load_catalog_from_path(path: Path) -> dict:
         ):
             raise ValueError
         # Minimal scanner checkouts without contribution settings need only PyYAML.
-        if any({"external", "publisher_verbs", "draft_until_approval", "review_risk"} & row.keys()
+        if any({"external", "publisher_verbs", "draft_until_approval", "review_risk", "withheld_paths"} & row.keys()
                for row in repos.values()):
             from lu_machinery.common.git_credentials import validated_repository_rows
 
-            return validated_repository_rows(repos)
-        return repos
+            repos = validated_repository_rows(repos)
+        if not (_PACKAGE / "common/git_credentials.py").is_file():
+            return repos  # Minimal workflow checkout, no installed host configuration.
+        from lu_machinery.common.git_credentials import with_private_repositories
+
+        return with_private_repositories(repos, installed=installed)
     except Exception:
         raise PublishBlocked("OPSEC: repository allowlist unavailable; write refused.") from None
 
 
 def _packaged_catalog() -> dict:
     """Load the host-installed packaged ``fleet_repos.yaml``, ignoring caller profile overrides."""
-    return _load_catalog_from_path(_PACKAGED_CATALOG_PATH)
+    return _load_catalog_from_path(_PACKAGED_CATALOG_PATH, installed=True)
 
 
 def catalog() -> dict:
@@ -488,6 +492,15 @@ def check_texts(
     reason = environment.pop(OVERRIDE, "")
     if not texts or is_private(destination):
         return
+    if (_PACKAGE / "common/git_credentials.py").is_file():
+        from lu_machinery.common.git_credentials import private_name_pattern
+
+        try:
+            pattern = private_name_pattern()
+        except ValueError:
+            raise PublishBlocked("OPSEC: private registry unavailable; write refused.") from None
+        if pattern and any(pattern.search(normalize_for_scan(text)) for text in texts):
+            raise PublishBlocked("OPSEC blocked: public text names a private repository.")
     tooling = tooling or private_tooling()
     loaded = _load_matcher(tooling)
     blocks = []

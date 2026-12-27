@@ -1189,7 +1189,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raise ValueError(f"dispatch refused: {exc}; the rules core is required.") from None
     if args.mode == "read-only" and args.pr is not None and not args.repo:
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_REPO_REQUIRED):
-            keys = ", ".join(sorted(repository_registry(git._fleet_repos_path())))
+            keys = git.listed_keys(repository_registry(git._fleet_repos_path()))
             raise RefusalError(
                 RefusalReason.REVIEW_REPO_REQUIRED,
                 f"review_repo_required: --pr requires --repo. Pass a fleet repository key ({keys}).",
@@ -1374,6 +1374,9 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = target or git.resolve_repo(args.repo)
+    withheld = info.get("withheld_paths", ())
+    if withheld and args.cwd:
+        raise ValueError("withheld paths require a fresh dispatch worktree, not --cwd")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         priority, priority_reason, priority_inherited = _resolve_priority(args, task_id, submission)
     priority_fields: dict[str, object] = {}
@@ -1596,7 +1599,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
 
         # A placed read-only run reads a pull request through the public-only gh shim, so a private one stays on main.
         private_pr_read = not public and args.mode == "read-only" and args.pr is not None
-        placeable = (not has_private_task_input and not private_pr_read
+        # Peer prepare performs a full checkout before the worker starts.
+        placeable = (not withheld and not has_private_task_input and not private_pr_read
                      and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
                      and (orchestrator is None or (agent == "agy" and args.agy_account == "b"))
                      and not binding and not args.cwd
@@ -2320,6 +2324,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                         git.create_worktree(repo, worktree, branch, sha, full_checkout=args.full_checkout,
                                             sparse_include=git.SPARSE_EXCLUDE_DEFAULT - set(excluded), registration=registration,
                                             **exact_start, deploy_agents=args.mode == "workspace-write",
+                                            withheld_paths=withheld,
                                             on_reserved=None if hold is None else lambda: store.attribute_hold(hold, attribution))
                     except WorktreeLockError as exc:
                         raise ValueError(str(exc)) from exc

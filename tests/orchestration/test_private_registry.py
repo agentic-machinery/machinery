@@ -1,0 +1,179 @@
+"""Private fleet registration and worktree boundaries, with fictional projects only."""
+
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from lu_machinery.api.config import monitor_projects
+from lu_machinery.common import git_credentials
+from lu_machinery.dispatcher import git
+from lu_machinery.opsec import git_push
+from lu_machinery.opsec import prepublish as gate
+from lu_machinery.orchestration import fleet_repos as fleet
+from tests.dispatcher.conftest import run_git
+from tests.dispatcher.test_real_run import World
+from tests.opsec_fixtures import synthetic_opsec as synthetic_opsec
+
+PUBLIC = {"github": "example/demo", "local_name": "demo", "role": "public-project",
+          "default": True, "repository_id": 321, "visibility": "public", "alternate_github": "example/older"}
+PRIVATE = {"github": "example/moonfern", "local_name": "fern-tree", "role": "private-project",
+           "visibility": "private", "withheld_paths": ["records/raw"], "verdict_recorder": True}
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    folder = tmp_path / "settings"
+    folder.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(folder))
+    base = tmp_path / "fleet_repos.yaml"
+    base.write_text(yaml.safe_dump({"repos": {"demo": PUBLIC}}))
+    monkeypatch.setattr(fleet, "_CONFIG_PATH", base)
+    monkeypatch.setattr(git, "_fleet_repos_path", lambda: base)
+    monkeypatch.setattr(gate, "_catalog_path", lambda: base)
+    monkeypatch.setattr(gate, "_PACKAGED_CATALOG_PATH", base)
+    fleet.clear_repository_cache()
+    yield folder / "fleet_repos.private.yaml"
+    fleet.clear_repository_cache()
+
+
+def test_host_additions_share_cached_routing_and_cannot_expose_monitor_identities(registry):
+    assert set(fleet.load_fleet_repos()) == {"demo"}
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    assert set(fleet.load_fleet_repos()) == {"demo"}
+    fleet.clear_repository_cache()
+    assert git.repository_key("example/moonfern") == "fernkey"
+    row = fleet.registered_repo("fernkey")
+    assert row.authorized_visibility == "private" and row.withheld_paths == ("records/raw",)
+    assert gate.catalog()["fernkey"]["verdict_recorder"]
+    projects = monitor_projects()
+    assert projects.reason is None
+    assert projects.repository_rows([{"key": row.key, "repository": row.github, "private": True}], "journal") == []
+    with pytest.raises(fleet.FleetRepoError) as error:
+        fleet.canonical_repo_key("unknown")
+    assert row.key not in str(error.value)
+    registry.unlink()
+    assert fleet.registered_repo("fernkey") == row
+    fleet.clear_repository_cache()
+    assert set(fleet.load_fleet_repos()) == {"demo"}
+
+
+@pytest.mark.parametrize(("key", "changes"), [
+    ("demo", {}), ("DEMO", {}), ("fernkey", {"local_name": "Demo"}),
+    ("fernkey", {"github": "example/OLDER"}), ("fernkey", {"repository_id": 321}),
+    ("fernkey", {"role": "public-project", "visibility": "public"}), ("fernkey", {"default": True}),
+    ("fernkey", {"local_name": "../other"}), ("fernkey", {"security_alerts": "yes"}),
+    ("fernkey", {"trackers": {"example": False}}),
+])
+def test_host_cannot_shadow_or_bypass_row_validation_or_disclose_the_bad_name(registry, key, changes):
+    registry.write_text(yaml.safe_dump({"repos": {key: {**PRIVATE, **changes}}}))
+    with pytest.raises(fleet.FleetRepoError, match="private registry") as error:
+        fleet.load_fleet_repos()
+    assert "fernkey" not in str(error.value) and "moonfern" not in str(error.value)
+
+
+def test_duplicate_yaml_keys_and_symlinks_are_not_absent_files(registry):
+    registry.write_text("repos:\n  fernkey: {}\n  fernkey: {}\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        git.repository_key("example/moonfern")
+    target = registry.rename(registry.with_suffix(".other"))
+    registry.symlink_to(target)
+    with pytest.raises(ValueError, match="private registry"):
+        git.repository_key("example/moonfern")
+
+
+@pytest.mark.parametrize("paths", ["raw", ["/raw"], ["data/../raw"], ["data/*"], ["raw\n!/*"], [None]])
+def test_nonliteral_sparse_rules_cannot_be_registered(paths):
+    with pytest.raises(ValueError, match="withheld_paths"):
+        git_credentials.validated_repository_rows({"demo": {**PUBLIC, "withheld_paths": paths}})
+
+
+@pytest.mark.parametrize("name", ["FERNKEY", "example/Moonfern.git", "fern-tree"])
+def test_public_ticket_or_notice_cannot_name_a_host_project(registry, synthetic_opsec, name):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    gate.check_texts("example/demo", ["Unrelated work"])
+    with pytest.raises(gate.PublishBlocked) as error:
+        gate.check_texts("example/demo", [f"See {name} for details"])
+    assert name not in str(error.value)
+
+
+def test_public_monitor_label_cannot_disclose_a_private_project(registry):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    project = {"key": "de", "name": "Demo and Moonfern", "accent": "#112233", "sources": ["journal"]}
+    fleet.default_config_path().write_text(yaml.safe_dump({"repos": {"demo": {**PUBLIC, "monitor": project}}}))
+    projects = monitor_projects()
+    assert not projects.catalog()["projects"]
+    assert "moonfern" not in str(projects.catalog()).lower()
+
+
+@pytest.mark.parametrize("flags", [("--full-checkout",), ("--sparse-include", "curriculum")])
+def test_full_checkout_still_withholds_nested_tree_before_provider_starts(tmp_path, flags):
+    world = World(tmp_path)
+    profile = tmp_path / "home/fleet_repos.yaml"
+    data = yaml.safe_load(profile.read_text())
+    data["repos"]["demo"]["withheld_paths"] = ["curriculum/raw"]
+    profile.write_text(yaml.safe_dump(data))
+    world.git(world.repo, "fetch", "origin")
+    world.git(world.repo, "merge", "--ff-only", world.main)
+    for directory in ("raw", "raw-copy"):
+        path = world.repo / "curriculum" / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "item").write_text("fixture")
+    world.git(world.repo, "add", "curriculum")
+    world.git(world.repo, "commit", "-qm", "seed")
+    world.git(world.origin, "fetch", str(world.repo), "main:refs/heads/main")
+    provider = tmp_path / "bin/claude"
+    provider.write_text(provider.read_text().replace(
+        '"delivered\\n"', '",".join(sorted(p.name for p in pathlib.Path("curriculum").glob("raw*")))',
+    ))
+    ordered = world.dispatch("sparse", "--mode", "workspace-write", *flags)
+    assert ordered.returncode == 0, ordered.stderr
+    task, nonce = ordered.stdout.splitlines()
+    result = world.python("-m", "lu_machinery.dispatch", "wait", task, "--run-nonce", nonce, "--timeout", "45")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert world.git(world.origin, "show", "claude/sparse:delivered.txt") == "raw-copy"
+
+
+@pytest.mark.parametrize("new_branch", [True, False])
+def test_push_refuses_even_reverted_withheld_changes_before_private_exemption(
+    tmp_path, registry, monkeypatch, new_branch,
+):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    monkeypatch.setattr(gate, "is_private", lambda _dest: True)
+    monkeypatch.setattr(git_push, "trusted_route", lambda *_args: True)
+    root = tmp_path / "fern-tree"
+    root.mkdir()
+    run_git(root, "init", "-b", "main")
+    run_git(root, "config", "user.name", "Fixture")
+    run_git(root, "config", "user.email", "fixture@example.invalid")
+    run_git(root, "commit", "--allow-empty", "-m", "base")
+    base = run_git(root, "rev-parse", "HEAD")
+    def default_branch(self, operation):
+        assert operation == "default-head"
+        repository = {"nameWithOwner": PRIVATE["github"], "defaultBranchRef": {"name": "trunk", "target": {"oid": base}}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"repository": repository}}))
+
+    monkeypatch.setattr(git_push.CanonicalPublicRepository, "_read", default_branch)
+    monkeypatch.chdir(root)
+
+    def push():
+        tip = run_git(root, "rev-parse", "HEAD")
+        line = f"HEAD {tip} refs/heads/change {'0' * len(base) if new_branch else base}\n"
+        env = dict(os.environ)
+        if new_branch:
+            env["GIT_LITERAL_PATHSPECS"] = "1"
+        git_push.scan_push(["origin", "https://github.com/example/moonfern.git"], line.encode(), env)
+
+    for directory in ("raw-copy", "raw"):
+        path = root / "records" / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "item").write_text("fixture")
+        run_git(root, "add", "records")
+        run_git(root, "commit", "-m", "change")
+        if directory == "raw-copy":
+            push()
+    run_git(root, "revert", "--no-edit", "HEAD")
+    with pytest.raises(gate.PublishBlocked, match="withheld"):
+        push()

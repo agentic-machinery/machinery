@@ -314,7 +314,83 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
     except Exception:  # PyYAML also raises RecursionError, KeyError, ValueError, IndexError, AttributeError
         raise ValueError("invalid fleet repository registry") from None
     repos = registry.get("repos") if isinstance(registry, dict) else None
-    return validated_repository_rows(repos)
+    return with_private_repositories(validated_repository_rows(repos))
+
+
+def _private_rows(*, installed: bool) -> dict[str, dict[str, Any]]:
+    """Use the host config trust checks, never its replace/deep-merge semantics.
+
+    Only the installed binding can grant a private publication exemption. A
+    profile or a user-selected settings directory cannot confer that trust.
+    """
+    from lu_machinery.config_layer import loader
+
+    filename = "fleet_repos.private.yaml"
+    try:
+        directory, allow_user = loader.resolve_override_dir(env={} if installed else None)
+        if directory is None:
+            return {}
+        with loader._override_directory(directory, allow_user) as fd:
+            if fd is None:
+                raise ValueError
+            data = loader._read_file_below(fd, directory, filename, allow_current_user=allow_user)
+    except (OSError, ValueError):
+        raise ValueError("private registry unavailable or untrusted") from None
+    if data is None:
+        return {}
+    try:
+        document = loader._parse_structured(data, directory / filename)
+        if (not isinstance(document, dict) or document.keys() - {"version", "repos"}
+                or type(document.get("version", 1)) is not int or document.get("version", 1) != 1):
+            raise ValueError
+        rows = validated_repository_rows(document.get("repos"))
+    except (ValueError, RecursionError):
+        raise ValueError("invalid private registry: check YAML, duplicate keys and repository fields") from None
+    from lu_machinery.orchestration.fleet_repos import parse_fleet_rows
+
+    for index, (key, row) in enumerate(rows.items(), 1):
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", row.get("local_name", ""))
+                or not _is_valid_slug(row.get("github")) or row["github"].lower().endswith(".git")
+                or row.get("default") or row.get("visibility", "private") != "private"
+                or not str(row.get("role", "")).startswith("private-")):
+            raise ValueError(f"private registry row {index}: expected private role, non-default key, checkout and slug")
+        rows[key] = {**row, "visibility": "private", "monitor": {"visible": False}}
+    try:
+        parse_fleet_rows(rows, product_slug=None)
+    except ValueError:
+        raise ValueError("private registry: invalid fleet repository fields") from None
+    return rows
+
+
+def private_name_pattern() -> re.Pattern[str] | None:
+    """Names excluded from public output, even when an override selects a different directory."""
+    names: set[str] = set()
+    for installed in (True, False):
+        for key, row in _private_rows(installed=installed).items():
+            names.update((key, row["local_name"], *(slug.split("/")[1] for slug in baked_slugs(row))))
+    if not names:
+        return None
+    return re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, names)) + r")(?![\w-])", re.I)
+
+
+def with_private_repositories(repos: dict[str, dict[str, Any]], *, installed: bool = False) -> dict[str, dict[str, Any]]:
+    """Append only. Check aliases across both sources before returning any row."""
+    private = _private_rows(installed=installed)
+    if not private:
+        return repos
+    keys = {key.strip().casefold() for key in repos}
+    directories = {row.get("local_name", "").strip().casefold() for row in repos.values()}
+    for key, row in private.items():
+        name = row["local_name"].casefold()
+        if key.casefold() in keys or name in directories:
+            raise ValueError("private registry: duplicate repository key or checkout")
+        keys.add(key.casefold())
+        directories.add(name)
+    try:
+        return validated_repository_rows(repos | private)
+    except ValueError:
+        raise ValueError("private registry: duplicate repository slug or ID, or incompatible rows") from None
 
 
 # This is the schema's contribution ceiling. A row can remove any of these capabilities.
@@ -349,6 +425,7 @@ def _contribution_defaults(key: str, entry: dict[str, Any]) -> dict[str, Any]:
         or row.keys() - {
             "external", "github", "local_name", "role", "repository_id", "visibility", "transport", "default",
             "security_alerts", "verdict_recorder", "monitor", "publisher_verbs", "draft_until_approval", "review_risk",
+            "withheld_paths",
         }
     ):
         raise ValueError(f"invalid external repository declaration for {key!r}")
@@ -379,6 +456,15 @@ def validated_repository_rows(raw: object) -> dict[str, dict[str, Any]]:
 
         if type(entry.get("external", False)) is not bool:
             raise ValueError("external must be a boolean")
+        paths = entry.get("withheld_paths", [])
+        if not isinstance(paths, list) or any(
+            not isinstance(path, str) or not path.isascii() or not path.isprintable()
+            or any(c in path for c in "\\*?[") or any(
+                part in {"", ".", ".."} or part != part.strip() or part.lower() == ".git"
+                for part in path.split("/")
+            ) for path in paths
+        ):
+            raise ValueError("withheld_paths must be a list of literal repository-relative paths")
         if entry.get("external"):
             entry = repos[key] = _contribution_defaults(key, entry)
         elif {"publisher_verbs", "draft_until_approval", "review_risk"} & entry.keys():

@@ -377,11 +377,17 @@ def repository_key(name: str | None) -> str | None:
     return name
 
 
+def listed_keys(repos: Mapping[str, dict]) -> str:
+    """Public diagnostics must not enumerate private targets."""
+    return ", ".join(sorted(key for key, row in repos.items()
+                            if row.get("visibility") != "private" and not str(row.get("role")).startswith("private-")))
+
+
 def resolve_repo(key: str | None = None) -> tuple[Path, dict]:
     repos = git_credentials.repository_registry(_fleet_repos_path())
     key = key or next((name for name, item in repos.items() if item.get("default")), None)
     if key not in repos:
-        raise ValueError(f"unknown repository key: use {', '.join(sorted(repos))} or a registered GitHub owner/name")
+        raise ValueError(f"unknown repository key: use {listed_keys(repos)} or a registered GitHub owner/name")
     item = {**repos[key], "key": key}
     slug = configured_github_slug() if item.get("default") else None
     if slug is not None:
@@ -610,7 +616,7 @@ def _worktree_config_enabled(repo: Path) -> bool:
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
                     on_reserved=None, deploy_agents: bool = False, preview: bool = False,
-                    branch_goes: bool = False) -> None:
+                    branch_goes: bool = False, withheld_paths=()) -> None:
     """Create a task worktree; ``registration`` (see register_worktree) also keeps its registry entry true.
 
     ``deploy_agents`` (write tasks) applies the checkout's agent deployment (``deploy_agent_extensions``) under
@@ -661,10 +667,13 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
                     path.mkdir()
                     reserved = True
                 run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), sha)
-            if full_checkout:
+            if full_checkout and not withheld_paths:
                 run_git(path, "sparse-checkout", "disable")
             else:
-                run_git(path, "sparse-checkout", "set", "--no-cone", "--", "/*", *(f"!/{name}/" for name in excluded))
+                # Mandatory exclusions also cover files/symlinks at a withheld directory's name.
+                optional = [] if full_checkout else excluded
+                run_git(path, "sparse-checkout", "set", "--no-cone", "--", "/*",
+                        *(f"!/{name}/" for name in optional), *(f"!/{name}" for name in withheld_paths))
             run_git(path, "reset", "--hard", sha)
             if deploy_agents:
                 deploy_agent_extensions(path, sha)
