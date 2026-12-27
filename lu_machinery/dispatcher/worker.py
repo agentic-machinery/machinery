@@ -2357,7 +2357,8 @@ def _end_own_scope(record: dict):
         task_id=task_id, launch_mode=dispatch_isolation.LAUNCH_SCOPE, unit=unit, cgroup=cgroup, run_nonce=nonce)
     try:
         if record.get("kill_reason") == "worker_runaway":
-            return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader(), grace_s=0)
+            # Allow one poll for signal delivery before retargeting a new generation.
+            return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader(), grace_s=0.1)
         return worker_leftovers.stop_leftovers(scope, reader=worker_leftovers.ProcFsReader())
     except (OSError, ValueError, worker_leftovers.ScanUnknown):
         return None
@@ -5189,7 +5190,6 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
         stopped = _end_own_scope(record)
         # A detached command may fork between the process snapshot and the signals.
         while stopped and stopped.survivors and not stopped.unsignalled and time.monotonic() < deadline:
-            time.sleep(0.01)
             stopped = _end_own_scope(record)
         if not stopped or not stopped.ok:
             record["worker_runaway"]["stop_unconfirmed"] = True
