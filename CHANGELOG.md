@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.167"></a>
+## [0.1.167] - 2026-12-27
+
+### Added
+
+- Extend coordinator settings and API with area owners and ledger ([#3856](https://github.com/agentic-machinery/machinery/pull/3856))
+
+### Fixed
+
+- Balance near-equal resets, review lines and local overrides ([#3852](https://github.com/agentic-machinery/machinery/pull/3852))
+- Pace Claude pools over full 168h week instead of 84h ([#3857](https://github.com/agentic-machinery/machinery/pull/3857))
+- Accept multi-line teacher replies in publication proof ([#3854](https://github.com/agentic-machinery/machinery/pull/3854))
+
 <a id="v0.1.166"></a>
 ## [0.1.166] - 2026-12-27
 
@@ -4136,7 +4149,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.166...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.167...HEAD
+[0.1.167]: https://github.com/agentic-machinery/machinery/compare/v0.1.166...v0.1.167
 [0.1.166]: https://github.com/agentic-machinery/machinery/compare/v0.1.165...v0.1.166
 [0.1.165]: https://github.com/agentic-machinery/machinery/compare/v0.1.164...v0.1.165
 [0.1.164]: https://github.com/agentic-machinery/machinery/compare/v0.1.163...v0.1.164
