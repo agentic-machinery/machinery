@@ -208,3 +208,23 @@ def test_fixture_violations_cannot_corrupt_a_readable_baseline(tmp_path: Path) -
         with pytest.raises(ValueError, match=remedy):
             write_baseline(baseline, [entry])
         assert evaluate(root, baseline) == []
+
+
+def test_spent_timeout_budget_can_be_below_an_approximate_cap(tmp_path: Path) -> None:
+    source = """
+import pytest as pt
+
+def test_remaining():
+    request(timeout_s=30)
+    assert seen["timeout"] == pt.approx(2.0, abs=0.05)
+"""
+    root, baseline = _tree(tmp_path, source)
+    write_baseline(baseline, [])
+    assert [entry.kind for entry in collect(root)[0]] == ["timeout-budget"]
+    sample = root / "tests/test_sample.py"
+    sample.write_text(source.replace('seen["timeout"] == pt.approx(2.0, abs=0.05)', '0 < seen["timeout"] <= 2.0'))
+    assert evaluate(root, baseline) == []
+    sample.write_text(source.replace('seen["timeout"]', 'seen["price"]'))
+    assert evaluate(root, baseline) == []
+    sample.write_text(source.replace('request(timeout_s=30)', 'request(timeout_s=2)'))
+    assert evaluate(root, baseline) == []

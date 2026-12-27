@@ -9,8 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from lu_machinery.common import json_depth
+from lu_machinery.lint import lint_test_dates, lint_test_waits
 from lu_machinery.lint.guardrails import scan
-from lu_machinery.lint.lint_test_waits import _scan_source
 
 HERE = Path(__file__).resolve().parent
 
@@ -27,14 +27,25 @@ def markers(commit: str, path: str) -> set[tuple[str, str]]:
     text = git("show", f"{commit}:{path}")
     if path.startswith("lu_machinery/"):
         return {(kind, path) for _, kind in scan(text)}
-    if not any(all(token in text for token in tokens) for tokens in (
+    hits = set()
+    if any(all(token in text for token in tokens) for tokens in (
         ("write_text", "argv", "exists"), ("installed_hook_env", "--agy-hook"), ("trap ", "send_signal"),
+        ("timeout_s", "approx"), ("sleep",),
     )):
-        return set()
-    rows, error = _scan_source(text, path)
-    if error:
-        raise ValueError(error)
-    return {(row.kind, row.scope) for row in rows if row.kind in {"partial-json", "hook-environment", "signal-window"}}
+        waits, error = lint_test_waits._scan_source(text, path)
+        if error:
+            raise ValueError(error)
+        allowed = set(lint_test_waits.load_entries(lint_test_waits.BASELINE_PATH))
+        for wait in waits:
+            if wait.kind in {"partial-json", "hook-environment", "signal-window", "timeout-budget", "timer-poll"} and wait not in allowed:
+                hits.add((wait.kind, wait.scope))
+    if "20" in text and "=" in text:
+        dates, error = lint_test_dates._scan_source(text, path)
+        if error:
+            raise ValueError(error)
+        fixed = set(lint_test_dates.load_entries(lint_test_dates.BASELINE_PATH))
+        hits.update((date.kind, date.scope) for date in dates if date.kind == "query-param" and date not in fixed)
+    return hits
 
 
 def caught(case: dict) -> bool:

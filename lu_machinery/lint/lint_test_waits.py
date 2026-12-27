@@ -65,6 +65,7 @@ _WAIT_FIX = (
     "or an Event or subprocess wait with a bounded timeout"
 )
 _HINTS = {
+    "timeout-budget": "setup can consume a timeout budget. Assert a positive value at or below the cap.",
     "hook-environment": "the in-process hook can set keys outside monkeypatch. "
                         "Yield the binding inside with patch.dict(os.environ) to restore all keys.",
     "signal-window": "a signal after readiness can leave the shell blocked before its trap runs. "
@@ -226,6 +227,7 @@ class _Scanner(ast.NodeVisitor):
         self._bindings: list[dict[str, str]] = [{}]
         self._scripts: list[dict[str, str]] = [{}]
         self._outputs: list[set[str]] = [set()]
+        self._timeouts: list[float] = [0]
         self._loop_depth = 0
         self._raw: list[tuple[str, str, ast.expr]] = []
 
@@ -255,12 +257,14 @@ class _Scanner(ast.NodeVisitor):
         self._bindings.append({})
         self._scripts.append({})
         self._outputs.append(set())
+        self._timeouts.append(0)
 
     def _pop(self) -> None:
         self._stack.pop()
         self._bindings.pop()
         self._scripts.pop()
         self._outputs.pop()
+        self._timeouts.pop()
 
     def resolve(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
@@ -422,7 +426,25 @@ class _Scanner(ast.NodeVisitor):
             self._record_assigned_options(names, node.value)
         self.generic_visit(node)
 
+    def visit_Compare(self, node: ast.Compare) -> None:
+        # A request with more time than the transport cap can still arrive
+        # with less time left. Even a narrow tolerance assumes a fast runner.
+        observed, expected = node.left, node.comparators[0]
+        if (len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
+                and isinstance(observed, ast.Subscript) and isinstance(observed.slice, ast.Constant)
+                and observed.slice.value == "timeout"
+                and isinstance(expected, ast.Call) and self.resolve(expected.func) == "pytest.approx"
+                and expected.args and isinstance(expected.args[0], ast.Constant)
+                and isinstance(expected.args[0].value, (int, float))
+                and 0 < expected.args[0].value < self._timeouts[-1]):
+            self._add("timeout-budget", self._scope(), node)
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
+        for kw in node.keywords:
+            if (kw.arg == "timeout_s" and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, (int, float))):
+                self._timeouts[-1] = kw.value.value
         resolved = self.resolve(node.func)
         if node.args and resolved == "subprocess.Popen":
             self._outputs[-1].update(_json_outputs(node.args[0], self._scripts[-1]))
