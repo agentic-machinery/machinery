@@ -71,6 +71,7 @@ def pr(**changes: Any) -> dict[str, Any]:
         "title": "A change",
         "isDraft": False,
         "headRefOid": HEAD_A,
+        "isCrossRepository": False,
         "baseRefName": "main",
         "isInMergeQueue": False,
         "mergeStateStatus": "CLEAN",
@@ -629,6 +630,19 @@ def test_machinery_carbon_debt_admission_preserves_rejections(tmp_path: Path, qu
     else:
         assert "dequeue" not in mutations(fake)
         assert ("enqueue" in mutations(fake)) is (not queued)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_fork_needs_recorded_review_at_each_queue_decision(tmp_path: Path, queued: bool) -> None:
+    """Defect class: inconsistent fork review enforcement before and after queue admission."""
+    fake = FakeGitHub(pr(isInMergeQueue=queued, isCrossRepository=True))
+    fake.files = ["CHANGELOG.md"]
+    fake.comments_rows = []
+    lines, failed = keeper.run(fake, tmp_path / "fork.json", apply=True)
+    assert not failed
+    assert "reason=needs-CF" in lines[0]
+    assert "enqueue" not in mutations(fake)
+    assert ("dequeue" in mutations(fake)) is queued
 
 
 def test_trivial_head_is_ready_without_verdict(tmp_path: Path) -> None:

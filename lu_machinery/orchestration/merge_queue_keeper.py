@@ -75,7 +75,7 @@ from lu_machinery.orchestration.integration_sweep import (
 )
 from lu_machinery.publish import recovery
 from lu_machinery.publish.github import Request, request_run
-from lu_machinery.review.tiers import ReviewTier, classify_pr_files, review_satisfied
+from lu_machinery.review.tiers import ReviewTier, classify_pr_files, landing_review, review_satisfied
 from lu_machinery.secret_redactor import redact_text
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -421,7 +421,7 @@ class GitHub:
             "-R",
             self.repository,
             "--json",
-            "number,title,isDraft,headRefOid,baseRefName,autoMergeRequest,mergeStateStatus,state",
+            "number,title,isDraft,headRefOid,isCrossRepository,baseRefName,autoMergeRequest,mergeStateStatus,state",
         )
         if not isinstance(row, dict):
             raise KeeperError("current PR lookup incomplete")
@@ -1329,6 +1329,11 @@ def _base_ci_state(gh: GitHub, base: str) -> tuple[str, str | None, list[int]]:
             return "red", base_sha, sorted(red_ids)
         return "green", base_sha, []
     return "pending", base_sha, sorted(pending_ids)
+
+
+def _landing_tier(row: Mapping[str, Any], files: object, repository: str | None) -> ReviewTier:
+    tier = classify_pr_files(files, repository=repository)
+    return landing_review(tier, is_cross_repository=row.get("isCrossRepository")).tier
 
 
 def _direct_reason(
@@ -3426,7 +3431,7 @@ def run(
             comments = gh.comments(number)
             file_rows = gh.pr_file_rows(number)
             files = pr_file_paths(file_rows)
-            tier = classify_pr_files(file_rows, repository=classifier_repo)
+            tier = _landing_tier(pr, file_rows, classifier_repo)
             low_tier = tier in {"trivial", "low"}
             learner_content = changes_learner_content(files, repository=classifier_repo)
             verdict = lookup_verdict(
@@ -3658,7 +3663,7 @@ def run(
                 fresh_comments = gh.comments(number)
                 fresh_file_rows = gh.pr_file_rows(number)
                 fresh_files = pr_file_paths(fresh_file_rows)
-                fresh_tier = classify_pr_files(fresh_file_rows, repository=classifier_repo)
+                fresh_tier = _landing_tier(current, fresh_file_rows, classifier_repo)
                 fresh_low = fresh_tier in {"trivial", "low"}
                 fresh_learner = changes_learner_content(fresh_files, repository=classifier_repo)
                 fresh_verdict = lookup_verdict(
@@ -3970,7 +3975,7 @@ def run(
                             moved_comments = gh.comments(number)
                             moved_file_rows = gh.pr_file_rows(number)
                             moved_files = pr_file_paths(moved_file_rows)
-                            moved_tier = classify_pr_files(moved_file_rows, repository=classifier_repo)
+                            moved_tier = _landing_tier(current, moved_file_rows, classifier_repo)
                             moved_low = moved_tier in {"trivial", "low"}
                             moved_learner = changes_learner_content(moved_files, repository=classifier_repo)
                             moved_verdict = lookup_verdict(
@@ -4014,7 +4019,7 @@ def run(
                         file_rows = gh.pr_file_rows(number)
                         files = pr_file_paths(file_rows)
                         learner_content = changes_learner_content(files, repository=classifier_repo)
-                    tier = classify_pr_files(file_rows, repository=classifier_repo)
+                    tier = _landing_tier(current, file_rows, classifier_repo)
                     low_tier = tier in {"trivial", "low"}
                     current_verdict = lookup_verdict(
                         current_comments, head, verdict_login, learner_content=learner_content, low_tier=low_tier,

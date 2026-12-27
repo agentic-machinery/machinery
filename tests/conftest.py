@@ -4496,7 +4496,9 @@ def low_review(monkeypatch, tmp_path):
         )
         return subprocess.CompletedProcess(args, 0, json.dumps(value), "")
 
-    def admit(dest="github.com/" + REPOSITORY, environment=None):
-        publisher._refuse_incomplete_seats(dest, 1, HEAD, send, tmp_path, environment or {})
+    def admit(dest="github.com/" + REPOSITORY, environment=None, *, is_cross_repository=False):
+        publisher._refuse_incomplete_seats(
+            dest, 1, HEAD, send, tmp_path, environment or {}, is_cross_repository=is_cross_repository,
+        )
 
     return tasks, comments, statuses, files, admit

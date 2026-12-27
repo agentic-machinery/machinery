@@ -666,7 +666,7 @@ def merge_readiness_runner(runner=None):
 
 SQUASH_TEXT_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
-    "pullRequest(number:$number){id headRefOid isMergeQueueEnabled title "
+    "pullRequest(number:$number){id headRefOid isCrossRepository isMergeQueueEnabled title "
     "labels(first:100){totalCount pageInfo{hasNextPage} nodes{name}} "
     "viewerMergeHeadlineText(mergeType:SQUASH) viewerMergeBodyText(mergeType:SQUASH)}}}"
 )
@@ -730,7 +730,10 @@ def _squash_text(gh_repo, fields, dest, temp, runner, cwd, environment):
             "PR_ON_HOLD: merge refused. Ask whoever placed the hold to clear it with pr-edit "
             "--remove-labels LABEL or --title TITLE after resolution. Operator holds require operator approval."
         )
-    return {"subject": subject, "body": body, "queue": pull["isMergeQueueEnabled"], "id": pull["id"]}
+    return {
+        "subject": subject, "body": body, "queue": pull["isMergeQueueEnabled"], "id": pull["id"],
+        "isCrossRepository": pull.get("isCrossRepository"),
+    }
 
 
 QUEUE_ENTRY_QUERY = (
@@ -786,7 +789,7 @@ def _confirm_enqueued(gh_repo, number, head, dest, temp, readers, cwd, environme
     )
 
 
-def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, external_ready=False):
+def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, is_cross_repository=None, *, external_ready=False):
     """Refuse a head the merge-queue keeper would not land on its recorded verdicts (#12020).
 
     An earlier recorder posted ``fleet/cross-family-review`` success after one seat,
@@ -798,7 +801,8 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
     review is outside the recorder's regime and is not refused here, unless the head's own
     rollup carries the recorder's status: then its record was removed or rewritten, and the
     status alone is unverifiable. A High-tier or security-sensitive change still needs that
-    one recorded approval where the recorder is off. A Trivial head (``review/tiers.py``)
+    one recorded approval where the recorder is off. Forks always need a recorded approval.
+    A same-repository Trivial head (``review/tiers.py``)
     needs no recorded review in either regime; a recorded rejection or an unreadable
     record still refuses it. There is no second seat. A PR whose
     files change learner content takes its Ukrainian seats even with no Ukrainian verdict
@@ -812,7 +816,7 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
         lookup_verdict,
         pr_file_paths,
     )
-    from lu_machinery.review.tiers import UNREVIEWED_STATES, classify_pr_files
+    from lu_machinery.review.tiers import UNREVIEWED_STATES, classify_pr_files, landing_review
 
     # The setting is explicit per repository; an absent, ambiguous or non-boolean one is unverifiable.
     entry = _fleet_catalog_entry(dest, environment)
@@ -849,7 +853,10 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
         file_rows = [item for page in files for item in page]
         paths = pr_file_paths(file_rows)
         reading_sources = False
-        tier = classify_pr_files(file_rows, repository=repo_ref)
+        review = landing_review(
+            classify_pr_files(file_rows, repository=repo_ref), is_cross_repository=is_cross_repository, recorder=recorder,
+        )
+        tier = review.tier
         # A review run on a Trivial head is held to Low's non-author rule.
         low_tier = tier in {"trivial", "low"}
         content = changes_learner_content(paths, repository=repo_ref)
@@ -880,7 +887,7 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, ex
         state = "needs-CF"
     if state not in {"APPROVED", "needs-CF"}:
         raise gate.PublishBlocked(f"OPSEC: merge refused: recorded review verdict is {state} at this head.")
-    needs_approval = content or ((bool(recorder) or tier == "high") and tier != "trivial")
+    needs_approval = content or review.required
     if not needs_approval:
         try:
             from lu_machinery.review.security_paths import is_security_sensitive_change
@@ -7481,6 +7488,7 @@ def publish(
         if verb == "pr-merge":
             evidence_rows = _refuse_incomplete_seats(
                 dest, fields["number"], fields["match_head"], readiness_runner, cwd, environment,
+                default["isCrossRepository"],
             )
             if recovery_queue and not already_queued:
                 _require_enqueue_conditions(
@@ -7508,7 +7516,6 @@ def publish(
                         environment=environment,
                         match_head=head,
                     )
-                    evidence_rows = _refuse_incomplete_seats(dest, number, head, readiness_runner, cwd, environment)
                     default = _squash_text(
                         gh_repo,
                         {"number": number, "match_head": head},
@@ -7517,6 +7524,9 @@ def publish(
                         readiness_runner,
                         cwd,
                         environment,
+                    )
+                    evidence_rows = _refuse_incomplete_seats(
+                        dest, number, head, readiness_runner, cwd, environment, default["isCrossRepository"],
                     )
                     if not default["queue"]:
                         raise gate.PublishBlocked(
@@ -8845,7 +8855,7 @@ def read(
                 f"q{i}: mergeQueue(branch: {json.dumps(branch)}) {{ url }}" for i, branch in enumerate(sorted(branches))
             )
             query = (
-                "query($owner:String!,$name:String!){ rateLimit { remaining cost } repository(owner:$owner,name:$name){ pullRequests(first:100,states:OPEN){ totalCount pageInfo{hasNextPage} nodes{ id number title isDraft headRefOid baseRefName isInMergeQueue mergeStateStatus autoMergeRequest{ enabledAt } labels(first:100){totalCount pageInfo{hasNextPage} nodes{name}} } } "
+                "query($owner:String!,$name:String!){ rateLimit { remaining cost } repository(owner:$owner,name:$name){ pullRequests(first:100,states:OPEN){ totalCount pageInfo{hasNextPage} nodes{ id number title isDraft headRefOid isCrossRepository baseRefName isInMergeQueue mergeStateStatus autoMergeRequest{ enabledAt } labels(first:100){totalCount pageInfo{hasNextPage} nodes{name}} } } "
                 + aliases
                 + "\n}}"
             )

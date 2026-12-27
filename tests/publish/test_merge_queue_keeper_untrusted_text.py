@@ -17,17 +17,15 @@ import subprocess
 import unicodedata
 from pathlib import Path
 from typing import Any
+
 import pytest
+
 from lu_machinery.orchestration import merge_queue_keeper as keeper
 from lu_machinery.publish import github as publisher
 from lu_machinery.publish import recovery
 from lu_machinery.review.record_cf_verdict import build_comment
-from tests.opsec_fixtures import CATALOG
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-
-
-
-
+from tests.opsec_fixtures import CATALOG
 
 HEAD = "a" * 40
 RUN_URL = "https://github.com/unit/public/actions/runs/321"
@@ -45,6 +43,9 @@ class Transport:
         self.sent: list[tuple[str, str, str]] = []
         self.log = ""
         self.is_in_merge_queue = False
+        self.fork = False
+        self.reviews = [approval()]
+        self.filename = "scripts/example.py"
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         verb = argv[1:3]
@@ -59,10 +60,12 @@ class Transport:
         if verb == ["pr", "view"]:
             return subprocess.CompletedProcess(argv, 0, json.dumps({
                 "number": 42, "isDraft": False, "headRefOid": HEAD, "mergeStateStatus": "CLEAN",
-                "isCrossRepository": False, "baseRefName": "main",
+                "isCrossRepository": self.fork, "baseRefName": "main",
+                "statusCheckRollup": [{"__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI",
+                                       "status": "COMPLETED", "conclusion": "SUCCESS"}],
             }), "")
         if verb == ["pr", "checks"]:
-            return subprocess.CompletedProcess(argv, 0, "[]", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps([{"name": "CI Gate", "bucket": "pass", "workflow": "CI"}]), "")
         if verb == ["api", "--method"] and "graphql" in argv:
             payload = json.loads(Path(argv[argv.index("--input") + 1]).read_text())
             if payload["query"].startswith("mutation"):
@@ -74,6 +77,7 @@ class Transport:
                 }}), "")
             return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"repository": {"pullRequest": {
                 "id": "PR_node", "headRefOid": HEAD, "isMergeQueueEnabled": True, "isInMergeQueue": self.is_in_merge_queue,
+                "isCrossRepository": self.fork,
                 "title": "Change", "labels": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}},
                 "viewerMergeHeadlineText": "A change", "viewerMergeBodyText": "A change",
             }}}}), "")
@@ -81,9 +85,9 @@ class Transport:
             # pr-merge reads the recorded review seats (#12020): the approval, the PR's files
             # (#12181), fleet identity.
             if "/issues/42/comments" in argv[4]:
-                seats: object = [[approval()]]
+                seats: object = [self.reviews]
             elif "/pulls/42/files" in argv[4]:
-                seats = [[{"filename": "scripts/example.py", "status": "modified"}]]
+                seats = [[{"filename": self.filename, "status": "modified"}]]
             else:
                 seats = {"login": "driver"}
             return subprocess.CompletedProcess(argv, 0, json.dumps(seats), "")
@@ -225,6 +229,19 @@ def transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synthetic_opsec, 
         lambda request, **kwargs: publisher.request_run(request, runner=sender, env={}, **kwargs),
     )
     return sender
+
+
+def test_publisher_requires_recorded_review_for_fork(tmp_path: Path, transport: Transport) -> None:
+    """Defect class: inconsistent fork review enforcement at publication."""
+    transport.fork = True
+    transport.reviews.clear()
+    transport.filename = "CHANGELOG.md"
+    with pytest.raises(publisher.gate.PublishBlocked, match="no non-author APPROVE"):
+        publisher.publish(
+            "pr-merge", repo="unit/public", number=42, match_head=HEAD, expect_queue="true",
+            runner=transport, cwd=tmp_path, env={},
+        )
+    assert transport.sent == []
 
 
 def ejected(subject: Subject, path: Path, jobs: list[str], **state: Any) -> None:

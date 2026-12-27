@@ -26,7 +26,7 @@ therefore proven, never guessed:
 5. GitHub's latest ``fleet/cross-family-review`` status on that head must be ``success``.
    GitHub keeps one current state per context (the newest wins), so an older success
    never overrides a later failure, and a moved head carries no approval at all. A head
-   with no status at all passes only when the member's own squash diff is Trivial
+   with no status at all passes only for a same-repository member whose own squash diff is Trivial
    (``lu_machinery/review/tiers.py``; review policy section 2), which needs no review. That
    classification needs PyYAML; where it cannot be imported the member fails as before.
 
@@ -77,7 +77,7 @@ query($owner: String!, $name: String!, $branch: String!, $qualified: String!, $a
           position
           enqueuedAt
           headCommit { oid }
-          pullRequest { number state baseRefName headRefOid }
+          pullRequest { number state baseRefName headRefOid isCrossRepository }
         }
       }
     }
@@ -122,6 +122,7 @@ class Member:
     position: int
     head: str
     enqueued_at: datetime
+    cross_repository: object
 
 
 @dataclass(frozen=True)
@@ -366,7 +367,7 @@ def resolve_members(event: Event, chain: list[Squash], entries: list[dict]) -> l
         number = entry["pullRequest"]["number"]
         if number != squash.pr:
             raise GateError(f"queue commit {squash.sha[:12]} says #{squash.pr} but its entry is #{number}")
-        members.append(Member(squash, *_entry_head(event, entry, number)))
+        members.append(Member(squash, *_entry_head(event, entry, number), entry["pullRequest"].get("isCrossRepository")))
     return members
 
 
@@ -434,12 +435,13 @@ def member_tier(member: Member, *, repository: str | None = None) -> str:
     Returns ``unreadable (<reason>)`` when the classifier or Git cannot decide.
     """
     try:
-        from lu_machinery.review.tiers import classify_pr_files, diff_file_rows
+        from lu_machinery.review.tiers import classify_pr_files, diff_file_rows, landing_review
 
-        return classify_pr_files(
+        tier = classify_pr_files(
             diff_file_rows(Path.cwd(), member.squash.parent, member.squash.sha),
             repository=repository,
         )
+        return landing_review(tier, is_cross_repository=member.cross_repository).tier
     except ImportError as error:
         return f"unreadable ({type(error).__name__}: {error.name})"
     except (OSError, ValueError, subprocess.SubprocessError) as error:

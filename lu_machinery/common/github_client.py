@@ -2622,6 +2622,8 @@ def _project(row, kind):
         ]
     if kind == "pr":
         head, base = row.get("head") or {}, row.get("base") or {}
+        head_repo = (head.get("repo") or {}).get("full_name")
+        base_repo = (base.get("repo") or {}).get("full_name")
         value.update(
             isDraft=row.get("draft"),
             headRefOid=head.get("sha"),
@@ -2629,7 +2631,7 @@ def _project(row, kind):
             baseRefOid=base.get("sha"),
             baseRefName=base.get("ref"),
             merged=bool(row.get("merged_at")),
-            isCrossRepository=(head.get("repo") or {}).get("full_name") != (base.get("repo") or {}).get("full_name"),
+            isCrossRepository=not (isinstance(head_repo, str) and head_repo and head_repo == base_repo),
             autoMergeRequest=row.get("auto_merge"),
             mergeable="MERGEABLE"
             if row.get("mergeable") is True
@@ -5091,7 +5093,7 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
                 "--repo": [repo],
                 "--state": ["open"],
                 "--limit": ["1000"],
-                "--json": ["id,number,title,isDraft,headRefOid,baseRefName,labels"],
+                "--json": ["id,number,title,isDraft,headRefOid,isCrossRepository,baseRefName,labels"],
             },
             [],
             timeout=timeout,
