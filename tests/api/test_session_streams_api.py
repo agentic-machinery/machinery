@@ -160,7 +160,7 @@ def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
              "holder_harness": "dispatch-turn", "holder_task_id": "turn"}
     legacy = {"stream_id": "epic:2", "state": "active", "expires_at": (now + timedelta(minutes=20)).isoformat(),
               "holder_harness": "native", "holder_agent": "claude"}
-    attention = (attention and (policy or state == "missing")) or (policy and status in (coordinators.RELEASED_TASK_STATUSES - {"dry_run"}))
+    attention = attention and (policy or state == "missing")  # only a policy makes a report late
     roster = {"epic:1": {"name": "Expected", "stream_ids": ["epic:1"], **({"silence_minutes": 60} if policy else {})},
               "epic:2": {"name": "Legacy", "stream_ids": ["epic:2"], "silence_minutes": 60}}
     monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: roster)
@@ -1229,3 +1229,96 @@ def test_owners_roster_streamless_areas_attention_and_ledger_without_invention(m
     pub = TestClient(app).get("/api/session-streams/v1/coordinators").json()["coordinators"]
     assert all(set(r) == {"name", "state"} for r in pub)
     assert {"name": "Model, account and server routing", "state": "live"} in pub
+
+
+def test_pr3856_carried_p2_fixes_cleared_reports_open_pr_newest_sessions_and_stale_active(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: cleared report fields resurrect, open scoped PRs show as landed, >20 sessions drop newest, or stale active snapshot suppresses ended-without-successor."""
+    from lu_machinery.session_streams.model import LeaseHolder
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    # 1. Newer coordinator-report.v1 clearing need/stuck must NOT resurrect older values.
+    ctx = fixture_context(tmp_path)
+    plane = tmp_path / "comms"
+    monkeypatch.setattr(coordinators, "_plane_root", lambda _c: plane)
+    read_conn = coordinators._read_connection
+    monkeypatch.setattr(coordinators, "_read_connection", lambda c: read_conn(c, plane_root=plane))
+    with AuthorityService(root=plane) as service:
+        service.publish_message(sender="t-clear", recipients=["claude-cto"], kind="status",
+                                body=json.dumps({"schema": "coordinator-report.v1", "landed": "PR #1", "moving": "Working", "stuck": "Old blocker", "need": "Old ask"}),
+                                created_at=(now - timedelta(seconds=60)).isoformat())
+        service.publish_message(sender="t-clear", recipients=["claude-cto"], kind="status",
+                                body=json.dumps({"schema": "coordinator-report.v1", "landed": "PR #1", "moving": "Clear now", "stuck": "", "need": ""}),
+                                created_at=(now - timedelta(seconds=20)).isoformat())
+    _, rep = coordinators._last_report(ctx, {"task_id": "t-clear", "started_at": (now - timedelta(minutes=5)).isoformat()}, now)
+    assert rep == {"landed": "PR #1", "moving": "Clear now", "stuck": "", "need": ""}
+
+    # 2. >20 non-turn sessions retain the newest session in ledger, open scoped PR is NOT landed, and stale active snapshot still flags ended-without-successor.
+    store = ctx.stores.session_streams_store
+    for i in range(21):
+        h = LeaseHolder("claude", "claude-cli", f"inst-{i}", process_id=1000 + i)
+        ts_open = now - timedelta(hours=30 - i)
+        lr, _ = store.claim_remote_session(stream_id="epic:7994", holder=h, lineage_id=f"lin-{i}", ttl_seconds=600, session_id=f"sess-{i}", lease_id=f"lease-{i}", now=ts_open)
+        store.release_remote_session(lr, now=ts_open + timedelta(minutes=5))
+    t_old = (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    t_end = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    mach_repo = "agentic-machinery/machinery"
+    ended_turn = {"task_id": "t-ended", "run_nonce": "ne1", "orchestrator": {"stream": "epic:7994"}, "status": "done", "agent": "codex", "model": "gpt-6.2-sol", "started_at": t_old, "finished_at": t_end, "repository": mach_repo}
+    open_scoped = {"task_id": "w-open", "run_nonce": "wo1", "status": "done", "mode": "workspace-write", "delivery_pr": f"{mach_repo}#456", "started_at": t_old, "finished_at": t_end, "ticket": f"{mach_repo}#3584", "repository": mach_repo}
+    specs = {
+        "epic:7994": {"name": "A1 lessons", "milestone": "A1", "answers_for": "A1", "repository": "machinery", "stream_ids": ["epic:7994"], "silence_minutes": 180},
+        "area:routing": {"name": "Routing", "milestone": "Routing", "answers_for": "Routing", "repository": "machinery", "ticket_number": 3584, "stream_ids": [], "streamless": True, "configured_owner": "cto", "silence_minutes": 180},
+    }
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(store, "list_remote_projections", lambda: [
+        {"stream_id": "epic:7994", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-ended", "holder_instance_id": "ne1", "expires_at": t_end, "state": "released"},
+    ])
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {}, "tasks": [], "coordinator_active": []}, 120.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [ended_turn, open_scoped], "incomplete": False, "unreadable": 0}}, 5.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": mach_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (None, None))
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: ended_turn if tid == "t-ended" else None)
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+
+    local = TestClient(_client(ctx).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    rows = {r["id"]: r for r in local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    # Vacant CTO (empty lease store) is missing, not ended_without_successor; released A1 turn stays ended_without_successor even when active snapshot is stale (120s).
+    assert rows["cto"]["owner_state"] == "missing" and rows["cto"]["attention"] is True
+    assert rows["area:routing"]["owner_state"] == "missing" and rows["area:routing"]["attention"] is True
+    assert rows["epic:7994"]["owner_state"] == "ended_without_successor" and rows["epic:7994"]["attention"] is True
+    # Open scoped delivery without delivery_merge_sha must NOT appear in streamless ledger landed PRs.
+    r_ledger = local.get("/api/session-streams/v1/coordinators/area:routing").json()["ledger"]
+    assert r_ledger["entries"] and r_ledger["entries"][0]["landed"] == []
+    # Newest of 21 lease sessions must be retained in the 20-entry ledger.
+    a1_ledger = local.get("/api/session-streams/v1/coordinators/epic:7994").json()["ledger"]
+    newest_iso = (now - timedelta(hours=10)).isoformat().replace("+00:00", "Z")
+    assert any(e["source"] == "lease" and e["started_at"] == newest_iso for e in a1_ledger["entries"])
+
+    # 3. F1 & F7: a native driver lease (TTL-expired OR released in the real store) without a successor reports ended_without_successor + attention; an unreadable dispatch-turn lease stays unknown without attention.
+    monkeypatch.undo()
+    ctx_nat = fixture_context(tmp_path / "native_ttl")
+    nat_store = ctx_nat.stores.session_streams_store
+    nat_h = LeaseHolder("claude", "claude-cli", "nat-ttl", process_id=2001)
+    lr_ttl, _ = nat_store.claim_remote_session(stream_id="epic:7994", holder=nat_h, lineage_id="lin-ttl", ttl_seconds=600, session_id="sess-ttl", lease_id="lease-ttl", now=now - timedelta(hours=2))
+    monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: specs)
+    monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
+    monkeypatch.setattr(coordinators, "_seat_streams", lambda _s, _c: {"cto": "epic:99"})
+    monkeypatch.setattr(coordinators, "active_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"live_by_repository": {}, "tasks": [], "coordinator_active": []}, 5.0)))
+    monkeypatch.setattr(coordinators, "recent_snapshot", lambda _c: SimpleNamespace(read_stored=lambda wake=False: ({"coordinator_inventory": {"records": [], "incomplete": False, "unreadable": 0}}, 5.0)))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda _c: ({"machinery": mach_repo}, [], True))
+    monkeypatch.setattr(coordinators, "_last_report", lambda _c, _t, _n: (None, None))
+    monkeypatch.setattr(coordinators, "stored_owner_waits", lambda _c: {"availability": "available", "items": []})
+    nat_local = TestClient(_client(ctx_nat).app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    ttl_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert ttl_rows["epic:7994"]["owner_state"] == "ended_without_successor" and ttl_rows["epic:7994"]["roster_state"] == "ended" and ttl_rows["epic:7994"]["attention"] is True and ttl_rows["epic:7994"]["resting"] is False
+    nat_store.release_remote_session(lr_ttl, now=now - timedelta(hours=1))
+    rel_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert rel_rows["epic:7994"]["owner_state"] == "ended_without_successor" and rel_rows["epic:7994"]["roster_state"] == "ended" and rel_rows["epic:7994"]["attention"] is True
+    # F7: released dispatch-turn lease with unreadable task record stays unknown, not ended_without_successor.
+    monkeypatch.setattr(nat_store, "list_remote_projections", lambda: [
+        {"stream_id": "epic:7994", "holder_harness": "dispatch-turn", "holder_agent": "codex", "holder_task_id": "t-broken", "holder_instance_id": "nb1", "expires_at": t_end, "state": "released"},
+    ])
+    monkeypatch.setattr(coordinators.task_store, "read", lambda tid, nonce=None, **kw: (_ for _ in ()).throw(coordinators.task_store.TaskRecordError("corrupt")))
+    unr_rows = {r["id"]: r for r in nat_local.get("/api/session-streams/v1/coordinators").json()["coordinators"]}
+    assert unr_rows["epic:7994"]["state"] == "unknown" and unr_rows["epic:7994"]["owner_state"] == "unknown" and unr_rows["epic:7994"]["attention"] is False

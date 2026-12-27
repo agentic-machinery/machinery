@@ -14,7 +14,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Fleet</h1>
-      <p class="purpose">Who is working now and on what, recently finished work, and folded cleanup decisions, Comms counters, seats, and ACP discussions.</p>
+      <p class="purpose">Who owns each area and how it goes, who is working now, recently finished work, and folded cleanup decisions, Comms counters, seats, and ACP discussions.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,7 +31,13 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <!-- Workers first, then recently finished; cleanup decisions, Comms counters and seats fold unless they need action. -->
+  <!-- Area owners first, then active workers and recently finished; cleanup decisions, Comms counters and seats fold unless they need action. -->
+  <section class="wide stacked" id="owners">
+    <h2>Owners <span class="age" id="owners-age">Loading…</span></h2>
+    <p id="owners-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="owners-content">Loading…</div>
+    <div id="owner-ledger" class="owner-ledger" hidden></div>
+  </section>
   <section class="wide stacked" id="fleet">
     <h2>Agents at work <span class="age" id="workers-age">Loading…</span></h2>
     <p id="workers-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -625,8 +631,176 @@ function renderCloudSessions(cloud) {
     + (older.length ? collapsed("outside", `${older.length} earlier cloud test sessions`, table(headers, older, true)) : "");
 }
 
+const OWNERS_URL = "/api/session-streams/v1/coordinators";
+const OWNER_STATE_META = {
+  works: ["Works", "ok"], waits: ["Waits", "ok"], silent: ["Silent (overdue)", "bad"],
+  ended_without_successor: ["Ended without a successor", "bad"], missing: ["Not running", "bad"],
+  unowned: ["No owner", "warn"], resting: ["Resting", "muted"], unknown: ["Unknown", "warn"],
+};
+const ATTENTION_REASON_WORDS = {
+  report_overdue: "Silent past reporting limit", ended_without_successor: "Ended without a successor",
+  supervisor_dead: "Process died without a successor", missing: "Not running",
+};
+const GITHUB_ITEM_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/[1-9]\d*$/;
+let selectedOwnerId = null, ownerLedgerSeq = 0, activeOwnerLedgerCtrl = null;
+
+function ownerGitHubLink(item, kind, fallback) {
+  if (!item) return escapeHtml(fallback);
+  const label = escapeHtml(item.name || item.ticket || fallback);
+  const m = typeof item.url === "string" && item.url.match(GITHUB_ITEM_RE);
+  return m && m[1] === kind ? `<a href="${escapeHtml(item.url)}">${label}</a>` : label;
+}
+
+function ownerStateOf(row) {
+  if (typeof row?.owner_state === "string" && Object.hasOwn(OWNER_STATE_META, row.owner_state)) return row.owner_state;
+  if (row?.attention_reason === "report_overdue") return "silent";
+  if (row?.attention_reason === "ended_without_successor") return "ended_without_successor";
+  if (row?.state === "running") return "works";
+  if (row?.state === "waiting") return "waits";
+  if (row?.state === "missing") return row?.attention ? "missing" : row?.resting ? "resting" : "unowned";
+  return "unknown";
+}
+
+function ownerLandedCell(row) {
+  if (row.owner_kind === "cto" && row.id === "cto" && !row.landed) return text("—", "muted");
+  const parts = [], res = row.results_24h;
+  const merged = Array.isArray(res?.merged_prs) ? res.merged_prs.map(pr => ownerGitHubLink(pr, "pull", "PR")) : [];
+  const totalMerged = typeof res?.merged_prs_count === "number" ? res.merged_prs_count : 0;
+  if (merged.length) parts.push(merged.join(", ") + (totalMerged > merged.length ? ` (+${totalMerged - merged.length} other)` : ""));
+  else if (res && res.status !== "unknown" && totalMerged > 0) parts.push(`${totalMerged} merged`);
+  if (row.landed) parts.push(escapeHtml(row.landed));
+  const openPrs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => ownerGitHubLink(pr, "pull", "PR")) : [];
+  if (openPrs.length) parts.push(`<span class="muted">Open: ${openPrs.join(", ")}${row.pull_requests_complete === false ? " (incomplete)" : ""}</span>`);
+  else if (row.pull_requests_complete === false) parts.push('<span class="warn">Open PRs: unknown</span>');
+  if (res && (res.status === "partial" || res.complete === false)) parts.push('<span class="warn">24h results incomplete</span>');
+  return parts.length ? td(parts.join("<br>")) : text(res?.status === "unknown" && !row.landed ? "Unknown" : "None", "muted");
+}
+
+function ownerNeedsCell(row) {
+  const needs = [row.need, row.blocker && row.blocker.toLowerCase() !== "none reported" ? row.blocker : null,
+    ...(Array.isArray(row.waits) ? row.waits.filter(w => w?.source === "owner_wait").map(w => w.summary) : [])]
+    .filter((v, i, a) => v && a.indexOf(v) === i);
+  return needs.length ? td(needs.map(escapeHtml).join("<br>"), row.attention ? "warn" : "") : text("—", "muted");
+}
+
+function ownerWorkersCell(row) {
+  if (!Array.isArray(row.workers)) return text(row.owner_kind === "cto" && row.id === "cto" ? "—" : "Unknown", "muted");
+  if (!row.workers.length) return row.workers_complete === false ? text("Unknown (incomplete)", "warn") : text("None", "muted");
+  const lines = row.workers.map(w => escapeHtml(`${displayAgent(w.agent) || "Agent"}${w.model ? ` · ${w.model}` : ""}${w.job ? ` (${w.job})` : ""}`));
+  if (row.workers_complete === false) lines.push('<span class="warn">Incomplete</span>');
+  return td(lines.join("<br>"));
+}
+
+function ownerRowCells(row) {
+  const st = ownerStateOf(row), [stLabel, stTone] = OWNER_STATE_META[st] || ["Unknown", "warn"], id = typeof row.id === "string" ? row.id : "";
+  const titleHtml = id ? `<button type="button" class="owner-ledger-btn" data-owner-id="${escapeHtml(id)}" aria-expanded="${String(selectedOwnerId === id)}">${escapeHtml(row.name || "Unknown")}</button>` : `<strong>${escapeHtml(row.name || "Unknown")}</strong>`;
+  const answers = row.answers_for && row.answers_for !== row.name ? `<div class="muted owner-sub">${escapeHtml(row.answers_for)}</div>` : "";
+  const goal = row.goal?.url ? {name: row.goal.ticket || row.goal.title || row.name, url: row.goal.url} : (row.milestone?.url ? row.milestone : null);
+  const tkt = goal ? `<div class="owner-sub" data-entry-id="owner:${escapeHtml(id || row.name || "")}">${ownerGitHubLink(goal, "issues", goal.name || "")}</div>` : "";
+  const who = row.owner_label ? escapeHtml(displayAgent(row.owner_label)) : '<span class="muted">No owner</span>';
+  const model = row.model ? `<div class="muted owner-sub">${escapeHtml(row.model)}</div>` : "";
+  const times = [row.since_at ? `Since ${utc(row.since_at)}` : null, row.until_at ? `Until ${utc(row.until_at)}` : row.ended_at ? `Ended ${utc(row.ended_at)}` : null].filter(Boolean);
+  const reportNote = st === "silent" && row.last_report_at ? `<div class="muted owner-sub">Last report ${escapeHtml(relative(row.last_report_at))}</div>` : "";
+  return [
+    td(`${titleHtml}${answers}${tkt}`), td(`${who}${model}`),
+    td(times.length ? times.map(escapeHtml).join("<br>") : '<span class="muted">—</span>'),
+    td(`<span class="owner-state is-${escapeHtml(st)} ${stTone}">${escapeHtml(stLabel)}</span>${reportNote}`, row.attention ? "bad" : ""),
+    ownerWorkersCell(row), ownerLandedCell(row), ownerNeedsCell(row), text(row.next || null, row.next ? "" : "muted"),
+  ];
+}
+
+function renderOwners(view) {
+  if (!Array.isArray(view?.coordinators)) return unknown("owners data unavailable");
+  const noticeHtml = view.registry_available !== true ? '<p class="warn">Area roster unavailable.</p>' : view.reporting_policy_available !== true ? '<p class="warn">Reporting policy unavailable.</p>' : "";
+  const attn = view.coordinators.filter(r => r?.attention === true);
+  const attnHtml = attn.length ? `<div class="owners-attention" id="owners-attention"><h3>Needs attention</h3><ul>${attn.map(r => {
+    const why = ATTENTION_REASON_WORDS[r.attention_reason] || OWNER_STATE_META[ownerStateOf(r)]?.[0] || "Needs attention";
+    const btn = typeof r.id === "string" && r.id ? `<button type="button" class="owner-ledger-btn bad" data-owner-id="${escapeHtml(r.id)}">${escapeHtml(r.name || r.id)}</button>` : `<strong class="bad">${escapeHtml(r.name || "Unknown")}</strong>`;
+    return `<li>${btn} — <span class="bad">${escapeHtml(why)}</span></li>`;
+  }).join("")}</ul></div>` : "";
+  const isResting = r => r?.attention !== true && (r?.resting === true || ownerStateOf(r) === "resting");
+  const rank = r => (r.attention ? 0 : ownerStateOf(r) === "unowned" ? 2 : 1);
+  const active = view.coordinators.filter(r => !isResting(r)).sort((a, b) => rank(a) - rank(b) || String(a.name || "").localeCompare(String(b.name || "")));
+  const resting = view.coordinators.filter(isResting).sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+  const mainTable = active.length ? table(["Area", "Owner & model", "Since / Until", "State", "Workers now", "Landed today", "Needs", "Next"], active.map(ownerRowCells), true) : '<p class="muted">No active area owners recorded.</p>';
+  const restingBlock = resting.length ? collapsed("owners", `${resting.length} resting ${resting.length === 1 ? "area" : "areas"}`, table(["Area", "What it answers for", "Last state", "Last report"], resting.map(r => [
+    td(r.id ? `<button type="button" class="owner-ledger-btn" data-owner-id="${escapeHtml(r.id)}">${escapeHtml(r.name || r.id)}</button>` : escapeHtml(r.name || "Unknown")),
+    text(r.answers_for || r.milestone?.name || null), text(OWNER_STATE_META[ownerStateOf(r)]?.[0] || "Resting", "muted"), text(r.last_report_at ? relative(r.last_report_at) : null, "muted"),
+  ]), true)) : "";
+  return noticeHtml + attnHtml + mainTable + restingBlock;
+}
+
+function renderOwnerLedger(detail) {
+  const coord = detail?.coordinator, ledger = detail?.ledger;
+  if (!coord || !ledger || !Array.isArray(ledger.entries)) return '<p class="error">Area ledger unavailable.</p>';
+  const srcBits = Object.entries(ledger.sources || {}).map(([k, v]) => `<span class="journal-tag ${["ok", "none", "not_applicable"].includes(v) ? "muted" : "warn"}">${escapeHtml(k.replaceAll("_", " "))}: ${escapeHtml(String(v).replaceAll("_", " "))}</span>`).join(" ");
+  const entries = ledger.entries.map(e => {
+    const landedParts = [...(Array.isArray(e.landed) ? e.landed.map(pr => ownerGitHubLink(pr, "pull", "PR")) : []), ...(e.landed_summary ? [escapeHtml(e.landed_summary)] : [])];
+    const pts = Array.isArray(e.open_points) && e.open_points.length ? e.open_points.map(escapeHtml).join("<br>") : '<span class="muted">—</span>';
+    return [td(`${e.owner ? escapeHtml(displayAgent(e.owner)) : '<span class="muted">Unknown</span>'}${e.model ? `<div class="muted owner-sub">${escapeHtml(e.model)}</div>` : ""}`), text(e.state || null), text(e.started_at ? utc(e.started_at) : null, "num"), text(e.ended_at ? utc(e.ended_at) : null, "num"), text(e.handover || null, e.handover ? "" : "muted"), landedParts.length ? td(landedParts.join("<br>")) : text("—", "muted"), td(pts)];
+  });
+  const trackerPts = Array.isArray(ledger.open_points) && ledger.open_points.length ? `<p class="warn"><strong>Open tracker points:</strong> ${ledger.open_points.map(p => escapeHtml(p.summary)).join(" · ")}</p>` : "";
+  return `<div class="owner-ledger-head"><h3>Area ledger: ${escapeHtml(coord.name || coord.id || "Unknown")}</h3><button type="button" class="retry" id="owner-ledger-close">Close</button></div><div class="journal-meta">${srcBits}</div>${trackerPts}`
+    + (entries.length ? table(["Owner & model", "State", "Start", "End", "Hand-over", "Landed changes", "Open points"], entries, true) : '<p class="muted">No earlier owners recorded in available sources.</p>');
+}
+
+function syncOwnerExpanded(ownerId) {
+  const sec = typeof document === "object" && document?.getElementById ? document.getElementById("owners") : null;
+  for (const b of sec?.querySelectorAll?.("button[data-owner-id]") || []) b.setAttribute?.("aria-expanded", String(b.dataset?.ownerId === ownerId));
+}
+
+async function openOwnerLedger(ownerId, {silent = false} = {}) {
+  const box = typeof document === "object" && document?.getElementById ? document.getElementById("owner-ledger") : null;
+  if (!box || typeof ownerId !== "string" || !ownerId) return;
+  selectedOwnerId = ownerId;
+  const seq = ++ownerLedgerSeq;
+  activeOwnerLedgerCtrl?.abort?.();
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  activeOwnerLedgerCtrl = ctrl;
+  box.hidden = false;
+  if (!silent) { syncOwnerExpanded(ownerId); box.innerHTML = `<p class="muted">Loading ledger for ${escapeHtml(ownerId)}…</p>`; box.scrollIntoView?.({behavior: "smooth", block: "nearest"}); }
+  try {
+    const resp = await fetch(`${OWNERS_URL}/${encodeURIComponent(ownerId)}`, {cache: "no-store", headers: {Accept: "application/json"}, ...(ctrl ? {signal: ctrl.signal} : {})});
+    if (seq !== ownerLedgerSeq || ownerId !== selectedOwnerId) return;
+    if (!resp.ok) { box.innerHTML = `<div class="owner-ledger-head"><h3>Area ledger</h3><button type="button" class="retry" id="owner-ledger-close">Close</button></div><p class="error">${resp.status === 403 ? "Area ledger isn't available in this view." : `Area ledger unavailable (HTTP ${resp.status}).`}</p>`; return; }
+    const detail = JSON.parse(await resp.text());
+    if (seq !== ownerLedgerSeq || ownerId !== selectedOwnerId) return;
+    Machinery.replaceHtmlPreservingFocus(box, renderOwnerLedger(detail));
+  } catch (error) {
+    if (error?.name === "AbortError" || seq !== ownerLedgerSeq || ownerId !== selectedOwnerId) return;
+    box.innerHTML = '<div class="owner-ledger-head"><h3>Area ledger</h3><button type="button" class="retry" id="owner-ledger-close">Close</button></div><p class="error">Area ledger could not load.</p>';
+  } finally {
+    if (activeOwnerLedgerCtrl === ctrl) activeOwnerLedgerCtrl = null;
+  }
+}
+
+function refreshOpenOwnerLedger() { if (selectedOwnerId) void openOwnerLedger(selectedOwnerId, {silent: true}); }
+
+function bindOwnersPanel() {
+  const section = typeof document === "object" && document?.getElementById ? document.getElementById("owners") : null;
+  if (!section || section._ownersBound || typeof section.addEventListener !== "function") return;
+  section._ownersBound = true;
+  section.addEventListener("click", event => {
+    const btn = event.target?.closest?.("button[data-owner-id]");
+    if (btn?.dataset?.ownerId) { void openOwnerLedger(btn.dataset.ownerId); return; }
+    if (event.target?.closest?.("#owner-ledger-close")) {
+      selectedOwnerId = null;
+      syncOwnerExpanded(null);
+      const box = document.getElementById("owner-ledger");
+      if (box) { box.hidden = true; box.innerHTML = ""; }
+    }
+  });
+}
+
 function renderChips(latest) {
   const out = [];
+  if (Array.isArray(latest.owners?.coordinators)) {
+    const attn = latest.owners.coordinators.filter(r => r?.attention === true).length;
+    const liveOwners = latest.owners.coordinators.filter(r => ["works", "waits"].includes(ownerStateOf(r))).length;
+    out.push(attn > 0
+      ? chip("#owners", attn, attn === 1 ? "owner needs attention" : "owners need attention", "bad")
+      : chip("#owners", liveOwners, liveOwners === 1 ? "active owner" : "active owners"));
+  }
   if (latest.workers) {
     const fresh = workerSnapshotState(latestWorkerInputs?.reading) === "fresh";
     const hosts = Array.isArray(latest.workers.hosts) ? latest.workers.hosts : [];
@@ -695,6 +869,7 @@ function expireWorkerReadings(_panel, _latest, updateChips, now = Date.now()) {
 }
 
 const PANELS = [
+  {id: "owners", label: "Owners", urls: [OWNERS_URL], render: renderOwners, onData: refreshOpenOwnerLedger},
   {id: "workers", label: "Agent fleet", urls: ["/api/fleet/workers/v1", "/api/delegate/active"],
     sourceLabels: ["Servers", "Dispatch details"], withReadings: true,
     render: (fleet, active, [reading], now) => renderWorkers(fleet, active, workerSnapshotState(reading, now)),
@@ -913,6 +1088,7 @@ function bindDiscussionsPanel() {
   });
 }
 
+bindOwnersPanel();
 bindDiscussionsPanel();
 if (forwardLegacyCommsLink()) {
   runner.start = () => {};

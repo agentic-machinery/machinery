@@ -85,14 +85,9 @@
       </div>
     </details>
   </section>
-  <section class="wide stacked brief-fold" id="coordinators">
-    <details id="coordinators-disclosure" data-fold-key="coordinators">
-      <summary>Coordinators <span class="age" id="coordinators-age"></span></summary>
-      <div class="brief-fold-body">
-        <p id="coordinators-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-        <div id="coordinators-content">Open to load coordinators…</div>
-      </div>
-    </details>
+  <section class="wide brief-section" id="brief-owners" aria-labelledby="brief-owners-title">
+    <h2 id="brief-owners-title" class="visually-hidden">Area owners</h2>
+    <div id="brief-owners-content" class="brief-owners-line">Loading area owners…</div>
   </section>
   <section class="wide stacked brief-fold" id="disk">
     <details id="disk-disclosure" data-fold-key="disk">
@@ -833,52 +828,21 @@ function renderAlerts(alerts) {
     + (info.length ? `<h3>Recent information</h3>${table(INFO_HEAD, info.map(alertRow), true)}` : "") + beat;
 }
 
-const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Finished", missing: "Not running"};
-const COORDINATOR_ENDED = {ended: "Ended", succeeded_by: "Ended, a newer one followed", resting: "No run recorded"};
-const COORDINATOR_REPORT = {none: "No report yet", overdue: "Report overdue", not_applicable: "No report required"};
-
-function coordinatorLink(item, kind, fallback, coordinator) {
-  if (!item) return escapeHtml(fallback);
-  const label = escapeHtml(item.name || fallback);
-  const match = typeof item.url === "string" && item.url.match(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/[1-9]\d*$/);
-  return match && match[1] === kind ? `<a href="${escapeHtml(item.url)}" data-detail-key="${escapeHtml(coordinator)}">${label}</a>` : label;
-}
-
-function coordinatorRowCells(row) {
-  const state = COORDINATOR_STATE[row.state] || "Unknown";
-  const report = COORDINATOR_REPORT[row.report_state] || (toDate(row.last_report_at) ? utc(row.last_report_at) : "Unknown");
-  const milestone = coordinatorLink(row.milestone, "issues", "Milestone unknown", row.name);
-  const prs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => coordinatorLink(pr, "pull", "Pull request", row.name)) : null;
-  const prText = prs?.length ? prs.join(", ") + (row.pull_requests_complete ? "" : " (some repositories unknown)") : row.pull_requests_complete ? "None" : "Unknown";
-  const workers = Array.isArray(row.workers) ? row.workers.map(w => `${displayAgent(w.agent) || "Unknown agent"} (${w.state})`).join(", ") || "None" : "Unknown";
-  const ctxPct = typeof row.context_percent === "number" && Number.isFinite(row.context_percent) ? `${row.context_percent.toFixed(1)}%` : "Unknown";
-  const reportTime = row.report_state === "overdue" && toDate(row.last_report_at) ? ` (${utc(row.last_report_at)})` : "";
-  return [
-    td(`<strong>${escapeHtml(row.name || "Unknown")}</strong><br>${escapeHtml(row.coordinator || "Unknown")} · ${escapeHtml(row.model || "Unknown")}`),
-    td(`<strong>${escapeHtml(state)}</strong><br>${escapeHtml(report + reportTime)}`, row.attention === true ? "bad" : ""),
-    td(row.state === "finished" || (row.state === "missing" && row.attention !== true) ? `${milestone}<br>None. Last work: ${escapeHtml(row.landed || row.task || "Unknown")}`
-      : `${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
-      + (row.landed ? `<br>Landed: ${escapeHtml(row.landed)}` : "") + (row.need ? `<br>Needs: ${escapeHtml(row.need)}` : "")),
-    td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(ctxPct)}<br>Open PRs: ${prText}`),
-  ];
-}
-
-function endedCoordinatorCells(row) {
-  return [text(row.name), text(COORDINATOR_ENDED[row.roster_state]), text(relative(row.last_report_at)), text(row.landed || row.task)];
-}
-
-function renderCoordinators(view) {
-  if (!Array.isArray(view?.coordinators)) return unknown("coordinator data unavailable");
-  const cols = ["Coordinator", "Status and last report", "Current work", "Workers and links"];
-  const over = r => r.attention !== true && Object.hasOwn(COORDINATOR_ENDED, r.roster_state);
-  const current = view.coordinators.filter(r => !over(r)).sort((a, b) => (b.attention === true) - (a.attention === true)).map(coordinatorRowCells);
-  const others = view.coordinators.filter(over);
-  const notice = view.registry_available !== true ? '<p class="warn">Coordinator roster unavailable.</p>'
-    : view.reporting_policy_available !== true ? '<p class="warn">Reporting policy unavailable.</p>' : "";
-  const primary = current.length ? table(cols, current, true) : '<p class="muted">No coordinator is running.</p>';
-  const restBlock = others.length
-    ? `<details class="brief-subfold" data-subfold-key="coordinators-others"${subfoldOpenAttr("coordinators-others")}><summary>${others.length} not running: last work</summary>${table(["Coordinator", "Status", "Last report", "Last work"], others.map(endedCoordinatorCells), true)}</details>` : "";
-  return notice + primary + restBlock;
+function renderBriefOwners(src, reading = null, now = Date.now()) {
+  const st = src ? sourceFreshness(src, briefElapsedSeconds(reading, now)) : {state: "unknown", reason: "unavailable"};
+  const link = '<a href="/fleet#owners">Fleet owners →</a>';
+  const c = src?.owners;
+  if (st.state === "unknown" || !c || typeof c !== "object") {
+    return `<span class="brief-machinery-title">Owners:</span> <span class="warn">unknown (${escapeHtml(plainReason(st.reason) || "unavailable")})</span> · ${link}`;
+  }
+  const bits = [], live = (c.working || 0) + (c.waiting || 0), unk = c.unknown || 0;
+  if (live > 0 || !unk) bits.push(`<strong>${live}</strong> working`);
+  if (c.attention > 0) bits.push(`<strong class="bad">${c.attention}</strong> ${c.attention === 1 ? "needs" : "need"} attention`);
+  if (unk > 0) bits.push(`<strong class="warn">${unk}</strong> unknown`);
+  if (c.unowned > 0) bits.push(`<strong class="warn">${c.unowned}</strong> without owner`);
+  if (c.resting > 0) bits.push(`${c.resting} resting`);
+  const stale = st.state === "stale" ? ' <span class="warn">(stale)</span>' : "";
+  return `<span class="brief-machinery-title">Owners:</span> ${bits.join(" · ")}${stale} — ${link}`;
 }
 
 const DISK_HEAD = ["Category", "Size", "Share of used", "7-day change", "Oldest item", "Limit", "Over limit"];
@@ -1016,7 +980,6 @@ function renderChips(brief, reading = null, now = Date.now(), journalState = nul
 
 const FOLD_PANELS = {
   alerts: {label: "Alerts", url: "/api/ops/v1/alerts", render: renderAlerts, reading: null, loaded: false, busy: false, lastHtml: ""},
-  coordinators: {label: "Coordinators", url: "/api/session-streams/v1/coordinators", render: renderCoordinators, reading: null, loaded: false, busy: false, lastHtml: ""},
   disk: {label: "Disk", url: "/api/ops/v1/disk", render: renderDisk, reading: null, loaded: false, busy: false, lastHtml: ""},
   tools: {label: "Tool check", url: "/api/ops/v1/tool-readiness", render: renderTools, reading: null, loaded: false, busy: false, lastHtml: ""},
 };
@@ -1196,7 +1159,7 @@ function feedOwnerWaits(brief, reading) {
 
 const BRIEF_CONTENT_IDS = [
   "brief-running-content", "brief-cloud-content", "brief-ended-content", "brief-owner-orders-content", "brief-blocked-content", "brief-limits-content", "brief-delivered-content",
-  "brief-machinery-content", "repo-status-content",
+  "brief-machinery-content", "brief-owners-content", "repo-status-content",
 ];
 
 // False when the page holds the write back, for example while its text is selected: the next paint then tries again.
@@ -1271,6 +1234,11 @@ function paintBrief(now = Date.now(), forceRender = false) {
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
     paintSection("brief-machinery", machSig, renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
   }
+  const ownSrc = brief.blocked?.sources?.coordinators;
+  const ownSig = `${sourceFreshness(ownSrc, elapsed).state}|${JSON.stringify(ownSrc?.owners || null)}`;
+  if (forceRender || lastSectionStates.get("brief-owners") !== ownSig || !lastRenderedHtml.has("brief-owners-content")) {
+    paintSection("brief-owners", ownSig, renderBriefOwners(ownSrc, briefReading, now));
+  }
   const chipsEl = document.getElementById("chips");
   if (chipsEl) {
     const nextChips = renderChips(brief, briefReading, now, jState);
@@ -1328,7 +1296,6 @@ async function refreshBrief() {
     }
     if (retryBtn) retryBtn.hidden = true;
     syncFoldDisclosure("alerts", brief.machinery?.alerts?.problem === true);
-    syncFoldDisclosure("coordinators", brief.blocked?.sources?.coordinators?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
     syncFoldDisclosure("tools", false);  // opened by hand only; while open it is read again here
     syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
@@ -1377,7 +1344,7 @@ async function refreshBrief() {
 }
 
 function openFoldById(key) {
-  if (!["alerts", "coordinators", "disk", "tools", "repo-status"].includes(key)) return;
+  if (!["alerts", "disk", "tools", "repo-status"].includes(key)) return;
   manualFoldState.set(key, true);
   const details = document.getElementById(`${key}-disclosure`);
   syncFoldDisclosure(key, details?.dataset?.hasProblem === "1");
