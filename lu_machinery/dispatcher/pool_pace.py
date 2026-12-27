@@ -13,11 +13,13 @@ and the verdict and account choice live in one place:
   to fall back on (:func:`fallback_siblings`) runs at full speed; the even line does not hold it
   back. Without a fallback sibling, the existing 24-hour final-day rule (:func:`in_final_day`)
   applies. A ``too_slow`` verdict also wins over the even line, at any distance from the reset.
-* **Account choice** (:func:`choose`): among eligible routes of the dispatch's agent, the account
-  that resets first is used first, unless an account is kept for reviews
-  (:func:`is_review_reserved`, currently ``agy:gemini:b``). Pools already at or below
-  ``TARGET_LEFT_PCT`` remaining do not crowd out siblings with more room; equal resets break ties
-  by highest pace deficit, most remaining room, default label, then sorted label.
+* **Account choice** (:func:`choose`): the account that resets first is used first. An account that is
+  ``too_fast`` gives up that place to a sibling measured ``ok`` or ``too_slow`` that can take the work now.
+
+  A sibling cannot take it now while it is kept for reviews (:func:`is_review_reserved`, currently
+  ``agy:gemini:b``), ahead of its even line, or at or below ``TARGET_LEFT_PCT`` remaining. Equal resets break
+  ties by highest pace deficit, most remaining room, default label, then sorted label. The record's ``reason``
+  names the first of these rules that separates the chosen account from the next best (``CHOICE_RULES``).
 
 Hard filters come first: a used-up or reserved pool (``near_cap``) is unusable, and
 ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
@@ -60,6 +62,12 @@ VERDICT_LABELS: dict[str, str] = {
     "used_up": "used up",
     "unknown": "unknown",
 }
+
+# What each place of the sort key in :func:`choose` is called when it decides, in the order of the key.
+CHOICE_RULES = ("sibling_kept_for_reviews", "sibling_ahead_of_line", "sibling_too_fast", "full_speed_window",
+                "sibling_at_target", "earliest_reset", "largest_deficit", "most_room", "default_account", "first_label")
+# Every reason of a paced choice: a rule, no second account to compare with, or the default waiting on its line.
+CHOICE_REASONS = frozenset({*CHOICE_RULES, "only_eligible", "default_ahead_of_line"})
 
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
                 "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour", "burn_3h_pct_per_hour",
@@ -511,6 +519,18 @@ def pool_verdicts(
     }
 
 
+def giving_way(accounts: Mapping[str, tuple[object, float | None]]) -> set[str]:
+    """The ``too_fast`` accounts among siblings, given as (verdict, room), that lose their first place.
+
+    None does unless a sibling is measured ``ok`` or ``too_slow`` with room above target: an unknown one proves
+    nothing, and one at its last share would only run dry.
+    """
+    if not any(verdict in ("ok", "too_slow") and (room is None or room > TARGET_LEFT_PCT)
+               for verdict, room in accounts.values()):
+        return set()
+    return {name for name, (verdict, _room) in accounts.items() if verdict == "too_fast"}
+
+
 def rank_key(
     full_speed: bool,
     deficit: float,
@@ -518,11 +538,14 @@ def rank_key(
     room: float | None,
     *,
     reserved: bool = False,
-) -> tuple[int, tuple[int, float], int, tuple[int, float], float, tuple[int, float]]:
-    """Sort key (smaller is preferred): non-reserved, full-speed window, room above target, earliest reset, deficit, room."""
+    too_fast: bool = False,
+) -> tuple[int, int, tuple[int, float], int, tuple[int, float], float, tuple[int, float]]:
+    """Sort key (smaller is preferred): non-reserved, not too fast, full-speed window, room above target, earliest
+    reset, deficit, room. ``too_fast`` is for an account in :func:`giving_way`."""
     at_target = room is not None and room <= TARGET_LEFT_PCT
     return (
         1 if reserved else 0,
+        1 if too_fast else 0,
         (0, reset.timestamp()) if full_speed and reset is not None else (1, 0.0),
         1 if at_target else 0,
         (0, reset.timestamp()) if reset is not None else (1, 0.0),
@@ -640,15 +663,22 @@ def choose(
     if not ranked:
         return keep_default("none_behind_pace")
     ahead = {label for label in ranked if record["candidates"][label]["starts_at"] is not None}
-    chosen = min(ranked, key=lambda label: (
-        1 if ranked[label][4] else 0,
-        label in ahead,
-        *rank_key(ranked[label][0], ranked[label][1], ranked[label][2], ranked[label][3], reserved=ranked[label][4]),
-        0 if label == default else 1,
-        label,
-    ))
-    record.update(chosen=chosen, source="pace",
-                  reason="default_ahead_of_line" if default_waits and chosen in on_line else "largest_deficit")
+    behind = giving_way({label: (record["candidates"][label].get("verdict"), rank[3]) for label, rank in ranked.items()})
+
+    def key(label: str) -> tuple[Any, ...]:
+        """One place per name in ``CHOICE_RULES``."""
+        full_speed, deficit, reset, room, reserved = ranked[label]
+        rank = rank_key(full_speed, deficit, reset, room, reserved=reserved, too_fast=label in behind)
+        return (rank[0], label in ahead, *rank[1:], label != default, label)
+
+    chosen, *others = sorted(ranked, key=key)
+    reason = "only_eligible"
+    if others:
+        reason = next(rule for rule, mine, other in zip(CHOICE_RULES, key(chosen), key(others[0]), strict=True)
+                      if mine != other)
+    if reason == "sibling_ahead_of_line" and default in ahead:
+        reason = "default_ahead_of_line"
+    record.update(chosen=chosen, source="pace", reason=reason)
     return record
 
 

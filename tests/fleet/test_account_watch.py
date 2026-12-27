@@ -569,6 +569,27 @@ def test_account_watch_holds_the_pool_from_the_launch_not_the_start_of_the_run(
     assert state["dispatches"]["agy:gemini:b"]["dispatched_at"] == "2026-12-20T10:00:30Z"  # one warning, then the launch
 
 
+@pytest.mark.parametrize(("burn_a", "account"), [
+    pytest.param(1.0, "b-sub", id="too-fast-gives-way"), pytest.param(0.5, "sub", id="on-pace-keeps-its-place")])
+def test_a_listed_job_starts_on_the_account_that_would_let_allowance_expire(
+    tmp_path: Path, burn_a: float, account: str,
+) -> None:
+    """Defect class (#3584): the watch starts a listed job on the account that resets first although it will run out
+    before that, while its sibling lets allowance expire: the dispatcher and the watch follow two rules."""
+    now = dt.datetime(2026, 12, 27, 9, 17, tzinfo=dt.UTC)
+    brief, digest = _brief(tmp_path)
+    _enqueue(tmp_path / "state", brief, digest, agent="codex", model="gpt-6.2-sol",
+             expires_at=now + dt.timedelta(hours=12), now=now)
+    dispatched: list[list[str]] = []
+    aw.tick(
+        budget=_budget(now, {"codex:a": _pool_row(now, used_pct=70.0, hours_left=60.0, burn=burn_a),
+                             "codex:b": _pool_row(now, used_pct=30.0, hours_left=100.0, burn=0.2)}),
+        config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl", state_dir=tmp_path / "state",
+        now=now, dispatch_fn=_capture_dispatch(dispatched, now=now), notify_fn=lambda _r, _b, _k: True,
+    )
+    assert [cmd[cmd.index("--codex-account") + 1] for cmd in dispatched] == [account]
+
+
 def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> None:
     """In-scope #1 defect class: unpinned dispatch account choice broke equal positive pace deficits
     by default/label order instead of earliest reset then remaining room."""
@@ -592,7 +613,7 @@ def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> N
         "pools": {"agy:gemini": pool("a", 1.5, later, 50.0), "agy:gemini:b": pool("b", 1.5, soon, 90.0)},
     }
     rec = pool_pace.choose("agy", "a", budget_reset, lambda _l: None, now=now)
-    assert (rec["chosen"], rec["source"], rec["reason"]) == ("b", "pace", "largest_deficit")
+    assert (rec["chosen"], rec["source"], rec["reason"]) == ("b", "pace", "full_speed_window")
 
     # Equal positive deficit AND equal reset: larger remaining room (b: 80% left vs a: 40% left) wins.
     budget_room = {
@@ -603,19 +624,19 @@ def test_pool_pace_choose_breaks_deficit_ties_by_earliest_reset_then_room() -> N
     assert (rec_room["chosen"], rec_room["source"]) == ("b", "pace")
 
 
-@pytest.mark.parametrize(("a", "b", "default", "chosen"), [
-    pytest.param((-0.55, 48, 50.0), (-0.10, 48, 50.0), "a", "b", id="both-ahead-least-ahead-wins"),
-    pytest.param((-0.10, 48, 50.0), (-0.55, 30, 10.0), "b", "b", id="earliest-reset-beats-deficit"),
-    pytest.param((-0.20, 30, 10.0), (0.30, 48, 50.0), "a", "a", id="earliest-reset-beats-behind"),
-    pytest.param((-0.20, 48, 10.0), (-0.20, 2, 50.0), "a", "b", id="tie-earliest-reset"),
-    pytest.param((-0.20, 48, 50.0), (-0.20, 48, 10.0), "a", "b", id="tie-most-room"),
-    pytest.param((-0.20, 48, 50.0), (-0.20, 48, 50.0), "b", "b", id="full-tie-keeps-default"),
-    pytest.param((0.80, 100, 30.0), (-0.10, 20, 90.0), "a", "b", id="last-day-beats-larger-deficit"),
-    pytest.param((0.80, 20, 30.0), (0.10, 5, 90.0), "a", "b", id="both-in-last-day-earliest-reset"),
-    pytest.param((0.80, 100, 30.0), (0.10, 20, 95.0), "b", "a", id="last-day-at-target-left"),
+@pytest.mark.parametrize(("a", "b", "default", "chosen", "reason"), [
+    pytest.param((-0.55, 48, 50.0), (-0.10, 48, 50.0), "a", "b", "largest_deficit", id="both-ahead-least-ahead-wins"),
+    pytest.param((-0.10, 48, 50.0), (-0.55, 30, 10.0), "b", "b", "full_speed_window", id="earliest-reset-beats-deficit"),
+    pytest.param((-0.20, 30, 10.0), (0.30, 48, 50.0), "a", "a", "full_speed_window", id="earliest-reset-beats-behind"),
+    pytest.param((-0.20, 48, 10.0), (-0.20, 2, 50.0), "a", "b", "full_speed_window", id="tie-earliest-reset"),
+    pytest.param((-0.20, 48, 50.0), (-0.20, 48, 10.0), "a", "b", "most_room", id="tie-most-room"),
+    pytest.param((-0.20, 48, 50.0), (-0.20, 48, 50.0), "b", "b", "default_account", id="full-tie-keeps-default"),
+    pytest.param((0.80, 100, 30.0), (-0.10, 20, 90.0), "a", "b", "full_speed_window", id="last-day-beats-larger-deficit"),
+    pytest.param((0.80, 20, 30.0), (0.10, 5, 90.0), "a", "b", "full_speed_window", id="both-in-last-day-earliest-reset"),
+    pytest.param((0.80, 100, 30.0), (0.10, 20, 95.0), "b", "a", "sibling_at_target", id="last-day-at-target-left"),
 ])
 def test_pool_pace_choose_is_min_max_when_accounts_are_ahead_of_pace(
-    a: tuple[float, int, float], b: tuple[float, int, float], default: str, chosen: str,
+    a: tuple[float, int, float], b: tuple[float, int, float], default: str, chosen: str, reason: str,
 ) -> None:
     """Defect class (#2906): a non-positive pace deficit is dropped, so every unpinned dispatch lands on the
     default account until it runs dry while its sibling still has room, or an account in its last day loses to one
@@ -631,7 +652,7 @@ def test_pool_pace_choose_is_min_max_when_accounts_are_ahead_of_pace(
     }
     record = pool_pace.choose(
         "claude", default, {"generated_at": now.isoformat(), "pools": pools}, lambda _label: None, now=now)
-    assert (record["chosen"], record["source"], record["reason"]) == (chosen, "pace", "largest_deficit")
+    assert (record["chosen"], record["source"], record["reason"]) == (chosen, "pace", reason)
     assert {label: row["deficit_pct_per_hour"] for label, row in record["candidates"].items()} == {"a": a[0], "b": b[0]}
     assert f"a {a[0]:+.3f}%/h; b {b[0]:+.3f}%/h" in pool_pace.summary(record)
 

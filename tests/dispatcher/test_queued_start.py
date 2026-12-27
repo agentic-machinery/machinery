@@ -608,6 +608,38 @@ def test_placed_owner_parent_passes_priority_to_local_helper_via_scope_reply(tmp
         peer_relay.task_scope("main-relay", "placed-owner", include_status=True)
 
 
+def test_listing_reads_each_waiter_once_and_refreshes_after_cancellation(tmp_path, monkeypatch):
+    """Re-reading the whole queue per position makes display quadratic in disk reads. Reusing reads across
+    listings leaves a cancelled start ahead of its neighbours."""
+    from lu_machinery.dispatcher import placement, store
+
+    host = _isolated_queue(tmp_path, monkeypatch)
+    for idx in range(5):
+        _queue_submit(f"job-{idx}", brief=f"work-{idx}".encode(), refusal=_capacity_refusal("load"))
+    first, paced, held, dead, last = queue.tickets()
+    queue._save({**paced, "holds_back": False, "holds_turn": True, "meter": "codex:a"})
+    queue._save({**dead, "process_start": None})
+    queue._save({**last, "meter": "codex:a"})
+    # A creation hold is still shown, but it no longer competes for capacity.
+    store.record_path(held["task_id"]).write_text(json.dumps({"run_nonce": held["run_nonce"], "status": "spawning"}))
+    expected = [queue.view(ticket) for ticket in queue.tickets()]
+    loads, lookups, checks = [], [], []
+    load, read, alive = placement._read_json, store.read, queue._alive
+    with monkeypatch.context() as patch:
+        patch.setattr(placement, "_read_json", lambda path: loads.append(path.name) or load(path))
+        patch.setattr(store, "read", lambda name, **kw: lookups.append(name) or read(name, **kw))
+        patch.setattr(queue, "_alive", lambda ticket: checks.append(ticket["task_id"]) or alive(ticket))
+        shown = queue.rows(host.tasks)
+    assert shown == expected
+    assert shown[-1]["position"] == 3 and not shown[-2]["waiter_alive"]
+    assert (len(loads), len(lookups), len(checks)) == (len(shown),) * 3
+
+    queue.cancel(first["task_id"])
+    refreshed = queue.rows(host.tasks)
+    assert refreshed == [queue.view(ticket) for ticket in queue.tickets()]
+    assert refreshed[-1]["position"] == 2
+
+
 def _wait_with_ticks(monkeypatch, on_tick, *args, **kwargs):
     """``worker.wait`` on a clock that moves only when it sleeps; ``on_tick`` runs with the number of each sleep."""
     from types import SimpleNamespace
