@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -157,8 +157,16 @@ class Live:
 
         def read(row: dict[str, Any]) -> Pull:
             key = (row["number"], row["head"]["sha"])
-            files = dict(known[key].files) if key in known else {}
-            for item in () if key in known else self._pages_of(f"pulls/{key[0]}/files"):
+            files = dict(known[key].files) if key in known else None
+            if files is None and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (main["sha"], key[1])):
+                # The content checkout already has most PRs. Compare the immutable head to its merge base.
+                diff = self._git("diff", "--no-renames", "--name-status", "-z", f"{main['sha']}...{key[1]}", "--")
+                if diff.returncode == 0:
+                    fields = iter(diff.stdout.rstrip("\0").split("\0") if diff.stdout else ())
+                    files = {path: "removed" if mode == "D" else "modified" for mode, path in zip(fields, fields, strict=True)}
+            remote = files is None
+            files = files or {}
+            for item in () if not remote else self._pages_of(f"pulls/{key[0]}/files"):
                 files[item["filename"]] = item["status"]
                 if item["status"] == "renamed":
                     files.setdefault(item["previous_filename"], "removed")  # two files can change places
@@ -310,7 +318,21 @@ class Live:
 
         paths = [path for path in self._needed(pull, page) if (pull.head, path) not in contents]
 
+        local: dict[str, dict[str, Any]] = {}
+        if paths and re.fullmatch("[0-9a-f]{40}", pull.head):
+            _, local, _ = page_life.collect_git_file_index(self._root(), paths, proposed_head=pull.head)
+
         def read(path: str) -> tuple[bytes | None, dict[str, Any]]:
+            if path in local and page_life._safe_rel_path(path):
+                # Raw Git blobs preserve audio, pictures and trailing newlines in the edition digest.
+                commit = {**local[path], "subject": pull.title, "pr_number": None}
+                if pull.files[path] == "removed":
+                    return b"", commit
+                blob = subprocess.run(["git", "cat-file", "blob", f"{pull.head}:{path}"], cwd=self._root(),
+                                      env=sanitized_git_env(), timeout=page_life._GIT_TIMEOUT_S, capture_output=True, check=False)
+                if blob.returncode or (len(blob.stdout) > 1_000_000 and not page_proof.edition_path(path)):
+                    return None, commit
+                return blob.stdout, commit
             name = quote(path)
             last = self._get(f"commits?path={name}&sha={pull.head}&per_page=1")
             if not last:
@@ -366,6 +388,9 @@ class Live:
             roots.resolved_tasks_dir, *sorted((roots.batch_state_dir / "telemetry/events/public").glob("*.jsonl"))[-2:],
             roots.batch_state_dir / page_history.DIR_NAME / kind / f"{slug}.json", *messages,
         ]
+        if kind in ("life", "history"):
+            public = "bio" if kind == "life" else "hist"
+            files.append(roots.batch_state_dir / page_history.DIR_NAME / public / f"{slug}.json")
         marks = []
         for path in files:
             try:
@@ -392,7 +417,8 @@ class Live:
                 raise OSError("no file history")  # not kept: the next look reads it again
             self._history = (head, found)
         root, history = self._history[1]
-        look = page_life.Look(kind=kind, slug=slug, head=page_life._clean_head(root), history=history, since=now - _RECENT)
+        look = page_life.Look(kind=kind, slug=slug, head=page_life._clean_head(root), history=history, since=now - _RECENT,
+                              deployed=next((d.sha for d in github.deployments if d.at), None))
         snapshot = page_life.collect_page_life_snapshot(self._ctx, repo_root=root, now=now, look=look)
         if snapshot.get("availability") != "ok":
             raise ValueError("records_unavailable")
@@ -415,7 +441,7 @@ class Live:
         if repository.get("state") == "merged_published" and repository.get("commit") and (
                 public := self._public_since(str(repository["commit"]), github)):
             # The publication is no look at the page: the step for that look keeps its own proof.
-            if public[0]:
+            if public[0] and not (site.get("source") == "deployment" and places.get("merged_not_public")):
                 site["since"] = public[1]
                 if site.get("state") != "public":  # else somebody looked at this version there, which says more
                     site.update(state="deployed", public=True)
@@ -477,6 +503,44 @@ class Live:
                 "done_count": found["done_count"], "total_steps": found["total_steps"], "versions": found["versions"]}, found
 
     # ---- One look ----
+
+    def overview(self) -> dict[str, Any]:
+        """Live changes for the list, without collecting or subscribing to hundreds of detail views."""
+        from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher imports the API
+
+        self._wake()
+        now = self._clock()
+        with self._lock:
+            github = replace(self._github)
+        tasks, _, _ = page_life.collect_task_and_verdict_index(
+            self._ctx, since=datetime.fromtimestamp(now, UTC) - _RECENT)
+
+        def pages(paths: Iterable[str]) -> set[str]:
+            found: set[str] = set()
+            for path in paths:
+                try:
+                    found.update(page_proof.pr_paths([{"filename": path, "status": "modified"}], include_notes=True))
+                except ValueError:
+                    continue  # A glob or unrelated document cannot name a page.
+            return found
+
+        pulls: dict[str, list[int]] = {}
+        for pull in github.pulls:
+            if not pull.merged_at:
+                for key in pages(pull.files):
+                    pulls.setdefault(key, []).append(pull.number)
+        running = set()
+        for task in tasks:
+            status = task.get("status")
+            if not isinstance(status, str) or status not in page_life._ACTIVE_TASK_STATUSES or task.get("repo") != "public":
+                continue
+            if label := task.get("page"):
+                running.add(label)
+            running.update(pages(task.get("owned_paths") or ()))
+            running.update(key for key, numbers in pulls.items() if set(numbers).intersection(task.get("prs") or ()))
+        return {"schema_version": SCHEMA, "head": self._head(), "running": sorted(running), "pulls": pulls,
+                "deployed": next((d.sha for d in github.deployments if d.at), None),
+                "github": _github_source(github, now)}
 
     def held(self, page: str) -> dict[str, Any] | None:
         """The page as somebody sees it at this moment, for a request made from that view. Collects nothing."""

@@ -1406,7 +1406,7 @@ def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, re
         yield from prove(page, read, get, pr, head, base, review_data)
 
 
-def comparison(get, base, head, metadata=None):
+def comparison(get, base, head, metadata=None, *, corrections=None):
     if not SHA.fullmatch(base) or not SHA.fullmatch(head):
         raise ValueError
     diff = get(f"compare/{base}...{head}?per_page=1")
@@ -1416,6 +1416,8 @@ def comparison(get, base, head, metadata=None):
         metadata = set()
     # GitHub truncates the file list at 300.
     files = local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
+    if corrections is not None:
+        corrections.update(recorded(files))
     return sorted(set(changed(files, metadata)) - deleted_pages(files, get, head))
 
 
@@ -1441,6 +1443,36 @@ def deployment(get):
     raise ValueError
 
 
+def _refresh_corrections(get, public, head, pages, corrections):
+    """Late proof-only edits do not gate publication. Replace a previous verdict only on full proof.
+
+    Include already deployed corrections: a previous publisher may not have considered them,
+    or the evidence may have been unavailable. Never stamp an old verdict with a new SHA.
+    """
+    state = batch_state_dir()
+    for kind in SWITCH:
+        for path in (state / page_history.DIR_NAME / kind).glob("*.json"):
+            page = f"{kind}/{path.stem}"
+            if page in pages or not page_state.VERSIONED.fullmatch(page):
+                continue
+            saved = page_history.read(state, page).get("publication") or {}
+            previous = saved.get("head") if isinstance(saved, dict) else None
+            if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
+                continue
+            if page not in corrections:
+                paths = [name.format(kind=kind, slug=path.stem) for name in (SOURCES, RECORD)]
+                if subprocess.run(["git", "diff", "--quiet", previous, head, "--", *paths], cwd=product_root(),
+                                  env=sanitized_git_env(), timeout=page_life._GIT_TIMEOUT_S, capture_output=True,
+                                  check=False).returncode != 1:
+                    continue
+            rows = list(target(get, head, [page], public=public))
+            if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
+                continue
+            result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
+            if result["verdict"] == "proved" and "teacher_read" in result["steps"] and "version" in result["steps"]:
+                page_history.add(state, page, {}, publication=result)
+
+
 def publication(reader, cwd, env) -> tuple[str | None, str | None]:
     """Return the exact checked commit or a refusal. Only the publisher writes history."""
     get = github(reader, cwd, env)
@@ -1450,7 +1482,9 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
         base_sha = deployment(get)
         public = contents(get, base_sha)
         metadata: set[str] = set()
-        for page in comparison(get, base_sha, head, metadata):
+        corrections: set[str] = set()
+        pages = comparison(get, base_sha, head, metadata, corrections=corrections)
+        for page in pages:
             rows = list(target(get, head, [page], public=public, metadata=metadata))
             if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
                 continue  # metadata alone cannot create a publication receipt
@@ -1478,6 +1512,11 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
                     tasks.append(task)
             if tasks or tracked:
                 page_history.add(batch_state_dir(), page, {"tasks": tasks}, publication=result if tracked else None)
+        if not refusals:
+            try:
+                _refresh_corrections(get, public, head, pages, corrections)
+            except UNKNOWN:
+                print("Late publication evidence unavailable. Keeping earlier receipts.", file=sys.stderr)
         if head != get("commits/main")["sha"]:
             refusals.append("Page proof unknown because main moved")
     except UNKNOWN:

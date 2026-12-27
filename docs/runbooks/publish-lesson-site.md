@@ -80,8 +80,10 @@ A page that was never public gets no exception. If a recorded source reading has
 
 The Monitor and publisher check the version index against all inputs to the selected edition, including audio.
 A missing, unreadable, stale or malformed index cannot establish a release. A step that depends on a run for a new
-edition stays unconfirmed until the publisher checks the same revision. A saved verdict cannot repair a damaged
-local receipt. The Monitor keeps the live check visible after publication. It is never a prerequisite for release.
+edition stays unconfirmed until the publisher checks it. For the edition online the Monitor shows the publisher’s
+step results across unrelated merges. If the public A1 footer shows 1.0 while the first index still says 0.9,
+the Monitor uses the footer number after matching its date and change. Owner reading and the live check remain
+visible after publication and do not hold up release readiness.
 
 A draft can collect proof for promotion. Promote it in the lesson repository before deployment. An index-only
 change does not schedule readers. If the comparison is unavailable because the checkout lags main, synchronize
@@ -97,7 +99,13 @@ The site workflow must require that input and compare it with `GITHUB_SHA` befor
 If main moved, repeat the publication checks on the new commit. An older workflow without this input cannot
 be used with this publisher.
 A code-only difference needs no page records. A changed record alone does not stop a publication, because readers see
-no record and the late record of a public page would close the whole site. `--pr` does check it. Verify the live site separately.
+no record and the late record of a public page would close the whole site. `--pr` does check it.
+
+After the changed pages pass, the publisher also checks corrections to source and reading records on lives and
+history lessons that already have a publication receipt. This includes corrections deployed since the recorded
+commit. Only a fresh successful check of the page, including its reading and edition, can replace the receipt.
+An unavailable or failed correction leaves the previous receipt in place. Check its commit before promoting
+the edition. Verify the live site separately.
 
 ## Comparing the two record checks
 

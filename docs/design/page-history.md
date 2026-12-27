@@ -27,6 +27,18 @@ its page. The response size limit still applies to every HTTP answer. Older snap
 one record stay readable until the next successful collection. If a listed detail is damaged, the Monitor
 refuses requests for that page until it has the full record again.
 
+### What the reader sees first
+
+The page shows its stored detail as soon as it arrives. The live view and request history load independently.
+A late request response cannot replace a newer page. A1 lessons carry their lesson number and sort by number
+in the overview and work list.
+
+While the list is visible it reads `GET /api/state/page-live/v1` every five seconds. This local view adds the
+current checkout revision, last successful deployment, open pull requests and public worker activity between
+snapshots. GitHub discovery shares the detail reader’s 30-second interval. Allow for the read itself and up to
+five more seconds for display. If GitHub limits reads the view shows the source status. The stored list stays
+available when activity cannot be read.
+
 ### The open page
 
 `GET /api/state/page-live/v1/{kind}/{slug}` gives one page as it is now. An open page asks every 5 seconds while it
@@ -37,7 +49,9 @@ files moved. It writes nothing: the collection of all pages keeps the permanent 
 - A page in work has a row for what is public now and a row for each open pull request that changes its files. The
   same program counts both. For the new version the files of the pull request lie over the merged ones. It cannot
   be published or looked at before the merge, so those steps stay open.
-- A row has no count until all its files are read. A merged version stays until its files are in our copy.
+- A row has no count until all its files are read. The reader uses the pull request head in Git when
+  available, including the original audio and picture bytes, and falls back to GitHub for missing inputs.
+  A merged version stays until its files are in our copy.
 - GitHub is read every 30 seconds in the background, and only while somebody looks. The answer never waits for it.
 - `sources` names our files, the task records, the messages and GitHub, each with the time of its last good read.
   The page names a late or silent source with its age and keeps the last answer from it.
@@ -52,10 +66,15 @@ files moved. It writes nothing: the collection of all pages keeps the permanent 
 - A new version shows its own number when its files carry one (`site/page-versions`).
 - A page without a step file (KubeDojo) has no live view. The page then shows the stored records.
 
+For a published edition, `publication` gives the publisher’s checked commit and results, including checks with
+no separate step in the plan. A later unrelated merge keeps those results. During a pending deployment the
+public version still comes from the deployed index. For a public A1 lesson the number comes from the rendered
+footer when the date and change match. A failed or mismatched read leaves the number unknown.
+
 A checked step keeps the time of the approval that the page's reading record links for it. A later approval of
 the same text confirms the step and does not move it. The owner's approval of an A1 lesson counts only for the
 recordings it names (`sound_sha256`). Then it may also be older than a repeated final reading. Every other step keeps
-the order of the plan, and the publication follows them all.
+the order of the plan. Owner reading can follow publication and does not hold up release readiness.
 
 When the reading record links the approval of a step, that approval decides: its pull request and its time. The pull
 request may bring new proofs without a change of the text. When no approval is recorded there up to that time, the

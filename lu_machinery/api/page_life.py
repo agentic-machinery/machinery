@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -1145,11 +1145,12 @@ def collect_git_file_index(
     prefixes: Sequence[str],
     *,
     out_earliest_commit: dict[str, dict[str, Any]] | None = None,
+    proposed_head: str | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]], dict[str, list[int]]]:
     """Run one ``git log`` pass over workflow path prefixes to map files to newest commits and PRs."""
     if not prefixes:
         return False, {}, {}
-    existing_prefixes = [p for p in prefixes if (_resolve_under(repo_root, p) or Path()).exists()]
+    existing_prefixes = [p for p in prefixes if proposed_head or (_resolve_under(repo_root, p) or Path()).exists()]
     if not existing_prefixes:
         return False, {}, {}
     try:
@@ -1159,7 +1160,8 @@ def collect_git_file_index(
                 "--no-optional-locks",
                 "log",
                 "--name-only",
-                "--format=COMMIT\t%H\t%aI\t%s",
+                *(["--no-renames", "--format=COMMIT\t%H\t%cI\t%s", f"HEAD..{proposed_head}"]
+                  if proposed_head else ["--format=COMMIT\t%H\t%aI\t%s"]),
                 "--",
                 *existing_prefixes,
             ],
@@ -3820,16 +3822,95 @@ def _clean_head(root: Path) -> str | None:
     return match[1].decode() if match else None
 
 
-def _publication(record: Mapping[str, Any], head: str | None) -> dict[str, Any]:
+def _deployment_diff(root: Path, deployed: str | None, head: str | None) -> set[str] | None:
+    if not deployed or not head or not re.fullmatch("[0-9a-f]{40}", deployed):
+        return None
+    if deployed == head:
+        return set()
+    from lu_machinery.ops.page_proof import changed_paths  # noqa: PLC0415  # lazy-ok: the publisher imports this reader
+
+    try:
+        paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", deployed, head, "--"],
+                                        cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, stderr=subprocess.DEVNULL)
+        return set(changed_paths(paths.decode().split("\0"), set()))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _deployed_versions(root: Path, page: str, commit: str) -> dict[str, Any] | None:
+    """A later merge is awaiting publication. Read the version and its inputs at the deployment."""
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", *args], cwd=root, env=sanitized_git_env(),
+                                       timeout=_GIT_TIMEOUT_S, stderr=subprocess.DEVNULL)
+
+    def read(path: str) -> bytes:
+        return git("cat-file", "blob", f"{commit}:{path}")
+
+    try:
+        files = git("ls-tree", "-r", "-z", commit, "--", *page_state.directories(page))
+        paths = []
+        for entry in files.split(b"\0"):
+            if entry:
+                meta, name = entry.split(b"\t", 1)
+                if meta.split()[0] not in (b"100644", b"100755"):
+                    return None
+                paths.append(name.decode())
+        return page_state.versions(page, read(f"site/page-versions/{page}/index.json"),
+                                   lambda: page_state.fingerprint(page, paths, read), max_depth=_MAX_JSON_DEPTH)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _lesson_footer(page: str, deployment: str) -> bytes:
+    """Only public lessons, from the configured site."""
+    from lu_machinery.ops.page_proof import SITE  # noqa: PLC0415  # lazy-ok: the publisher uses workflow readers
+
+    # Match the public-page checker. No redirects, user curl settings or unbounded response.
+    if not page.startswith("a1/") or not page_state.VERSIONED.fullmatch(page):
+        raise ValueError("not a public lesson")
+    body = subprocess.check_output(
+        ["curl", "--disable", "--silent", "--fail", "--max-time", "3", "--max-filesize", str(_MAX_JSON_BYTES),
+         f"https://{SITE.split('/')[1]}/{page}/?revision={deployment}"],
+        timeout=float(_PAGES_SCHEDULE["timeout_s"]), stderr=subprocess.DEVNULL,
+    )
+    start = body.index(b"<small data-page-version")
+    return body[start:body.index(b"</small>", start) + len(b"</small>")]
+
+
+@lru_cache(maxsize=128)
+def _lesson_number(page: str, deployment: str, issued: str, change: str, read: Callable[[str, str], bytes]) -> str:
+    """Only matching results enter the cache. A previous edition may still be served after deployment."""
+    return page_state.public_number(issued, change, read(page, deployment))
+
+
+def _publication(record: Mapping[str, Any], head: str | None, root: Path, page: str,
+                 paths: set[str], *, deployed: bool) -> dict[str, Any]:
+    """The publisher checks changed editions only. Unrelated commits do not retire their receipts."""
     saved = record.get("publication")
-    if head and isinstance(saved, dict) and saved.get("head") == head and isinstance(saved.get("steps"), dict):
-        try:
-            result = page_history.publication_result(head, saved["steps"].items())
-            if result == saved:
-                return result
-        except ValueError:
-            pass
-    return {"steps": {}, "verdict": "unknown"}
+    unknown = {"steps": {}, "verdict": "unknown"}
+    if not head or not isinstance(saved, dict) or not isinstance(saved.get("steps"), dict):
+        return unknown
+    checked = saved.get("head")
+    if not isinstance(checked, str) or not re.fullmatch("[0-9a-f]{40}", checked):
+        return unknown
+    try:
+        result = page_history.publication_result(checked, saved["steps"].items())
+        if saved != result:
+            return unknown
+        if head != checked:
+            # Until deployment is known even a proof-only edit can be a new candidate. Afterwards
+            # show the receipt for the published edition, not later edits to editorial notes.
+            inputs = {*page_state.directories(page), f"site/page-versions/{page}/index.json"}
+            if not deployed:
+                inputs.update(path for path in paths if not path.startswith("plans/teacher-reads/live-checks/"))
+            for args in (["merge-base", "--is-ancestor", checked, head],
+                         ["diff", "--quiet", checked, head, "--", *sorted(inputs)]):
+                if subprocess.run(["git", "--no-optional-locks", *args], cwd=root, env=sanitized_git_env(),
+                                  timeout=_GIT_TIMEOUT_S, capture_output=True, check=False).returncode:
+                    return unknown
+        return result
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return unknown
 
 
 def _add_observations(pages: dict[str, dict[str, Any]], kinds: list[dict[str, Any]], *,
@@ -4002,6 +4083,7 @@ class Look:
     history: tuple[bool, dict[str, dict[str, Any]], dict[str, list[int]], dict[str, dict[str, Any]]]
     since: datetime
     proposal: Proposal | None = None
+    deployed: str | None = None
 
 
 def file_history(ctx: MonitorContext) -> tuple[Path, tuple[bool, dict[str, Any], dict[str, list[int]], dict[str, Any]]]:
@@ -4033,6 +4115,7 @@ def collect_page_life_snapshot(
     workflow_dir: Path | None = None,
     now: datetime | None = None,
     look: Look | None = None,
+    lesson_footer: Callable[[str, str], bytes] | None = None,
 ) -> dict[str, Any]:
     """Collect the complete page-life snapshot from content workflows, git, and local task/telemetry stores.
 
@@ -4071,6 +4154,18 @@ def collect_page_life_snapshot(
         workflows = [wf for wf in workflows if wf["kind"] == look.kind]
         head = look.head
         git_ok, file_commits, file_prs, earliest_commits = look.history
+    deployed_head = look.deployed if look else None
+    if ctx.root is None and root == configured_product_root():
+        lesson_footer = _lesson_footer
+    if look is None and ctx.root is None and head and root == configured_product_root():
+        from lu_machinery.api import page_live  # noqa: PLC0415  # lazy-ok: the live reader uses this collector
+        from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: the publisher uses workflow readers
+
+        try:
+            deployed_head = page_proof.deployment(page_live._github_get)
+        except page_proof.UNKNOWN:
+            logging.getLogger(__name__).warning("page history: deployment unavailable")
+    pending = _deployment_diff(root, deployed_head, head) if proposal is None else None
     if proposal is not None:
         # The commits of the pull request carry no number: a merged pull request excuses a review that is older than
         # the page file, because the merge dates the file. Here each file has its own date.
@@ -4405,7 +4500,11 @@ def collect_page_life_snapshot(
             versions = _page_versions(root, public_key)
             # The publisher keys a life by bio/slug and a history lesson by hist/slug.
             gate_record = record if public_key == page_key else _load_history(ctx.roots.batch_state_dir, public_key)[0]
-            checked = _publication(gate_record, head)
+            waiting = bool(pending and public_key in pending and page_state.VERSIONED.fullmatch(public_key))
+            deployed = bool(pending is not None and not waiting and published and versions)
+            publication = _publication(gate_record, deployed_head if waiting else head, root, public_key,
+                                       page_exact_paths, deployed=deployed or waiting)
+            checked = {**publication, "steps": dict(publication["steps"])}
             # The A1 plan calls the publisher's final Ukrainian head review "review_of_record".
             if "review_of_record" in missing_by_step and "ukrainian_review" in checked["steps"]:
                 checked["steps"]["review_of_record"] = checked["steps"].pop("ukrainian_review")
@@ -4665,7 +4764,11 @@ def collect_page_life_snapshot(
 
                 explanation: str | None = ev.get("explanation") if isinstance(ev.get("explanation"), str) else None
                 reason: str | None
-                if gate == "missing":
+                if gate == "proved":
+                    status, reason, explanation = "done", None, None
+                    proof_obj = proof_obj or {"kind": "publication", "commit": checked["head"]}
+                    done_count += 1
+                elif gate == "missing":
                     status = "does not count"
                     reason = "publication_missing"
                     invalid_steps.append(sid)
@@ -4922,6 +5025,24 @@ def collect_page_life_snapshot(
                 default_url=url,
             )
 
+            if waiting and deployed_head:
+                versions = _deployed_versions(root, public_key, deployed_head)
+                places["public_site"].update(state="stale" if versions else "not_confirmed", public=bool(versions),
+                                             source="deployment", note="The latest merge is not deployed.")
+                places.update(merged_not_public=True, difference="The latest merge is not deployed.")
+            if deployed and places["public_site"]["state"] != "public":
+                places["public_site"].update(state="deployed", public=True, source="deployment",
+                                             note="The published commit contains this edition.")
+                places.update(merged_not_public=False, difference="This edition is deployed.")
+            if (versions and lesson_footer and public_key.startswith("a1/") and proposal is None
+                    and (deployed or waiting or places["public_site"]["state"] == "public")):
+                try:
+                    selected = versions["selected"]
+                    number = _lesson_number(public_key, deployed_head or head or "", selected["date"], selected["change"], lesson_footer)
+                    versions = {**versions, "selected": {**selected, "version": number}}
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    versions = None
+
             if not plan_list_available:
                 plan_status = "no_plan_list"
             elif planned_entry is not None:
@@ -5049,7 +5170,8 @@ def collect_page_life_snapshot(
                 "published": published,
                 "published_at": published_at if announcement and places["public_site"]["public"] else None,
                 "versions": versions,
-                "release": page_state.release(versions, checked, evaluated_steps),
+                "publication": publication,
+                "release": page_state.release(None if waiting else versions, checked, evaluated_steps),
                 "workflow_file": wf["workflow_file"],
                 "workflow_sha256": wf_sha256,
                 "workflow_version": wf_version or wf_sha256[:12],

@@ -210,7 +210,7 @@ globalThis.location = {search: '?page=a1/lesson-01', pathname: '/pages'};
 assert.match(await show(new Error('x: HTTP 404')), /not part of the page history[\s\S]*href="\/pages"/);
 assert.match(await show(new Error('x: HTTP 503')), /being collected/);
 assert.match(await show(good), /Hello!/);
-assert.match(document.title, /^Hello!/);
+assert.match(document.title, /^Lesson 1: Hello!/);
 for (const failure of [new Error('x: HTTP 500'), new Error('x: HTTP 404'), {availability: 'warming', reason: 'snapshot_not_ready', stale: true}]) {
   const html = await show(failure);
   assert.match(html, /class="warn"[\s\S]*You see the last answer/);
@@ -651,4 +651,64 @@ assert.equal(changeText({what: 'queue', at, state: 'queued', reason: null}), 'Th
 assert.equal(changeText({what: 'queue', at, state: 'removed', reason: 'failed_checks'}), 'The new version left the merge queue. Reason: failed checks.');
 assert.match(html, /1 earlier change<\/summary>[\s\S]*Claude Opus 5\.6 \(writing\) ran out of time\. Reason: process deadline timeout/);
 assert.match(plain(renderChanges({changes: []})), /No change is recorded/);
+""")
+
+
+def test_a1_tiles_and_work_rows_follow_lesson_numbers_despite_different_gap_counts(tmp_path: Path) -> None:
+    """A later lesson with more gaps must not outrank an earlier lesson or lose its number."""
+    _run(tmp_path, r"""
+const items = [10,4,100].map(n => page('lesson-'+String(n).padStart(2,'0'), {
+  title: n === 4 ? 'Good day!' : 'Reading', places:site('not_public',false),
+  steps:[step('write','next')],attention_steps:n === 10 ? ['sound','write'] : []}));
+const [tiles, rows] = renderList({pages:items}, none).split('What the signs mean');
+for (const part of [tiles, rows]) assert.match(visible(part), /Lesson 4: Good day!.*Lesson 10: Reading.*Lesson 100: Reading/s);
+assert.match(visible(renderList({pages:items}, {...none,text:'Lesson 4'})), /Good day!/);
+""")
+
+
+def test_slow_live_and_order_readers_never_hold_the_first_stored_page_or_replace_a_newer_row(tmp_path: Path) -> None:
+    """An unresolved live or orders promise used to leave the page blank even with a stored answer."""
+    _run(tmp_path, r"""
+const elements = new Map(), pending = {}, asked = [];
+const element = id => {
+  if (!elements.has(id)) elements.set(id,{id,textContent:'',innerHTML:'',hidden:false,dataset:{},addEventListener(){}});
+  return elements.get(id);
+};
+globalThis.document = {getElementById:element,addEventListener(){},activeElement:null,title:'',visibilityState:'visible'};
+globalThis.setInterval = () => {};
+globalThis.location = {search:'?page=a1/lesson-04',pathname:'/pages'};
+const response = data => ({data,ageHeader:'0',boundHeader:'60',state:'fresh',receivedAt:Date.now()});
+const full = title => ({availability:'ok',stale:false,page:page('lesson-04',{title,workflow_sha256:'x'})});
+Machinery.fetchJson = async url => {
+  const name = url.split('/')[3];
+  asked.push(name);
+  if (name==='page') return response(full('Stored lesson'));
+  return new Promise(resolve => {pending[name] = resolve;});
+};
+const settle = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+boot(); await settle();
+assert.match(element('pages-content').innerHTML,/Stored lesson/);
+assert.ok(asked.includes('page-live'));
+pending['page-live'](response({...full('Fresh lesson'),live:{revision:'one',sources:[]}}));
+await settle();
+assert.match(element('pages-content').innerHTML,/Fresh lesson/);
+pending['page-requests'](response({orders:[]}));
+await settle();
+assert.doesNotMatch(element('pages-content').innerHTML,/Stored lesson/);
+""")
+
+
+def test_open_list_shows_worker_and_proposal_changes_without_reloading_the_snapshot(tmp_path: Path) -> None:
+    """A fixed snapshot must not hide a new worker or keep showing a closed PR and a finished task."""
+    _run(tmp_path, r"""
+const original = [page('lesson-08', {places:site('not_public',false), title:'Writing', steps:[step('write','next')]}),
+  page('person',{kind:'life',title:'Life'})];
+const now = {running:['a1/lesson-08'], pulls:{'a1/lesson-08':[14892],'bio/person':[19]}};
+const current = {pages:original,activity:now};
+const html = visible(renderList(current,none));
+assert.match(html,/Lesson 8: Writing.*Work in progress.*#14892/s);
+assert.match(html,/Life.*#19/s);
+const later = {pages:original,activity:{running:[],pulls:{}}};
+assert.doesNotMatch(visible(renderList(later,none)), /Work in progress|#14892|#19/);
+assert.deepEqual(original.map(isWorking),[false,false]);
 """)

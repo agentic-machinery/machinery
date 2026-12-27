@@ -277,7 +277,12 @@ function day(value) {
 
 const names = values => values.length < 2 ? values.join("") : `${values.slice(0, -1).join(", ")} and ${values[values.length - 1]}`;
 const titleHtml = title => (/[\u0400-\u04ff]/.test(title) ? `<span lang="uk">${escapeHtml(title)}</span>` : escapeHtml(title));
-const pageTitle = page => page.title || page.slug || "A page without a title";
+function pageTitle(page) {
+  const match = page.kind === "a1" && /^lesson-(\d+)$/.exec(page.slug);
+  if (!match) return page.title || page.slug || "A page without a title";
+  const name = "Lesson " + Number(match[1]);
+  return page.title && page.title !== page.slug ? name + ": " + page.title : name;
+}
 
 // ---- What one page or step says ----
 
@@ -322,7 +327,19 @@ const completeText = page => page.release?.ready === false && list(page.steps).s
   ? "Historical work is settled. Release proof is incomplete."
   : list(page.steps).some(predates) ? "No recorded steps are open."
   : (list(page.steps).some(isAccepted) ? "Every step is done or was accepted without being done." : "Every step is done.");
-const isWorking = page => object(page.next_action)?.in_progress === true;
+const isWorking = page => page.running ?? (object(page.next_action)?.in_progress === true);
+
+function activePages(data) {
+  const activity = data.activity;
+  if (!activity) return list(data.pages);
+  const running = new Set(activity.running);
+  return list(data.pages).map(page => {
+    if (isCoverage(page)) return page;
+    const key = page.kind + "/" + page.slug;
+    const route = ({life:"bio",history:"hist"}[page.kind] || page.kind) + "/" + page.slug;
+    return {...page, running:running.has(key) || running.has(route), pulls:list(activity.pulls?.[route])};
+  });
+}
 
 function startText(action, step) {
   const working = action.in_progress === true ? "Somebody is working on this page now, so nothing new starts." : "";
@@ -435,8 +452,11 @@ function versionHistory(page) {
   if (!selected) missing.push("version record");
   if (!release || release.verdict === "unknown") missing.push("publication check unverified");
   if (selected?.version === "0.9") missing.push("release version");
+  const extra = Object.entries(page.publication?.steps || {}).filter(([id]) => !list(page.steps).some(s => s.id === id))
+    .map(([id, verdict]) => escapeHtml(stepName({id}) + " · " + verdict));
   const note = release?.ready ? "Release checks passed" : `For 1.0: ${names(missing) || "proof unknown"}`;
   return `<div class="pl-editions"><b>${current}</b> · ${escapeHtml(note)}`
+    + (extra.length ? "<p>" + extra.join(", ") + "</p>" : "")
     + (kept ? `<ul aria-label="Kept versions">${kept}</ul>` : "") + "</div>";
 }
 
@@ -461,10 +481,13 @@ function matches(page, filter) {
   const state = STATES.find(([id]) => id === filter.state) || STATES[0];
   const wanted = filter.text.trim().toLocaleLowerCase("uk");
   return (!filter.kind || page.kind === filter.kind) && state[2](page)
-    && (!wanted || `${page.title} ${page.slug} ${page.url || ""}`.toLocaleLowerCase("uk").includes(wanted));
+    && (!wanted || `${pageTitle(page)} ${page.slug} ${page.url || ""}`.toLocaleLowerCase("uk").includes(wanted));
 }
 
-const byNeed = (a, b) => Number(isWorking(b)) - Number(isWorking(a))
+const byNeed = (a, b) => (a.kind === "a1" && b.kind === "a1"
+  ? String(a.slug).localeCompare(String(b.slug), "en", {numeric: true})
+  : Number(a.kind !== "a1") - Number(b.kind !== "a1"))
+  || Number(isWorking(b)) - Number(isWorking(a))
   || list(b.attention_steps).length - list(a.attention_steps).length
   || String(a.kind).localeCompare(String(b.kind))
   || String(a.slug).localeCompare(String(b.slug), "en", {numeric: true});
@@ -482,7 +505,7 @@ const OVERVIEW = [
 
 function overviewGroup(page, stale) {
   if (isPublic(page)) {
-    return !stale && publicSite(page).state === "public" && page.release?.ready === true ? "ready" : "live";
+    return !stale && ["public", "deployed"].includes(publicSite(page).state) && page.release?.ready === true ? "ready" : "live";
   }
   if (needsDecision(page)) return "decision";
   const remaining = openSteps(page);
@@ -501,7 +524,8 @@ function overviewTile(page, group) {
   const version = page.versions?.selected?.version;
   const gap = list(page.release?.missing)[0];
   const next = page.next_action?.step_id;
-  const note = group === "ready" ? "All steps proven" : isWorking(page) ? "Work in progress"
+  const work = list(page.pulls).map(n => "In work #" + n).join(", ");
+  const note = isWorking(page) ? "Work in progress" : work ? "" : group === "ready" ? "Release checks passed"
     : publicSite(page)?.state === "stale" ? "Current edition unconfirmed"
     : page.plan_status === "planned_without_files" ? "Planned"
     : gap || next ? stepName(list(page.steps).find(step => step.id === (gap || next)) || {id: gap || next}) : "Proof unverified";
@@ -509,7 +533,7 @@ function overviewTile(page, group) {
   const link = isPublic(page) && address
     ? `<a href="${escapeHtml(address)}" target="_blank" rel="noopener">Open live page ↗</a>` : "";
   return `<li data-detail-key="tile:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}"><b>${titleHtml(pageTitle(page))}</b>`
-    + `<small>${isCoverage(page) ? "" : escapeHtml(version ? "v" + version : "Version unknown") + " · "}${escapeHtml(note)}</small></a>${link}</li>`;
+    + `<small>${isCoverage(page) ? "" : escapeHtml(version ? "v" + version : "Version unknown") + " · "}${escapeHtml([note,work].filter(Boolean).join(" · "))}</small></a>${link}</li>`;
 }
 
 function overview(shown, data) {
@@ -543,7 +567,7 @@ function overview(shown, data) {
 }
 
 function renderList(data, filter, opened = new Set()) {
-  const shown = list(data.pages).filter(page => object(page) && matches(page, filter)).sort(byNeed);
+  const shown = activePages(data).filter(page => object(page) && matches(page, filter)).sort(byNeed);
   if (!shown.length) return "<p>No page fits this choice.</p>";
   const groups = new Map(GROUP_ORDER.map(id => [id, []]));
   for (const page of shown) groups.get(groupOf(page)).push(page);
@@ -1040,7 +1064,8 @@ function renderPage(data) {
   return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
     + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${isCoverage(page) ? "" : page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
     + renderVersions(page, list(data.work).filter(object)) + `<p>${escapeHtml(summary)}</p>` + renderRunning(data)
-    + (isCoverage(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p>${pageActions(page)}</div>`)
+    + (isCoverage(page) ? "" : `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(
+      list(data.work).length ? "Follow the open steps in each version in work above." : nextText(page))}</p>${pageActions(page)}</div>`)
     + renderChanges(data)
     + `<h3>Where it is</h3>${renderPlaces(page)}<h3>${isCoverage(page) ? "Recorded checks" : "The steps"}</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
     + renderBackground(page);
@@ -1174,7 +1199,7 @@ function boot() {
   let orders = [], revision = 0;
   let stored = false;   // the page has no live view: no step file names its kind
   let taken = null;   // an answer that the live look already has, for the next painting
-  let held = null;   // the list is large and collected every few minutes: a young answer is used again without a call
+  let first = isPage, activity = null;
 
   element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
   element("pages-views").innerHTML = [["all", "/pages", isPage ? "← All pages" : "All pages"], ["steps", "/pages?view=steps", "The steps"], ["plan", "/pages?view=plan", "The plan"]]
@@ -1182,7 +1207,7 @@ function boot() {
 
   function paintFilters(data) {
     if (address.view !== "all" || data.availability !== "ok") return;
-    const {filter} = address, pages = list(data.pages).filter(object);
+    const {filter} = address, pages = activePages(data).filter(object);
     const inKind = pages.filter(page => !filter.kind || page.kind === filter.kind);
     const kinds = list(data.kinds).filter(object).map(kind => [kind.kind, `${kind.title || kind.kind} (${pages.filter(page => page.kind === kind.kind).length})`]);
     if (filter.kind && !kinds.some(([id]) => id === filter.kind)) kinds.push([filter.kind, `${filter.kind} (0)`]);
@@ -1216,6 +1241,13 @@ function boot() {
     const answer = taken;
     taken = null;
     if (answer) return answer;
+    if (first) {
+      first = false;
+      try {
+        const snapshot = await Machinery.fetchJson(url);
+        if (snapshot.data.availability === "ok") return snapshot;
+      } catch { /* The live route can answer while the stored snapshot warms. */ }
+    }
     try {
       const reading = await Machinery.fetchJson(sourceUrl(address, LIVE_URL));
       stored = false;
@@ -1254,27 +1286,28 @@ function boot() {
     }
   }
 
+  async function readOrders(page) {
+    const before = revision;
+    try {
+      const receipt = await Machinery.fetchJson(requestsUrl(page));
+      if (!Array.isArray(receipt.data.orders)) throw new Error();
+      if (before !== revision || page !== last?.data.page) return;
+      orders = page.orders = receipt.data.orders;
+      page.canRequest = !!page.request_revision && last.data.stale === false && !failure;
+    } catch {
+      if (before !== revision || page !== last?.data.page) return;
+      page.ordersUnavailable = true;
+    }
+    repaint();
+  }
+
+  let firstPaint = true;
   const runner = createPanelRunner({
     singleAsOf: true,
     fetchJson: async url => {
-      if (!isPage && held && panelFreshness(held).state === "fresh" && panelAgeSeconds(held) < panelBoundSeconds(held) / 2) return held;
-      held = null;
       const reading = await (isPage ? readPage(url) : Machinery.fetchJson(url));
-      if (!isPage) reading.data = expandList(reading.data);
-      const page = reading.data.page;
-      if (isPage && page?.workflow_sha256) {
-        const before = revision;
-        try {
-          const receipt = await Machinery.fetchJson(requestsUrl(page));
-          if (!Array.isArray(receipt.data.orders)) throw new Error();
-          if (before === revision) orders = receipt.data.orders;
-          page.canRequest = !!page.request_revision && reading.data.stale === false && reading.data.availability === "ok";
-        } catch {
-          page.ordersUnavailable = true;
-        }
-        page.orders = orders;
-      }
-      if (reading.data.availability === "ok") held = reading;
+      if (!isPage) reading.data = {...expandList(reading.data), activity};
+      else if (reading.data.page) reading.data.page.orders = orders;
       return reading;
     },
     panels: [{
@@ -1282,6 +1315,12 @@ function boot() {
       label: "The page history",
       urls: [sourceUrl(address)],
       withReadings: true,
+      onData: ([data]) => {
+        if (!isPage || !data.page) return;
+        if (data.page.workflow_sha256) readOrders(data.page);
+        if (firstPaint && !data.live) queueMicrotask(lookAgain);
+        firstPaint = false;
+      },
       render: (data, readings) => {
         failure = data.availability === "ok" ? null : `The Monitor has no newer records: ${sentenceReason(data.reason)}.`;
         if (!failure) last = readings[0];
@@ -1330,6 +1369,29 @@ function boot() {
   if (isPage) {
     setInterval(lookAgain, LIVE_EVERY_MS);
     document.addEventListener("visibilitychange", lookAgain);
+  } else if (address.view === "all") {
+    const box = element("pages-live");
+    const refresh = async () => {
+      if (looking || document.visibilityState === "hidden") return;
+      looking = true;
+      box.hidden = false;
+      try {
+        const {data} = await Machinery.fetchJson(LIVE_URL);
+        const warning = data.github?.state === "ok" ? "" : sourceText(data.github, Date.now());
+        box.textContent = ["Merged revision " + data.head.slice(0, 10),
+          data.deployed ? "Published revision " + data.deployed.slice(0, 10) : "Publication unknown", warning].filter(Boolean).join(" · ");
+        const changed = !activity || JSON.stringify([activity.running, activity.pulls]) !== JSON.stringify([data.running, data.pulls]);
+        activity = data;
+        if (last && changed) { last.data.activity = activity; repaint(); }
+      } catch {
+        box.textContent = "Live activity unavailable. Showing stored records.";
+        activity = null;
+        if (last?.data.activity) { last.data.activity = null; repaint(); }
+      } finally { looking = false; }
+    };
+    refresh();
+    setInterval(refresh, LIVE_EVERY_MS);
+    document.addEventListener("visibilitychange", refresh);
   }
 }
 
