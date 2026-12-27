@@ -51,6 +51,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import time
 from collections import Counter
 from collections.abc import Iterator
@@ -84,6 +85,7 @@ from lu_machinery.hygiene.tmp_sweep_ledger import (
     Entry,
     Ledger,
     LedgerError,
+    _read_digest,
     build_manifest,
     default_state_dir,
     digest_unverified,
@@ -96,6 +98,7 @@ from lu_machinery.hygiene.tmp_sweep_ledger import (
     utc_iso,
     validate_state_dir,
 )
+from lu_machinery.orchestration.execution_safe_git import safe_git_env
 from lu_machinery.orchestration.task_record_store import (
     _is_dispatcher_sidecar,
     classify_task_object,
@@ -135,6 +138,11 @@ COLLECTED_MIN_BYTES = 1024  # not-a-parameter: tells a real file from a test sta
 _PACKAGE_DIRS = frozenset({"site-packages", "node_modules"})
 QUIET_S = 12 * 3600  # not-a-parameter: the sweep's default age floor, and what the next run's purge needs
 SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
+_VAR_TMP = SYSTEM_TEMP_AREAS[-1]
+RECOVERY_DIR_NAME, RECOVERY_SCHEMA, RECOVERY_RETENTION_S = "cto-scratch-saved", "tmp-sweep-git-recovery.v1", 2 * DEFAULT_QUARANTINE_S
+_RECOVERY_SUFFIXES, _DATE_DIR_RE = (".patch", ".untracked.tgz", ".bundle", ".commits.patch"), re.compile(r"^\d{8}$")
+_GIT_OPTS = ("--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "core.hooksPath=/dev/null", "-c", "safe.directory=*")
+_GIT_TIMEOUT_S = 120  # not-a-parameter: bounded per-repo Git inspection/save timeout
 # The sweep's own per-run holding directories. The leading dot already keeps
 # them out of candidacy; recovery, not the main scan, reports their entries.
 QUARANTINE_PREFIX = ".lu-tmp-sweep-quarantine-"
@@ -979,6 +987,195 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
         return None
 
 
+def _path_under(child: Path, parent: Path) -> bool:
+    return child.anchor == parent.anchor and child.parts[: len(parent.parts)] == parent.parts
+
+def _host_worktrees(worktree_root: Path, *, include_host_repos: bool) -> tuple[set[Path] | None, tuple[Path, ...]]:
+    repos = [worktree_root.resolve()]
+    if include_host_repos:
+        from lu_machinery.host_context import HostContext, HostContextError, load_host_context
+        with contextlib.suppress(HostContextError, OSError):
+            if isinstance(ctx := load_host_context(role="state"), HostContext):
+                repos.extend(p for p in (c.resolve() for c in ctx.repos.values()) if p not in repos and (p / ".git").exists())
+    parts = [registered_worktrees(r) for r in repos]
+    return (None, ()) if any(p is None for p in parts) else (set().union(*(p for p in parts if p)), tuple(r / ".git" for r in repos if (r / ".git").is_dir()))
+
+def borrowed_object_targets(root: Path, extra_roots: tuple[Path, ...] = ()) -> tuple[list[tuple[Path, Path]], bool]:
+    """Read ``objects/info/alternates`` below ``root`` and ``extra_roots``; unreadable own-user entries fail closed."""
+    pairs: list[tuple[Path, Path]] = []
+    complete, owner = True, os.geteuid()
+    for scan_root in (root, *extra_roots):
+        try:
+            dev, pending = scan_root.lstat().st_dev, [scan_root]
+        except OSError:
+            complete = False
+            continue
+        while pending:
+            try:
+                with os.scandir(cur := pending.pop()) as entries:
+                    for e in entries:
+                        st = e.stat(follow_symlinks=False)
+                        if not (stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_uid == owner) or (cur == root and EXCLUDED_NAMES.match(e.name) and not e.name.startswith(QUARANTINE_PREFIX)):
+                            continue
+                        if e.name != "objects":
+                            pending.append(Path(e.path))
+                        elif os.path.lexists(alt := Path(e.path) / "info" / "alternates"):
+                            if not stat.S_ISREG(alt.lstat().st_mode):
+                                raise OSError("non-regular alternates")
+                            pairs.extend((alt.resolve(), f) for s in (ln.strip().strip('"') for ln in alt.read_text(errors="surrogateescape").splitlines() if ln.strip() and not ln.strip().startswith("#")) for f in _reference_forms(str(Path(s) if os.path.isabs(s) else Path(e.path) / s)))
+            except OSError:
+                complete = False
+    return pairs, complete
+def _is_borrowed(resolved: Path, alternates: tuple[list[tuple[Path, Path]], bool] | None) -> bool:
+    return alternates is not None and any(not _path_under(a, resolved) and (_path_under(t, resolved) or _path_under(resolved, t)) for a, t in alternates[0])
+def _git_run(cwd: Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess[Any]:
+    return subprocess.run(["git", *_GIT_OPTS, *args], cwd=cwd, env=safe_git_env(), capture_output=True, text=not binary, errors=None if binary else "surrogateescape", check=False, timeout=_GIT_TIMEOUT_S)
+def _find_git_repos(path: Path, *, allow_stub: bool = False) -> tuple[list[Path], str | None]:
+    """Locate Git repos below ``path``; refuse external worktrees and invalid/unreadable ``.git``."""
+    resolved_root, repos = path.resolve(), []
+    try:
+        dev, pending = path.lstat().st_dev, [path]
+        while pending:
+            if os.path.lexists(ge := (cur := pending.pop()) / ".git"):
+                st = ge.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    if not (first := next(iter(ge.read_text(errors="surrogateescape").splitlines()), "")).startswith("gitdir:"):
+                        return [], "git_metadata"
+                    if not _path_under(target := (Path(raw) if os.path.isabs(raw := first.split(":", 1)[1].strip()) else cur / raw).resolve(), resolved_root):
+                        return [], "registered_worktree" if target.exists() else "git_metadata"
+                elif not stat.S_ISDIR(st.st_mode):
+                    return [], "git_metadata"
+                if _git_run(cur, "rev-parse", "--git-dir").returncode == 0:
+                    repos.append(cur)
+                elif not (allow_stub and stat.S_ISDIR(st.st_mode) and not (ge / "objects").exists()):
+                    return [], "git_metadata"
+            elif (cur / "HEAD").is_file() and not (cur / "HEAD").is_symlink() and (cur / "objects").is_dir() and (cur / "refs").is_dir() and _git_run(cur, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
+                repos.append(cur)
+                continue
+            with os.scandir(cur) as entries:
+                pending.extend(Path(e.path) for e in entries if e.name != ".git" and e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_dev == dev)
+    except (OSError, subprocess.SubprocessError):
+        return [], "git_metadata"
+    return sorted(repos), None
+def _reg_digest(path: Path, *, sync: bool = False) -> tuple[str, int]:
+    if not stat.S_ISREG((st := path.lstat()).st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    if sync:
+        with open(path, "rb") as fh:
+            os.fsync(fh.fileno())
+    return _read_digest(path, st), st.st_size
+def _save_bytes(dest: Path, data: bytes) -> dict[str, Any]:
+    with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return {"name": dest.name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+def _verify_recovery_bundle(saved_dir: Path, expected_sha256: str) -> bool:
+    try:
+        st, mp = saved_dir.lstat(), saved_dir / "manifest.json"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or _reg_digest(mp)[0] != expected_sha256:
+            return False
+        data = json_depth.loads(mp.read_bytes(), max_depth=json_depth.MAX_DEPTH_CEILING)
+        return isinstance(data, dict) and data.get("schema") == RECOVERY_SCHEMA and data.get("complete") is True and isinstance(files := data.get("files"), list) and bool(files) and all(isinstance(i, dict) and isinstance(i.get("name"), str) and "/" not in i["name"] and i["name"] not in {"", ".", ".."} and _reg_digest(saved_dir / i["name"]) == (i.get("sha256"), i.get("bytes")) for i in files)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+def _save_unpublished_git(path: Path, repos: list[Path], recovery_dir: Path, *, run_id: str, now: float) -> tuple[Path | None, str | None, str | None]:
+    """Save and verify unpublished Git work under ``<recovery_dir>/<YYYYMMDD>/``; fail closed on any error."""
+    staging: Path | None = None
+    day_dir: Path | None = None
+    saved_files: list[dict[str, Any]] = []
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", path.name)[:80] or "scratch"
+    try:
+        for idx, repo in enumerate(repos):
+            bare, has_head = _git_run(repo, "rev-parse", "--is-bare-repository").stdout.strip() == "true", _git_run(repo, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
+            if not has_head and _git_run(repo, "symbolic-ref", "--quiet", "HEAD").returncode != 0:
+                raise ValueError("corrupt HEAD")
+            rev_args = ("--all", *(["HEAD"] if has_head else []), "--not", "--remotes")
+            lone_res, diff_base = _git_run(repo, "rev-list", *rev_args), ("HEAD" if has_head else _git_run(repo, "hash-object", "-t", "tree", "/dev/null").stdout.strip())
+            d_res, u_res = (None, None) if bare else (_git_run(repo, "diff", diff_base, "--binary", "--no-ext-diff", binary=True), _git_run(repo, "ls-files", "-o", "--exclude-standard", "-z", binary=True))
+            if lone_res.returncode != 0 or (d_res and (not diff_base or d_res.returncode != 0)) or (u_res and u_res.returncode != 0):
+                raise ValueError("git inspection failed")
+            lone, diff_bytes, untracked = [ln for ln in lone_res.stdout.splitlines() if ln.strip()], (d_res.stdout if d_res else b""), ([os.fsdecode(x) for x in u_res.stdout.split(b"\0") if x] if u_res else [])
+            if not (lone or diff_bytes or untracked):
+                continue
+            if staging is None:
+                (day_dir := recovery_dir / datetime.fromtimestamp(now, UTC).strftime("%Y%m%d")).mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.mkdir(staging := day_dir / f".staging-{slug}-{new_id()}", 0o700)
+            tag = f"{idx:02d}-{re.sub(r'[^A-Za-z0-9._-]+', '_', repo.relative_to(path).as_posix())[:60]}"
+            if diff_bytes:
+                saved_files.append(_save_bytes(staging / f"{tag}.patch", diff_bytes))
+            if untracked:
+                tgz, expected = staging / f"{tag}.untracked.tgz", {}
+                with tarfile.open(tgz, "w:gz", dereference=False) as tar:
+                    for rel in sorted(untracked):
+                        if os.path.isabs(rel) or ".." in Path(rel).parts or not (stat.S_ISREG((st := (full := repo / rel).lstat()).st_mode) or stat.S_ISLNK(st.st_mode)):
+                            raise ValueError("unsafe untracked entry")
+                        expected[rel] = ("file", _read_digest(full, st)) if stat.S_ISREG(st.st_mode) else ("symlink", os.readlink(full))
+                        tar.add(full, arcname=rel, recursive=False)
+                t_info = dict(zip(("sha256", "bytes"), _reg_digest(tgz, sync=True), strict=True))
+                with tarfile.open(tgz, "r:gz") as tar:
+                    if {m.name: (("file", hashlib.file_digest(s, "sha256").hexdigest()) if m.isfile() and (s := tar.extractfile(m)) else ("symlink", m.linkname)) for m in tar.getmembers() if m.isfile() or m.issym()} != expected:  # type: ignore[arg-type]
+                        raise ValueError("untracked archive mismatch")
+                saved_files.append({"name": tgz.name, **t_info})
+            if lone:
+                if _git_run(repo, "bundle", "create", str(bundle := staging / f"{tag}.bundle"), *rev_args).returncode != 0 or _git_run(repo, "bundle", "verify", str(bundle)).returncode != 0:
+                    raise ValueError("bundle failed")
+                saved_files.append({"name": bundle.name, **dict(zip(("sha256", "bytes"), _reg_digest(bundle, sync=True), strict=True))})
+        if staging is None or day_dir is None:
+            return None, None, None
+        m_info = _save_bytes(staging / "manifest.json", (json.dumps({"schema": RECOVERY_SCHEMA, "complete": True, "created_at": utc_iso(now), "run_id": run_id, "source_name": path.name, "files": saved_files}, sort_keys=True) + "\n").encode())
+        sync_directory(staging)
+        _rename_path(staging, dest := day_dir / f"{slug}-{new_id()}")
+        staging = None
+        return (dest, m_info["sha256"], None) if _verify_recovery_bundle(dest, m_info["sha256"]) else (None, None, "git_save_failed")
+    except (OSError, subprocess.SubprocessError, tarfile.TarError, ValueError):
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        return None, None, "git_save_failed"
+def expire_recovery_dir(recovery_dir: Path, *, now: float, retention_s: float, tasks: TaskInventory, references: list[tuple[int, Path]], process_complete: bool, repo_root: Path, apply: bool) -> dict[str, Any]:
+    """Expire verified ``YYYYMMDD`` recovery children (sweep or legacy CTO saved scratch) past ``retention_s``."""
+    out: dict[str, Any] = dict.fromkeys(("expired_entries", "expired_bytes", "would_expire_entries", "would_expire_bytes", "kept_entries", "errors"), 0)
+    reasons: Counter[str] = Counter()
+    if os.path.lexists(recovery_dir):
+        try:
+            st, owner, rec_res, batch_dir = recovery_dir.lstat(), os.geteuid(), recovery_dir.resolve(), state_paths.batch_state_dir(repo_root.resolve())
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != owner:
+                raise ValueError("invalid recovery root")
+            holds, pid_index = (load_holds(batch_state_retention.RETENTION_LIST) if _path_under(rec_res, batch_dir) else []), _pid_index_for(references)
+            for child in (c for c in sorted(recovery_dir.iterdir()) if _DATE_DIR_RE.match(c.name)):
+                try:
+                    day_end = datetime.strptime(child.name, "%Y%m%d").replace(tzinfo=UTC).timestamp() + 86400
+                except ValueError:
+                    continue
+                c_st, res, allocated = child.lstat(), child.resolve(), 0
+                c_rel = res.relative_to(batch_dir).parts if holds and _path_under(res, batch_dir) else ()
+                keep: str | None = (
+                    "recovery_unverified_content" if stat.S_ISLNK(c_st.st_mode) or not stat.S_ISDIR(c_st.st_mode) or c_st.st_uid != owner
+                    else "recovery_held" if c_rel and any(c_rel[: len(h["parts"])] == h["parts"] or h["parts"][: len(c_rel)] == c_rel for h in holds)
+                    else "recovery_within_window" if now - day_end < retention_s
+                    else "live_process" if pid_index.pids_under(res) else "task_reference" if tasks.ref_index.covers(res)
+                    else "liveness_unknown" if not process_complete else "task_inventory_unknown" if not tasks.complete else None
+                )
+                if keep is None:
+                    allocated, _, changed, tree_err = tree_facts(child)
+                    valid = not tree_err and all((stat.S_ISREG((nst := n.lstat()).st_mode) and n.name.endswith(_RECOVERY_SUFFIXES)) or (stat.S_ISDIR(nst.st_mode) and (n.name.startswith(".staging-") or ((mp := n / "manifest.json").is_file() and not mp.is_symlink() and isinstance(d := json_depth.loads(mp.read_bytes(), max_depth=json_depth.MAX_DEPTH_CEILING), dict) and d.get("schema") == RECOVERY_SCHEMA)) and all(stat.S_ISREG(s.lstat().st_mode) and (s.name.endswith(_RECOVERY_SUFFIXES) or s.name == "manifest.json") for s in n.iterdir())) for n in child.iterdir())
+                    keep = None if valid and now - changed >= retention_s else ("recovery_unverified_content" if not valid else "recovery_within_window")
+                if keep:
+                    out["kept_entries"], reasons[keep] = out["kept_entries"] + 1, reasons[keep] + 1
+                elif apply:
+                    try:
+                        reap_attributed_temp(child, repo_root=repo_root, temp_root=recovery_dir, expected_dev=c_st.st_dev, expected_ino=c_st.st_ino)
+                        sync_directory(recovery_dir)
+                        out["expired_entries"], out["expired_bytes"], reasons["expired_recovery"] = out["expired_entries"] + 1, out["expired_bytes"] + allocated, reasons["expired_recovery"] + 1
+                    except (OSError, ValueError, TaskScratchError):
+                        out["errors"], reasons["recovery_expire_failed"] = out["errors"] + 1, reasons["recovery_expire_failed"] + 1
+                else:
+                    out["would_expire_entries"], out["would_expire_bytes"], reasons["would_expire_recovery"] = out["would_expire_entries"] + 1, out["would_expire_bytes"] + allocated, reasons["would_expire_recovery"] + 1
+        except (OSError, ValueError, RecursionError):
+            out["errors"], reasons["recovery_root_invalid"] = out["errors"] + 1, reasons["recovery_root_invalid"] + 1
+    return out | {"by_reason": dict(sorted(reasons.items()))}
+
+
 def socket_unbound(node: Path) -> bool:
     """Whether the kernel says no process has the socket file ``node`` bound; any other answer is ``False``.
 
@@ -1025,6 +1222,7 @@ def tree_facts(
     newest = 0.0
     changed = 0.0
     reason = None
+    has_git = False
     listeners: frozenset[str] | None = None
     allow_scratch_artifacts = run_contents or task_scratch
     try:
@@ -1033,8 +1231,8 @@ def tree_facts(
             return 0, 0, 0, "mount_probe_unknown"
         owner = os.geteuid()
         device = path.lstat().st_dev
-        seen = set()
-        pending = [str(path)]  # names, not Path objects: a scratch tree can hold 100,000 files
+        seen: set[tuple[int, int]] = set()
+        pending = [str(path)]
         while pending:
             node = pending.pop()
             info = os.lstat(node)
@@ -1044,7 +1242,7 @@ def tree_facts(
             if identity not in seen:
                 allocated += info.st_blocks * 512
                 seen.add(identity)
-            if not allow_scratch_artifacts and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+            if not allow_scratch_artifacts and node == str(path) and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
                 reason = reason or "hardlinked_content"
             if not run_contents and not (
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
@@ -1066,15 +1264,18 @@ def tree_facts(
             if info.st_uid != owner:
                 reason = reason or "foreign_tree_owner"
             if not allow_scratch_artifacts and node.rpartition("/")[2] == ".git":
-                reason = reason or "git_metadata"
+                has_git = True
             if info.st_dev != device or node in mounts:
                 reason = reason or "mount_point"
                 continue
             if stat.S_ISDIR(info.st_mode):
-                pending.extend([f"{node}/{name}" for name in os.listdir(node)])
+                names = os.listdir(node)
+                if not allow_scratch_artifacts and {"HEAD", "objects", "refs"} <= set(names):
+                    has_git = True
+                pending.extend([f"{node}/{name}" for name in names])
     except OSError:
         return allocated, newest, changed, "tree_unknown"
-    return allocated, newest, changed, reason
+    return allocated, newest, changed, reason or ("git_metadata" if has_git else None)
 
 
 def collected_files(path: Path) -> int:
@@ -1115,6 +1316,7 @@ def classify_path(
     min_age_s: float,
     scratch: ScratchPolicy | None = None,
     batch_state: bool = False,
+    alternates: tuple[list[tuple[Path, Path]], bool] | None = None,
 ) -> dict[str, Any]:
     """Return a privacy-safe inventory row and the proof used by the apply recheck.
 
@@ -1164,6 +1366,13 @@ def classify_path(
     row["bytes"], newest, changed, tree_reason = (
         tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
     )
+    if not batch_state and row["kind"] == "directory" and tree_reason in {None, "git_metadata"}:
+        if tree_reason == "git_metadata" or recorded_scratch:
+            git_repos, git_reason = _find_git_repos(path, allow_stub=recorded_scratch)
+            tree_reason = git_reason or ("borrowed_objects_unknown" if git_repos and alternates and not alternates[1] else None)
+            if git_repos:
+                row["git_repos"] = [repo.relative_to(path).as_posix() for repo in git_repos]
+        tree_reason = tree_reason or ("borrowed_git_objects" if _is_borrowed(resolved, alternates) else None)
     row["newest_mtime"] = newest
     row["newest_change"] = changed
     row["age_hours"] = round(max(0, now - newest) / 3600, 2)
@@ -1214,12 +1423,14 @@ def classify_path(
             reason = "recent_deep_write"
         elif not tasks.complete:
             reason = "task_inventory_unknown"
+        elif row["kind"] == "directory" and collected_files(path):
+            reason = "collected_files"
         else:
             reason = "unattributed_scratch"
             row["decision"] = "would_reap"
     elif records[matches[0]]["status"] not in REAPABLE_STATES:
         reason = "task_not_settled"
-    elif recorded_scratch and collected_files(path):
+    elif not batch_state and row["kind"] == "directory" and collected_files(path):
         reason = "collected_files"
     elif now - newest < min_age_s:
         reason = "too_young"
@@ -1665,6 +1876,7 @@ def move_entry(
     ledger: Ledger,
     run_id: str,
     digest_limit: int,
+    recovery_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Ledger, then rename one proven candidate; its row is ``moved`` until ``settle_entry``, or says why it stayed.
 
@@ -1680,6 +1892,11 @@ def move_entry(
         and row.get("reason") == "dead_attributed_task"
         and row.get("kind") == "directory"
     )
+    saved_dir, saved_sha, git_checked = None, None, bool(row.get("git_repos"))
+    if git_checked:
+        saved_dir, saved_sha, save_err = (None, None, "git_save_failed") if recovery_dir is None else _save_unpublished_git(path, [path / r for r in row["git_repos"]], recovery_dir, run_id=run_id, now=time.time())
+        if save_err:
+            return row | {"decision": "preserve", "reason": save_err}
     try:
         facts = build_manifest(
             path,
@@ -1712,10 +1929,14 @@ def move_entry(
             "task": row["task"],
             **({"expiry": row["expiry"], "task_record": row["task_record"]} if row.get("expiry") else {}),
             **({"recorded_task_scratch": True} if row.get("recorded_task_scratch") else {}),
+            **({"git_checked": True} if git_checked else {}),
+            **({"recovery_path": str(saved_dir), "recovery_manifest_sha256": saved_sha} if saved_dir else {}),
             # Purged by the next run. A scratch taken earlier, by a manual run with a shorter age, keeps the
             # window, and so does an entry recorded before that rule.
             **({"purge_next_run": True}
-               if row.get("recorded_task_scratch") and time.time() - row["newest_mtime"] >= QUIET_S else {}),
+               if (row.get("recorded_task_scratch") and time.time() - row["newest_mtime"] >= QUIET_S)
+               or (not row.get("expiry") and row["kind"] == "directory" and (path.parent == (base := _VAR_TMP.resolve()) or (_path_under(path.parent, base) and not _path_under(path.parent, DEFAULT_SCRATCH_ROOT.resolve()))) and time.time() - row["newest_change"] >= QUIET_S)
+               else {}),
             "allocated_bytes": row["bytes"],
             **facts,
         }
@@ -1792,7 +2013,7 @@ def _batches(
         yield batch
 
 
-def purge_problem(entry: Entry, task_root: Path) -> str | None:
+def purge_problem(entry: Entry, task_root: Path, *, alternates: tuple[list[tuple[Path, Path]], bool] | None = None) -> str | None:
     """Re-check a retained entry past its window; return a keep reason, or ``None`` when deletion is safe.
 
     The same predicates as the quarantine boundary, against the quarantined
@@ -1828,14 +2049,22 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
         return "purge_live_process"
     if not complete:
         return "purge_liveness_unknown"
-    recorded_scratch = _is_recorded_task_scratch_entry(entry)
+    recorded_scratch, git_checked = _is_recorded_task_scratch_entry(entry), entry.intent.get("git_checked") is True
     tree_reason = (tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location))[3]
+    if tree_reason == "git_metadata" and git_checked:
+        tree_reason = None
     if entry.state == "purging" and tree_reason == "tree_unknown":
         # An interrupted purge's tree that cannot be read cannot be proven untouched.
         return "purge_kept_ambiguous"
     if tree_reason:
         return f"purge_{tree_reason}"
-    if recorded_scratch:
+    if git_checked and alternates and not alternates[1]:
+        return "purge_borrowed_objects_unknown"
+    if _is_borrowed(location.resolve(), alternates) or _is_borrowed(entry.original.resolve(), alternates):
+        return "purge_borrowed_git_objects"
+    if entry.intent.get("recovery_path") and not _verify_recovery_bundle(Path(entry.intent["recovery_path"]), str(entry.intent.get("recovery_manifest_sha256", ""))):
+        return "purge_recovery_incomplete"
+    if not entry.intent.get("expiry") and entry.intent.get("kind") == "directory":
         try:
             if collected_files(location):
                 return "purge_collected_files"
@@ -1925,6 +2154,7 @@ def purge_quarantine(
     task_root: Path,
     repo_root: Path,
     apply: bool,
+    alternates: tuple[list[tuple[Path, Path]], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Delete retained entries past the window that pass ``purge_problem``; returns ``(rows, errors)``.
 
@@ -1953,7 +2183,7 @@ def purge_quarantine(
             rows.append(_entry_row(entry, "preserve", "purge_kept_ambiguous"))
             errors += 1
             continue
-        reason = purge_problem(entry, task_root)
+        reason = purge_problem(entry, task_root, alternates=alternates)
         if reason == "purge_kept_ambiguous":
             if apply:
                 ledger.append(_event(entry.ledger_id, run_id, "purge_kept_ambiguous"))
@@ -2012,6 +2242,7 @@ def sweep(
     digest_limit: int = DEFAULT_DIGEST_LIMIT,
     batch_state: bool = False,
     settled_task_only: bool = False,
+    recovery_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Inventory top-level unmanaged entries; on ``apply``, purge expired quarantine, then quarantine proven ones.
 
@@ -2023,6 +2254,7 @@ def sweep(
     settled-task-only pass skips that rule and purges only task-attributed
     quarantine entries.
     """
+    include_host_repos = repo_root is None
     worktree_root = main_checkout_root(product_root() if repo_root is None else repo_root)
     repo_root = repo_root if repo_root is not None else state_root()
     if not math.isfinite(min_age_s) or min_age_s <= 0:
@@ -2051,6 +2283,9 @@ def sweep(
         root == area.resolve() or area.resolve() in root.parents for area in SYSTEM_TEMP_AREAS
     ):
         raise ValueError("unattributed scratch runs only within the system temp area")
+    resolved_recovery = None if batch_state else (recovery_dir or state_paths.batch_state_path(RECOVERY_DIR_NAME, root=repo_root)).expanduser().resolve()
+    if resolved_recovery is not None and (resolved_recovery == root or root in resolved_recovery.parents):
+        raise ValueError("recovery directory must not lie under the temp root")
     ledger = Ledger(validate_state_dir(state_dir or default_state_dir(), forbidden=(root, repo_root)))
     tasks = task_root if task_root is not None else tasks_dir()
     run_id = new_run_id(time.time())
@@ -2060,6 +2295,7 @@ def sweep(
             tasks=tasks,
             repo_root=repo_root,
             worktree_root=worktree_root,
+            include_host_repos=include_host_repos,
             min_age_s=min_age_s,
             scratch=scratch,
             apply=apply,
@@ -2069,6 +2305,7 @@ def sweep(
             digest_limit=digest_limit,
             batch_state=batch_state,
             settled_task_only=settled_task_only,
+            recovery_dir=resolved_recovery,
         )
         if not batch_state and not settled_task_only:
             from lu_machinery.hygiene.pytest_retention import sweep_pytest_runs
@@ -2092,6 +2329,7 @@ def _sweep_locked(
     tasks: Path,
     repo_root: Path,
     worktree_root: Path,
+    include_host_repos: bool = False,
     min_age_s: float,
     scratch: ScratchPolicy | None,
     apply: bool,
@@ -2101,9 +2339,11 @@ def _sweep_locked(
     digest_limit: int,
     batch_state: bool = False,
     settled_task_only: bool = False,
+    recovery_dir: Path | None = None,
 ) -> dict[str, Any]:
     root_fd = os.open(root, _DIR_FLAGS)
     quarantine: Quarantine | None = None
+    recovery_summary: dict[str, Any] | None = None
     try:
         entries, malformed = ledger.entries()
         local = {key: entry for key, entry in entries.items() if entry.original.parent == root}
@@ -2116,6 +2356,8 @@ def _sweep_locked(
         recovered, restored, recover_errors = recover_quarantines(root, root_fd, apply=apply, known=known)
         rows += recovered
         errors += recover_errors
+        worktrees, extra_alt = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
+        alternates = ([], True) if batch_state else borrowed_object_targets(root, extra_alt)
         purge_entries = (
             {key: entry for key, entry in local.items() if entry.intent.get("reason") == "dead_attributed_task"}
             if settled_task_only else local
@@ -2129,13 +2371,15 @@ def _sweep_locked(
             task_root=tasks,
             repo_root=repo_root,
             apply=apply,
+            alternates=alternates,
         )
         rows += purged
         errors += purge_errors
         inventory = load_tasks(tasks)
         references, complete, probe = liveness_snapshot(root)
-        worktrees = registered_worktrees(worktree_root)
         managed = protected_roots()
+        if not batch_state and purged:
+            alternates = borrowed_object_targets(root, extra_alt)
         candidates: list[tuple[int, Path, dict[str, Any]]] = []
         for path in sorted(root.iterdir()):
             if path.name.startswith(QUARANTINE_PREFIX):
@@ -2154,6 +2398,7 @@ def _sweep_locked(
                     min_age_s=min_age_s,
                     scratch=scratch,
                     batch_state=batch_state,
+                    alternates=alternates,
                 )
                 if apply and row["decision"] == "would_reap":
                     candidates.append((len(rows), path, row))
@@ -2165,7 +2410,8 @@ def _sweep_locked(
             # Every pre-rename fingerprint of the batch is taken before its fresh proof, so
             # any write after it differs at the post-rename comparison.
             fresh_refs, fresh_complete, _probe = liveness_snapshot(root)
-            fresh_worktrees = registered_worktrees(worktree_root)
+            fresh_worktrees, _ = _host_worktrees(worktree_root, include_host_repos=include_host_repos)
+            fresh_alt = ([], True) if batch_state else borrowed_object_targets(root, extra_alt)
             moved: list[tuple[int, Path, dict[str, tuple[Any, ...]], str | None]] = []
             for index, path, row, before in batch:
                 try:
@@ -2180,15 +2426,19 @@ def _sweep_locked(
                         min_age_s=min_age_s,
                         scratch=scratch,
                         batch_state=batch_state,
+                        alternates=fresh_alt,
                     )
                     if before is None or fresh["decision"] != "would_reap" or proof_digest(fresh) != proof_digest(row):
                         rows[index] = fresh | {"decision": "preserve", "reason": "proof_changed"}
                         continue
                     quarantine = quarantine or open_quarantine(root, root_fd)
                     rows[index] = move_entry(
-                        path, row, quarantine, root_fd=root_fd, ledger=ledger, run_id=run_id, digest_limit=digest_limit
+                        path, row, quarantine, root_fd=root_fd, ledger=ledger, run_id=run_id,
+                        digest_limit=digest_limit, recovery_dir=recovery_dir,
                     )
-                    if rows[index]["decision"] == "moved":
+                    if rows[index]["reason"] == "git_save_failed":
+                        errors += 1
+                    elif rows[index]["decision"] == "moved":
                         problem = quarantined_task_problem(quarantine.path / path.name, path, row, tasks)
                         moved.append((index, quarantine.path / path.name, before, problem))
                 except (OSError, ValueError, TaskScratchError):
@@ -2208,6 +2458,10 @@ def _sweep_locked(
                 except (OSError, ValueError, TaskScratchError):
                     errors += 1
                     rows[index] = _bare_row(held.name, "scan_or_reap_error")
+        if recovery_dir is not None and not batch_state:
+            rec_refs, rec_complete, _ = liveness_snapshot(recovery_dir) if os.path.lexists(recovery_dir) else (references, complete, probe)
+            recovery_summary = expire_recovery_dir(recovery_dir, now=time.time(), retention_s=RECOVERY_RETENTION_S, tasks=load_tasks(tasks), references=rec_refs, process_complete=rec_complete, repo_root=repo_root, apply=apply)
+            errors += recovery_summary["errors"]
     finally:
         if quarantine is not None:
             close_quarantine(quarantine, root_fd)
@@ -2248,6 +2502,7 @@ def _sweep_locked(
         "bytes_reclaimed": sum(row["bytes"] for row in purged_rows),
         "free_bytes": free,
         "projected_free_bytes": free + purgeable,
+        **({"recovery_retention": recovery_summary} if recovery_summary is not None else {}),
     }
     report["digest"] = plan_digest(report)
     return report
@@ -2641,6 +2896,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _state_dir_argument(parser)
+    parser.add_argument("--recovery-dir", type=Path, default=None, help="Git recovery root (default <state-root>/batch_state/cto-scratch-saved; YYYYMMDD retained 14d).")
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -2690,6 +2946,7 @@ def main(argv: list[str] | None = None) -> int:
             digest_limit=int(args.digest_limit_mib * (1 << 20)),
             batch_state=args.batch_state,
             settled_task_only=args.settled_task_only,
+            recovery_dir=args.recovery_dir,
         )
     except LedgerError as error:
         # The step in progress stays unconfirmed in the ledger, and the next run reconciles it.

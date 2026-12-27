@@ -277,9 +277,14 @@ sockets do not block quarantine or purge, while registered worktrees, mounts,
 foreign owners, bound sockets (`live_socket` / `special_file`), live processes
 and task references still keep it. A socket is dead when the kernel refuses a
 datagram `connect` to it, which it does only when no process in any network
-namespace has it bound; every other answer keeps the tree. Unrecorded or
-inode-mismatched directories keep the full `.git`, hard-link and special-file
-guards.
+namespace has it bound; every other answer keeps the tree. Hard links inside
+scratch dirs do not block reclamation (outside links stay intact); top-level
+hard-linked files stay preserved. Git repos in ended scratch check external
+worktrees and `objects/info/alternates` borrowers, save/verify unpublished work
+under `<state-root>/batch_state/cto-scratch-saved/<YYYYMMDD>/` (`--recovery-dir`),
+and re-verify before purge. Under `/var/tmp` (outside `/var/tmp/lu`), ended scratch
+sets `purge_next_run` after 12h quiet, collected files stay protected, and verified
+`YYYYMMDD` recovery dirs expire after 14 days.
 
 Rule of 2026-12-25 (operator decision, #3169): scratch, sockets, unpacked copies
 and worktrees of a settled task go at its end, in the same step. What cannot go

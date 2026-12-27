@@ -6,9 +6,13 @@ import errno
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -805,3 +809,80 @@ def test_cli_summary_has_counts_without_names(scratch, capsys):
     with pytest.raises(SystemExit) as exc:
         sweep.main([*argv, "--scratch-quiet-hours", "0"])
     assert exc.value.code == 2
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", *args], cwd=cwd, env=sweep.safe_git_env() | {"GIT_ALLOW_PROTOCOL": "file"}, capture_output=True, text=True, check=True).stdout.strip()
+def _age(root, ts=OLD):
+    for node in [*sorted(root.rglob("*"), reverse=True), root]:
+        os.utime(node, (ts, ts), follow_symlinks=False)
+def _mkrepo(path, fname, text, *, commit=True):
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init")
+    (path / fname).write_text(text)
+    if commit:
+        for args in (("add", fname), ("commit", "-m", "init")):
+            _git(path, *args)
+def test_unpublished_git_work_saved_recovered_and_purged_within_24h(tmp_path, monkeypatch, isolated_state_home):
+    """Defect class (#3198): legacy/peer worker scratch with Git repos or hardlinks stayed forever or lost unpublished work."""
+    root, tasks, recovery, origin, clock = Path(tempfile.mkdtemp(prefix="heldout-3198-", dir="/var/tmp")), tmp_path / "tasks", tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, tmp_path / "origin.git", SimpleNamespace(now=time.time() + 3 * DAY)
+    tasks.mkdir()
+    _git(tmp_path, "init", "--bare", str(origin))
+    for attr, fn in (("time", SimpleNamespace(time=lambda: clock.now)), ("process_snapshot", lambda *a, **kw: ([], True)), ("registered_worktrees", lambda _: set()), ("protected_roots", lambda: set())):
+        monkeypatch.setattr(sweep, attr, fn)
+    try:
+        peer, unborn, clean = root / "peer-task-1", root / "legacy-task-1", root / "peer-clean"
+        _git(tmp_path, "clone", str(origin), str(peer / "repo"))
+        for text, cmds in (("base\n", (("add", "tracked.txt"), ("commit", "-m", "base"), ("push", "-u", "origin", "HEAD"))), ("base\nunpushed\n", (("commit", "-am", "local"),)), ("base\nunpushed\ndirty\n", ())):
+            (peer / "repo" / "tracked.txt").write_text(text)
+            for c in cmds:
+                _git(peer / "repo", *c)
+        (peer / "repo" / "unique.txt").write_text("untracked\n")
+        os.link(peer / "repo" / "unique.txt", outside := tmp_path / "outside-hardlink")
+        _mkrepo(unborn / "fresh", "draft.txt", "unborn\n", commit=False)
+        (tasks / "legacy-task-1.json").write_text(json.dumps({"task_id": "legacy-task-1", "status": "done", "finished_at": "2020-01-01T00:00:00Z"}))
+        _git(tmp_path, "clone", str(origin), str(clean / "repo"))
+        for d in (peer, unborn, clean):
+            _age(d)
+        r1 = sweep.sweep(temp_root=root, task_root=tasks, repo_root=tmp_path, scratch=sweep.ScratchPolicy(), recovery_dir=recovery, apply=True)
+        clock.now += 3600
+        r2 = sweep.sweep(temp_root=root, task_root=tasks, repo_root=tmp_path, scratch=sweep.ScratchPolicy(), recovery_dir=recovery, apply=True)
+        assert r1["errors"] == r2["errors"] == 0 and r1["quarantined_entries"] == r2["purged_entries"] == 3 and not any(d.exists() for d in (peer, unborn, clean)) and outside.read_text() == "untracked\n"
+        bundles = sorted(recovery.glob("*/*/manifest.json"))
+        peer_dir, unborn_dir, restored = next(p.parent for p in bundles if "peer-task-1" in p.parent.name), next(p.parent for p in bundles if "legacy-task-1" in p.parent.name), tmp_path / "restored"
+        _git(tmp_path, "clone", str(origin), str(restored))
+        for args in (("fetch", str(next(peer_dir.glob("*.bundle"))), "HEAD:refs/heads/recovered"), ("checkout", "recovered"), ("apply", str(next(peer_dir.glob("*.patch"))))):
+            _git(restored, *args)
+        with tarfile.open(next(peer_dir.glob("*.untracked.tgz")), "r:gz") as t1, tarfile.open(next(unborn_dir.glob("*.untracked.tgz")), "r:gz") as t2:
+            assert len(bundles) == 2 and t1.extractfile("unique.txt").read() == b"untracked\n" and t2.extractfile("draft.txt").read() == b"unborn\n" and (restored / "tracked.txt").read_text() == "base\nunpushed\ndirty\n"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+def test_git_recovery_guards_and_14d_cto_saved_scratch_retention(scratch, tmp_path, monkeypatch):
+    """Defect class (#3198): incomplete saves, borrowed objects, worktrees, unique/collected files, running tasks or <14d recovery deleted."""
+    recovery, donor, borrower, ext_repo, wt_holder = tmp_path / "batch_state" / sweep.RECOVERY_DIR_NAME, scratch.root / "donor", scratch.root / "borrower", tmp_path / "ext-repo", scratch.root / "has-worktree"
+    _mkrepo(donor / "repo", "a.txt", "v\n")
+    _mkrepo(ext_repo, "x", "v\n")
+    _git(tmp_path, "clone", "--shared", str(donor / "repo"), str(borrower / "repo"))
+    _git(ext_repo, "worktree", "add", "-b", "wt-branch", str(wt_holder / "wt"))
+    pdf_dir, running, bad_save = scratch.tree("has-pdf"), scratch.tree("live-task"), scratch.root / "bad-save"
+    (pdf_dir / "book.pdf").write_bytes(b"%PDF-" + b"x" * 2048)
+    (scratch.tasks / "live-task.json").write_text(json.dumps({"task_id": "live-task", "status": "running"}))
+    _mkrepo(bad_save / "repo", "u.txt", "keep\n", commit=False)
+    for d in (donor, borrower, wt_holder, pdf_dir, running, bad_save):
+        _age(d)
+    real_save = sweep._save_unpublished_git
+    monkeypatch.setattr(sweep, "_save_unpublished_git", lambda p, *a, **kw: (None, None, "git_save_failed") if p.name == "bad-save" else real_save(p, *a, **kw))
+    by_name = {r["name"]: (r["decision"], r["reason"]) for r in scratch.run(apply=True, recovery_dir=recovery)["rows"]}
+    assert (by_name["donor"], by_name["has-worktree"], by_name["has-pdf"], by_name["live-task"], by_name["bad-save"]) == (("preserve", "borrowed_git_objects"), ("preserve", "registered_worktree"), ("preserve", "collected_files"), ("preserve", "task_not_settled"), ("preserve", "git_save_failed")) and by_name["borrower"][0] == "quarantined"
+    monkeypatch.setattr(sweep, "_save_unpublished_git", real_save)
+    assert scratch.run(apply=True, recovery_dir=recovery)["quarantined_entries"] == 1
+    next(recovery.rglob("*.untracked.tgz")).write_bytes(b"corrupted")
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: scratch.now + 8 * DAY))
+    assert any(r["reason"] == "purge_recovery_incomplete" for r in scratch.run(apply=True, recovery_dir=recovery)["rows"])
+    legacy_cto, legacy_bad, inv = recovery / "20261227", recovery / "20200102", sweep.TaskInventory({}, frozenset(), True)
+    for d, fname, body in ((legacy_cto, "t1.patch", "diff\n"), (legacy_bad, "notes.txt", "unexpected\n")):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / fname).write_text(body)
+    early = sweep.expire_recovery_dir(recovery, now=time.time() + 9 * DAY, retention_s=sweep.RECOVERY_RETENTION_S, tasks=inv, references=[], process_complete=True, repo_root=tmp_path, apply=True)
+    later = sweep.expire_recovery_dir(recovery, now=time.time() + 16 * DAY, retention_s=sweep.RECOVERY_RETENTION_S, tasks=inv, references=[], process_complete=True, repo_root=tmp_path, apply=True)
+    assert early["expired_entries"] == 0 and early["by_reason"]["recovery_within_window"] >= 1 and later["expired_entries"] == 1 and not legacy_cto.exists() and legacy_bad.is_dir() and later["by_reason"]["recovery_unverified_content"] == 1
