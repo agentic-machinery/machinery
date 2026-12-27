@@ -305,16 +305,24 @@ def _answered(record: Mapping[str, Any] | None) -> bool:
     return record is not None and (record.get("pid") is not None or record["status"] not in store.ACTIVE)
 
 
+def _blocks_capacity(other: Ticket, ticket: Ticket, wanted: set[str]) -> bool:
+    if not other["holds_back"]:
+        return False
+    both = wanted.intersection(other["servers"])
+    if other["write"] and not ticket["write"] and _SHARED_LIMITS.isdisjoint(other["waits_for"]):
+        both.discard(placement.MAIN)
+    return bool(both)
+
+
 def _ahead(ticket: Ticket, servers: Iterable[str], tasks: Path | None = None) -> list[Ticket]:
     """The earlier tickets that wait for capacity this one would take on one of ``servers``."""
-    def same_capacity(other: Ticket) -> bool:
-        both = wanted.intersection(other["servers"])
-        if other["write"] and not ticket["write"] and _SHARED_LIMITS.isdisjoint(other["waits_for"]):
-            both.discard(placement.MAIN)
-        return bool(both)
-
     wanted = set(servers)
-    return _earlier(ticket, lambda other: other["holds_back"] and same_capacity(other), tasks)
+    return _earlier(ticket, lambda other: _blocks_capacity(other, ticket, wanted), tasks)
+
+
+def _blocks_meter(other: Ticket, ticket: Ticket, meter: str) -> bool:
+    return (bool(other.get("holds_turn")) and other.get("meter") == meter
+            and (ticket.get("keeps_line", True) or not _held_by_line(other)))
 
 
 def _ahead_on_meter(ticket: Ticket, meter: str | None, tasks: Path | None = None) -> list[Ticket]:
@@ -322,14 +330,16 @@ def _ahead_on_meter(ticket: Ticket, meter: str | None, tasks: Path | None = None
 
     A start that the even line does not hold passes those that wait for the line, and no others.
     """
-    return [] if meter is None else _earlier(
-        ticket, lambda other: bool(other.get("holds_turn")) and other.get("meter") == meter
-        and (ticket.get("keeps_line", True) or not _held_by_line(other)), tasks)
+    return [] if meter is None else _earlier(ticket, lambda other: _blocks_meter(other, ticket, meter), tasks)
+
+
+def _precedes(other: Ticket, ticket: Ticket) -> bool:
+    return other["file"] != ticket["file"] and _order(other) < _order(ticket)
 
 
 def _earlier(ticket: Ticket, blocks: Callable[[Ticket], bool], tasks: Path | None = None) -> list[Ticket]:
     return [other for other in tickets(tasks)
-            if other["file"] != ticket["file"] and _order(other) < _order(ticket) and blocks(other)
+            if _precedes(other, ticket) and blocks(other)
             and _own_record(other, tasks) is None and _alive(other)]  # with a record it has its capacity, or is over
 
 
@@ -351,13 +361,17 @@ def taken(task_id: str) -> bool:
 
 def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
+    alive = _alive(ticket)
+    position = len(_ahead(ticket, ticket["servers"], tasks)) + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1
+    return _view(ticket, alive, position)
+
+
+def _view(ticket: Ticket, alive: bool, position: int) -> dict[str, Any]:
     priority = _priority(ticket)
     shown: dict[str, Any] = {
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
                                            "brief_sha256", "queued_at", "limits", "tries", "cancelling")},
-        "status": "queued", "waiter_alive": _alive(ticket), "priority": priority,
-        "position": (len(_ahead(ticket, ticket["servers"], tasks))
-                     + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1),
+        "status": "queued", "waiter_alive": alive, "priority": priority, "position": position,
         "writer_run": ticket.get("writer_run"), "line": ticket.get("line"),
     }
     if priority == OWNER_PRIORITY:
@@ -371,8 +385,32 @@ def rows(tasks: Path) -> list[dict[str, Any]]:
     """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
     from lu_machinery.dispatcher import prepared_work
 
-    live = [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
-    active_prepared = {ticket["prepared_file"] for ticket in tickets(tasks) if ticket.get("prepared_file")}
+    # Share observations only within this listing. Admission and single-ticket views still read fresh state.
+    ordered = tickets(tasks)
+    visible = []
+    contenders = []
+    for ticket in ordered:
+        record = _own_record(ticket, tasks)
+        if _answered(record):
+            contenders.append((ticket, False))
+            continue
+        alive = _alive(ticket)
+        visible.append((ticket, alive))
+        contenders.append((ticket, record is None and alive))  # even an unanswered creation hold has its capacity
+
+    live = []
+    for ticket, alive in visible:
+        wanted, meter = set(ticket["servers"]), ticket.get("meter")
+        position = 1
+        for other, waiting in contenders:
+            # Test the same fields as _earlier before consulting liveness, even on a damaged ticket.
+            if _precedes(other, ticket):
+                if _blocks_capacity(other, ticket, wanted) and waiting:
+                    position += 1
+                if meter is not None and _blocks_meter(other, ticket, meter) and waiting:
+                    position += 1
+        live.append(_view(ticket, alive, position))
+    active_prepared = {ticket["prepared_file"] for ticket in ordered if ticket.get("prepared_file")}
     prepared = [prepared_work.view(item) for item in prepared_work.list_prepared(tasks)
                 if item["file"] not in active_prepared and not prepared_work.has_answered_record(item, tasks=tasks)]
     return [*live, *prepared]
