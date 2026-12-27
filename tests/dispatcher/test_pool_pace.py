@@ -666,9 +666,38 @@ def test_override_faults_and_edge_cases_fail_closed(tmp_path, monkeypatch) -> No
     row99 = _row("claude", "a", 99.0, 0.1, 10.0, outside_points=0.5, outside_until=_iso(now + timedelta(hours=6)))
     assert pool_pace.account_verdict(row99, _DEC27)["verdict"] == "too_fast"
 
-    # 4. effective_rank_inputs gives account_watch and choose() the exact same override-adjusted reset & deficit.
-    r_a = _row("claude", "a", 40.0, 1.3, 60.0, outside_points=20.0, outside_until=_iso(_DEC27 + timedelta(hours=6)))
-    r_b = _row("claude", "b", 40.0, 1.4, 60.0)
-    _, def_a, _, room_a = pool_pace.effective_rank_inputs(r_a, _DEC27)
-    _, def_b, _, room_b = pool_pace.effective_rank_inputs(r_b, _DEC27)
-    assert def_a is not None and def_b is not None and def_a < def_b and room_a == pytest.approx(40.0) and room_b == pytest.approx(60.0)
+    # 4. Announced-reset opening time above target_pct stays identical before and after ramp_end.
+    ann_reset = now + timedelta(hours=10)
+    r98 = _row("claude", "a", 98.0, 0.0, 60.0, announced_reset_at=_iso(ann_reset), announced_target_pct=95.0)
+    assert pool_pace.line(r98, now)["starts_at"] == pool_pace.line(r98, ann_reset - timedelta(hours=2))["starts_at"] == "2026-12-27T18:10:20Z"
+
+    # 5. account_watch.tick(dry_run=True) and pool_pace.choose() agree on served budgets with active overrides.
+    from lu_machinery.fleet import account_watch as aw
+
+    brief = tmp_path / "standby.md"
+    brief.write_text("# Standby\n", encoding="utf-8")
+    digest = aw.sha256_file(brief)
+    monkeypatch.setattr(aw, "_default_dispatch", lambda _cmd: (0, f'{{"worklist_brief_sha256": "{digest}"}}'))
+    for case, h_a, h_b, ov_json, want in (
+        ("outside", 18, 20, f'{{"claude:a": {{"outside_points": 56.0, "outside_until": "{_iso(now + timedelta(hours=8))}"}}}}', "b"),
+        ("announced", 30, 40, f'{{"claude:b": {{"announced_reset_at": "{_iso(now + timedelta(hours=12))}"}}}}', "a"),
+    ):
+        ov.write_text(ov_json, encoding="utf-8")
+        ra = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+            "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(now + timedelta(hours=h_a)), "window_minutes": 10080}}}, now, provider="claude")
+        rb = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+            "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(now + timedelta(hours=h_b)), "window_minutes": 10080}}}, now, provider="claude")
+        sn = {"generated_at": _iso(now), "stale_after_s": subscriptions.STALE_AFTER_S,
+              "providers": [{"provider": "claude", "label": "Claude", "accounts": [{"account": "Claude a", **ra}, {"account": "Claude b", **rb}]}]}
+        rds = subscriptions.PaceReadings(lambda p, r1=now + timedelta(hours=h_a), r2=now + timedelta(hours=h_b): [
+            (39.0, r1 if p == "claude:a" else r2, now - timedelta(hours=2)), (40.0, r1 if p == "claude:a" else r2, now)])
+        st_c = subscriptions.pool_statuses(sn, plans={}, now=now, config=cfg, readings=rds)
+        pub = state_router._public_routing_budget({"generated_at": _iso(now), "pools": state_router._pool_view({"subscriptions": sn, "pools": st_c}, {}, now=now)})
+        assert pool_pace.choose("claude", "a", pub, lambda _: None, now=now)["chosen"] == want, case
+        sd = tmp_path / f"aw-{case}"
+        aw.enqueue_item(sd, {"item_id": f"it-{case}", "repo": "machinery", "agent": "claude", "model": "claude-opus-5-6",
+            "mode": "read-only", "brief_path": str(brief), "brief_sha256": digest, "max_duration_s": 600,
+            "owner_coordinator": "claude-infra", "issue_ref": "agentic-machinery/machinery#3584", "track": "machinery",
+            "job_kind": "advice", "expires_at": _iso(now + timedelta(hours=50)), "owned_paths": []}, now=now)
+        rep = aw.tick(budget=pub, config=cfg, history_path=tmp_path / "none.jsonl", state_dir=sd, now=now, dry_run=True, notify_fn=lambda *_: True)
+        assert rep["pools"][f"claude:{want}"]["action"] == "would_dispatch", (case, rep["pools"])

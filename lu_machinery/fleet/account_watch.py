@@ -1050,12 +1050,13 @@ def tick(
 
         # Rank accounts only *within* an entry. Use the same signed pace and reset tie-breaks as dispatch.
         def rank(pool: str, behind: set[str], buckets: dict[str, int], all_fast: bool,
-                 eff: dict[str, tuple[bool, float | None, dt.datetime | None, float | None]]) -> tuple:
+                 eff: dict[str, tuple[bool, float | None, dt.datetime | None, float | None]],
+                 use_eff_fs: bool) -> tuple:
             fc = report["pools"][pool]
             full_speed, deficit, reset, room = eff[pool]
             meter_reset = _moment(fc["window_resets_at"])
             return pool_pace.rank_key(
-                fc["final_day"] if reset == meter_reset else full_speed,
+                full_speed if use_eff_fs else fc["final_day"],
                 deficit if deficit is not None else (_number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0),
                 reset if reset is not None else meter_reset,
                 room if room is not None else fc["remaining_pct"],
@@ -1098,7 +1099,11 @@ def tick(
                 for p in pools})
             non_reserved = [p for p in pools if not pool_pace.is_review_reserved(p, pools_map[p])]
             all_fast = len(non_reserved) >= 2 and all(verdicts[p]["verdict"] == "too_fast" for p in non_reserved)
-            for pool in sorted(pools, key=lambda name: rank(name, behind, buckets, all_fast, eff)):
+            use_eff_fs = any(
+                pools_map[p].get("announced_reset_at") is not None or pools_map[p].get("outside_points") is not None
+                for p in pools
+            )
+            for pool in sorted(pools, key=lambda name: rank(name, behind, buckets, all_fast, eff, use_eff_fs)):
                 fc = report["pools"][pool]
                 elapsed = time.monotonic() - began
                 at = now + dt.timedelta(seconds=elapsed)

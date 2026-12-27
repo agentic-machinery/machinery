@@ -393,18 +393,16 @@ def _even_line(row: Mapping[str, Any], now: datetime, *, has_fallback: bool | No
         ann_reset, target_pct = announced
         ramp_end = ann_reset - timedelta(hours=ANNOUNCED_RESET_RESERVE_HOURS)
         if ramp_end > start:
+            tail = max(0.5, _ANNOUNCED_RESET_CAP_PCT - target_pct)
             if now < ramp_end:
                 line_pct = round(target_pct * min(1.0, (now - start) / (ramp_end - start)), 1)
-                if used - LINE_TOLERANCE_PCT >= target_pct:
-                    opens = ramp_end
-                else:
-                    frac = max(0.0, (used - LINE_TOLERANCE_PCT) / target_pct)
-                    opens = start + (ramp_end - start) * min(1.0, frac)
             else:
-                tail = max(0.5, _ANNOUNCED_RESET_CAP_PCT - target_pct)
                 line_pct = round(min(_ANNOUNCED_RESET_CAP_PCT, target_pct + tail * ((now - ramp_end) / (ann_reset - ramp_end))), 1)
-                frac = min(1.0, max(0.0, (used - LINE_TOLERANCE_PCT - target_pct) / tail))
-                opens = ramp_end + (ann_reset - ramp_end) * frac
+            need = used - LINE_TOLERANCE_PCT
+            if need <= target_pct:
+                opens = start + (ramp_end - start) * max(0.0, need / target_pct)
+            else:
+                opens = ramp_end + (ann_reset - ramp_end) * min(1.0, (need - target_pct) / tail)
             ann_result: dict[str, Any] = {"used_pct": round(used, 1), "line_pct": line_pct, "starts_at": None}
             if opens > now:
                 ann_result["starts_at"] = min(opens, ann_reset).isoformat(timespec="seconds").replace("+00:00", "Z")
