@@ -29,6 +29,7 @@ if __package__ in (None, ""):  # run as a file: put the repository root on sys.p
 from lu_machinery import state_paths
 from lu_machinery.agent_runtime.agent_github_identity import resolve_agent_github_identity, revoke_installation_token
 from lu_machinery.common import profile
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import StateRootError, machinery_path, state_root
 from lu_machinery.common.repo_root import primary_root as configured_checkout
 from lu_machinery.orchestration import worktree_claims
@@ -674,7 +675,7 @@ def sync_main(repo: Repository, primary: Path, git: Git) -> dict:
     old = preflight()
     git.fetch(repo)
     fetched = git.text(repo.checkout, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fetched):
+    if not is_commit_id(fetched):
         raise Refusal("fetch did not return a commit")
     if git.run(repo.checkout, ["merge-base", "--is-ancestor", old, fetched]).returncode:
         raise Refusal("main is diverged or locally ahead; fast-forward refused")
@@ -804,7 +805,7 @@ def worktree_remove(repo: Repository, primary: Path, git: Git, raw: str) -> dict
         # removal. Task status alone is not proof that its work was pushed.
         reachability_refusal = "HEAD reachability is unknown"
         try:
-            if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            if not is_commit_id(head):
                 return False, reachability_refusal
             tasks = state_paths.tasks_dir(control_root)
             needles = worktree_claims.worktree_claim_needles(target, target)
@@ -833,7 +834,7 @@ def worktree_remove(repo: Repository, primary: Path, git: Git, raw: str) -> dict
                     continue
                 if "worktree_base_sha" in state:
                     base = state["worktree_base_sha"]
-                    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+                    if not is_commit_id(base):
                         return False, reachability_refusal
                     if git.text(target, "rev-parse", "--verify", f"{base}^{{commit}}") != base:
                         return False, reachability_refusal

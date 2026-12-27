@@ -43,6 +43,7 @@ from typing import Any, BinaryIO
 from lu_machinery import host_context
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import (
     machinery_path,
     main_checkout_root,
@@ -71,7 +72,6 @@ _PROJECTED = {
     "sources-stdio.py": machinery_path("agent_runtime/attempt_proxy.py"),
 }
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Private tmpfs inside: host sockets below these roots, including ones created after launch, are absent.
 _MASKED_ROOTS = (Path("/tmp"), Path("/run"), Path("/dev/shm"))
 # Loopback services a worker must not reach (Monitor API, Sources, SSH); the namespace has no loopback route.
@@ -786,8 +786,8 @@ def _git(cwd: Path, *args: str, git_dir: Path | None = None, network: bool = Fal
             raise Refused("host push requires one exact update and lease")
         head, separator, branch = command[6].partition(":")
         target, expected_separator, remote = command[4].removeprefix("--force-with-lease=").partition(":")
-        if (not separator or (head and not _OBJECT_ID.fullmatch(head)) or not branch.startswith("refs/heads/")
-                or not expected_separator or target != branch or (remote and not _OBJECT_ID.fullmatch(remote))
+        if (not separator or (head and not is_commit_id(head)) or not branch.startswith("refs/heads/")
+                or not expected_separator or target != branch or (remote and not is_commit_id(remote))
                 or (not head and not remote)):
             raise Refused("host push requires one exact update and lease")
         update = (f"{branch if head else '(delete)'} {head or '0' * len(remote)} "
@@ -1225,7 +1225,7 @@ def _remote_tips(slug: str) -> dict[str, str]:
     tips: dict[str, str] = {}
     for line in result.stdout.splitlines():
         oid, tab, ref = line.partition("\t")
-        if tab and _OBJECT_ID.fullmatch(oid):
+        if tab and is_commit_id(oid):
             tips[ref] = oid
     return tips
 
@@ -1299,7 +1299,7 @@ def _snapshot(repository: Path, commit: str, paths: list[str], target: Path, lim
     """
     from pathlib import PurePosixPath
 
-    if not _OBJECT_ID.fullmatch(commit):
+    if not is_commit_id(commit):
         raise Refused("savant_snapshot_refused: the start commit is not an object id")
     _published(repository, commit)
     needles, accounts = _screen("savant_snapshot_refused")
@@ -1968,7 +1968,7 @@ class _Broker:
                 raise _BrokerRefusal("number must be a positive id")
             fields += ["--number", str(number)]
         if (sha := payload.get("sha")) is not None:
-            if not (isinstance(sha, str) and _OBJECT_ID.fullmatch(sha)):
+            if not is_commit_id(sha):
                 raise _BrokerRefusal("sha must be a full commit id")
             fields += ["--sha", sha]
         slug = self._repository_slug()

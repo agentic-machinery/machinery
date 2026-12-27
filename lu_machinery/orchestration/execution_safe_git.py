@@ -47,6 +47,7 @@ from typing import Any
 
 import yaml
 
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.git_credentials import verification_credentials
 from lu_machinery.common.task_scratch import TaskScratchError, allocate
 
@@ -409,7 +410,8 @@ def _isolated_remote(args, *, executable, cwd, remote, destination, credentials,
                               capture_output=True, text=True, check=True)
 
     try:
-        probe(["init", "--bare", "--template="])
+        object_format = probe(["rev-parse", "--show-object-format"], path=cwd).stdout.strip()
+        probe(["init", "--bare", "--template=", f"--object-format={object_format}"])
         probe(["config", "remote.origin.url", destination])
         fetchspecs = []
         partial_filter = None
@@ -479,7 +481,7 @@ def _isolated_remote(args, *, executable, cwd, remote, destination, credentials,
         refs = [row for row in (line.split(" ", 1) for line in probe(
             ["for-each-ref", "--format=%(objectname) %(refname)"]).stdout.splitlines())
             if not (seeded and row[1].startswith(_HAVES))]
-        if any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for sha in heads + [row[0] for row in refs]):
+        if any(not is_commit_id(sha) for sha in heads + [row[0] for row in refs]):
             return GitRefusal(args, "remote_object_id_invalid", text=bool(kwargs.get("text")))
         # Preserve forced updates and pruning for the existing origin refspecs.
         # The private repository contains only refs produced by this transfer.

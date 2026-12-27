@@ -18,6 +18,7 @@ from typing import Any
 
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.dispatcher.store import read_file_rows
 from lu_machinery.fleet import ignored_task_output
 from lu_machinery.github_check_rollup import group_collapsed_by_name
@@ -170,8 +171,7 @@ def before_reap(
                 if (
                     task.get("status") not in RELEASED_TASK_STATUSES
                     or not task.get("worktree_branch")
-                    or not isinstance(base, str)
-                    or not re.fullmatch(r"[0-9a-f]{40}", base)
+                    or not is_commit_id(base)
                     or base != head
                     or local.get("changed_paths")
                     or local.get("forbidden_paths")
@@ -317,10 +317,7 @@ def _recovered_local(
     if "closeout" in values:
         _verify_preserved_member(manifest, inputs["manifest"], inputs["closeout"], "RECOVERY_CLEANUP_UNPROVEN")
     pr_head = _recovery_pr_head(task, ledger, recovery, values.get("closeout"))
-    if not all(
-        isinstance(sha, str) and len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
-        for sha in (base, head, pr_head)
-    ):
+    if not all(is_commit_id(sha) for sha in (base, head, pr_head)):
         raise ObservationRefusal("RECOVERY_COMMITS_MISSING")
     try:
         tl._run_git(git_root, ["merge-base", "--is-ancestor", base, "origin/main"])
@@ -534,8 +531,7 @@ def _recovery_pr_head(
         or not _matches_repository_url(pr.get("url"), ledger["identity"]["repository"], pr_path)
         or pr.get("state") != "MERGED"
         or pr.get("head_branch") != task["worktree_branch"]
-        or not isinstance(pr.get("merge_sha"), str)
-        or not re.fullmatch(r"[0-9a-f]{40}", pr["merge_sha"])
+        or not is_commit_id(pr.get("merge_sha"))
     ):
         raise ObservationRefusal("RECOVERY_MERGED_PR_UNPROVEN")
     cleanup_pr = closeout.get("pr") or {}
@@ -753,7 +749,7 @@ def _conditional_applies(pull: Mapping[str, Any], pr: Mapping[str, Any], workflo
     files = pr.get("files")
     # A rename contributes both old and new paths to the observation.
     changed = pull.get("changed_files")
-    if (not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)
+    if (not is_commit_id(base)
             or not isinstance(files, list) or not all(isinstance(p, str) and p for p in files)
             or type(changed) is not int or not 0 < changed <= len(files)):
         raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN")
@@ -787,11 +783,11 @@ def _conditional_applies(pull: Mapping[str, Any], pr: Mapping[str, Any], workflo
             f"{shlex.quote(pull['base']['ref'])} refs/pull/{pull['number']}/head in the closeout checkout, then rerun closeout"
         )
     try:
-        if not re.fullmatch(r"[0-9a-f]{40}", fork):
+        if not is_commit_id(fork):
             raise ValueError
         revisions = (fork, base, head, parent, merged)
         blobs = tl._run_git(root, ["rev-parse", *(f"{rev}:{workflow}" for rev in revisions)]).splitlines()
-        if len(blobs) != len(revisions) or len(set(blobs)) != 1 or not re.fullmatch(r"[0-9a-f]{40}", blobs[0]):
+        if len(blobs) != len(revisions) or len(set(blobs)) != 1 or not is_commit_id(blobs[0]):
             raise ValueError
         paths = tl._run_git(root, ["diff", "--no-renames", "--name-only", "-z", fork, head, "--"])
         if not paths.endswith("\0") or set(paths[:-1].split("\0")) != set(files):
@@ -961,7 +957,7 @@ def merged_run_evidence(
         or not _same_repository_slug(pull.get("base", {}).get("repo", {}).get("full_name"), repository)
         or pull.get("state") != "closed" or pull.get("merged") is not True
         or not isinstance(merged_at, str) or not isinstance(base_ref, str) or not base_ref
-        or not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, merge))
+        or not all(is_commit_id(sha) for sha in (head, merge))
         or observed_pr.get("number") != pr_number
         or not _matches_repository_url(observed_pr.get("url"), repository, pr_path)
         or observed_pr.get("state") != "MERGED" or observed_pr.get("head_sha") != head

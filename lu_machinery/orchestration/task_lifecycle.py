@@ -28,6 +28,7 @@ from typing import Any, TypeGuard
 from jsonschema import Draft202012Validator, FormatChecker
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import (
     MachineryConfigError,
     machinery_path,
@@ -957,8 +958,8 @@ def _validate_behavior_proof_reference_shape(details: Mapping[str, Any]) -> dict
         raise LifecycleError("behavior-proof receipt digest must be sha256:<64 lowercase hex>")
     if not re.fullmatch(r"[0-9a-f]{64}", normalized["input_sha256"]):
         raise LifecycleError("behavior-proof target-input fingerprint must be 64 lowercase hex")
-    if not re.fullmatch(r"[0-9a-f]{40}", normalized["target_sha"]):
-        raise LifecycleError("behavior-proof target SHA must be 40 lowercase hex")
+    if not is_commit_id(normalized["target_sha"]):
+        raise LifecycleError("behavior-proof target SHA must be 40 or 64 lowercase hex")
     return normalized
 
 
@@ -1243,7 +1244,7 @@ def add_evidence(
     pr_number = ledger["pr"]["number"]
     if pr_number is None:
         raise LifecycleError("bind the lifecycle to a PR before recording evidence")
-    if commit is not None and not re.fullmatch(r"[0-9a-f]{40}", commit):
+    if commit is not None and not is_commit_id(commit):
         raise LifecycleError("evidence commit must be a full lowercase Git SHA")
     record: dict[str, Any] = {
         "ac_id": ac_id,

@@ -20,6 +20,7 @@ from lu_machinery.agent_runtime.retired_seat_admission import KimiAdmissionRefus
 from lu_machinery.agent_runtime.runner import InterAgentTransportError, validate_inter_agent_effort
 from lu_machinery.agent_runtime.target_admission import COMPAT_TARGETS
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import MachineryConfigError, product_root, state_root
 from lu_machinery.config_layer.agent_defaults import (
     agent_default_model,
@@ -1098,10 +1099,6 @@ def _dispatch_command(args):
 _GH_PR_VIEW_TIMEOUT_S = 60.0
 
 
-def _is_full_git_sha(value: object) -> bool:
-    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
-
-
 def _resolve_same_repo_pr_head(pr_number: int, *, repo_root: Path | None = None) -> tuple[str, str]:
     """Return the live canonical branch and pinned SHA for one same-repo PR.
 
@@ -1172,7 +1169,7 @@ def _resolve_same_repo_pr_head(pr_number: int, *, repo_root: Path | None = None)
             f"ask --pr {pr_number}: PR head branch {branch!r} is not a local branch name; "
             f"refusing to review main ({exc})"
         ) from exc
-    if not _is_full_git_sha(head_sha):
+    if not is_commit_id(head_sha):
         raise SystemExit(f"ask --pr {pr_number}: PR payload has no full head SHA; refusing to review main")
     try:
         head_sha = live_canonical_branch_head(repo_root, branch, repository=repository)

@@ -17,18 +17,18 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
+
+from lu_machinery.common.commit_id import is_commit_id
 
 TASK_ID_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 # A write worker placed on a peer: its checkout there. Its task record lives in main's store, read through the
 # Fleet Comms peer relay (``peer_relay.task_scope``).
 PLACED_WORKTREE_ENV = "LU_PLACED_WORKTREE"
 _ZERO = frozenset("0")
-_OBJECT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class TaskBaseError(ValueError):
@@ -40,10 +40,10 @@ def task_base_and_start(record: dict) -> tuple[str, str]:
     base = record.get("worktree_base_sha")
     if base is None:
         raise TaskBaseError("WORKTREE_BASE_SHA_MISSING")
-    if not isinstance(base, str) or not _OBJECT_NAME.fullmatch(base):
+    if not is_commit_id(base):
         raise TaskBaseError("WORKTREE_BASE_SHA_INVALID")
     start = record.get("worktree_start_sha", base)
-    if not isinstance(start, str) or not _OBJECT_NAME.fullmatch(start):
+    if not is_commit_id(start):
         raise TaskBaseError("WORKTREE_START_SHA_INVALID")
     return base, start
 
@@ -333,7 +333,7 @@ def _pushed_paths(run: Callable[..., str], record: dict, updates: str) -> list[s
         fields = line.split(" ")
         if len(fields) != 4 or not fields[2].startswith("refs/heads/") or set(fields[1]) <= _ZERO:
             continue
-        if not _OBJECT_NAME.fullmatch(fields[1]):
+        if not is_commit_id(fields[1]):
             raise ValueError("pushed head must be a full object name")
         paths += delivered_paths(run, fields[1], upstream_sha, start_sha, record=record)
     return paths

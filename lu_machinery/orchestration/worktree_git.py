@@ -22,6 +22,7 @@ from urllib.parse import urlencode, urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.common.commit_id import COMMIT_ID, is_commit_id
 from lu_machinery.control_plane.storage import StoreId
 from lu_machinery.control_plane.storage import connect as cp_connect
 from lu_machinery.orchestration import reaper_lifecycle, worktree_artifacts, worktree_claims
@@ -694,7 +695,7 @@ def _merged_equivalent(info: WorktreeInfo, pr: PullRequestState | None) -> bool:
         return False
     cherry = _run(["git", "cherry", pr.head_sha, info.head], cwd=info.path)
     return bool(
-        cherry.returncode == 0 and all(re.fullmatch(r"- [a-f0-9]{40}", line) for line in cherry.stdout.splitlines())
+        cherry.returncode == 0 and all(re.fullmatch(rf"- {COMMIT_ID.pattern}", line) for line in cherry.stdout.splitlines())
     )
 
 
@@ -1086,10 +1087,8 @@ def _preserved_merged_head_valid(
     tree = preservation.get("tree_sha")
     if (
         preservation.get("parent_sha") != info.head
-        or not isinstance(head, str)
-        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head) is None
-        or not isinstance(tree, str)
-        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", tree) is None
+        or not is_commit_id(head)
+        or not is_commit_id(tree)
         or worktree_claims.checked_out_branch(info.path) != info.branch
         or _worktree_clean(info.path) is not True
     ):
@@ -1522,7 +1521,7 @@ def _proven_linked_worktree_primary(worktree: Path) -> Path | None:
         return None
     records = listed[:-2].split(b"\n\n")
     pattern = (
-        rb"worktree [^\n\0]+\nHEAD (?:[0-9a-f]{40}|[0-9a-f]{64})\n"
+        rb"worktree [^\n\0]+\nHEAD " + COMMIT_ID.pattern.encode() + rb"\n"
         rb"(?:branch refs/heads/[^\n\0]+|detached)"
         rb"(?:\n(?:locked|prunable)(?: [^\n\0]*)?)*"
     )

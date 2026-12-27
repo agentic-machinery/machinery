@@ -22,6 +22,7 @@ from lu_machinery.ai_agent_bridge.routing_guard import (
     savant_request_store,
 )
 from lu_machinery.common import git_credentials, json_depth, profile
+from lu_machinery.common.commit_id import is_commit_id
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import git, store
 from lu_machinery.dispatcher.store import RefusalError, RefusalReason
@@ -86,7 +87,7 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
             or qualified.get("task_id") == record.get("task_id")):
         refuse()
     head = record.get("worktree_base_sha") or record.get("pinned_head")
-    if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+    if (not is_commit_id(head)
             or qualified.get("worktree_base_sha") != head
             or not record.get("prompt_sha256")
             or qualified.get("prompt_sha256") != record["prompt_sha256"]
@@ -319,7 +320,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
             or options.get("research_task_family") not in (None, "review", "code-review", "review-routing")
             or options.get("research_role") not in (None, "review")
             or not options.get("branch") or not options.get("pr")
-            or not re.fullmatch(r"[0-9a-f]{40}", str(options.get("pinned_head") or ""))
+            or not is_commit_id(options.get("pinned_head"))
             or options.get("require_review_verdict") not in (True, "True")
             or options.get("risk") not in {"low", "medium"}
             or not re.search(rb"\bred[-_ ]team\b", prompt, re.IGNORECASE)):
