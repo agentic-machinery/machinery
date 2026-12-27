@@ -94,6 +94,7 @@ class Comparison(NamedTuple):
     asked: list[str]
     answered: set[str]
     run: dict[str, Any]
+    faults: dict[str, set[tuple[str, str]]]  # What the run found wrong with a sentence: verdict and reason.
 
 
 def run_name(run):
@@ -203,13 +204,17 @@ class Runs:
                 result = store.read_regular_bytes(root / f"{path.stem}.result")
                 if digest(result) != run.get("result_sha256"):
                     continue
-                answered = set()
+                answered, faults = set(), {}
                 for line in result.decode().splitlines():
                     if line.strip().startswith("{"):
                         with suppress(ValueError):  # A broken line answers nothing.
                             reply = page_state.decode(line, max_depth=page_life._MAX_JSON_DEPTH)
-                            answered.update(re.split(r"[\s,]+", str(reply.get("id"))))
-                yield Comparison(re.sub(r"[^a-z0-9]+", "-", model), *times, asked, answered & set(asked), run)
+                            ids = set(re.split(r"[\s,]+", str(reply.get("id")))) & set(asked)
+                            answered |= ids
+                            if reply.get("verdict") not in ("ok", "none"):
+                                for i in ids:
+                                    faults.setdefault(i, set()).add((str(reply.get("verdict")), str(reply.get("why"))))
+                yield Comparison(re.sub(r"[^a-z0-9]+", "-", model), *times, asked, answered, run, faults)
 
     def find(self, step, name, *, model=None, fp=None, answer=None, nonce=None, at=None, sound=None):
         reason = "no matching run"
@@ -359,21 +364,39 @@ def source_check(page, rec, claim, runs, needed, public):
         # A long text may be asked in parts, one after the other.
         parts = [[i for c in mine[first:last] for i in c.asked] for first in range(len(mine)) for last in range(first + 2, len(mine) + 1)]
         text = next((set(ids) for ids in texts + parts if digest(" ".join(ids).encode())[:8] == check.get("text")), None)
-        # The site records no answer to a sentence that the text does not have.
-        mine = [c for c in mine if c.answered and (text is None or c.answered <= text)]
-        if check not in whole_readings(rec):
-            partial.append((number, [c for c in mine if len(c.answered) == check.get("read")]))
-            continue
+        whole = check in whole_readings(rec)
+        if "ids" in check:
+            # The check lists its sentences, so several runs may have answered them. Every answer must stand in one of
+            # these runs as it is recorded: with the same faults, in the same words.
+            ids, faults = set(check["ids"].split()), {(str(f.get("kind")), str(f.get("why"))) for f in check.get("faults", [])}
+            same = [(c, {i for i in ids & c.answered if c.faults.get(i, set()) <= faults}) for c in mine]
+            if (not ids <= (text or ids)
+                    or (whole and digest(check["ids"].encode())[:8] != check.get("text"))
+                    or faults - {fault for c, given in same for i in given for fault in c.faults.get(i, ())}):
+                same = []
+            text = ids
+        else:
+            # The site records no answer to a sentence that the text does not have.
+            mine = [c for c in mine if c.answered and (text is None or c.answered <= text)]
+            if not whole:
+                partial.append((number, [c for c in mine if len(c.answered) == check.get("read")]))
+                continue
+            same = [(c, c.answered) for c in mine]
         left, part = set(text or ()), []
-        while run := max((c for c in mine if c.answered & left), key=lambda c: len(c.answered & left), default=None):
+        # Of two runs that answered as many of them, the one without other sentences is the recorded one.
+        while best := max(((c, given) for c, given in same if given & left),
+                          key=lambda pair: (len(pair[1] & left), -len(pair[0].answered)), default=None):
+            run, given = best
             part.append(run)
-            left -= run.answered
+            left -= given
             used.append(run)
         if not text or left or len(text) != check["read"]:
             unproved.append(number)
             continue
         compared |= text
         spans.extend((c.start, c.end) for c in part)
+        if not whole:
+            continue
         families.add(concrete_family(check["checker"], what="checker"))
         last = max(part, key=lambda c: c.end)
         rows.append(Step(page, step, 0, run_name(last.run), last.run))

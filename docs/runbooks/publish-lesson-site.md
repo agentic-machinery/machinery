@@ -40,9 +40,11 @@ remains required where the workflow calls for it.
   page line and sentence numbers in it bind the run to the page and its text. Record the answer on the day the run ends
   or the next. Every sentence of the page needs an answer from a finished run by the named model. Each whole reading needs one too.
   The answer of a failed or cancelled run does not count. Record all lines of an answer, with
-  `--at <commit>` when the page has changed since. A whole reading may come from several runs. Record every later
-  answer as its own check: it must be one run of the named model with that number of sentences. Each run counts for one check.
-  When more runs fit than checks name them, a sentence that is not in all of them needs one repeated reading.
+  `--at <commit>` when the page has changed since. A check that lists its sentences in `ids` may hold the answers of
+  several runs, in any order. Every listed sentence must stand in a finished run of the named model with the recorded
+  faults, word for word. One answer that stands in no run fails the whole check. Never edit an answer after the run.
+  An older partial check without `ids` must be one run with that number of sentences, and each run counts for one such
+  check. When more runs fit than checks name them, a sentence that is not in all of them needs one repeated reading.
 - **Text of the last publication.** Its recorded sentences and whole readings stay accepted. Only new or changed sentences need a run.
 
 ## Pages from before these records
