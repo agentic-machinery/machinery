@@ -626,3 +626,49 @@ def test_local_overrides_flow_through_served_budget_to_admission_verdicts_and_ch
     assert after_starts is not None and after_held is True and "announced_reset_at" not in after_row
     override_file.write_text("{corrupt", encoding="utf-8")
     assert pool_pace.load_local_overrides(override_file) == {}
+
+
+def test_override_faults_and_edge_cases_fail_closed(tmp_path, monkeypatch) -> None:
+    """Defect classes (rev-3852-r1): scalar overflow, naive window_resets_at fail-open, 99% partial-outside
+    false used_up, fully reserved sibling false fallback, and watch/choose ranking divergence."""
+    now = datetime(2026, 12, 27, 9, 17, tzinfo=UTC)
+    reset_a, reset_b = now + timedelta(hours=30), now + timedelta(hours=60)
+    cfg, ov = subscriptions.read_pace_config(), tmp_path / "ov.json"
+    monkeypatch.setenv(pool_pace.LOCAL_OVERRIDES_ENV, str(ov))
+    a_acct = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {"weekly": {"used_pct": 85.0, "resets_at": _iso(reset_a), "window_minutes": 10080}}}, now, provider="claude")
+    b_acct = subscriptions._monitor_account({"freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {"weekly": {"used_pct": 40.0, "resets_at": _iso(reset_b), "window_minutes": 10080}}}, now, provider="claude")
+    snap = {"generated_at": _iso(now), "stale_after_s": subscriptions.STALE_AFTER_S,
+            "providers": [{"provider": "claude", "label": "Claude", "accounts": [
+                {"account": "Claude a", **a_acct}, {"account": "Claude b", **b_acct}]}]}
+
+    # 1. Overflowing scalars, overflowing timezone conversion, tiny target_pct, and naive window_resets_at must never crash or apply.
+    ov.write_text(
+        f'{{"claude:a": {{"outside_points": {"1" + "0" * 310}, "outside_until": "{_iso(now + timedelta(hours=4))}", '
+        f'"announced_reset_at": "9999-12-31T23:59:59-01:00"}}, '
+        f'"claude:b": {{"outside_points": 20.0, "outside_until": "{_iso(now + timedelta(hours=4))}", "window_resets_at": "2026-12-29T21:17:00"}}}}',
+        encoding="utf-8",
+    )
+    st = subscriptions.pool_statuses(snap, plans={}, now=now, config=cfg)
+    assert "outside_points" not in st["claude:a"] and "announced_reset_at" not in st["claude:a"]
+    assert "outside_points" not in st["claude:b"]  # naive window_resets_at fails closed
+    # Tiny announced_target_pct bounds ramp ratio instead of raising OverflowError in _even_line.
+    ov.write_text(f'{{"claude:a": {{"announced_reset_at": "{_iso(now + timedelta(hours=10))}", "announced_target_pct": 1e-8}}}}', encoding="utf-8")
+    assert subscriptions.pool_statuses(snap, plans={}, now=now, config=cfg)["claude:a"]["held_by_line"] is True
+
+    # 2. Fully reserved sibling (60 left, 60 reserved) must NOT grant 36h full-speed fallback to claude:a at T-30h.
+    ov.write_text(f'{{"claude:b": {{"outside_points": 60.0, "outside_until": "{_iso(now + timedelta(hours=8))}"}}}}', encoding="utf-8")
+    st_res = subscriptions.pool_statuses(snap, plans={}, now=now, config=cfg)
+    assert st_res["claude:a"]["has_fallback"] is False and st_res["claude:a"]["full_speed"] is False
+
+    # 3. Partial outside reservation at 99% used with ok burn must report too_fast, never used_up.
+    row99 = _row("claude", "a", 99.0, 0.1, 10.0, outside_points=0.5, outside_until=_iso(now + timedelta(hours=6)))
+    assert pool_pace.account_verdict(row99, _DEC27)["verdict"] == "too_fast"
+
+    # 4. effective_rank_inputs gives account_watch and choose() the exact same override-adjusted reset & deficit.
+    r_a = _row("claude", "a", 40.0, 1.3, 60.0, outside_points=20.0, outside_until=_iso(_DEC27 + timedelta(hours=6)))
+    r_b = _row("claude", "b", 40.0, 1.4, 60.0)
+    _, def_a, _, room_a = pool_pace.effective_rank_inputs(r_a, _DEC27)
+    _, def_b, _, room_b = pool_pace.effective_rank_inputs(r_b, _DEC27)
+    assert def_a is not None and def_b is not None and def_a < def_b and room_a == pytest.approx(40.0) and room_b == pytest.approx(60.0)
