@@ -7690,7 +7690,7 @@ def test_misplaced_excerpt_cannot_bypass_the_evidence_fields():
     for pairs in ("!!pairs [evidence: page 274]", "!!omap [note: {evidence: page 274}]"):
         with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
             validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nnotes: {pairs}\n```")
-    for honest in ({"quote": "вода", "quotes": ["вода"]}, {"quote": None, "quotes": None}):
+    for honest in ({"quote": "вода", "quotes": ["вода"]}, {"quote": None, "quotes": None}, {"quote": True, "quotes": [False, 7]}):
         _, checked = validate_ukrainian_reply_claims(
             "VERDICT: APPROVE\n```json\n" + json.dumps({"items": [honest]}) + "\n```"
         )
@@ -7705,7 +7705,7 @@ def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
 
     events = [{"receipt_id": "1", "tool": "search_text", "arguments": {"query": "index"}, "result": "Contents, page 17"}]
     receipt = {"receipt_id": "1", "quote": "Contents, page 17"}
-    for metadata, unsupported in (("verified", 0), (None, 0), ({"evidence": "Contents, page 274"}, 1), (["Contents, page 274"], 1)):
+    for metadata, unsupported in (("verified", 0), (None, 0), (True, 0), (7, 0), ({"evidence": "Contents, page 274"}, 1), (["Contents, page 274"], 1)):
         claim = {**receipt, field: metadata}
         for payload in (
             {"items": [{"evidence": [claim]}]},
@@ -7719,6 +7719,12 @@ def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
                 "VERDICT: APPROVE\n```json\n" + json.dumps(payload) + "\n```", tool_events=events,
             )
             assert checked.claims_unsupported == unsupported, payload
+    # YAML reads a bare yes as a boolean.
+    _, checked = validate_ukrainian_reply_claims(
+        f"VERDICT: APPROVE\n```yaml\nevidence: {{receipt_id: '1', quote: 'Contents, page 17', {field}: yes}}\n```",
+        tool_events=events,
+    )
+    assert (checked.claims_total, checked.claims_unsupported) == (1, 0)
 
 
 @pytest.mark.parametrize("fence", ["", "```", "~~~~json", "  ```JSON", "````json"])

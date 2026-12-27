@@ -2552,6 +2552,10 @@ def captured_sources_events(
     return tuple(captured)
 
 
+# Only a container can hide an excerpt; a plain value of another type (YAML reads ``yes`` as true) cannot.
+_CONTAINERS = (dict, list, tuple, set)
+
+
 def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
     """Never let an unhandled container present an excerpt that no receipt or frozen item will check."""
     reserved = {"claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
@@ -2622,8 +2626,10 @@ def validate_ukrainian_reply_claims(
     for row in rows:
         if isinstance(row, dict):
             _check_evidence_fields(row, {"claim", "sources", "evidence", "quote", "quotes"})
-            # null presents nothing; the item judge still decides what it means for coverage.
-            if _quote_spans({key: row[key] for key in _QUOTE_KEYS & set(row) if row[key] is not None}) is None:
+            quotes = row.get("quotes")
+            if any(isinstance(part, _CONTAINERS) for part in (
+                row.get("quote"), *(quotes if isinstance(quotes, list) else [quotes]),
+            )):
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: quote must be text and quotes a list of text")
     for finding in findings:
         _check_evidence_fields(finding, {"claim", "sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
@@ -2855,7 +2861,7 @@ def validate_item_claims(
         receipt = claim.get("receipt") or claim.get("receipt_id")
         quote = claim.get("quote")
         metadata = {"category", "outcome"}
-        if any(not isinstance(claim[key], (str, type(None))) for key in metadata & set(claim)):
+        if any(isinstance(claim.get(key), _CONTAINERS) for key in metadata):
             return False, "malformed_claim"
         claim_keys = set(claim) - metadata
 
