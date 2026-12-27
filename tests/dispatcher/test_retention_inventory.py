@@ -615,4 +615,49 @@ def salvage_product_linter(sandbox):
     run_git(sandbox.repo, "commit", "-m", "product linter fixture")
     run_git(sandbox.repo, "push", "origin", "main")
 
+
+def test_live_task_storage_deduplicates_shared_storage_and_exposes_incomplete(tmp_path, monkeypatch):
+    """Defect class (#3198 AC-03): live task storage double-counts shared hardlinks, mutates live permissions, or hides incomplete measurements."""
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
+    from lu_machinery.dispatcher import environment, scratch
+
+    monkeypatch.delenv(CONFIG_DIR_ENV, raising=False)
+    assert scratch.storage_limit_bytes() == 2 * 1024**3
+    (bad_cfg := tmp_path / "bad_cfg").mkdir(mode=0o700)
+    for body, key in (("task_storage: {limit_bytes: 0}\n", "task_storage.limit_bytes"), ("task_storage: {limit_bytes: true}\n", "task_storage.limit_bytes"), ("task_storage: {limit_bytes: 4294967296}\n", "task_storage.limit_bytes"), ("task_storage: {limit_bytes: 1024, extra: 1}\n", "task_storage.extra")):
+        (bad_cfg / "task_log_retention.yaml").write_text(body)
+        with pytest.raises(ConfigOverrideError) as exc:
+            load_config("task_log_retention.yaml", override_dir=bad_cfg)
+        assert exc.value.key_path == key
+    base, tasks, outside = tmp_path / "scratch", tmp_path / "tasks", tmp_path / "outside"
+    for d in (base, tasks / "logs", tasks / "live1.artifacts", outside):
+        d.mkdir(parents=True)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    rec = {"schema_version": 2, "task_id": "live1", "run_nonce": "a" * 32, "status": "running", "mode": "workspace-write", "task_scratch": scratch.create("live1"), "log_paths": {"stdout": str(tasks / "logs" / "live1.stdout.log")}}
+    (tasks / "live1.json").write_text(json.dumps(rec))
+    (tasks / "done1.json").write_text(json.dumps({**rec, "task_id": "done1", "status": "done"}))
+    (tasks / "broken.json").write_text("{")
+    sdir, adir = base / "live1", tasks / "live1.artifacts"
+    (sdir / "own.bin").write_bytes(b"s" * 24576)
+    os.link(sdir / "own.bin", adir / "hardlink-copy.bin")
+    (outside / "cache.bin").write_bytes(b"c" * 32768)
+    os.link(outside / "cache.bin", sdir / "shared-cache.bin")
+    (sdir / "ext-link").symlink_to(outside / "cache.bin")
+    (tasks / "logs" / "live1.stdout.log").write_bytes(b"l" * 16384)
+    (locked := sdir / "locked").mkdir()
+    (locked / "hidden.bin").write_bytes(b"h" * 8192)
+    locked.chmod(0o000)
+    try:
+        report = scratch.measure_running_tasks(tasks_root=tasks, limit_bytes=32768)
+        assert os.stat(locked).st_mode & 0o777 == 0o000
+    finally:
+        locked.chmod(0o700)
+    assert not report["complete"] and "unreadable_task_record:broken.json" in report["errors"] and [r["task_id"] for r in report["tasks"]] == ["live1"]
+    row, (own_b, log_b, cache_b) = report["tasks"][0], (p.stat().st_blocks * 512 for p in (sdir / "own.bin", tasks / "logs" / "live1.stdout.log", outside / "cache.bin"))
+    assert row["over_limit"] and not row["complete"] and "scratch:unreadable" in row["incomplete"]
+    assert row["shared_bytes"] == cache_b and row["logs_bytes"] == log_b and row["artifacts_bytes"] < own_b <= row["scratch_bytes"] and row["total_bytes"] < own_b * 2 + log_b + cache_b
+    monkeypatch.setattr(scratch.task_scratch, "mount_points", lambda: None)
+    assert "scratch:mount_info_unavailable" in scratch.measure_running_tasks(tasks_root=tasks, limit_bytes=32768)["tasks"][0]["incomplete"]
+
 pytestmark = [pytest.mark.usefixtures('configured_roots')]

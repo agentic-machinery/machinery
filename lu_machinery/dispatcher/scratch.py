@@ -22,8 +22,9 @@ import stat
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from lu_machinery.common import task_scratch
+from lu_machinery.common import json_depth, task_scratch
 from lu_machinery.dispatcher import environment, store
 
 # Outcomes the scheduled sweep retries: a provider not yet proven gone, a holder or rendezvous entry that may go
@@ -381,3 +382,210 @@ def _view_holds(proc: Path, owned: set[tuple[int, int]], shared: set[tuple[int, 
             if key in owned or (key in shared and _inside(fields[5] if len(fields) == 6 else None, root)):
                 return True
     return False
+
+
+# Live per-task storage measurement (#3198 AC-03)
+_STORAGE_CATEGORIES = ("scratch", "artifacts", "logs")
+
+
+def storage_limit_bytes() -> int:
+    """Return the fixed per-task storage limit in bytes from ``task_log_retention.yaml``."""
+    from lu_machinery.config_layer import load_config_data
+
+    return int(load_config_data("task_log_retention.yaml")["task_storage"]["limit_bytes"])
+
+
+def _is_real_dir(path: Path) -> bool:
+    return not stat.S_ISLNK(mode := path.lstat().st_mode) and stat.S_ISDIR(mode)
+
+
+class _StorageCensus:
+    def __init__(self, mounts: frozenset[str] | None) -> None:
+        self.mounts, self.uid = mounts, os.geteuid()
+        self.incomplete: list[str] = []
+        self._links: dict[tuple[int, int], list[Any]] = {}
+        self._dirs: set[tuple[int, int]] = set()
+        self._entries: set[tuple[int, int, str]] = set()
+
+    def note(self, cat: str, reason: str) -> None:
+        if (tag := f"{cat}:{reason}") not in self.incomplete:
+            self.incomplete.append(tag)
+
+    def _add(self, parent: tuple[int, int], name: str, info: os.stat_result, cat: str) -> None:
+        if (ek := (*parent, name)) not in self._entries:
+            self._entries.add(ek)
+            row = self._links.setdefault((info.st_dev, info.st_ino), [info.st_blocks * 512, info.st_nlink, 0, stat.S_ISDIR(info.st_mode), cat])
+            row[1], row[2] = max(row[1], info.st_nlink), row[2] + 1
+
+    def measure(self, path: Path, cat: str, *, expect_dir: bool) -> None:
+        try:
+            pfd = os.open(path.parent, _DIR_FLAGS)
+        except OSError as exc:
+            return None if isinstance(exc, FileNotFoundError) else self.note(cat, "unreadable")
+        try:
+            self._at(pfd, ((ps := os.fstat(pfd)).st_dev, ps.st_ino), path.name, cat, expect_dir=expect_dir)
+        finally:
+            os.close(pfd)
+
+    def _at(self, pfd: int, parent: tuple[int, int], name: str, cat: str, *, expect_dir: bool | None = None, dev: int | None = None, mnt: int | None = None, cur: Path | None = None) -> None:
+        try:
+            info = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        except OSError as exc:
+            return None if isinstance(exc, FileNotFoundError) else self.note(cat, "unreadable" if expect_dir is not None else "stat_error")
+        if stat.S_ISLNK(info.st_mode):
+            return self.note(cat, "symlink_skipped") if expect_dir is not None else self._add(parent, name, info, cat)
+        if expect_dir is False or not stat.S_ISDIR(info.st_mode):
+            if expect_dir is True:
+                return self.note(cat, "non_directory_skipped")
+            if expect_dir is False and (info.st_uid != self.uid or not stat.S_ISREG(info.st_mode)):
+                return self.note(cat, "foreign_owner" if info.st_uid != self.uid else "non_regular_skipped")
+            return self._add(parent, name, info, cat)
+        if info.st_uid != self.uid or self.mounts is None or (dev is not None and info.st_dev != dev) or (cur is not None and str(cur / name) in self.mounts):
+            return self.note(cat, "foreign_owner" if info.st_uid != self.uid else "mount_info_unavailable" if self.mounts is None else "mount_boundary_skipped")
+        try:
+            fd = os.open(name, _DIR_FLAGS, dir_fd=pfd)
+        except OSError as exc:
+            return None if isinstance(exc, FileNotFoundError) else self.note(cat, "unreadable")
+        try:
+            held, hm = os.fstat(fd), task_scratch.fd_mount_id(fd)
+            if (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino) or held.st_uid != self.uid:
+                return self.note(cat, "changed_during_measure")
+            if hm is None or (dev is not None and held.st_dev != dev) or (mnt is not None and hm != mnt):
+                return self.note(cat, "mount_info_unavailable" if hm is None else "mount_boundary_skipped")
+            if (dk := (held.st_dev, held.st_ino)) in self._dirs:
+                return
+            self._dirs.add(dk)
+            self._add(parent, name, held, cat)
+            sub: Path | None = None
+            with contextlib.suppress(OSError):
+                sub = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            try:
+                with os.scandir(fd) as it:
+                    children = [e.name for e in it]
+            except OSError:
+                return self.note(cat, "unreadable")
+            for child in children:
+                self._at(fd, dk, child, cat, dev=held.st_dev, mnt=hm, cur=sub)
+        finally:
+            os.close(fd)
+
+    def totals(self) -> dict[str, int]:
+        by_cat, shared = dict.fromkeys(_STORAGE_CATEGORIES, 0), 0
+        for alloc, links, seen, is_dir, cat in self._links.values():
+            by_cat[cat] += alloc if (is_dir or seen >= links) else 0
+            shared += 0 if (is_dir or seen >= links) else alloc
+        return {**{f"{c}_bytes": by_cat[c] for c in _STORAGE_CATEGORIES}, "total_bytes": sum(by_cat.values()), "shared_bytes": shared}
+
+
+def _measure_task(rec: dict[str, Any], sdir: Path, odir: Path | None, src: str, limit: int, mounts: frozenset[str] | None) -> dict[str, Any]:
+    tid, nonce = str(rec["task_id"]), rec.get("run_nonce") if isinstance(rec.get("run_nonce"), str) else ""
+    census, exp = _StorageCensus(mounts), environment.task_scratch_path(tid)
+    remote = src == "tasks" and isinstance(rec.get("placement"), dict) and rec["placement"].get("server") not in (None, "main")
+    rs, ro = rec.get("task_scratch"), rec.get("read_only_scratch")
+    if (isinstance(rs, dict) and rs.get("path") == str(exp)) or (rs is None and not remote and rec.get("mode") in ("workspace-write", "danger")):
+        census.measure(exp, "scratch", expect_dir=True)
+    elif rs is not None:
+        census.note("scratch", "invalid_path")
+    if (isinstance(ro, str) and ro) or (not remote and rec.get("mode") == "read-only" and rec.get("agent") == "codex"):
+        from lu_machinery.agent_runtime.read_only_tmp import dispatch_lease
+        exp_ro, rec_ro = dispatch_lease(tid), Path(ro) if isinstance(ro, str) and ro else dispatch_lease(tid)
+        census.measure(rec_ro, "scratch", expect_dir=True) if (rec_ro.name, rec_ro.parent.name) == (exp_ro.name, exp_ro.parent.name) else census.note("scratch", "invalid_path")
+    for suf in (".artifacts", ".evidence", ".snapshots"):
+        census.measure(sdir / f"{tid}{suf}", "artifacts", expect_dir=True)
+    arts = [sdir / f"{tid}.result", *((sdir / "final", odir / "final") if odir else ())]
+    logs = [sdir / "logs" / n for n in (f"{tid}.stdout.log", f"{tid}.stderr.log", f"{tid}.stdout.log.gz", f"{tid}.stderr.log.gz", *((f"{tid}.{nonce}.sources.jsonl",) if nonce else ()))]
+    if isinstance(lp := rec.get("log_paths"), dict):
+        logs.extend(Path(v) for v in lp.values() if isinstance(v, str) and v and Path(v).is_absolute())
+    if odir is not None:
+        logs.extend((odir / "stdout", odir / "stderr"))
+        try:
+            arts.extend(odir / e.name for e in os.scandir(odir) if e.name.startswith("artifact-"))
+        except OSError:
+            census.note("artifacts", "unreadable")
+    for cat, paths in (("artifacts", arts), ("logs", logs)):
+        for p in paths:
+            census.measure(p, cat, expect_dir=False)
+    totals = census.totals()
+    largest = max(_STORAGE_CATEGORIES, key=lambda c: totals[f"{c}_bytes"]) if totals["total_bytes"] > 0 else "none"
+    return {"task_id": tid, "run_nonce": nonce, "source": src, "status": str(rec.get("status") or ""), **totals, "limit_bytes": limit,
+            "over_limit": totals["total_bytes"] > limit, "complete": not census.incomplete, "incomplete": sorted(census.incomplete), "largest_category": largest}
+
+
+def _collect_hands(hands_root: Path, errors: list[str]) -> list[tuple[dict[str, Any], Path, Path | None, str]]:
+    runs_dir = hands_root / "runs"
+    found: list[tuple[dict[str, Any], Path, Path | None, str]] = []
+    try:
+        if not _is_real_dir(runs_dir):
+            errors.append("hands_runs_unsafe")
+            return []
+        names = sorted(os.listdir(runs_dir))
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError):
+            errors.append("hands_runs_unreadable")
+        return []
+    for rh in names:
+        rdir = runs_dir / rh
+        try:
+            if not _is_real_dir(rdir) or (rdir / "fence").exists() or (hands_root / "tombstones" / rh).exists():
+                continue
+            launches = sorted((int(n) for n in os.listdir(rdir / "launches") if n.isdigit() and str(int(n)) == n), reverse=True)
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                errors.append(f"hands_run_unreadable:{rh}")
+            continue
+        for num in launches:
+            if ((ld := rdir / "launches" / str(num)) / "seal").exists() or not (tf := ld / "out" / ".task" / "task.json").exists():
+                continue
+            try:
+                rec = json_depth.loads(store.read_regular_bytes(tf).decode("utf-8"), max_depth=store._JSON_MAX_DEPTH)
+                if not isinstance(rec, dict):
+                    raise ValueError("not object")
+            except (OSError, ValueError, RecursionError):
+                errors.append(f"hands_task_unreadable:{rh}")
+                continue
+            if isinstance(st := rec.get("status"), str) and st in store.ACTIVE and not rec.get("settling_at"):
+                found.append((rec, tf.parent, ld / "out", "hands"))
+                break
+    return found
+
+
+def measure_running_tasks(*, tasks_root: Path | None = None, hands_root: Path | None = None, limit_bytes: int | None = None) -> dict[str, Any]:
+    """Measure scratch, artifacts and logs of every running task on this host without mutating live files."""
+    from lu_machinery.api.occupancy_sanitize import opaque_host_id
+    from lu_machinery.orchestration.task_record_store import TaskInventory, iter_indexed_task_records
+
+    limit = storage_limit_bytes() if limit_bytes is None else limit_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("task storage limit must be a positive integer byte count")
+    mounts, errors, rows, seen, host_id = task_scratch.mount_points(), [], [], set(), None
+    cands: list[tuple[dict[str, Any], Path, Path | None, str]] = []
+    if tasks_root is not None:
+        try:
+            if not _is_real_dir(tasks_root):
+                errors.append("tasks_dir_unsafe")
+            else:
+                for _, rec in iter_indexed_task_records(tasks_root, include_archive=False, strict=False, match_index=lambda r: r.status in store.ACTIVE,
+                        inventory=TaskInventory(lambda p, _e: errors.append(f"unreadable_task_record:{p.name}"), include_sidecars=False),
+                        on_error=lambda p, _e: errors.append(f"tasks_dir_unreadable:{p.name}") if p == tasks_root or not p.is_dir() else None):
+                    if rec.get("schema_version") == 2 and isinstance(st := rec.get("status"), str) and st in store.ACTIVE and not rec.get("settling_at"):
+                        cands.append((rec, tasks_root, None, "tasks"))
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                errors.append("tasks_dir_unreadable")
+    cands.extend(_collect_hands(hands_root, errors) if hands_root is not None else ())
+    for rec, sd, od, src in cands:
+        try:
+            environment.task_scratch_path(tid := (raw_tid if isinstance(raw_tid := rec.get("task_id"), str) else ""))
+        except ValueError:
+            errors.append(f"invalid_task_id:{src}")
+            continue
+        if (rk := (tid, rec.get("run_nonce") if isinstance(rec.get("run_nonce"), str) else "")) not in seen:
+            seen.add(rk)
+            rows.append(_measure_task(rec, sd, od, src, limit, mounts))
+    rows.sort(key=lambda r: (-r["total_bytes"], r["task_id"]))
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        from lu_machinery import host_context
+        if isinstance(loaded := host_context.load_host_id(), str) and opaque_host_id(loaded):
+            host_id = loaded
+    return {"limit_bytes": limit, "host": host_id, "complete": not errors and all(r["complete"] for r in rows), "errors": errors,
+            "tasks": rows, "overruns": [r for r in rows if r["over_limit"]], "incomplete_tasks": [r for r in rows if not r["complete"]]}
