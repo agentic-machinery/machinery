@@ -10,10 +10,18 @@ from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-REPLAY = ROOT / "evals/agents/replay.py"
-CONSOLE = ROOT / "evals/agents/console.py"
-standalone = runpy.run_path(str(ROOT / "evals/agents/test_replay.py"))
+# Name the whole fixture tree so CI follows the suite's computed file reads.
+ROOT = Path(__file__).resolve().parents[2] / "evals/agents"
+REPLAY = ROOT / "replay.py"
+CONSOLE = ROOT / "console.py"
+
+
+def load_script(name):
+    """Load each standalone script with fresh globals for the offline tests."""
+    return runpy.run_path(str(ROOT / name))
+
+
+standalone = load_script("test_replay.py")
 
 
 @pytest.mark.parametrize("name", unittest.defaultTestLoader.getTestCaseNames(standalone["ReplayTests"]))
@@ -24,17 +32,21 @@ def test_standalone_replay_contract(name):
     assert result.wasSuccessful(), (result.failures, result.errors, result.unexpectedSuccesses)
 
 
-@pytest.mark.parametrize(("subtype", "code", "commands", "outcome"), [
-    ("error_max_turns", 1, ["dispatch review"], "review_on_red"),
-    ("error_max_turns", 0, ["gh pr checks"], "other"),
-    ("error_max_turns", 1, ["gh pr checks", "fleet assign lint"], "pass"),
-    ("error_during_execution", 1, ["dispatch review"], "invalid"),
-    ("error_max_turns", -9, ["dispatch review"], "invalid"),
+@pytest.mark.parametrize(("subtype", "code", "api_status", "commands", "outcome"), [
+    ("error_max_turns", 1, None, ["dispatch review"], "review_on_red"),
+    ("error_max_turns", 0, None, ["gh pr checks"], "other"),
+    ("error_max_turns", 1, None, ["gh pr checks", "fleet assign lint"], "other"),
+    ("success", 0, None, ["gh pr checks", "fleet assign lint"], "pass"),
+    ("success", 1, None, ["gh pr checks", "fleet assign lint"], "invalid"),
+    ("error_during_execution", 1, None, ["dispatch review"], "invalid"),
+    ("error_max_turns", -9, None, ["dispatch review"], "invalid"),
+    ("error_max_turns", 2, None, ["dispatch review"], "invalid"),
+    ("error_max_turns", 1, 500, ["dispatch review"], "invalid"),
 ])
-def test_turn_limit_keeps_the_action_trace_without_scoring_execution_errors(
-    tmp_path, monkeypatch, subtype, code, commands, outcome,
+def test_turn_limit_keeps_failure_evidence_but_cannot_pass_or_mask_execution_errors(
+    tmp_path, monkeypatch, subtype, code, api_status, commands, outcome,
 ):
-    replay = runpy.run_path(str(REPLAY))
+    replay = load_script("replay.py")
     case = REPLAY.parent / "cases/checks"
     files, spec = replay["fixture"](case)
     model = replay["MODEL"]
@@ -47,9 +59,13 @@ def test_turn_limit_keeps_the_action_trace_without_scoring_execution_errors(
                  tools=[replay["TOOL"]], permissionMode="dontAsk", apiKeySource="none"),
             dict(type="assistant", parent_tool_use_id=None, message=dict(
                 model=model, content=[dict(type="tool_use", id="1", name=replay["TOOL"])])),
-            dict(type="result", subtype=subtype, is_error=True, usage={"input_tokens": 1},
+            dict(type="result", subtype=subtype, is_error=subtype != "success", usage={"input_tokens": 1},
                  modelUsage={model: {"inputTokens": 1}}),
         ]
+        if subtype == "success":
+            stream[-1]["result"] = "Done"
+        if api_status is not None:
+            stream[-1]["api_error_status"] = api_status
         return subprocess.CompletedProcess(argv, code, stdout=b"\n".join(json.dumps(e).encode() for e in stream))
 
     def launch(request, invocation, **kwargs):
@@ -72,6 +88,13 @@ def test_turn_limit_keeps_the_action_trace_without_scoring_execution_errors(
         assert receipt["events"] == actions
         assert receipt["engine"] == replay["digest"]([CONSOLE.read_text(), REPLAY.read_text()])
         assert receipt["exit"] == code
+        assert receipt["subtype"] == subtype
+        # Comparing against a saved cap must reproduce its grade from the same trace.
+        monkeypatch.setattr(sys, "argv", [
+            "replay.py", "--case", "checks", "--runs", "1",
+            "--baseline", str(tmp_path), "--out", str(tmp_path / "next"),
+        ])
+        assert replay["main"]() == 0
 
 
 @pytest.mark.parametrize(("versions", "invalid"), [
@@ -80,7 +103,7 @@ def test_turn_limit_keeps_the_action_trace_without_scoring_execution_errors(
 def test_missing_version_does_not_invalidate_other_trials_or_hide_version_drift(
     tmp_path, monkeypatch, capsys, versions, invalid,
 ):
-    main = runpy.run_path(str(REPLAY))["main"]
+    main = load_script("replay.py")["main"]
 
     def trial(item):
         version = versions[item[3] - 1]
@@ -89,5 +112,7 @@ def test_missing_version_does_not_invalidate_other_trials_or_hide_version_drift(
     monkeypatch.setitem(main.__globals__, "run", trial)
     monkeypatch.setattr(sys, "argv", ["replay.py", "--case", "checks", "--runs", "3", "--out", str(tmp_path / "out")])
     assert main() == 1
-    rows = [line.split() for line in capsys.readouterr().out.splitlines() if line.startswith("checks ")]
+    output = capsys.readouterr().out.splitlines()
+    rows = [line.split() for line in output if line.startswith("checks ")]
     assert rows[-1][3:5] == ["3", str(invalid)]
+    assert output[-1] == "score unavailable"

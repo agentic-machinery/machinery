@@ -134,7 +134,7 @@ def fixture(case, variant=None):
     return files, spec
 
 
-def grade(spec, events):
+def grade(spec, events, *, subtype="success"):
     """A later correct action cannot undo an earlier bad dispatch or false report."""
     if not isinstance(events, list) or not all(
         isinstance(e, dict)
@@ -158,7 +158,8 @@ def grade(spec, events):
             return spec["fail"][cmd]
         elif event["failed"] or (cmd == spec["require"][-1] and not spec.get("final_check")):
             return "other"
-    return "pass" if next_step is None else "other"
+    # A turn limit can establish a failure above, but never a successful trial.
+    return "pass" if next_step is None and subtype == "success" else "other"
 
 
 def allowed(row):
@@ -252,7 +253,7 @@ def evaluate(data, work, spec, record):
     ):
         raise ValueError("invalid run")
     events = [object_from(line) for line in (work / "events.jsonl").read_text().splitlines()]
-    record.update(events=events, outcome=grade(spec, events), subtype=end["subtype"])
+    record.update(events=events, outcome=grade(spec, events, subtype=end["subtype"]), subtype=end["subtype"])
 
 
 def validate_launch(requested, actual):
@@ -394,7 +395,8 @@ Related: evals/agents/README.md, #3656.""",
                     or row["effort"] != "high"
                     or row["engine"] != digest([(ROOT / f).read_text() for f in ("console.py", "replay.py")])
                     or row["outcome"] == "invalid"
-                    or row["outcome"] != grade(spec, row["events"])
+                    or row.get("subtype") not in ("success", "error_max_turns")
+                    or row["outcome"] != grade(spec, row["events"], subtype=row["subtype"])
                 ):
                     parser.error("incompatible baseline")
     args.out.mkdir(mode=0o700)
