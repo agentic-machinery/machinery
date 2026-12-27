@@ -229,7 +229,7 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
     monkeypatch.setenv("GH_HOST", "github.com")
     workflow = root / ".github/workflows/deploy-pages.yml"
     workflow.parent.mkdir(parents=True)
-    workflow.write_text("on:\n  workflow_dispatch:\n")
+    workflow.write_text("on:\n  workflow_dispatch:\n    inputs:\n      sha: {type: string, required: true}\n")
     api["commits/main"] = {"sha": HEAD}
     api["deployments?environment=github-pages&per_page=100"] = [{"id": 2}, {"id": 1, "sha": BASE}]
     api["deployments/2/statuses?per_page=100"] = [{"state": "failure"}]
@@ -247,9 +247,15 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
         del api["deployments/1/statuses?per_page=100"]
     sent = []
 
+    reads = 0
+
     def get(endpoint):
+        nonlocal reads
         result = api.get(endpoint)
-        if case == "moved" and endpoint == "commits/main":
+        if endpoint == "commits/main":
+            reads += 1
+        # A merge can land immediately after the final check. Never look up a new SHA to send.
+        if endpoint == "commits/main" and (case == "moved" or reads == 2):
             api[endpoint] = {"sha": BASE}
         return result
 
@@ -259,6 +265,9 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
 
     monkeypatch.setattr(proof, "github", lambda *_: get)
     fields = dict(repo="unit/public", workflow="deploy-pages.yml", ref="main", runner=send)
+    with pytest.raises(gate.PublishBlocked):
+        pub.publish("workflow-run", **fields, inputs={"sha": BASE})
+    assert not sent
     if case in {"missing", "unknown", "moved"}:
         with pytest.raises(gate.PublishBlocked, match=f"{PAGE}  final_read" if case == "missing" else "unknown"):
             pub.publish("workflow-run", **fields)
@@ -266,6 +275,7 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
     else:
         pub.publish("workflow-run", **fields)
         assert len(sent) == 1 and sent[0][:4] == ["gh", "workflow", "run", "deploy-pages.yml"]
+        assert [arg for arg in sent[0] if arg.startswith("--raw-field=")] == [f"--raw-field=sha={HEAD}"]
         history = page_history.read(root, PAGE)
         proofs = {row["task_id"]: row["publication_proof"] for row in history["tasks"] if "publication_proof" in row}
         if case == "code":
@@ -280,8 +290,29 @@ def test_deploy_refuses_unproved_delta_before_sending_and_records_proof(site, ca
             assert "publication_proof" not in page_history.public_view(private)
 
 
+def test_publisher_refuses_an_old_pages_workflow_that_cannot_bind_the_checked_commit(site, monkeypatch, synthetic_opsec):
+    root, _, api = site
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    monkeypatch.setenv("GH_HOST", "github.com")
+    workflow = root / ".github/workflows/deploy-pages.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("on:\n  workflow_dispatch:\n")
+    api["commits/main"] = {"sha": HEAD}
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": []}
+    with pytest.raises(gate.PublishBlocked):
+        pub.publish("workflow-run", repo="unit/public", workflow="deploy-pages.yml", ref="main",
+                    runner=lambda *args, **kwargs: pytest.fail("unbound publication"))
+
+
 LIFE = "site/src/data/bio/entries/person/entry.json"
 LESSON = "site/src/data/history/lessons/event/lesson.json"
+
+
+def publication_refusal():
+    head, refusal = proof.publication(None, None, None)
+    assert (head is None) == bool(refusal)
+    return refusal
 
 
 @pytest.fixture
@@ -296,7 +327,7 @@ def publish(site):
             "status": "ahead", "files": [{"filename": path, "status": "modified"} for path in changed]}
         for path, text in texts.items():
             api[f"contents/{path}?ref={head}"] = {"content": base64.b64encode(text.encode()).decode()}
-        return proof.publication(None, None, None)
+        return publication_refusal()
 
     return run
 
@@ -939,7 +970,7 @@ def test_repaired_exercise_on_pre_check_page_passes_publication(repair, capsys, 
     """Defect class: a pre-check docs page whose only change is an exercise form repair blocks publication."""
     root, _, setup = repair
     setup(page, before, after)
-    assert proof.publication(None, None, None) is None
+    assert publication_refusal() is None
     assert not (root / "page-history" / f"{page}.json").exists()
     assert proof.main(["--pr", "77"]) == 0
     assert f"{page}  before_check  proved  exercise form only" in capsys.readouterr().out
@@ -971,7 +1002,7 @@ def test_exercise_repair_refuses_changed_word_answer_sentence_sound_or_picture(
     """Defect class: a word, answer, sentence, sound, picture or shadowed file slips through as an exercise form repair."""
     page = "b1/aspect-past-tense"
     repair[2](page, before, after, target_waiting={page: "sha256-v2-b64:" + "B" * 43}, extra_head=extra_head)
-    refusal = proof.publication(None, None, None)
+    refusal = publication_refusal()
     assert refusal is not None and page in refusal and "missing" in refusal, fault
     assert proof.main(["--pr", "77"]) == 1
 
@@ -988,7 +1019,7 @@ def test_exercise_repair_requires_public_before_check_entry_not_invented(
     """Defect class: a page outside the live deployment's before-check.json, or an entry invented in the target commit, passes."""
     page = "b1/aspect-past-tense"
     repair[2](page, FROZEN_MARK, REPAIRED_MARK, public_waiting=public_waiting, target_waiting=target_waiting)
-    refusal = proof.publication(None, None, None)
+    refusal = publication_refusal()
     assert refusal is not None, case
     assert proof.main(["--pr", "77"]) == expected_code
 
@@ -1023,7 +1054,7 @@ def test_exercise_repair_never_applies_to_new_workflows_or_hidden_pages(
 ):
     """Defect class: a new-workflow page (A1, life, history), a graduated page or a hidden page bypasses proof via before-check.json."""
     repair[2](page, before, after, extra_base=extra_base, extra_head=extra_head)
-    refusal = proof.publication(None, None, None)
+    refusal = publication_refusal()
     assert refusal is not None and page in refusal, case
     assert proof.main(["--pr", "77"]) == 1
 
@@ -1067,7 +1098,7 @@ def test_removed_version_alone_cannot_bypass_publication(site):
     api["commits/main"] = {"sha": HEAD}
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
         "status": "ahead", "files": [{"filename": f"site/page-versions/{PAGE}/index.json", "status": "removed"}]}
-    assert PAGE in (proof.publication(None, None, None) or "")
+    assert PAGE in (publication_refusal() or "")
 
 
 def test_index_only_does_not_make_an_unchanged_public_story_owe_new_readings(site, publish):
@@ -1137,7 +1168,7 @@ def test_deleting_a_page_with_its_index_leaves_no_page_to_publish(site):
     api["pulls/42/files?per_page=100&page=1"] = changes
     api["commits/main"] = {"sha": HEAD}
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
-    assert proof.publication(None, None, None) is None
+    assert publication_refusal() is None
     assert proof.main(["--pr", "42"]) == 0
 
 
@@ -1155,7 +1186,7 @@ def test_removing_a_story_cannot_hide_a_surviving_course_or_block_a_retired_unve
     api["pulls/42/files?per_page=100&page=1"] = changes
     api["commits/main"] = {"sha": HEAD}
     api[f"compare/{BASE}...{HEAD}?per_page=1"] = {"status": "ahead", "files": changes}
-    assert bool(proof.publication(None, None, None)) == course
+    assert bool(publication_refusal()) == course
     assert proof.main(["--pr", "42"]) == int(course)
 
 

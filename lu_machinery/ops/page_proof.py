@@ -1095,15 +1095,15 @@ def deployment(get):
     raise ValueError
 
 
-def publication(reader, cwd, env):
-    """Only the publisher records proved steps. No diagnostic command writes history."""
+def publication(reader, cwd, env) -> tuple[str | None, str | None]:
+    """Return the exact checked commit or a refusal. Only the publisher writes history."""
     get = github(reader, cwd, env)
     refusals = []
     try:
         head = get("commits/main")["sha"]
         base_sha = deployment(get)
         public = contents(get, base_sha)
-        metadata = set()
+        metadata: set[str] = set()
         for page in comparison(get, base_sha, head, metadata):
             rows = list(target(get, head, [page], public=public, metadata=metadata))
             if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
@@ -1132,7 +1132,9 @@ def publication(reader, cwd, env):
             refusals.append("Page proof unknown because main moved")
     except UNKNOWN:
         refusals.append("Page proof unknown because the publication difference or history is unreadable")
-    return "\n".join(refusals) or None
+    if refusals:
+        return None, "\n".join(refusals)
+    return head, None
 
 
 def main(argv=None):
