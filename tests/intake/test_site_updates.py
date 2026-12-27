@@ -191,6 +191,7 @@ def test_replay_files_one_issue_per_change_and_nothing_for_other_news(
 def test_only_trusted_site_cards_count_for_replay(
     github: FakeGitHub, checkouts: dict[str, Path], association: object, state: str,
 ) -> None:
+    """Defect class: inconsistent author trust checks across open and closed site cards on replay."""
     _run([BLOG], checkouts)
     original = github.issues[0]
     original["state"] = state
