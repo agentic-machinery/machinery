@@ -53,6 +53,7 @@ TEACHER = "gemini-4-neon"  # not-a-parameter: the one model that the site accept
 RECORDED = "records"
 REVIEW = "ukrainian_review"
 _REFUSED = {"records": "The records could not be made", "proof": "The publication check does not accept this pull request"}
+_FORMS = ("review_missing_verdict_line", "review_ambiguous_verdict", "review_unsupported_verdict_token")  # The dispatcher read an answer and refused it.
 _REVIEWED = re.compile(r"VERDICT: (APPROVE|REQUEST_CHANGES)\s*\n```json\n(.*)\n```", re.S)
 TEACHERS = "plans/teacher-reads/{}.json"
 SOURCES = "site/src/data/source-checks/{}.json"
@@ -578,7 +579,7 @@ class Work(runner.Runner):
                 attempt.update({k: row[k] for k in ("started_at", "finished_at", "duration_s", "allowance") if k in row})
                 # A review whose form the dispatcher refuses has answered. Another one would be paid for the same text.
                 answered = task["status"] == "done" or (
-                    attempt["step"] == REVIEW and str(task.get("error")).startswith("review_") and self._answer(attempt).strip())
+                    attempt["step"] == REVIEW and task.get("error") in _FORMS and self._review(attempt) != "")
                 attempt.update(state="done" if answered else "stopped", why=f"Task {task['status']}")
         if len(entry["attempts"]) < begun:  # Starts that went out together and were lost together are one failure.
             entry["lost"] = entry.get("lost", 0) + 1
@@ -946,9 +947,16 @@ class Work(runner.Runner):
             raise NeedsDecision(f"Every approval is given, but the merge queue does not take them ({refused})")
         return [{"step": REVIEW, "part": part, "family": part.removeprefix("review-"), "author": authors[-1]} for part in missing]
 
+    def _review(self, attempt: Row) -> str | None:
+        """The answer of a review. Of a refused one that ran on another server nothing is kept."""
+        try:
+            return self._answer(attempt).strip()
+        except FileNotFoundError:
+            return None
+
     def _judged(self, attempt: Row) -> str | None:
         """The verdict of a review of record, when the whole answer has the ordered form."""
-        found = _REVIEWED.fullmatch(self._answer(attempt).strip())
+        found = _REVIEWED.fullmatch(self._review(attempt) or "")
         try:
             said = _json(found[2]) if found else None
         except ValueError:

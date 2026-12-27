@@ -824,7 +824,8 @@ def test_objection_of_the_approver_goes_to_a_repair_and_a_declined_one_to_the_co
 @pytest.mark.parametrize("reply, error", [
     ("VERDICT: BLOCKED\n", None), ("VERDICT: REQUEST_CHANGES\n```json\n{}\n```\n", None), ("VERDICT: APPROVE\n", None),
     ('I read it.\nVERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"}\n```\n', None),
-    ('VERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"\n```\n', None), ("It is fine.", "review_missing_verdict_line")])
+    ('VERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"\n```\n', None), ("It is fine.", "review_missing_verdict_line"),
+    (None, "review_missing_verdict_line")])  # None: it ran on another server, which keeps no refused answer.
 def test_review_in_another_form_stops_the_page(site, reply, error):
     """Defect class: a verdict that nobody gave, a repair without a finding, or a second review because the first had a fault of form."""
     for _ in range(3):
@@ -833,6 +834,8 @@ def test_review_in_another_form_stops_the_page(site, reply, error):
     site.run()
     site.finish(reply=reply, status="failed" if error else "done")
     site.write(site.starts[-1], error=error)
+    if reply is None:
+        (site.tasks / f"{site.starts[-1]}.result").unlink()
     begun = len(site.starts)
     site.run()
     site.run()
@@ -840,14 +843,17 @@ def test_review_in_another_form_stops_the_page(site, reply, error):
     assert len(site.starts) == begun and len(site.questions) == 1
 
 
-def test_review_that_ended_without_an_answer_is_ordered_once_more(site):
+@pytest.mark.parametrize("error", ["review_missing_verdict_line", "review_gate_error"])
+def test_review_that_ended_without_an_answer_is_ordered_once_more(site, error):
     """Defect class: a run that broke off and is taken for an answer."""
     for _ in range(3):
         site.run()
         site.finish()
     site.run()
     site.finish(reply="", status="failed")
-    site.write(site.starts[-1], error="review_missing_verdict_line")
+    site.write(site.starts[-1], error=error)
+    if error == "review_gate_error":
+        (site.tasks / f"{site.starts[-1]}.result").unlink()
     site.run()
     assert reviews(site) == ["review-gpt-1", "review-gpt-2"]
 
