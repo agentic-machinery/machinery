@@ -1444,7 +1444,7 @@ def deployment(get):
 def publication(reader, cwd, env) -> tuple[str | None, str | None]:
     """Return the exact checked commit or a refusal. Only the publisher writes history."""
     get = github(reader, cwd, env)
-    refusals = []
+    refusals: list[str] = []
     try:
         head = get("commits/main")["sha"]
         base_sha = deployment(get)
