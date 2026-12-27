@@ -2645,7 +2645,7 @@ class _ReplyPayload:
                     start = (self.body + "\n").index("\n", start)
                 gaps.append(self.body[end:start])
                 end = token.end_mark.index
-        notes = [] if self.json_body else re.findall(r"(?m)#.*|^%.*", "\n".join([*gaps, self.body[end:]]))
+        notes = [] if self.json_body else re.findall(r"(?m)#.*|^%[^#\n]*", "\n".join([*gaps, self.body[end:]]))
         # The parameters of a directive are read as a line of their own.
         return "\n".join([self.before, self.after, *(re.sub(r"^(%\S*)\s", r"\1\n", note) for note in notes)])
 

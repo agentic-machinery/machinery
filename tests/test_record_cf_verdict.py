@@ -7827,6 +7827,8 @@ _EXCERPT_FORMS = {
     "yaml-comment": ("```yaml\nsummary: Good.  # sources: '%s'\n```", False),
     "yaml-directive": ("```yaml\n%%note sources: '%s'\n---\nsummary: Good.\n```", False),
     "yaml-directive-name": ("```yaml\n%%sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-directive-comment": ("```yaml\n%%YAML 1.1 # sources: '%s'\n---\nsummary: Good.\n```", False),
+    "yaml-unknown-directive-comment": ("```yaml\n%%note x # sources: '%s'\n---\nsummary: Good.\n```", False),
     "yaml-comment-after-block-mark": ("```yaml\nsummary: |  # sources: '%s'\n  Good.\n```", False),
     "yaml-comment-after-block": ("```yaml\nsummary: |\n  Good.\n# sources: '%s'\n```", False),
     "none-continued": ("Good: yes: no.\n\nsources: none\n  '%s'", False),
