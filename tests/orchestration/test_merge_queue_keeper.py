@@ -351,7 +351,7 @@ def test_slow_github_ends_the_pass_in_time_and_the_next_one_goes_on(tmp_path: Pa
     """Defect class: with many open PRs or slow answers a pass outlives its time limit and starts over (#3379)."""
     fake = SlowGitHub(range(1, 41), seconds=2.0, drafts=range(41, 101))
     path = tmp_path / "state.json"
-    # Since the last pass 1 left the queue and 3 came back into it. This pass has no time for 2 and 3.
+    # Since the last pass 1 left the queue and 3 came back into it. Both take priority over 40.
     old, left, back = "b" * 40, fake.rows[1]["headRefOid"], fake.rows[3]["headRefOid"]
     fake.rows[3]["isInMergeQueue"] = True
     path.write_text(json.dumps({
@@ -361,17 +361,19 @@ def test_slow_github_ends_the_pass_in_time_and_the_next_one_goes_on(tmp_path: Pa
 
     read, seconds = fake.pass_(path)
     state = json.loads(path.read_text())
-    assert read.pop() == 1 and list(state["ejection_alerts"]) == [f"1:{left}"]  # an exit is reported at once
+    assert read[:2] == [3, 1] and list(state["ejection_alerts"]) == [f"1:{left}"]  # an exit is reported at once
+    read = read[2:]
     assert seconds <= 180 and read == list(range(40, 40 - len(read), -1)) and 3 < len(read) < 38
     assert state["resume_at"] == read[-1] - 1 and set(state["queued"]) == {"3", *map(str, read)}
     assert state["queued"]["3"] == back and state["approved"]["2"] == old
 
-    seen = list(read)
+    seen = [3, 1, *read]
     while len(seen) < 40:
         read, seconds = fake.pass_(path)
         assert seconds <= 180 and read[0] == seen[-1] - 1
         seen += [number for number in read if number not in seen]
-    assert seen == list(range(40, 0, -1)) and all(fake.rows[n]["isInMergeQueue"] for n in range(2, 41))
+    assert seen == [3, 1, *range(40, 3, -1), 2]
+    assert all(fake.rows[n]["isInMergeQueue"] for n in range(2, 41))
     fake.seconds = 0.0
     assert len(fake.pass_(path)[0]) == 40 and "resume_at" not in json.loads(path.read_text())
 
@@ -416,7 +418,7 @@ def test_every_pull_request_is_read_when_a_pass_has_time_for_one(tmp_path: Path)
     fake = SlowGitHub(range(1, 5), seconds=float(keeper.READ_SECONDS))
     fake.rows = {number: fake.rows[number] for number in (3, 4, 2, 1)}
     path = tmp_path / "state.json"
-    assert [fake.pass_(path)[0] for _ in range(5)] == [[3], [4], [3], [2], [1]]
+    assert [fake.pass_(path)[0] for _ in range(5)] == [[3], [4], [2], [1], [4]]
 
 
 class SlowTransport:

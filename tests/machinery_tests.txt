@@ -617,6 +617,7 @@ tests/orchestration/test_lifecycle_child_recovery.py
 tests/orchestration/test_lifecycle_observation.py
 tests/orchestration/test_merge_closeout.py
 tests/orchestration/test_merge_queue_keeper.py
+tests/orchestration/test_merge_queue_keeper_order.py
 tests/orchestration/test_merge_queue_keeper_ported.py
 tests/orchestration/test_opencode_retention.py
 tests/orchestration/test_orchestration_timeouts.py
