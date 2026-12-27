@@ -5359,7 +5359,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     if transport_warning and record["status"] == "done":
                         record["transport_warning"] = transport_warning
                     if ((children := record.get("orphaned_child_tasks")) and record["status"] != "done"
-                            and record.get("kill_reason") not in {"scope_runtime_max_timeout", "worker_runaway"}
+                            and record.get("kill_reason") not in ("scope_runtime_max_timeout", "worker_runaway")
                             and not str(record.get("error") or "").startswith("orchestrator_orphaned_children:")):
                         record["error"] = f"orphaned_child_tasks: {', '.join(children)}; {record['error']}"
                     if schema_rejection is not None and record["status"] == "failed" and record["error"] == error:
