@@ -8,6 +8,7 @@ files, and permission errors fail closed immediately without falling back to a c
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import gzip
 import hashlib
 import io
@@ -15,6 +16,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import stat
 import zlib
 from collections import deque
@@ -44,6 +46,8 @@ __all__ = [
     "read_task_log_bytes",
     "read_task_log_tail",
     "run_not_before",
+    "transcript_info",
+    "transcript_paths",
     "verify_gzip_fd",
 ]
 
@@ -314,6 +318,14 @@ class TaskLogStream(io.BufferedReader):
         return self._bounded.bytes_read
 
 
+def _open_raw(directory: int, name: str) -> int:
+    try:
+        return safe_open_below(directory, name, os.O_RDONLY)
+    except BlockingIOError:
+        os.sched_yield()  # A nonblocking reader can race the initial lease downgrade.
+        return safe_open_below(directory, name, os.O_RDONLY)
+
+
 def open_task_log_below(
     dir_fd: int,
     name: str,
@@ -327,7 +339,7 @@ def open_task_log_below(
     _validate_max_bytes(max_bytes)
     threshold_ns = _not_before_ns(not_before)
     try:
-        fd = safe_open_below(dir_fd, name, os.O_RDONLY)
+        fd = _open_raw(dir_fd, name)
         source = "raw"
     except FileNotFoundError:
         if name.endswith(".gz"):
@@ -371,6 +383,19 @@ def open_task_log(
         )
     finally:
         os.close(dir_fd)
+
+
+def transcript_paths(root: Path, pattern: str) -> set[Path]:
+    """Logical plain names, including during publication when both copies exist."""
+    return set(root.glob(pattern)) | {p.with_suffix("") for p in root.glob(pattern + ".gz")}
+
+
+def transcript_info(path: Path, *, verify: bool = False) -> TaskLogInfo:
+    fd = os.open(path.parent, _DIR_FLAGS)
+    try:
+        return inspect_task_log_below(fd, path.name, verify_gzip=verify)
+    finally:
+        os.close(fd)
 
 
 def verify_gzip_fd(
@@ -516,7 +541,7 @@ def inspect_task_log_below(
         except FileNotFoundError:
             has_gz = False
     try:
-        fd = safe_open_below(dir_fd, name, os.O_RDONLY)
+        fd = _open_raw(dir_fd, name)
     except FileNotFoundError:
         if name.endswith(".gz"):
             raise
@@ -618,6 +643,7 @@ def compress_task_log_below(
     min_bytes: int,
     expected_info: os.stat_result | None = None,
     verify_unchanged: Callable[[], bool] | None = None,
+    transcript: bool = False,
 ) -> tuple[str, int, int]:
     """Losslessly gzip-compress one regular raw log below ``logs_fd`` with full verification and safe recovery.
 
@@ -641,6 +667,8 @@ def compress_task_log_below(
     def _source_unchanged() -> bool:
         if verify_unchanged is not None and not verify_unchanged():
             return False
+        if transcript and src_fd is not None and fcntl.fcntl(src_fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
+            return False
         if expected_id is None:
             return True
         if entry_identity(os.stat(name, dir_fd=logs_fd, follow_symlinks=False)) != expected_id:
@@ -659,6 +687,14 @@ def compress_task_log_below(
             expected_id = entry_identity(src_info)
         elif entry_identity(src_info) != expected_id:
             return "compress_refused", 0, 0
+        if transcript:
+            # Prove no openers, then admit readers. A writer breaks the read lease.
+            if (src_info.st_nlink != 1 or src_info.st_mode & 0o7000 or not hasattr(fcntl, "F_SETLEASE")
+                    or signal.getsignal(signal.SIGURG) not in (signal.SIG_DFL, signal.SIG_IGN)):
+                return "compress_refused", 0, 0
+            fcntl.fcntl(src_fd, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(src_fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            fcntl.fcntl(src_fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
         if src_info.st_size <= min_bytes:
             return "below_compress_threshold", 0, 0
         if not _source_unchanged():
@@ -670,6 +706,8 @@ def compress_task_log_below(
             os.stat(dst_name, dir_fd=logs_fd, follow_symlinks=False)
         except FileNotFoundError:
             dst_exists = False
+        if dst_exists and transcript:
+            return "compressed_exists", 0, 0
         if dst_exists:
             raw_bytes, raw_digest = _hash_fd(src_fd)
             if raw_bytes != src_info.st_size:
@@ -722,6 +760,9 @@ def compress_task_log_below(
             return "incompressible", 0, 0
         raw_digest = hasher.hexdigest()
         verify_gzip_fd(tmp_fd, expected_sha256=raw_digest, expected_bytes=raw_bytes)
+        if transcript:
+            os.fchown(tmp_fd, -1, src_info.st_gid)
+            os.fchmod(tmp_fd, stat.S_IMODE(src_info.st_mode))
         os.utime(tmp_fd, ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
         os.fsync(tmp_fd)
         if not _source_unchanged():
@@ -730,6 +771,8 @@ def compress_task_log_below(
         try:
             os.link(tmp_name, dst_name, src_dir_fd=logs_fd, dst_dir_fd=logs_fd)
         except FileExistsError:
+            if transcript:
+                return "compressed_exists", 0, 0
             os.unlink(tmp_name, dir_fd=logs_fd)
             tmp_unlinked = True
             existing_fd = safe_open_below(logs_fd, dst_name, os.O_RDONLY)
@@ -748,6 +791,10 @@ def compress_task_log_below(
             tmp_unlinked = True
             os.fsync(logs_fd)
 
+        if transcript and not os.path.samestat(
+            os.fstat(tmp_fd), os.stat(dst_name, dir_fd=logs_fd, follow_symlinks=False),
+        ):
+            return "compress_refused", 0, 0
         if not _source_unchanged():
             return "compress_refused", 0, 0
         os.unlink(name, dir_fd=logs_fd)

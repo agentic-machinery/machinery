@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import io
 import json
 import sys
 from collections import Counter
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.secret_redactor import redact_text
 
 STILL_SECONDS = 600  # not-a-parameter: part of what the "Minutes still" column means
@@ -40,7 +41,7 @@ class LaneCounts:
 
 
 def _records(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open(encoding="utf-8", errors="replace") as handle:
+    with io.TextIOWrapper(task_log_io.open_task_log(path), encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 record = json_depth.loads(line, max_depth=_MAX_DEPTH)
@@ -81,7 +82,7 @@ def _opening_prompt(path: Path) -> str:
 def lane_sessions(projects: Path, lane: str) -> list[Path]:
     """The lane's own session files: the launcher's prompt names the lease it claimed."""
     marker = f"The launcher already claimed the {lane} lease"
-    return [path for path in sorted(projects.glob("*/*.jsonl")) if marker in _opening_prompt(path)]
+    return [path for path in sorted(task_log_io.transcript_paths(projects, "*/*.jsonl")) if marker in _opening_prompt(path)]
 
 
 def count(sessions: list[Path], since: dt.datetime, until: dt.datetime) -> LaneCounts:

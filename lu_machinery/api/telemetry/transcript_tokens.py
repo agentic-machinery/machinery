@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import os
 import re
 import time
@@ -12,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.lib.session_record import (
     CompactionEvent,
@@ -77,7 +78,7 @@ def parse_transcript_tokens(path: Path, *, session_id: str | None = None) -> Tra
     turn = 0
 
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
+        with io.TextIOWrapper(task_log_io.open_task_log(path), encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 try:
                     obj = json_depth.loads(line, max_depth=512)
@@ -330,7 +331,7 @@ def _read_occupancy_handle(
             if isinstance(sample.session, str):
                 sessions.add(sample.session)
         latest = sample
-    modified = os.fstat(handle.fileno()).st_mtime
+    modified = os.fstat(handle.fileno()).st_mtime if harness == "agy" else None
     if latest.tokens is None:
         return ContextOccupancy(None, latest.reason)
     if len(sessions) != 1 or (session_id is not None and sessions != {session_id}):
@@ -403,7 +404,7 @@ def read_context_occupancy(
                 return _read_occupancy_handle(
                     handle, reader, harness, session_id=session_id, now=now, max_age_s=max_age_s,
                 )
-        with path.open("rb") as handle:
+        with (task_log_io.open_task_log(path) if harness == "claude" else path.open("rb")) as handle:
             return _read_occupancy_handle(
                 handle, reader, harness, session_id=session_id, now=now, max_age_s=max_age_s,
             )
@@ -449,6 +450,14 @@ def read_session_record(project_root: Path, session: str) -> dict[str, Any] | No
     return read_record(session, state_root=canonical_state_root(project_root))
 
 
+def _available(path: Path) -> bool:
+    try:
+        task_log_io.transcript_info(path)
+        return True
+    except OSError:
+        return False
+
+
 def resolve_transcript_paths(project_root: Path, *, session: str | None = None) -> list[Path]:
     """Resolve candidate Claude transcript paths for this checkout.
 
@@ -467,25 +476,25 @@ def resolve_transcript_paths(project_root: Path, *, session: str | None = None) 
         rec = read_session_record(project_root, session)
         if rec and rec.get("transcript_path"):
             path = Path(rec["transcript_path"])
-            return [path] if path.is_file() else []
+            return [path] if _available(path) else []
 
         exact = _claude_projects_dir() / _claude_project_dir_name(project_root) / f"{session}.jsonl"
-        return [exact] if exact.is_file() else []
+        return [exact] if _available(exact) else []
 
     explicit = os.environ.get("LEARN_UKRAINIAN_TRANSCRIPT_PATH") or os.environ.get("CLAUDE_TRANSCRIPT_PATH")
     if explicit:
         path = Path(explicit).expanduser()
-        return [path] if path.is_file() else []
+        return [path] if _available(path) else []
 
     candidates: list[Path] = []
     exact_dir = _claude_projects_dir() / _claude_project_dir_name(project_root)
     if exact_dir.is_dir():
-        candidates.extend(exact_dir.glob("*.jsonl"))
+        candidates.extend(task_log_io.transcript_paths(exact_dir, "*.jsonl"))
 
-    unique = {path.resolve(): path for path in candidates if path.is_file()}
+    unique = {path.resolve(): path for path in candidates if _available(path)}
     return sorted(
         unique.values(),
-        key=lambda p: (p.stat().st_mtime, str(p)),
+        key=lambda p: (task_log_io.transcript_info(p).mtime_ns, str(p)),
         reverse=True,
     )
 
@@ -515,10 +524,10 @@ def session_compaction_telemetry(
     record = read_record(session, state_root=resolved_root)
     if record and isinstance(record.get("transcript_path"), str):
         candidate = Path(record["transcript_path"])
-        if candidate.is_file():
+        if _available(candidate):
             return parse_claude_compactions(candidate, session_id=session)
     exact = _claude_projects_dir() / _claude_project_dir_name(project_root) / f"{session}.jsonl"
-    if exact.is_file():
+    if _available(exact):
         return parse_claude_compactions(exact, session_id=session)
     return None
 

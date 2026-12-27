@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 from lu_machinery.common.repo_root import MachineryConfigError
 from lu_machinery.common.repo_root import state_root as shared_state_root
 from lu_machinery.lib.context_profiles import resolve_profile
@@ -170,7 +170,7 @@ def parse_claude_compactions(
     awaiting_base = False
     pending_session: str | None = None
     try:
-        with path.open("rb") as handle:
+        with task_log_io.open_task_log(path) as handle:
             for raw_line in handle:
                 if not raw_line.strip():
                     continue

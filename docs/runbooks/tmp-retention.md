@@ -906,6 +906,23 @@ task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
 read only from repository directories. A link or another file type in either
 root still withholds the run.
 
+## Claude worker transcripts (#3198)
+
+Preview candidate files and decimal GB with `.venv/bin/python -m lu_machinery.maintenance.session_transcripts`. Scheduled cleanup requires apply mode and `LU_SESSION_TRANSCRIPT_COMPRESS=1` (off by default).
+Only settled child sessions identified by a Claude init event and last modified during that run at least two days ago qualify. Open files and files that cannot shrink may count in preview but stay plain.
+Compression preserves mtime and verifies the archive before unlinking. If interrupted, plain takes precedence. Expiry settings stay unchanged.
+Before resuming, set `archive` to the absolute `.jsonl.gz` path. With no existing plain copy, run `gzip -dk -- "$archive"` and wait for success. This keeps the archive.
+
+| Reader | Older sessions and missing or stale input |
+| --- | --- |
+| Telemetry tokens, occupancy and session record compactions | Historical reads use the original name with gzip fallback on absence. Unreadable data gives unknown. Occupancy still checks sample age. |
+| Context cost freeze and report | Seven-day scan and existing manifests use logical filenames, original byte counts and mtime. Changed or unreadable sessions are skipped. |
+| Auto mode report | Scans older sessions once across both forms. Read errors propagate. Subagent files stay plain. |
+| Context guard, CTO service, driver state, stop and start hooks, session canary | Live or resumable lanes stay plain even after long idle periods. No archive lookup for missing live identities. |
+| Claude and ACPX adapters | Inspect their own run before settlement. Missing evidence stays unavailable. ACP sessions lack the native dispatch init record. |
+| Home session inventory and retention check | Enumerate all regular files including gzip by age. Unmeasurable roots remain unknown. |
+| Codex adapter, dispatcher, watchdog, digest and native resume | Older rollouts stay plain. Native Codex 0.180.0 dropped a synthetic gzip-only session from thread/list and refused thread/read while the database retained its plain path. |
+
 ## uv cache size and growth (#10827)
 
 The repository tool prints a status row for the private `lu-driver-status`

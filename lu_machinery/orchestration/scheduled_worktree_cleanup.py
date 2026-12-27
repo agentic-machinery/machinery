@@ -2539,6 +2539,8 @@ def build_public_summary(
     }
     if "home_session_retention" in receipt:
         public_payload["home_session_retention"] = receipt["home_session_retention"]
+    if "session_transcripts" in receipt:
+        public_payload["session_transcripts"] = receipt["session_transcripts"]
     if "claude_session_scratch" in receipt:
         public_payload["claude_session_scratch"] = receipt["claude_session_scratch"]["summary"]
     if "task_storage" in receipt:
@@ -2697,6 +2699,14 @@ def main(argv: list[str] | None = None) -> int:
         apply=bool(args.apply),
     )
     receipt["summary"]["errors"] += receipt["claude_session_scratch"]["summary"]["errors"]
+    if os.environ.get("LU_SESSION_TRANSCRIPT_COMPRESS") == "1":
+        from lu_machinery.maintenance import session_transcripts
+
+        try:
+            receipt["session_transcripts"] = session_transcripts.sweep(apply=bool(args.apply))
+        except (OSError, MachineryConfigError):
+            receipt["session_transcripts"] = {"errors": 1}
+        receipt["summary"]["errors"] += receipt["session_transcripts"]["errors"]
     receipt["task_storage"] = task_storage_report()
     receipt["summary"]["errors"] += len(receipt["task_storage"].get("errors", []))
     if args.apply:
