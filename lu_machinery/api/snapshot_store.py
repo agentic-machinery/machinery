@@ -2191,6 +2191,8 @@ def build_snapshot_response(
     age_s = _true_age_s(record, current)
     if spec.visibility_gated and not visibility_is_current(record, age_s, now=current):
         return build_warming_response(spec, reason="visibility_unconfirmed")
+    if spec.key == "releases:v1:p1" and age_s > min(spec.stale_after_s, record.stale_after_s):
+        return build_warming_response(spec, reason="visibility_unconfirmed")
     if isinstance(coord_id := (options or {}).get("coordinator_detail_id"), str):
         data = _load_json_dict(record.body) or {}
         aliases, details = data.get("aliases"), data.get("details")

@@ -2977,6 +2977,171 @@ def test_snapshot_collector_preserves_owner_wait_links_across_feed_and_brief(
 
 
 @pytest.mark.usefixtures("public_registry")
+def test_release_page_refreshes_after_background_exhaustion_and_fails_closed_on_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: unrelated core sends starve page one, or a failed refresh renews stale release evidence."""
+    from lu_machinery.api import releases_router
+    from lu_machinery.common import github_client
+
+    ctx = fixture_context(tmp_path)
+    spec = SNAPSHOT_SPECS_BY_KEY["releases:v1:p1"]
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(releases_router, "_release_repository", lambda ctx: "org/machinery")
+    monkeypatch.setattr(releases_router, "_repo", lambda key: None)
+    monkeypatch.setattr(releases_router, "_rehearsals", lambda: {})
+    sends = []
+
+    def transport(method, endpoint, headers, body, timeout):
+        if endpoint.startswith("search/issues?"):
+            return github_client.Response(200, {}, b'{"incomplete_results":false,"items":[]}')
+        assert endpoint.startswith("repos/org/machinery/releases?")
+        sends.append(endpoint)
+        releases = [{"tag_name": f"v0.1.{len(sends)}", "draft": False}]
+        return github_client.Response(200, {}, json.dumps(releases).encode())
+
+    real_client = github_client.GitHubClient
+
+    def make_client(**kwargs):
+        return real_client(cache_dir=tmp_path / "github", transport=transport,
+                           env={"GH_HOST": "github.com", "GH_TOKEN": "fixture-token"}, **kwargs)
+
+    monkeypatch.setattr(github_client, "GitHubClient", make_client)
+    collector = SnapshotCollector(ctx, specs=(spec,), core_budget_per_hour=600, include_metrics=False)
+
+    def confirm_visibility():
+        reading = _public_reading(datetime.fromtimestamp(now, UTC).isoformat())
+        state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), reading)
+
+    with TestClient(create_app(ctx, snapshot_mode="snapshot", collector_mode="external"),
+                    client=("127.0.0.1", 50000)) as client:
+        try:
+            confirm_visibility()
+            assert asyncio.run(collector.collect_one(spec))
+            background = collector.github_caller_budget
+            for _ in range(600):
+                if not background.reserve(now)[0]:
+                    break
+                background.release(now, charged=True)
+            assert background.peek_refusal(now) is not None
+            now += 120
+            confirm_visibility()
+            assert asyncio.run(collector.collect_one(spec))
+            assert len(sends) == 2
+            assert background.charged_count(now) == 560
+            now += 120
+            confirm_visibility()
+            github = make_client()
+            with github._db() as db:
+                github_client._store_budget(db, github.scope, "core", 1500, int(now) + 3600, now=now)
+            assert not asyncio.run(collector.collect_one(spec))
+            response = client.get(spec.path)
+            assert response.status_code == 200
+            assert response.json()["releases"][0]["version"] == "0.1.2"
+            assert float(response.headers["X-Snapshot-Age-S"]) == 120
+            assert len(sends) == 2
+            now += 91
+            assert client.get(spec.path).status_code == 503
+        finally:
+            collector.close()
+            state_helpers.cache_invalidate()
+
+
+def test_release_reserve_shares_the_inflight_headroom_and_returns_uncharged_slots(tmp_path: Path) -> None:
+    """Defect class: a second budget double-spends the final shared slot or loses it after a 304."""
+    from lu_machinery.common import github_client
+
+    now = time.time()
+    total = github_client.CallerBudget(max_core_calls=42, core_headroom_floor=1500)
+    spec = SNAPSHOT_SPECS_BY_KEY["releases:v1:p1"]
+    collector = SnapshotCollector(fixture_context(tmp_path), specs=(spec,), github_caller_budget=total)
+    try:
+        background = collector.github_caller_budget
+        last_slot = (1501, int(now) + 3600)
+        assert total.reserve(now, observed_core=last_slot)[0]
+        refusal = background.peek_refusal(now, observed_core=last_slot)
+        assert refusal is not None and refusal[0] == "core_below_landing_reserve"
+        assert not background.reserve(now, observed_core=last_slot)[0]
+        total.release(now, charged=False)
+        assert background.reserve(now, observed_core=last_slot)[0]
+        assert not total.reserve(now, observed_core=last_slot)[0]
+        background.release(now, charged=False)
+        assert total.charged_count(now) == background.charged_count(now) == 0
+        assert background.snapshot(now)["in_flight"] == total.snapshot(now)["in_flight"] == 0
+        for _ in range(2):
+            assert background.reserve(now)[0]
+            background.release(now, charged=True)
+        assert not background.reserve(now)[0]
+        assert total.reserve(now)[0]
+        total.release(now, charged=True)
+        assert total.charged_count(now) == 3
+    finally:
+        collector.close()
+
+
+@pytest.mark.parametrize("group", ["milestones", "planning"])
+def test_interrupted_refresh_waits_for_enough_sends_to_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, group: str,
+) -> None:
+    """Defect class: a rolling window reopens one slot and every retry spends it on the same first page."""
+    from lu_machinery.common import github_client
+
+    ctx = fixture_context(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    budget = github_client.CallerBudget(max_core_calls=2)
+    budget.release(now - 120, charged=True)
+    collector = SnapshotCollector(ctx, specs=(), github_caller_budget=budget, include_metrics=False)
+    monkeypatch.setattr(collector, "_github_core_refusal", lambda: budget.peek_refusal(now))
+    monkeypatch.setattr(milestones_router, "_confirmed", lambda ctx: frozenset())
+    monkeypatch.setattr(planning, "collect_meters", lambda: None)
+    sends = []
+
+    def collect(**kwargs):
+        for page in (1, 2):
+            if not budget.reserve(now)[0]:
+                break
+            sends.append(page)
+            budget.release(now, charged=True)
+        if group == "planning":
+            return planning.IssueSnapshot(frozenset(), {}, {}, {}, frozenset(), 0, forge_reads={"core": page})
+        return {"repositories": [{"rest_reads": page}]}
+
+    if group == "planning":
+        monkeypatch.setattr(planning, "collect_issues", collect)
+        key = state_helpers.ctx_scoped_ttl_key(ctx, "planning", "issues", ctx.roots)
+        refresh = collector._prep_planning
+    else:
+        monkeypatch.setattr(milestones_router, "collect_milestones", collect)
+        key = state_helpers.ctx_scoped_ttl_key(ctx, "milestones")
+        refresh = collector._prep_milestones
+    previous: object = {"repositories": [{"rest_reads": 2}]}
+    if group == "planning":
+        previous = planning.IssueSnapshot(frozenset(), {}, {}, {}, frozenset(), 0, forge_reads={"core": 2})
+    state_helpers.cache_set(key, previous)
+    with state_helpers._ttl_cache_lock:
+        stamp, value = state_helpers._ttl_cache[key]
+        state_helpers._ttl_cache[key] = (stamp - 301, value)
+    try:
+        refresh()
+        assert sends == [1]
+        now += 3480
+        refresh()
+        assert sends == [1]
+        retained = state_helpers.cache_get_stored(key)
+        assert retained is not None and retained[0] is previous
+        now += 120
+        refresh()
+        assert sends == [1, 1, 2]
+        updated = state_helpers.cache_get_stored(key)
+        assert updated is not None and updated[0] is not previous
+    finally:
+        collector.close()
+        state_helpers.cache_invalidate()
+
+
+@pytest.mark.usefixtures("public_registry")
 def test_snapshot_collector_conditional_etag_revalidation_does_not_charge_core_budget(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
