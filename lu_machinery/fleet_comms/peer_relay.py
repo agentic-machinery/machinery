@@ -80,6 +80,7 @@ MAX_RECIPIENTS = 16
 SSH_TIMEOUT_S = 120.0
 EXIT_REFUSED = 3
 CTO_RECIPIENT = "claude-cto"
+_LIVE_TASK = "live_task"
 _TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 # Names, keys and identifiers: never a leading dash, so none can read as an option.
@@ -682,17 +683,17 @@ def _worker_mail(request: Mapping[str, Any], record: Mapping[str, Any], recipien
         standing = authority._recipient_standing(name, roster, worker_only=True)
         if standing == "registered" or name in STATIC_VALID_AGENTS or _owner_address(name):
             raise Refused("relay_recipient_refused")
-        if standing == "live_task":
+        if standing == _LIVE_TASK:
             continue
         # worker_only excludes turns. Require positive roster and task evidence before admitting one.
         if (name != record["task_id"] and standing == "unknown" and _mail_turn_stream(name)
-                and authority._recipient_standing(name, roster) == "live_task"):
+                and authority._recipient_standing(name, roster) == _LIVE_TASK):
             continue
         if standing == "settled_task" and (stream := _mail_turn_stream(name, ended=True)):
             successor = authority._reporting_turn(name)
             if (successor != name and _TASK.fullmatch(successor) and successor not in STATIC_VALID_AGENTS
                     and not _owner_address(successor) and _mail_turn_stream(successor) == stream
-                    and authority._recipient_standing(successor, roster) == "live_task"):
+                    and authority._recipient_standing(successor, roster) == _LIVE_TASK):
                 raise Refused("relay_recipient_unknown_or_ended", recipient=name, successor=successor)
             raise Refused("relay_recipient_unknown_or_ended", recipient=name)
         raise Refused("relay_recipient_unknown_or_ended")
