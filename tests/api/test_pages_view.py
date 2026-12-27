@@ -567,10 +567,15 @@ assert.match(plain(renderRunning({...data, running: [asks]})), /Nothing runs now
 assert.doesNotMatch(plain(renderPage({...data, running: [asks], page: page('lesson-01')})), /Somebody is working|Work is going on/);
 assert.match(runningText({what: 'publication', state: 'deploy'}), /^It is in our files and waits to reach the public site$/);
 assert.equal(changeText({what: 'published', at}), 'This version reached the public site.');
-const deployed = since => plain(renderPage({changes: [], page: page('lesson-01', {places: {repository: {state: 'merged_published'},
-  public_site: {state: 'deployed', public: true, since}, merged_not_public: false}})}));
+const deployed = (since, site = {}) => plain(renderPage({changes: [], page: page('lesson-01', {places: {repository: {state: 'merged_published'},
+  public_site: {state: 'deployed', public: true, since, ...site}, merged_not_public: false}})}));
 assert.match(deployed(at), /This version is public since 26 Dec 2026, 21:14 UTC[\s\S]*Yes, its publication succeeded/);
 assert.match(deployed(null), /This version is public /);
+assert.match(deployed(at), /Nobody has recorded a look/);
+const looked = deployed(at, {checked_at: at});  // a look at the version before
+assert.match(looked, /The last recorded look was at an older version \(recorded 26 Dec 2026/);
+assert.doesNotMatch(looked, /Nobody has recorded a look/);
+assert.match(deployed(at, {state: 'public', checked_at: at}), /This version is public since 26 Dec 2026, 21:14 UTC/);
 assert.match(runningText({what: 'runner', step: 'source_check', part: 'gemini', state: 'running', try: 1}), /, part gemini: the page runner runs/);
 assert.match(runs, /“Links &lt;b&gt;” runs/);
 assert.match(held, /“Frontend” failed, since 26 Dec/);

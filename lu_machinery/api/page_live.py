@@ -15,6 +15,7 @@ import hashlib
 import itertools
 import json
 import logging
+import re
 import subprocess
 import tempfile
 import threading
@@ -206,11 +207,6 @@ class Live:
             queue = self._queue(sorted(looked)) if looked else {}
         except _GITHUB_FAULTS as fault:  # its own limit at GitHub: the versions and checks are good without it
             silent_queue = fault
-        deployments, silent_site = self._github.deployments, None
-        try:
-            deployments = self._deployments()
-        except _GITHUB_FAULTS as fault:
-            silent_site = fault
         gates = {}
         for number, pull in looked.items():
             checks, tries = self._checks(pull.head)
@@ -219,6 +215,12 @@ class Live:
             rows = {**(events[number][1] if number in events else {}), **tries}
             rows.update({(event["what"], event["at"], event["state"]): event for event in queue.get(number, {}).get("events") or ()})
             events[number] = (pull, rows)
+        # The last question: when it uses up the limit, the versions and their checks are already read.
+        deployments, silent_site = self._github.deployments, None
+        try:
+            deployments = self._deployments()
+        except _GITHUB_FAULTS as fault:
+            silent_site = fault
         with self._lock:
             state = self._github
             state.contents, state.gates, state.events, state.pulls = contents, gates, events, tuple(found)
@@ -239,7 +241,10 @@ class Live:
                 states = {status["state"]: status["created_at"] for status in self._get(f"deployments/{row['id']}/statuses?per_page=100")}
                 if not states.keys() & {"success", "failure", "error", "inactive"}:
                     continue  # it still runs
-                known[row["id"]] = Deployment(row["id"], row["sha"], states.get("success"))
+                at = states.get("success")
+                if not re.fullmatch("[0-9a-f]{40}", row["sha"]) or (at is not None and not page_life._parse_utc_ts(at)):
+                    raise ValueError("deployment")
+                known[row["id"]] = Deployment(row["id"], row["sha"], at)
             found.append(known[row["id"]])
         return tuple(found)
 
@@ -403,15 +408,17 @@ class Live:
         running, changes = _running(pages, work, runs), _changes(pages, work, runs, self._events(page, github))
         places = detail["page"].get("places") or {}
         repository, site = places.get("repository") or {}, places.get("public_site") or {}
-        if repository.get("state") == "merged_published" and repository.get("commit") and site.get("state") != "public" and (
+        if repository.get("state") == "merged_published" and repository.get("commit") and (
                 public := self._public_since(str(repository["commit"]), github)):
             # The publication is no look at the page: the step for that look keeps its own proof.
             if public[0]:
-                site.update(state="deployed", public=True, since=public[1])
+                site["since"] = public[1]
+                if site.get("state") != "public":  # else somebody looked at this version there, which says more
+                    site.update(state="deployed", public=True)
                 places["merged_not_public"] = False
                 changes += [{"what": "published", "at": public[1], "pr": None}] if public[1] else []
                 changes.sort(key=lambda row: page_life._parse_utc_ts(row["at"]) or now, reverse=True)
-            else:
+            elif site.get("state") != "public":
                 running.append({"what": "publication", "state": "deploy", "since": repository["commit_date"], "pr": repository["pr_number"]})
         said = {key: value for key, value in detail.items() if key not in ("collected_at", "age_s")}
         body = [said, work, running, changes]

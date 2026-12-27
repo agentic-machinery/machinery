@@ -388,10 +388,9 @@ function tags(page) {
     const open = openSteps(page).map(stepName);
     if (open.length) out.push(`Still open: ${open.join(", ")}`);
   }
-  if (placeState(page, "public_site") === "deployed") {
-    const since = day(page.places.public_site.since);
-    out.push(since ? `This version is public since ${since}` : "This version is public");
-  }
+  const since = day(object(object(page.places)?.public_site)?.since);
+  if (since) out.push(`This version is public since ${since}`);
+  else if (placeState(page, "public_site") === "deployed") out.push("This version is public");
   if (isWorking(page)) out.push("Work is going on now");
   if (page.plan_status === "unplanned_public") out.push("Not in the plan");
   if (page.plan_status === "planned_without_files") out.push("No files yet");
@@ -571,6 +570,7 @@ const PLACE_WORDS = {
   public_site: {
     public: "Yes", stale: "Yes, but not confirmed for the version in our files",
     deployed: "Yes, its publication succeeded. Nobody has recorded a look at the public page yet",
+    deployed_after_check: "Yes, its publication succeeded. The last recorded look was at an older version",
     not_confirmed: "Not known: nobody has recorded a look at the public page", not_public: "No",
   },
 };
@@ -580,8 +580,9 @@ function renderPlaces(page) {
   if (!places) return "<p>Not known: the records do not compare the plan, our files and the public site for this page.</p>";
   const row = (label, key, dateKey, dateWord) => {
     const place = object(places[key]);
-    const state = Object.hasOwn(PLACE_WORDS[key], place?.state ?? "") ? PLACE_WORDS[key][place.state] : "Not known";
     const when = day(place?.[dateKey]);
+    const name = place?.state === "deployed" && when ? "deployed_after_check" : place?.state ?? "";
+    const state = Object.hasOwn(PLACE_WORDS[key], name) ? PLACE_WORDS[key][name] : "Not known";
     return `<dt>${label}</dt><dd>${escapeHtml(state + (when ? ` (${dateWord} ${when})` : ""))}</dd>`;
   };
   return `<dl class="pl-facts">${row("In the plan", "plan")}${row("In our files", "repository", "commit_date", "last change")}`
