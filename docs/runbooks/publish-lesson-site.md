@@ -101,11 +101,14 @@ be used with this publisher.
 A code-only difference needs no page records. A changed record alone does not stop a publication, because readers see
 no record and the late record of a public page would close the whole site. `--pr` does check it.
 
-After the changed pages pass, the publisher also checks corrections to source and reading records on lives and
-history lessons that already have a publication receipt. This includes corrections deployed since the recorded
-commit. Only a fresh successful check of the page, including its reading and edition, can replace the receipt.
-An unavailable or failed correction leaves the previous receipt in place. Check its commit before promoting
-the edition. Verify the live site separately.
+After the changed pages pass, the publisher checks proof-only corrections to A1 lessons, lives and history lessons
+with a saved publication receipt. It compares each saved commit with main, even when the correction has already
+gone live. If local Git lacks the commit, the publisher uses GitHub's comparison. A truncated file list needs local Git.
+
+The required workflow steps name the inputs, including alternate sources and the source file for each A1 unit.
+A correction triggers a fresh check of the affected page. Only a successful check of the whole page, including its
+readings and edition, can replace the receipt. An unavailable or failed correction leaves the previous receipt in place.
+Check its commit before promoting the edition. Verify the live site separately.
 
 ## Comparing the two record checks
 
