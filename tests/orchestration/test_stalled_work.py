@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import subprocess
+import tracemalloc
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -30,10 +31,20 @@ REPOS = {
 BASE, LOCAL, REMOTE = "a" * 40, "b" * 40, "c" * 40
 
 
+class KeptRecord(dict):
+    """A loaded record that refuses a read of a field the scan dropped, where a plain dict would say absent."""
+
+    def get(self, key, default=None):
+        assert key in {*mod.RECORD_FIELDS, "auto_finalize", "review"}, f"the scan reads {key} but does not keep it"
+        return super().get(key, default)
+
+
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     tasks = tmp_path / "tasks"
     tasks.mkdir()
+    kept_fields = mod.kept_fields
+    monkeypatch.setattr(mod, "kept_fields", lambda record: KeptRecord(kept_fields(record)))
     target = mod.stale.FetchTarget("fixture", "https://github.com/example/public.git")
     facts = mod.stale.RepoFacts(SLUG, tmp_path, target, {"main": BASE}, {})
     prs, comments, calls, closed = [], {}, [], []
@@ -718,6 +729,22 @@ def test_empty_scan_sends_no_lane_request_or_cto_summary(host):
     (machinery / ".git").rmdir()
     assert mod.run(args, now=NOW)["errors"] == []
     assert mod.route(report, cycle=2, service=service) == []
+
+
+def test_a_scan_holds_a_small_part_of_each_record(host):
+    """Defect class (#3198): whole records held for a scan outgrow the service's memory limit and it only swaps."""
+    count, bulk = 200, 50_000
+    for number in range(count):
+        host.record(f"task-{number}", admission={"note": "x" * bulk}, review={"brief": "y" * bulk},
+                    auto_finalize={"commit_sha": LOCAL, "log": "z" * bulk})
+    tracemalloc.start()
+    try:
+        records, errors = mod.load_records(host.tasks, NOW)
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert len(records) == count and errors == []
+    assert held / count < 10_000
 
 
 def test_missing_checkout_is_an_error_only_for_a_repository_with_task_records(host):
