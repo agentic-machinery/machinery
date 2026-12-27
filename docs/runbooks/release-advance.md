@@ -65,6 +65,7 @@ directory that cannot be removed ends the window at once.
 `lu-release-cut/evidence/<invocation>/` in the configured machinery state root, or under
 `<work>/evidence/` with `--work`. The cut prints the directory and retains `cut.log`,
 `markers.log`, the product JUnit reports and the CI, GitHub proof and review receipts that exist.
+For post-release recovery it also keeps the exact PR body as `post-release-body.md`.
 It removes the remaining scratch after saving the evidence. A caller's pre-existing `home` in
 `--work` is kept. Recovery of an old preserved cut uses the same evidence selection. If export or
 removal fails, the cut reports the error and returns 1.

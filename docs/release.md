@@ -900,16 +900,15 @@ ends with the `--x-agent` trailer.
 
 `post-release` opens the post-release PR for the newest tag on `main`. It
 keeps a changelog section that already exists, which covers a release cut by
-hand. When resuming `post-release` after a cut whose adopt PR has not yet been
-installed on the host, run it with the failed cut's preserved clean-install
-interpreter (the command printed in the cleanup notice, which also carries
-`LU_PYTHON` for custom interpreters on unbound hosts; omit `LU_PYTHON` on a
-bound host unless it matches the bound machinery runtime interpreter) or from
-the machinery checkout so `pr-create` uses the released publisher:
+hand. After confirming adoption merged, resume `post-release` with a verified
+interpreter for the released version outside the cut's work directory, or from
+the machinery checkout at the released head. For a custom interpreter on an
+unbound host, set `LU_PYTHON` to the product interpreter. On a bound host,
+omit it unless it matches the bound machinery runtime interpreter.
 
 ```bash
 LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
-  "$WORK/accept/bin/python" -I -m lu_machinery.release_cut post-release \
+  "$RELEASE_PYTHON" -I -m lu_machinery.release_cut post-release \
   --x-agent claude/claude-opus-5-5
 
 PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIMARY" \
@@ -920,19 +919,20 @@ PYTHONPATH="$MACHINERY" LU_PRIMARY_REPO_ROOT="$MACHINERY" LU_PRODUCT_ROOT="$PRIM
 If `post-release` fails on `git push` (for example, because an earlier failed
 cut already pushed `release/start-<next>` before `pr-create` failed), it fails
 closed without reusing or force-updating the remote branch and preserves the PR
-body at `$WORK/post-release-body.md`:
+body as the recovery receipt `post-release-body.md` in the printed evidence
+directory. Verify the pushed commit on `release/start-<next>` and confirm no
+open PR exists before opening one manually.
 
-- From an installed venv (including a cut's `$WORK/accept/bin/python -I`), it
+- From an installed venv outside the cut's work directory, it
   prints the exact isolated `lu_machinery.publish pr-create` command to open
   the PR manually after verifying the already pushed commit and confirming no
   open PR exists.
-- From a source checkout, it omits a copy-paste command and prints the branch
+- From a source checkout or a disposable cut environment, it prints the branch
   name, preserved body path, and manual arguments (`--repo`, `--title`,
   `--body-file`, `--base main`, `--head`, and `--milestone` when configured).
   Verify the pushed commit on `release/start-<next>`, confirm no open PR exists,
   and run `lu_machinery.publish pr-create` with those arguments from an isolated
-  interpreter holding the verified released `lu-machinery` wheel: reuse the
-  prior cut's `$WORK/accept/bin/python -I` if present, or otherwise install the
+  interpreter holding the verified released `lu-machinery` wheel. If needed, install the
   verified released wheelhouse offline (`pip install --no-index --require-hashes`)
   into a fresh temporary venv and run `<temp-venv>/bin/python -I -m lu_machinery.publish pr-create`
   with `LU_PRIMARY_REPO_ROOT="$MACHINERY"` and `LU_PRODUCT_ROOT="$PRIMARY"` set.

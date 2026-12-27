@@ -2589,6 +2589,7 @@ class Cut:
     _consumer_lock: Path | None = field(default=None, init=False)
     _github_proof: release_proofs.GitHubProofResult | None = field(default=None, init=False)
     _wheel_path: Path | None = field(default=None, init=False)
+    failure_evidence: Path | None = field(default=None, init=False)
     _log_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
         default=None, init=False,
@@ -5189,6 +5190,8 @@ class Cut:
             pub_argv, pub_env = self.publisher_invocation(*argv)
         except CutError:
             return None
+        if self.failure_evidence is not None and Path(pub_argv[0]).is_relative_to(self.work):
+            return None  # The caller needs an independent, verified release interpreter after cleanup.
         if "PYTHONPATH" in pub_env or pub_argv[1:4] != ["-I", "-m", "lu_machinery.publish"]:
             return None
         prefix = self._recovery_env_prefix()
@@ -5229,6 +5232,12 @@ class Cut:
             default_remote = f"https://github.com/{self.machinery_repo}.git"
             custom_remote = bool(self.machinery_remote) and self.machinery_remote != default_remote
             remote_flag = " --machinery-remote <original-machinery-remote>" if custom_remote else ""
+            if self.failure_evidence is not None and self.publisher_python is not None:
+                return (
+                    f"{tag} is a full release; nothing withdrawn. After confirming adoption merged, "
+                    f"use the verified release interpreter outside scratch per docs/release.md to run "
+                    f"post-release{x_agent_flag}{no_alert_flag}{remote_flag}"
+                )
             resume = (
                 f"{env_prefix} {shlex.quote(str(self.publisher_python.absolute()))} -I -m lu_machinery.release_cut "
                 f"post-release{x_agent_flag}{no_alert_flag}{remote_flag}"
@@ -5524,6 +5533,9 @@ class Cut:
         try:
             self.run(["git", "-C", clone, "push", self.machinery_remote, f"HEAD:refs/heads/{branch}"], timeout=300)
         except (CutError, subprocess.SubprocessError, OSError) as exc:
+            if self.failure_evidence is not None:
+                body = self.failure_evidence / body.name
+                argv[argv.index("--body-file") + 1] = str(body)
             manual = self._manual_post_release_command(argv)
             if manual is not None:
                 self.say(
@@ -6587,7 +6599,11 @@ def _archive_failure(work: Path, destination: Path) -> None:
     """Keep only files the cut writes as evidence. Never descend into a checkout or follow a link."""
     task_scratch._verify_private_dir(work, what="release work")
     destination.mkdir(mode=0o700)
-    files = [work / name for name in ("cut.log", "markers.log", "product-affected.xml", "product-key-tests.xml")]
+    # A rejected or timed-out push may already have reached the remote. Its
+    # exact PR body is the recovery receipt for opening the missing PR.
+    files = [work / name for name in (
+        "cut.log", "markers.log", "product-affected.xml", "product-key-tests.xml", "post-release-body.md",
+    )]
     for folder in work.iterdir():
         if not stat.S_ISDIR(folder.lstat().st_mode):
             continue
@@ -6763,6 +6779,10 @@ def _finish_cut(
     keep_home: bool = False,
 ) -> int:
     work = cut.work
+    if scratch is not None:
+        cut.failure_evidence = scratch.namespace.parent / _CUT_TASK_ID / "evidence" / scratch.invocation_id
+    elif checkout is not None:
+        cut.failure_evidence = work / "evidence"
     # One alert key per attempt: a redelivery of this attempt's alert deduplicates, while a later attempt
     # failing at the same head and step still reports (cut097: idempotency_key_reused_with_different_payload).
     attempt = secrets.token_hex(6)
@@ -6821,9 +6841,7 @@ def _finish_cut(
                 cleanup = f"remote state unreadable ({error}); nothing withdrawn"
             cut.say(f"cleanup: {cleanup}")
             cause += f"; {cleanup}"
-        evidence = work / "evidence"
-        if scratch is not None:
-            evidence = scratch.namespace.parent / _CUT_TASK_ID / "evidence" / scratch.invocation_id
+        evidence = cut.failure_evidence or work
         try:
             cut.alert_cto(f"release-cut {status} ({'dry run' if cut.dry_run else 'cut'}) at {cause}\n"
                           f"{holders}main {cut.head or 'unknown'}; evidence directory {evidence} (cut.log).",

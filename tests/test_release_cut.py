@@ -3101,6 +3101,47 @@ def test_release_cut_leaves_an_older_release_as_latest(tmp_path, monkeypatch):
     assert len(published) == 1
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_failed_post_release_push_keeps_a_usable_recovery_body_after_cleanup(monkeypatch, tmp_path, capsys, explicit):
+    """Manual recovery must still find the exact PR body and never point at the removed publisher venv."""
+    _host(monkeypatch, tmp_path, Path(sys.executable))
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    remote, head = _seed_stray_machinery_repo(tmp_path)
+    monkeypatch.setattr(Cut, "release_duplicate_conflicts", lambda *a, **k: [])
+    run = Cut.run
+
+    def reject_push(cut, argv, **kwargs):
+        if argv[0] == "git" and "push" in argv:
+            raise CutError("push rejected")
+        return run(cut, argv, **kwargs)
+
+    def post_release(cut):
+        _git(tmp_path, "clone", "--quiet", str(remote), str(cut.work / "machinery"))
+        cut.machinery_remote = str(remote)
+        cut.version, cut.previous, cut.baseline, cut.head = "0.1.22", "0.1.21", "0.1.21", head
+        cut.publisher_python = cut.work / "accept/bin/python"
+        cut.publisher_python.parent.mkdir(parents=True)
+        cut.publisher_python.touch()
+        monkeypatch.setattr(cut, "remote_state", lambda: (True, "released", []))
+        cut.say(cut.clean_up("post-release PR"))
+        return cut.post_release("### Fixed\n\n- Fix\n")
+
+    monkeypatch.setattr(Cut, "run", reject_push)
+    monkeypatch.setattr(release_cut, "open_post_release", post_release)
+    argv = ["post-release", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]
+    if explicit:
+        argv.extend(["--work", str(tmp_path / "work")])
+    assert main(argv) == 1
+    output = capsys.readouterr().out
+    assert "post-release push failed" in output
+    args = shlex.split(next(line for line in output.splitlines() if "--body-file" in line))
+    body = Path(args[args.index("--body-file") + 1].rstrip(","))
+    assert body.parent.name == "evidence" or body.parent.parent.name == "evidence"
+    assert "Records the 0.1.22 section" in body.read_text()
+    assert "accept/bin/python" not in output
+    assert not list(task_scratch.task_scratch_namespace(tmp_path / "state").glob("*/scratch"))
+
+
 def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monkeypatch, capsys):
     """Defect class: release_cut invokes the consumer's stale host_python publisher instead of the release's own
     publisher, failing with OPSEC: invalid publisher arguments when the release passes a new flag (0.1.62 skew)."""
