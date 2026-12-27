@@ -40,6 +40,9 @@ class GitHub:
         self.runs: list[dict[str, Any]] = []
         self.places: dict[int, dict[str, Any]] = {}
         self.fault: Exception | None = None
+        self.deployments: list[dict[str, Any]] = []  # the newest first, each with its ``states``
+        self.asked: list[str] = []
+        self.last: str | None = None  # the question that uses up the limit
         self.ended = page_live._utc(datetime.now(UTC).timestamp() - 60)  # when a pull request was merged or closed
         self.main = self.git("rev-parse", "HEAD")
 
@@ -58,7 +61,10 @@ class GitHub:
     def __call__(self, endpoint: str) -> Any:
         if self.fault:
             raise self.fault
+        self.asked.append(endpoint)
         url = urlsplit(endpoint)
+        if url.path == self.last:
+            self.fault = RuntimeError("github_rate_limited")
         query = {key: value[0] for key, value in parse_qs(url.query).items()}
         parts = url.path.split("/")
         if url.path == "commits/main":
@@ -75,6 +81,10 @@ class GitHub:
         if parts[0] == "pulls":
             return {"merged_at": self.ended if int(parts[1]) in self.merged else None,
                     "closed_at": self.ended, "merge_commit_sha": self.merged.get(int(parts[1]))}
+        if url.path == "deployments":
+            return self.deployments
+        if parts[0] == "deployments":
+            return next(row["states"] for row in self.deployments if row["id"] == int(parts[1]))
         if parts[-1] == "check-runs":
             return {"check_runs": self.runs}
         if parts[0] == "contents":
@@ -492,6 +502,21 @@ def test_a_silent_merge_queue_does_not_hold_back_the_new_version(watch: Watch, m
     source = answer["live"]["sources"][-1]
     assert (source["state"], source["reason"]) == ("unreachable", "github_unavailable")
 
+    # Nor does the question about the publications, when it uses up the limit or its answer is malformed.
+    monkeypatch.setattr(watch.live, "_queue", lambda numbers: {})
+    ended = [{"state": "success", "created_at": page_live._utc(watch.now)}]
+    github.deployments, github.last = [{"id": 1, "sha": github.main, "states": ended}], "deployments"
+    github.propose(8, lambda: (github.repo / DRAFT).write_text("# Newer text\n"))
+    answer = watch.after_github()
+    assert [row["number"] for row in answer["work"]] == [7, 8]
+    assert _source(answer, "github")["state"] == "unreachable"
+    github.fault = github.last = None
+    for broken in ({"id": 1, "sha": {}, "states": ended}, {"id": 1, "sha": "--all", "states": ended},
+                   {"id": 1, "sha": github.main, "states": [{"state": "success", "created_at": {"a": 1}}]}):
+        github.deployments = [broken]
+        assert _source(watch.after_github(), "github")["state"] == "unreachable"
+    github.deployments = []
+
     # The last known place stays, with the age of the reading that saw it.
     since = page_live._utc(watch.now)
     row = {"mergeQueueEntry": {"position": 1, "enqueuedAt": since}, "timelineItems": {"nodes": [{"createdAt": since}]}}
@@ -536,6 +561,56 @@ def test_a_failed_try_stays_in_the_list_of_changes_with_its_cause(ctx: MonitorCo
     assert [(row["try"], row["state"], row["reason"]) for row in tries] == [
         (2, "stopped", "No fresh proof after two tries at draft"), (1, "stopped", "Task timeout")]
     assert "run-1" not in json.dumps(answer) and "run-2" not in json.dumps(answer)  # the tasks of a page can be private
+
+
+def test_the_page_says_since_when_the_public_site_has_this_version(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the page doubts that a published version is public, or calls one public before its publication."""
+    github, entry = watch.github, watch.github.repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    times = [page_live._utc(watch.now - 60 * n) for n in range(4)]
+
+    def deployment(number: int, sha: str, *states: tuple[str, str]) -> dict[str, Any]:
+        return {"id": number, "sha": sha, "states": [{"state": state, "created_at": at} for state, at in states]}
+
+    def site(answer: dict[str, Any]) -> tuple[Any, ...]:
+        found = answer["page"]["places"]["public_site"]
+        return found["state"], found["public"], found.get("since")
+
+    before = github.main
+    (github.repo / "plans/teacher-reads/before-check.json").unlink()  # the old list says "public" without a date
+    _write_json(entry, {**json.loads(entry.read_text()), "published": True, "edition": 2})
+    # The list of public pages counts from its first commit. The version is as old, whatever the clock does between them.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", github.git("show", "-s", "--format=%aI", before))
+    github.main = _git_commit_all(github.repo, "Publish the life")
+    watch.look()
+    old = deployment(1, before, ("queued", times[3]), ("success", times[2]), ("inactive", times[1]))
+    # Nobody read a publication, or the last one is of a commit that is not here: nothing is claimed.
+    for rows in ([], [deployment(9, "f" * 40, ("success", times[0]))]):
+        github.deployments = rows
+        answer = watch.after_github()
+        assert (site(answer)[:2], answer["running"]) == (("not_confirmed", False), [])
+    # The site has only the version before. The new publication runs, and one that failed counts for nothing.
+    github.deployments = [deployment(3, github.main, ("in_progress", times[1])), deployment(2, github.main, ("failure", times[1])), old]
+    answer = watch.after_github()
+    assert site(answer)[:2] == ("not_confirmed", False)
+    assert [(row["what"], row["state"]) for row in answer["running"]] == [("publication", "deploy")]
+    steps_done = answer["page"]["done_count"]
+    github.asked.clear()
+    github.deployments[0]["states"].append({"state": "success", "created_at": times[0]})
+    answer = watch.after_github()
+    assert site(answer) == ("deployed", True, times[0])
+    assert answer["running"] == [] and not answer["page"]["places"]["merged_not_public"]
+    assert {"what": "published", "at": times[0], "pr": None} in answer["changes"]
+    assert answer["page"]["done_count"] == steps_done  # the publication proves no step
+    assert [path for path in github.asked if "statuses" in path] == ["deployments/3/statuses?per_page=100"]  # an ended one is settled
+    # Somebody recorded it as public: that word stays, and so does the time.
+    _write_json(github.repo / "plans/teacher-reads/before-check.json", {"bio/oleksa-dovbush": "b" * 64})
+    github.main = _git_commit_all(github.repo, "Record the public page")
+    answer = watch.after_github()
+    assert site(answer) == ("public", True, times[0])
+    assert {"what": "published", "at": times[0], "pr": None} in answer["changes"]
+    # Every known publication has it: public, and nobody knows since when.
+    github.deployments = github.deployments[:1]
+    assert site(watch.after_github()) == ("public", True, None)
 
 
 def test_the_page_runner_is_named_while_it_waits(ctx: MonitorContext, watch: Watch) -> None:
