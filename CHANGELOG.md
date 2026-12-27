@@ -9,6 +9,29 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.166"></a>
+## [0.1.166] - 2026-12-27
+
+### Changed
+
+- Distinguish validated driver briefs from advisory tasks ([#3836](https://github.com/agentic-machinery/machinery/pull/3836))
+- Reconnect operational guides to their sources after the split ([#3839](https://github.com/agentic-machinery/machinery/pull/3839))
+- Restore issue, storage, history and workflow references ([#3838](https://github.com/agentic-machinery/machinery/pull/3838))
+- INSTRUCTION DIET inventory and replay limits ([#3835](https://github.com/agentic-machinery/machinery/pull/3835))
+- Read waiting starts once per Monitor listing ([#3846](https://github.com/agentic-machinery/machinery/pull/3846))
+
+### Fixed
+
+- Distinguish file types and explicit roots from name hints ([#3840](https://github.com/agentic-machinery/machinery/pull/3840))
+- Count only project members' comments in two ticket readers ([#3843](https://github.com/agentic-machinery/machinery/pull/3843))
+- Prevent advisory review refusals and stale release holds ([#3844](https://github.com/agentic-machinery/machinery/pull/3844))
+- Detect full task-store scans and repeated catalog lookups ([#3845](https://github.com/agentic-machinery/machinery/pull/3845))
+- Check evidence fields, not the wording of a review (#3800) ([#3834](https://github.com/agentic-machinery/machinery/pull/3834))
+- Guard queued starts and isolate slow tool reads ([#3847](https://github.com/agentic-machinery/machinery/pull/3847))
+- Give new work to the account that would let allowance expire ([#3848](https://github.com/agentic-machinery/machinery/pull/3848))
+- Catch spent timeout budgets and replay timing failures ([#3849](https://github.com/agentic-machinery/machinery/pull/3849))
+- Accept A1 receipts with sentences left in print ([#3851](https://github.com/agentic-machinery/machinery/pull/3851))
+
 <a id="v0.1.165"></a>
 ## [0.1.165] - 2026-12-27
 
@@ -4113,7 +4136,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.165...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.166...HEAD
+[0.1.166]: https://github.com/agentic-machinery/machinery/compare/v0.1.165...v0.1.166
 [0.1.165]: https://github.com/agentic-machinery/machinery/compare/v0.1.164...v0.1.165
 [0.1.164]: https://github.com/agentic-machinery/machinery/compare/v0.1.163...v0.1.164
 [0.1.163]: https://github.com/agentic-machinery/machinery/compare/v0.1.162...v0.1.163
