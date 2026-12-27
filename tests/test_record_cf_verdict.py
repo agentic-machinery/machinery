@@ -7690,11 +7690,31 @@ def test_misplaced_excerpt_cannot_bypass_the_evidence_fields():
     for pairs in ("!!pairs [evidence: page 274]", "!!omap [note: {evidence: page 274}]"):
         with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
             validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```yaml\nnotes: {pairs}\n```")
-    for honest in ({"quote": "вода", "quotes": ["вода"]}, {"quote": None, "quotes": None}, {"quote": True, "quotes": [False, 7]}):
-        _, checked = validate_ukrainian_reply_claims(
-            "VERDICT: APPROVE\n```json\n" + json.dumps({"items": [honest]}) + "\n```"
-        )
-        assert checked.claims_unsupported == 0
+    # An impossible date once made an untagged YAML reply unreadable, which skipped every check.
+    with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+        validate_ukrainian_reply_claims("date: 2026-99-99\nsummary: {evidence: page 274}")
+
+
+def test_item_quote_needs_the_frozen_item_judge():
+    """An approval publishes an item quote that no judge compares with the item: a mixed list, or no judgment block."""
+    from lu_machinery.review.review_contract import ContractError, validate_ukrainian_reply_claims
+
+    def check(tag, row):
+        body = json.dumps({"items": [row]}, ensure_ascii=False)
+        return validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```{tag}\n{body}\n```")[1]
+
+    judged = "ukrainian-item-judgments"
+    for tag, row in (
+        ("json", {"quote": "вода"}), ("json", {"quotes": ["вода"]}), ("yaml", {"quote": "вода"}),
+        ("json", {"quotes": ["вода", 7]}), (judged, {"quotes": ["вода", 7]}), (judged, {"quote": True}),
+    ):
+        with pytest.raises(ContractError, match="CLAIM_PAYLOAD_MALFORMED"):
+            check(tag, row)
+    for tag, row in (
+        (judged, {"quote": "вода", "quotes": ["вода"]}), (judged, {"quote": None, "quotes": None}),
+        ("json", {"quote": None, "quotes": []}), ("json", {"quote": ""}),
+    ):
+        assert check(tag, row).claims_unsupported == 0
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher")
@@ -7719,12 +7739,15 @@ def test_receipt_metadata_cannot_hide_an_unchecked_excerpt(field):
                 "VERDICT: APPROVE\n```json\n" + json.dumps(payload) + "\n```", tool_events=events,
             )
             assert checked.claims_unsupported == unsupported, payload
-    # YAML reads a bare yes as a boolean.
-    _, checked = validate_ukrainian_reply_claims(
-        f"VERDICT: APPROVE\n```yaml\nevidence: {{receipt_id: '1', quote: 'Contents, page 17', {field}: yes}}\n```",
-        tool_events=events,
-    )
-    assert (checked.claims_total, checked.claims_unsupported) == (1, 0)
+    # YAML would read a bare yes as a boolean and a bare date as a date, which no record can store as JSON.
+    for quote, unsupported in (("Contents, page 17", 0), ("Contents, page 274", 1)):
+        for plain in ("yes", "2026-12-27"):
+            _, checked = validate_ukrainian_reply_claims(
+                f"VERDICT: APPROVE\n```yaml\nevidence: {{receipt_id: '1', quote: '{quote}', {field}: {plain}}}\n```",
+                tool_events=events,
+            )
+            assert (checked.claims_total, checked.claims_unsupported) == (1, unsupported)
+            assert not unsupported or plain in json.dumps(checked.dropped_claims)
 
 
 @pytest.mark.parametrize("fence", ["", "```", "~~~~json", "  ```JSON", "````json"])

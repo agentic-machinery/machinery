@@ -127,6 +127,7 @@ repository-relative citations, or the reason the review is blocked, in the `summ
 Put literal captured Sources excerpts, separated by semicolons, in the `sources` string.
 Use `none` for that string when the reply makes no source claim. Keep source excerpts in
 `sources` and retain their punctuation. The summary is prose and contributes no source evidence.
+Leave out the item fields `quote` and `quotes`: without a frozen packet nothing can check them.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.

@@ -2552,10 +2552,6 @@ def captured_sources_events(
     return tuple(captured)
 
 
-# Only a container can hide an excerpt; a plain value of another type (YAML reads ``yes`` as true) cannot.
-_CONTAINERS = (dict, list, tuple, set)
-
-
 def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
     """Never let an unhandled container present an excerpt that no receipt or frozen item will check."""
     reserved = {"claim", "sources", "quote", "quotes", "evidence", "expected", "broadened_searches",
@@ -2573,8 +2569,6 @@ def _check_evidence_fields(row: Mapping[str, Any], allowed: set[str]) -> None:
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
-        elif isinstance(value, tuple):  # YAML !!omap and !!pairs carry field names as plain values
-            raise ContractError("CLAIM_PAYLOAD_MALFORMED: ordered pairs are not review fields")
 
 
 def validate_ukrainian_reply_claims(
@@ -2605,7 +2599,8 @@ def validate_ukrainian_reply_claims(
     tag, body, span = tagged[0] if tagged else (None, reply, None)
     json_body = tag in {"ukrainian-item-judgments", "json"} or (not tag and body.lstrip().startswith("{"))
     try:
-        payload = load_findings_json(body) if json_body else yaml.safe_load(body)
+        # Plain text only: no dates or booleans from bare words, and ordered pairs stay ordinary mappings.
+        payload = load_findings_json(body) if json_body else yaml.load(body, Loader=yaml.BaseLoader)
     except Exception as exc:
         # Legacy unstructured replies have a verdict line followed by ordinary Markdown.
         if tag or json_body:
@@ -2626,11 +2621,11 @@ def validate_ukrainian_reply_claims(
     for row in rows:
         if isinstance(row, dict):
             _check_evidence_fields(row, {"claim", "sources", "evidence", "quote", "quotes"})
-            quotes = row.get("quotes")
-            if any(isinstance(part, _CONTAINERS) for part in (
-                row.get("quote"), *(quotes if isinstance(quotes, list) else [quotes]),
-            )):
+            spans = _quote_spans({key: row[key] for key in _QUOTE_KEYS & set(row) if row[key] is not None})
+            if spans is None:
                 raise ContractError("CLAIM_PAYLOAD_MALFORMED: quote must be text and quotes a list of text")
+            if any(spans) and not reply_has_item_judgments(reply):
+                raise ContractError("CLAIM_PAYLOAD_MALFORMED: an item quote needs the item judgments of a frozen packet")
     for finding in findings:
         _check_evidence_fields(finding, {"claim", "sources", "evidence", "expected", "source_conflict", "unsupported_by_source"})
         for key, allowed in (("source_conflict", {"a", "b"}), ("unsupported_by_source", {"searches"})):
@@ -2861,7 +2856,7 @@ def validate_item_claims(
         receipt = claim.get("receipt") or claim.get("receipt_id")
         quote = claim.get("quote")
         metadata = {"category", "outcome"}
-        if any(isinstance(claim.get(key), _CONTAINERS) for key in metadata):
+        if any(isinstance(claim.get(key), (dict, list)) for key in metadata):
             return False, "malformed_claim"
         claim_keys = set(claim) - metadata
 
