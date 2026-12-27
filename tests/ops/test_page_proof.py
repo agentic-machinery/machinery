@@ -205,6 +205,120 @@ def test_invented_steps_cannot_be_proved_by_consistent_page_history(site, capsys
     assert f"{PAGE}  {step}  missing" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("case", [
+    "two", "repeated task", "unlabelled", "unindexed", "missing", "changed", "duplicate", "broken", "prose", "private prose",
+    "unlabelled private prose", "unlabelled private blank", "unlabelled missing", "stale prompt", "stale result",
+])
+def test_teacher_reply_must_account_for_every_json_line(site, publish, capsys, case):
+    """A complete reply can be refused, or a missing, altered, repeated or unreadable answer can disappear."""
+    root, record, _ = site
+    first, last = record["response"].splitlines()
+    extra = json.dumps(dict(json.loads(first), must=[], part="second"))
+    reply = f"{first}\n{extra}\n"
+    if case.endswith("prose"):
+        reply = f"{first}\nI checked the second part too.\n"
+    elif case == "broken":
+        reply = f'{first}\n  {{"part":\n'
+    elif case == "duplicate":
+        reply = f"{first}\n{first}\n"
+    elif case not in {"missing", "unlabelled missing"}:
+        recorded = extra.replace("second", "secoNd") if case == "changed" else extra
+        record.update(response=f"{first}\n{recorded}\n{last}")
+        if case == "repeated task":
+            record["task"].insert(0, "first")
+        if case == "unlabelled private blank" or case.startswith("stale"):
+            reply = f"{first}\n\n{extra}\n"
+    if case.startswith(("unlabelled", "stale")) or case == "unindexed":
+        del record["task"]
+        (root / "page-history" / f"{PAGE}.json").unlink()
+    record["response_sha256"] = sha(record["response"])
+    write(root / RECORD, record)
+    task = root / "tasks/first"
+    task.with_suffix(".result").write_text(reply)
+    run = json.loads(task.with_suffix(".json").read_text())
+    run.update(result_sha256=sha(reply), ticket_source_private="private" in case)
+    write(task.with_suffix(".json"), run)
+    if case.startswith("stale"):
+        stale = dict(run, task_id="earlier", run_nonce="older", result_sha256=sha("earlier"))
+        write(root / "tasks/earlier.json", stale)
+        if case == "stale result":
+            (root / "tasks/earlier.prompt").write_bytes(task.with_suffix(".prompt").read_bytes())
+        page_history.record_settled(stale, root)
+    if case.startswith(("unlabelled", "stale")):
+        page_history.record_settled(run, root)
+        page_history.record_settled(json.loads((root / "tasks/last.json").read_text()), root)
+
+    code = proof.main(["--page", PAGE])
+    output = capsys.readouterr().out
+    if case in {"missing", "changed", "duplicate", "broken", "unlabelled missing"}:
+        assert code == 1 and "teacher_read  missing" in output
+        assert "line 2" in output
+        if case != "broken":
+            assert sha(first if case == "duplicate" else extra) in output
+    else:
+        assert code == 0, output
+        assert output.count("teacher_read  proved") == output.count("teacher_reread  proved") == 1
+        if case == "prose":
+            assert "additional text: I checked the second part too." in output
+        if "private" in case:
+            assert "I checked" not in output
+        texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+        assert publish(texts, [PATH]) is None
+        history = page_history.read(root, PAGE)
+        first_proof = next(row["publication_proof"] for row in history["tasks"] if row["task_id"] == "first")
+        assert first_proof["step"] == "teacher_read"
+        if case == "prose":
+            assert first_proof["additional text"] == "I checked the second part too."
+        if "private" in case:
+            assert "I checked" not in repr(history)
+
+
+@pytest.mark.parametrize("fault", ["prompt", "result", "changed", "broken"])
+def test_unrelated_page_runs_cannot_mask_first_answer_failure(site, publish, capsys, fault):
+    """Earlier sound or verdict replies can erase a line-one fault or turn unavailable evidence into a refusal."""
+    root, record, _ = site
+    del record["task"]
+    write(root / RECORD, record)
+    task = root / "tasks/first"
+    if fault in {"prompt", "result"}:
+        task.with_suffix(f".{fault}").unlink()
+    else:
+        reply = '{"must":' if fault == "broken" else record["response"].splitlines()[0].replace("wrong", "wronG")
+        task.with_suffix(".result").write_text(reply)
+        run = json.loads(task.with_suffix(".json").read_text())
+        run["result_sha256"] = sha(reply)
+        write(task.with_suffix(".json"), run)
+        page_history.record_settled(run, root)
+
+    code = proof.main(["--page", PAGE])
+    output = capsys.readouterr().out
+    if fault in {"prompt", "result"}:
+        assert code == 2 and "teacher_read  unknown" in output
+        texts = {path: (root / path).read_text() for path in (RECORD, SOUND, "plans/workflow/a1.json")}
+        assert publish(texts, [PATH])
+        steps = page_history.read(root, PAGE)["publication"]["steps"]
+        assert steps["teacher_read"] == "unknown" and steps.get("teacher_repairs") != "missing"
+    else:
+        assert code == 1 and "teacher_read  missing" in output and "reply line 1" in output
+        assert ("unreadable JSON" if fault == "broken" else sha(reply)) in output
+
+
+def test_two_answers_from_one_run_cannot_supply_a_reread(site):
+    """Counting answers instead of runs lets the first reading prove its own reread."""
+    root, record, _ = site
+    last = record["response"].splitlines()[-1]
+    reply = f"{last}\n{last}"
+    task = root / "tasks/last"
+    task.with_suffix(".result").write_text(reply)
+    run = json.loads(task.with_suffix(".json").read_text())
+    write(task.with_suffix(".json"), dict(run, result_sha256=sha(reply)))
+    del record["before_fingerprint"]
+    record.update(task=["last", "last"], response=reply, response_sha256=sha(reply), must=[], must_count=0)
+    rows = list(proof.readings(PAGE, record, proof.Runs(root, PAGE), {"teacher_reread": {}}))
+    assert [row.step for row in rows if row.run] == ["teacher_read"]
+    assert any(row.step == "teacher_reread" and row.code for row in rows)
+
+
 @pytest.mark.parametrize("named", [True, False])
 def test_archived_prompt_stays_in_hot_store_and_lookup_does_not_modify_history(site, capsys, named):
     root, record, _ = site
