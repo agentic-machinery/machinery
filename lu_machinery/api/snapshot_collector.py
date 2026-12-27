@@ -82,11 +82,13 @@ from lu_machinery.api.snapshot_store import (
     SNAPSHOT_SCHEMA_VERSION,
     SNAPSHOT_SPECS,
     SNAPSHOT_SPECS_BY_KEY,
+    PageBatch,
     SnapshotSpec,
     SnapshotStoreReader,
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
     VisibilityProof,
+    collect_page_batch,
     load_pushed_reports,
     parse_observed_at_epoch,
     registry_public_pairs,
@@ -1221,13 +1223,22 @@ class SnapshotCollector:
                 )
                 self._in_flight.discard(spec.key)
                 return False
+            page_batch = None
             if rendered is not None:
                 status_code, headers, body = rendered
             else:
                 with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
-                    task = asyncio.create_task(self._execute_spec(spec))
+                    if spec.key == "state:pages:v1" and self._job_runner is None:
+                        task: asyncio.Task[Any] = asyncio.create_task(asyncio.to_thread(collect_page_batch, self.ctx))
+                    else:
+                        task = asyncio.create_task(self._execute_spec(spec))
                 try:
-                    status_code, headers, body = await asyncio.wait_for(asyncio.shield(task), timeout=spec.timeout_s)
+                    result = await asyncio.wait_for(asyncio.shield(task), timeout=spec.timeout_s)
+                    if isinstance(result, PageBatch):
+                        page_batch = result
+                        status_code, headers, body = 200, {"content-type": "application/json", "cache-control": "no-store"}, result.index
+                    else:
+                        status_code, headers, body = result
                 except TimeoutError:
                     duration_ms = (time.perf_counter() - started_mono) * 1000.0
                     logger.warning("snapshot collector job timed out: key=%s timeout_s=%.1f", spec.key, spec.timeout_s)
@@ -1308,6 +1319,7 @@ class SnapshotCollector:
                 schema_version=SNAPSHOT_SCHEMA_VERSION,
                 visibility_digest=proof.digest if proof else None,
                 visibility_observed_at=proof.observed_at if proof else None,
+                page_batch=page_batch,
             )
             self._last_write_error = None
             self._record_status_safe(

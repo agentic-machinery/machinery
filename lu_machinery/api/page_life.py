@@ -5169,7 +5169,7 @@ def project_list_response(
 ) -> dict[str, Any]:
     """Project the stored snapshot for ``GET /api/state/pages/v1`` (no prompt bodies)."""
     availability = str(snapshot.get("availability") or "unavailable")
-    pages_map = snapshot.get("pages")
+    pages_map = snapshot.get("pages", snapshot.get("page_index"))
     all_pages = list(pages_map.values()) if isinstance(pages_map, Mapping) else []
 
     filtered: list[dict[str, Any]] = []
@@ -5283,10 +5283,37 @@ def project_list_response(
     }
 
 
+def _dashboard_state(page: Mapping[str, Any]) -> dict[str, Any]:
+    """The same row fields for the filter index and the HTTP overview."""
+    places = page.get("places") or {}
+    site = places.get("public_site") or {}
+    action = _display_action(page.get("next_action")) or {}
+    return {
+        "kind_title": page.get("kind_title"),
+        "plan_status": page.get("plan_status"),
+        "places": {
+            "public_site": {"public": site.get("public"), "state": site.get("state")},
+            "merged_not_public": places.get("merged_not_public"),
+        },
+        "attention_steps": page.get("attention_steps"),
+        "older_plan_steps": page.get("older_plan_steps"),
+        "accepted_exception_steps": page.get("accepted_exception_steps"),
+        "next_action": {key: action.get(key) for key in (
+            "step_id", "needs_decision", "decision_reason", "starts_by_itself", "in_progress",
+        )} if action else None,
+        "steps": [
+            {"id": step.get("id"), "title": step.get("title"), "status": step.get("status"),
+             **({key: step.get(key) for key in ("reason", "explanation", "difference", "when")}
+                if step.get("id") == action.get("step_id") else {})}
+            for step in page.get("steps") or []
+        ],
+    }
+
+
 def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[str, Any]:
     """Share equal row states across pages, leaving each searchable identity inline.
 
-    Both HTTP paths read the same full snapshot (including older v1 files).
+    Filtered reads can use the index or older full v1 files.
     The seat view still calls project_list_response for its task and gap fields.
     """
     result = project_list_response(snapshot, **filters)
@@ -5294,29 +5321,7 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
     indexes: dict[str, int] = {}
     pages = []
     for page in result["pages"]:
-        places = page["places"] or {}
-        site = places.get("public_site") or {}
-        action = page["next_action"] or {}
-        state = {
-            "kind_title": page["kind_title"],
-            "plan_status": page["plan_status"],
-            "places": {
-                "public_site": {"public": site.get("public"), "state": site.get("state")},
-                "merged_not_public": places.get("merged_not_public"),
-            },
-            "attention_steps": page["attention_steps"],
-            "older_plan_steps": page["older_plan_steps"],
-            "accepted_exception_steps": page["accepted_exception_steps"],
-            "next_action": {key: action.get(key) for key in (
-                "step_id", "needs_decision", "decision_reason", "starts_by_itself", "in_progress",
-            )} if action else None,
-            "steps": [
-                {"id": step["id"], "title": step["title"], "status": step["status"],
-                 **({key: step[key] for key in ("reason", "explanation", "difference", "when")}
-                    if step["id"] == action.get("step_id") else {})}
-                for step in page["steps"]
-            ],
-        }
+        state = _dashboard_state(page)
         index = indexes.setdefault(json.dumps(state, ensure_ascii=False), len(states))
         if index == len(states):
             states.append(state)
@@ -5335,10 +5340,23 @@ def project_dashboard_list(snapshot: Mapping[str, Any], **filters: Any) -> dict[
     return result
 
 
-def packed_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    """The collected form: a task, message, prompt or input list that many steps and pages repeat is written once.
+def page_filter_index(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the inputs to dashboard filters, counts and the seat summary in the parent row."""
+    index = {}
+    for key, page in snapshot["pages"].items():
+        index[key] = {
+            **_dashboard_state(page),
+            **{name: page.get(name) for name in (
+                "kind", "slug", "title", "url", "published", "published_at", "versions", "release",
+                "missing_count", "invalid_count", "missing_steps", "invalid_steps", "older_plan_invalid_steps",
+                "next_action", "waiting_for",
+            )},
+        }
+    return {**{k: v for k, v in snapshot.items() if k not in {"pages", "prompts", "shared"}}, "page_index": index}
 
-    The response sanitizer refuses a body over its limit, and the collector then keeps the old list.
+
+def packed_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Legacy snapshot export shares repeated values. Scheduled collections store each page separately.
     ``project_detail_response`` puts the values back; the list and the page requests read none of them.
     """
     shared: list[Any] = []
@@ -5399,6 +5417,7 @@ def project_detail_response(
     stale: bool = False,
     stale_after_s: float = DEFAULT_STALE_AFTER_S,
     include_prompts: bool = True,
+    prompt_checks: dict[str, bool] | None = None,
 ) -> dict[str, Any] | None:
     """Project one page's full workflow detail for ``GET /api/state/page/v1/{kind}/{slug}``."""
     pages_map = snapshot.get("pages")
@@ -5412,12 +5431,16 @@ def project_detail_response(
     raw_prompts = snapshot.get("prompts")
     prompt_store: Mapping[str, Any] = raw_prompts if isinstance(raw_prompts, Mapping) else {}
 
+    checked = {} if prompt_checks is None else prompt_checks
+
     def _hydrate_task(task: Mapping[str, Any]) -> dict[str, Any]:
         copy = dict(task)
         psha = copy.get("prompt_sha256")
         if include_prompts and copy.get("prompt_readable") and isinstance(psha, str) and psha in prompt_store:
             text = prompt_store[psha]
-            copy["prompt_text"] = None if opsec_scan.scan_text(text) else text
+            if text not in checked:
+                checked[text] = bool(opsec_scan.scan_text(text))
+            copy["prompt_text"] = None if checked[text] else text
         else:
             copy["prompt_text"] = None
         return copy
