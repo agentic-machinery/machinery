@@ -32,7 +32,6 @@ from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.fleet_comms.paths import default_plane_root
-from lu_machinery.ops import page_proof
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
 SCHEMA = "page-life-live.v1"
@@ -299,12 +298,16 @@ class Live:
 
     def _needed(self, pull: Pull, page: str) -> list[str]:
         """The edition digest includes the page's own pictures and audio, even without a separate media step."""
+        from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: only previews need the public repo
+
         exact, _ = self._page_paths(page)
         return sorted(path for path in {*self._paths(pull, page), *(p for p in pull.files if p.startswith(_SHARED))}
                       if path in exact or page_proof.edition_path(path) or not path.lower().endswith(_MEDIA))
 
     def _load(self, pull: Pull, page: str, contents: dict[tuple[str, str], tuple[bytes | None, dict[str, Any]]]) -> None:
         """Add the files of one head with the commit that last changed each. A head never changes."""
+        from lu_machinery.ops import page_proof  # noqa: PLC0415  # lazy-ok: analytics workers have no public repository
+
         paths = [path for path in self._needed(pull, page) if (pull.head, path) not in contents]
 
         def read(path: str) -> tuple[bytes | None, dict[str, Any]]:
