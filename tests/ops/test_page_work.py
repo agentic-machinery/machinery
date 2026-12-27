@@ -45,7 +45,8 @@ class Site:
         self.without = set()  # Heads on which the commit of the records is missing.
         self.clock = datetime.now(UTC) - timedelta(hours=1)
         self.checks = [{"id": 1, "status": "completed", "conclusion": "success"}]
-        self.rows, self.questions = [], []
+        self.rows, self.questions, self.recorded, self.label, self.settled = [], [], "recorded", None, []
+        monkeypatch.setattr(work.Work, "settle", lambda _, name, _nonce: self.settled.append(self.part(name)))
         monkeypatch.setattr(proof, "target", lambda _get, _head, pages, _pr: self.rows or [proof.Step(p, proof.HIDDEN, 0, "") for p in pages])
         monkeypatch.setattr(work, "run_command", self.command)
         self.diff = {"status": "ahead", "files": [{"filename": "site/src/data/bio/entries/example/entry.json"}]}
@@ -144,7 +145,7 @@ class Site:
         self.args[task_id] = args
         prompt = Path(args[args.index("--brief") + 1]).read_bytes()
         (self.tasks / f"{task_id}.prompt").write_bytes(prompt)
-        about = {"page": args[args.index("--page") + 1]} if "--page" in args else {"pr": int(args[args.index("--pr") + 1])}
+        about = {"page": args[args.index("--page") + 1]} if "--page" in args else {"pr": int(args[args.index("--pr") + 1]), "page": self.label}
         self.write(task_id, status="running", **about, repo="public", pid=os.getpid(),
                    model=MODELS[args[args.index("--family") + 1]], prompt_sha256=hashlib.sha256(prompt).hexdigest(),
                    started_at=self.clock.isoformat(), run_nonce=hashlib.md5(task_id.encode(), usedforsecurity=False).hexdigest())
@@ -174,6 +175,7 @@ class Site:
                 given = self.verdict(prompt)
             if reply is None and self.part(task_id).startswith("review"):
                 given = 'VERDICT: APPROVE\n```json\n{"summary": "True", "sources": "none"}\n```\n'
+                self.write(task_id, verdict_record={"state": self.recorded})
             if self.part(task_id).startswith("records") and status == "done":
                 place = self.args[task_id][self.args[task_id].index("--path") + 1]
                 self.committed[place] = self.blob(self.tasks / f"{task_id}.inputs/teacher.json")
@@ -808,6 +810,7 @@ def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
     """Defect class: an approval of a pull request whose other page still changes, or one approval for each page."""
     site.push(files=("entry.json", "site/src/data/bio/entries/other/entry.json"))
     site.list("bio/example", "bio/other")
+    site.label = "bio/other"  # The dispatcher takes the label of a review from the last commit of the branch.
     for _ in range(4):
         site.run()
         site.finish(*[site.part(t) for t in site.starts if f"-{hashlib.sha256(PAGE.encode()).hexdigest()[:4]}-" in t])
@@ -816,6 +819,52 @@ def test_pull_request_with_two_pages_is_approved_once_when_both_are_ready(site):
     site.complete()
     assert reviews(site) == ["review-gpt-1"] and site.entry()["state"] == "done"
     assert site.entry("life/other")["reason"] == "Ready. The last steps of the pull request stand at bio/example"
+
+
+def test_approval_whose_process_died_is_settled_and_frees_the_page(site):
+    """Defect class: a review without a page label that keeps one of the two places for ever."""
+    site.push(whole=["gpt", "claude"], open=[])
+    while not reviews(site):
+        site.run()
+        site.finish(*[p for p in map(site.part, site.starts) if not p.startswith("review")] or ["none"])
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    site.write(site.starts[-1], pid=gone.pid)
+    site.run()
+    assert site.settled == ["review-gpt-1"] and site.entry()["attempts"][-1]["nonce"]
+
+
+@pytest.mark.parametrize("state", ["refused", "pending", None])
+def test_approval_that_is_not_on_github_is_no_approval(site, state):
+    """Defect class: a page called finished whose pull request the merge queue never takes."""
+    site.recorded = state
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    if state == "pending":  # The dispatcher tries again, and after two hours nobody does.
+        assert site.entry()["state"] == "running" and not site.questions
+        site.clock -= timedelta(hours=3)
+        site.write(site.starts[-1], finished_at=site.clock.isoformat())
+        site.run()
+    assert reviews(site) == ["review-gpt-1"] and site.entry()["state"] == "stopped"
+    assert "its approval is not on GitHub" in site.entry()["reason"] and len(site.questions) == 1
+
+
+def test_the_same_question_about_a_newer_commit_is_asked_again(site):
+    """Defect class: a page that stops in silence because an older commit stopped with the same words."""
+    site.rows = [proof.Step(PUBLIC, "teacher_read", 0, "run")]
+    for head in "12":
+        site.push(head=head, whole=["gpt", "claude"], open=[])
+        site.complete()
+        site.run()
+    assert len(site.questions) == 2 and site.questions[0] == site.questions[1]
+
+
+def test_branch_without_an_author_asks_and_the_other_pages_go_on(site):
+    """Defect class: one pull request without names that breaks the run off for all pages."""
+    site.push(agents=[], by=["codex/one"], whole=["gpt", "claude"], open=[])
+    site.write("one", status="done", run_nonce="n", model=MODELS["gpt"])
+    site.complete()
+    assert not reviews(site) and "No commit of the branch names its author" in site.entry()["reason"]
 
 
 def test_question_that_could_not_be_sent_is_sent_by_the_next_run(site, monkeypatch):

@@ -30,6 +30,7 @@ from lu_machinery.api.monitor_context import MonitorContext, production_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import project_interpreter
+from lu_machinery.dispatcher import verdict_record
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
 from lu_machinery.ops import page_proof as proof
 from lu_machinery.ops import page_runner as runner
@@ -555,8 +556,6 @@ class Work(runner.Runner):
         begun = len(entry["attempts"])
         for attempt in [a for a in entry["attempts"] if a["state"] == "running"]:
             task, own = self._identify(page, attempt)
-            if attempt["step"] == REVIEW and task and task.get("page") is None and task.get("pr") == entry["pr"]:
-                own = True  # It is about all pages of the pull request, so it names none of them.
             if task is None:
                 if self._lost(attempt):  # No run, so it does not count as one. The same ID is used again.
                     entry["attempts"].remove(attempt)
@@ -587,9 +586,10 @@ class Work(runner.Runner):
 
     def _ask(self, page: str, entry: Row, why: str) -> None:
         """One message to the coordinator for each question. When it cannot be sent, the next run tries again."""
-        if entry.get("asked") == why:
+        question = f"{entry.get('head')} {why}"  # The same words about a newer commit are a new question.
+        if entry.get("asked") == question:
             return
-        key = sha256(f"{page} {entry['pr']} {why}".encode()).hexdigest()[:16]
+        key = sha256(f"{page} {entry['pr']} {question}".encode()).hexdigest()[:16]
         sent = run_command([str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto",
                             f"{runner._public(page)}, pull request #{entry['pr']}: {why}", "--sender", "page-work",
                             "--source", "page-work", "--recipient", DURABLE_CTO_RECIPIENT, "--kind", "question", "--idempotency-key", f"page-work-{key}"],
@@ -597,7 +597,7 @@ class Work(runner.Runner):
         if sent.returncode:
             self._fault(page, RuntimeError())
         else:
-            entry["asked"] = why
+            entry["asked"] = question
 
     def _next(self, page: str, item: Row, mine: list[Row], entry: Row, runs: list[Row], pool: ThreadPoolExecutor) -> str:
         if not mine:
@@ -699,7 +699,7 @@ class Work(runner.Runner):
             if failed.get("what") == ready.name:
                 del entry["failed"]
             return True
-        if (failed.get("what") == ready.name and failed["tries"] >= runner.MAX_TRIES
+        if (failed.get("what") == ready.name and failed["tries"] >= runner.MAX_TRIES and "at" in failed
                 and datetime.now(UTC) - datetime.fromisoformat(failed["at"]) < _AGAIN):
             raise NeedsDecision(f"{_REFUSED.get(ready.name.split('-')[0], 'The reading orders could not be made')} ({failed['why']})")
         if page in (busy := runner.working(self.batch) | self.builds.keys()) or len(busy) < runner.MAX_PAGES:
@@ -899,7 +899,8 @@ class Work(runner.Runner):
             return "Asking the publication check" if page in self.builds else "Waiting for a page slot"
         if public := _json((ready / "proof.json").read_bytes())["public"]:
             raise NeedsDecision(f"Every step of {', '.join(public)} is proven. The approval would let it become public, so it waits for you")
-        authors = self._authors(pull["agents"], item["writers"], text=False)
+        if not (authors := self._authors(pull["agents"], item["writers"], text=False)):
+            raise NeedsDecision("No commit of the branch names its author. Name the writers in the list")
         seats, lacking = ukrainian_quorum({concrete_family(model, what="author") for model in authors}, UKRAINIAN_SEAT_FAMILIES)
         if lacking:
             raise NeedsDecision("Every company has a commit on this branch, so nobody may approve the pull request")
@@ -907,6 +908,9 @@ class Work(runner.Runner):
         for attempt in said.values():
             if self._word(attempt) != "APPROVE":
                 raise NeedsDecision(f"{attempt['task_id']} does not approve the pull request, and the repair found nothing to change")
+            record = (runner._task(self.batch, attempt["task_id"]) or {}).get(verdict_record.KEY) or {}
+            if record.get("state") != verdict_record.RECORDED:  # The merge queue reads GitHub, not this answer.
+                raise NeedsDecision(f"{attempt['task_id']} approves the pull request, but its approval is not on GitHub")
         return [{"step": REVIEW, "part": f"review-{family}", "family": family, "author": authors[-1]}
                 for family in map(_FAMILIES.__getitem__, seats) if f"review-{family}" not in said]
 
@@ -1054,6 +1058,8 @@ class Work(runner.Runner):
                        **{key: need[key] for key in ("units", "ids", "answers", "points", "files", "part_of") if key in need}, "head": need.get("head", pull["head"])}
             if need["step"] == FINAL:
                 attempt["lines"] = ["Step: final_read", f"Page: {runner._public(page)}", f"Fingerprint: {packet['fingerprint']}"]
+            if need["step"] == REVIEW:
+                attempt["pr"] = pull["number"]
             starts.append((attempt, self._order(page, item, pull, packet, {**need, "lines": attempt.get("lines")}, task_id)))
         entry["attempts"] += [attempt for attempt, _ in starts]
         _show(entry, "Starting the readings")

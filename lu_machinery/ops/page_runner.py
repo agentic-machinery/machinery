@@ -594,6 +594,8 @@ class Runner:
             return None, False
         if "nonce" in attempt:
             own = attempt["nonce"] == task["run_nonce"]
+        elif "pr" in attempt and task.get("pr") is not None:  # About a whole pull request. Its label is the page of the last commit, or none.
+            own = task["pr"] == attempt["pr"] and task.get("repo") == "public"
         elif task.get("page") is None:  # A place in the queue, or a start that ended there, does not name the page.
             own = "waiter_alive" in task or is_admission_hold_record(task) or is_unspawned_terminal_record(task) or (
                 task.get("pid") is None and "admission_queue" in task)
