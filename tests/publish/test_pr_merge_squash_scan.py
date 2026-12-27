@@ -20,7 +20,7 @@ _UNVERIFIABLE_RECORDER = (
 
 
 def enqueue_transport(writes, *, state="CLEAN", draft=False, priority=False, head=HEAD, queued=False, outcome="queued",
-                      queue=True, subject="Safe change", body="Safe change description", hold_fields=None):
+                      queue=True, number=1, subject="Safe change", body="Safe change description", hold_fields=None):
     """Stub GitHub reads, recording every write including legacy merge commands.
 
     ``outcome`` is what a successful enqueue leaves on GitHub: ``queued``, ``armed``
@@ -30,7 +30,7 @@ def enqueue_transport(writes, *, state="CLEAN", draft=False, priority=False, hea
 
     def send(args, **_kwargs):
         pull = {
-            "id": "PR_node", "number": 1, "isDraft": draft, "headRefOid": head,
+            "id": "PR_node", "number": number, "isDraft": draft, "headRefOid": head,
             "mergeStateStatus": state, "isCrossRepository": False, "baseRefName": "main",
             "labels": [{"name": "merge-priority"}] if priority else [], **after,
             "isMergeQueueEnabled": queue, "viewerMergeHeadlineText": subject,
