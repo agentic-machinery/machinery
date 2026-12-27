@@ -9,6 +9,33 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.162"></a>
+## [0.1.162] - 2026-12-27
+
+### Added
+
+- Tell what a button starts, where it stops and what the steps took before ([#3786](https://github.com/agentic-machinery/machinery/pull/3786))
+- Tell before a repeat which steps follow and what they took ([#3798](https://github.com/agentic-machinery/machinery/pull/3798))
+- Put the readers' answers into the page's records ([#3783](https://github.com/agentic-machinery/machinery/pull/3783))
+
+### Changed
+
+- Reconcile the 26 December count and identify live checks ([#3785](https://github.com/agentic-machinery/machinery/pull/3785))
+- Trace broken machinery references at the audit revision ([#3794](https://github.com/agentic-machinery/machinery/pull/3794))
+- ONE SECOND docs(research): measure when mobile pages respond to touch ([#3801](https://github.com/agentic-machinery/machinery/pull/3801))
+
+### Fixed
+
+- Check lesson records and teacher conditions before enqueue ([#3782](https://github.com/agentic-machinery/machinery/pull/3782))
+- Say since when a page is public and warn only when somebody waits ([#3784](https://github.com/agentic-machinery/machinery/pull/3784))
+- Keep relayed reviews when the last peer slot fills ([#3788](https://github.com/agentic-machinery/machinery/pull/3788))
+- Let the linked approval of a page decide its steps ([#3792](https://github.com/agentic-machinery/machinery/pull/3792))
+- Score a turn-limited replay from its action trace ([#3793](https://github.com/agentic-machinery/machinery/pull/3793))
+- Catch incomplete JSON readiness files in tests ([#3799](https://github.com/agentic-machinery/machinery/pull/3799))
+- Show the preview before a request can be sent ([#3804](https://github.com/agentic-machinery/machinery/pull/3804))
+- Verify the selected page edition before publication ([#3780](https://github.com/agentic-machinery/machinery/pull/3780))
+- Use report receipt time and recover direct notice retries ([#3802](https://github.com/agentic-machinery/machinery/pull/3802))
+
 <a id="v0.1.161"></a>
 ## [0.1.161] - 2026-12-27
 
@@ -4024,7 +4051,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.161...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.162...HEAD
+[0.1.162]: https://github.com/agentic-machinery/machinery/compare/v0.1.161...v0.1.162
 [0.1.161]: https://github.com/agentic-machinery/machinery/compare/v0.1.160...v0.1.161
 [0.1.160]: https://github.com/agentic-machinery/machinery/compare/v0.1.159...v0.1.160
 [0.1.159]: https://github.com/agentic-machinery/machinery/compare/v0.1.158...v0.1.159
