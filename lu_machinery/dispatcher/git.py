@@ -1459,17 +1459,20 @@ class GitHubRefused(ValueError):
 
 # A run with one GitHub degraded mode (the hourly hygiene run) sets this around settlement: once it
 # reports the run degraded, no further GitHub read is sent (github_degraded_when).
+_KEPT_BRANCHES: contextvars.ContextVar = contextvars.ContextVar("kept_branches", default=None)
 _GITHUB_DEGRADED: contextvars.ContextVar = contextvars.ContextVar("dispatcher_github_degraded", default=None)
 
 
 @contextmanager
-def github_degraded_when(degraded):
+def github_degraded_when(degraded, *, kept_branches=None):
     """Refuse every GitHub read of this context, before it is sent, while ``degraded()`` is true."""
+    kept_token = _KEPT_BRANCHES.set(kept_branches)
     token = _GITHUB_DEGRADED.set(degraded)
     try:
         yield
     finally:
         _GITHUB_DEGRADED.reset(token)
+        _KEPT_BRANCHES.reset(kept_token)
 
 
 def _gh(*args: str, missing_commit: bool = False) -> str:
@@ -2918,6 +2921,78 @@ def _code_load_failure(error: str | None) -> bool:
     return (error or "").partition(":")[0] in {"ImportError", "ModuleNotFoundError"}
 
 
+def interrupted_start(record: dict) -> bool:
+    return (record.get("never_started_reason") == "setup_refusal"
+            or record.get("returncode_reason") == "dispatch_died_after_admission")
+
+
+def _broken_checkout_refusal(repo: Path, tree: Path, record: dict, head: str) -> str | None:
+    """An interrupted reset can leave an empty index and *untracked* copies of HEAD files."""
+    from lu_machinery.hygiene.tmp_sweep import liveness_snapshot
+    from lu_machinery.orchestration.worktree_git import _proven_linked_worktree_primary
+
+    if _proven_linked_worktree_primary(tree) != repo or head != record.get("worktree_start_sha"):
+        return "checkout or starting commit changed"
+    local = partial(execution_safe_git, cwd=tree, capture_output=True, check=True)
+    admin = Path(os.fsdecode(local(["rev-parse", "--absolute-git-dir"]).stdout.rstrip(b"\n")))
+    if (admin.parent != repo / ".git/worktrees" or admin.resolve(strict=True) != admin
+            or (tree / ".git").is_symlink() or (tree / ".git").read_bytes() != b"gitdir: " + os.fsencode(admin) + b"\n"
+            or (admin / "gitdir").read_bytes() != os.fsencode(tree / ".git") + b"\n"):
+        return "worktree registration mismatch"
+    ref = local(["symbolic-ref", "-q", "HEAD"], check=False)
+    if ref.returncode != 1 and (ref.returncode or ref.stdout != os.fsencode(f"refs/heads/{record['worktree_branch']}\n")):
+        return "checkout branch changed"
+    if not local(["for-each-ref", "--count=1", "--contains", head, "refs/heads", "refs/remotes"]).stdout:
+        return "HEAD on no branch"
+    if local(["rev-parse", "HEAD"]).stdout != head.encode() + b"\n":
+        return "HEAD moved"
+    if local(["diff-index", "--cached", "--diff-filter=d", "--no-renames", head, "--"]).stdout:
+        return "index contains more than deletions"
+
+    expected = {}
+    for entry in local(["ls-tree", "-rz", head]).stdout.split(b"\0")[:-1]:
+        meta, name = entry.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        if kind != b"blob":
+            return "unsupported Git entry"
+        expected[os.fsdecode(name)] = mode, oid.decode()
+    present: list[tuple[Path, str, bool]] = []
+    observed = {tree: tree.lstat().st_ctime_ns}
+
+    def visit(folder: Path) -> None:
+        for path in folder.iterdir():
+            if path == tree / ".git":
+                continue
+            info = path.lstat()
+            observed[path] = info.st_ctime_ns
+            mode = info.st_mode
+            if stat.S_ISDIR(mode):
+                visit(path)
+                continue
+            key = path.relative_to(tree).as_posix()
+            git_mode = b"120000" if stat.S_ISLNK(mode) else b"100755" if mode & stat.S_IXUSR else b"100644"
+            if (not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) or key not in expected
+                    or expected[key][0] != git_mode):
+                raise ValueError("unexpected file or mode")
+            present.append((path, expected.pop(key)[1], stat.S_ISLNK(mode)))
+
+    visit(tree)
+    if not expected:
+        return "no missing files"
+    for start in range(0, len(present), 64):
+        batch = present[start:start + 64]
+        blobs = _batch_blobs(local, [oid for _, oid, _ in batch])
+        for (path, _, link), blob in zip(batch, blobs, strict=True):
+            if (os.fsencode(os.readlink(path)) if link else path.read_bytes()) != blob:
+                return "file differs from HEAD"
+    refs, complete, _ = liveness_snapshot(tree)
+    if any(path.is_relative_to(tree) or path.is_relative_to(admin) for _, path in refs):
+        return "checkout in use"
+    if any(path.lstat().st_ctime_ns != stamp for path, stamp in reversed(observed.items())):
+        return "checkout changed during inspection"
+    return None if complete else "process scan incomplete"
+
+
 def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False, *,
                     verified_merged_head: str | None = None, preview: bool = False) -> dict:
     """Remove the task's own worktree when nothing in it can be lost; otherwise record why it stays.
@@ -2980,6 +3055,36 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         changed, untracked = _tree_changes(tree)
         head, remote, merged = _git(tree, "rev-parse", "HEAD", isolate=True), None, False
         seen_head.append(head)
+        if ((changed or head != record.get("worktree_start_sha")) and interrupted_start(record)
+                and (salvage or preview)):
+            from lu_machinery.orchestration import worktree_claims
+            from lu_machinery.orchestration.dispatch_admission import is_unspawned_terminal_record
+
+            if not is_unspawned_terminal_record(record) or not worktree_claims._created_worktree(record):
+                return disposition("retained", "removal_refused", "unproven checkout creator")
+
+            def checkout_refusal(path: Path) -> str | None:
+                if borrowed():
+                    return "borrowed by live task"
+                try:
+                    return _broken_checkout_refusal(repo, path, record, head)
+                except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+                    return f"checkout proof failed ({type(exc).__name__}: {exc})"
+
+            def removed() -> None:
+                if (kept := _KEPT_BRANCHES.get()) is not None:
+                    kept.setdefault(repo, set()).add(branch)
+                if (note := _archive_removed(repo, tree, record, head)) is not None:
+                    registry_note.append(note)
+
+            result = worktree_claims.remove_unclaimed_worktree(
+                tree, repo_root=repo, reason="interrupted checkout", owner_task_id=record["task_id"],
+                force=True, interrupted_checkout=checkout_refusal,
+                tasks_dir=tasks_dir(), task_record=record, after_removed=removed, check_only=preview,
+                lock_timeout_s=0, not_before=run_cutoff(record))
+            if result.action == "removed":
+                return disposition("removed", "interrupted_checkout")
+            return disposition("retained", "removal_refused", result.error or result.reason)
         if changed and not salvage:
             return disposition("retained", "dirty", "; ".join(changed[:5]))
         committed = head != record.get("worktree_start_sha", record["worktree_base_sha"])

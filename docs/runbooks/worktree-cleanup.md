@@ -357,6 +357,21 @@ does not push or remove the tree; the next settlement decides. The run's private
 finished task's tree still on disk with its reason; the summary carries
 `retained_count`, `retained_safety_stops` and `retained_complete`.
 
+An interrupted checkout can show every file as deleted and the files already
+written as untracked. Setup ended before dispatch recorded a remote, so the
+hourly retry checks these trees before salvage. It requires a terminal run
+that never spawned, a registered checkout at its starting commit reachable
+from a branch or remote ref, only deletions in the index, and exact Git bytes
+and modes for every present file, including ignored files. A complete process
+scan must show no holder of the checkout or its Git directory. As for the
+[temp sweep](tmp-retention.md#process-coverage), incomplete coverage keeps it.
+The guarded remover rechecks after preservation and releases only Git's
+`initializing` lock. It records `interrupted_checkout` and keeps the branch
+through that sweep. A refusal keeps the tree and reports the reason in
+`detail`. In a dry run, count `summary.interrupted_would_remove` and look for
+`would_remove` in the private receipt's retained rows. Check `retained_complete`
+before treating the count as exhaustive.
+
 A dispatcher can die after its worktree exists but before its worker starts,
 for example while it provisions `site/node_modules`. Under the worktree locks,
 `git.create_worktree` first reserves the path with an exclusive `mkdir`, which
