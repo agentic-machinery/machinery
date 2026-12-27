@@ -19,11 +19,13 @@ and dependencies. A checkout of the proposed code must never supply the checker.
 - name: Check tied documents
   if: github.event_name == 'pull_request'
   env:
-    BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    PR_HEAD: ${{ github.event.pull_request.head.sha }}
   run: |
     set -euo pipefail
+    read -r -a parents <<< "$(git show -s --format=%P "$GITHUB_SHA")"
+    [[ ${#parents[@]} == 2 && ${parents[1]} == "$PR_HEAD" ]]
     .venv/bin/python -I -m lu_machinery.docs.policy \
-      --base "$BASE_SHA" --head "$GITHUB_SHA" --json | sed 's/#/\\u0023/g'
+      --base "${parents[0]}" --head "$GITHUB_SHA" --json | sed 's/#/\\u0023/g'
 ```
 
 Before enabling, replay the last hundred merges against their first parents.

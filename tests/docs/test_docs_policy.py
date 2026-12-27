@@ -796,13 +796,12 @@ def test_doc_impact_explanation_cannot_waive_unchanged_document(repo, capsys):
 
 
 def test_pr_cannot_replace_the_document_checker_or_mask_its_exit(repo, tmp_path):
-    """The actual PR step must use base code and propagate the failure through log escaping."""
+    """A lagging event base must not import unrelated Doc-Impact trailers or let PR code mask failure."""
 
     workflow = Path(__file__).resolve().parents[2] / ".github/workflows/tests.yml"
     plan = yaml.safe_load(workflow.read_text())["jobs"]["plan-pr"]
     steps = plan["steps"]
     step = next(s for s in steps if "lu_machinery.docs.policy" in s.get("run", ""))
-    assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert "if" not in step and not step.get("continue-on-error")
     runner = tmp_path / "runner"
     python = runner / "test-venv/bin/python"
@@ -812,17 +811,19 @@ def test_pr_cannot_replace_the_document_checker_or_mask_its_exit(repo, tmp_path)
     for package in ("lu_machinery", "lu_machinery/docs"):
         write(repo, f"{package}/__init__.py", "")
     write(repo, module, """import os, sys
-assert sys.argv[sys.argv.index('--base') + 1] == os.environ['BASE_SHA']
+assert sys.argv[sys.argv.index('--base') + 1] == os.environ['EXPECTED_BASE']
 assert sys.argv[sys.argv.index('--head') + 1] == os.environ['GITHUB_SHA']
 assert '--warn-legacy' in sys.argv
 print('##[warning]untrusted')
 sys.exit(1)
 """)
     base = commit(repo)
+    newer = git(repo, "commit-tree", "HEAD^{tree}", "-p", base, "-m", "main\n\nDoc-Impact: none (unrelated)")
     write(repo, module, "raise SystemExit(0)")
     head = commit(repo)
+    merge = git(repo, "commit-tree", "HEAD^{tree}", "-p", newer, "-p", head, "-m", "test merge")
     env = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(runner), "GITHUB_WORKSPACE": str(repo),
-           "BASE_SHA": base, "GITHUB_SHA": head}
+           "BASE_SHA": base, "GITHUB_SHA": merge, "PR_HEAD": head, "EXPECTED_BASE": newer}
     size = next(s for s in steps if s.get("name") == "Check the pull request size")
     assert steps.index(size) < steps.index(step) < next(i for i, s in enumerate(steps) if s.get("id") == "plan")
     subprocess.run(["bash", "-c", size["run"]], cwd=repo, env=env, check=True, timeout=30)
@@ -830,3 +831,7 @@ sys.exit(1)
                             text=True, timeout=30, check=False)
     assert result.returncode == 1, result.stderr
     assert "untrusted" in result.stdout and "##[" not in result.stdout
+    assert step["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    mismatch = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env={**env, "PR_HEAD": base},
+                              capture_output=True, text=True, timeout=30, check=False)
+    assert mismatch.returncode != 0 and "untrusted" not in mismatch.stdout

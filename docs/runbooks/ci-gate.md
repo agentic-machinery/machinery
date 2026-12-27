@@ -203,6 +203,8 @@ run also delays the changes behind it. Shorten the longest job first: `gh run vi
 The required PR planner in `.github/workflows/tests.yml` runs the trusted
 base's [documentation policy](../knowledge/docs-as-code.md) on the proposed
 merge after the size check. It reuses that check's extracted base package.
+The comparison starts at the merge's first parent so intervening changes
+on the base branch cannot supply a `Doc-Impact` trailer for this PR.
 Keep full history for commit trailers. A missing checker or unreadable Git
 input fails the job. Inspect the step's JSON errors for the path to fix.
 
