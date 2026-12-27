@@ -138,7 +138,7 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 
 # Native read-only workers use the host broker for named GitHub reads and their Fleet exchange.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
-_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify", "page-browser")
+_BROKER_VERBS = ("fleet-usage", "github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify", "page-browser")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
 _AGY_PUBLISH_VERBS = ("fleet-publish", "fleet-deliveries", "page-browser")
 _AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify", "supervisor-liveness")
@@ -247,6 +247,7 @@ _GEMINI_PRIVATE = {"gemini_api_key_file": "<gemini-api-key-file>",
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
 _BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300,
                     "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS["fleet-usage"] = _BROKER_TIMEOUTS["fleet-deliveries"]  # Both are bounded Fleet relay reads.
 _BROKER_TIMEOUTS["helper-dispatch"] = _BROKER_TIMEOUTS["review-dispatch"]  # the same host step, a read-only start
 _PAGE_BROWSER_START_S = 45  # not-a-parameter: bounds one browser start, below the client's own wait
 # Connections the broker serves at once; further requests wait in the listen backlog.
@@ -1852,6 +1853,20 @@ class _Broker:
         # Without the relay the CLI would operate on the peer's own Fleet store.
         if self.deferred_delivery is not None and not os.environ.get("LU_FLEET_COMMS_RELAY", "").strip():
             raise _BrokerRefusal("placed Fleet relay is unavailable")
+
+    def _fleet_usage(self, payload: dict) -> dict:
+        """A placed reader can ask for its own weekly percentage. No caller-supplied selectors or credentials."""
+        from lu_machinery.fleet.usage import parse_placed_usage
+
+        if payload or self.deferred_delivery is None or not os.environ.get("LU_PLACED_LAUNCH"):
+            raise _BrokerRefusal("usage requires a placed launch and no options")
+        self._require_fleet_route()
+        result = self._run([str(project_interpreter()), "-I", "-m", "lu_machinery.fleet.usage", "json"], "fleet-usage")
+        try:
+            remaining = parse_placed_usage(result["returncode"], result["stdout"])
+        except ValueError:
+            raise _BrokerRefusal("weekly allowance unavailable") from None
+        return {"returncode": 0, "stdout": json.dumps({"remaining_pct": remaining}), "stderr": ""}
 
     def _fleet_deliveries(self, payload: dict) -> dict:
         """Bind the inbox to the launch, and only ack a lease returned to this worker."""

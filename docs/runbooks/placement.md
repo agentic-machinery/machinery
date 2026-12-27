@@ -394,6 +394,13 @@ Main checks the parent ID and run on the queue ticket and again on the task reco
 A queued start requires a live parent when its turn arrives. Only a verified digest yields a reply.
 An older authority that lacks helper dispatch refuses the request. Upgrade both releases before use.
 
+At the start and end of a placed run, use `"$LU_PYTHON" -I -m lu_machinery.fleet.usage json`.
+Main selects the live task's account and returns only the numeric weekly `remaining_pct`.
+Subtract the end reading from the start reading to measure percentage points spent.
+Read-only helpers use their launcher's broker. The default, `show` and `refresh` print just the number.
+Even with `--fresh`, the relay reads the current meter on main. A missing reading or older relay
+leaves capacity unknown and the command exits with an error. Placed runs cannot use `doctor` or `qa`.
+
 ### Writer scope and reviews
 
 The worker's pre-push owned-path check reads the task's owned paths and grants from main through

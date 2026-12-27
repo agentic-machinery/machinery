@@ -31,6 +31,7 @@ BRANCH = "topic"
 @pytest.fixture
 def placed(tmp_path, monkeypatch):
     """Run both ends of the wire with distinct task directories, replacing only transport and forge."""
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
     tasks = tmp_path / "authority" / "tasks"
     tasks.mkdir(parents=True)
     root = tmp_path / "checkout"
@@ -561,6 +562,31 @@ def test_placed_helper_wait_returns_only_exact_runs_sealed_result(placed, capsys
     assert "result_unavailable" in json.loads(capsys.readouterr().out)
 
 
+def test_placed_usage_reads_only_own_numeric_allowance(placed, monkeypatch, capsys):
+    """The peer lacks private probes. A fresh read must select the launch account on main and project only numbers."""
+    from lu_machinery.agent_runtime import model_pause
+    from lu_machinery.fleet import usage
+
+    placed.path.write_text(json.dumps({**json.loads(placed.path.read_text()), "codex_account": "b-sub"}))
+    calls = []
+
+    def reading(lane, *, account):
+        calls.append((lane, account))
+        return 12.5
+
+    monkeypatch.setattr(model_pause, "weekly_used_pct_reading", reading)
+    monkeypatch.setattr(usage, "_attach_status_observations", lambda *_: pytest.fail("peer read private tools"))
+    monkeypatch.setattr("lu_machinery.api.subscription_usage.refresh_provider_usage_data",
+                        lambda *_: pytest.fail("peer tried to probe subscriptions"))
+    monkeypatch.setattr("lu_machinery.api.subscription_usage.refresh_api_account_data", lambda *_: None)
+    assert usage.main(["json", "--fresh"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"remaining_pct": 87.5}
+    assert calls == [("codex:b", None)]
+    monkeypatch.setattr(model_pause, "weekly_used_pct_reading", lambda *_a, **_kw: None)
+    assert usage.main(["show"]) == 1
+    assert not capsys.readouterr().out
+
+
 def test_running_helper_control_never_signals_a_foreign_parent_or_replacement(placed, monkeypatch, capsys):
     """Cancellation by name must freeze the authorized run before signalling, even if the ID is reused."""
     from lu_machinery.dispatcher import worker
@@ -588,3 +614,59 @@ def test_running_helper_control_never_signals_a_foreign_parent_or_replacement(pl
     assert cli.main(["cancel", child, "--run-nonce", "f" * 32]) != 0
     assert cli.main(["cancel", child]) == 0
     assert cancelled == [(child, run)]
+
+
+def test_reader_meter_uses_bound_broker_without_account_selector(placed, monkeypatch, capsys, tmp_path):
+    """The provider cannot reach SSH. Only a fixed broker read may cross its boundary."""
+    from lu_machinery.dispatcher import write_boundary as wb
+    from lu_machinery.fleet import usage
+
+    broker = wb._Broker.__new__(wb._Broker)
+    broker.deferred_delivery = tmp_path / "deferred"
+    monkeypatch.setattr(wb, "project_interpreter", lambda: Path(sys.executable))
+    monkeypatch.setenv(wb.BROKER_ENV, "socket")
+    monkeypatch.setattr(usage, "read_budget", lambda **_: pytest.fail("provider probed private tooling"))
+
+    def run(argv, key):
+        assert argv[1:] == ["-I", "-m", "lu_machinery.fleet.usage", "json"]
+        return {"returncode": 0, "stdout": '{"remaining_pct":43}', "stderr": ""}
+
+    def call(verb, payload):
+        assert verb in wb._BROKER_VERBS
+        return getattr(broker, "_" + verb.replace("-", "_"))(payload)
+
+    monkeypatch.setattr(broker, "_run", run)
+    monkeypatch.setattr(wb, "broker_call", call)
+    assert usage.main(["json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"remaining_pct": 43}
+    with pytest.raises(wb._BrokerRefusal):
+        broker._fleet_usage({"account": "other"})
+
+
+def test_placed_diagnostics_never_read_private_inventory(placed, monkeypatch, capsys):
+    """The diagnostic commands must not enumerate accounts or try to refresh a fleet snapshot."""
+    from lu_machinery.fleet import usage
+
+    monkeypatch.setattr(usage, "doctor", lambda: pytest.fail("read private inventory"))
+    monkeypatch.setattr(usage, "read_budget", lambda **_: pytest.fail("read fleet snapshot"))
+    for command in ("doctor", "qa"):
+        assert usage.main([command]) == 1
+        assert not capsys.readouterr().out
+
+
+def test_usage_rejects_replaced_turn_and_foreign_selectors(placed, monkeypatch, capsys):
+    """Turns have no writer scope. A replacement must not inherit the previous turn's meter access."""
+    from lu_machinery.agent_runtime import model_pause
+    from lu_machinery.fleet import usage
+
+    record = {**json.loads(placed.path.read_text()), "orchestrator": {}, "codex_account": "sub"}
+    placed.path.write_text(json.dumps(record))
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
+    monkeypatch.setattr(model_pause, "weekly_used_pct_reading", lambda *_a, **_kw: 18)
+    assert usage.main(["json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"remaining_pct": 82}
+    code, _ = peer_relay.review_call("usage", {"account": "other"})
+    assert code != 0
+    placed.path.write_text(json.dumps({**record, "run_nonce": "b" * 32}))
+    assert usage.main(["json"]) == 1
+    assert not capsys.readouterr().out

@@ -568,6 +568,31 @@ def qa_snapshot(budget: dict[str, Any]) -> tuple[int, str]:
     return 0, f"QA PASS: {usable} subscription lane(s) have usable allotment signal(s)"
 
 
+def _placed_usage() -> float:
+    """The weekly percentage for this launch only. A failed relay never falls back to private probes."""
+    from lu_machinery.dispatcher import write_boundary
+    from lu_machinery.fleet_comms import peer_relay
+
+    if write_boundary.broker_path():
+        reply = write_boundary.broker_call("fleet-usage", {})
+        code, output = reply["returncode"], reply["stdout"]
+    else:
+        code, output = peer_relay.review_call("usage", {})
+    return parse_placed_usage(code, output)
+
+
+def parse_placed_usage(code: int, output: str) -> float:
+    """Only a successful, single-number reply can cross the broker or reach the display."""
+    if code:
+        raise ValueError("relay_usage_unavailable")
+    data = json_depth.loads(output, max_depth=2)  # not-a-parameter: the reply is one flat JSON object
+    if (not isinstance(data, dict) or set(data) != {"remaining_pct"}
+            or type(data["remaining_pct"]) not in (int, float)
+            or not 0 <= data["remaining_pct"] <= 100):  # not-a-parameter: the bounds of a percentage
+        raise ValueError("relay_usage_invalid")
+    return float(data["remaining_pct"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -581,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
             f"  .venv/bin/python {_ENTRY} json --fresh\n"
             f"  .venv/bin/python {_ENTRY} doctor\n"
             f"  .venv/bin/python {_ENTRY} qa\n\n"
+            "Placed runs get only their weekly remaining percentage, even with --fresh. No doctor or qa.\n"
             "Default: DELEGATE_MONITOR_API (http://127.0.0.1:8765); offline falls back to blocking probes.\n"
             "Outputs: stdout snapshot or QA result; native refresh updates existing usage caches.\n"
             "Exit codes: 0 ok; 1 read/refresh/qa failed; 2 invalid arguments.\n"
@@ -600,6 +626,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Block for native probes in this process (default: read Monitor).",
     )
     args = parser.parse_args(argv)
+    if os.environ.get("LU_PLACED_LAUNCH"):
+        if args.command in ("doctor", "qa"):
+            print("Fleet diagnostics are unavailable on a placed run.", file=sys.stderr)
+            return 1
+        try:
+            remaining = _placed_usage()
+        except (OSError, ValueError, RuntimeError):
+            print("Weekly allowance unknown.", file=sys.stderr)
+            return 1
+        print(json.dumps({"remaining_pct": remaining}) if args.command == "json" else remaining)
+        return 0
     if args.command == "doctor":
         print(doctor())
         return 0

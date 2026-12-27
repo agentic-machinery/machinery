@@ -3177,3 +3177,27 @@ def test_a_page_browser_that_is_still_starting_ends_with_whoever_asked(broker, t
     assert not request.is_alive() and broker.page_browser is None
     assert replies[0]["returncode"] == 1 and json.loads(replies[0]["stdout"])["reason_code"].startswith("browser_")
     broker.server.close()
+
+
+def test_placed_usage_broker_never_forwards_inventory_or_diagnostics(broker, monkeypatch, tmp_path):
+    """A mismatched host CLI can emit a full snapshot or private diagnostics to a raw broker caller."""
+    broker.deferred_delivery = tmp_path / "deferred"
+    broker.records, broker.seen, broker._peer_inside = [], set(), lambda _: True
+    monkeypatch.setenv("LU_PLACED_LAUNCH", "placed")
+    monkeypatch.setenv("LU_FLEET_COMMS_RELAY", "test-authority")
+    monkeypatch.setattr(write_boundary, "project_interpreter", lambda: Path(sys.executable))
+
+    def meter(output):
+        broker._run = lambda *_: {"returncode": 0, "stdout": output, "stderr": "private"}
+        conn = _BrokerTestConnection({"verb": "fleet-usage", "request_id": uuid.uuid4().hex, "payload": {}})
+        broker._handle(conn)
+        assert "private" not in json.dumps(conn.reply)
+        return conn.reply
+
+    for output in ('{"remaining_pct": 12, "account": "private"}', '{"remaining_pct": true}',
+                   '{"remaining_pct": 101}', '{"remaining_pct": NaN}', 'private'):
+        assert meter(output)["returncode"] != 0
+    reply = meter('{"remaining_pct": 0}')
+    assert reply["returncode"] == 0 and json.loads(reply["stdout"]) == {"remaining_pct": 0}
+    monkeypatch.delenv("LU_FLEET_COMMS_RELAY")
+    assert meter('{"remaining_pct": 50}')["returncode"] != 0
