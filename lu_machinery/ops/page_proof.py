@@ -485,6 +485,9 @@ def review(page, step, rec, runs, get):
         texts = re.findall(r"Page: (\S+)[ \t]*\nFingerprint: (\S+)", header[4])
         approved = [value for name, value in texts if name == page]
         fp = approved[0] if len(approved) == 1 and approved[0] in fps and (repaired or approved[0] == fps[0]) else None
+    elif step == "final_read" and body.startswith(f"Step: final_read\nPage: {page}\nFingerprint: {fps[0]}\n"):
+        # page_work writes these three lines without a byline. The named reviewer still owns the run.
+        fp = fps[0]
     elif re.search(r"(?m)^(?:Step:|Page:|Fingerprint:|\S+ in \S+,)", body):
         return Step(page, step, 1, "malformed verdict header")
     else:
