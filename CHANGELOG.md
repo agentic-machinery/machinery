@@ -9,6 +9,23 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.169"></a>
+## [0.1.169] - 2026-12-27
+
+### Added
+
+- Save unpublished Git work and reclaim ended scratch within 24h ([#3865](https://github.com/agentic-machinery/machinery/pull/3865))
+- Reclaim ended task artifacts proven published or reproducible ([#3867](https://github.com/agentic-machinery/machinery/pull/3867))
+- Report live per-task storage overruns on either host ([#3871](https://github.com/agentic-machinery/machinery/pull/3871))
+- Archive remote salvage branches after 14 days ([#3873](https://github.com/agentic-machinery/machinery/pull/3873))
+- Expire unnamed refusals and idle task locks after writer rollout ([#3874](https://github.com/agentic-machinery/machinery/pull/3874))
+- Recover and sweep quiet Antigravity session scratch ([#3875](https://github.com/agentic-machinery/machinery/pull/3875))
+
+### Changed
+
+- Hold only the needed fields of each task record ([#3868](https://github.com/agentic-machinery/machinery/pull/3868))
+- List recent tasks from the validated index ([#3872](https://github.com/agentic-machinery/machinery/pull/3872))
+
 <a id="v0.1.168"></a>
 ## [0.1.168] - 2026-12-27
 
@@ -4168,7 +4185,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.168...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.169...HEAD
+[0.1.169]: https://github.com/agentic-machinery/machinery/compare/v0.1.168...v0.1.169
 [0.1.168]: https://github.com/agentic-machinery/machinery/compare/v0.1.167...v0.1.168
 [0.1.167]: https://github.com/agentic-machinery/machinery/compare/v0.1.166...v0.1.167
 [0.1.166]: https://github.com/agentic-machinery/machinery/compare/v0.1.165...v0.1.166
