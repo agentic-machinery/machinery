@@ -35,6 +35,17 @@ Mount points below the filesystem path (from ``/proc/self/mountinfo``) are prune
 their directory entry, so a bind mount of the same filesystem is not walked twice, and
 a category path reached through another mount is counted as unreadable.
 
+Unreadable service-owned directories can optionally be supplemented by an existing
+root-owned state-root Prometheus textfile (``state_root_prom`` and per-category
+``state_roots`` in settings), without granting the census new privileges. The textfile
+is accepted only when it is a symlink-free, owner-controlled regular file with
+``lu_state_root_collect_ok == 1`` and a fresh ``lu_state_root_textfile_scraped_unixtime``
+within ``state_root_max_age_s``; any missing, unreadable, stale, failed or malformed
+textfile falls back to the unprivileged walk so unreadable space stays honestly
+incomplete. Paths measured via a state root are pruned from all walks to prevent
+double-counting, and omit item age and over-limit bytes because aggregate totals do
+not observe per-item modification times.
+
 The census is not a snapshot: an entry moved from one category to another between
 their walks is counted in both or neither for that run, within the run's tolerance.
 """
@@ -55,6 +66,7 @@ from pathlib import Path
 from typing import Any
 
 from prometheus_client import CollectorRegistry, Gauge, generate_latest
+from prometheus_client.parser import text_string_to_metric_families
 
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.cli_health.check import CliHealthConfigError, write_atomic_text
@@ -66,6 +78,13 @@ SUMMARY_SCHEMA = "disk-census.summary.v1"
 SETTINGS_ENV = "LU_DISK_CENSUS_SETTINGS"
 SETTINGS_NAME = "disk-census.json"
 SETTINGS_MAX_BYTES = 64 * 1024
+STATE_ROOT_PROM_MAX_BYTES = 256 * 1024
+DEFAULT_STATE_ROOT_MAX_AGE_S = 3600.0
+_STATE_ROOT_CLOCK_SKEW_S = 60.0
+_STATE_ROOT_MAX_BYTES = 2**63
+_STATE_ROOT_USED_METRIC = "lu_state_root_used_bytes"
+_STATE_ROOT_OK_METRIC = "lu_state_root_collect_ok"
+_STATE_ROOT_SCRAPED_METRIC = "lu_state_root_textfile_scraped_unixtime"
 # Categories plus unclassified must reach df used bytes within this share of it.
 TOLERANCE = 0.02
 DEFAULT_TIME_BUDGET_S = 900.0
@@ -108,6 +127,7 @@ class CategorySettings:
     paths: tuple[str, ...]
     retention_days: float | None
     item_depth: int
+    state_roots: tuple[tuple[str, str], ...] = ()  # (normalized_path, state_root_name)
 
 
 @dataclass(frozen=True)
@@ -123,6 +143,8 @@ class Settings:
     prom_out: str
     time_budget_s: float
     filesystems: tuple[FilesystemSettings, ...]
+    state_root_prom: str | None = None
+    state_root_max_age_s: float = DEFAULT_STATE_ROOT_MAX_AGE_S
 
 
 @dataclass
@@ -136,6 +158,7 @@ class CategoryResult:
     missing_paths: int = 0
     unreadable_paths: int = 0
     unreadable_dirs: int = 0  # directories below its paths the walk could not list
+    state_root_paths: int = 0  # configured paths measured via the state-root textfile
     complete: bool = False
 
 
@@ -202,7 +225,12 @@ def _inside(path: str, root: str) -> bool:
 
 def parse_settings(raw: object) -> Settings:
     """Validate a settings document; an unknown key, a wrong type or an overlap is refused, never ignored."""
-    top = _exact_keys(raw, {"schema", "server", "prom_out", "filesystems"}, {"time_budget_s"}, "settings")
+    top = _exact_keys(
+        raw,
+        {"schema", "server", "prom_out", "filesystems"},
+        {"time_budget_s", "state_root_prom", "state_root_max_age_s"},
+        "settings",
+    )
     if top["schema"] != SETTINGS_SCHEMA:
         raise SettingsError(f"settings schema must be {SETTINGS_SCHEMA}")
     server = top["server"]
@@ -211,11 +239,27 @@ def parse_settings(raw: object) -> Settings:
     prom_out = _absolute(top["prom_out"], "prom_out")
     if not prom_out.endswith(".prom"):
         raise SettingsError("prom_out must name a .prom file")
+    raw_sr_prom = top.get("state_root_prom")
+    state_root_prom: str | None = None
+    if raw_sr_prom is not None:
+        state_root_prom = _absolute(raw_sr_prom, "state_root_prom")
+        if not state_root_prom.endswith(".prom"):
+            raise SettingsError("state_root_prom must name a .prom file")
+        if state_root_prom == prom_out:
+            raise SettingsError("state_root_prom must not equal prom_out")
+    raw_sr_max_age = top.get("state_root_max_age_s")
+    if raw_sr_max_age is not None and state_root_prom is None:
+        raise SettingsError("state_root_max_age_s requires state_root_prom")
+    state_root_max_age_s = (
+        DEFAULT_STATE_ROOT_MAX_AGE_S if raw_sr_max_age is None
+        else _positive_number(raw_sr_max_age, "state_root_max_age_s")
+    )
     budget = _positive_number(top.get("time_budget_s", DEFAULT_TIME_BUDGET_S), "time_budget_s")
     if not isinstance(top["filesystems"], list) or not top["filesystems"]:
         raise SettingsError("filesystems must be a non-empty list")
     filesystems: list[FilesystemSettings] = []
     fs_names: set[str] = set()
+    seen_state_roots: set[str] = set()
     for fs_raw in top["filesystems"]:
         fs = _exact_keys(fs_raw, {"name", "path", "categories"}, set(), "filesystem")
         fs_name = _name(fs["name"], "filesystem name")
@@ -227,8 +271,11 @@ def parse_settings(raw: object) -> Settings:
             raise SettingsError("categories must be a list")
         categories: list[CategorySettings] = []
         seen_paths: dict[str, str] = {}
+        fs_state_root_paths: set[str] = set()
         for cat_raw in fs["categories"]:
-            cat = _exact_keys(cat_raw, {"name", "paths"}, {"retention_days", "item_depth"}, "category")
+            cat = _exact_keys(
+                cat_raw, {"name", "paths"}, {"retention_days", "item_depth", "state_roots"}, "category"
+            )
             cat_name = _name(cat["name"], "category name")
             if cat_name == UNCLASSIFIED or any(c.name == cat_name for c in categories):
                 raise SettingsError("category names must be unique and not 'unclassified'")
@@ -244,14 +291,46 @@ def parse_settings(raw: object) -> Settings:
                     if owner == cat_name and (_inside(path, other) or _inside(other, path)):
                         raise SettingsError("paths of one category must not nest")
                 seen_paths[path] = cat_name
+            cat_state_roots: list[tuple[str, str]] = []
+            raw_cat_sr = cat.get("state_roots")
+            if raw_cat_sr is not None:
+                if not isinstance(raw_cat_sr, dict):
+                    raise SettingsError("state_roots must be an object mapping path to root name")
+                seen_cat_sr_paths: set[str] = set()
+                for raw_path, raw_root in raw_cat_sr.items():
+                    sr_path = _absolute(raw_path, "state_root path")
+                    sr_name = _name(raw_root, "state_root name")
+                    if sr_path in seen_cat_sr_paths:
+                        raise SettingsError("duplicate state_root path")
+                    if sr_path not in paths:
+                        raise SettingsError("each state_root path must be listed in category paths")
+                    if sr_name in seen_state_roots:
+                        raise SettingsError("each state_root name may be used once only")
+                    seen_cat_sr_paths.add(sr_path)
+                    seen_state_roots.add(sr_name)
+                    fs_state_root_paths.add(sr_path)
+                    cat_state_roots.append((sr_path, sr_name))
+                if cat_state_roots and state_root_prom is None:
+                    raise SettingsError("state_roots requires state_root_prom")
             retention = cat.get("retention_days")
             retention_days = None if retention is None else _positive_number(retention, "retention_days")
             depth = cat.get("item_depth", 1)
             if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= MAX_ITEM_DEPTH:
                 raise SettingsError(f"item_depth must be an integer from 1 to {MAX_ITEM_DEPTH}")
-            categories.append(CategorySettings(cat_name, paths, retention_days, depth))
+            categories.append(CategorySettings(cat_name, paths, retention_days, depth, tuple(cat_state_roots)))
+        for sr_path in fs_state_root_paths:
+            for other in seen_paths:
+                if other != sr_path and _inside(other, sr_path):
+                    raise SettingsError("no category path may nest inside a state_root path")
         filesystems.append(FilesystemSettings(fs_name, fs_path, tuple(categories)))
-    return Settings(server, prom_out, budget, tuple(filesystems))
+    return Settings(
+        server,
+        prom_out,
+        budget,
+        tuple(filesystems),
+        state_root_prom=state_root_prom,
+        state_root_max_age_s=state_root_max_age_s,
+    )
 
 
 def load_settings(path: Path) -> Settings:
@@ -309,14 +388,82 @@ def _share(info: os.stat_result) -> float:
     return allocated / info.st_nlink
 
 
+def _load_state_root_usage(path_str: str, *, now: float, max_age_s: float) -> dict[str, int] | None:
+    """Read a symlink-free, owner-controlled, fresh state-root Prometheus textfile; return None on any fault."""
+    parts = _components(path_str)
+    if not parts:
+        return None
+    *parents, name = parts
+    try:
+        parent_fd = _open_dir(parents)
+    except OSError:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(parent_fd)
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid not in {os.geteuid(), 0} or info.st_mode & 0o022:
+                return None
+            data = stream.read(STATE_ROOT_PROM_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > STATE_ROOT_PROM_MAX_BYTES:
+        return None
+    try:
+        text = data.decode("utf-8")
+        families = list(text_string_to_metric_families(text))
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        return None
+    ok_values: list[float] = []
+    scraped_values: list[float] = []
+    used: dict[str, int] = {}
+    for family in families:
+        for sample in family.samples:
+            if sample.name == _STATE_ROOT_OK_METRIC:
+                if sample.labels or not math.isfinite(sample.value):
+                    return None
+                ok_values.append(sample.value)
+            elif sample.name == _STATE_ROOT_SCRAPED_METRIC:
+                if sample.labels or not math.isfinite(sample.value):
+                    return None
+                scraped_values.append(sample.value)
+            elif sample.name == _STATE_ROOT_USED_METRIC:
+                if set(sample.labels) != {"root"}:
+                    return None
+                root_name = sample.labels["root"]
+                val = sample.value
+                if (
+                    not NAME_PATTERN.fullmatch(root_name)
+                    or root_name in used
+                    or not math.isfinite(val)
+                    or val < 0
+                    or val > _STATE_ROOT_MAX_BYTES
+                    or not val.is_integer()
+                ):
+                    return None
+                used[root_name] = int(val)
+    if ok_values != [1.0] or len(scraped_values) != 1:
+        return None
+    scraped_at = scraped_values[0]
+    if scraped_at < 0 or scraped_at > now + _STATE_ROOT_CLOCK_SKEW_S or now - scraped_at > max_age_s:
+        return None
+    return used
+
+
 @dataclass
 class _Root:
-    """One resolved category path: a directory descriptor, or a file named in its parent's descriptor."""
+    """One resolved category path: a directory descriptor, a file in its parent's descriptor, or a state-root total."""
 
     category: int
-    fd: int
+    fd: int  # -1 when measured via a state-root aggregate
     name: str | None  # None: ``fd`` is the directory itself; else the file's name inside ``fd``
     info: os.stat_result
+    state_root_bytes: int | None = None
 
 
 class _Walker:
@@ -442,6 +589,7 @@ def _prune_mount_points(fs: FilesystemSettings, root_fd: int, root_mount: int, w
 def _resolve_roots(
     fs: FilesystemSettings, root_fd: int, root_info: os.stat_result, root_mount: int,
     categories: list[CategoryResult], walker: _Walker,
+    state_root_usage: dict[str, int] | None = None,
 ) -> tuple[list[_Root], str]:
     """Open every category path from the filesystem root's descriptor, following no symlink on the way.
 
@@ -455,10 +603,12 @@ def _resolve_roots(
     def off_filesystem(parent_fd: int) -> tuple[list[_Root], str]:
         os.close(parent_fd)
         for root in roots:
-            os.close(root.fd)
+            if root.fd >= 0:
+                os.close(root.fd)
         return [], REASON_OFF_FILESYSTEM
 
     for index, category in enumerate(fs.categories):
+        cat_state_roots = dict(category.state_roots)
         for configured in category.paths:
             *parents, name = _components(os.path.relpath(configured, fs.path))  # settings keep it below
             try:
@@ -497,6 +647,18 @@ def _resolve_roots(
                 categories[index].unreadable_paths += 1
                 continue
             if stat.S_ISDIR(info.st_mode):
+                sr_name = cat_state_roots.get(configured)
+                sr_bytes = None if sr_name is None or state_root_usage is None else state_root_usage.get(sr_name)
+                if sr_bytes is not None:
+                    os.close(parent_fd)
+                    key = (info.st_dev, info.st_ino)
+                    if key == (root_info.st_dev, root_info.st_ino) or key in walker.prune_dirs:
+                        categories[index].unreadable_paths += 1
+                        continue
+                    walker.prune_dirs.add(key)
+                    walker.prune_entries.add((here.st_dev, here.st_ino, name))
+                    roots.append(_Root(index, -1, None, info, state_root_bytes=sr_bytes))
+                    continue
                 try:
                     fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
                 except OSError:
@@ -527,6 +689,7 @@ def _census_filesystem(
     now: float,
     clock: Callable[[], float],
     statvfs: Callable[[int], Any],
+    state_root_usage: dict[str, int] | None = None,
 ) -> FilesystemResult:
     result = FilesystemResult(fs.name)
     categories = [CategoryResult(c.name, c.retention_days) for c in fs.categories]
@@ -544,7 +707,9 @@ def _census_filesystem(
         root_mount = fd_mount_id(root_fd)
         reason = REASON_MOUNTS if root_mount is None else _prune_mount_points(fs, root_fd, root_mount, walker)
         if reason == REASON_NONE and root_mount is not None:
-            roots, reason = _resolve_roots(fs, root_fd, root_info, root_mount, categories, walker)
+            roots, reason = _resolve_roots(
+                fs, root_fd, root_info, root_mount, categories, walker, state_root_usage=state_root_usage
+            )
         result.reason = reason
         if reason == REASON_NONE:
             # Without verified roots nothing is walked, but the sizes and unreadable count below are still read.
@@ -552,6 +717,11 @@ def _census_filesystem(
                 for index, spec in enumerate(fs.categories):
                     before = walker.unreadable_dirs
                     for root in (row for row in roots if row.category == index):
+                        if root.state_root_bytes is not None:
+                            categories[index].bytes += float(root.state_root_bytes)
+                            categories[index].state_root_paths += 1
+                            walker.check_deadline()
+                            continue
                         if root.name is None:
                             total, items = walker.walk(root.fd, root.info, spec.item_depth)
                         else:
@@ -577,11 +747,12 @@ def _census_filesystem(
             usage = None
     finally:
         for root in roots:
-            os.close(root.fd)
+            if root.fd >= 0:
+                os.close(root.fd)
         os.close(root_fd)
     for category in result.categories:
-        if category.unreadable_paths or category.unreadable_dirs:
-            # Part of the category could not be read, so its oldest item and over-limit bytes are unverified.
+        if category.unreadable_paths or category.unreadable_dirs or category.state_root_paths:
+            # Part of the category could not be walked, so its oldest item and over-limit bytes are unverified.
             category.oldest_item_mtime = None
             category.over_limit_bytes = None
         elif category.complete and category.retention_days is not None:
@@ -618,13 +789,22 @@ def run_census(
     *,
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
-    statvfs: Callable[[int], Any] = os.statvfs,
+    statvfs: Callable[[int], Any] | None = None,
 ) -> list[FilesystemResult]:
     """Measure every configured filesystem within the settings' time budget."""
     wall = time.time() if now is None else now
     deadline = clock() + settings.time_budget_s
-    return [_census_filesystem(fs, deadline=deadline, now=wall, clock=clock, statvfs=statvfs)
-            for fs in settings.filesystems]
+    read_vfs = os.statvfs if statvfs is None else statvfs
+    state_root_usage = (
+        None if settings.state_root_prom is None
+        else _load_state_root_usage(settings.state_root_prom, now=wall, max_age_s=settings.state_root_max_age_s)
+    )
+    return [
+        _census_filesystem(
+            fs, deadline=deadline, now=wall, clock=clock, statvfs=read_vfs, state_root_usage=state_root_usage
+        )
+        for fs in settings.filesystems
+    ]
 
 
 # --------------------------------------------------------------------------------------------- output
@@ -645,6 +825,7 @@ def _category_summary(c: CategoryResult, used: int | None, now: float) -> dict[s
         "missing_paths": c.missing_paths,
         "unreadable_paths": c.unreadable_paths,
         "unreadable_dirs": c.unreadable_dirs,
+        "state_root_paths": c.state_root_paths,
         "complete": c.complete,
     }
 
