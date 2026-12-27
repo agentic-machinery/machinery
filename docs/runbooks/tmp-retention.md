@@ -910,6 +910,36 @@ task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
 read only from repository directories. A link or another file type in either
 root still withholds the run.
 
+## Claude worker transcripts (#3198)
+
+Run `.venv/bin/python -m lu_machinery.maintenance.session_transcripts` for a read-only
+candidate count and decimal GB before compression. The estimate includes files that
+can still fail the exclusive-open check or save no space. Scheduled worktree cleanup
+needs both its existing apply mode and `LU_SESSION_TRANSCRIPT_COMPRESS=1`. Leave
+the switch unset until readers are deployed and retention covers gzip siblings.
+
+Only a settled child dispatch can qualify. Its Claude init event must identify the
+session and its transcript must have last changed during that run, at least two
+days ago. Missing evidence, active workers, orchestrators, and sessions outside
+that set stay plain. Linux must grant an exclusive file lease. Publication verifies
+the entire stream before unlinking the original. Existing gzip siblings are never
+overwritten. Both files can survive an interruption. Plain wins whenever present.
+
+Before resuming one session, set `archive` to its absolute `.jsonl.gz` path and run
+`gzip -dk -- "$archive"` with no existing plain file. Wait for success before
+resuming. This keeps the archive. A later write to the plain file moves its mtime
+outside the original run. Compression preserves mtime and changes no expiry setting.
+
+| Reader | Older sessions and missing or stale input |
+| --- | --- |
+| Telemetry tokens, occupancy and session record compactions | Historical reads use the original name with gzip fallback on absence. Unreadable data gives unknown. Occupancy still checks sample age. |
+| Context cost freeze and report | Seven-day scan and existing manifests use logical filenames, original byte counts and mtime. Changed or unreadable sessions are skipped. |
+| Auto mode report | Scans older sessions once across both forms. Read errors propagate. Subagent files stay plain. |
+| Context guard, CTO service, driver state, stop and start hooks, session canary | Live or resumable lanes stay plain even after long idle periods. No archive lookup for missing live identities. |
+| Claude and ACPX adapters | Inspect their own run before settlement. Missing evidence stays unavailable. ACP sessions lack the native dispatch init record. |
+| Home session inventory and retention check | Enumerate all regular files including gzip by age. Unmeasurable roots remain unknown. |
+| Codex adapter, dispatcher, watchdog, digest and native resume | Older rollouts stay plain. Native Codex 0.180.0 dropped a synthetic gzip-only session from thread/list and refused thread/read while the database retained its plain path. |
+
 ## uv cache size and growth (#10827)
 
 The repository tool prints a status row for the private `lu-driver-status`

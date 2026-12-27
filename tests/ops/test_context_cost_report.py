@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
+
 from lu_machinery.ops import context_cost_report as c
 
 
@@ -681,3 +683,18 @@ def test_mutation_and_stdin_results_never_form_polls(tmp_path, harness, name):
     assert m["totals"]["paired_tool_calls"] == c.value(2)
     assert amount(m, "unchanged_polls") == 0
     assert amount(m, "repeated_reads") == 0
+
+
+def test_compression_after_freeze_preserves_manifest_identity(tmp_path):
+    root, manifest = tmp_path / "projects", tmp_path / "manifest"
+    root.mkdir()
+    path = transcript(root, "claude", [r for i in range(20) for r in pair("claude", str(i))])
+    start = datetime.now(UTC) + timedelta(seconds=1)
+    assert c.freeze(manifest, roots={"claude": root}, run_start=start)["sessions"] == 1
+    before = c.report(manifest)["sessions"]
+    archive = path.with_suffix(".jsonl.gz")
+    archive.write_bytes(gzip.compress(path.read_bytes()))
+    os.utime(archive, ns=(path.stat().st_mtime_ns,) * 2)
+    path.unlink()
+    assert before and c.report(manifest)["sessions"] == before
+    assert c.freeze(manifest, roots={"claude": root}, run_start=start)["sessions"] == 1

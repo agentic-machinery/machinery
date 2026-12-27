@@ -91,7 +91,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, codex_account_home
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, task_log_io
 
 # Deepest JSON this module reads (json_depth): session transcript rows, tool-call arguments and its frozen manifest.
 _JSON_MAX_DEPTH = 512
@@ -196,7 +196,7 @@ def obj(raw: Any) -> dict[str, Any]:
 
 def records(path: Path, counters: Counter):
     """Yield one decoded record; drain oversized lines without retaining them."""
-    with path.open("rb") as handle:
+    with task_log_io.open_task_log(path) as handle:
         while chunk := handle.readline(MAX_LINE + 1):
             length = len(chunk)
             if length > MAX_LINE:
@@ -883,18 +883,18 @@ def freeze(
         if root is not None and root.is_dir():
             pattern = "rollout-*.jsonl" if _is_codex_harness(harness) else "*.jsonl"
             # No other roots, worktrees, or home-directory scan.
-            for path in sorted(root.rglob(pattern)):
+            for path in sorted(task_log_io.transcript_paths(root, "**/" + pattern)):
                 if "subagents" in path.parts or path.match("agent-*.jsonl"):
                     continue
                 sid = digest(str(path))[:16]
                 try:
-                    st = path.stat()
-                    if not (start.timestamp() - timedelta(days=7).total_seconds() <= st.st_mtime < start.timestamp()):
+                    st = task_log_io.transcript_info(path, verify=True)
+                    if not (start.timestamp() - timedelta(days=7).total_seconds() <= st.mtime_ns / 1e9 < start.timestamp()):
                         continue
                     count += 1
                     paired = paired_count(path, harness)
-                    after = path.stat()
-                    if (st.st_size, st.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    after = task_log_io.transcript_info(path, verify=True)
+                    if (st.original_bytes, st.mtime_ns) != (after.original_bytes, after.mtime_ns):
                         errors.append({"digest": sid, "reason": "stale_session"})
                         continue
                     if paired < 20:
@@ -905,8 +905,8 @@ def freeze(
                             "path": str(path),
                             "digest": sid,
                             "harness": harness,
-                            "size": st.st_size,
-                            "mtime": st.st_mtime_ns,
+                            "size": st.original_bytes,
+                            "mtime": st.mtime_ns,
                             "paired_tool_calls": paired,
                         }
                     )
@@ -957,13 +957,13 @@ def report(manifest: Path, *, tool_sha: str = "unknown") -> dict:
         if digest(str(path))[:16] != sid or entry["harness"] not in {"codex", "codex:b", "claude"}:
             raise ValueError("invalid_manifest")
         try:
-            st = path.stat()
-            if (st.st_size, st.st_mtime_ns) != (entry["size"], entry["mtime"]):
+            st = task_log_io.transcript_info(path, verify=True)
+            if (st.original_bytes, st.mtime_ns) != (entry["size"], entry["mtime"]):
                 skipped.append({"digest": sid, "reason": "stale_session"})
                 continue
             result = parse_session(path, entry["harness"])
-            st = path.stat()
-            if (st.st_size, st.st_mtime_ns) != (entry["size"], entry["mtime"]):
+            st = task_log_io.transcript_info(path, verify=True)
+            if (st.original_bytes, st.mtime_ns) != (entry["size"], entry["mtime"]):
                 skipped.append({"digest": sid, "reason": "stale_session"})
                 continue
             sessions.append({"digest": sid, "harness": entry["harness"], **result})
