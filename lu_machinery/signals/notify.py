@@ -443,16 +443,28 @@ class FleetCommsNotifier:
                         if str(exc) != "channel_not_found":
                             raise
                         destination = None
-                res = service.publish_message(
-                    sender=self._sender,
-                    body=body,
-                    channel=destination,
-                    recipients=(recipient,),
-                    kind="system",
-                    correlation_id=correlation_id,
-                    idempotency_key=idempotency_key,
-                    provenance={"Agent": self._sender, "Source": "signals", "Via": "fleet-comms"},
-                )
+
+                def publish(target: str | None):
+                    return service.publish_message(
+                        sender=self._sender,
+                        body=body,
+                        channel=target,
+                        recipients=(recipient,),
+                        kind="system",
+                        correlation_id=correlation_id,
+                        idempotency_key=idempotency_key,
+                        provenance={"Agent": self._sender, "Source": "signals", "Via": "fleet-comms"},
+                    )
+
+                try:
+                    res = publish(destination)
+                except AuthorityServiceError as exc:
+                    if destination != ALERT_CHANNEL or str(exc) != "idempotency_key_reused_with_different_payload":
+                        raise
+                    # The channel may have appeared since a direct send. The same key still
+                    # requires the authority to match the original recipient, body and correlation.
+                    destination = None
+                    res = publish(destination)
             msg_id = str(res.message_id or "")
             return DeliveryReceipt(
                 ok=bool(msg_id),

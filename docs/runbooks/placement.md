@@ -373,6 +373,23 @@ commands on the peer go to main instead of the peer's own store:
   lease and attempts;
 - `deliveries ack`, of a delivery addressed to the task, without `--acknowledgment-artifact-id`.
 
+### Read-only helpers of a placed writer
+
+Use `dispatch --mode read-only --worktree` with the helper's agent, model, task ID and brief.
+Main checks the writer's run and the follow-up cap in its order, registers the helper in the
+same repository and sends the start to the writer's peer. A queued helper counts against the cap.
+The helper uses its own task ID for both inbox arguments and as its sender. Its launch broker
+can relay a question to the parent, receive the answer and acknowledge that delivery. The final
+message travels with the sealed result.
+
+The writer gets the helper ID and run nonce on separate lines. Use `status ID --run-nonce NONCE`,
+`wait ID --run-nonce NONCE --reply` or `cancel ID --run-nonce NONCE` through the usual dispatcher.
+Main checks the parent ID and run on the queue ticket and again on the task record after admission.
+A queued start requires a live parent when its turn arrives. Only a verified digest yields a reply.
+An older authority that lacks helper dispatch refuses the request. Upgrade both releases before use.
+
+### Writer scope and reviews
+
 The worker's pre-push owned-path check reads the task's owned paths and grants from main through
 the same relay (`LU_PLACED_WORKTREE` binds it to the worker's checkout on the peer). Its review
 tooling resolves its own commits the same way. Main evaluates the PR's whole

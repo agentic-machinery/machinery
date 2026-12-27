@@ -713,10 +713,12 @@ def test_helper_meets_host_admission_and_a_refusal_keeps_its_place_free(helper, 
     assert cli.main(command) == 0
 
 
-def test_placed_writer_gets_a_clear_refusal_for_a_helper(helper, monkeypatch, capsys):
-    """Defect class: on a second server the start falls through to the sandbox and fails with a memory-cap error."""
+def test_placed_writer_uses_authority_for_helper_not_local_agy_broker(helper, monkeypatch, capsys):
+    """A placed AGY broker only serves test slots. A helper must use the same authority as other placed starts."""
     monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, "/placed")
     monkeypatch.setattr("lu_machinery.fleet_comms.authority.stop_refusal", lambda: None)
-    assert cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"]) == 2
-    assert "relay_helper_placed_unsupported: " in capsys.readouterr().err
-    assert helper.starts == []
+    relay = Mock(return_value=(0, json.dumps({"task_id": HELPER, "run_nonce": CHILD_NONCE})))
+    monkeypatch.setattr(peer_relay, "review_call", relay)
+    assert cli.main([*HELPER_COMMAND, "--task-id", HELPER, "--prompt", "look"]) == 0
+    assert capsys.readouterr().out.splitlines() == [HELPER, CHILD_NONCE]
+    assert relay.call_args.args[0] == "helper-dispatch" and helper.starts == []

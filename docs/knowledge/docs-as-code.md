@@ -68,6 +68,15 @@ A new undocumented part always fails. For changes to older undocumented
 parts, update the document for just the affected part, adding at most one
 new document per part, and map it in the settings.
 
+Use `--base origin/main --warn-legacy` during adoption. The default check
+refuses changes to an already undocumented part. With this option, those
+reminders become warnings, including when a file disappears. Reviewers
+still check whether changed behaviour needs a guide. Add an exact mapping
+as each guide is repaired. From then on the file requires a document
+update or a reviewed reason, even with the option. New undocumented parts,
+missing documents and unapproved weakening of mappings, decisions or
+workflow steps still fail.
+
 Only ordinary code listed under `deferrable` in the trusted base is eligible
 for an urgent deferral. List repository-specific safety and publication paths
 under `protected`. They cannot be deferred, and the same holds for workflow

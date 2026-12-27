@@ -872,9 +872,9 @@ def test_missing_generic_channel_does_not_swallow_or_duplicate_a_monitor_notice(
     notifier = FleetCommsNotifier(plane_root=plane)
     channel, recipient = resolve_lane_recipient("monitor")
 
-    def send(key: str) -> DeliveryReceipt:
+    def send(key: str, body: str = "Page list unavailable") -> DeliveryReceipt:
         return notifier.send(
-            recipient=recipient, channel=channel, body="Page list unavailable",
+            recipient=recipient, channel=channel, body=body,
             idempotency_key=key, correlation_id="signal:pages",
         )
 
@@ -894,6 +894,11 @@ def test_missing_generic_channel_does_not_swallow_or_duplicate_a_monitor_notice(
         assert service.claim_next_delivery("codex-monitor", "test-reader") is None
         configured = service.create_channel(channel)
 
+    # Creating the channel between retries must neither strand nor duplicate the direct send.
+    assert send("first").receipt_id == direct.receipt_id
+    assert not send("first", "Different notice").ok
+    with AuthorityService(root=plane) as service:
+        assert service.claim_next_delivery("codex-monitor", "test-reader") is None
     routed = send("second")
     assert routed.ok and routed.receipt_id
     with AuthorityService(root=plane) as service:

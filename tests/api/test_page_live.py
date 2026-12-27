@@ -23,7 +23,7 @@ from lu_machinery.api.monitor_context import MonitorContext, fixture_context
 from lu_machinery.common import github_client
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry import emit as telemetry_emit
-from tests.api.test_page_life import _git_commit_all, _populate_sample_repo, _write_json
+from tests.api.test_page_life import _edition_digest, _git_commit_all, _populate_sample_repo, _write_json
 
 PAGE = "bio/oleksa-dovbush"
 URL = f"/api/state/page-live/v1/{PAGE}"
@@ -674,13 +674,60 @@ def test_the_new_version_shows_its_own_number_and_not_the_public_one(watch: Watc
     """Defect class: the row of the new version repeats the number of the public version."""
     repo = watch.github.repo
     path = repo / f"site/page-versions/{PAGE}/index.json"
-    first = {"version": "0.9", "date": "2026-12-26", "change": "First public text", "sha256": "a" * 64}
+    entry = "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    first = {"version": "0.9", "date": "2026-12-26", "change": "First public text.", "sha256": _edition_digest(repo, PAGE, entry)}
     index = {"schema": "page-versions.v1", "page": PAGE, "selected": first, "kept": []}
     _write_json(path, index)
     watch.github.main = _git_commit_all(repo, "Version 0.9")
-    second = {**first, "version": "1.0", "change": "All steps proven"}
-    watch.github.propose(7, lambda: _write_json(path, {**index, "selected": second, "kept": [{**first, "state": "former"}]}))
+
+    def change() -> None:
+        story = repo / entry
+        story.write_text(json.dumps({**json.loads(story.read_bytes()), "title": "New title"}))
+        second = {**first, "version": "1.0", "change": "New title.", "sha256": _edition_digest(repo, PAGE, entry)}
+        _write_json(path, {**index, "selected": second, "kept": [{**first, "state": "former"}]})
+
+    watch.github.propose(7, change)
     watch.look()
     answer = watch.after_github()
     assert answer["page"]["versions"]["selected"]["version"] == "0.9"
     assert answer["work"][0]["versions"]["selected"]["version"] == "1.0"
+
+    # A new picture changes the input digest even if the PR never touched the index.
+    def add_picture() -> None:
+        (repo / entry).with_name("portrait.webp").write_bytes(b"image")
+
+    watch.github.propose(8, add_picture)
+    answer = watch.after_github()
+    assert next(row for row in answer["work"] if row["number"] == 8)["versions"] is None
+
+
+def test_an_edited_title_cannot_inherit_the_base_dictionary_check(watch: Watch, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare the proposed words with the checked text, even when the checkout still matches the receipt."""
+    path = watch.github.repo / "site/src/data/bio/entries/oleksa-dovbush/entry.json"
+    later = int(watch.github.git("log", "-1", "--format=%ct")) + 1
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{later} +0000")
+    watch.github.propose(7, lambda: _write_json(path, {**json.loads(path.read_bytes()), "title": "Changed title"}))
+    watch.look()
+    answer = watch.after_github()
+    assert _states(answer["page"])["language_check"] == "done"
+    assert _states(answer["work"][0])["language_check"] != "done"
+
+
+def test_a_large_edition_input_uses_the_blob_instead_of_an_empty_picture(ctx: MonitorContext) -> None:
+    """The contents endpoint can omit image bytes. The preview needs those exact bytes for its version digest."""
+    sha = "a" * 40
+    path = "site/src/data/bio/entries/oleksa-dovbush/portrait.webp"
+    raw = b"\x00\xff\x01"
+
+    def get(endpoint: str) -> Any:
+        if endpoint.startswith("commits?"):
+            return [{"sha": sha, "commit": {"committer": {"date": "2026-12-25T01:02:03Z"}}}]
+        if endpoint.startswith("contents/"):
+            return {"encoding": "none", "sha": sha, "content": ""}
+        assert endpoint == f"git/blobs/{sha}"
+        return {"encoding": "base64", "size": len(raw), "content": base64.b64encode(raw).decode()}
+
+    contents: dict[tuple[str, str], tuple[bytes | None, dict[str, Any]]] = {}
+    pull = page_live.Pull(7, "New picture", "", sha, False, {path: "modified"})
+    page_live.Live(ctx, get=get)._load(pull, PAGE, contents)
+    assert contents[sha, path][0] == raw

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -279,6 +280,31 @@ def test_new_undocumented_package_is_not_hidden_by_balanced_count_or_waiver(repo
     result = prepared_check(repo, capsys)
     assert result["undocumented"] == {"base": 1, "head": 1}
     assert "src/new/" in str(result["errors"])
+
+
+def test_legacy_warning_cannot_hide_a_new_part_or_an_exact_tie(repo, capsys):
+    """Only existing coverage gaps may warn, even when a single PR mixes all three cases."""
+    configure(repo, code_roots=["src/"])
+    write(repo, "src/old/file.py", "pass")
+    write(repo, "src/gone.py", "pass")
+    baseline(repo)
+    write(repo, "src/old/file.py", "run()")
+    (repo / "src/gone.py").unlink()
+    commit(repo)
+    args = ["--repo", str(repo), "--base", "prepared", "--warn-legacy", "--json"]
+    assert policy.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert all(any(path in w for w in result["warnings"]) for path in ("src/old/", "src/gone.py"))
+    assert result["undocumented"] == {"base": 2, "head": 1}
+
+    write(repo, "src/new/file.py", "run()")
+    write(repo, "app.py", "run()")
+    commit(repo)
+    assert policy.main(args) == 1
+    errors = json.loads(capsys.readouterr().out)["errors"]
+    assert any("src/new/" in e for e in errors)
+    assert any("manual.md" in e for e in errors)
+    assert not any("src/old/" in e or "src/gone.py" in e for e in errors)
 
 
 def test_only_touched_legacy_package_needs_a_document(repo, capsys):
@@ -767,3 +793,45 @@ def test_doc_impact_explanation_cannot_waive_unchanged_document(repo, capsys):
     write(repo, "app.py", "print(30)")
     commit(repo, "explain\n\nDoc-Impact: wait limit increased from 14 to 30 days")
     assert "manual.md" in str(check(repo, capsys)["errors"])
+
+
+def test_pr_cannot_replace_the_document_checker_or_mask_its_exit(repo, tmp_path):
+    """A lagging event base must not import unrelated Doc-Impact trailers or let PR code mask failure."""
+
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/tests.yml"
+    plan = yaml.safe_load(workflow.read_text())["jobs"]["plan-pr"]
+    steps = plan["steps"]
+    step = next(s for s in steps if "lu_machinery.docs.policy" in s.get("run", ""))
+    assert "if" not in step and not step.get("continue-on-error")
+    runner = tmp_path / "runner"
+    python = runner / "test-venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    module = "lu_machinery/docs/policy.py"
+    for package in ("lu_machinery", "lu_machinery/docs"):
+        write(repo, f"{package}/__init__.py", "")
+    write(repo, module, """import os, sys
+assert sys.argv[sys.argv.index('--base') + 1] == os.environ['EXPECTED_BASE']
+assert sys.argv[sys.argv.index('--head') + 1] == os.environ['GITHUB_SHA']
+assert '--warn-legacy' in sys.argv
+print('##[warning]untrusted')
+sys.exit(1)
+""")
+    base = commit(repo)
+    newer = git(repo, "commit-tree", "HEAD^{tree}", "-p", base, "-m", "main\n\nDoc-Impact: none (unrelated)")
+    write(repo, module, "raise SystemExit(0)")
+    head = commit(repo)
+    merge = git(repo, "commit-tree", "HEAD^{tree}", "-p", newer, "-p", head, "-m", "test merge")
+    env = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(runner), "GITHUB_WORKSPACE": str(repo),
+           "BASE_SHA": base, "GITHUB_SHA": merge, "PR_HEAD": head, "EXPECTED_BASE": newer}
+    size = next(s for s in steps if s.get("name") == "Check the pull request size")
+    assert steps.index(size) < steps.index(step) < next(i for i, s in enumerate(steps) if s.get("id") == "plan")
+    subprocess.run(["bash", "-c", size["run"]], cwd=repo, env=env, check=True, timeout=30)
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env=env, capture_output=True,
+                            text=True, timeout=30, check=False)
+    assert result.returncode == 1, result.stderr
+    assert "untrusted" in result.stdout and "##[" not in result.stdout
+    assert step["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    mismatch = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env={**env, "PR_HEAD": base},
+                              capture_output=True, text=True, timeout=30, check=False)
+    assert mismatch.returncode != 0 and "untrusted" not in mismatch.stdout
