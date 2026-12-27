@@ -2109,3 +2109,31 @@ def test_publication_refreshes_a_verified_source_correction_without_publishing_a
     updated = page_history.read(root, PERSON)["publication"]
     assert updated["head"] == HEAD
     assert updated["verdict"] == updated["steps"]["final_read"] == updated["steps"]["source_check"] == "proved"
+
+
+@pytest.mark.parametrize("changed", [SOURCES, "plans/bio-drafts/person/sources.md"])
+def test_deployed_proof_correction_renews_only_its_page_when_old_commit_is_missing_locally(life, publish, capsys, changed):
+    """A source-only merge was lost once deployed if the publisher lacked the receipt's old Git object."""
+    root, _, api, *_, prove = life
+    assert prove(capsys)[0] == 0
+    tree_api(api, LIFE)
+    plan = "plans/workflow/life.json"
+    workflow = json.loads((root / plan).read_text())
+    workflow["steps"].append({
+        "id": "sources", "required_for_publish": True,
+        "proof": {"kind": "file", "path": "plans/bio-drafts/{slug}-sources/sources.md",
+                  "paths": ["plans/bio-drafts/{slug}/sources.md"]},
+    })
+    files = {path: (root / path).read_text() for path in (
+        LIFE, SOURCES, f"plans/teacher-reads/{PERSON}.json", f"site/page-versions/{PERSON}/index.json")}
+    files.update({plan: json.dumps(workflow), "plans/bio-drafts/person/sources.md": "Corrected source."})
+    old = page_history.publication_result(BASE, [("teacher_read", "proved"), ("source_check", "proved")])
+    for page in (PERSON, "bio/other"):
+        page_history.add(root, page, {}, publication=old)
+    api[f"compare/{BASE}...{HEAD}?per_page=1"] = {
+        "status": "ahead", "files": [{"filename": changed, "status": "modified"}]}
+    assert publish(files, [], base=HEAD) is None
+    updated = page_history.read(root, PERSON)["publication"]
+    assert updated["head"] == HEAD
+    assert updated["verdict"] == updated["steps"]["sources"] == updated["steps"]["source_check"] == "proved"
+    assert page_history.read(root, "bio/other")["publication"] == old

@@ -835,7 +835,7 @@ def doc_source(page, read):
     return found[0] if len(found) == 1 else (None, None)
 
 
-def form_only_repair(page, alias, read, base):
+def form_only_repair(page, workflow_path, read, base):
     """Prove a pre-check docs page changed only in exercise form since the live deployment."""
     waiting = base(BEFORE_CHECK)
     if waiting is None:
@@ -845,7 +845,7 @@ def form_only_repair(page, alias, read, base):
     entry = waiting.get(page)
     if not isinstance(entry, str) or not FINGERPRINT.fullmatch(entry):
         return False
-    if base.raw(f"{page_life.WORKFLOW_DIR_REL}/{alias}.json") is not None:
+    if base.raw(workflow_path) is not None:
         return False
     kind, slug = page.split("/")
     if base.raw(RECORD.format(kind=kind, slug=slug)) is not None:
@@ -932,6 +932,19 @@ def language_current(page, path, read, get, target_sha):
                                       timeout=page_life._GIT_TIMEOUT_S, max_depth=page_life._MAX_JSON_DEPTH)
 
 
+def _proof_paths(kind, slug, spec, read):
+    if "{unit}" in spec.get("path", ""):
+        unit = page_state.parse_units(read.raw("plans/a1-course/lessons.tsv")).get(slug)
+        if not unit:
+            raise page_state.Invalid("missing lesson unit")
+        spec, _ = page_life._unit_paths(spec, [], unit)
+    paths = [page_life._expand_template(t, kind=kind, slug=slug)
+             for t in (spec.get("path"), *spec.get("paths", [])) if t]
+    if not all(paths):
+        raise page_state.Invalid("invalid proof path")
+    return paths
+
+
 def local_steps(page, read, required, get, target_sha):
     """Check workflow evidence not covered by the run, comment and review readers."""
     kind, slug = page.split("/")
@@ -942,14 +955,8 @@ def local_steps(page, read, required, get, target_sha):
                    "ukrainian_check", "final_read", "source_check", "review_of_record"}:
             continue
         try:
-            if "{unit}" in spec.get("path", ""):
-                units = page_state.parse_units(read.raw("plans/a1-course/lessons.tsv"))
-                if not units.get(slug):
-                    raise page_state.Invalid("missing lesson unit")
-                spec, _ = page_life._unit_paths(spec, [], units[slug])
-            paths = [page_life._expand_template(t, kind=kind, slug=slug)
-                     for t in (spec.get("path"), *spec.get("paths", [])) if t]
-            if not paths or not all(paths):
+            paths = _proof_paths(kind, slug, spec, read)
+            if not paths:
                 raise page_state.Invalid("missing or invalid proof path")
             if proof_kind == "file":
                 if not any((read.raw(p) or b"").strip() for p in paths):
@@ -993,17 +1000,21 @@ def approval_matches_base(page, owner, base, path, sound_path):
     return bool(approved and page_life._sound_digest((base(sound_path) or {}).get("sound")) == approved)
 
 
+def _workflow_path(kind):
+    alias = {"bio": "life", "hist": "history"}.get(kind, kind)
+    return f"{page_life.WORKFLOW_DIR_REL}/{alias}.json"
+
+
 def prove(page, read, get, pr=None, target_sha=None, public=None, review_data=None):
     step = "teacher_read"
     try:
         kind, slug = page.split("/")
-        alias = {"bio": "life", "hist": "history"}.get(kind, kind)
-        workflow_path = f"{page_life.WORKFLOW_DIR_REL}/{alias}.json"
+        workflow_path = _workflow_path(kind)
         workflow = read(workflow_path)
         base = public if public is not None else public_reader(get)
         if read.raw(workflow_path) is None and kind not in NEW_WORKFLOWS and read.raw(RECORD.format(kind=kind, slug=slug)) is None:
             step = "before_check"
-            if form_only_repair(page, alias, read, base):
+            if form_only_repair(page, workflow_path, read, base):
                 yield Step(page, step, 0, "exercise form only")
                 return
             step = "teacher_read"
@@ -1406,25 +1417,27 @@ def target(get, head, pages, pr=None, public=None, metadata=(), *, read=None, re
         yield from prove(page, read, get, pr, head, base, review_data)
 
 
-def comparison(get, base, head, metadata=None, *, corrections=None):
+def _comparison_files(get, base, head):
     if not SHA.fullmatch(base) or not SHA.fullmatch(head):
         raise ValueError
     diff = get(f"compare/{base}...{head}?per_page=1")
     if diff["status"] not in ("ahead", "identical") or not isinstance(diff["files"], list):
         raise ValueError
+    # GitHub truncates the file list at 300.
+    return local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
+
+
+def comparison(get, base, head, metadata=None):
+    files = _comparison_files(get, base, head)
     if metadata is None:
         metadata = set()
-    # GitHub truncates the file list at 300.
-    files = local_files(base, head) if len(diff["files"]) >= 300 else diff["files"]
-    if corrections is not None:
-        corrections.update(recorded(files))
     return sorted(set(changed(files, metadata)) - deleted_pages(files, get, head))
 
 
 def local_files(base, head):
     changes = subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-status", "-z", base, *([head] if head else []), "--"],
-        cwd=product_root(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
+        cwd=product_root(), env=sanitized_git_env(), timeout=page_life._GIT_TIMEOUT_S, stderr=subprocess.DEVNULL,
     ).decode().rstrip("\0")
     fields = iter(changes.split("\0") if changes else ())
     return [dict(filename=path, status="removed" if status == "D" else "modified")
@@ -1443,14 +1456,27 @@ def deployment(get):
     raise ValueError
 
 
-def _refresh_corrections(get, public, head, pages, corrections):
+def _proof_inputs(page, read):
+    """Resolve the required files from the same workflow as prove, including alternative source paths."""
+    kind, slug = page.split("/")
+    workflow = read(_workflow_path(kind))
+    required = {step["id"]: step["proof"] for step in workflow["steps"] if step["required_for_publish"]}
+    required["teacher_read"] = {"path": RECORD, **required.get("teacher_read", {})}
+    if kind in SWITCH:
+        required["source_check"] = {"path": SOURCES, **required.get("source_check", {})}
+    return {path for spec in required.values() for path in _proof_paths(kind, slug, spec, read)}
+
+
+def _refresh_corrections(get, public, head, pages):
     """Late proof-only edits do not gate publication. Replace a previous verdict only on full proof.
 
     Include already deployed corrections: a previous publisher may not have considered them,
     or the evidence may have been unavailable. Never stamp an old verdict with a new SHA.
     """
     state = batch_state_dir()
-    for kind in SWITCH:
+    read = contents(get, head)
+    differences = {}
+    for kind in sorted(NEW_WORKFLOWS):
         for path in (state / page_history.DIR_NAME / kind).glob("*.json"):
             page = f"{kind}/{path.stem}"
             if page in pages or not page_state.VERSIONED.fullmatch(page):
@@ -1459,13 +1485,15 @@ def _refresh_corrections(get, public, head, pages, corrections):
             previous = saved.get("head") if isinstance(saved, dict) else None
             if not isinstance(previous, str) or not SHA.fullmatch(previous) or previous == head:
                 continue
-            if page not in corrections:
-                paths = [name.format(kind=kind, slug=path.stem) for name in (SOURCES, RECORD)]
-                if subprocess.run(["git", "diff", "--quiet", previous, head, "--", *paths], cwd=product_root(),
-                                  env=sanitized_git_env(), timeout=page_life._GIT_TIMEOUT_S, capture_output=True,
-                                  check=False).returncode != 1:
-                    continue
-            rows = list(target(get, head, [page], public=public))
+            if previous not in differences:
+                try:
+                    differences[previous] = {f["filename"] for f in local_files(previous, head)}
+                except subprocess.CalledProcessError:
+                    files = _comparison_files(get, previous, head)
+                    differences[previous] = set(integration_sweep.pr_file_paths(files))
+            if _proof_inputs(page, read).isdisjoint(differences[previous]):
+                continue
+            rows = list(target(get, head, [page], public=public, read=read))
             if any(row.step == HIDDEN or (row.step == "version" and row.reason.startswith("draft of ")) for row in rows):
                 continue
             result = page_history.publication_result(head, ((row.step, row.outcome) for row in rows))
@@ -1482,8 +1510,7 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
         base_sha = deployment(get)
         public = contents(get, base_sha)
         metadata: set[str] = set()
-        corrections: set[str] = set()
-        pages = comparison(get, base_sha, head, metadata, corrections=corrections)
+        pages = comparison(get, base_sha, head, metadata)
         for page in pages:
             rows = list(target(get, head, [page], public=public, metadata=metadata))
             if not rows or (len(rows) == 1 and rows[0].step == "version" and not rows[0].code):
@@ -1514,7 +1541,7 @@ def publication(reader, cwd, env) -> tuple[str | None, str | None]:
                 page_history.add(batch_state_dir(), page, {"tasks": tasks}, publication=result if tracked else None)
         if not refusals:
             try:
-                _refresh_corrections(get, public, head, pages, corrections)
+                _refresh_corrections(get, public, head, pages)
             except UNKNOWN:
                 print("Late publication evidence unavailable. Keeping earlier receipts.", file=sys.stderr)
         if head != get("commits/main")["sha"]:
