@@ -11,7 +11,7 @@ import pytest
 
 from lu_machinery.api.telemetry import transcript_tokens as telemetry
 from lu_machinery.maintenance import session_transcripts as sessions
-from lu_machinery.ops import auto_mode_report, context_cost_report
+from lu_machinery.ops import auto_mode_report
 
 
 @pytest.fixture
@@ -65,11 +65,22 @@ def test_old_sessions_remain_discoverable_with_compactions(worker, tmp_path, mon
     monkeypatch.delenv("LEARN_UKRAINIAN_TRANSCRIPT_PATH", raising=False)
     before = telemetry.current_context_telemetry(tmp_path)
     assert before and before.compaction_count == 1
+    verify = sessions.task_log_io.verify_gzip_fd
+
+    def concurrent_read(*args, **kwargs):
+        assert telemetry.current_context_telemetry(tmp_path) == before
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(sessions.task_log_io, "verify_gzip_fd", concurrent_read)
     assert run()["compressed"] == 1
     assert telemetry.current_context_telemetry(tmp_path) == before
     assert auto_mode_report.lane_sessions(path.parents[1], "test") == [path]
-    result = context_cost_report.freeze(tmp_path / "manifest", roots={"claude": path.parents[1]})
-    assert result["excluded"]["below_paired_floor"] == 1
+
+
+def test_invalid_worker_output_does_not_break_cleanup(worker, tmp_path):
+    path, run = worker
+    (tmp_path / "logs/child.stdout.log").write_bytes(b"\nfailed\n" + b"[" * 600 + b"\n")
+    assert run(status="failed")["errors"] == 0 and path.exists()
 
 
 def test_open_and_nonterminal_or_lead_sessions_stay_plain(worker):

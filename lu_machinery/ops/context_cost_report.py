@@ -87,6 +87,7 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -862,6 +863,11 @@ def write_private(path: Path, payload: dict) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _session_stat(path: Path) -> SimpleNamespace:
+    info = task_log_io.transcript_info(path, verify=True)
+    return SimpleNamespace(st_size=info.original_bytes, st_mtime_ns=info.mtime_ns, st_mtime=info.mtime_ns / 1e9)
+
+
 def freeze(
     manifest: Path,
     *,
@@ -888,13 +894,13 @@ def freeze(
                     continue
                 sid = digest(str(path))[:16]
                 try:
-                    st = task_log_io.transcript_info(path, verify=True)
-                    if not (start.timestamp() - timedelta(days=7).total_seconds() <= st.mtime_ns / 1e9 < start.timestamp()):
+                    st = _session_stat(path)
+                    if not (start.timestamp() - timedelta(days=7).total_seconds() <= st.st_mtime < start.timestamp()):
                         continue
                     count += 1
                     paired = paired_count(path, harness)
-                    after = task_log_io.transcript_info(path, verify=True)
-                    if (st.original_bytes, st.mtime_ns) != (after.original_bytes, after.mtime_ns):
+                    after = _session_stat(path)
+                    if (st.st_size, st.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         errors.append({"digest": sid, "reason": "stale_session"})
                         continue
                     if paired < 20:
@@ -905,8 +911,8 @@ def freeze(
                             "path": str(path),
                             "digest": sid,
                             "harness": harness,
-                            "size": st.original_bytes,
-                            "mtime": st.mtime_ns,
+                            "size": st.st_size,
+                            "mtime": st.st_mtime_ns,
                             "paired_tool_calls": paired,
                         }
                     )
@@ -957,13 +963,13 @@ def report(manifest: Path, *, tool_sha: str = "unknown") -> dict:
         if digest(str(path))[:16] != sid or entry["harness"] not in {"codex", "codex:b", "claude"}:
             raise ValueError("invalid_manifest")
         try:
-            st = task_log_io.transcript_info(path, verify=True)
-            if (st.original_bytes, st.mtime_ns) != (entry["size"], entry["mtime"]):
+            st = _session_stat(path)
+            if (st.st_size, st.st_mtime_ns) != (entry["size"], entry["mtime"]):
                 skipped.append({"digest": sid, "reason": "stale_session"})
                 continue
             result = parse_session(path, entry["harness"])
-            st = task_log_io.transcript_info(path, verify=True)
-            if (st.original_bytes, st.mtime_ns) != (entry["size"], entry["mtime"]):
+            st = _session_stat(path)
+            if (st.st_size, st.st_mtime_ns) != (entry["size"], entry["mtime"]):
                 skipped.append({"digest": sid, "reason": "stale_session"})
                 continue
             sessions.append({"digest": sid, "harness": entry["harness"], **result})

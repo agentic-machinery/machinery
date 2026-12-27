@@ -912,23 +912,10 @@ root still withholds the run.
 
 ## Claude worker transcripts (#3198)
 
-Run `.venv/bin/python -m lu_machinery.maintenance.session_transcripts` for a read-only
-candidate count and decimal GB before compression. The estimate includes files that
-can still fail the exclusive-open check or save no space. Scheduled worktree cleanup
-needs both its existing apply mode and `LU_SESSION_TRANSCRIPT_COMPRESS=1`. Leave
-the switch unset until readers are deployed and retention covers gzip siblings.
-
-Only a settled child dispatch can qualify. Its Claude init event must identify the
-session and its transcript must have last changed during that run, at least two
-days ago. Missing evidence, active workers, orchestrators, and sessions outside
-that set stay plain. Linux must grant an exclusive file lease. Publication verifies
-the entire stream before unlinking the original. Existing gzip siblings are never
-overwritten. Both files can survive an interruption. Plain wins whenever present.
-
-Before resuming one session, set `archive` to its absolute `.jsonl.gz` path and run
-`gzip -dk -- "$archive"` with no existing plain file. Wait for success before
-resuming. This keeps the archive. A later write to the plain file moves its mtime
-outside the original run. Compression preserves mtime and changes no expiry setting.
+Preview candidate files and decimal GB with `.venv/bin/python -m lu_machinery.maintenance.session_transcripts`. Scheduled cleanup requires apply mode and `LU_SESSION_TRANSCRIPT_COMPRESS=1` (off by default).
+Only settled child sessions identified by a Claude init event and last modified during that run at least two days ago qualify. Open files and files that cannot shrink may count in preview but stay plain.
+Compression preserves mtime and verifies the archive before unlinking. If interrupted, plain takes precedence. Expiry settings stay unchanged.
+Before resuming, set `archive` to the absolute `.jsonl.gz` path. With no existing plain copy, run `gzip -dk -- "$archive"` and wait for success. This keeps the archive.
 
 | Reader | Older sessions and missing or stale input |
 | --- | --- |

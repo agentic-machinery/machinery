@@ -22,20 +22,23 @@ def _worker_session(root: Path, record: dict, cutoff: float) -> tuple[str, float
     # Dispatch starts a fresh Claude -p session, never --resume. Require its own
     # native init event inside this run, not a UUID mentioned in prompt text.
     if (record.get("agent") != "claude" or record.get("orchestrator")
-            or record.get("options", {}).get("orchestrator_stream") or not record.get("parent_task_id")):
+            or (record.get("options") or {}).get("orchestrator_stream") or not record.get("parent_task_id")):
         return None
     start = task_log_io.run_not_before(record)
     reason, end = retention._record_settlement(record, cutoff)
     if reason or not start or not end:
         return None
     log = root / "logs" / f"{record['task_id']}.stdout.log"
-    with task_log_io.open_task_log(log, not_before=start, max_bytes=1024**2, allow_truncate=True) as stream:
+    with task_log_io.open_task_log(log, not_before=start, max_bytes=retention._MAX_RECORD_BYTES, allow_truncate=True) as stream:
         if stream.mtime_ns / 1e9 < start.timestamp():
             return None
         for raw in stream:
             if not raw.endswith(b"\n"):
                 break
-            event = json_depth.loads(raw, max_depth=512)
+            try:
+                event = json_depth.loads(raw, max_depth=json_depth.MAX_DEPTH_CEILING)
+            except (ValueError, RecursionError):
+                continue
             if isinstance(event, dict) and event.get("type") == "system" and event.get("subtype") == "init":
                 sid = event.get("session_id")
                 if isinstance(sid, str) and scratch._SESSION_RE.fullmatch(sid):
@@ -105,7 +108,7 @@ def sweep(*, apply: bool = False) -> dict:
                             report["compressed"] += int(outcome == "compressed")
                             report["saved"] += raw - stored
                             report["withheld"] += int(outcome != "compressed")
-                except FileNotFoundError:
+                except (FileNotFoundError, task_log_io.StaleTaskLogError):
                     continue
                 except (OSError, ValueError, TypeError, AttributeError, OverflowError):
                     report["errors"] += 1
@@ -116,14 +119,10 @@ if __name__ == "__main__":
     argparse.ArgumentParser(
         description="Estimate Claude transcript compression candidates.\nUse for planning. Only scheduled cleanup can apply.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"""Examples:
-  .venv/bin/python -m {scratch._mod('maintenance', 'session_transcripts')}
-Outputs:
-  JSON counts and decimal GB on stdout. No changes.
-Exit codes:
-  0 complete, 1 inventory errors, 2 invalid arguments.
-Related:
-  docs/runbooks/tmp-retention.md (#3198)
+        epilog=f"""Examples: .venv/bin/python -m {scratch._mod('maintenance', 'session_transcripts')}
+Outputs: JSON counts and decimal GB on stdout. No changes.
+Exit codes: 0 complete, 1 inventory errors, 2 invalid arguments.
+Related: docs/runbooks/tmp-retention.md (#3198)
 """,
     ).parse_args()
     summary = sweep()

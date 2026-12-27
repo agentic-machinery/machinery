@@ -318,6 +318,14 @@ class TaskLogStream(io.BufferedReader):
         return self._bounded.bytes_read
 
 
+def _open_raw(directory: int, name: str) -> int:
+    try:
+        return safe_open_below(directory, name, os.O_RDONLY)
+    except BlockingIOError:
+        os.sched_yield()  # A nonblocking reader can race the initial lease downgrade.
+        return safe_open_below(directory, name, os.O_RDONLY)
+
+
 def open_task_log_below(
     dir_fd: int,
     name: str,
@@ -331,7 +339,7 @@ def open_task_log_below(
     _validate_max_bytes(max_bytes)
     threshold_ns = _not_before_ns(not_before)
     try:
-        fd = safe_open_below(dir_fd, name, os.O_RDONLY)
+        fd = _open_raw(dir_fd, name)
         source = "raw"
     except FileNotFoundError:
         if name.endswith(".gz"):
@@ -533,7 +541,7 @@ def inspect_task_log_below(
         except FileNotFoundError:
             has_gz = False
     try:
-        fd = safe_open_below(dir_fd, name, os.O_RDONLY)
+        fd = _open_raw(dir_fd, name)
     except FileNotFoundError:
         if name.endswith(".gz"):
             raise
@@ -659,7 +667,7 @@ def compress_task_log_below(
     def _source_unchanged() -> bool:
         if verify_unchanged is not None and not verify_unchanged():
             return False
-        if transcript and src_fd is not None and fcntl.fcntl(src_fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK:
+        if transcript and src_fd is not None and fcntl.fcntl(src_fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
             return False
         if expected_id is None:
             return True
@@ -680,13 +688,13 @@ def compress_task_log_below(
         elif entry_identity(src_info) != expected_id:
             return "compress_refused", 0, 0
         if transcript:
-            # Linux refuses a write lease for any other opener or mapping. A competing
-            # open breaks the lease (SIGURG defaults to ignored), checked before unlink.
+            # Prove no openers, then admit readers. A writer breaks the read lease.
             if (src_info.st_nlink != 1 or src_info.st_mode & 0o7000 or not hasattr(fcntl, "F_SETLEASE")
                     or signal.getsignal(signal.SIGURG) not in (signal.SIG_DFL, signal.SIG_IGN)):
                 return "compress_refused", 0, 0
             fcntl.fcntl(src_fd, fcntl.F_SETSIG, signal.SIGURG)
             fcntl.fcntl(src_fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            fcntl.fcntl(src_fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
         if src_info.st_size <= min_bytes:
             return "below_compress_threshold", 0, 0
         if not _source_unchanged():
