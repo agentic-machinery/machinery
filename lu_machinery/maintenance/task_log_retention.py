@@ -1016,7 +1016,8 @@ def sweep(
                                     entry.state, entry.reason = "held", "family_apply_interrupted"
                     # Clean orphan staging links after expiry unlink so unlinking a hard-linked tmp
                     # never bumps a doomed .gz file's ctime before _apply_family checks it (#3718 F3).
-                    if apply and compress and blocked.get(task_id) is None and not _family_hold(task_id, family, keep):
+                    # Settlement itself stages .compress.*.tmp files, so default --apply cleans them too (#3859 F1).
+                    if apply and blocked.get(task_id) is None and not _family_hold(task_id, family, keep):
                         result.cleaned_tmp += _cleanup_compress_tmp(family, fds)
                     if apply and compress and any(entry.compress_eligible for entry in family):
                         for entry in family:

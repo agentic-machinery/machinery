@@ -791,7 +791,10 @@ def _ledger_source(batch_state: Path, parts: Sequence[str], pattern: str, ids: S
 
 def _log_sources(batch_state: Path, ids: Sequence[str], runs: Iterable[tuple[str, str]],
                  settings: QuerySettings) -> dict[str, dict[str, Any]]:
-    """The task's own log files by stream: their count and total size, never their text or location."""
+    """The task's own log files by stream: count and total stored on-disk size (compressed size once settled).
+
+    Never returns log text or locations.
+    """
     names = {stream: [f"{task_id}.{stream}.log" for task_id in ids] for stream in _LOG_STREAMS}
     names.update({f"sources.{nonce}": [f"{task_id}.{nonce}.sources.jsonl"] for task_id, nonce in sorted(runs)})
     try:

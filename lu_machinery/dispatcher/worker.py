@@ -371,6 +371,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 ).total_seconds()
                 current.update(git.snapshot_delivery(_spec(current, {}), current))
                 change_audit.settle(current, _spec(current, {}).worktree, placed=bool(_placed_server(current)))
+                if current.get("worktree_disposition_reason") != "task_record_damaged":
+                    current["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
                 store.replace(current, path)
                 if current.get("worktree_disposition_reason") != "task_record_damaged":
                     _reap_settled(current, patience=0)
@@ -2571,28 +2573,38 @@ def _compress_settled_logs(record: dict, *, liveness_kept: bool = False) -> bool
     if (hold := _task_log_hold_reason(task_id, record)) is not None:
         return _set_log_compression(record, {"stdout": hold, "stderr": hold})
     if liveness_kept or _text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS:
-        return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+        if "log_compression" in record:
+            return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+        return False
     try:
         provider_alive = _provider_alive(record)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         provider_alive = None
     if provider_alive is not False:
-        return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+        if "log_compression" in record:
+            return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+        return False
     pid = record.get("pid")
     if type(pid) is int and pid != os.getpid():
         try:
             from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
             if worker_liveness(record) is not False:
-                return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+                if "log_compression" in record:
+                    return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+                return False
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, ImportError):
-            return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+            if "log_compression" in record:
+                return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+            return False
     try:
         from lu_machinery.config_layer import ConfigLayerError, load_config_data
 
         min_bytes = int(load_config_data("task_log_retention.yaml")["compression"]["min_bytes"])
     except (ConfigLayerError, OSError, ValueError, KeyError, TypeError, ImportError):
-        return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+        if "log_compression" in record:
+            return _set_log_compression(record, {"stdout": "deferred", "stderr": "deferred"})
+        return False
     try:
         path = store.record_path(task_id)
     except ValueError:
@@ -2606,9 +2618,7 @@ def _compress_settled_logs(record: dict, *, liveness_kept: bool = False) -> bool
         return _set_log_compression(record, {"stdout": "compress_refused", "stderr": "compress_refused"})
     try:
         task_log_io.cleanup_compress_tmp_below(logs_fd, task_id)
-        if type(pid) is int and pid == os.getpid():
-            with contextlib.suppress(OSError, ValueError):
-                sys.stderr.flush()
+        is_live_supervisor = type(pid) is int and pid == os.getpid()
 
         def _record_unchanged() -> bool:
             try:
@@ -2627,9 +2637,28 @@ def _compress_settled_logs(record: dict, *, liveness_kept: bool = False) -> bool
 
         outcomes: dict[str, str] = {}
         for stream in ("stdout", "stderr"):
+            name = f"{task_id}.{stream}.log"
+            # While the supervisor itself is still running, fd 2 points at stderr.log; defer large
+            # stderr until after supervisor exit so post-settlement diagnostics are not unlinked (#3859 F3).
+            if stream == "stderr" and is_live_supervisor:
+                try:
+                    info = os.stat(name, dir_fd=logs_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    outcomes[stream] = "missing"
+                    continue
+                except OSError:
+                    outcomes[stream] = "compress_refused"
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                    outcomes[stream] = "compress_refused"
+                elif info.st_size <= min_bytes:
+                    outcomes[stream] = "below_compress_threshold"
+                else:
+                    outcomes[stream] = "deferred"
+                continue
             outcome, _before, _after = task_log_io.compress_task_log_below(
                 logs_fd,
-                f"{task_id}.{stream}.log",
+                name,
                 task_id=task_id,
                 min_bytes=min_bytes,
                 verify_unchanged=_record_unchanged,
@@ -5265,6 +5294,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                     if schema_rejection is not None and record["status"] == "failed" and record["error"] == error:
                         record.update(error="review_structured_reply_invalid", schema_rejection_detail=schema_rejection)
                     verdict_record.mark(record)
+                    if record.get("worktree_disposition_reason") != "task_record_damaged":
+                        record["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
                     try:
                         store.replace(record, path, require_existing=True)
                     except store.TaskRecordError:

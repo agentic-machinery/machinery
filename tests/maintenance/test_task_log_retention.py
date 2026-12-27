@@ -1746,6 +1746,7 @@ def test_settlement_compresses_logs_and_preserves_all_normal_consumers_before_an
             "stderr_excerpt": summary["stderr_log_excerpt"],
             "readiness_tools": [(c.name, c.command, c.error) for c in readiness_calls],
             "query_states": {k: (v["state"], v.get("count")) for k, v in log_sources.items()},
+            "query_bytes": {k: v.get("bytes") for k, v in log_sources.items()},
             "burn_total": session.total,
             "burn_complete": session.complete,
         }
@@ -1759,10 +1760,13 @@ def test_settlement_compresses_logs_and_preserves_all_normal_consumers_before_an
     assert str(before["stdout_excerpt"]).endswith("\n[truncated]")
     assert str(before["stderr_excerpt"]).endswith("\n[truncated]")
     assert before["query_states"] == {"stdout": ("present", 1), "stderr": ("present", 1)}
+    assert before["query_bytes"] == {"stdout": len(stdout_bytes), "stderr": len(stderr_bytes)}
     assert before["burn_complete"] is True and before["burn_total"].input == 1500  # type: ignore[attr-defined]
 
     # Settle through worker._reap_settled (under task_state_lock, same chokepoint as _supervise/_observe).
     with store.task_state_lock(record_path):
+        record["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
+        store.replace(record, record_path, require_existing=True, settlement_retry=True)
         worker._reap_settled(record, patience=0)
         store.replace(record, record_path, require_existing=True, settlement_retry=True)
 
@@ -1777,7 +1781,84 @@ def test_settlement_compresses_logs_and_preserves_all_normal_consumers_before_an
     assert 0 < gz_err.stat().st_size < len(stderr_bytes) // 3
 
     after = snapshot_consumers()
-    assert after == before
+    assert after["query_bytes"] == {"stdout": gz_out.stat().st_size, "stderr": gz_err.stat().st_size}
+    assert {k: v for k, v in after.items() if k != "query_bytes"} == {
+        k: v for k, v in before.items() if k != "query_bytes"
+    }
+
+    # Verify F2: one long-lived SessionReader watching a 3-hour AGY run preserves its prior-hour
+    # baseline points across raw -> .gz settlement compression instead of falling back to estimation.
+    agy_id = "agy-watched-burn"
+    agy_started = now - timedelta(hours=3)
+    agy_earlier = now - timedelta(minutes=69)
+    agy_finished = now - timedelta(minutes=1)
+    agy_raw = logs / f"{agy_id}.stdout.log"
+    step_pad = "x" * 240
+    early_events = [
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-1",
+                "step_index": i,
+                "usage": {"input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 0, "thinking_tokens": 0},
+                "note": step_pad,
+            },
+        }) + "\n"
+        for i in range(20)
+    ]
+    agy_raw.write_text("".join(early_events), encoding="utf-8")
+    os.utime(agy_raw, (agy_earlier.timestamp(), agy_earlier.timestamp()))
+    agy_rec: dict[str, object] = {
+        "schema_version": 2,
+        "task_id": agy_id,
+        "run_nonce": "9" * 32,
+        "agent": "agy",
+        "mode": "workspace-write",
+        "status": "running",
+        "started_at": agy_started.isoformat(),
+        "pid": None,
+        "provider_pgid": None,
+        "launch_mode": "scope",
+        "log_paths": {"stdout": str(agy_raw), "stderr": str(logs / f"{agy_id}.stderr.log"), "provider": None},
+    }
+    agy_path = tasks / f"{agy_id}.json"
+    agy_path.write_text(json.dumps(agy_rec), encoding="utf-8")
+
+    shared_reader = pool_burn_attribution.SessionReader()
+    shared_reader.read_all([agy_rec], agy_earlier)
+    # Final small request arrives inside the last hour, then the run settles and compresses stdout.
+    final_line = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": "conv-1",
+            "step_index": 20,
+            "usage": {"input_tokens": 110, "cache_read_tokens": 0, "output_tokens": 0, "thinking_tokens": 0},
+            "note": step_pad,
+        },
+    }) + "\n"
+    with agy_raw.open("a", encoding="utf-8") as handle:
+        handle.write(final_line)
+    os.utime(agy_raw, (agy_finished.timestamp(), agy_finished.timestamp()))
+    agy_rec.update(
+        status="done",
+        finished_at=agy_finished.isoformat(),
+        usage={"input_tokens": 20110, "cache_read_tokens": 0, "output_tokens": 0, "thinking_tokens": 0},
+    )
+    agy_rec["log_compression"] = {"stdout": "deferred", "stderr": "deferred"}
+    agy_path.write_text(json.dumps(agy_rec), encoding="utf-8")
+    with store.task_state_lock(agy_path):
+        worker._reap_settled(agy_rec, patience=0)
+        store.replace(agy_rec, agy_path, require_existing=True, settlement_retry=True)
+    assert not agy_raw.exists() and agy_raw.with_name(f"{agy_raw.name}.gz").is_file()
+
+    sessions_after = shared_reader.read_all([agy_rec], now)
+    agy_session = sessions_after[(agy_id, "9" * 32)]
+    assert agy_session.complete is True
+    assert agy_session.total.total == 20110
+    last_hour_tokens, estimated = pool_burn_attribution._last_hour(
+        agy_rec, agy_session.total, agy_session, now - timedelta(hours=1), now,
+    )
+    assert (last_hour_tokens, estimated) == (110, False)
 
 
 def test_settlement_preserves_live_held_unsafe_and_recovers_deferred_or_interrupted(
@@ -1861,10 +1942,21 @@ def test_settlement_preserves_live_held_unsafe_and_recovers_deferred_or_interrup
     assert stat.S_ISFIFO(os.lstat(fifo_err).st_mode)
     assert not (logs / "unsafe-io.stdout.log.gz").exists() and not (logs / "unsafe-io.stderr.log.gz").exists()
 
-    # 4. Deferred while provider alive -> retried and compressed by _settle_left once provider exits.
-    provider_still_alive = {"retry-live"}
+    # 4. Deferred while provider alive -> retried and compressed by _settle_left once provider exits;
+    # and a pre-existing unproven-liveness record without log_compression stays unmutated.
+    provider_still_alive = {"retry-live", "unlaunched-unknown"}
     monkeypatch.setattr(worker, "_provider_alive", lambda rec: rec["task_id"] in provider_still_alive)
-    retry_rec, retry_path = make_record("retry-live")
+    unlaunched_rec, _ = make_record(
+        "unlaunched-unknown",
+        worktree_disposition="retained",
+        worktree_disposition_reason="provider_liveness_unknown",
+    )
+    unlaunched_before = dict(unlaunched_rec)
+    assert worker._compress_settled_logs(unlaunched_rec, liveness_kept=True) is False
+    assert unlaunched_rec == unlaunched_before
+    assert "log_compression" not in unlaunched_rec
+
+    retry_rec, retry_path = make_record("retry-live", log_compression={"stdout": "deferred", "stderr": "deferred"})
     retry_log = _write_bytes_log(logs, "retry-live.stdout.log", payload, mtime=now)
     worker._compress_settled_logs(retry_rec)
     retry_path.write_text(json.dumps(retry_rec), encoding="utf-8")
@@ -1880,18 +1972,43 @@ def test_settlement_preserves_live_held_unsafe_and_recovers_deferred_or_interrup
     assert not retry_log.exists() and (logs / "retry-live.stdout.log.gz").is_file()
     assert task_log_io.read_task_log_bytes(retry_log) == (payload, False)
 
-    # 5. Interrupted compression (orphan tmp link + nlink==2 .gz + raw) recovered cleanly by _settle_left.
-    crash_rec, _ = make_record("crash-rec", log_compression={"stdout": "compress_refused", "stderr": "missing"})
+    # 4b. Live supervisor (pid == os.getpid()) compresses stdout immediately and defers large stderr
+    # so post-settlement diagnostics are never unlinked, then _settle_left compresses stderr after exit (#3859 F3).
+    sup_rec, sup_path = make_record("live-sup", pid=os.getpid(), log_compression={"stdout": "deferred", "stderr": "deferred"})
+    sup_out = _write_bytes_log(logs, "live-sup.stdout.log", payload, mtime=now)
+    sup_err = _write_bytes_log(logs, "live-sup.stderr.log", payload, mtime=now)
+    worker._compress_settled_logs(sup_rec)
+    sup_path.write_text(json.dumps(sup_rec), encoding="utf-8")
+    assert sup_rec["log_compression"] == {"stdout": "compressed", "stderr": "deferred"}
+    assert not sup_out.exists() and (logs / "live-sup.stdout.log.gz").is_file()
+    assert sup_err.is_file() and not (logs / "live-sup.stderr.log.gz").exists()
+    sup_rec["pid"] = None
+    sup_path.write_text(json.dumps(sup_rec), encoding="utf-8")
+    worker._settle_left(sup_rec, salvage=False)
+    assert store.read("live-sup")["log_compression"] == {"stdout": "missing", "stderr": "compressed"}
+    assert not sup_err.exists() and (logs / "live-sup.stderr.log.gz").is_file()
+
+    # 5. Supervisor killed mid-compression leaves the terminal record published with deferred log_compression
+    # (before _reap_settled), plus raw, .gz and orphan tmp link -> settle_left_worktrees recovers it (#3859 F1).
+    make_record("crash-rec", log_compression={"stdout": "deferred", "stderr": "deferred"})
     crash_raw = _write_bytes_log(logs, "crash-rec.stdout.log", payload, mtime=now)
     crash_gz = _write_bytes_log(logs, "crash-rec.stdout.log.gz", gzip.compress(payload, mtime=0), mtime=now)
     orphan_tmp = logs / ".compress.crash-rec.88888.0123456789abcdef.tmp"
     os.link(crash_gz, orphan_tmp)
     assert crash_gz.stat().st_nlink == 2
-    worker._settle_left(crash_rec, salvage=False)
+    make_record("kill-before", log_compression={"stdout": "deferred", "stderr": "deferred"})
+    kill_before_raw = _write_bytes_log(logs, "kill-before.stdout.log", payload, mtime=now)
+    kill_before_tmp = logs / ".compress.kill-before.88889.fedcba9876543210.tmp"
+    kill_before_tmp.write_bytes(b"partial-before-link")
+    worker.settle_left_worktrees(salvage=False)
     recovered = store.read("crash-rec")
     assert recovered["log_compression"] == {"stdout": "compressed", "stderr": "missing"}
     assert not orphan_tmp.exists() and not crash_raw.exists() and crash_gz.stat().st_nlink == 1
     assert task_log_io.read_task_log_bytes(crash_raw) == (payload, False)
+    recovered_before = store.read("kill-before")
+    assert recovered_before["log_compression"] == {"stdout": "compressed", "stderr": "missing"}
+    assert not kill_before_tmp.exists() and not kill_before_raw.exists()
+    assert task_log_io.read_task_log_bytes(kill_before_raw) == (payload, False)
 
     # 6. Task-ID reuse with differing prior .gz keeps both intact and consumers read Run 2 raw.
     run1_payload = _jsonl_payload("run1-old", lines=100)
@@ -2001,7 +2118,8 @@ def test_expired_gz_with_orphan_hardlink_tmp_deletes_in_one_pass(
     assert gz.stat().st_nlink == 2
     _seed_stats(tasks)
 
-    assert task_log_retention.main(["--apply", "--compress-logs"]) == 0
+    # Default --apply (without --compress-logs) also deletes both the expired .gz and orphan tmp (#3859 F1).
+    assert task_log_retention.main(["--apply"]) == 0
     summary = _summary(capsys)
     assert summary["errors"] == "0"
     assert not gz.exists() and not orphan_tmp.exists()

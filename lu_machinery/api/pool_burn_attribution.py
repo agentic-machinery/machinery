@@ -60,6 +60,7 @@ _DEADLINE_SLACK_S, _DEFAULT_DEADLINE_S = 900.0, 86400.0
 _PASS_BYTES = 512 * 1024 * 1024
 _MAX_LINE_BYTES = 16 * 1024 * 1024
 _MAX_TASK_ROWS = 300
+_SKIP_CHUNK_BYTES = 65536  # not-a-parameter: streaming skip buffer size for compressed session resume
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _LANE_RE = re.compile(r"epic:[1-9][0-9]{0,9}")
 _LOG = logging.getLogger(__name__)
@@ -258,25 +259,49 @@ class _Session:
                     self.complete = True
             consumed = self.offset - start
         except FileNotFoundError:
-            # A >1h run that settled and compressed to .gz inside the window is read once through task_log_io.
+            # A >1h run that settled and compressed to .gz inside the window is read through task_log_io.
+            # When this session already read bytes from the live raw log, preserve its timestamped points
+            # and skip the first self.offset decompressed bytes instead of discarding the baseline (#3859 F2).
             with task_log_io.open_task_log(
-                self.path, max_bytes=limit, allow_truncate=True, not_before=not_before,
+                self.path, max_bytes=self.offset + limit, allow_truncate=True, not_before=not_before,
             ) as stream:
                 compressed_key = (-1, stream.mtime_ns)
                 if self.inode == compressed_key:
                     self.complete = True
                     return 0
-                self.offset, self.total = 0, _ZERO
-                self.requests.clear()
-                self.points.clear()
                 written = datetime.fromtimestamp(stream.mtime_ns / 1_000_000_000, UTC)
-                for line in _whole_lines(stream):
-                    self.offset += len(line)
-                    if marker in line and (request := _parse(line, parse)) is not None:
-                        self._add(request, request.at or written)
-                self.complete = not stream.truncated
-                self.inode = compressed_key if self.complete else None
-                consumed = stream.bytes_read
+                skip = self.offset
+                short_stream = False
+                while skip > 0:
+                    discarded = stream.read(min(skip, _SKIP_CHUNK_BYTES))
+                    if not discarded:
+                        short_stream = True
+                        break
+                    skip -= len(discarded)
+                if not short_stream:
+                    start = self.offset
+                    for line in _whole_lines(stream):
+                        self.offset += len(line)
+                        if marker in line and (request := _parse(line, parse)) is not None:
+                            self._add(request, request.at or written)
+                    self.complete = not stream.truncated
+                    self.inode = compressed_key if self.complete else None
+                    consumed = max(0, self.offset - start)
+                else:
+                    # Compressed log is shorter than prior raw offset (replaced/reused file): reset cleanly.
+                    self.offset, self.total = 0, _ZERO
+                    self.requests.clear()
+                    self.points.clear()
+                    with task_log_io.open_task_log(
+                        self.path, max_bytes=limit, allow_truncate=True, not_before=not_before,
+                    ) as fresh:
+                        for line in _whole_lines(fresh):
+                            self.offset += len(line)
+                            if marker in line and (request := _parse(line, parse)) is not None:
+                                self._add(request, request.at or written)
+                        self.complete = not fresh.truncated
+                        self.inode = compressed_key if self.complete else None
+                        consumed = fresh.bytes_read
         horizon = now - 2 * _CONSUMER_WINDOW
         while len(self.points) > 1 and self.points[1][0] <= horizon:
             self.points.pop(0)
