@@ -96,6 +96,10 @@ class NeedsDecision(ValueError):
     """The coordinator has to decide. The text is what they and the page history read."""
 
 
+class ListError(ValueError):
+    """The coordinator's list is there, but it is not understood."""
+
+
 class BuildError(RuntimeError):
     """A command that did not finish well, with what it printed."""
 
@@ -108,30 +112,36 @@ def _json(raw: bytes | str) -> Any:
     return json_depth.loads(raw, max_depth=life._MAX_JSON_DEPTH)
 
 
-def listed(batch: Path) -> dict[str, Row]:
-    """The coordinator's list by page. Without a file nothing runs, and a broken one starts nothing."""
+def _list(batch: Path) -> tuple[dict[str, Row], bool]:
+    """The coordinator's pages and the switch, always from one reading. Without a file nothing runs, and a broken one starts nothing."""
     try:
         raw = proof.store.read_regular_bytes(batch / LIST)
     except FileNotFoundError:
-        return {}
+        return {}, False
     pages = {}
-    for item in _json(raw)["pages"]:
-        row = {"page": item} if isinstance(item, str) else dict(item)
-        kind, slug = str(row["page"]).split("/")
-        if (kind not in _KINDS or not life.valid_slug(slug) or row.keys() - {"page", "order", "runs", "writers"}
-                or type(row.setdefault("order", False)) is not bool or type(row.setdefault("runs", MAX_RUNS)) is not int
-                or not all(canonical_model_id(name) for name in row.setdefault("writers", []))):
-            raise ValueError("The page list holds an entry that is not understood")
-        pages[f"{_KINDS[kind]}/{slug}"] = row
-    return pages
+    try:
+        wanted = _json(raw)
+        for item in wanted["pages"]:
+            row = {"page": item} if isinstance(item, str) else dict(item)
+            kind, slug = str(row["page"]).split("/")
+            if (kind not in _KINDS or not life.valid_slug(slug) or row.keys() - {"page", "order", "runs", "writers"}
+                    or type(row.setdefault("order", False)) is not bool or type(row.setdefault("runs", MAX_RUNS)) is not int
+                    or not all(canonical_model_id(name) for name in row.setdefault("writers", []))):
+                raise ValueError
+            pages[f"{_KINDS[kind]}/{slug}"] = row
+        return pages, wanted.get("publish") is True
+    except (LookupError, TypeError, ValueError, AttributeError) as exc:
+        raise ListError("The page list holds an entry that is not understood") from exc
+
+
+def listed(batch: Path) -> dict[str, Row]:
+    """The coordinator's list by page."""
+    return _list(batch)[0]
 
 
 def publishing(batch: Path) -> bool:
-    """Whether the coordinator lets finished pages become public without a hand."""
-    try:
-        return _json(proof.store.read_regular_bytes(batch / LIST)).get("publish") is True
-    except FileNotFoundError:
-        return False
+    """Whether the coordinator lets finished pages become public without a hand. A list that is not understood never does."""
+    return _list(batch)[1]
 
 
 def _pages(get: Callable[[str], Any], endpoint: str) -> list[Row]:
@@ -929,6 +939,7 @@ class Work(runner.Runner):
         head = pull["head"]
         if entry.get("ready") != head:
             entry.update(ready=head, ready_at=datetime.now(UTC).isoformat())
+        entry.setdefault("ready_at", datetime.now(UTC).isoformat())  # An older program saved none.
         for name in pull["pages"]:
             kind, slug = name.split("/")
             if name != runner._public(page) and not any(run.get("pr") == pull["number"] and run.get("ready") == head for run in runner.page_runs(

@@ -12,9 +12,8 @@ import shlex
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
-from functools import partial
-from itertools import takewhile
+from datetime import UTC, datetime, timedelta
+from itertools import islice, takewhile
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +32,14 @@ INDEX = "site/page-versions/{}/index.json"
 CHECKED = "plans/teacher-reads/live-checks/{}.json"
 _EXCHANGED = ("plans/", "site/src/data/language-checks/", "site/src/data/source-checks/")
 _WAITS = (0.0, 60.0, 240.0)  # not-a-parameter: a fault is one when it is still there after five minutes, an old copy is gone by then
-_APPEARS = 12  # not-a-parameter: GitHub lists a started run within seconds
-_ASK_S = 5.0  # not-a-parameter: the time between two of these questions
+TRIES = "publication.json"  # Beside the page records: every publication that this program began, for all pages.
+_APPEARS = timedelta(minutes=10)  # not-a-parameter: GitHub lists a started run within seconds, after this time it needs a person
+_CUT_OFF = 124  # not-a-parameter: what run_command returns when the time is up
+_KEPT = 20  # not-a-parameter: so many tries and runs are looked at, only the newest ones ever count
 _SOUNDS = re.compile(rb"<(audio|video)\b|(?<![\w.-])/audio/|github\.io/audio/")  # Our own ones. A link to a recording elsewhere is only a link.
+
+# A worker's checkout has no interpreter of its own. This is how the site's CLAUDE.md names the one that has its packages.
+_TOOL = '"$(git rev-parse --path-format=absolute --git-common-dir)/../.venv/bin/python" -m scripts.review.'
 
 # The words of the approved page and of the page online, and the fingerprint of the approved text, from the site's own reader.
 _WORDS = """import json, sys
@@ -78,34 +82,40 @@ def _finish(out: Path, name: str, data: Row) -> None:
 
 def _runs(get: Callable[[str], Any]) -> list[Row]:
     """The newest started publications. A push to main has runs too, but they publish no text."""
-    rows: list[Row] = get(f"actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&branch=main&per_page={runner.MAX_TRIES}")["workflow_runs"]
+    rows: list[Row] = get(f"actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&branch=main&per_page={_KEPT}")["workflow_runs"]
     return rows
 
 
-def put_online(get: Callable[[str], Any], root: Path, cwd: Path, out: Path) -> None:
-    """Start one publication of main through the project's publisher, which refuses it while any page on main lacks a step."""
-    before = [run["id"] for run in _runs(get)]
-    # The publisher does not know the numbers. A draft of any page would go out with this one.
-    git = sanitized_git_env()
-    work._run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "refs/heads/main"], root, git)
-    main = get("commits/main")["sha"]
-    rows = work._run(["git", "ls-tree", "-r", "--name-only", main, "--", "site/page-versions"], root, git).splitlines()
-    drafts = [path.split("/")[-2] for path in rows if path.endswith("/index.json") and str(
-        work._json(work._run(["git", "show", f"{main}:{path}"], root, git))["selected"]["version"]).startswith("draft of ")]
-    if drafts:
-        raise BuildError(f"a new edition of {', '.join(drafts)} on main has no number yet", "")
-    if not work.publishing(cwd):
-        raise BuildError("publishing was turned off", "")
-    done = run_command([str(project_interpreter()), "-I", "-m", "lu_machinery.publish", "workflow-run", "--repo", proof.SITE,
-                        "--workflow", WORKFLOW, "--ref", "main"], cwd=cwd, timeout_s=work._BUILD_S)
-    if done.returncode:
-        said = (done.stderr or done.stdout).strip()
-        raise BuildError((said.splitlines() or ["the publisher gave no reason"])[-1][:200], said)
-    for _ in range(_APPEARS):
-        if (now := _runs(get)) and now[0]["id"] not in before:
-            return _finish(out, "run.json", {"id": now[0]["id"]})
-        time.sleep(_ASK_S)  # GitHub sends no event to wait for.  # nosemgrep: python.lang.best-practice.arbitrary-sleep
-    raise BuildError("the started publication does not appear on GitHub", "")
+def _save_tries(folder: Path, tries: list[Row]) -> None:
+    work.history.replace_file(folder, TRIES, json.dumps(tries[-_KEPT:]).encode())
+
+
+def put_online(root: Path, cwd: Path, folder: Path, tries: list[Row]) -> None:
+    """Start one publication of main through the project's publisher, which refuses it while any page on main lacks a step.
+
+    The last of ``tries`` is this one. It was saved before, so a run that breaks off here is not forgotten.
+    """
+    try:
+        # The publisher does not know the numbers. A draft of any page would go out with this one.
+        git, main = sanitized_git_env(), tries[-1]["head"]
+        work._run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "refs/heads/main"], root, git)
+        rows = work._run(["git", "ls-tree", "-r", "--name-only", main, "--", "site/page-versions"], root, git).splitlines()
+        drafts = [path.split("/")[-2] for path in rows if path.endswith("/index.json") and str(
+            work._json(work._run(["git", "show", f"{main}:{path}"], root, git))["selected"]["version"]).startswith("draft of ")]
+        if drafts:
+            raise BuildError(f"a new edition of {', '.join(drafts)} on main has no number yet", "")
+        if not work.publishing(cwd):
+            raise BuildError("publishing was turned off", "")
+        done = run_command([str(project_interpreter()), "-I", "-m", "lu_machinery.publish", "workflow-run", "--repo", proof.SITE,
+                            "--workflow", WORKFLOW, "--ref", "main"], cwd=cwd, timeout_s=work._BUILD_S)
+        if done.returncode and done.returncode != _CUT_OFF:  # When it is cut off, nobody knows here whether the publication began.
+            said = (done.stderr or done.stdout).strip()
+            raise BuildError((said.splitlines() or ["the publisher gave no reason"])[-1][:200], said)
+    except (BuildError, work.ListError) as exc:
+        work.history.replace_file(folder, "publication-failure.log", getattr(exc, "said", "").encode())
+        tries[-1].update(end="refused", why=str(exc))
+        _save_tries(folder, tries)
+        raise
 
 
 def look(root: Path, page: str, commit: str, out: Path) -> None:
@@ -163,13 +173,12 @@ Owned paths: {', '.join(paths)}. Follow-up cap: 0.
 
 def number_order(page: str, entry: Row, live: Row, row: Row, task_id: str) -> tuple[str, list[str]]:
     """The brief of the small task that records the look at the public page and gives the page its number."""
-    tool = ".venv/bin/python -m scripts.review."
-    commands = [f"{tool}teacher_read record-live {page} " + shlex.join([
+    commands = [f"{_TOOL}teacher_read record-live {page} " + shlex.join([
         "--url", live["url"], "--checked-at", live["at"], "--fingerprint", live["fingerprint"], "--checked-by", "page-work",
         "--note", "A program compared every word with the approved text and opened the page at 390 and 1280 pixels."])]
     if row["version"] == "0.9":
-        commands.append(f"{tool}page_versions --prepare {page} correction {shlex.quote(row['change'])}")
-    commands += [f"{tool}page_versions --base-ref origin/main", f"{tool}teacher_read check --no-dist --base-ref origin/main"]
+        commands.append(f"{_TOOL}page_versions --prepare {page} correction {shlex.quote(row['change'])}")
+    commands += [f"{_TOOL}page_versions --base-ref origin/main", f"{_TOOL}teacher_read check --no-dist --base-ref origin/main"]
     paths = [CHECKED.format(page), f"site/page-versions/{page}/"]
     return _task(page, entry, task_id, f"Record that {page} is public and checked", f"""{page} is public since pull request #{entry['pr']}, and a program looked at it there. Run these commands from the root of your checkout, exactly as they stand, one after the other:
 
@@ -180,11 +189,10 @@ def number_order(page: str, entry: Row, live: Row, row: Row, task_id: str) -> tu
 
 def back_order(page: str, entry: Row, faults: list[str], digest: str | None, proofs: list[str], task_id: str) -> tuple[str, list[str]]:
     """The brief of the small task that takes a faulty page away from the public."""
-    tool = ".venv/bin/python -m scripts.review."
     how = (f"""Bring its last faultless edition back. Run from the root of your checkout, exactly as it stands:
 
 ```sh
-{tool}page_versions --switch {page} {digest}
+{_TOOL}page_versions --switch {page} {digest}
 ```""" if digest else f"""It was not public before, so there is no earlier edition. Hide it again: set `published` to false in {proof.SWITCH[page.split('/')[0]].format(page.split('/')[1])}, and remove its index under site/page-versions, because only a public page has one. Change nothing else.""")
     paths = [work._TEXTS[page.split("/")[0]].format(page.split("/")[1]) + "/", f"site/page-versions/{page}/", "site/page-versions/blobs/", *proofs]
     return _task(page, entry, task_id, f"Take the faulty edition of {page} away from the public", f"""{page} is public since pull request #{entry['pr']}, and it shows these faults there:
@@ -193,7 +201,14 @@ def back_order(page: str, entry: Row, faults: list[str], digest: str | None, pro
 
 {how}
 
-Then run `{tool}page_versions --base-ref origin/main` and `{tool}teacher_read check --no-dist --base-ref origin/main`. Name the faults in the pull request and in one comment on each of its tickets.""", paths), paths
+Then run:
+
+```sh
+{_TOOL}page_versions --base-ref origin/main
+{_TOOL}teacher_read check --no-dist --base-ref origin/main
+```
+
+Name the faults in the pull request and in one comment on each of its tickets.""", paths), paths
 
 
 class Publisher(work.Work):
@@ -240,7 +255,9 @@ class Publisher(work.Work):
         row = self._edition(name, entry["landed"])
         if row["selected"]["version"].startswith("draft of "):
             raise NeedsDecision("A new edition after 1.0 needs its number before it is published, and this program cannot give it yet")
-        if waiting := self._online(page, entry, entry["landed"], runs, pool):
+        # From this order on main is meant to change. Before it, another text or a hidden page must not pass for this one.
+        ordered = any(a["step"] in (LIVE, work.BACK) for a in entry["attempts"])
+        if waiting := self._online(page, entry["landed"], pool, same=not ordered):
             return waiting
         folder = self.folder / "packets" / page.replace("/", "-")
         ready = folder / f"live-{entry['landed']}"
@@ -258,13 +275,14 @@ class Publisher(work.Work):
             return {LIVE: "Its number is being recorded", work.BACK: "It shows a fault. The earlier edition is being brought back"}[step] if any(
                 a["state"] == "running" for a in entry["attempts"]) else why
         if "recorded" not in entry:
-            entry["recorded"] = self._recorded(name, live, former[-1] if former else None, self.get("commits/main")["sha"])
-        if waiting := self._online(page, entry, entry["recorded"], runs, pool):
+            entry["recorded"] = self._recorded(name, live, row["selected"]["sha256"], former[-1] if former else None, self.get("commits/main")["sha"])
+        if waiting := self._online(page, entry["recorded"], pool, same=True):
             return waiting
         if live["faults"]:
             raise NeedsDecision(f"It showed a fault online ({'; '.join(live['faults'])[:300]}). Its earlier state is public again")
-        seconds = datetime.fromisoformat(live["at"]) - datetime.fromisoformat(str(entry.get("proven_at", entry["ready_at"])))
-        entry["public_after_s"] = int(seconds.total_seconds())
+        if (proven := entry.get("proven_at") or entry.get("ready_at")) is None:
+            return f"{work.ONLINE}. When its last step was proven is not known"
+        entry["public_after_s"] = int((datetime.fromisoformat(live["at"]) - datetime.fromisoformat(str(proven))).total_seconds())
         return f"{work.ONLINE}, {entry['public_after_s'] // 60} minutes after its last step was proven"
 
     def _ask(self, page: str, entry: Row, why: str, mine: Sequence[Row] = ()) -> None:
@@ -274,11 +292,6 @@ class Publisher(work.Work):
                 for other in work.listed(self.batch) if other != page for run in runner.page_runs(self.batch, other)):
             return
         super()._ask(page, entry, why, mine)
-
-    def _refused(self, page: str) -> str | None:
-        """The refusal that already used up the two tries, for another page that waits for the same publication."""
-        return next((run["reason"] for other in work.listed(self.batch) if other != page for run in runner.page_runs(self.batch, other)
-                     if run["state"] == "stopped" and run["reason"].startswith(work._REFUSED["publication"])), None)
 
     def _edition(self, name: str, commit: str) -> Row:
         edition = proof.contents(self.get, commit)(INDEX.format(name))
@@ -293,7 +306,7 @@ class Publisher(work.Work):
         named = [path for step in steps for path in (step["proof"].get("path"), *step["proof"].get("paths", [])) if path]
         return sorted({path.format(slug=slug) for path in named if "{slug}" in path and path.startswith(_EXCHANGED)})
 
-    def _recorded(self, name: str, live: Row, former: str | None, main: str) -> str:
+    def _recorded(self, name: str, live: Row, looked: str, former: str | None, main: str) -> str:
         """The commit of main that holds what the small task had to bring there."""
         read = proof.contents(self.get, main)
         if live["faults"]:
@@ -305,31 +318,81 @@ class Publisher(work.Work):
         wanted = {"page": name, "url": live["url"], "fingerprint": live["fingerprint"], "checked_at": live["at"]}
         if not isinstance(record, dict) or any(record.get(key) != value for key, value in wanted.items()):
             raise NeedsDecision("The record of the look at the public page is not on main as it was made")
-        if self._edition(name, main)["selected"]["version"] == "0.9":
+        edition = self._edition(name, main)["selected"]
+        if edition["sha256"] != looked or proof.hidden(name, read, strict=True):  # A number changes no word, so the edition stays the same.
+            raise NeedsDecision("Main changed this page again after the look, so its number would belong to another text")
+        if edition["version"] == "0.9":
             raise NeedsDecision("The page did not get its number")
         return main
 
-    def _online(self, page: str, entry: Row, commit: str, runs: list[Row], pool: ThreadPoolExecutor) -> str | None:
-        """Nothing when this commit is public. If not, one publication for all pages that are on main by then."""
-        def holds(other: str) -> bool:
-            return self.get(f"compare/{commit}...{other}?per_page=1")["status"] in ("ahead", "identical")
+    def _shown(self, name: str, commit: str) -> list[Any]:
+        """What this commit says about the page: whether it is hidden, its edition and the record of the look."""
+        read = proof.contents(self.get, commit)
+        return [proof.hidden(name, read, strict=True), (read(INDEX.format(name)) or {}).get("selected"), read(CHECKED.format(name))]
 
-        started = _runs(self.get)  # Asked first: what these runs brought is in the answer of the next line.
-        if holds(proof.deployment(self.get)):
+    def _holds(self, commit: str, other: str) -> bool:
+        return self.get(f"compare/{commit}...{other}?per_page=1")["status"] in ("ahead", "identical")
+
+    def _tries(self, started: list[Row]) -> list[Row]:
+        """Every publication that this program began, for all pages. The last one has no ``end`` while nobody knows what became of it."""
+        try:
+            tries: list[Row] = work._json(proof.store.read_regular_bytes(self.folder / TRIES))
+        except FileNotFoundError:
+            return []
+        if "end" not in (last := tries[-1]):
+            known = {row.get("run") for row in tries[:-1]}.union(last["before"])
+            run = next((r for r in reversed(started) if r["id"] == last.get("run") or (
+                "run" not in last and r["id"] not in known and self._holds(last["head"], r["head_sha"]))), None)
+            if run is None and "run" in last:  # A list that is empty for a time says nothing about a run that was seen.
+                run = self.get(f"actions/runs/{last['run']}")
+            if run:
+                last.update(run=run["id"], head=run["head_sha"], **({"end": run["conclusion"]} if run["status"] == "completed" else {}))
+            else:
+                last.pop("run", None)
+            _save_tries(self.folder, tries)
+        return tries
+
+    def _online(self, page: str, commit: str, pool: ThreadPoolExecutor, *, same: bool) -> str | None:
+        """Nothing when this commit is public. If not, one publication for all pages that are on main by then.
+
+        A later commit holds this one too. With ``same`` it must still say the same about the page.
+        """
+        name = runner._public(page)
+        if (done := self.ended.get(page)) and done[0].name == TRIES and (fault := done[1].exception()):
+            del self.ended[page]
+            self._fault(page, fault if isinstance(fault, Exception) else RuntimeError())
+        starting = any(being.name == TRIES for being, _ in self.builds.values())  # Until it ends, its record belongs to that thread.
+        started = _runs(self.get)  # Asked first: what these runs brought is in the answer about the deployment.
+        tries = [] if starting else self._tries(started)
+        if self._holds(commit, deployed := proof.deployment(self.get)):
+            if same and deployed != commit and self._shown(name, deployed) != self._shown(name, commit):
+                raise NeedsDecision("Main changed this page again before it was checked, and that is what the public has now")
             return None
-        if any(run["status"] != "completed" for run in started):
+        if starting:
+            return "Starting the publication" if page in self.builds else "It goes out with the publication that is starting"
+        last: Row = tries[-1] if tries else {"end": None}
+        if any(run["status"] != "completed" for run in started) or ("end" not in last and "run" in last):
             return "A publication is running"  # It may hold this commit already.
-        if any(ready.name.startswith("publication-") for other, (ready, _) in self.builds.items() if other != page):
-            return "It goes out with the publication that is starting"
-        ended = list(takewhile(lambda run: holds(run["head_sha"]), started))  # Without effect, whoever started them.
-        if len(ended) >= runner.MAX_TRIES:
-            raise NeedsDecision(f"The publication ended twice without this page ({ended[0]['conclusion']})")
-        if why := self._refused(page):
-            raise NeedsDecision(why)
-        ready = self.folder / "packets" / page.replace("/", "-") / f"publication-{commit}-{ended[0]['id'] if ended else 'first'}"
-        if not self._made(page, entry, runs, ready, partial(pool.submit, put_online, self.get, self.root, self.batch, ready)):
-            return "Starting the publication" if page in self.builds else "Waiting for a page slot"
-        return "The publication is running"
+        limit = max(runner.MAX_TRIES, self.allowed)
+        if "end" not in last:
+            if datetime.now(UTC) - datetime.fromisoformat(last["at"]) < _APPEARS:
+                return "A publication was started, and GitHub does not show it yet"
+            if limit <= runner.MAX_TRIES:
+                raise NeedsDecision("The publication was started, but GitHub shows no run of it. May it start again?")
+            last["end"] = "lost"  # The coordinator allowed one more.
+        # Refused, failed or without effect, whoever started them: all that already held this commit count together, the newest first.
+        own = takewhile(lambda row: self._holds(commit, row["head"]), reversed(tries))
+        others = takewhile(lambda run: self._holds(commit, run["head_sha"]), [run for run in started if run["id"] not in {row.get("run") for row in tries}])
+        ended = [*islice(own, limit), *({"end": run["conclusion"]} for run in islice(others, limit))]
+        if len(ended) >= limit:
+            raise NeedsDecision(f"{work._REFUSED['publication']} ({ended[0]['why']})" if ended[0]["end"] == "refused"
+                                else f"The publication used up its tries without this page (last: {ended[0]['end']})")
+        if page in self.builds or (page not in (busy := runner.working(self.batch) | self.builds.keys()) and len(busy) >= runner.MAX_PAGES):
+            return "Waiting for a page slot"
+        tries.append({"head": self.get("commits/main")["sha"], "at": datetime.now(UTC).isoformat(), "before": [run["id"] for run in started]})
+        _save_tries(self.folder, tries)
+        self.builds[page] = self.folder / TRIES, pool.submit(put_online, self.root, self.batch, self.folder, tries)
+        return "Starting the publication"
 
     def _order(self, page: str, item: Row, pull: Row, packet: Row, need: Row, task_id: str) -> list[str]:
         if need["step"] not in (LIVE, work.BACK):

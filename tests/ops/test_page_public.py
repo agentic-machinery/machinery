@@ -58,7 +58,10 @@ class Online(Site):
             assert "event=workflow_dispatch" in endpoint
             ended = [{"id": n, "status": "completed", "conclusion": self.ends[n - 1], "head_sha": self.published[n - 1]}
                      for n in range(len(self.published), 0, -1)]
-            return {"workflow_runs": [*({"id": n, "status": "in_progress"} for n in self.active), *ended][:int(endpoint.split("per_page=")[1])]}
+            rows = [*({"id": n, "status": "in_progress", "head_sha": self.main[-1]} for n in self.active), *ended]
+            return {"workflow_runs": [] if self.unlisted else rows[:int(endpoint.split("per_page=")[1])]}
+        if name.startswith("actions/runs/"):
+            return self.known.get(int(name.split("/")[2]))
         if name.startswith("contents/") and (raw := self.trees.get(endpoint.split("ref=")[1], {}).get(name.removeprefix("contents/"))):
             return {"content": base64.b64encode(json.dumps(raw).encode()).decode()}
         if name.startswith("pulls/") and int(name.split("/")[1]) in self.merged:
@@ -70,13 +73,15 @@ class Online(Site):
         self.tried += 1
         if self.refusal:
             return CommandResult(2, "", self.refusal)
+        if self.lost is not None:
+            return CommandResult(self.lost, "", "")  # GitHub took the order, or nobody knows, and no run appears.
         self.published.append(self.main[-1])
         self.ends.append("success" if len(self.ends) not in self.failing else "failure")
         if self.ends[-1] == "success":
             self.deployed = self.main[-1]
         return CommandResult(0, "", "")
 
-    failing, lose, tried = (), False, 0
+    failing, lose, tried, lost, unlisted, known = (), False, 0, None, False, {}
 
     def git(self, args, cwd, _env):
         """The checkout that the publication reads the editions of main from."""
@@ -350,10 +355,10 @@ def test_publication_that_fails_twice_needs_a_decision(site):
     site.failing = (0, 1, 2)
     landed(site)
     site.run()
-    assert len(site.published) == 2 and not site.looked and "ended twice without this page (failure)" in site.entry()["reason"] and len(site.questions) == 1
+    assert len(site.published) == 2 and not site.looked and "used up its tries without this page (last: failure)" in site.entry()["reason"] and len(site.questions) == 1
 
 
-@pytest.mark.parametrize("refusal, words", [(None, "ended twice without this page"), ("bio/other teacher_read", "The publication was refused")])
+@pytest.mark.parametrize("refusal, words", [(None, "used up its tries without this page"), ("bio/other teacher_read", "The publication was refused")])
 def test_fault_of_the_publication_is_one_question_for_all_pages_that_wait(site, refusal, words):
     """Defect class: two more failing publications and one more question for every page that is on main."""
     site.failing, site.refusal = range(9), refusal
@@ -371,6 +376,199 @@ def test_fault_of_the_publication_is_one_question_for_all_pages_that_wait(site, 
         assert words in entry["reason"] and entry["state"] == "stopped"
 
 
+def two_pages(site):
+    site.switch(True, PUBLIC, "bio/second")
+    site.push(whole=["gpt", "claude"], open=[])
+    site.push(8, "8", slug="second", ref="codex/branch-8", whole=["gpt", "claude"], open=[])
+    site.rows = [*site.rows, proof.Step("bio/second", "teacher_read", 0, "run")]
+    site.complete()
+    site.merge(7, 8)
+    site.index("bio/second")
+
+
+def wait_for_run(site, minutes):
+    """The last publication was begun so long ago."""
+    file = site.batch / history.DIR_NAME / public.TRIES
+    tries = json.loads(file.read_text())
+    tries[-1]["at"] = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat()
+    file.write_text(json.dumps(tries))
+
+
+@pytest.mark.parametrize("first", ["failure", "refusal"])
+def test_failed_run_and_refusal_share_the_two_tries_of_all_pages(site, monkeypatch, first):
+    """Defect class: a third publication that nobody decided, because each kind of failure or each page has its own count."""
+    site.failing, site.refusal = range(9), None if first == "failure" else "bio/other teacher_read"
+    publisher = site.publisher
+
+    def other_kind_next(*args, **kwargs):
+        done = publisher(*args, **kwargs)
+        site.refusal = "bio/other teacher_read" if first == "failure" else None
+        return done
+
+    monkeypatch.setattr(public, "run_command", other_kind_next)
+    two_pages(site)
+    for _ in range(4):
+        site.run()
+    assert site.tried == 2 and len(site.questions) == 1 and {site.entry()["state"], site.entry("life/second", 8)["state"]} == {"stopped"}
+
+
+@pytest.mark.parametrize("answer", [0, 124])
+def test_started_publication_without_a_run_is_not_started_again_until_somebody_decides(site, answer):
+    """Defect class: a second publication of the same commit, or a wait for ever, because GitHub shows no run."""
+    site.lost = answer
+    two_pages(site)
+    for _ in range(3):
+        site.run()
+    pages = [(PAGE, 7), ("life/second", 8)]
+    assert site.tried == 1 and not site.questions and all("does not show it yet" in site.entry(*page)["reason"] for page in pages)
+    wait_for_run(site, 11)
+    site.run()
+    site.run()
+    assert site.tried == 1 and len(site.questions) == 1 and all(site.entry(*page)["state"] == "stopped" for page in pages)
+    site.lost = None
+    site.switch(True, {"page": PUBLIC, "runs": 3}, "bio/second")
+    site.run()
+    assert site.tried == 2 and sorted(site.looked) == [PUBLIC, "bio/second"]
+
+
+def test_run_that_was_seen_is_asked_for_by_its_number_when_the_list_is_empty(site):
+    """Defect class: a running publication forgotten, and one more begun, because GitHub's list was empty for a moment."""
+    site.lost = 0
+    landed(site)
+    site.active, site.known = [5], {5: {"id": 5, "status": "in_progress", "head_sha": LANDED}}
+    site.run()
+    site.unlisted, site.active = True, []
+    wait_for_run(site, 60)
+    site.run()
+    assert site.tried == 1 and site.entry()["reason"] == "A publication is running"
+    site.known[5].update(status="completed", conclusion="failure")
+    site.lost, site.unlisted = None, False
+    site.run()
+    assert site.tried == 2 and site.looked == [PUBLIC]
+    site.known.clear()
+
+
+def test_program_that_broke_off_while_it_published_has_used_a_try(site, monkeypatch):
+    """Defect class: a publication that is known only to the run that began it."""
+    def broken(*_args, **_kwargs):
+        site.tried += 1
+        raise OSError
+
+    monkeypatch.setattr(public, "run_command", broken)
+    landed(site)
+    monkeypatch.setattr(public, "run_command", site.publisher)
+    site.run()
+    assert site.tried == 1 and "does not show it yet" in site.entry()["reason"]
+
+
+def later(site, sha, change):
+    """Somebody else's commit on main is published, and it holds the commit that this page waits for."""
+    before = site.trees[site.main[-1]]
+    site.main.append(sha)
+    site.trees[sha] = change(json.loads(json.dumps(before)))
+    site.deployed = sha
+
+
+def reach(site, stage):
+    """The page waits for its first publication, or for the one with its number: before or after the program saw the record on main."""
+    if stage == "new":
+        site.push(whole=["gpt", "claude"], open=[])
+        site.complete()
+        site.merge()
+        return
+    landed(site)
+    site.record()
+    if stage == "recorded":
+        site.active = [99]
+        site.run()
+        site.active = []
+        assert site.entry()["recorded"] == "d" * 40
+
+
+def hide(tree):
+    del tree[public.INDEX.format(PUBLIC)]
+    return {**tree, proof.SWITCH["bio"].format("example"): {"published": False}}
+
+
+def replace(tree):
+    tree[public.INDEX.format(PUBLIC)]["selected"]["sha256"] = "9" * 64
+    return tree
+
+
+@pytest.mark.parametrize("change", [hide, replace])
+@pytest.mark.parametrize("stage", ["new", "numbered", "recorded"])
+def test_page_that_a_later_publication_hid_or_replaced_is_not_called_checked(site, change, stage):
+    """Defect class: a later deployment holds the commit, but no longer the page, and the page is called public and checked."""
+    reach(site, stage)
+    later(site, "a" * 40, change)
+    site.run()
+    done = stage != "new"  # The look and the small task of before. Nothing more is ordered.
+    assert site.entry()["state"] == "stopped" and len(site.looked) == len(site.orders()) == done and len(site.questions) == 1
+
+
+@pytest.mark.parametrize("stage", ["new", "numbered", "recorded"])
+def test_later_publication_that_left_the_page_alone_counts(site, stage):
+    """Defect class: a good page stopped because another one was published with it."""
+    reach(site, stage)
+    later(site, "a" * 40, lambda tree: {**tree, public.INDEX.format("bio/other"): {"selected": {"version": "1.0"}}})
+    site.run()
+    assert not site.questions and site.looked == [PUBLIC] and site.entry()["state"] == ("running" if stage == "new" else "done")
+
+
+def test_page_hidden_during_its_look_is_not_taken_back_as_faulty(site, monkeypatch):
+    """Defect class: a 404 that somebody ordered, answered with one more change of the page."""
+    look, site.faults = site.look, ["there is no page at its public address (404)"]
+
+    def hidden_meanwhile(*args):
+        look(*args)
+        later(site, "a" * 40, hide)
+
+    monkeypatch.setattr(public, "look", hidden_meanwhile)
+    landed(site)
+    assert not site.orders() and site.entry()["state"] == "stopped" and "Main changed this page again" in site.entry()["reason"]
+
+
+@pytest.mark.parametrize("proven", [True, False])
+def test_record_of_an_older_program_without_the_time_does_not_stop_a_good_page(site, proven):
+    """Defect class: a finished public page that ends as an error because one time was never saved."""
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    rows = history.read(site.batch, PAGE)["runner"]
+    del rows[-1]["ready_at"]
+    runner._save(site.batch, PAGE, rows)
+    if not proven:
+        next(site.batch.glob("page-history/packets/*/proof-*/proven")).unlink()
+    site.merge()
+    site.run()
+    site.record()
+    assert site.run() == []
+    entry = site.entry()
+    assert entry["state"] == "done" and entry["reason"].startswith(work.ONLINE) and ("public_after_s" in entry) == proven
+
+
+def test_missing_time_of_a_ready_page_is_saved_on_the_next_visit(site):
+    """Defect class: a page that stays without its time because its commit did not change."""
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    rows = history.read(site.batch, PAGE)["runner"]
+    del rows[-1]["ready_at"]
+    runner._save(site.batch, PAGE, rows)
+    site.run()
+    assert datetime.fromisoformat(site.entry()["ready_at"])
+
+
+@pytest.mark.parametrize("broken", ['{"publish": true}', '["bio/example"]', '{"pages": [5], "publish": true}', "{"])
+def test_list_that_is_broken_during_a_pass_publishes_nothing_and_is_named(site, monkeypatch, broken):
+    """Defect class: a switch that counts although its list is not understood, or an error that ends the timer without a word."""
+    site.push(whole=["gpt", "claude"], open=[])
+    site.complete()
+    site.merge()
+    monkeypatch.setattr(work, "_run", lambda args, *rest: (site.batch / work.LIST).write_text(broken) and site.git(args, *rest))
+    with pytest.raises(work.ListError):
+        site.run()
+    assert not site.tried and not site.looked
+
+
 def test_publication_that_ended_well_without_the_page_is_not_waited_for_for_ever(site):
     """Defect class: a page that waits in silence for a run that is over."""
     site.push(whole=["gpt", "claude"], open=[])
@@ -378,7 +576,7 @@ def test_publication_that_ended_well_without_the_page_is_not_waited_for_for_ever
     site.merge()
     site.published, site.ends = [LANDED] * 2, ["success"] * 2
     site.run()
-    assert "ended twice without this page (success)" in site.entry()["reason"] and site.entry()["state"] == "stopped" and not site.looked
+    assert "used up its tries without this page (last: success)" in site.entry()["reason"] and site.entry()["state"] == "stopped" and not site.looked
 
 
 @pytest.mark.parametrize("faults", [[], ["390 px: picture does not show /a.webp"]])
@@ -570,4 +768,21 @@ def test_change_sentence_cannot_add_a_command(site):
     released, _ = public.number_order(PUBLIC, {"pr": 7}, {"url": "u", "at": "t", "fingerprint": FINGERPRINT}, {"version": "1.0", "change": "x"}, "page-x")
     assert "--prepare" not in released
     line = next(row for row in text.splitlines() if "--prepare" in row)
-    assert subprocess.run(["sh", "-c", f"set -- {line}; printf %s \"$7\""], capture_output=True, text=True, check=True).stdout == "Дім'я; echo gone."
+    assert subprocess.run(["sh", "-c", f"set -- {line}; printf %s \"$7\""], capture_output=True, text=True, check=True, timeout=10).stdout == "Дім'я; echo gone."
+
+
+@pytest.mark.parametrize("order", [
+    lambda: public.number_order(PUBLIC, {"pr": 7}, {"url": "u", "at": "t", "fingerprint": FINGERPRINT}, {"version": "0.9", "change": "x"}, "page-x"),
+    lambda: public.back_order(PUBLIC, {"pr": 7}, ["f"], FORMER, [], "page-x"), lambda: public.back_order(PUBLIC, {"pr": 7}, ["f"], None, [], "page-x")])
+def test_commands_of_the_small_task_run_in_a_checkout_without_an_interpreter(tmp_path, order):
+    """Defect class: an order that ends at its first command, because only the main checkout has the site's packages."""
+    main, checkout = tmp_path / "main", tmp_path / "checkout"
+    git = ["git", "-c", "user.name=x", "-c", "user.email=x@example.org", "-C", str(main)]
+    for args in (["git", "init", "-q", str(main)], [*git, "commit", "-q", "--allow-empty", "-m", "x"], [*git, "worktree", "add", "-q", str(checkout)]):
+        subprocess.run(args, check=True, capture_output=True, timeout=30)
+    (main / ".venv/bin").mkdir(parents=True)
+    (main / ".venv/bin/python").write_text("#!/bin/sh\necho \"$2\"\n")
+    (main / ".venv/bin/python").chmod(0o755)
+    blocks = [part.split("```")[0] for part in order()[0].split("```sh\n")[1:]]
+    done = subprocess.run(["sh", "-ec", "".join(blocks)], cwd=checkout, capture_output=True, text=True, check=True, timeout=30)
+    assert len(done.stdout.split()) >= 2 and set(done.stdout.split()) <= {"scripts.review.page_versions", "scripts.review.teacher_read"}
