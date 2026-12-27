@@ -1424,3 +1424,13 @@ def test_daily_merges_exclude_yesterday_and_unrelated_ambiguity(monkeypatch, tmp
     worker["parent_run_nonce"] = "stale"
     broken = local.get(path).json()["coordinator"]["results_today"]
     assert not broken["complete"] and broken["reason"] and broken["merged_prs_count"] == 0
+
+
+def test_area_label_does_not_rename_the_watch_stream(monkeypatch):
+    """Owners can describe a lead's remit while the shared watch keeps its registered name."""
+    stream = {"epic": 7, "name": "Infrastructure", "area_name": "Maintenance", "milestone": "Clean up"}
+    monkeypatch.setattr(coordinators, "load_config_data", lambda _: {"streams": [stream]})
+    roster = {"epic:1": {"stream_ids": ["epic:1", "epic:7"]}}
+    assert coordinators._expected_coordinators(roster)
+    assert roster["epic:1"]["name"] == "Maintenance"
+    assert stream["name"] == "Infrastructure"

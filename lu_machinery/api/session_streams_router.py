@@ -116,7 +116,7 @@ def _expected_coordinators(roster: dict[str, dict[str, Any]]) -> bool:
         overrides, areas = {}, {}
         for row in policy["streams"]:
             stream, anchor = f"epic:{row['epic']}", anchors[f"epic:{row['epic']}"]
-            name, milestone, resting, cfg_owner = _report_text(row["name"]), _report_text(row["milestone"]), row.get("resting", False), row.get("owner")
+            name, milestone, resting, cfg_owner = _report_text(row.get("area_name", row["name"])), _report_text(row["milestone"]), row.get("resting", False), row.get("owner")
             answers_for, next_text = (_report_text(row["answers_for"]) if "answers_for" in row else milestone), (_report_text(row["next"]) if "next" in row else None)
             if not (name and milestone and answers_for) or anchor in overrides or not isinstance(resting, bool) or ("next" in row and next_text is None) or (cfg_owner is not None and cfg_owner not in _CONFIGURED_OWNERS):
                 return False
@@ -715,8 +715,13 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
     unknown_res = {"status": "unknown", "complete": False, **dict.fromkeys(("finished_jobs", "failed_jobs", "merged_prs_count", "merged_prs", "unverifiable_merged_prs"))}
     waits_avail = isinstance(owner_waits, Mapping) and owner_waits.get("availability") == "available"
     history_ok = history_complete and not (history_unreadable or malformed_turns)
-    open_waits = [item for item in (owner_waits.get("items") or ()) if isinstance(item, Mapping)
-                  and item.get("resolved_at") is None] if waits_avail and isinstance(owner_waits, Mapping) else []
+    if waits_avail and isinstance(owner_waits, Mapping):
+        # The tracker supplies open requests with string lanes. Reject invalid
+        # cached rows before either ticket or stream matching.
+        owner_waits = {**owner_waits, "items": [
+            item for item in owner_waits.get("items") or ()
+            if isinstance(item, Mapping) and isinstance(item.get("lane"), str) and item.get("resolved_at") is None
+        ]}
     cto_row: dict[str, Any] | None = None
     cto_public_state = "unknown"
     for anchor, spec in [(None, cto_spec), *streams.items()]:
@@ -753,7 +758,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
             pr_complete, hist_avail = pr_read_complete and pr_join_complete, history_records is not None
             hist_complete = hist_avail and history_complete and not (history_unreadable or malformed_turns or ambig_24h)
             results_24h = _results_24h_for(area_deliveries, area_settled, slugs=slugs, cutoff_24h=cutoff_24h, now=now, hist_complete=hist_complete) if hist_avail else dict(unknown_res)
-            waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in open_waits if isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") == ticket_num for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())]
+            waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in ((owner_waits.get("items") or ()) if waits_avail and isinstance(owner_waits, Mapping) else ()) if isinstance(i, Mapping) and isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") == ticket_num for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())]
             m_url, goal_tkt = (f"https://github.com/{public_repo}/issues/{ticket_num}" if public_repo else None), (f"{public_repo}#{ticket_num}" if public_repo else None)
             cto_src = cto_row if cfg_owner == "cto" and cto_row else {}
             rows.append(row := {
@@ -856,7 +861,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool, include_ledger
             since_at, until_at, ended_at, next_text = None, (panel_values.timestamp(lease.get("expires_at")) if live else None), None, spec.get("configured_next")
         coord_agent = panel_values.choice(lease.get("holder_agent"), panel_values.AGENTS) if live or turn else None
         epics = {int(s[5:]) for s in spec["stream_ids"] if isinstance(s, str) and s.startswith("epic:") and s[5:].isdigit()}
-        waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in open_waits if ((cto and i.get("lane") in {"cto", "claude-cto"}) or (isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") in epics for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())))]
+        waits = [{"on": "owner", "since": panel_values.timestamp(i.get("since")), "source": "owner_wait", "summary": i.get("what")} for i in ((owner_waits.get("items") or ()) if waits_avail and isinstance(owner_waits, Mapping) else ()) if isinstance(i, Mapping) and ((cto and i.get("lane") in {"cto", "claude-cto"}) or (isinstance(repository, str) and any(isinstance(b, Mapping) and b.get("repo") == repository and b.get("number") in epics for b in ((i.get("blocks") or {}).get("public") if isinstance(i.get("blocks"), Mapping) else ()) or ())))]
         if cto:
             waits.sort(key=lambda item: panel_values.parse_iso_datetime(item.get("since")) or epoch_min, reverse=True)
             waits = waits[:5]

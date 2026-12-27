@@ -171,12 +171,12 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
     seen: set[int] = set()
     for index, value in enumerate(_require_list(root["streams"], file_path, "streams")):
         path, row = f"streams[{index}]", _require_dict(value, file_path, f"streams[{index}]")
-        _check_keys(row, file_path, path, required=required, allowed=required | {"silence_minutes", "answers_for", "resting", "owner", "next"})
+        _check_keys(row, file_path, path, required=required, allowed=required | {"silence_minutes", "answers_for", "area_name", "resting", "owner", "next"})
         epic = _require_int(row["epic"], file_path, f"{path}.epic", min_val=1)
         if epic in seen:
             _fail(file_path, f"{path}.epic", "duplicate stream epic")
         seen.add(epic)
-        _check_common(row, path, ("name", "milestone", *(f for f in ("answers_for",) if f in row)))
+        _check_common(row, path, ("name", "milestone", *(f for f in ("answers_for", "area_name") if f in row)))
     seen_areas: set[str] = set()
     if "areas" in root:
         area_req = frozenset({"id", "name", "answers_for", "repository", "ticket"})

@@ -3,8 +3,9 @@ schema_version: coordinator-reporting.v1
 context_unknown_alert_seconds: 300
 streams:
   - epic: 11254
-    name: Technical debt
-    milestone: Reduce technical debt
+    name: Machinery
+    area_name: Technical debt
+    milestone: Reliable CTO handoffs
     answers_for: Maintenance of dispatch, Monitor and fleet tooling
     silence_minutes: 180
   - epic: 7994
