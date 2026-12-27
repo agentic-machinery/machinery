@@ -37,7 +37,7 @@ from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import MachineryConfigError
-from lu_machinery.dispatcher import agy_sandbox, git, ownership, placement, store
+from lu_machinery.dispatcher import agy_sandbox, git, ownership, placement, placement_base, store
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     _is_dispatcher_sidecar,
@@ -579,6 +579,47 @@ def _write_staged_file(inputs_fd: int, filename: str, data: bytes) -> Literal["s
             os.unlink(tmp_name, dir_fd=inputs_fd)
 
 
+def _check_live_quota(inputs_fd: int, available: int, spec: Path) -> None:
+    """Count the mounted tree under the peer launch lock, including nested launch inputs, without following links."""
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    try:
+        # A launch input can have the same name as a stopped writer’s leftover file or link.
+        names = os.listdir(inputs_fd)
+        temps = {name for name in names if _STAGE_TEMP_RE.fullmatch(name)}
+        if temps:
+            try:
+                manifest = placement_base._read_json(spec).get("staged_inputs", [])
+                temps.difference_update(entry["path"] for entry in manifest)
+            except (ValueError, KeyError, TypeError, RecursionError) as exc:
+                raise _refuse("unsafe_target_inputs_dir") from exc
+            for name in temps:
+                info = os.stat(name, dir_fd=inputs_fd, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != stat.S_IRUSR):
+                    raise _refuse("unsafe_target_inputs_dir")
+                if info.st_nlink == 1 or (info.st_nlink == 2 and any(
+                    other.endswith(".result") and os.path.samestat(
+                        info, os.stat(other, dir_fd=inputs_fd, follow_symlinks=False)) for other in names
+                )):
+                    os.unlink(name, dir_fd=inputs_fd)
+            os.fsync(inputs_fd)
+        for _, directories, files, fd in os.fwalk(".", dir_fd=inputs_fd, onerror=unreadable):
+            for name in directories:
+                if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise _refuse("unsafe_target_inputs_dir")
+            for name in files:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise _refuse("unsafe_target_inputs_dir")
+                available -= info.st_size
+    except OSError as exc:
+        raise _refuse("unsafe_target_inputs_dir") from exc
+    if available < 0:
+        raise _refuse("staged_inputs_too_large")
+
+
 def stage_into_inputs(
     target_task_id: str,
     items: Sequence[VerifiedTaskResult],
@@ -587,6 +628,7 @@ def stage_into_inputs(
     create_dir: bool = True,
     repo_root: Path | None = None,
     extra_existing: int = 0,
+    live_quota: tuple[int, Path] | None = None,
     before_write: Callable[[], None] | None = None,
 ) -> tuple[list[tuple[VerifiedTaskResult, Path, Literal["staged", "unchanged"]]], bool]:
     """Stage verified results read-only into ``<tasks_root>/<target_task_id>.inputs/``."""
@@ -632,10 +674,14 @@ def stage_into_inputs(
                     statuses[item.filename] = "unchanged"
                 else:
                     new_items.append(item)
-            if new_items and extra_existing + len(existing_names) + len(new_items) > agy_sandbox.MAX_INPUTS:
-                raise _refuse(f"more than {agy_sandbox.MAX_INPUTS} inputs")
-            if new_items and len(existing_names) + len(new_items) > placement.MAX_STAGED_FILES:
-                raise _refuse("too_many_staged_inputs")
+            if new_items and live_quota is not None:
+                budget, spec = live_quota
+                _check_live_quota(inputs_fd, budget - sum(len(item.data) for item in new_items), spec)
+            elif new_items:
+                if extra_existing + len(existing_names) + len(new_items) > agy_sandbox.MAX_INPUTS:
+                    raise _refuse(f"more than {agy_sandbox.MAX_INPUTS} inputs")
+                if len(existing_names) + len(new_items) > placement.MAX_STAGED_FILES:
+                    raise _refuse("too_many_staged_inputs")
 
             if before_write is not None:
                 before_write()

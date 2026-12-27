@@ -732,7 +732,7 @@ class Host:
             try:
                 rows, created = task_inputs.stage_into_inputs(
                     record["task_id"], [item], tasks_root=tasks, create_dir=record.get("mode") != "read-only",
-                    extra_existing=task_inputs._bound_input_count(record))
+                    live_quota=(self.settings.put_quota_bytes, run / "inputs" / "data" / "spec"))
             except ValueError as exc:
                 raise Refusal(task_inputs.refusal_code(exc)) from None
             try:

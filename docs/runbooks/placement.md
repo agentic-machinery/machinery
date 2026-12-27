@@ -328,10 +328,16 @@ SHA-256 again and writes the file, read-only, only into the running worker of th
 reads it at `$LU_TASKS_DIR/<task-id>.inputs/<source>.<nonce>.result`, the `path` in the receipt. A coordinator turn on
 a peer gets a receipt without `path`: its `relative_path` is the file name in that folder.
 
+On a live peer the total size of files in the mounted inputs directory, including nested launch inputs,
+is bounded by the peer's `put_quota_bytes`. Each result still has the individual input size limit.
+A ninth result can fit, and an identical retry uses no extra bytes. The launch manifest and its file
+limits stay unchanged.
+
 Refusals (`task_input_refused: <code>`) that only a placed target gives:
 
 | Code | Meaning |
 | --- | --- |
+| `staged_inputs_too_large` | Adding this result would exceed the live input byte budget. |
 | `target_task_not_started` | The peer still sets up the checkout. Repeat the call once the worker runs. |
 | `target_server_unreachable`, `target_server_no_answer` | Main got no answer. Repeat the call: a file that is already there stays unchanged. |
 | `target_server_release_too_old` | The peer's release does not know the request. Install the release of main there. |

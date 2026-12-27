@@ -469,7 +469,7 @@ def test_stage_result_idempotency_and_target_guards(tmp_path, monkeypatch, capsy
 
 
 def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_advisory_binding(
-    tmp_path, monkeypatch, capsys,
+    tmp_path, monkeypatch, capsys, hermetic_monitor,
 ):
     """Defect class: --input-from-task mutates disk on dry-run, breaks advisory binding, or leaks files on failed start."""
     tasks = tmp_path / "tasks"
@@ -733,7 +733,7 @@ def test_documented_stage_result_and_input_from_task_commands_parse():
         assert parsed.command in {"stage-result", "dispatch"}
 
 
-def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path, monkeypatch, capsys):
+def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path, monkeypatch, capsys, hermetic_monitor):
     """Defect class: private task results reach opencode or lose private visibility on a second hop."""
     tasks = tmp_path / "tasks"
     checkout = tmp_path / "checkout"
