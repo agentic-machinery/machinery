@@ -7364,3 +7364,43 @@ def test_collector_public_metrics_never_inherit_private_rows_from_trusted_flight
         assert reads == 1
         assert models(True) == {"gpt-6.2-sol"}
         assert reads == 2
+
+
+def test_collector_rechecks_superseded_rows_when_ledger_prefix_changes(tmp_path):
+    """Catch trusting offsets after a same-size rewrite, truncation, or partial last line being completed."""
+    state, tasks = _state(tmp_path)
+    row = rows.summary_row(tasks / "one.json", _record(tasks, "one"))
+    assert row
+    first = rows._line(row)
+    other = rows._line({**row, "task_id": "two"})
+    latest = rows._line({**row, "duration_s": 9})
+    ledger = rows.rows_path(state)
+    ledger.parent.mkdir()
+    index = rows.CollectorRowIndex()
+    for data in (first + latest, other + latest, other, other + latest[:-3], other + latest, b"", first):
+        ledger.write_bytes(data)
+        expected = rows.read_rows(state)
+        with index.use():
+            actual = rows.read_rows(state)
+        assert actual[0] == expected[0]
+        assert dict(actual[1]) == dict(expected[1])
+
+
+def test_collector_reconsiders_rejected_samples_when_visibility_changes(tmp_path, monkeypatch):
+    """A previously malformed last row can supersede an earlier one under a new catalog, and vice versa."""
+    state, tasks = _state(tmp_path)
+    row = rows.summary_row(tasks / "one.json", _record(tasks, "one"))
+    assert row
+    rows.append_row(state, row)
+    rows.append_row(state, {**row, "role": "review", "repo": "open", "data_class": "visible",
+                            "review": {"verdict": "unparsed", "priorities": None,
+                                       "unparsed_reason": "bad_format", "unparsed_sample": "sample"}})
+    index = rows.CollectorRowIndex()
+    for repos, classes, admitted in (((), ("visible",), False), (("open",), ("visible",), True),
+                                     (("open",), (), False), (("open",), ("visible",), True)):
+        monkeypatch.setattr(rows, "_fleet_repo_visibility", lambda keys=frozenset(repos): (keys, {}, None))
+        monkeypatch.setattr(rows, "_public_data_classes", lambda keys=frozenset(classes): keys)
+        expected = rows.read_rows(state)
+        assert (expected[1]["lines"] == 2) is admitted
+        with index.use():
+            assert rows.read_rows(state) == expected

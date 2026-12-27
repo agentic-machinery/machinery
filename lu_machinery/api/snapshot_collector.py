@@ -58,6 +58,7 @@ from lu_machinery.api import (
     lesson_acceptance,
     milestones_router,
     model_stats_router,
+    model_stats_rows,
     ops_router,
     owner_orders_router,
     planning,
@@ -500,6 +501,7 @@ class _AnalyticsBatch:
     proof: VisibilityProof | None
     readings: telemetry_router.MonitorReadings | None
     landed_sizes: dict[str, str] = dataclass_field(default_factory=dict)  # what earlier children of this scope measured
+    row_index: model_stats_rows.CollectorRowIndex = dataclass_field(default_factory=model_stats_rows.CollectorRowIndex)
 
     def check(self, reader: SnapshotStoreReader) -> None:
         for key in self.keys:
@@ -592,8 +594,11 @@ def _analytics_child(output: Connection) -> None:
         batch: _AnalyticsBatch = output.recv()
         index = _SnapshotTaskIndex(batch.roots["batch_state_dir"] / "tasks")
         try:
-            with CollectorTaskBatch(index).use():
+            previous = batch.row_index.prefix
+            with CollectorTaskBatch(index).use(), batch.row_index.use():
                 asyncio.run(_render_analytics(batch, output))
+            if batch.row_index.prefix is not previous:
+                output.send(("row-index", 0.0, batch.row_index))
         except Exception as exc:
             last = traceback.extract_tb(exc.__traceback__)[-1]
             output.send(("failed", last.name, type(exc).__name__))
@@ -694,6 +699,7 @@ class SnapshotCollector:
         self._last_heartbeat_at = 0.0
         self._proc = psutil.Process()
         self._landed_sizes: dict[bool, dict[str, str]] = {True: {}, False: {}}  # by public scope, never mixed
+        self._row_indexes = {public: model_stats_rows.CollectorRowIndex() for public in (True, False)}
         self._task_index = _SnapshotTaskIndex(ctx.roots.batch_state_dir / "tasks")
 
     def _ensure_app(self) -> ASGIApp:
@@ -1494,7 +1500,7 @@ class SnapshotCollector:
                         asyncio.to_thread(telemetry_router.monitor_readings, self.ctx, public), 15.0,
                     )
             batch = _AnalyticsBatch(roots, self.ctx.root, self.db_path, tuple(pending), proof, readings,
-                                    self._landed_sizes[public])
+                                    self._landed_sizes[public], self._row_indexes[public])
             async with _analytics_pipe(batch) as incoming:
                 while True:
                     key, observed, value = await asyncio.to_thread(incoming.recv)
@@ -1509,6 +1515,9 @@ class SnapshotCollector:
                     if proof is not None and (not proof.matches(self._visibility())
                                               or not visibility_epoch_is_current(proof.observed_at, time.time())):
                         raise VisibilityUnconfirmed
+                    if key == "row-index":
+                        self._row_indexes[public] = value
+                        continue
                     if key == "landed-sizes":
                         self._landed_sizes[public] = value
                         continue

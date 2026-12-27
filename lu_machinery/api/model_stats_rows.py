@@ -49,11 +49,15 @@ import sys
 import threading
 import time
 import unicodedata
+from array import array
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
@@ -2673,6 +2677,32 @@ def read_rows(batch_state_dir: Path, *, independent: bool = False) -> tuple[list
         return rows.copy(), counts.copy()
 
 
+@dataclass(frozen=True)
+class _RowPrefix:
+    digest: bytes
+    valid: int
+    malformed: int
+    # Latest valid line numbers in first-seen task order. No task ids, samples or row bodies cross the pipe.
+    positions: array[int]
+    public_repos: frozenset[str]
+    public_classes: frozenset[str]
+
+
+@dataclass
+class CollectorRowIndex:
+    """One analytics child's reading, passed back to the next child of the same audience."""
+
+    prefix: _RowPrefix | None = None
+
+    @contextmanager
+    def use(self) -> Iterator[None]:
+        with _collector_rows.set(self):
+            yield
+
+
+_collector_rows: ContextVar[CollectorRowIndex | None] = ContextVar("collector_rows", default=None)
+
+
 def _read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
     counts: Counter[str] = Counter()
     latest: dict[str, dict[str, Any]] = {}
@@ -2682,8 +2712,70 @@ def _read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str
         counts["missing"] += 1
         return [], counts
     with os.fdopen(fd, "rb") as stream:
+        if (index := _collector_rows.get()) is not None:
+            with pinned_catalog_reading():
+                return _collector_read(stream, index)
         _index_rows(stream, latest, counts)
     counts["rows"] = len(latest)
+    return list(latest.values()), counts
+
+
+def _parsed_row(line: bytes) -> dict[str, Any] | None:
+    try:
+        row = _load_line(line)
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(row, dict) or row.get("schema") != ROW_SCHEMA or not valid_task_id(row.get("task_id"))
+            or not _well_formed(row)):
+        return None
+    return _sanitised(row)
+
+
+def _collector_read(stream: BinaryIO, index: CollectorRowIndex) -> tuple[list[dict[str, Any]], Counter[str]]:
+    """Reuse only the positions of survivors of a byte-identical prefix under the same sample rules.
+
+    Hash the very bytes being parsed. A changed or shortened prefix (including a completed partial line)
+    discards the tentative result. Always parse the tail, even when a file was replaced between reads.
+    """
+    public = _fleet_repo_visibility()[0]
+    classes = _public_data_classes()
+    prefix = index.prefix
+    digest = hashlib.sha256()
+    latest: dict[str, dict[str, Any]] = {}
+    positions: dict[str, int] = {}
+    valid = malformed = 0
+    if prefix is not None and (prefix.public_repos, prefix.public_classes) == (public, classes):
+        keep = set(prefix.positions)
+        found = {}
+        for number, line in enumerate(islice(stream, prefix.valid + prefix.malformed)):
+            digest.update(line)
+            if number in keep and (row := _parsed_row(line)) is not None:
+                found[number] = row
+        if digest.digest() == prefix.digest and len(found) == len(keep):
+            for number in prefix.positions:
+                row = found[number]
+                latest[row["task_id"]] = row
+                positions[row["task_id"]] = number
+            valid, malformed = prefix.valid, prefix.malformed
+        else:
+            stream.seek(0)
+            digest = hashlib.sha256()
+        del found, keep
+
+    for number, line in enumerate(stream, valid + malformed):
+        digest.update(line)
+        if (row := _parsed_row(line)) is None:
+            malformed += 1
+            continue
+        valid += 1
+        latest[row["task_id"]] = row
+        positions[row["task_id"]] = number
+    index.prefix = _RowPrefix(digest.digest(), valid, malformed, array("Q", positions.values()), public, classes)
+    counts = Counter(rows=len(latest))
+    if valid:
+        counts["lines"] = valid
+    if malformed:
+        counts["malformed_lines"] = malformed
     return list(latest.values()), counts
 
 
@@ -2691,17 +2783,11 @@ def _index_rows(lines: Iterable[bytes], latest: dict[str, dict[str, Any]], count
     """Put each well-formed row in ``latest`` under its task id; a later line supersedes an earlier one."""
     with pinned_catalog_reading():
         for line in lines:
-            try:
-                row = _load_line(line)
-            except (ValueError, RecursionError):
-                counts["malformed_lines"] += 1
-                continue
-            if (not isinstance(row, dict) or row.get("schema") != ROW_SCHEMA or not valid_task_id(row.get("task_id"))
-                    or not _well_formed(row)):
+            if (row := _parsed_row(line)) is None:
                 counts["malformed_lines"] += 1
                 continue
             counts["lines"] += 1
-            latest[row["task_id"]] = _sanitised(row)
+            latest[row["task_id"]] = row
 
 
 def _settled_records(tasks_dir: Path, counts: Counter[str]) -> Iterator[tuple[Path, dict[str, Any], int]]:

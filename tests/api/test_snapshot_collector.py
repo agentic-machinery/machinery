@@ -3423,3 +3423,65 @@ def test_scheduled_jobs_are_not_cut_short_by_browser_deadline_or_extended_by_htt
             assert response.status_code == 200 and deadlines[-1] == resilience.request_timeout_s()
     finally:
         collector.close()
+
+
+def test_analytics_children_skip_only_superseded_rows_in_their_own_scope(tmp_path, monkeypatch):
+    """Catch a repeated full decode, a public child inheriting a trusted index, or a stale result after an append."""
+    from contextlib import asynccontextmanager
+
+    from lu_machinery.api import model_stats_rows as rows
+
+    ctx = fixture_context(tmp_path)
+    _reading(ctx, monkeypatch)
+    state = ctx.roots.batch_state_dir
+    ledger = rows.rows_path(state)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    def line(task, duration):
+        return json.dumps({"schema": rows.ROW_SCHEMA, "task_id": task, "duration_s": duration,
+                           "tokens": {"fresh_input": 0, "cached_input": 0, "output": 0}}).encode() + b"\n"
+
+    old, other, current = line("first", 1), line("second", 2), line("first", 3)
+    ledger.write_bytes(old + other + current + b"bad\n")
+    decoded = []
+    load = rows._load_line
+
+    def track(raw):
+        decoded.append(raw)
+        return load(raw)
+
+    monkeypatch.setattr(rows, "_load_line", track)
+    readings = []
+
+    async def render(batch, output):
+        readings.append(await asyncio.to_thread(rows.read_rows, state, independent=batch.proof is not None))
+
+    @asynccontextmanager
+    async def pipe(batch):
+        # Exercise both ends of the child protocol without starting a second event loop on this thread.
+        parent, child = snapshot_collector.multiprocessing.Pipe()
+        with parent, child:
+            parent.send(batch)
+            await asyncio.to_thread(snapshot_collector._analytics_child, child)
+            yield parent
+
+    monkeypatch.setattr(snapshot_collector, "_render_analytics", render)
+    monkeypatch.setattr(snapshot_collector, "_analytics_pipe", pipe)
+    collector = SnapshotCollector(ctx, include_metrics=False)
+    collector.writer.open()
+    try:
+        for scope in ("", ":public", "", ":public"):
+            expected = rows.read_rows(state)
+            decoded.clear()
+            spec = SNAPSHOT_SPECS_BY_KEY["model-stats:7d:page" + scope]
+            asyncio.run(collector._run_analytics([spec]))
+            assert readings[-1] == expected
+            if len(readings) <= 2:
+                assert old in decoded
+            else:
+                assert old not in decoded
+                assert current in decoded and other in decoded
+            if len(readings) == 2:
+                rows.append_row(state, json.loads(line("third", 4)))
+    finally:
+        collector.close()
