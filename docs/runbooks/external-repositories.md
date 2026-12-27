@@ -16,7 +16,7 @@
 
 ## A private repository
 
-For a fleet-owned project, keep the row outside Git in `fleet_repos.private.yaml` in the installation's trusted `config_dir`. Use the same checkout preparation as above. Only the installed configuration can grant the private publication exemption. The fictional example uses a private role and keeps review recording enabled.
+For a fleet-owned project, keep the row outside Git in `.fleet_repos.private.yaml` in the installation's trusted `config_dir`. Use the same checkout preparation as above. Only the installed configuration can grant the private publication exemption. The fictional example uses a private role and keeps review recording enabled.
 
 ```yaml
 version: 1

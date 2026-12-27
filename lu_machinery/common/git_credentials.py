@@ -323,12 +323,24 @@ def _private_rows(*, installed: bool) -> dict[str, dict[str, Any]]:
     Only the installed binding can grant a private publication exemption. A
     profile or a user-selected settings directory cannot confer that trust.
     """
+    from lu_machinery import host_context
     from lu_machinery.config_layer import loader
 
-    filename = "fleet_repos.private.yaml"
+    # Both config projections omit dotfiles. Never copy host identities into worker settings.
+    filename = ".fleet_repos.private.yaml"
+    if installed and os.environ.get(host_context.CONTEXT_ENV) == str(host_context.DEFAULT_PATH):
+        from lu_machinery.dispatcher.write_boundary import _agy_projected_host_binding
+
+        if _agy_projected_host_binding(os.environ):
+            return {}  # No host-only authority in a projected user namespace.
     try:
         directory, allow_user = loader.resolve_override_dir(env={} if installed else None)
         if directory is None:
+            return {}
+        # A projected directory without the file need not have root-owned ancestors.
+        try:
+            (directory / filename).lstat()
+        except FileNotFoundError:
             return {}
         with loader._override_directory(directory, allow_user) as fd:
             if fd is None:
@@ -348,7 +360,19 @@ def _private_rows(*, installed: bool) -> dict[str, dict[str, Any]]:
         raise ValueError("invalid private registry: check YAML, duplicate keys and repository fields") from None
     from lu_machinery.orchestration.fleet_repos import parse_fleet_rows
 
+    allowed = {
+        "github", "local_name", "role", "transport", "visibility", "alternate_github", "transfer_complete",
+        "repository_id", "default", "security_alerts", "verdict_recorder", "monitor", "withheld_paths",
+        "worktree_registry", "required_workflow", "direct_checks", "release_milestone", "release_issue",
+        "sources_server", "admission_policy", "credits_map", "trackers", "external", "review_risk",
+        "publisher_verbs", "draft_until_approval",
+    }
     for index, (key, row) in enumerate(rows.items(), 1):
+        if (row.keys() - allowed or type(row.get("verdict_recorder", False)) is not bool
+                or row.get("transport", "ssh") not in ("https", "ssh")
+                or row.get("monitor", {"visible": False}) != {"visible": False}
+                or str(row.get("alternate_github")).lower().endswith(".git")):
+            raise ValueError(f"private registry row {index}: unknown field or invalid publication or display settings")
         if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
                 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", row.get("local_name", ""))
                 or not _is_valid_slug(row.get("github")) or row["github"].lower().endswith(".git")

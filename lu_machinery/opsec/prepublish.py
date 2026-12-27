@@ -499,8 +499,12 @@ def check_texts(
             pattern = private_name_pattern()
         except ValueError:
             raise PublishBlocked("OPSEC: private registry unavailable; write refused.") from None
-        if pattern and any(pattern.search(normalize_for_scan(text)) for text in texts):
-            raise PublishBlocked("OPSEC blocked: public text names a private repository.")
+        if pattern:
+            hits = frozenset(i for i, text in enumerate(texts) if pattern.search(normalize_for_scan(text)))
+            if hits:
+                error = PublishBlocked("OPSEC blocked: public text names a private repository.")
+                error.indices = hits
+                raise error
     tooling = tooling or private_tooling()
     loaded = _load_matcher(tooling)
     blocks = []

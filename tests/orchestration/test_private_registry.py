@@ -7,12 +7,14 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from lu_machinery import host_context
 from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import git_credentials
-from lu_machinery.dispatcher import git
+from lu_machinery.dispatcher import agy_sandbox, git
 from lu_machinery.opsec import git_push
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration import fleet_repos as fleet
+from lu_machinery.orchestration.merge_queue_keeper import GitHub
 from tests.dispatcher.conftest import run_git
 from tests.dispatcher.test_real_run import World
 from tests.opsec_fixtures import synthetic_opsec as synthetic_opsec
@@ -35,7 +37,7 @@ def registry(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "_catalog_path", lambda: base)
     monkeypatch.setattr(gate, "_PACKAGED_CATALOG_PATH", base)
     fleet.clear_repository_cache()
-    yield folder / "fleet_repos.private.yaml"
+    yield folder / ".fleet_repos.private.yaml"
     fleet.clear_repository_cache()
 
 
@@ -66,6 +68,9 @@ def test_host_additions_share_cached_routing_and_cannot_expose_monitor_identitie
     ("fernkey", {"role": "public-project", "visibility": "public"}), ("fernkey", {"default": True}),
     ("fernkey", {"local_name": "../other"}), ("fernkey", {"security_alerts": "yes"}),
     ("fernkey", {"trackers": {"example": False}}),
+    ("fernkey", {"withheld_path": ["records"]}), ("fernkey", {"verdict_recorder": "false"}),
+    ("fernkey", {"monitor": {"visible": True}}), ("fernkey", {"transport": "file"}),
+    ("fernkey", {"alternate_github": "example/previous.git", "repository_id": 456}),
 ])
 def test_host_cannot_shadow_or_bypass_row_validation_or_disclose_the_bad_name(registry, key, changes):
     registry.write_text(yaml.safe_dump({"repos": {key: {**PRIVATE, **changes}}}))
@@ -95,8 +100,38 @@ def test_public_ticket_or_notice_cannot_name_a_host_project(registry, synthetic_
     registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
     gate.check_texts("example/demo", ["Unrelated work"])
     with pytest.raises(gate.PublishBlocked) as error:
-        gate.check_texts("example/demo", [f"See {name} for details"])
+        gate.check_texts("example/demo", ["Headline", f"See {name} for details", name])
+    assert error.value.indices == {1, 2}
     assert name not in str(error.value)
+
+
+def test_private_name_in_squash_body_is_a_blocking_finding_not_scanner_downtime(registry, monkeypatch):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    github = GitHub(registry.parent, "example/demo")
+    pull = {"headRefOid": "tip", "viewerMergeHeadlineText": "Title", "viewerMergeBodyText": "See fernkey"}
+    monkeypatch.setattr(github, "json", lambda _: {"data": {"repository": {"pullRequest": pull}}})
+    assert github.squash_blocked(1, "tip") is True
+
+
+def test_runtime_override_projection_never_copies_private_registry_to_workers(registry):
+    registry.write_text(yaml.safe_dump({"repos": {"fernkey": PRIVATE}}))
+    (registry.parent / "settings.yaml").write_bytes(b"{}")
+    _, files = agy_sandbox._validated_override_files({"LU_CONFIG_DIR": str(registry.parent)})
+    assert files == (("settings.yaml", b"{}"),)
+
+
+@pytest.mark.parametrize("binding", [True, False])
+def test_readonly_projected_settings_without_registry_keep_publication_available(tmp_path, monkeypatch, binding):
+    source = tmp_path / "host.v1.json"
+    config = tmp_path / "config"
+    config.mkdir(mode=0o755)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", source)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(config))
+    if binding:
+        source.write_text(json.dumps({"schema": host_context.SCHEMA, "config_dir": str(config)}))
+        monkeypatch.setenv(host_context.CONTEXT_ENV, str(source))
+    monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    assert gate._packaged_catalog()
 
 
 def test_public_monitor_label_cannot_disclose_a_private_project(registry):
