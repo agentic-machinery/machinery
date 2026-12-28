@@ -1882,13 +1882,15 @@ launcher_main() {
     fi
   fi
 
-  # Refuse stale hooks and rules. Only enrolled checkouts still deploy at launch.
+  # Refuse stale hooks and rules. Only linked worktrees deploy at launch.
   # Dry-run reports the planned operation without needing a deployment.
   if [ "$LC_CODEX_CTO" = 1 ]; then
     : # Already verified above, before probing the route.
   elif [ "$LC_DRY_RUN" = "1" ]; then
     if [ -n "${LC_WORKSPACE_ROOT:-}" ]; then
       echo "LAUNCHER_DRY_RUN=1: would verify agent extensions (workspace $LC_ROOT)"
+    elif [ "$LC_ROOT" -ef "$LU_PRODUCT_ROOT" ]; then
+      echo "LAUNCHER_DRY_RUN=1: would verify agent extensions"
     else
       echo "LAUNCHER_DRY_RUN=1: would deploy agent extensions (agents:deploy)"
     fi
@@ -1900,8 +1902,10 @@ launcher_main() {
         launcher_error "refusing to launch ${LC_PROVIDER}: workspace agent-extensions verification failed."
         exit 1
       fi
-    elif ! deploy_agent_extensions "$LC_ROOT" agents:deploy; then
-      launcher_error "refusing to launch ${LC_PROVIDER}: the agent-extensions deploy failed."
+    elif ! [ "$LC_ROOT" -ef "$LU_PRODUCT_ROOT" ] && linked_agent_checkout "$LC_ROOT"; then
+      deploy_agent_extensions "$LC_ROOT" agents:deploy || exit 1
+    elif ! verify_agent_extensions "$LC_ROOT" "$LU_PYTHON"; then
+      launcher_error "refusing to launch ${LC_PROVIDER}: agent-extensions verification failed. Reconcile and deploy explicitly."
       exit 1
     fi
   fi

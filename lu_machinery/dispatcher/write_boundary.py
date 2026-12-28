@@ -853,18 +853,12 @@ def _writable_tracked_file(repository: Path, visible: Callable[[Path], bool] = l
     (ENOENT), so it would test the mask, not the bind: a clone without the primary write guard (a peer server's)
     lists such a file first.
 
-    None when no visible tracked file is writable, the primary write guard's intended steady state: the canary's
-    absent-path probes (create, mkdir, rename, unlink in the repository root) then prove the bind alone, which
-    holds only while the root directory is one the host user owns and may write on disk, so an EROFS there can
-    come from the mount and not from the directory's mode. A root that is not refuses.
+    None when all visible files are locked. The root probe then supplies the independent mount proof.
     """
     for name in _git(repository, "ls-files", "-z").split("\0"):
         if name and _owner_writable(repository / name, stat.S_ISREG) and visible(repository / name):
             return repository / name
-    if _owner_writable(repository, stat.S_ISDIR):
-        return None
-    raise Refused("the primary has no tracked regular file and no repository root directory the host user may "
-                  "write, so the canary cannot tell its read-only bind from file permissions")
+    return None
 
 
 def _listening_socket_paths() -> list[Path]:
@@ -3118,8 +3112,8 @@ class _Boundary:
             # Absent, not merely read-only: the worktree, the primary's tracked files and its Git metadata.
             expect("stat", self.worktree, "ENOENT")
             expect("stat", common / "HEAD", "ENOENT")
-            if (tracked := _writable_tracked_file(repository)) is not None:
-                expect("stat", tracked, "ENOENT")
+            # Even a mode-locked primary must be absent from a snapshot.
+            expect("stat", repository, "ENOENT")
             if self.manifest is None:
                 expect("create", Path(SNAPSHOT_INSIDE) / f".write-boundary-canary-{nonce}", "EROFS")
             else:  # a write run's own copy of the view takes edits; the probe leaves nothing behind
@@ -3129,8 +3123,16 @@ class _Boundary:
         if (tracked := _writable_tracked_file(repository, visible)) is not None:
             expect("write_open", tracked, "EROFS")
             expect("chmod", tracked, "EROFS")
+        locked = not _owner_writable(repository, stat.S_ISDIR)
+        if locked:
+            root = repository.lstat()
+            if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.geteuid() or root.st_mode & 0o222:
+                raise Refused("cannot prove the read-only bind on an inaccessible or foreign primary root")
+            # An owner can reapply the current mode even to a 0555 directory. Require
+            # EROFS here before accepting permission denials on the absent paths.
+            expect("chmod", repository, "EROFS")
         for op in ("create", "mkdir", "rename", "unlink"):
-            expect(op, absent, "EROFS")
+            expect(op, absent, *("EROFS", "EACCES") if locked else ("EROFS",))
         for name in self.protected:
             path = common / name
             if path.is_dir():

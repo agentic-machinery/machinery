@@ -238,7 +238,6 @@ launcher_codex_native_profile_preflight() {
   # Native Codex must supply a validated, trusted denominator before
   # SessionStart. The hook can observe the model too late to make a driver
   # lease safe on an ambiguous route.
-  local deploy_failure_policy=fail
   launcher_codex_resolve_canonical_root
   launcher_codex_assert_primary_on_main
   export PROJECT_DIR="$LC_CODEX_CANONICAL_ROOT"
@@ -246,11 +245,8 @@ launcher_codex_native_profile_preflight() {
   # shellcheck source=scripts/lib/thread_rollover_link.sh
   source "$LC_MACHINERY_DIR/lib/thread_rollover_link.sh"
   clear_codex_launcher_rollover_env
-  if [ "$LC_MODE" = interactive ]; then
-    deploy_failure_policy="continue"
-  fi
   if [ "$LC_DRY_RUN" != 1 ]; then
-    bootstrap_codex_checkout "$LC_CODEX_CANONICAL_ROOT" "$LC_SESSION_ROOT" "$deploy_failure_policy" || exit $?
+    bootstrap_codex_checkout "$LC_CODEX_CANONICAL_ROOT" "$LC_SESSION_ROOT" || exit $?
   fi
 
   # shellcheck source=scripts/lib/profile_resolver.sh
