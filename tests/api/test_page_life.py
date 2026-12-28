@@ -3541,6 +3541,337 @@ def test_kubedojo_coverage_binds_each_language_to_its_own_page_sources_and_smoke
     assert set(offline) == set(pages) and not any(p["release"]["ready"] for p in offline.values())
 
 
+def test_kubedojo_missing_final_acceptance_does_not_hide_earlier_steps_or_not_applicable_lab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: missing final acceptance (acceptance_refs/acceptance_recorded) hides every earlier KubeDojo step and lab not_applicable."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    kd = tmp_path / telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY].local_name
+    docs = kd / "src/content/docs"
+    rel = "ai-history/ch-10-the-imitation-game.md"
+    source = docs / rel
+    source.parent.mkdir(parents=True)
+    source.write_text("---\ntitle: Chapter 10\nslug: ai-history/ch-10-the-imitation-game\n---\nHistory prose.\n")
+    seed = kd / "docs/citation-seeds/ai-history-ch-10-the-imitation-game.json"
+    _write_json(seed, {"claims": ["A"]})
+    digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    layers = {
+        "page_presence": "pass",
+        "structural_checks": "pass",
+        "technical_source": "pass",
+        "editorial_review": "pass",
+        "lab_execution": "not_applicable",
+        "deployed_smoke": "pass",
+    }
+    refs = {"reviewer_refs": ["rev-1"], "evidence_refs": ["ev-1"], "acceptance_refs": []}
+    receipt = {
+        "path": rel,
+        "page_digest": digest,
+        "disposition": "retain",
+        "independent_statuses": layers,
+        "reviewer_refs": ["rev-1"],
+        "evidence_refs": ["ev-1"],
+        "source_acceptance": {
+            "page_digest": digest,
+            "schema": "kubedojo.source_acceptance.v1",
+            "seed_digest": "sha256:" + hashlib.sha256(seed.read_bytes()).hexdigest(),
+        },
+    }
+    _write_json(kd / "docs/content-upgrade/page-reviews.json", {"schema": "kubedojo.page_reviews.v1", "pages": [receipt]})
+    row = {
+        "path": rel,
+        "locale": "en",
+        "title": "Chapter 10",
+        "receipt_status": "current",
+        "disposition": "retain",
+        "layers": layers,
+        "stale": False,
+        "invalid": False,
+        "needs_revision": False,
+        "reasons": ["no valid lead acceptance references"],
+        "references": refs,
+        "acceptance_recorded": False,
+    }
+    report = {"schema": "kubedojo.content_coverage.v1", "coverage_health": "known", "pages": [row]}
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: json.dumps(report).encode())
+
+    def step_map() -> tuple[dict[str, str], dict[str, Any]]:
+        snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
+        items = page_life.project_dashboard_list(snapshot)
+        kd_pages = [p for p in items["pages"] if p["kind"] == "kubedojo-en"]
+        assert len(kd_pages) == 1
+        detail = page_life.project_detail_response(snapshot, kind="kubedojo-en", slug=kd_pages[0]["slug"])
+        assert detail is not None
+        page = detail["page"]
+        return {step["id"]: step["status"] for step in page["steps"]}, page
+
+    statuses, page = step_map()
+    assert statuses == {
+        "page_presence": "done",
+        "structural_checks": "done",
+        "technical_source": "done",
+        "editorial_review": "done",
+        "lab_execution": "not_applicable",
+        "deployed_smoke": "done",
+        "acceptance": "unknown",
+    }
+    assert page["release"]["ready"] is False
+    assert page["missing_steps"] == ["acceptance"]
+
+    # Editing the page text after the receipt invalidates every receipt-backed step (AC-03).
+    source.write_text("---\ntitle: Chapter 10\nslug: ai-history/ch-10-the-imitation-game\n---\nEdited prose.\n")
+    edited_statuses, _ = step_map()
+    assert edited_statuses == {
+        "page_presence": "done",
+        "structural_checks": "unknown",
+        "technical_source": "unknown",
+        "editorial_review": "unknown",
+        "lab_execution": "unknown",
+        "deployed_smoke": "unknown",
+        "acceptance": "unknown",
+    }
+
+
+def test_kubedojo_independent_build_and_lab_proofs_work_without_acceptance_and_invalidate_on_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: pages without a page-reviews.json acceptance record hide passing site builds and lab runs, or keep showing them after text edits."""
+    from lu_machinery.api import lesson_acceptance
+
+    root = tmp_path / "content"
+    _populate_sample_repo(root)
+    ctx = fixture_context(tmp_path)
+    repo_spec = telemetry_emit.load_fleet_repos()[lesson_acceptance.PROJECT_KEY]
+    kd = tmp_path / repo_spec.local_name
+    _init_git_repo(kd)
+    docs = kd / "src/content/docs"
+
+    # Page 1: Linux 2.1 style — lab proof ran in hosted lab-pilot.yml on main, no page-reviews.json entry.
+    rel_linux = "linux/foundations/container-primitives/module-2.1-namespaces.md"
+    src_linux = docs / rel_linux
+    src_linux.parent.mkdir(parents=True)
+    src_linux.write_text("---\ntitle: Module 2.1: Linux Namespaces\n---\n## Hands-On Exercise\n```bash\necho ok\n```\n")
+    linux_sha = hashlib.sha256(src_linux.read_bytes()).hexdigest()
+    proof_linux_path = kd / "scripts/labs/proofs/linux-2.1-namespaces.json"
+    _write_json(proof_linux_path, {
+        "schema": "kubedojo-lab-proof/1",
+        "page": f"src/content/docs/{rel_linux}",
+        "page_sha256": linux_sha,
+        "blocks": [{"n": 1, "run": "required"}],
+    })
+
+    # Page 2: Kustomize style — retained lab_runs in citation seed (works even without GitHub).
+    rel_seed_lab = "k8s/cka/part1-cluster-architecture/module-1.4-kustomize.md"
+    src_seed_lab = docs / rel_seed_lab
+    src_seed_lab.parent.mkdir(parents=True)
+    src_seed_lab.write_text("---\ntitle: Module 1.4: Kustomize\n---\n## Hands-On Exercise\n```bash\necho k\n```\n")
+    seed_lab_sha = hashlib.sha256(src_seed_lab.read_bytes()).hexdigest()
+    proof_seed_path = kd / "scripts/labs/proofs/cka-1.4-kustomize.json"
+    _write_json(proof_seed_path, {
+        "schema": "kubedojo-lab-proof/1",
+        "page": f"src/content/docs/{rel_seed_lab}",
+        "page_sha256": seed_lab_sha,
+        "blocks": [{"n": 1, "run": "required"}],
+    })
+    proof_seed_sha = hashlib.sha256(proof_seed_path.read_bytes()).hexdigest()
+
+    # Page 3: Page without exercise and without a page-reviews.json entry — lab must stay unknown (never guessed).
+    rel_nolab = "ai-history/ch-01-the-laws-of-thought.md"
+    src_nolab = docs / rel_nolab
+    src_nolab.parent.mkdir(parents=True)
+    src_nolab.write_text("---\ntitle: Chapter 1\n---\nPure narrative prose.\n")
+
+    # Page 4: Page with an explicit failing structural/lab receipt — build/lab proofs must not override explicit fail.
+    rel_fail = "linux/foundations/container-primitives/module-2.2-cgroups.md"
+    src_fail = docs / rel_fail
+    src_fail.write_text("---\ntitle: Module 2.2: cgroups\n---\n## Hands-On Exercise\n```bash\necho c\n```\n")
+    fail_sha = hashlib.sha256(src_fail.read_bytes()).hexdigest()
+    proof_fail_path = kd / "scripts/labs/proofs/linux-2.2-cgroups.json"
+    _write_json(proof_fail_path, {
+        "schema": "kubedojo-lab-proof/1",
+        "page": f"src/content/docs/{rel_fail}",
+        "page_sha256": fail_sha,
+        "blocks": [{"n": 1, "run": "required"}],
+    })
+
+    head_sha = _git_commit_all(kd, "initial kubedojo lessons and proofs")
+
+    # Populate retained lab_runs in citation seed for Page 2 (bound to exact head_sha/page_sha/proof_sha).
+    lab_index = {
+        "schema": "kubedojo.lab_run.v1",
+        "repository": repo_spec.github,
+        "workflow_path": ".github/workflows/lab-pilot.yml",
+        "workflow_revision": head_sha,
+        "ref": "refs/heads/main",
+        "event": "push",
+        "checkout": head_sha,
+        "run_id": 1001,
+        "run_attempt": 1,
+        "job_id": 2002,
+        "page": f"src/content/docs/{rel_seed_lab}",
+        "page_sha256": seed_lab_sha,
+        "proof": "scripts/labs/proofs/cka-1.4-kustomize.json",
+        "proof_sha256": proof_seed_sha,
+        "blocks": {"1": "PASS"},
+        "tools": {k: "1.0" for k in ("bash", "kind", "kubectl", "docker", "buildx", "compose", "git", "curl", "image")},
+    }
+    canonical_index = hashlib.sha256(
+        json.dumps(lab_index, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+    ).hexdigest()
+    _write_json(
+        kd / "docs/citation-seeds/k8s-cka-part1-cluster-architecture-module-1.4-kustomize.json",
+        {"lab_runs": {"99999": {
+            "manifest": f"{canonical_index}  cka-1.4-kustomize/index.json\n",
+            "proofs": {"scripts/labs/proofs/cka-1.4-kustomize.json": lab_index},
+        }}},
+    )
+
+    fail_layers = {
+        "page_presence": "pass",
+        "structural_checks": "fail",
+        "technical_source": "unknown",
+        "editorial_review": "unknown",
+        "lab_execution": "fail",
+        "deployed_smoke": "unknown",
+    }
+    fail_receipt = {
+        "path": rel_fail,
+        "page_digest": f"sha256:{fail_sha}",
+        "disposition": "revise",
+        "independent_statuses": fail_layers,
+        "reviewer_refs": ["rev-fail"],
+        "evidence_refs": ["ev-fail"],
+    }
+    _write_json(kd / "docs/content-upgrade/page-reviews.json", {"schema": "kubedojo.page_reviews.v1", "pages": [fail_receipt]})
+
+    def _missing_row(rel: str, title: str) -> dict[str, Any]:
+        return {
+            "path": rel,
+            "locale": "en",
+            "title": title,
+            "receipt_status": "missing",
+            "disposition": None,
+            "layers": dict.fromkeys(("page_presence", "structural_checks", "technical_source",
+                                     "editorial_review", "lab_execution", "deployed_smoke"), "unknown"),
+            "stale": False,
+            "invalid": False,
+            "needs_revision": False,
+            "reasons": ["receipt: missing"],
+            "references": {"reviewer_refs": [], "evidence_refs": [], "acceptance_refs": []},
+            "acceptance_recorded": False,
+        }
+
+    report = {
+        "schema": "kubedojo.content_coverage.v1",
+        "coverage_health": "known",
+        "pages": [
+            _missing_row(rel_linux, "Module 2.1: Linux Namespaces"),
+            _missing_row(rel_seed_lab, "Module 1.4: Kustomize"),
+            _missing_row(rel_nolab, "Chapter 1"),
+            {
+                "path": rel_fail,
+                "locale": "en",
+                "title": "Module 2.2: cgroups",
+                "receipt_status": "current",
+                "disposition": "revise",
+                "layers": fail_layers,
+                "stale": False,
+                "invalid": False,
+                "needs_revision": True,
+                "reasons": ["structural_checks: fail", "lab_execution: fail"],
+                "references": {"reviewer_refs": ["rev-fail"], "evidence_refs": ["ev-fail"], "acceptance_refs": []},
+                "acceptance_recorded": False,
+            },
+        ],
+    }
+    monkeypatch.setattr(lesson_acceptance, "_fetch", lambda: json.dumps(report).encode())
+
+    # Fake GitHub responses: successful deploy on head_sha + successful 2-shard push lab-pilot run on head_sha.
+    shard_conclusion = {"s1": "success", "s2": "success", "select": "skipped"}
+
+    def fake_gh(repo_slug: str, endpoint: str) -> Any:
+        assert repo_slug == repo_spec.github
+        if endpoint.startswith("deployments?environment=github-pages"):
+            return [{"id": 77, "sha": head_sha}]
+        if endpoint.startswith("deployments/77/statuses"):
+            return [{"state": "success"}]
+        if endpoint.startswith("actions/workflows/lab-pilot.yml/runs"):
+            return {"workflow_runs": [{
+                "id": 88, "event": "push", "head_branch": "main",
+                "status": "completed", "conclusion": "success", "head_sha": head_sha,
+            }]}
+        if endpoint.startswith("actions/runs/88/jobs"):
+            return {"jobs": [
+                {"name": "Select the lab proofs", "status": "completed", "conclusion": shard_conclusion["select"]},
+                {"name": "Lab proofs on kind (shard 1 of 2)", "status": "completed", "conclusion": shard_conclusion["s1"]},
+                {"name": "Lab proofs on kind (shard 2 of 2)", "status": "completed", "conclusion": shard_conclusion["s2"]},
+            ]}
+        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+    monkeypatch.setattr(page_life, "_kube_github_reader", lambda _ctx: fake_gh, raising=False)
+
+    def collect_steps() -> dict[str, dict[str, str]]:
+        snapshot = page_life.packed_snapshot(page_life.collect_page_life_snapshot(ctx, repo_root=root))
+        out: dict[str, dict[str, str]] = {}
+        for page in snapshot["pages"].values():
+            if page["kind"] == "kubedojo-en":
+                out[page["title"]] = {step["id"]: step["status"] for step in page["steps"]}
+        return out
+
+    steps = collect_steps()
+    # Linux 2.1: presence + deployed build + hosted lab-pilot run are done; unproved reviews/smoke/acceptance stay unknown.
+    assert steps["Module 2.1: Linux Namespaces"] == {
+        "page_presence": "done",
+        "structural_checks": "done",
+        "technical_source": "unknown",
+        "editorial_review": "unknown",
+        "lab_execution": "done",
+        "deployed_smoke": "unknown",
+        "acceptance": "unknown",
+    }
+    # Page without exercise and without receipt: build is done, lab stays unknown (not guessed).
+    assert steps["Chapter 1"] == {
+        "page_presence": "done",
+        "structural_checks": "done",
+        "technical_source": "unknown",
+        "editorial_review": "unknown",
+        "lab_execution": "unknown",
+        "deployed_smoke": "unknown",
+        "acceptance": "unknown",
+    }
+    # Explicit fail in a current receipt is never overridden by build/lab proofs.
+    assert steps["Module 2.2: cgroups"]["structural_checks"] == "unknown"
+    assert steps["Module 2.2: cgroups"]["lab_execution"] == "unknown"
+
+    # A failed shard or non-skipped Select job refuses hosted lab-pilot proof, while local seed lab_runs still proves Kustomize.
+    shard_conclusion["s2"] = "failure"
+    steps_bad_shard = collect_steps()
+    assert steps_bad_shard["Module 2.1: Linux Namespaces"]["lab_execution"] == "unknown"
+    assert steps_bad_shard["Module 1.4: Kustomize"]["lab_execution"] == "done"
+    shard_conclusion["s2"] = "success"
+
+    # Offline (no GitHub reader): local citation-seed lab_runs still proves Kustomize, while Linux 2.1 drops back to unknown.
+    monkeypatch.setattr(page_life, "_kube_github_reader", lambda _ctx: None, raising=False)
+    steps_offline = collect_steps()
+    assert steps_offline["Module 1.4: Kustomize"]["lab_execution"] == "done"
+    assert steps_offline["Module 1.4: Kustomize"]["structural_checks"] == "unknown"
+    assert steps_offline["Module 2.1: Linux Namespaces"]["lab_execution"] == "unknown"
+
+    # Editing text after proof invalidates BOTH build and lab proofs (AC-03).
+    monkeypatch.setattr(page_life, "_kube_github_reader", lambda _ctx: fake_gh, raising=False)
+    src_linux.write_text("---\ntitle: Module 2.1: Linux Namespaces\n---\nChanged after proof.\n")
+    src_seed_lab.write_text("---\ntitle: Module 1.4: Kustomize\n---\nChanged after seed run.\n")
+    steps_edited = collect_steps()
+    assert steps_edited["Module 2.1: Linux Namespaces"]["structural_checks"] == "unknown"
+    assert steps_edited["Module 2.1: Linux Namespaces"]["lab_execution"] == "unknown"
+    assert steps_edited["Module 1.4: Kustomize"]["structural_checks"] == "unknown"
+    assert steps_edited["Module 1.4: Kustomize"]["lab_execution"] == "unknown"
+
+
 @pytest.mark.parametrize("listed", [True, False])
 def test_page_of_the_old_courses_never_comes_back_into_the_page_history(tmp_path: Path, listed: bool) -> None:
     """Defect class: a retired page returns through the public baseline, its public file or an unreadable course list."""

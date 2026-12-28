@@ -4133,6 +4133,12 @@ _KUBE_CHECKS = {
     "deployed_smoke": "Look at the public page", "acceptance": "Final acceptance",
 }
 _KUBE_LEDGER_LIMIT = 32 * 1024 * 1024  # not-a-parameter: bounded read of the combined review ledger
+_KUBE_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_KUBE_LAB_SHARD_RE = re.compile(r"^Lab proofs on kind \(shard ([1-9][0-9]*) of ([1-9][0-9]*)\)$")
+_KUBE_LAB_TOOLS = frozenset({"bash", "kind", "kubectl", "docker", "buildx", "compose", "git", "curl", "image"})
+_KUBE_LAB_WORKFLOW_PATH = ".github/workflows/lab-pilot.yml"
+_KUBE_LAB_EVENTS = ("push", "workflow_dispatch")
+_KUBE_REMOTE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, LookupError, TypeError, AttributeError)
 
 
 def _by_path(data: Any, schema: str) -> dict[str, dict[str, Any]]:
@@ -4147,48 +4153,327 @@ def _by_path(data: Any, schema: str) -> dict[str, dict[str, Any]]:
     return result
 
 
+def _kube_github_get(repo_slug: str, endpoint: str) -> Any:
+    from lu_machinery.api import page_live  # noqa: PLC0415  # lazy-ok: shares the live GitHub caller budget
+    from lu_machinery.common import github_client  # noqa: PLC0415  # lazy-ok: only used in live snapshot collection
+
+    client = github_client.GitHubClient(caller_budget=page_live._BUDGET)
+    result = client.request("GET", f"repos/{repo_slug}/{endpoint}", timeout=_GIT_TIMEOUT_S, fresh=True)
+    return result.require_fresh()
+
+
+def _kube_github_reader(ctx: MonitorContext) -> Callable[[str, str], Any] | None:
+    return _kube_github_get if ctx.root is None else None
+
+
+def _kube_git_unchanged(root: Path, commit: str, paths: Sequence[str]) -> frozenset[str]:
+    """Paths under ``paths`` whose working-tree bytes match a regular file in ``commit`` (an ancestor of ``HEAD``)."""
+    if not _KUBE_GIT_SHA_RE.fullmatch(commit):
+        return frozenset()
+    try:
+        if not _commits_agree(root, "merge-base", "--is-ancestor", commit, "HEAD"):
+            return frozenset()
+        tree = subprocess.run(
+            ["git", "--no-optional-locks", "ls-tree", "-r", "-z", commit, "--", *paths],
+            cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
+        )
+        diff = subprocess.run(
+            ["git", "--no-optional-locks", "diff", "--name-only", "--no-ext-diff", "-z", commit, "--", *paths],
+            cwd=root, env=sanitized_git_env(), timeout=_GIT_TIMEOUT_S, capture_output=True, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    if tree.returncode != 0 or diff.returncode != 0:
+        return frozenset()
+    present: set[str] = set()
+    for entry in tree.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, path_bytes = entry.partition(b"\t")
+        if not sep:
+            continue
+        parts = meta.decode("ascii", "replace").split(" ")
+        if len(parts) == 3 and parts[0] in {"100644", "100755"} and parts[1] == "blob":
+            present.add(path_bytes.decode("utf-8", "replace"))
+    changed = {p.decode("utf-8", "replace") for p in diff.stdout.split(b"\0") if p}
+    return frozenset(present - changed)
+
+
+def _kube_deployed_paths(root: Path, repo_slug: str, get: Callable[[str, str], Any] | None) -> frozenset[str]:
+    """Unchanged ``src/content/docs`` paths from the latest successful ``github-pages`` deployment (which requires ``npm run build``)."""
+    if get is None:
+        return frozenset()
+    try:
+        deployments = get(repo_slug, "deployments?environment=github-pages&per_page=10")
+        if not isinstance(deployments, list):
+            return frozenset()
+        for dep in deployments:
+            if not isinstance(dep, dict):
+                continue
+            dep_id = dep.get("id")
+            sha = dep.get("sha")
+            if type(dep_id) is not int or dep_id <= 0 or not isinstance(sha, str) or not _KUBE_GIT_SHA_RE.fullmatch(sha):
+                continue
+            statuses = get(repo_slug, f"deployments/{dep_id}/statuses?per_page=10")
+            if isinstance(statuses, list) and any(isinstance(s, dict) and s.get("state") == "success" for s in statuses):
+                return _kube_git_unchanged(root, sha, ("src/content/docs",))
+    except _KUBE_REMOTE_ERRORS:
+        logging.getLogger(__name__).warning("page history: KubeDojo deployment read unavailable")
+    return frozenset()
+
+
+def _kube_lab_pilot_paths(root: Path, repo_slug: str, get: Callable[[str, str], Any] | None) -> frozenset[str]:
+    """Unchanged doc and proof paths from the newest passing ``push`` run of ``lab-pilot.yml`` on ``main`` where every shard succeeded."""
+    if get is None:
+        return frozenset()
+    try:
+        payload = get(repo_slug, "actions/workflows/lab-pilot.yml/runs?branch=main&event=push&status=completed&per_page=10")
+        runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+        if not isinstance(runs, list):
+            return frozenset()
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            if (run.get("event") != "push" or run.get("head_branch") != "main"
+                    or run.get("status") != "completed" or run.get("conclusion") != "success"):
+                continue
+            run_id = run.get("id")
+            sha = run.get("head_sha")
+            if type(run_id) is not int or run_id <= 0 or not isinstance(sha, str) or not _KUBE_GIT_SHA_RE.fullmatch(sha):
+                continue
+            if not _commits_agree(root, "merge-base", "--is-ancestor", sha, "HEAD"):
+                continue
+            jobs_payload = get(repo_slug, f"actions/runs/{run_id}/jobs?per_page=100")
+            jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+            total_jobs = jobs_payload.get("total_count") if isinstance(jobs_payload, dict) else None
+            if not isinstance(jobs, list) or (isinstance(total_jobs, int) and total_jobs > len(jobs)):
+                continue
+            seen_shards: set[int] = set()
+            expected_total: int | None = None
+            shards_ok = True
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                name = job.get("name")
+                if name == "Select the lab proofs":
+                    if job.get("conclusion") != "skipped":
+                        shards_ok = False
+                        break
+                    continue
+                match = _KUBE_LAB_SHARD_RE.fullmatch(name) if isinstance(name, str) else None
+                if not match:
+                    continue
+                shard_idx, shard_total = int(match.group(1)), int(match.group(2))
+                if (job.get("status") != "completed" or job.get("conclusion") != "success"
+                        or (expected_total is not None and shard_total != expected_total)
+                        or shard_idx in seen_shards):
+                    shards_ok = False
+                    break
+                expected_total = shard_total
+                seen_shards.add(shard_idx)
+            if shards_ok and expected_total is not None and seen_shards == set(range(1, expected_total + 1)):
+                return _kube_git_unchanged(root, sha, ("src/content/docs", "scripts/labs/proofs"))
+    except _KUBE_REMOTE_ERRORS:
+        logging.getLogger(__name__).warning("page history: KubeDojo lab-pilot read unavailable")
+    return frozenset()
+
+
+def _kube_lab_proofs(root: Path) -> dict[str, tuple[str, bytes, dict[str, Any], set[str]] | None]:
+    """Index valid ``scripts/labs/proofs/*.json`` files by page-relative path under ``src/content/docs/``."""
+    proofs_dir = _resolve_under(root, "scripts/labs/proofs")
+    if not proofs_dir or not proofs_dir.is_dir():
+        return {}
+    indexed: dict[str, tuple[str, bytes, dict[str, Any], set[str]] | None] = {}
+    try:
+        candidates = sorted(proofs_dir.glob("*.json"))[:_MAX_PAGES_PER_KIND]
+    except OSError:
+        return {}
+    for candidate in candidates:
+        raw = _read_regular_bytes(candidate, max_bytes=_MAX_WORKFLOW_BYTES)
+        if raw is None or len(raw) > _MAX_WORKFLOW_BYTES:
+            continue
+        spec = _decode_json(raw)
+        if not isinstance(spec, dict) or spec.get("schema") != "kubedojo-lab-proof/1":
+            continue
+        page = _safe_rel_path(spec.get("page"))
+        page_sha = spec.get("page_sha256")
+        blocks = spec.get("blocks")
+        if (not page or not page.startswith("src/content/docs/")
+                or not isinstance(page_sha, str) or not _SHA256_HEX_RE.fullmatch(page_sha)
+                or not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks)):
+            continue
+        required = {str(i) for i, block in enumerate(blocks, 1) if block.get("run") == "required"}
+        if not required:
+            continue
+        rel = page.removeprefix("src/content/docs/")
+        proof_rel = f"scripts/labs/proofs/{candidate.name}"
+        if rel in indexed:
+            indexed[rel] = None  # ambiguous duplicate proof claims neither copy
+        else:
+            indexed[rel] = (proof_rel, raw, spec, required)
+    return indexed
+
+
+def _kube_seed_lab_passed(
+    seed_data: Any,
+    *,
+    repo_slug: str,
+    page_path: str,
+    page_sha: str,
+    proof_rel: str,
+    proof_bytes: bytes,
+    required_blocks: set[str],
+) -> bool:
+    """Verify a retained ``kubedojo.lab_run.v1`` record in a citation seed against current page and proof bytes."""
+    if not isinstance(seed_data, dict):
+        return False
+    runs = seed_data.get("lab_runs")
+    if not isinstance(runs, dict):
+        return False
+    proof_sha = _sha256_bytes(proof_bytes)
+    proof_stem = Path(proof_rel).stem
+    for artifact_key, run in runs.items():
+        if not isinstance(artifact_key, str) or not artifact_key.isdigit() or int(artifact_key) <= 0:
+            continue
+        if not isinstance(run, dict):
+            continue
+        proofs = run.get("proofs")
+        manifest = run.get("manifest")
+        if not isinstance(proofs, dict) or not isinstance(manifest, str):
+            continue
+        index = proofs.get(proof_rel)
+        if not isinstance(index, dict):
+            continue
+        checkout = index.get("checkout")
+        tools = index.get("tools")
+        blocks = index.get("blocks")
+        event = index.get("event")
+        if (index.get("schema") != "kubedojo.lab_run.v1"
+                or index.get("repository") != repo_slug
+                or index.get("workflow_path") != _KUBE_LAB_WORKFLOW_PATH
+                or index.get("ref") != "refs/heads/main"
+                or not isinstance(event, str) or event not in _KUBE_LAB_EVENTS
+                or not isinstance(checkout, str) or not _KUBE_GIT_SHA_RE.fullmatch(checkout)
+                or index.get("workflow_revision") != checkout
+                or not all(type(index.get(k)) is int and index[k] > 0 for k in ("run_id", "run_attempt", "job_id"))
+                or not isinstance(tools, dict) or not (tools.keys() >= _KUBE_LAB_TOOLS)
+                or not all(isinstance(tools[k], str) and tools[k].strip() for k in _KUBE_LAB_TOOLS)
+                or index.get("page") != page_path or index.get("page_sha256") != page_sha
+                or index.get("proof") != proof_rel or index.get("proof_sha256") != proof_sha
+                or not isinstance(blocks, dict)):
+            continue
+        canonical = _sha256_bytes(
+            json.dumps(index, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        )
+        if f"{canonical}  {proof_stem}/index.json" not in manifest.splitlines():
+            continue
+        if all(blocks.get(block) == "PASS" for block in required_blocks):
+            return True
+    return False
+
+
+def _kube_refs_match(refs: Any, receipt: Mapping[str, Any], key: str) -> bool:
+    """Compare one reference list between the public coverage row and the local ledger without projecting private text."""
+    items = receipt.get(key)
+    return (
+        isinstance(refs, dict)
+        and isinstance(items, list)
+        and bool(items)
+        and all(isinstance(v, str) and v.strip() for v in items)
+        and refs.get(key) == [v[:1000] for v in items[:30]]
+    )
+
+
 def _kube_checks(
-    root: Path, rel: str, raw: bytes | None, locale: str, row: dict[str, Any], receipt: dict[str, Any],
+    root: Path,
+    rel: str,
+    raw: bytes | None,
+    locale: str,
+    row: dict[str, Any],
+    receipt: dict[str, Any],
+    *,
+    repo_slug: str = "",
+    deployed_paths: frozenset[str] = frozenset(),
+    lab_pilot_paths: frozenset[str] = frozenset(),
+    lab_proof: tuple[str, bytes, dict[str, Any], set[str]] | None = None,
 ) -> dict[str, str]:
-    """The service judges claims and split rollups. Rebind its verdict to local evidence before displaying it."""
+    """Judge each KubeDojo step by its own revision-bound proof; a missing final acceptance hides no earlier step."""
     checks = {k: "unknown" for k in _KUBE_CHECKS if k != "translation_fidelity" or locale == "uk"}
-    if not raw or row.get("locale") != locale:
+    if not raw or (row and row.get("locale") != locale):
         return checks
     checks["page_presence"] = "done"
-    digest = "sha256:" + _sha256_bytes(raw)
+    page_sha = _sha256_bytes(raw)
+    digest = "sha256:" + page_sha
+    doc_path = f"src/content/docs/{rel}"
+    seed_bytes: bytes | None = None
+    seed_loaded = False
+
+    def _read_seed() -> bytes | None:
+        nonlocal seed_bytes, seed_loaded
+        if not seed_loaded:
+            seed_key = Path(rel).with_suffix("").as_posix().replace("/", "-")
+            seed = _resolve_under(root, f"docs/citation-seeds/{seed_key}.json")
+            seed_bytes = _read_regular_bytes(seed, max_bytes=_KUBE_LEDGER_LIMIT) if seed else None
+            seed_loaded = True
+        return seed_bytes
+
     layers, recorded = row.get("layers"), receipt.get("independent_statuses")
-    if (row.get("receipt_status") != "current" or row.get("stale") is not False or row.get("invalid") is not False
-            or receipt.get("page_digest") != digest or not isinstance(layers, dict) or not isinstance(recorded, dict)):
-        return checks
     refs = row.get("references")
-    for key in ("reviewer_refs", "evidence_refs", "acceptance_refs"):
-        items = receipt.get(key)
-        # Compare the public report's bounded references in memory. Never project their private text.
-        if (not isinstance(refs, dict) or not isinstance(items, list) or not items
-                or not all(isinstance(v, str) and v.strip() for v in items)
-                or refs.get(key) != [v[:1000] for v in items[:30]]):
-            return checks
-    for key in checks:
-        if key == "acceptance":
-            continue
-        if layers.get(key) == recorded.get(key) == "pass":
-            checks[key] = "done"
-        elif key == "lab_execution" and layers.get(key) == recorded.get(key) == "not_applicable":
-            checks[key] = "not_applicable" if row.get("acceptance_recorded") is True else "unknown"
-        else:
-            checks[key] = "unknown"
-    seed_key = Path(rel).with_suffix("").as_posix().replace("/", "-")
-    seed = _resolve_under(root, f"docs/citation-seeds/{seed_key}.json")
-    source = receipt.get("source_acceptance")
-    content = _read_regular_bytes(seed, max_bytes=_KUBE_LEDGER_LIMIT) if seed else None
-    if (not isinstance(source, dict) or source.get("schema") != "kubedojo.source_acceptance.v1"
-            or source.get("page_digest") != digest or not content
-            or source.get("seed_digest") != "sha256:" + _sha256_bytes(content)):
-        checks["technical_source"] = "unknown"
-    if locale == "uk":
-        # v1 records only one page digest. A pass flag cannot bind both texts.
-        checks["translation_fidelity"] = "unknown"
-    if (row.get("acceptance_recorded") is True and row.get("needs_revision") is False
+    receipt_current = (
+        row.get("receipt_status") == "current"
+        and row.get("stale") is False
+        and row.get("invalid") is False
+        and receipt.get("page_digest") == digest
+        and isinstance(layers, dict)
+        and isinstance(recorded, dict)
+        and _kube_refs_match(refs, receipt, "reviewer_refs")
+        and _kube_refs_match(refs, receipt, "evidence_refs")
+    )
+    if receipt_current and isinstance(layers, dict) and isinstance(recorded, dict):
+        for key in checks:
+            if key == "acceptance":
+                continue
+            if layers.get(key) == recorded.get(key) == "pass":
+                checks[key] = "done"
+            elif key == "lab_execution" and layers.get(key) == recorded.get(key) == "not_applicable":
+                checks[key] = "not_applicable"
+        source = receipt.get("source_acceptance")
+        content = _read_seed()
+        if (not isinstance(source, dict) or source.get("schema") != "kubedojo.source_acceptance.v1"
+                or source.get("page_digest") != digest or not content
+                or source.get("seed_digest") != "sha256:" + _sha256_bytes(content)):
+            checks["technical_source"] = "unknown"
+        if locale == "uk":
+            # v1 records only one page digest. A pass flag cannot bind both texts.
+            checks["translation_fidelity"] = "unknown"
+
+    def _receipt_failed(step_key: str) -> bool:
+        return receipt_current and isinstance(layers, dict) and isinstance(recorded, dict) and (
+            layers.get(step_key) == "fail" or recorded.get(step_key) == "fail"
+        )
+
+    if (checks["structural_checks"] == "unknown" and not _receipt_failed("structural_checks")
+            and doc_path in deployed_paths):
+        checks["structural_checks"] = "done"
+
+    if checks["lab_execution"] == "unknown" and not _receipt_failed("lab_execution") and lab_proof is not None:
+        proof_rel, proof_bytes, spec, required_blocks = lab_proof
+        if spec.get("page_sha256") == page_sha and (
+            (doc_path in lab_pilot_paths and proof_rel in lab_pilot_paths)
+            or ((content := _read_seed()) is not None and _kube_seed_lab_passed(
+                _decode_json(content),
+                repo_slug=repo_slug,
+                page_path=doc_path,
+                page_sha=page_sha,
+                proof_rel=proof_rel,
+                proof_bytes=proof_bytes,
+                required_blocks=required_blocks,
+            ))
+        ):
+            checks["lab_execution"] = "done"
+
+    if (receipt_current and _kube_refs_match(refs, receipt, "acceptance_refs")
+            and row.get("acceptance_recorded") is True and row.get("needs_revision") is False
             and row.get("reasons") == [] and row.get("disposition") == receipt.get("disposition") == "retain"
             and all(value != "unknown" for key, value in checks.items() if key != "acceptance")):
         checks["acceptance"] = "done"
@@ -4228,6 +4513,10 @@ def _add_kubedojo(
             or not rows or rows.keys() != set(files) or not records):
         errors.append({"file": "KubeDojo", "error": "coverage or review records incomplete"})
         rows = {}
+    gh_get = _kube_github_reader(ctx)
+    deployed_paths = _kube_deployed_paths(root, repo.github, gh_get)
+    lab_pilot_paths = _kube_lab_pilot_paths(root, repo.github, gh_get)
+    lab_proofs = _kube_lab_proofs(root)
     site = repo.github.partition("/")[2]
     for locale, language in (("en", "English"), ("uk", "Ukrainian")):
         observations = []
@@ -4242,7 +4531,11 @@ def _add_kubedojo(
             route = address[1] if address else stem.removesuffix("/index")
             route = "" if route == "index" else route
             valid = (not route or _safe_rel_path(route) == route) and (route.split("/")[0] == "uk") == (locale == "uk")
-            checks = _kube_checks(root, rel, raw if valid else None, locale, rows.get(rel, {}), records.get(rel, {}))
+            checks = _kube_checks(
+                root, rel, raw if valid else None, locale, rows.get(rel, {}), records.get(rel, {}),
+                repo_slug=repo.github, deployed_paths=deployed_paths, lab_pilot_paths=lab_pilot_paths,
+                lab_proof=lab_proofs.get(rel),
+            )
             live = checks["deployed_smoke"] == "done"
             ready = checks["acceptance"] == "done"
             slug = re.sub("[^a-z0-9-]", "-", stem.lower()).strip("-")[:100] or "page"
