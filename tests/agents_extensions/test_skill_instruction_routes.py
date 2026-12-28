@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -233,6 +234,49 @@ def test_cto_projections_report_unknown_for_unusable_replies(
     else:
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == expected
+
+
+def _news(name: str, *, stored_hours_ago: float, source: str = "cli-watch:codex") -> dict[str, str]:
+    now = datetime.now(UTC)
+    return {
+        "title": name, "summary": "notes", "link": "https://example.com/r", "source": source,
+        "published_at": (now - timedelta(hours=stored_hours_ago + 23)).isoformat().replace("+00:00", "Z"),
+        "fetched_at": (now - timedelta(hours=stored_hours_ago)).isoformat().replace("+00:00", "Z"),
+    }
+
+
+NEWS_PAGE = {"availability": "available", "next_offset": None, "entries": [
+    _news("codex 9.1", stored_hours_ago=2), _news("codex 9.0", stored_hours_ago=26),
+    _news("a brief", stored_hours_ago=2, source="eggbot"),
+]}
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        pytest.param(NEWS_PAGE, "codex 9.1 | notes | https://example.com/r\n", id="stored-today-published-yesterday"),
+        pytest.param({**NEWS_PAGE, "entries": []}, "", id="quiet-day"),
+        pytest.param({**NEWS_PAGE, "availability": "db_unavailable", "entries": []}, None, id="unavailable"),
+        pytest.param({**NEWS_PAGE, "next_offset": 100}, None, id="more-pages"),
+        pytest.param({"detail": "unknown_project"}, None, id="refused-query"),
+        pytest.param(None, None, id="monitor-down"),
+    ],
+)
+def test_morning_report_news_command_tells_a_quiet_day_from_an_unreadable_list(
+    reply: dict[str, object] | None, expected: str | None, tmp_path: Path,
+) -> None:
+    """Defect class: an unreadable news list looks like a quiet day, or a release stored today is lost by its date."""
+    command, = re.findall(r"```bash\n(.*?/api/news.*?)\n *```", (SKILLS / "cto/SKILL.md").read_text(encoding="utf-8"), re.DOTALL)
+    curl = tmp_path / "curl"
+    body = "exit 7" if reply is None else f"printf '%s' {shlex.quote(json.dumps(reply))}"
+    curl.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    curl.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=tmp_path, env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.stdout == (expected or "")
+    assert (result.returncode == 0) == (expected is not None), result.stderr
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
