@@ -12,6 +12,7 @@ import pytest
 
 from lu_machinery.config_layer import load_config
 from lu_machinery.dispatcher import cli, ownership, path_grants, store
+from lu_machinery.docs import policy
 from lu_machinery.orchestration import task_record_store
 from tests.dispatcher.conftest import run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401 - pytest fixture
@@ -277,6 +278,96 @@ def test_a_path_that_only_looks_harmless_is_refused_below_a_tree(trees, path, re
     with pytest.raises(ValueError, match="traversal" if ".." in path else reason):
         ask("tests/common/test_new.py", path)
     assert store.record_path("worker").read_bytes() == before
+
+
+TIES = "docs/knowledge/docs-as-code.yaml"
+
+
+@pytest.fixture
+def tied(task):
+    """A default branch with invented ties; the task owns tied files and a directory that holds one."""
+    root = Path(task["worktree_path"])
+    ties = {
+        "lib/engine.py": ["docs/guides/engine.md", "docs/guides/parts.md", "docs/guides/publish-engine.md"],
+        "lib/other.py": ["docs/guides/other.md"],
+        "lib/": ["docs/guides/folder.md"], "lib/wide/": ["docs/guides/wide.md"], "lib/wide/part.py": ["docs/guides/part.md"],
+        "lib/risky.py": ["services.sh", "docs/guides/link.md", "tests/api/test_listed.py"],
+        "docs/guides/a.md": ["docs/guides/b.md"], "docs/guides/b.md": ["docs/guides/a.md"],
+    }
+    files = {TIES: json.dumps({"version": 1, "mappings": ties})}
+    files |= {doc: "Text\n" for docs in ties.values() for doc in docs if doc.startswith("docs/") and "link" not in doc}
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    (root / "docs/guides/link.md").symlink_to("engine.md")
+    run_git(root, "add", "-A")
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "ties")
+    run_git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    record = {**task, "owned_paths": ["lib/engine.py", "lib/risky.py", "lib/wide"]}
+    store.replace(record)
+    return record
+
+
+def test_a_tied_document_is_granted_and_recorded_with_its_tie(tied):
+    """Defect class: a worker waits for the document CI demands, or the record hides which tie gave it."""
+    rules = dict.fromkeys(["docs/guides/engine.md", "docs/guides/parts.md"], f"{TIES}: lib/engine.py")
+    receipt = ask(*rules)
+    assert receipt["grant"]["rules"] == rules
+    current = store.read("worker")
+    assert current["owned_path_grants"] == [receipt["grant"]] and receipt["grant"]["automatic"]
+    assert set(rules) < set(ownership.effective_scope(current))
+    assert f"- `docs/guides/engine.md` (rule {TIES}: lib/engine.py, task worker)" in path_grants.review_note(
+        "worker", None, "machinery")
+    assert {row["path"]: row["rule"] for row in path_grants.report(1)["automatic_paths"]} == rules
+
+
+@pytest.mark.parametrize(("path", "reason"), [
+    ("docs/guides/untied.md", "not_on_the_allowlist"), ("docs/guides/other.md", "not_on_the_allowlist"),
+    ("docs/guides/folder.md", "not_on_the_allowlist"), ("docs/guides/wide.md", "not_on_the_allowlist"),
+    ("docs/guides/part.md", "not_on_the_allowlist"), (TIES, "not_on_the_allowlist"),
+    ("services.sh", "protected_path"), ("tests/api/test_listed.py", "guard_test"),
+    ("docs/guides/link.md", "not_a_regular_file"), ("docs/guides/publish-engine.md", "protected_name"),
+])
+def test_a_document_without_an_exact_tie_to_an_owned_file_or_behind_a_protection_is_refused(tied, path, reason):
+    """Defect class: a loose, foreign or directory tie widens the scope, or a tie opens a protected file or a link."""
+    before = store.record_path("worker").read_bytes()
+    with pytest.raises(path_grants.Refused, match=reason):
+        ask("docs/guides/engine.md", path)
+    assert store.record_path("worker").read_bytes() == before
+
+
+def test_two_requested_documents_never_vouch_for_each_other(tied):
+    """Defect class: a requested path counts as owned, so files tied to each other are both granted to a stranger."""
+    with pytest.raises(path_grants.Refused, match="not_on_the_allowlist"):
+        ask("docs/guides/a.md", "docs/guides/b.md")
+
+
+def test_the_tasks_own_commit_adds_no_tie(tied):
+    """Defect class: the tie is read from the task's branch, so a worker commits the tie it wants."""
+    root = Path(tied["worktree_path"])
+    (root / TIES).write_text(json.dumps({"version": 1, "mappings": {"lib/engine.py": ["docs/guides/other.md"]}}))
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-am", "own tie")
+    with pytest.raises(path_grants.Refused, match="not_on_the_allowlist"):
+        ask("docs/guides/other.md")
+
+
+def test_an_unreadable_tie_list_refuses(tied):
+    """Defect class: a damaged list of ties on the default branch ends in a crash or in a grant."""
+    root = Path(tied["worktree_path"])
+    (root / TIES).write_text("version: 1\nmappings: [\n")
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-am", "damaged")
+    run_git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    with pytest.raises(path_grants.Refused, match="default_branch_unreadable"):
+        ask("docs/guides/engine.md")
+
+
+def test_the_real_tie_of_the_launcher_core_is_found():
+    """Defect class: the grant reads another place or shape than the real list, so real ties are missed (#3923)."""
+    root, document = Path(__file__).parents[2], "docs/runbooks/driver-seat-cli-move.md"
+    tree = policy.Tree.resolve(root, "HEAD")
+    with patch.object(policy.Tree, "resolve", return_value=tree):
+        assert path_grants._tied(root, document, ["lu_machinery/lib/launcher_core.sh"])
+        assert path_grants._tied(root, document, ["lu_machinery/lib/other.sh"]) is None
 
 
 def test_a_list_that_another_live_task_owns_is_refused(trees, task):
