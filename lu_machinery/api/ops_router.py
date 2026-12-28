@@ -189,7 +189,7 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "Coordinator is not responding", "The coordinating agent has left a question unanswered or shown no activity for too long.",
         "The infrastructure lane checks its session and wakes or restarts it.", None),
     "CtoCriticalIncident": (
-        "Critical alert is not clearing", "Another critical alert has kept firing for over ten minutes.",
+        "Critical alert is not clearing", "Another critical alert keeps firing and has not been resolved.",
         "The CTO opens that alert in this list and makes sure its next step is being done.", None),
     "CtoNoLiveCli": (
         "No live coordinator session", "The coordinating agent has no running session.",
