@@ -28,6 +28,7 @@ def broken(configured_roots, monkeypatch):
     run = partial(_git, repo)
     (repo / ".gitignore").write_bytes(b"ignored\n")
     (repo / "part").write_bytes(b"original\r\n")
+    (repo / "missing").write_bytes(b"missing\n")
     run("add", ".")
     run("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     head = run("rev-parse", "HEAD")
@@ -126,13 +127,17 @@ def _stale_lock(path: Path, *, data: bytes = b"", age_s: float = 25 * 3600) -> P
 
 
 @pytest.mark.parametrize("prefix", [b"", b"orig"])
-def test_interrupted_checkout_truncated_file_with_stale_index_lock_is_removed(broken, prefix):
-    """Defect class: interrupted reset leaving one truncated file and a stale empty index.lock stays stuck."""
+def test_interrupted_checkout_truncated_file_with_stale_index_lock_is_removed(broken, monkeypatch, prefix):
+    """Defect class: interrupted reset leaving one truncated file and a stale empty index.lock stays stuck or fails retry."""
     repo, tree, state = broken
     (tree / "part").write_bytes(prefix)
     lock = _stale_lock(Path(_git(tree, "rev-parse", "--absolute-git-dir")) / "index.lock")
     main_lock = _stale_lock(repo / ".git/index.lock")
     assert [r["task_id"] for r in sweep(False) if r.get("would_remove")] == ["stopped"]
+    if prefix:
+        real_git, failed = worktree_claims.safe_git, []
+        monkeypatch.setattr(worktree_claims, "safe_git", lambda a, **k: (failed.append(1) or (_ for _ in ()).throw(PermissionError("busy"))) if a[:2] == ["worktree", "remove"] and not failed else real_git(a, **k))
+        assert sweep(True)[0]["reason"] == "removal_refused" and lock.exists() and tree.exists()
     assert lock.exists() and tree.exists() and main_lock.exists() and sweep(True) == []
     assert not tree.exists() and not lock.exists() and main_lock.exists()
     assert json.loads(state.read_text())["worktree_disposition_reason"] == "interrupted_checkout"
@@ -140,15 +145,17 @@ def test_interrupted_checkout_truncated_file_with_stale_index_lock_is_removed(br
 
 
 @pytest.mark.parametrize("fault", [
-    "fresh_lock", "nonempty_lock", "symlink_lock", "unreadable_lock",
-    "lock_holder", "scan_incomplete", "other_lock", "two_prefixes", "prefix_no_lock", "active_task",
+    "fresh_lock", "nonempty_lock", "symlink_lock", "unreadable_lock", "lock_holder",
+    "scan_incomplete", "other_lock", "two_prefixes", "prefix_no_lock", "prefix_with_index", "active_task",
 ])
 def test_stale_index_lock_guards_refuse_unsafe_locks_and_other_locks(broken, monkeypatch, fault):
     """Defect class: unsafe, fresh, held, unreadable, or non-index locks removed during broken-start cleanup."""
     repo, tree, state = broken
     admin = Path(_git(tree, "rev-parse", "--absolute-git-dir"))
-    if fault in {"two_prefixes", "prefix_no_lock"}:
+    if fault in {"two_prefixes", "prefix_no_lock", "prefix_with_index"}:
         (tree / "part").write_bytes(b"orig")
+    if fault == "prefix_with_index":
+        _git(tree, "read-tree", "--empty")
     lock = None if fault == "prefix_no_lock" else admin / "index.lock"
     if fault == "symlink_lock" and lock is not None:
         lock.symlink_to(_stale_lock(repo / "empty"))
@@ -169,6 +176,7 @@ def test_stale_index_lock_guards_refuse_unsafe_locks_and_other_locks(broken, mon
         return
     dry, row = sweep(False)[0], sweep(True)[0]
     assert not dry.get("would_remove") and row["reason"] == "removal_refused" and row["detail"] and tree.exists()
+    assert fault not in {"two_prefixes", "prefix_no_lock", "prefix_with_index"} or row["detail"] == "file differs from HEAD"
     assert (lock is None or os.path.lexists(lock)) and (fault != "other_lock" or (admin / "HEAD.lock").exists())
 
 

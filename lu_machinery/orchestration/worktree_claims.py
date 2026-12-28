@@ -894,8 +894,7 @@ def git_worktree_remove(
         if git_dir is None or git_dir.returncode != 0:
             return "git directory of the worktree is unreadable"
         admin = Path(git_dir.stdout.strip())
-        index_lock_present, index_lock_why = stale_index_lock_refusal(admin, repo_root) if interrupted_checkout is not None else (False, None)
-        if index_lock_why is not None:
+        if interrupted_checkout is not None and (index_lock_why := stale_index_lock_refusal(admin, repo_root)[1]) is not None:
             return REMOVAL_STAGE_REFUSED + index_lock_why
         lock = admin / "locked"
         if os.path.lexists(lock):
@@ -907,11 +906,6 @@ def git_worktree_remove(
                 unlocked = _git_probe(["worktree", "unlock", str(target)], cwd=repo_root)
                 if unlocked is None or unlocked.returncode:
                     return REMOVAL_STAGE_REFUSED + "initialization lock not released"
-        if index_lock_present and not check_only:
-            try:
-                (admin / "index.lock").unlink(missing_ok=True)
-            except OSError:
-                return REMOVAL_STAGE_REFUSED + "stale index.lock not released"
         if check_only:
             return None
     bound = GIT_WORKTREE_REMOVE_TIMEOUT_S if timeout is None else timeout

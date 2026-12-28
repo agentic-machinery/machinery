@@ -385,7 +385,7 @@ Commits on no remote (`commits on no remote`) still keep the checkout. When
 `index` is absent, no other `.lock` file sits under the worktree's Git
 directory, and `index.lock` is a regular empty file older than 24 hours with no
 holder, at most one regular file may be a strict prefix of its `HEAD` blob; the
-remover unlinks only that linked-worktree `index.lock`, never a main checkout's.
+remover removes that linked-worktree `index.lock` only with the checkout, never another lock or a main checkout's.
 
 A dispatcher can die after its worktree exists but before its worker starts,
 for example while it provisions `site/node_modules`. Under the worktree locks,
