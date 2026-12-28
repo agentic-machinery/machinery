@@ -37,6 +37,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.fleet_comms.authority import RECIPIENT_NOT_REGISTERED_REASON, RECIPIENT_SETTLED_REASON
 from lu_machinery.hygiene import disk_census
 from lu_machinery.orchestration import backup_failure_alert as alerts
+from lu_machinery.orchestration import deleted_files
 from lu_machinery.orchestration import dispatch_admission as admission
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -404,6 +405,7 @@ def _format_growth_from_history(
     selected_keys: list[str],
     expected_keys: list[str],
     directories: Mapping[str, tuple[str, ...]],
+    remainders: Mapping[str, float], status: Mapping[str, tuple[bool, str | None]],
     incomplete_reasons: Sequence[tuple[str, float | None]] = (),
     now_epoch: float | None = None,
 ) -> str:
@@ -419,13 +421,32 @@ def _format_growth_from_history(
         row for row in (samples if isinstance(samples, list) else [])
         if _valid_sample(row) and at - _GROWTH_WINDOW_S <= row["at"] < at
     ]
-    alerts.write_state(growth_path, {"samples": [*kept, {"at": at, "bytes": dict(sizes)}]})
+    # Carry the last complete figure over partial runs, including signed remainders.
+    prior = reversed(samples) if isinstance(samples, list) else ()
+    previous: object = next((row.get("complete", {}) for row in prior if _valid_sample(row) and row["at"] < at), {})
+    baseline = {
+        key: pair for key, pair in previous.items()
+        if isinstance(pair, list) and len(pair) == 2 and _valid_byte_value(pair[0]) and pair[0] < at
+        and isinstance(pair[1], int | float) and not isinstance(pair[1], bool) and abs(pair[1]) < 2**63
+    } if isinstance(previous, dict) else {}
+    latest, gaps = dict(baseline), {}
+    for fs, val in remainders.items():
+        key = f"{fs}/unmeasured space"
+        complete, reason = status.get(fs, (False, None))
+        expected_keys.append(key)
+        if complete or reason in (disk_census.REASON_UNMEASURED, disk_census.REASON_OVERCOUNT):
+            gaps[key] = val
+            if complete:
+                latest[key] = [at, val]
+    alerts.write_state(growth_path, {"samples": [*kept, {"at": at, "bytes": dict(sizes), "complete": latest}]})
+    sizes, selected_keys = {**sizes, **gaps}, [*selected_keys, *gaps]
     reasons_text = ", ".join(dict.fromkeys(reason for reason, _ in incomplete_reasons))
     if not selected_keys:
         suffix = f" (census incomplete: {reasons_text})" if reasons_text else ""
         return f"Largest growth: unknown, the disk census has no figures for this filesystem{suffix}."
     # A census leaves out a category it could not finish, so each one has its own oldest figure.
     oldest = {name: (row["at"], size) for row in reversed(kept) for name, size in row["bytes"].items()}
+    oldest.update(baseline)
     grown = sorted(((sizes[name] - oldest[name][1], name) for name in selected_keys if name in oldest), reverse=True)
     if not grown:
         suffix = f" (census incomplete: {reasons_text})" if reasons_text else ""
@@ -450,11 +471,12 @@ def _format_growth_from_history(
         top_delta, top_name = positive[0]
         top_paths = f", {_shown(directories[top_name])}" if directories.get(top_name) else ""
         caveat = "; census incomplete" if (missing or incomplete_reasons) else ""
+        label = "Largest growth" if top_name in gaps else "Largest measured grower"
         lines.append(
-            f"Largest measured grower: {top_name.partition('/')[2]} (+{top_delta / _GIB:.1f} GiB in "
+            f"{label}: {top_name.partition('/')[2]} (+{top_delta / _GIB:.1f} GiB in "
             f"{(at - oldest[top_name][0]) / 3600:.0f} h, now {sizes[top_name] / _GIB:.1f} GiB{top_paths}){caveat}."
         )
-    lines.append("Largest growth in the last day:")
+    lines.append("Largest growth since the last complete census and in the last day:" if gaps else "Largest growth in the last day:")
     lines.extend(rows or ["- none"])
     return "\n".join(lines)
 
@@ -479,6 +501,8 @@ def growth_report(state_dir: Path) -> str:
         ]
         return _format_growth_from_history(
             state_dir / GROWTH_NAME, at=parsed.at, sizes=parsed.sizes, selected_keys=here,
+            remainders={fs: parsed.fs_unmeasured[fs] for fs in measured if fs in parsed.fs_unmeasured},
+            status=parsed.fs_complete,
             expected_keys=expected, directories=directories, incomplete_reasons=incomplete_reasons,
         )
     except (disk_census.SettingsError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -498,6 +522,8 @@ def _sample_growth_report(state_dir: Path, sample: HostDiskSample, *, now_epoch:
         incomplete = [(sample.census_incomplete_reason or "incomplete", sample.unmeasured_bytes)] if sample.census_complete is False else []
         return _format_growth_from_history(
             state_dir / _host_growth_name(sample.host, fs), at=sample.census_at, sizes=sizes,
+            remainders={fs: sample.unmeasured_bytes} if sample.unmeasured_bytes is not None else {},
+            status={fs: (bool(sample.census_complete), sample.census_incomplete_reason)},
             selected_keys=list(sizes), expected_keys=expected, directories=directories,
             incomplete_reasons=incomplete, now_epoch=now_epoch,
         )
@@ -848,6 +874,8 @@ def _evaluate_target_locked(
     if _RANK[level] <= _RANK.get(known or "", 0):
         return f"{prefix}disk {used:.1f}% used is at the {level} level; already reported, not re-posting"
     stamp = now or alerts.utc_now()
+    if filesystem is None:
+        growth += "\n" + deleted_files.report(admission.worktrees_disk_path)
     recipients = _target_recipients(level, owner)
     delivered = _publish_transition(
         path, send,
