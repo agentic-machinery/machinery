@@ -6,12 +6,12 @@
     "node": "26.x"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.117.1",
-    "@agentclientprotocol/codex-acp": "2.16.0",
+    "@agentclientprotocol/claude-agent-acp": "0.119.0",
+    "@agentclientprotocol/codex-acp": "2.16.1",
     "@agentclientprotocol/sdk": "2.15.0",
-    "@cfworker/json-schema": "4.1.8",
-    "@modelcontextprotocol/server": "2.5.0",
-    "acpx": "0.26.0",
+    "@cfworker/json-schema": "4.1.9",
+    "@modelcontextprotocol/server": "2.6.0",
+    "acpx": "0.27.1",
     "bare-abort-controller": "1.1.3",
     "supports-color": "11.0.0"
   }
