@@ -4089,3 +4089,381 @@ def test_page_life_markdown_link_repair_keeps_proved_steps_current(tmp_path: Pat
     assert page["steps"][0]["status"] == "done"
     assert page["history"]["link_repairs"][0]["date"] == "2026-12-28"
 
+
+def _setup_today_a1_clean_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    slug: str = "lesson-05",
+    lines: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build a realistic A1 page of today with one clean reading, unchanged digest, and ukrainian_check before teacher_read."""
+    import base64
+
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    by_id = {s["id"]: s for s in wf["steps"]}
+    review = by_id.pop("review_of_record")
+    by_id["sound"]["redo"] = {
+        "role": "sound-worker",
+        "invalidates": ["teacher_read", "ukrainian_check", "teacher_repairs", "teacher_reread", "final_read"],
+    }
+    by_id["owner_read"].update(required_for_publish=False, needs=["publish"])
+    by_id["publish"]["needs"] = ["final_read"]
+    wf["steps"] = [
+        by_id["plan"],
+        by_id["write"],
+        {"id": "edit", "title": "Edit", "required_for_publish": True, "needs": ["write"],
+         "proof": {"kind": "file", "path": "plans/a1-course/lessons/{slug}/edit-notes.md"}},
+        {**by_id["auto_checks"], "needs": ["edit"]},
+        by_id["sound"],
+        by_id["teacher_read"],
+        {**review, "id": "ukrainian_check", "title": "Ukrainian check", "needs": ["teacher_read"]},
+        {**by_id["teacher_repairs"], "needs": ["ukrainian_check"]},
+        {**by_id["teacher_reread"], "needs": ["teacher_repairs"]},
+        {**review, "id": "final_read", "title": "Final read", "needs": ["teacher_reread"]},
+        by_id["publish"],
+        by_id["owner_read"],
+        by_id["live_check"],
+    ]
+    _write_json(repo / "plans/workflow/a1.json", wf)
+
+    def at(clock: str) -> str:
+        return f"2026-12-28T{clock}Z"
+
+    def fp_for(page_name: str, text_lines: list[str]) -> str:
+        payload = json.dumps({"page": page_name, "lines": text_lines}, ensure_ascii=False, separators=(",", ":")).encode()
+        return "sha256-v2-b64:" + base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode("ascii").rstrip("=")
+
+    page = f"a1/{slug}"
+    lesson_lines = lines or ["Урок 5", "ма́ма", "вода́"]
+    fp_clean = fp_for(page, lesson_lines)
+    pr_num = 15046
+    ctx = fixture_context(tmp_path)
+    events = []
+    for idx, (model, clock) in enumerate((("gpt-6.2-sol", "10:25:00"), ("gemini-4-neon", "10:40:00")), 1):
+        task = {
+            "task_id": f"rev-{idx}",
+            "run_nonce": f"{idx:032x}",
+            "agent": "codex",
+            "status": "done",
+            "model": model,
+            "mode": "read-only",
+            "repo": "public",
+            "pr": pr_num,
+            "review_profile": "ukrainian",
+        }
+        _write_json(ctx.roots.resolved_tasks_dir / f"rev-{idx}.json", task)
+        events.append(json.dumps(telemetry_emit.review_round_event(
+            task, pr=pr_num, reviewed_sha="a" * 40, review_round=idx, verdict="APPROVED",
+            now=datetime.fromisoformat(at(clock)),
+        )))
+    log = ctx.roots.batch_state_dir / "telemetry/events/public/2026-12-28.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join(events) + "\n", encoding="utf-8")
+
+    link = f"https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/{pr_num}#issuecomment-"
+    clean_reply = json.dumps({"fingerprint": fp_clean, "must": []})
+    teacher: dict[str, Any] = {
+        "page": page,
+        "fingerprint": fp_clean,
+        "model": "gemini-4-neon",
+        "date": "2026-12-28",
+        "tutor_sha256": "e" * 64,
+        "could_count": 0,
+        "must": [],
+        "must_count": 0,
+        "response": clean_reply,
+        "response_sha256": hashlib.sha256(clean_reply.encode()).hexdigest(),
+        "recorded_at": at("10:30:00"),
+        "verdicts": {
+            "ukrainian_check": link + "1001",
+            "final_read": link + "1002",
+        },
+        "step_timestamps": {
+            "plan": at("10:00:00"),
+            "write": at("10:05:00"),
+            "edit": at("10:10:00"),
+            "auto_checks": at("10:15:00"),
+            "ukrainian_check": at("10:25:00"),  # before teacher_read (10:30:00)
+            "teacher_read": at("10:30:00"),
+            # teacher_repairs and teacher_reread intentionally omitted on clean unchanged reading
+            "final_read": at("10:40:00"),
+            "publish": at("10:45:00"),
+        },
+    }
+    fact = {"word": "ма́ма", "said": "мама", "instead": "", "by": 0, "away": 0.1, "vowels": [], "stress": []}
+    receipt = {
+        "ukrainian": {"sha256": "a" * 64},
+        "recorded_at": at("10:15:00"),
+        "sound_recorded_at": at("10:20:00"),
+        "sound": {"mama.mp3": fact},
+    }
+    folder = repo / f"plans/a1-course/lessons/{slug}"
+    lesson_path = repo / f"site/src/data/a1/lessons/{slug}/lesson.ts"
+    teacher_path = repo / f"plans/teacher-reads/a1/{slug}.json"
+    receipt_path = folder / "receipt.json"
+    lesson_path.parent.mkdir(parents=True, exist_ok=True)
+    lesson_path.write_text(f"export const lesson = {{ title: 'Урок 5', words: {lesson_lines!r} }};\n", encoding="utf-8")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    (folder / "edit-notes.md").write_text("# Edit notes\n", encoding="utf-8")
+    _write_json(receipt_path, receipt)
+    _write_json(teacher_path, teacher)
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at("10:45:00"))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at("10:45:00"))
+    _git_commit_all(repo, f"Publish {page} (#{pr_num})")
+
+    def collect_steps() -> dict[str, Any]:
+        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=datetime(2026, 12, 28, 12, 0, tzinfo=UTC))
+        assert not snap["workflow_errors"], snap["workflow_errors"]
+        return {s["id"]: s for s in snap["pages"][page]["steps"]}
+
+    return {
+        "ctx": ctx,
+        "repo": repo,
+        "page": page,
+        "slug": slug,
+        "at": at,
+        "fp_for": fp_for,
+        "fp_clean": fp_clean,
+        "lesson_lines": lesson_lines,
+        "lesson_path": lesson_path,
+        "teacher_path": teacher_path,
+        "receipt_path": receipt_path,
+        "teacher": teacher,
+        "receipt": receipt,
+        "log": log,
+        "collect_steps": collect_steps,
+    }
+
+
+def test_clean_first_teacher_reading_accepts_omitted_or_equal_reread_and_earlier_ukrainian_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a page of today with one clean reading and an unchanged text is refused when teacher_reread is omitted or equal to teacher_read, or when ukrainian_check ran before teacher_read."""
+    env = _setup_today_a1_clean_page(tmp_path, monkeypatch)
+    at = env["at"]
+    teacher = env["teacher"]
+    teacher_path = env["teacher_path"]
+    collect_steps = env["collect_steps"]
+    required_ids = {
+        "plan", "write", "edit", "auto_checks", "sound",
+        "teacher_read", "ukrainian_check", "teacher_repairs", "teacher_reread", "final_read", "publish",
+    }
+
+    # Case 1: omitted teacher_repairs and teacher_reread, ukrainian_check before teacher_read.
+    steps_omitted = collect_steps()
+    assert {sid: steps_omitted[sid]["status"] for sid in required_ids} == dict.fromkeys(required_ids, "done")
+    assert steps_omitted["teacher_reread"]["when"] == at("10:30:00")
+    assert steps_omitted["teacher_repairs"]["when"] == at("10:30:00")
+    assert steps_omitted["ukrainian_check"]["when"] == at("10:25:00")
+
+    # Case 2: teacher_repairs and teacher_reread explicitly equal to teacher_read.
+    _write_json(teacher_path, {
+        **teacher,
+        "step_timestamps": {
+            **teacher["step_timestamps"],
+            "teacher_repairs": at("10:30:00"),
+            "teacher_reread": at("10:30:00"),
+        },
+    })
+    steps_equal = collect_steps()
+    assert {sid: steps_equal[sid]["status"] for sid in required_ids} == dict.fromkeys(required_ids, "done")
+
+    # Boundary checks: final_read cannot share teacher_read's timestamp, teacher_reread cannot precede teacher_read,
+    # and ukrainian_check cannot precede write (keeping linked verdict timestamps aligned with telemetry).
+    _write_json(teacher_path, {
+        **teacher,
+        "recorded_at": at("10:40:00"),
+        "step_timestamps": {**teacher["step_timestamps"], "teacher_read": at("10:40:00")},
+    })
+    steps_same_final = collect_steps()
+    assert steps_same_final["teacher_read"]["status"] == "done"
+    assert steps_same_final["final_read"]["status"] == "outdated"
+
+    _write_json(teacher_path, {
+        **teacher,
+        "step_timestamps": {**teacher["step_timestamps"], "teacher_reread": at("10:29:00")},
+    })
+    assert collect_steps()["teacher_reread"]["status"] == "outdated"
+
+    _write_json(teacher_path, {
+        **teacher,
+        "step_timestamps": {**teacher["step_timestamps"], "write": at("10:26:00"), "edit": at("10:27:00")},
+    })
+    steps_uk_before_write = collect_steps()
+    assert steps_uk_before_write["ukrainian_check"]["status"] == "outdated"
+
+
+@pytest.mark.parametrize("fault", [
+    "changed_letter",
+    "changed_stress",
+    "other_pages_receipt",
+    "missing_check",
+    "finding_not_repaired",
+])
+def test_clean_first_reading_refuses_five_planted_faults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    """Defect class: a planted fault (changed letter, changed stress, other page's receipt, missing check, or unrepaired finding) slips past the clean-first-reading rule."""
+    env = _setup_today_a1_clean_page(tmp_path, monkeypatch)
+    at = env["at"]
+    fp_for = env["fp_for"]
+    fp_clean = env["fp_clean"]
+    teacher = env["teacher"]
+    teacher_path = env["teacher_path"]
+    collect_steps = env["collect_steps"]
+    # Place teacher_read at 10:22:00 (before ukrainian_check at 10:25:00) so ukrainian_check stays done and
+    # the refusal comes directly from the planted fault on teacher_reread, not from ukrainian_check ordering.
+    after_read_rec = {
+        **teacher,
+        "recorded_at": at("10:22:00"),
+        "step_timestamps": {**teacher["step_timestamps"], "teacher_read": at("10:22:00")},
+    }
+
+    if fault == "changed_letter":
+        # One Ukrainian letter changed (ма́ма -> ма́мо) without a second reading of the new text.
+        fp_after = fp_for(env["page"], ["Урок 5", "ма́мо", "вода́"])
+        assert fp_after != fp_clean
+        _write_json(teacher_path, {**after_read_rec, "fingerprint": fp_after})
+        steps = collect_steps()
+        assert steps["ukrainian_check"]["status"] == "done"
+        assert steps["teacher_reread"]["status"] == "outdated"
+        assert steps["publish"]["status"] != "done"
+
+        # With ukrainian_check before teacher_read, ukrainian_check is also refused on the changed text.
+        _write_json(teacher_path, {**teacher, "fingerprint": fp_after})
+        steps_early_uk = collect_steps()
+        assert steps_early_uk["ukrainian_check"]["status"] == "outdated"
+        assert steps_early_uk["teacher_reread"]["status"] == "outdated"
+
+        # Equal teacher_reread timestamp is also refused on the changed text.
+        _write_json(teacher_path, {
+            **after_read_rec,
+            "fingerprint": fp_after,
+            "step_timestamps": {**after_read_rec["step_timestamps"], "teacher_reread": at("10:22:00")},
+        })
+        steps_eq = collect_steps()
+        assert steps_eq["teacher_reread"]["status"] == "outdated"
+        assert steps_eq["publish"]["status"] != "done"
+
+        # Editing one letter in lesson.ts after the clean reading also invalidates it.
+        _write_json(teacher_path, teacher)
+        monkeypatch.setenv("GIT_AUTHOR_DATE", at("10:50:00"))
+        monkeypatch.setenv("GIT_COMMITTER_DATE", at("10:50:00"))
+        env["lesson_path"].write_text("export const lesson = { title: 'Урок 5', words: ['Урок 5', 'ма́мо', 'вода́'] };\n", encoding="utf-8")
+        _git_commit_all(env["repo"], "Change one letter")
+        assert collect_steps()["teacher_reread"]["status"] != "done"
+
+    elif fault == "changed_stress":
+        # One Ukrainian stress mark moved (вода́ -> во́да) without a second reading.
+        fp_after = fp_for(env["page"], ["Урок 5", "ма́ма", "во́да"])
+        assert fp_after != fp_clean
+        _write_json(teacher_path, {**after_read_rec, "fingerprint": fp_after})
+        steps = collect_steps()
+        assert steps["ukrainian_check"]["status"] == "done"
+        assert steps["teacher_reread"]["status"] == "outdated"
+        assert steps["publish"]["status"] != "done"
+
+        # With ukrainian_check before teacher_read, ukrainian_check is also refused on the changed stress.
+        _write_json(teacher_path, {**teacher, "fingerprint": fp_after})
+        assert collect_steps()["ukrainian_check"]["status"] == "outdated"
+
+        # Moving a stress mark in lesson.ts after the clean reading also invalidates it.
+        _write_json(teacher_path, teacher)
+        monkeypatch.setenv("GIT_AUTHOR_DATE", at("10:50:00"))
+        monkeypatch.setenv("GIT_COMMITTER_DATE", at("10:50:00"))
+        env["lesson_path"].write_text("export const lesson = { title: 'Урок 5', words: ['Урок 5', 'ма́ма', 'во́да'] };\n", encoding="utf-8")
+        _git_commit_all(env["repo"], "Move one stress mark")
+        assert collect_steps()["teacher_reread"]["status"] != "done"
+
+    elif fault == "other_pages_receipt":
+        # Sub-case 1: another page's reading answer embedded in this page's teacher record.
+        other_reply = json.dumps({"page": "a1/lesson-04", "fingerprint": fp_clean, "must": []})
+        _write_json(teacher_path, {
+            **after_read_rec,
+            "response": other_reply,
+            "response_sha256": hashlib.sha256(other_reply.encode()).hexdigest(),
+        })
+        steps = collect_steps()
+        assert steps["ukrainian_check"]["status"] == "done"
+        assert steps["teacher_reread"]["status"] == "outdated"
+        assert steps["publish"]["status"] != "done"
+
+        # Sub-case 2: whole teacher-read receipt copied from another page.
+        _write_json(teacher_path, {**after_read_rec, "page": "a1/lesson-04"})
+        steps_other = collect_steps()
+        assert steps_other["teacher_read"]["status"] != "done"
+        assert steps_other["teacher_reread"]["status"] != "done"
+        assert steps_other["publish"]["status"] != "done"
+
+    elif fault == "missing_check":
+        # Sub-case 1: repaired text without a second reading (omitted teacher_reread).
+        fp_old = fp_for(env["page"], ["Урок 5", "ма́мо", "вода́"])
+        point = {"place": "1", "issue": "typo", "quote": "ма́мо"}
+        rep_resp = f"{json.dumps({'fingerprint': fp_old, 'must': [point]})}\n{json.dumps({'fingerprint': fp_clean, 'must': []})}"
+        _write_json(teacher_path, {
+            **after_read_rec,
+            "before_fingerprint": fp_old,
+            "must": [{**point, "status": "repaired", "proof": "Fixed ма́мо to ма́ма in lesson.ts"}],
+            "must_count": 1,
+            "response": rep_resp,
+            "response_sha256": hashlib.sha256(rep_resp.encode()).hexdigest(),
+            "step_timestamps": {**after_read_rec["step_timestamps"], "teacher_repairs": at("10:36:00")},
+        })
+        steps_no_reread = collect_steps()
+        assert steps_no_reread["ukrainian_check"]["status"] == "done"
+        assert steps_no_reread["teacher_reread"]["status"] == "outdated"
+        assert steps_no_reread["publish"]["status"] != "done"
+
+        # Sub-case 2: sound receipt missing even though teacher_read is clean.
+        _write_json(teacher_path, teacher)
+        env["receipt_path"].unlink()
+        steps_no_sound = collect_steps()
+        assert steps_no_sound["sound"]["status"] != "done"
+        assert steps_no_sound["publish"]["status"] != "done"
+
+        # Sub-case 3: Ukrainian check missing (no verdict link and no recorded approval).
+        _write_json(env["receipt_path"], env["receipt"])
+        _write_json(teacher_path, {
+            **teacher,
+            "verdicts": {},
+            "step_timestamps": {k: v for k, v in teacher["step_timestamps"].items() if k != "ukrainian_check"},
+        })
+        env["log"].write_text("", encoding="utf-8")
+        shutil.rmtree(env["ctx"].roots.batch_state_dir / "page-history", ignore_errors=True)
+        steps_no_uk = collect_steps()
+        assert steps_no_uk["ukrainian_check"]["status"] != "done"
+        assert steps_no_uk["publish"]["status"] != "done"
+
+    elif fault == "finding_not_repaired":
+        # Sub-case 1: finding present in reader's answer even if omitted from top-level must list.
+        point = {"place": "1", "issue": "wrong stress", "quote": "во́да"}
+        open_reply = json.dumps({"fingerprint": fp_clean, "must": [point]})
+        _write_json(teacher_path, {
+            **after_read_rec,
+            "must": [],
+            "must_count": 0,
+            "response": open_reply,
+            "response_sha256": hashlib.sha256(open_reply.encode()).hexdigest(),
+        })
+        steps_hidden = collect_steps()
+        assert steps_hidden["ukrainian_check"]["status"] == "done"
+        assert steps_hidden["teacher_reread"]["status"] == "outdated"
+        assert steps_hidden["publish"]["status"] != "done"
+
+        # Sub-case 2: open finding in must list.
+        _write_json(teacher_path, {
+            **after_read_rec,
+            "must": [{**point, "status": "open"}],
+            "must_count": 1,
+            "response": open_reply,
+            "response_sha256": hashlib.sha256(open_reply.encode()).hexdigest(),
+        })
+        steps_open = collect_steps()
+        assert steps_open["teacher_repairs"]["status"] != "done"
+        assert steps_open["teacher_reread"]["status"] != "done"
+        assert steps_open["publish"]["status"] != "done"
+

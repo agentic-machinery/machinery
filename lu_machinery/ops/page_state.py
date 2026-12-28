@@ -190,6 +190,21 @@ def normalize_digest(value: object) -> str | None:
     return None
 
 
+def normalize_fingerprint(value: object) -> str | None:
+    """Normalize a ``sha256-v2-b64:...``, ``sha256-b64:...`` or legacy 64-char hex digest."""
+    if not isinstance(value, str):
+        return None
+    if DIGEST.fullmatch(value):
+        return "sha256-b64:" + base64.urlsafe_b64encode(bytes.fromhex(value)).decode("ascii").rstrip("=")
+    if re.fullmatch(r"sha256-(?:v2-)?b64:[A-Za-z0-9_-]{43}", value):
+        try:
+            raw = base64.urlsafe_b64decode(value.split(":", 1)[1] + "=")
+        except ValueError:
+            return None
+        return value if len(raw) == 32 else None
+    return None
+
+
 def fields(record: Any, allowed: str) -> None:
     if not isinstance(record, dict) or record.keys() - set(allowed.split()):
         raise Invalid("unknown field or malformed record")
@@ -553,19 +568,33 @@ def reading_change(data: Mapping[str, Any], *, max_depth: int) -> str | None:
     response = data.get("response")
     if not isinstance(response, str) or not response.strip():
         return None
+    if (
+        "response_sha256" in data
+        and normalize_digest(data["response_sha256"]) != hashlib.sha256(response.encode()).hexdigest()
+    ):
+        return None
     try:
         replies = [decode(line, max_depth=max_depth) for line in response.splitlines() if line.strip()]
     except Invalid:
         return None
     if not all(isinstance(a, dict) and isinstance(a.get("must"), list) for a in replies):
         return None
-    current = data.get("fingerprint")
-    if not current or replies[-1].get("fingerprint") != current:
+    if "page" in data and any("page" in a and a["page"] != data["page"] for a in replies):
         return None
-    if data.get("before_fingerprint") and replies[0].get("fingerprint") == data["before_fingerprint"] != current:
+    current = normalize_fingerprint(data.get("fingerprint"))
+    reply_fps = [normalize_fingerprint(a.get("fingerprint")) for a in replies]
+    if current is None or reply_fps[-1] != current:
+        return None
+    before = normalize_fingerprint(data.get("before_fingerprint"))
+    if before is not None and reply_fps[0] == before != current:
         return "repaired"
-    if not data.get("must") and "before_fingerprint" not in data and all(
-        a.get("fingerprint") == current and not a["must"] for a in replies
+    must_count = data.get("must_count")
+    if (
+        isinstance(data.get("must"), list)
+        and not data["must"]
+        and (must_count is None or (type(must_count) is int and must_count == 0))
+        and "before_fingerprint" not in data
+        and all(fp == current and not a["must"] for fp, a in zip(reply_fps, replies, strict=True))
     ):
         return "unchanged"
     return None
@@ -577,7 +606,9 @@ def predecessors(
     """Match teacher_read.validate_step_order, including the dependencies of parallel A1 work."""
     result = set(needs)
     if change:
-        if sid == "teacher_repairs":
+        if sid == "ukrainian_check" and change == "unchanged":
+            result.discard("teacher_read")
+        elif sid == "teacher_repairs":
             result.discard("ukrainian_check")
             result.add("teacher_read")
         elif sid == "teacher_reread" and change == "unchanged":
@@ -587,6 +618,8 @@ def predecessors(
             result.add("ukrainian_check")
             if change == "unchanged":
                 result.add("teacher_repairs")
+                if a1 or "teacher_reread" in result:
+                    result.add("teacher_read")
     if a1:
         redo = steps.get("sound", {}).get("redo") or {}
         if sid == "final_read" or sid in redo.get("invalidates", []):
