@@ -4137,7 +4137,8 @@ _KUBE_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _KUBE_LAB_SHARD_RE = re.compile(r"^Lab proofs on kind \(shard ([1-9][0-9]*) of ([1-9][0-9]*)\)$")
 _KUBE_LAB_TOOLS = frozenset({"bash", "kind", "kubectl", "docker", "buildx", "compose", "git", "curl", "image"})
 _KUBE_LAB_WORKFLOW_PATH = ".github/workflows/lab-pilot.yml"
-_KUBE_LAB_EVENTS = frozenset({"push", "workflow_dispatch"})
+_KUBE_LAB_EVENTS = ("push", "workflow_dispatch")
+_KUBE_REMOTE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, LookupError, TypeError, AttributeError)
 
 
 def _by_path(data: Any, schema: str) -> dict[str, dict[str, Any]]:
@@ -4216,7 +4217,7 @@ def _kube_deployed_paths(root: Path, repo_slug: str, get: Callable[[str, str], A
             statuses = get(repo_slug, f"deployments/{dep_id}/statuses?per_page=10")
             if isinstance(statuses, list) and any(isinstance(s, dict) and s.get("state") == "success" for s in statuses):
                 return _kube_git_unchanged(root, sha, ("src/content/docs",))
-    except Exception:  # fail closed on GitHub transport, rate-limit, or payload faults
+    except _KUBE_REMOTE_ERRORS:
         logging.getLogger(__name__).warning("page history: KubeDojo deployment read unavailable")
     return frozenset()
 
@@ -4272,7 +4273,7 @@ def _kube_lab_pilot_paths(root: Path, repo_slug: str, get: Callable[[str, str], 
                 seen_shards.add(shard_idx)
             if shards_ok and expected_total is not None and seen_shards == set(range(1, expected_total + 1)):
                 return _kube_git_unchanged(root, sha, ("src/content/docs", "scripts/labs/proofs"))
-    except Exception:  # fail closed on GitHub transport, rate-limit, or payload faults
+    except _KUBE_REMOTE_ERRORS:
         logging.getLogger(__name__).warning("page history: KubeDojo lab-pilot read unavailable")
     return frozenset()
 
@@ -4346,11 +4347,12 @@ def _kube_seed_lab_passed(
         checkout = index.get("checkout")
         tools = index.get("tools")
         blocks = index.get("blocks")
+        event = index.get("event")
         if (index.get("schema") != "kubedojo.lab_run.v1"
                 or index.get("repository") != repo_slug
                 or index.get("workflow_path") != _KUBE_LAB_WORKFLOW_PATH
                 or index.get("ref") != "refs/heads/main"
-                or index.get("event") not in _KUBE_LAB_EVENTS
+                or not isinstance(event, str) or event not in _KUBE_LAB_EVENTS
                 or not isinstance(checkout, str) or not _KUBE_GIT_SHA_RE.fullmatch(checkout)
                 or index.get("workflow_revision") != checkout
                 or not all(type(index.get(k)) is int and index[k] > 0 for k in ("run_id", "run_attempt", "job_id"))
@@ -4427,8 +4429,7 @@ def _kube_checks(
         and _kube_refs_match(refs, receipt, "reviewer_refs")
         and _kube_refs_match(refs, receipt, "evidence_refs")
     )
-    if receipt_current:
-        assert isinstance(layers, dict) and isinstance(recorded, dict)
+    if receipt_current and isinstance(layers, dict) and isinstance(recorded, dict):
         for key in checks:
             if key == "acceptance":
                 continue
