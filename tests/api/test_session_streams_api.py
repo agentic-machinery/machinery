@@ -35,16 +35,32 @@ def _client(ctx: MonitorContext | None = None) -> TestClient:
     return TestClient(app)
 
 
-def test_coordinator_roster_enriches_videos_with_its_area_name_and_epic():
-    """Detect a missing films area or a reporting row that fails to join its stream."""
-    roster = coordinators._coordinator_roster()
-    assert roster is not None
-    assert coordinators._expected_coordinators(roster)
+def test_fleet_shows_the_videos_coordinator_and_its_report(monkeypatch, tmp_path):
+    """Detect a missing films area or a reporting row that fails to join its active turn."""
     stream = f"epic:{coordinators.load_registry(repo='public')['videos'][0]}"
-    films = roster[stream]
+    now = datetime.now(UTC)
+    turn = {"task_id": "turn-videos", "run_nonce": "test-run", "status": "running",
+            "started_at": now.isoformat(), "orchestrator": {"stream": stream}}
+    lease = {"stream_id": stream, "state": "active", "holder_harness": "dispatch-turn", "holder_agent": "codex",
+             "holder_task_id": turn["task_id"], "expires_at": (now + timedelta(minutes=20)).isoformat()}
+    monkeypatch.setattr(coordinators, "_store", lambda ctx: SimpleNamespace(list_remote_projections=lambda: [lease]))
+    monkeypatch.setattr(coordinators, "_coordinator_tasks", lambda ctx: ({turn["task_id"]: turn}, 0.0))
+    monkeypatch.setattr(coordinators, "_turn_for_lease", lambda ctx, stream_id, lease: turn)
+    monkeypatch.setattr(coordinators, "_last_report",
+                        lambda ctx, turn, now: (now.isoformat(), {"moving": "Preparing the first film.", "stuck": ""}))
+    monkeypatch.setattr(coordinators, "_coordinator_links", lambda ctx: (
+        {"public": "learn-ukrainian/learn-ukrainian.github.io"}, [], True,
+    ))
+
+    app = _client(fixture_context(tmp_path)).app
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 49152))
+    response = local.get("/api/session-streams/v1/coordinators")
+    assert response.status_code == 200
+    assert response.json()["reporting_policy_available"] is True
+    films = next(row for row in response.json()["coordinators"] if row["id"] == stream)
     assert films["name"] == "Our films"
-    assert films["repository"] == "public"
-    assert films["milestone_stream"] == stream
+    assert films["milestone"]["url"].endswith(f"/issues/{stream.removeprefix('epic:')}")
+    assert (films["owner_label"], films["task"], films["state"]) == ("codex", "Preparing the first film.", "running")
 
 
 def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_overdue_first(monkeypatch, tmp_path):
