@@ -128,9 +128,11 @@ The lesson site's built-page check still enforces the reasons, count and absence
 It also checks that a repair recorded as `added` is visible to the reader. Both counts in `added_before` must be zero.
 
 The model in the Ukrainian check's verdict header must match its run and be outside the writer's family.
-After a repair the check must approve the repaired text. The final reader and the reviewer of record must
-each be outside both the writer's and the editor's families. Before publication the last automatic checks
-must have passed, even when the build ran after the final reading.
+After a repair the check must approve the repaired text. The final reader must be outside both the writer's
+and the editor's families. So must at least one reviewer of record who approved the exact PR head. When the
+commits need two approvals, the second can come from the writer's or the editor's family. It is additional: it
+needs its own finished run and cannot serve as the final reading, and its objection still blocks. Before
+publication the last automatic checks must have passed, even when the build ran after the final reading.
 
 <details>
 <summary>Reproduce the record comparison for learn-ukrainian/learn-ukrainian.github.io#14753</summary>

@@ -1954,6 +1954,57 @@ def test_a_head_verdict_binds_authors_audio_and_owner_time_even_without_local_te
     assert result["history_release"]["ready"] == (fault == "valid"), result["history_release"]
 
 
+@pytest.mark.parametrize("case", ["both", "only the writer's company", "outsider at another head", "additional objection",
+                                  "additional without its run", "outsider before the rereading"])
+def test_one_approval_from_outside_the_writers_and_editors_companies_is_the_final_reading(tmp_path, monkeypatch, case):
+    """Defect class: a second approval from the writer's company blocks the page, or stands in for the independent final reader."""
+    from tests.ops import test_page_truth as truth
+
+    env = truth._make_base_env(tmp_path, "two-seats", "bio_release")
+    teacher = env.repo / f"plans/teacher-reads/{env.page}.json"
+    record = json.loads(teacher.read_bytes())
+    del record["verdicts"]["final_read"], record["step_timestamps"]["final_read"]
+    record.update(writer="gpt-6.3-astra", editor="claude-opus-5-6")
+    google = env.pr_comments[0]
+    google["body"] = google["body"].replace("Authored by: gpt-6.3-astra", "Authored by: claude-opus-5-6")
+    sol = dict(google, id=998, created_at=stamp(13), updated_at=stamp(13), html_url=google["html_url"].replace("999", "998"),
+               body=google["body"].replace(truth._REVIEWER_MODEL, SOL).replace("google", "openai").replace("independent", "additional"))
+    env.pr_comments.append(sol)
+    task = env.batch_state / "tasks/independent.json"
+    if case != "additional without its run":
+        for suffix in (".prompt", ".result"):
+            task.with_name(f"additional{suffix}").write_bytes(task.with_suffix(suffix).read_bytes())
+        write(task.with_name("additional.json"), dict(
+            json.loads(task.read_text()), task_id="additional", run_nonce="nonce-additional", model=SOL))
+    if case == "only the writer's company":
+        env.pr_comments.remove(google)
+        sol["body"] = sol["body"].replace("Authored by: claude-opus-5-6", f"Authored by: {truth._REVIEWER_MODEL}")
+    elif case == "outsider at another head":
+        reviewed = json.loads(task.read_text())["worktree_base_sha"]
+        google["body"] = google["body"].replace(reviewed, "9" * 40)
+    elif case == "additional objection":
+        sol["body"] = sol["body"].replace("APPROVED", "CHANGES_REQUESTED")
+    elif case == "outsider before the rereading":
+        record["step_timestamps"]["teacher_reread"] = stamp(12)
+    write(teacher, record)
+    env.api["pulls/42"]["merged_at"] = stamp(14)
+    env.head_sha = truth._git_commit(env.repo, "Two approvals (#42)")
+    rows = []
+    prove = proof.prove
+    monkeypatch.setattr(proof, "prove", lambda *args, **kwargs: rows.extend(prove(*args, **kwargs)) or iter(rows))
+    result = truth._evaluate_env(env, monkeypatch)
+    refusals = {(step, reason) for step, _, reason in result["proof_failures"]}
+    assert refusals == {
+        "both": set(),
+        "only the writer's company": {(step, "final reviewer wrote or edited the page") for step in ("final_read", "ukrainian_review")},
+        "additional without its run": {(step, "no matching run") for step in ("final_read", "ukrainian_review")},
+        "outsider before the rereading": {("final_read", "does not follow teacher_reread")},
+    }.get(case, {(step, "no final approval") for step in ("final_read", "ukrainian_review")})
+    if case == "both":
+        assert [row.reason for row in rows if row.step == "final_read"] == ["independent"]
+        assert sorted(row.reason for row in rows if row.step == "ukrainian_review") == ["additional", "independent"]
+
+
 def test_trypillia_space_after_check_keeps_publication_and_history_current(tmp_path, monkeypatch):
     """Defect class: the space changed in #14757 invalidates a receipt for the same words."""
     from tests.ops import test_page_truth as truth
