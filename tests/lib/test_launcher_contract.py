@@ -373,8 +373,8 @@ def run_launcher(
             checkout = Path(temporary) / "checkout"
             copy_interactive_launcher_checkout(checkout)
             _install_claude_usage_fixture(checkout)
-            # The fixture has no package.json; the deploy gate is not under test here.
-            (checkout / "lu_machinery/lib/deploy_extensions.sh").write_text("deploy_agent_extensions() { :; }\n", encoding="utf-8")
+            # The fixture has no deployment. Verification is exercised by the real launcher contract.
+            (checkout / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_extensions() { :; }\n", encoding="utf-8")
             # Every non-dry launch, interactive or driver, enters a scope (#9624).
             install_scope_sandbox(checkout)
             return run_launcher(name, *args, env=env, dry_run=False, root=checkout)
@@ -409,8 +409,9 @@ def run_launcher(
 
 
 def test_real_launcher_deploy_is_confined_to_temporary_checkout(tmp_path: Path) -> None:
-    """Keep the real startup deploy and assert its actual output, not a stub."""
-    checkout = tmp_path / "checkout with spaces"
+    """A lead must start with locked extensions and refuse drift without running a repair."""
+    from lu_machinery.hygiene.checkout_lock import main as checkout_lock
+    checkout = tmp_path / "checkout with spaces" / "learn-ukrainian"
     copy_interactive_launcher_checkout(checkout)
     # PR #133 requires an explicit consumer descriptor and provider-owned hook settings.
     from lu_machinery.agent_deploy.plan import release_inputs
@@ -455,23 +456,83 @@ def test_real_launcher_deploy_is_confined_to_temporary_checkout(tmp_path: Path) 
             encoding="utf-8",
         )
         wrapper.chmod(0o755)
-    result = run_launcher(
-        "start-claude.sh",
-        dry_run=False,
-        root=checkout,
-        env={
-            "PATH": f"{binary.parent}{os.pathsep}{launcher_toolchain_path()}",
-            "HOME": str(tmp_path / "home"),
-            "LU_SKIP_PLANE_TUNNEL_CHECK": "1",
-        },
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Agent extensions deployed (agents:deploy)" in result.stdout
-    assert f"provider cwd={checkout}" in result.stdout
+    options = {
+        "PATH": f"{binary.parent}{os.pathsep}{toolchain}",
+        "HOME": str(tmp_path / "home"),
+        "LU_SKIP_PLANE_TUNNEL_CHECK": "1",
+        "LU_PRODUCT_ROOT": str(checkout),
+    }
+    env = bind_launcher_environment(checkout, launcher_environment(options))
+
+    def launch():
+        return run_launcher("start-claude.sh", dry_run=False, root=checkout, env=options)
+
+    # Keep real preflight and verification. Replace only external sessions, the
+    # lease protocol, account probes and provider calls in this disposable copy.
+    for provider, executable in (("claude", "claude"), ("codex", "codex"), ("gemini", "agy")):
+        if executable != "claude":
+            shutil.copy2(binary, binary.with_name(executable))
+        adapter = checkout / "lu_machinery/launchers" / (provider + ".sh")
+        with adapter.open("a") as stream:
+            stream.write("""
+launcher_codex_transport_probe() { :; }
+launcher_adapter_prelease() { :; }
+launcher_claim_driver_lease() { :; }
+launcher_adapter_canary() { :; }
+launcher_bind_drive_epic() { :; }
+launcher_adapter_exec() { """ + executable + """; }
+""")
+    missing = launch()
+    assert missing.returncode != 0
+    assert not trace.exists()
+
+    def deploy():
+        return subprocess.run(
+            [sys.executable, "-I", "-m", "lu_machinery.hygiene.checkout_lock", "run", str(checkout),
+             "--", "npm", "run", "agents:deploy"], cwd=checkout, env=env, timeout=30, capture_output=True, check=False,
+        )
+
+    applied = deploy()
+    assert applied.returncode == 0, applied.stderr
     executed = trace.read_text().splitlines()
     for name in ("node", "npm"):
         assert f"{name}={shutil.which(name, path=toolchain)}" in executed
     print(f"Deployment child toolchain: {executed}", flush=True)
+    try:
+        for provider in ("claude", "codex", "gemini"):
+            result = run_launcher(f"start-{provider}-driver.sh", "--epic", "infra",
+                                  dry_run=False, root=checkout, env=options)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert f"provider cwd={checkout}" in result.stdout
+        result = launch()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"provider cwd={checkout}" in result.stdout
+        hook = checkout / ".claude/hooks/session-setup.sh"
+        assert hook.stat().st_mode & 0o777 == 0o555
+        hook.chmod(0o755)
+        assert launch().returncode != 0
+        hook.write_text("changed")
+        hook.chmod(0o555)
+        drift = launch()
+        assert drift.returncode != 0
+        changed = subprocess.run(
+            ["bash", ".claude/hooks/auto-deploy-agent-extensions.sh", "agents_extensions/shared/example"],
+            cwd=checkout, env=env, capture_output=True, text=True, timeout=15, check=True,
+        )
+        assert json.loads(changed.stdout)["additionalContext"]
+        assert hook.read_text() == "changed"
+        assert trace.read_text().splitlines() == executed
+        # A stale primary must give the operator a usable, correctly quoted
+        # recovery command without activating the lock on an open checkout.
+        def recovery(result):
+            return shlex.split(next(line for line in result.stderr.splitlines() if " -m lu_machinery.agent_deploy " in line))
+
+        assert recovery(missing)[1:] == ["-I", "-m", "lu_machinery.agent_deploy", "--project-root", str(checkout)]
+        subprocess.run(recovery(drift), cwd=checkout, env=env, timeout=30, check=True, capture_output=True)
+        assert not os.access(hook, os.W_OK)
+        assert launch().returncode == 0
+    finally:
+        assert checkout_lock(["open", str(checkout)]) == 0
     sources = machinery_path("agents_extensions/shared/skills")
     deployed = checkout / ".agents/skills"
     # A packaged skill file whose release record has no targets is never deployed.
@@ -632,8 +693,8 @@ def _core_canary_failure_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     copy_launcher_sources(root)
     install_scope_sandbox(root)
     install_loader_bypass(root)
-    # The fixture has no package.json; the deploy gate is not under test here.
-    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("deploy_agent_extensions() { :; }\n", encoding="utf-8")
+    # The fixture has no deployment. Verification is exercised by the real launcher contract.
+    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_extensions() { :; }\n", encoding="utf-8")
     _install_claude_usage_fixture(root)
     watcher = root / "lu_machinery" / "ai_agent_bridge" / "inbox_watch.sh"
     watcher.parent.mkdir(parents=True, exist_ok=True)
@@ -782,8 +843,8 @@ def _core_driver_exit_fixture(
     copy_launcher_sources(root)
     install_scope_sandbox(root)
     install_loader_bypass(root)
-    # The fixture has no package.json; the deploy gate is not under test here.
-    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("deploy_agent_extensions() { :; }\n", encoding="utf-8")
+    # The fixture has no deployment. Verification is exercised by the real launcher contract.
+    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_extensions() { :; }\n", encoding="utf-8")
     _install_claude_usage_fixture(root)
     if forward_ready is not None:
         _append_forward_ready_hook(root / "lu_machinery/lib/launcher_core.sh", forward_ready)
@@ -1370,8 +1431,8 @@ def test_real_store_driver_close_successor_and_expired_recovery(tmp_path: Path) 
     copy_launcher_sources(root)
     install_scope_sandbox(root)
     install_loader_bypass(root)
-    # The fixture has no package.json; the deploy gate is not under test here.
-    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("deploy_agent_extensions() { :; }\n", encoding="utf-8")
+    # The fixture has no deployment. Verification is exercised by the real launcher contract.
+    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_extensions() { :; }\n", encoding="utf-8")
     _install_claude_usage_fixture(root)
     watcher = root / "lu_machinery" / "ai_agent_bridge" / "inbox_watch.sh"
     watcher.parent.mkdir(parents=True, exist_ok=True)

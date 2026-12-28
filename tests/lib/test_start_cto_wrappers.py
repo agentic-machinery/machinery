@@ -152,7 +152,7 @@ def _runtime_checkout(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     env = scope_sandbox(root, tmp_path)
     # Only preparation and provider execution are fake. Slot validation, scope
     # re-entry, common supervisor and remote lease refusals execute real code.
-    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("deploy_agent_extensions() { :; }\n")
+    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_extensions() { :; }\n")
     for provider in ("claude", "codex"):
         (root / f"lu_machinery/launchers/{provider}.sh").write_text("""launcher_adapter_validate() { :; }
 launcher_adapter_preflight() { :; }

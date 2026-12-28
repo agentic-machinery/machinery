@@ -1008,6 +1008,9 @@ def matches(actual: tuple[bytes, int] | None, record: dict[str, Any]) -> bool:
 def preflight(tree: Tree, plan: Plan, old: dict[str, Any], check: bool, *, workspace: bool = False) -> list[str]:
     problems: list[str] = []
     actual: tuple[bytes, int] | None
+    # A locked Git checkout keeps the original manifest. Require precisely
+    # the locked modes on disk, including the manifest file itself.
+    locked = check and not workspace and not os.fstat(tree.fd).st_mode & 0o222
     staged = None if workspace and check else tree.read(STAGING)
     if staged is not None:
         # A killed buffered write may leave an empty or partial prefix, with
@@ -1050,7 +1053,7 @@ def preflight(tree: Tree, plan: Plan, old: dict[str, Any], check: bool, *, works
                 problems.append("unknown unowned output: " + full)
     for path, out in sorted(plan.files.items()):
         actual = tree.read(path)
-        if check and actual != (out.blob, out.mode):
+        if check and actual != (out.blob, out.mode & ~0o222 if locked else out.mode):
             problems.append("output drift: " + path)
         elif (workspace and not check and actual is not None and actual != (out.blob, out.mode)
               and path in old["files"] and not matches(actual, old["files"][path])):
@@ -1074,7 +1077,7 @@ def preflight(tree: Tree, plan: Plan, old: dict[str, Any], check: bool, *, works
             pass
     if check and not workspace:
         state = tree.read(STATE)
-        if state is None or state != (plan.manifest(), 0o644):
+        if state != (plan.manifest(), 0o444 if locked else 0o644):
             problems.append("ownership manifest drift")
     if workspace:
         if check:

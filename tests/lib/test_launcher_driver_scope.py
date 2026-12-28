@@ -364,7 +364,7 @@ launcher_bind_drive_epic() { :; }
 """
     )
     (root / "lu_machinery/lib/handoff_identity.sh").write_text("")
-    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("deploy_agent_extensions() { printf 'PREPARED\\n'; }\n")
+    (root / "lu_machinery/lib/deploy_extensions.sh").write_text("verify_agent_extensions() { printf 'PREPARED\\n'; }\n")
     adapter = root / "lu_machinery/launchers/claude.sh"
     adapter.parent.mkdir(parents=True, exist_ok=True)
     adapter.write_text("""launcher_adapter_validate() { :; }

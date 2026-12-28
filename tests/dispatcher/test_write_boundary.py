@@ -23,7 +23,7 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.common import test_slots
-from lu_machinery.dispatcher import write_boundary
+from lu_machinery.dispatcher import agy_canary, write_boundary
 from lu_machinery.ops import page_browser
 from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -455,7 +455,13 @@ def test_host_slot():
     lock = (test_slots.pool_dir() / "slot-000.lock").stat()
     assert (lock.st_dev, lock.st_ino) == ({inode.st_dev}, {inode.st_ino})
 """)
-    code, receipt = _run(primary, ".venv/bin/python -m pytest -p no:cacheprovider -q test_slot_probe.py")
+    # Reviews must still start when only the administrative directories remain writable.
+    (repo / "a.txt").chmod(0o444)
+    repo.chmod(0o555)
+    try:
+        code, receipt = _run(primary, ".venv/bin/python -m pytest -p no:cacheprovider -q test_slot_probe.py")
+    finally:
+        repo.chmod(0o755)
     output = capfd.readouterr()
     assert code == 0, output.out + output.err
     assert "1 passed" in output.out
@@ -571,11 +577,6 @@ def test_canary_probes_the_bind_with_a_writable_tracked_file_not_a_read_only_fir
         code, receipt = _run(primary, f"echo started > {marker}", "--output", str(marker))
     finally:
         repo.chmod(root_mode)
-    if disk == "read-only-files-and-root":
-        assert code == write_boundary.REFUSED and receipt["status"] == "refused"
-        assert "no tracked regular file and no repository root directory the host user may write" in receipt["reason"]
-        assert not marker.exists()
-        return
     assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"], receipt
     tracked = [probe for probe in receipt["canary"]["probes"] if probe["op"] in ("write_open", "chmod")
                and Path(probe["path"]).parent == repo]
@@ -584,8 +585,32 @@ def test_canary_probes_the_bind_with_a_writable_tracked_file_not_a_read_only_fir
         if disk in ("writable-file", "masked-writable-file") else set())
     absent = {(probe["op"], probe["outcome"]) for probe in receipt["canary"]["probes"]
               if Path(probe["path"]).parent == repo and Path(probe["path"]).name.startswith(".write-boundary-canary-")}
-    assert absent == {(op, "EROFS") for op in ("create", "mkdir", "rename", "unlink")}
+    if disk == "read-only-files-and-root":
+        assert any(probe["op"] == "chmod" and probe["path"] == str(repo) and probe["outcome"] == "EROFS"
+                   for probe in receipt["canary"]["probes"])
+        assert {op for op, _ in absent} == {"create", "mkdir", "rename", "unlink"}
+        assert all(result in {"EROFS", "EACCES"} for _, result in absent)
+    else:
+        assert absent == {(op, "EROFS") for op in ("create", "mkdir", "rename", "unlink")}
     assert marker.exists()
+
+
+def test_locked_primary_without_read_only_bind_fails_the_actual_canary(primary):
+    """Directory permissions alone must never pass the sandbox mount test."""
+    repo, worktree, _ = primary
+    args = SimpleNamespace(worktree=worktree, scratch=repo.parent, mode="read-only", no_sources_relay=True)
+    boundary = write_boundary._Boundary(args, {})
+    boundary.protected = []
+    (repo / "a.txt").chmod(0o444)
+    repo.chmod(0o555)
+    try:
+        probes = boundary._probes(repo, repo / ".git", [], [], repo.parent, "test")
+        root = next(p for p in probes if p["path"] == str(repo) and p["op"] == "chmod")
+        outcome = agy_canary._attempt(root["op"], root["path"], None)
+        assert outcome == "OK" and outcome not in root["expect_any"]
+        assert root["expect_any"] == ["EROFS"]
+    finally:
+        repo.chmod(0o755)
 
 
 def test_protected_primary_git_state_cannot_be_changed(primary):
@@ -1755,6 +1780,19 @@ def _verify(tmp_path, mode: str) -> str | None:
     task = tmp_path / "wb-test.json"
     write_boundary.receipt_file(task).write_bytes((tmp_path / "receipt.json").read_bytes())
     return write_boundary.verify(task, "wb-test", mode)[1]
+
+
+def test_locked_primary_does_not_prevent_a_write_worker_drafting_its_patch(primary, monkeypatch, tmp_path):
+    repo, _, _ = primary
+    (repo / "a.txt").chmod(0o444)
+    repo.chmod(0o555)
+    try:
+        code, data, patch = _savant_write(primary, monkeypatch, tmp_path, "echo drafted > a.txt", "a.txt")
+        assert code == 0 and data["canary"]["passed"], data
+        assert b"+drafted" in patch.read_bytes()
+        assert (repo / "a.txt").read_text() == "primary\n"
+    finally:
+        repo.chmod(0o755)
 
 
 def test_savant_write_run_edits_only_its_view_and_leaves_a_patch(primary, monkeypatch, tmp_path):
