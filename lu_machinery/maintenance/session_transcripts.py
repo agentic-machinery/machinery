@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import stat
+import sys
 import time
 from contextlib import ExitStack
 from functools import partial
@@ -48,15 +49,44 @@ def _worker_session(root: Path, record: dict, cutoff: float) -> tuple[str, float
     return None
 
 
+_MIN_AGE_DAYS_ENV = "LU_SESSION_TRANSCRIPT_MIN_AGE_DAYS"
+_DEFAULT_MIN_AGE_DAYS = 7
+_MIN_AGE_DAYS_BOUNDS = (2, 30)
+
+
+def _min_age_days() -> int:
+    raw = os.environ.get(_MIN_AGE_DAYS_ENV)
+    if raw is None:
+        return _DEFAULT_MIN_AGE_DAYS
+    if raw.isascii() and raw.isdigit() and not raw.startswith("0") and len(raw) <= 2:
+        days = int(raw)
+        if _MIN_AGE_DAYS_BOUNDS[0] <= days <= _MIN_AGE_DAYS_BOUNDS[1]:
+            return days
+    raise ValueError(
+        f"{_MIN_AGE_DAYS_ENV} must be a whole number from {_MIN_AGE_DAYS_BOUNDS[0]} to {_MIN_AGE_DAYS_BOUNDS[1]}"
+    )
+
+
 def _same_run(directory: int, name: str, digest: str) -> bool:
     return retention._read_record(directory, name)[1] == digest
 
 
 def sweep(*, apply: bool = False) -> dict:
     enabled = apply and os.environ.get("LU_SESSION_TRANSCRIPT_COMPRESS") == "1"
-    report = {"apply": enabled, "GB": 0, "files": 0, "bytes": 0, "compressed": 0, "saved": 0, "withheld": 0, "errors": 0}
+    try:
+        min_age_days = _min_age_days()
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return {
+            "apply": enabled, "min_age_days": None, "GB": 0, "files": 0, "bytes": 0,
+            "compressed": 0, "saved": 0, "withheld": 0, "errors": 1, "error": str(exc),
+        }
+    report = {
+        "apply": enabled, "min_age_days": min_age_days, "GB": 0, "files": 0, "bytes": 0,
+        "compressed": 0, "saved": 0, "withheld": 0, "errors": 0,
+    }
     root = tasks_dir()
-    cutoff = time.time() - 2 * 86400
+    cutoff = time.time() - min_age_days * 86400
     candidates: dict[tuple[str, str], Path | None] = {}
     for account in ("a", "b"):
         config = claude_config_dir(account)
@@ -116,16 +146,21 @@ def sweep(*, apply: bool = False) -> dict:
     return {**report, "GB": report["bytes"] / 1e9}
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(
         description="Estimate Claude transcript compression candidates.\nUse for planning. Only scheduled cleanup can apply.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""Examples: .venv/bin/python -m {scratch._mod('maintenance', 'session_transcripts')}
-Outputs: JSON counts and decimal GB on stdout. No changes.
-Exit codes: 0 complete, 1 inventory errors, 2 invalid arguments.
+Environment: {_MIN_AGE_DAYS_ENV} (default {_DEFAULT_MIN_AGE_DAYS}, whole numbers {_MIN_AGE_DAYS_BOUNDS[0]}-{_MIN_AGE_DAYS_BOUNDS[1]}).
+Outputs: JSON counts, min_age_days, and decimal GB on stdout. No changes.
+Exit codes: 0 complete, 1 config or inventory errors, 2 invalid arguments.
 Related: docs/runbooks/tmp-retention.md (#3198)
 """,
-    ).parse_args()
+    ).parse_args(argv)
     summary = sweep()
     print(json.dumps(summary))
-    raise SystemExit(int(bool(summary["errors"])))
+    return int(bool(summary["errors"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
