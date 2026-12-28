@@ -75,6 +75,8 @@ _MERGE_SUBJECT_RE = re.compile(r"^Merge pull request #([0-9]+)(?!\w)")
 _SQUASH_SUBJECT_RE = re.compile(r"\(#([0-9]+)\)[ \t\r\n]*$")
 _HTTP_STATUS_RE = re.compile(r"HTTP/\d+(?:\.\d+)?\s+(\d+)")
 _CLOCK_SKEW = timedelta(seconds=10)
+# 100 events a page. The longest ticket seen behind a branch had 26 pages (kube-dojo, 2026-12-28).
+_MAX_TIMELINE_PAGES = 50
 LEDGER_PATH = state_paths.BRANCH_ARCHIVE_LEDGER_REL
 ARCHIVE_DIR = state_paths.BRANCH_ARCHIVE_REL
 RECEIPT_PATH = state_paths.BRANCH_ARCHIVE_RECEIPT_REL
@@ -678,17 +680,8 @@ def _split_http(raw: str) -> tuple[str, str] | None:
     return None
 
 
-def _parse_issue_timeline(
-    raw: str,
-    issue: int,
-    *,
-    origin: tuple[str, str],
-) -> tuple[IssueClosure | None, str | None]:
-    """Map one timeline response to a closure. Incomplete or malformed input is unreadable.
-
-    A closing pull request counts only when ``source.issue.repository`` is this
-    ``origin``. A fork can name the issue; that reference is not a closer.
-    """
+def _parse_timeline_page(raw: str) -> tuple[tuple[list[object], bool] | None, str | None]:
+    """The events of one timeline response and whether it names a next page, or why it is malformed."""
     parts = _split_http(raw)
     if parts is None:
         return None, "issue timeline has no HTTP header"
@@ -699,15 +692,27 @@ def _parse_issue_timeline(
     if status.group(1) != "200":
         return None, f"issue timeline HTTP {status.group(1)}"
     # Header fields end at CRLF; NEL/LS/PS are field-value text.
-    for line in physical_lines(headers):
-        if line.lower().startswith("link:") and 'rel="next"' in line.lower():
-            return None, "issue timeline is incomplete"
+    links = [line.lower() for line in physical_lines(headers) if line.lower().startswith("link:")]
     try:
         events = json_depth.loads(body or "null", max_depth=512)
     except json.JSONDecodeError as exc:
         return None, f"issue timeline is not JSON: {exc}"
     if not isinstance(events, list):
         return None, "issue timeline is not a list"
+    return (events, any('rel="next"' in link for link in links)), None
+
+
+def _parse_issue_timeline(
+    events: list[object],
+    issue: int,
+    *,
+    origin: tuple[str, str],
+) -> tuple[IssueClosure | None, str | None]:
+    """Map the events of all timeline pages, in order, to a closure. A malformed event is unreadable.
+
+    A closing pull request counts only when ``source.issue.repository`` is this
+    ``origin``. A fork can name the issue; that reference is not a closer.
+    """
     state = "unknown"
     final_closed: datetime | None = None
     last_reopen: datetime | None = None
@@ -794,22 +799,32 @@ def _run_gh(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def _query_issue_closure(repo: Path, issue: int) -> tuple[IssueClosure | None, str | None]:
-    """One REST read of the issue timeline. Any failure is unreadable and authorizes nothing."""
+    """Read the whole issue timeline, up to the page bound. Any failure is unreadable and authorizes nothing."""
     slug = reaper._github_owner_repo(repo)
     if slug is None:
         return None, "issue evidence unreadable: origin owner/repo could not be determined"
     owner, name = slug
     endpoint = f"repos/{owner}/{name}/issues/{issue}/timeline?per_page=100"
-    try:
-        proc = _run_gh(repo, ["api", "--include", "-X", "GET", endpoint])
-    except (FileNotFoundError, subprocess.SubprocessError) as exc:
-        return None, f"issue evidence unreadable: {exc}"
-    if proc.returncode:
-        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        return None, f"issue evidence unreadable: {detail[-1] if detail else proc.returncode}"
-    closure, error = _parse_issue_timeline(proc.stdout or "", issue, origin=(owner, name))
+    events: list[object] = []
+    for number in range(1, _MAX_TIMELINE_PAGES + 1):
+        try:
+            proc = _run_gh(repo, ["api", "--include", "-X", "GET", endpoint + (f"&page={number}" if number > 1 else "")])
+        except (FileNotFoundError, subprocess.SubprocessError) as exc:
+            return None, f"issue evidence unreadable: page {number} read failed: {exc}"
+        if proc.returncode:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return None, f"issue evidence unreadable: page {number} read failed: {detail[-1] if detail else proc.returncode}"
+        page, error = _parse_timeline_page(proc.stdout or "")
+        if page is None:
+            return None, f"issue evidence unreadable: page {number} malformed: {error}"
+        events += page[0]
+        if not page[1]:
+            break
+    else:
+        return None, f"issue evidence unreadable: issue timeline has more than {_MAX_TIMELINE_PAGES} pages"
+    closure, error = _parse_issue_timeline(events, issue, origin=(owner, name))
     if error is not None:
-        return None, f"issue evidence unreadable: {error}"
+        return None, f"issue evidence unreadable: malformed event: {error}"
     return closure, None
 
 
