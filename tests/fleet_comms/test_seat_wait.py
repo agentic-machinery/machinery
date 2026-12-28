@@ -2675,3 +2675,229 @@ def test_stop_wakes_seat_even_if_routine_or_past_attempt_budget(isolated_env, ex
         clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
     )
     assert ok and payload["event"] == "mail" and payload["mail"]["message_id"] == order.message_id
+
+
+def test_lead_seat_files_routine_mail_and_delivers_real_mail_in_same_wake(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: lead seats lack routine-mail filing or still need a second receive turn for real mail (#3909)."""
+    plane, tasks, _ = isolated_env
+    clock = FakeClock()
+    journal_entries: list[JournalRecord] = []
+
+    def fake_writer(rec: JournalRecord) -> int:
+        journal_entries.append(rec)
+        return 400 + len(journal_entries)
+
+    cfg = load_seat_wait_config()
+    lead_slot = "claude-infra"
+    lead_worker = "claude-infra-sess1"
+
+    # Publish one routine SRE report and one urgent worker question to the lead's inbox.
+    _publish(
+        plane,
+        sender="sre-timers",
+        recipient=lead_slot,
+        kind="report",
+        body="[sre-timers] backup-check OK: all green",
+    )
+    urgent = _publish(
+        plane,
+        sender="infra-worker-1",
+        recipient=lead_slot,
+        kind="question",
+        body="question: grant path foo.py?",
+    )
+
+    payload, ok = run_seat_wait(
+        recipient=lead_slot,
+        timeout=5.0,
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=lead_worker,
+        config=cfg,
+        journal_writer=fake_writer,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok is True
+    assert payload["event"] == "mail"
+    assert payload["content_included"] is True
+    assert payload["recipient"] == lead_slot
+    # Routine mail was filed silently in the same tick; only the real question woke the lead with body and fence.
+    assert len(journal_entries) == 1
+    assert journal_entries[0].author_seat == lead_worker
+    assert len(payload["deliveries"]) == 1
+    delivered = payload["deliveries"][0]
+    assert delivered["message_id"] == urgent.message_id
+    assert delivered["body"] == "question: grant path foo.py?"
+    assert delivered["fence_token"] == 1
+    assert payload["mail"]["body"] == "question: grant path foo.py?"
+    assert payload["mail"]["fence_token"] == 1
+
+    # Lead settles the real mail directly with the fence token from the wake — no second receive turn.
+    with AuthorityService(root=plane) as service:
+        acked = service.acknowledge_delivery(
+            delivered["delivery_id"], worker_id=lead_worker, fence_token=delivered["fence_token"]
+        )
+    assert acked.state == "acknowledged"
+
+    # Next wait after the 15s delay finishes acknowledging the routine delivery using seat-wait-effect.
+    clock.advance(20.0)
+    payload_next, ok_next = run_seat_wait(
+        recipient=lead_slot,
+        timeout=1.0,
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=lead_worker,
+        config=cfg,
+        journal_writer=fake_writer,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok_next is True
+    assert payload_next["event"] == "timeout"
+    assert payload_next["filed_count"] == 1
+
+
+def test_seat_wait_deliver_requires_worker_id_and_leaves_unreadable_body_unclaimed(
+    isolated_env: tuple[Path, Path, Path],
+) -> None:
+    """Defect class: --deliver claims without a consumer identity or attaches a fence to an unreadable delivery."""
+    plane, tasks, _ = isolated_env
+    clock = FakeClock()
+
+    missing_id_payload, ok_missing = run_seat_wait(
+        recipient="claude-infra",
+        timeout=1.0,
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=None,
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok_missing is False
+    assert missing_id_payload["event"] == "unknown"
+    assert missing_id_payload["reason"] == "worker_id_required"
+
+    # Corrupt/missing artifact body: --deliver must wake without claiming or issuing a fence token.
+    _publish(plane, sender="infra-worker-2", recipient="claude-infra", kind="message", body="will corrupt")
+    for blob in (plane / "blobs").rglob("*"):
+        if blob.is_file():
+            blob.unlink()
+
+    payload_bad, ok_bad = run_seat_wait(
+        recipient="claude-infra",
+        timeout=1.0,
+        deliver_mail=True,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id="claude-infra-sess1",
+        clock=clock.monotonic,
+        sleep_fn=clock.sleep,
+        utc_now=clock.utc_now,
+    )
+    assert ok_bad is True
+    assert payload_bad["event"] == "mail"
+    assert payload_bad["content_included"] is False
+    assert payload_bad["deliveries"][0]["error"] == "delivery_body_unavailable"
+    assert "fence_token" not in payload_bad["deliveries"][0]
+
+
+def test_lead_seat_watches_own_initiator_and_parent_workers_via_cli(
+    isolated_env: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: lead seat-wait watches CTO tasks instead of its own initiated or child workers."""
+    plane, tasks, _ = isolated_env
+    clock = FakeClock()
+    _write_task(tasks, "cto-other", status="done", run_nonce="1" * 32, initiator="claude-cto")
+    _write_task(tasks, "infra-live", status="running", run_nonce="2" * 32, initiator="claude-infra-sess1")
+    _write_task(tasks, "turn-infra-1", status="running", run_nonce="4" * 32, orchestrator_stream_id="epic:7994")
+    _write_task(tasks, "turn-child", status="running", run_nonce="3" * 32, initiator="claude-cto", parent_task_id="turn-infra-1")
+
+    # Watch by initiator: ignores cto-other and turn-child, wakes when infra-live finishes.
+    polls = {"n": 0}
+
+    def finish_infra(seconds: float) -> None:
+        clock.sleep(seconds)
+        polls["n"] += 1
+        if polls["n"] == 1:
+            _write_task(tasks, "infra-live", status="done", run_nonce="2" * 32, initiator="claude-infra-sess1")
+
+    payload_init, ok_init = run_seat_wait(
+        recipient="claude-infra",
+        timeout=5.0,
+        watch_initiator="claude-infra",
+        root=plane,
+        tasks_dir=tasks,
+        worker_id="claude-infra-sess1",
+        clock=clock.monotonic,
+        sleep_fn=finish_infra,
+        utc_now=clock.utc_now,
+    )
+    assert ok_init is True
+    assert payload_init["event"] == "workers"
+    assert [w["task_id"] for w in payload_init["workers"]] == ["infra-live"]
+
+    # Watch by parent_task_id: wakes only when turn-child finishes.
+    parent_polls = {"n": 0}
+
+    def finish_child(seconds: float) -> None:
+        clock.sleep(seconds)
+        parent_polls["n"] += 1
+        if parent_polls["n"] == 1:
+            _write_task(
+                tasks, "turn-child", status="failed", run_nonce="3" * 32,
+                initiator="claude-cto", parent_task_id="turn-infra-1",
+            )
+
+    payload_parent, ok_parent = run_seat_wait(
+        recipient="turn-infra-1",
+        timeout=5.0,
+        watch_parent_task_id="turn-infra-1",
+        root=plane,
+        tasks_dir=tasks,
+        worker_id="turn-infra-1",
+        clock=clock.monotonic,
+        sleep_fn=finish_child,
+        utc_now=clock.utc_now,
+    )
+    assert ok_parent is True
+    assert payload_parent["event"] == "workers"
+    assert payload_parent["workers"] == [{"task_id": "turn-child", "run_nonce": "3" * 32, "status": "failed"}]
+
+    # Both fleet_comms seat-wait and standalone seat_wait.main exercise --deliver and --watch-initiator.
+    rc_fc = cli.main([
+        "seat-wait",
+        "--recipient", "claude-infra",
+        "--worker-id", "claude-infra-sess1",
+        "--deliver",
+        "--watch-initiator", "claude-infra",
+        "--timeout", "0",
+        "--root", str(plane),
+        "--tasks-dir", str(tasks),
+    ])
+    assert rc_fc == cli.EXIT_OK
+    fc_out = json.loads(capsys.readouterr().out)
+    assert fc_out["event"] == "timeout"
+
+    rc = seat_wait.main([
+        "--recipient", "claude-infra",
+        "--worker-id", "claude-infra-sess1",
+        "--deliver",
+        "--watch-initiator", "claude-infra",
+        "--timeout", "0",
+        "--root", str(plane),
+        "--tasks-dir", str(tasks),
+    ])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["event"] == "timeout"
+
